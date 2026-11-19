@@ -1935,7 +1935,12 @@ import {
 import { VC_MEETING_HUMAN_IM_OUTPUT_CONTRACT } from './services/vc-meeting-listener-output-protocol.js';
 import { loopbackFetch } from './core/loopback-fetch.js';
 import { decideTurnIdleReport } from './utils/turn-idle-report.js';
+
+// 低优队列（11-19）：已放行过的 ctx 打标（WeakSet 免改 RoutingContext 类型）。
+const lowPriorityReleasedCtxs = new WeakSet<object>();
+
 import { normalizeClaudeStopFailureReport } from './services/claude-stop-failure.js';
+import { maybeHoldLowPriorityNewTopic } from './core/low-priority-queue.js';
 
 // ─── State ───────────────────────────────────────────────────────────────────
 
@@ -32582,6 +32587,39 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx);
+  }
+
+  // ─── 低优队列（11-19 需求）：推理集群饱和时挂起低优群的新会话，给正常
+  // 咨询让路；压力回落后按 FIFO 原样继续本流程（data/ctx 由本函数作用域持有，
+  // 模块只 park promise，不复制事件）。刻意放在一切 admission 锁之前——park 只
+  // 占用本 anchor 的 serializeByAnchor 槽（5s cap），正常咨询的 anchor 完全并发。
+  // fail-open：配置缺失/探针故障一律放行，绝不因监控挂掉卡死正常消息。
+  if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry && !lowPriorityReleasedCtxs.has(ctx)) {
+    const wasHeld = await maybeHoldLowPriorityNewTopic(
+      {
+        larkAppId: ctx.larkAppId,
+        chatId: ctx.chatId,
+        chatType: ctx.chatType,
+        anchor: ctx.anchor,
+        messageId: ctx.messageId,
+        senderOpenId: data?.sender?.sender_id?.open_id,
+        senderType: data?.sender?.sender_type,
+      },
+      {
+        resolveChatName: async (appId: string, chatId: string) =>
+          ((await getChatNameAndMode(appId, chatId)).name) ?? undefined,
+        ack: async (_held: unknown, position: number) => {
+          const replyAnchor = ctx.scope === 'thread' ? ctx.anchor : ctx.chatId;
+          await sessionReply(
+            replyAnchor,
+            `⏳ 低优排队中（第 ${position} 位）：推理集群当前饱和，这条需求已挂起，压力回落后自动继续，无需重发。`,
+            'text',
+            ctx.larkAppId,
+          );
+        },
+      },
+    );
+    if (wasHeld) lowPriorityReleasedCtxs.add(ctx);
   }
 
   ctx.ingressAdmission ??= { admitted: false };
