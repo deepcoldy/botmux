@@ -32576,6 +32576,43 @@ function personalBridgeSenderForTurn(ctx: RoutingContext): ResolvedSender | unde
     type: 'user',
     ...(sender?.name ? { name: sender.name } : {}),
   };
+ * 低优队列挂起判定（11-19）：handleNewTopic（chat 维新会话）与
+ * handleThreadReply（无线程会话→auto-create 兜底，派单 kickoff 的实际路径）
+ * 共用。派单 kickoff 是 bot→bot 的 thread @mention，只堵 handleNewTopic
+ * 会被整条派单链路绕开（实测 ETTR/故障机两组全部漏过）。data/ctx 由调用方
+ * 作用域持有，模块只 park promise、不复制事件；park 只占本 anchor 的
+ * serializeByAnchor 槽（5s cap），正常咨询的 anchor 完全并发。已放行过的 ctx
+ * 打标防重入；fail-open：配置缺失/探针故障一律放行，绝不因监控挂掉卡死消息。
+ */
+async function holdLowPriorityNewTopicIfApplicable(data: any, ctx: RoutingContext): Promise<void> {
+  if (ctx.completionProposalContinuation || ctx.cascadeBodyReentry || lowPriorityReleasedCtxs.has(ctx)) return;
+  const chatId = ctx.chatId ?? data?.message?.chat_id ?? '';
+  const chatType = ctx.chatType ?? (data?.message?.chat_type === 'p2p' ? 'p2p' : 'group');
+  const wasHeld = await maybeHoldLowPriorityNewTopic(
+    {
+      larkAppId: ctx.larkAppId,
+      chatId,
+      chatType,
+      anchor: ctx.anchor,
+      messageId: ctx.messageId,
+      senderOpenId: data?.sender?.sender_id?.open_id,
+      senderType: data?.sender?.sender_type,
+    },
+    {
+      resolveChatName: async (appId: string, chatId: string) =>
+        ((await getChatNameAndMode(appId, chatId)).name) ?? undefined,
+      ack: async (_held: unknown, position: number) => {
+        const replyAnchor = ctx.scope === 'thread' ? ctx.anchor : (chatId || ctx.anchor);
+        await sessionReply(
+          replyAnchor,
+          `⏳ 低优排队中（第 ${position} 位）：推理集群当前饱和，这条需求已挂起，压力回落后自动继续，无需重发。`,
+          'text',
+          ctx.larkAppId,
+        );
+      },
+    },
+  );
+  if (wasHeld) lowPriorityReleasedCtxs.add(ctx);
 }
 
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
@@ -32590,37 +32627,9 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   }
 
   // ─── 低优队列（11-19 需求）：推理集群饱和时挂起低优群的新会话，给正常
-  // 咨询让路；压力回落后按 FIFO 原样继续本流程（data/ctx 由本函数作用域持有，
-  // 模块只 park promise，不复制事件）。刻意放在一切 admission 锁之前——park 只
-  // 占用本 anchor 的 serializeByAnchor 槽（5s cap），正常咨询的 anchor 完全并发。
-  // fail-open：配置缺失/探针故障一律放行，绝不因监控挂掉卡死正常消息。
-  if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry && !lowPriorityReleasedCtxs.has(ctx)) {
-    const wasHeld = await maybeHoldLowPriorityNewTopic(
-      {
-        larkAppId: ctx.larkAppId,
-        chatId: ctx.chatId,
-        chatType: ctx.chatType,
-        anchor: ctx.anchor,
-        messageId: ctx.messageId,
-        senderOpenId: data?.sender?.sender_id?.open_id,
-        senderType: data?.sender?.sender_type,
-      },
-      {
-        resolveChatName: async (appId: string, chatId: string) =>
-          ((await getChatNameAndMode(appId, chatId)).name) ?? undefined,
-        ack: async (_held: unknown, position: number) => {
-          const replyAnchor = ctx.scope === 'thread' ? ctx.anchor : ctx.chatId;
-          await sessionReply(
-            replyAnchor,
-            `⏳ 低优排队中（第 ${position} 位）：推理集群当前饱和，这条需求已挂起，压力回落后自动继续，无需重发。`,
-            'text',
-            ctx.larkAppId,
-          );
-        },
-      },
-    );
-    if (wasHeld) lowPriorityReleasedCtxs.add(ctx);
-  }
+  // 咨询让路；压力回落后按 FIFO 原样继续本流程。刻意放在一切 admission 锁
+  // 之前。fail-open：配置缺失/探针故障一律放行，绝不因监控挂掉卡死正常消息。
+  await holdLowPriorityNewTopicIfApplicable(data, ctx);
 
   ctx.ingressAdmission ??= { admitted: false };
   const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
@@ -36141,6 +36150,21 @@ async function handleThreadReply(
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx, prepared, replay);
   }
+  // 低优队列（11-19）：本条 thread 回复若无线程会话，handleThreadReplyAdmitted
+  // 会走 auto-create 兜底建会话——派单 kickoff（bot→bot @mention）正是这条路
+  // （实测 ETTR/故障机两组的 kickoff 全部走这里，只堵 handleNewTopic 拦不住）。
+  // 闸必须放在 admission 锁之前：挂起中不占 admission 租约，否则会堵住
+  // exclusive mutation 的 drain，restart/批量关会话会被卡到放行为止。有会话的
+  // 正常追问不挂起；存在性检查与 admitted 侧同 key，竞态下的重复挂起无害
+  // （后放行的一方进 auto-create 前会再查一次会话，查到即改走回复路径）。
+  if (
+    !ctx.completionProposalContinuation && !ctx.cascadeBodyReentry
+    && !lowPriorityReleasedCtxs.has(ctx)
+    && !activeSessions.has(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId))
+  ) {
+    await holdLowPriorityNewTopicIfApplicable(data, ctx);
+  }
+
   // Admission is bot-wide but intentionally concurrent. Add a narrower FIFO
   // before entering it so two same-anchor deliveries can never invert while
   // quota/resource/sender preparation awaits. Synthetic keys share the same
