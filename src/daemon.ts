@@ -1103,6 +1103,8 @@ import { authorizeSignedChatMutation } from './workflows/v3/signed-chat-mutation
 import { v3RunHasChatBinding } from './workflows/v3/cli-daemon-command-authority.js';
 import { defaultBaseDir as v3DefaultBaseDir } from './workflows/v3/grill-state.js';
 import { persistV3StartIntent } from './workflows/v3/start-intent.js';
+import { workflowGateApproval } from './workflows/v3/human-gate-policy.js';
+import type { V3WorkflowGateOrigin } from './workflows/v3/event-contract.js';
 import {
   createWorkflowDaemonIpcNonceStore,
   loadWorkflowDaemonIpcSecret,
@@ -8469,6 +8471,24 @@ const v3BlockedReassignDeps: V3BlockedReassignDeps = {
 // (cold-attach).  postCard / notifyTerminal use the daemon's Lark sender; the
 // run logic + in-flight guard live in createV3GateRunner.
 const v3GateRunner = createV3GateRunner({
+  isWorkflowGateActorAllowed: approval => {
+    if (approval.kind === 'chat') {
+      return canOperate(approval.larkAppId, approval.chatId, approval.ownerOpenId);
+    }
+    const auth = authorizeScheduledTurn({
+      turnId: approval.turnId,
+      loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+      sessionLarkAppId: approval.larkAppId,
+      sessionChatId: approval.chatId,
+      isOwnerAllowed: (appId, owner) => !v3RelayScheduleBotHasAllowlist(getBot(appId).config)
+        || getDashboardAdminOpenIds(appId).includes(owner),
+      // A started workflow outlives its originating CLI turn. This exact,
+      // authenticated start remains valid for an auto-completed one-shot;
+      // paused/deleted tasks still fail the host authority read above.
+      isScheduledTurnLive: turnId => turnId === approval.turnId,
+    });
+    return !('error' in auth) && auth.ownerOpenId === approval.ownerOpenId;
+  },
   // Handed to the runtime only for runs whose run.json pins nodeExecutor "bot".
   externalExecutor: workflowNodeDaemon.executor,
   onExternalError: (error, context) => {
@@ -9251,7 +9271,7 @@ type WorkflowDaemonMutationHandler<K extends WorkflowDaemonMutation> = (
   reply: (status: number, payload: unknown) => void,
   params: Record<string, string>,
   body: WorkflowDaemonMutationBodies[K],
-  identity: { larkAppId: string; bootInstanceId: string },
+  identity: { larkAppId: string; bootInstanceId: string; workflowGateOrigin?: V3WorkflowGateOrigin },
 ) => Promise<void> | void;
 
 /** Post-auth mutation executors, shared verbatim by the signed-envelope route
@@ -9362,7 +9382,11 @@ function workflowDaemonMutationRoute<K extends WorkflowDaemonMutation>(
         ? decision.body
         : 'edit' in decision ? decision.edit : undefined;
       if (!authorizedBody) return reply(400, { ok: false, error: 'bad_body' });
-      return handler(reply, params, authorizedBody as WorkflowDaemonMutationBodies[K], identity);
+      return handler(reply, params, authorizedBody as WorkflowDaemonMutationBodies[K], {
+        ...identity,
+        ...('workflowGateOrigin' in decision && decision.workflowGateOrigin
+          ? { workflowGateOrigin: decision.workflowGateOrigin } : {}),
+      });
     }
 
     const parsed = parseWorkflowDaemonMutationBody(mutation, verified.bodyRaw);
@@ -9677,7 +9701,7 @@ workflowDaemonMutationRoute('start', async (reply, params, _body, identity) => {
  */
 function startV3RunOnThisDaemon(
   runId: string,
-  identity: { larkAppId: string },
+  identity: { larkAppId: string; workflowGateOrigin?: V3WorkflowGateOrigin },
 ): { status: number; body: Record<string, unknown> } {
   if (!isValidV3RunId(runId)) return { status: 400, body: { ok: false, error: 'bad_run_id' } };
   // Machine-wide workflow kill-switch: refuse launching a NEW daemon-driven run
@@ -9714,7 +9738,10 @@ function startV3RunOnThisDaemon(
   // crash. Persist the journal boundary before scheduling detached work; cold
   // attach will re-drive a run that has runStarted but no active attempt.
   try {
-    persistV3StartIntent(runId, runDir);
+    const approval = preflight.context.envelope?.source.kind === 'saved_definition'
+      ? workflowGateApproval(getBot(identity.larkAppId).config, identity.workflowGateOrigin, binding)
+      : undefined;
+    persistV3StartIntent(runId, runDir, approval);
   } catch (err) {
     return {
       status: 409,
@@ -12385,7 +12412,10 @@ for (const sessionRelayMutation of V3_SESSION_RUN_MUTATIONS) {
         (status, payload) => jsonRes(res, status, payload),
         { runId: params.runId },
         decision.body as never,
-        { larkAppId: selfV3LarkAppId, bootInstanceId: selfV3BootInstanceId },
+        {
+          larkAppId: selfV3LarkAppId, bootInstanceId: selfV3BootInstanceId,
+          ...(decision.workflowGateOrigin ? { workflowGateOrigin: decision.workflowGateOrigin } : {}),
+        },
       );
     },
   );

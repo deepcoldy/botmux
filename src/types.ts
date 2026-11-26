@@ -2009,6 +2009,12 @@ export interface ScheduledTaskDeferredRun {
   context?: ScheduledTaskDeferredContext;
 }
 
+/** Bot-level opt-in for human gates of authenticated chat or scheduled Saved Workflows. */
+export interface WorkflowHumanGatePolicy {
+  /** Absent/false preserves interactive approval. Does not authorize tool credentials. */
+  workflowAutoApproveHumanGates?: boolean;
+}
+
 export interface ScheduledTask {
   id: string;
   /** Optional per-bot work-calendar name; filters automatic recurring dispatch only. */
