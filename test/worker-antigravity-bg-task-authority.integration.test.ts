@@ -395,4 +395,166 @@ setInterval(() => {}, 1_000);
     await assertTurnHeld('om_bg_turn_anon_daemon', 'ANON_DAEMON_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_multi_tool_batch', 'MULTI_TOOL_BATCH_TURN_MARKER');
   }, 90_000);
+
+  it('holds authority and working status for a send_message-reused subagent shown in the live footer, and settles when the subagent exits silently', async () => {
+    const sessionId = `agy-subagent-footer-${randomUUID()}`;
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-subagent-footer-'));
+    roots.add(root);
+    const dataDir = join(root, 'session');
+    const cliHome = join(root, '.gemini', 'antigravity-cli');
+    const nativeId = '44444444-5555-6666-7777-888888888888';
+    const transcriptDir = join(cliHome, 'brain', nativeId, '.system_generated', 'logs');
+    const transcriptPath = join(transcriptDir, 'transcript.jsonl');
+    const historyPath = join(cliHome, 'history.jsonl');
+    const cliPidFile = join(root, 'fake-cli.pid');
+    const subagentDoneGate = join(root, 'subagent-done');
+    cliPidFiles.add(cliPidFile);
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(transcriptDir, { recursive: true });
+
+    const fakeCli = join(root, 'fake-agy');
+    writeFileSync(fakeCli, `#!${tsRunnerPrefix().command}
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv.includes('--version')) { console.log('1.5.18'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(cliPidFile + '.tmp')}, String(process.pid));
+fs.renameSync(${JSON.stringify(cliPidFile + '.tmp')}, ${JSON.stringify(cliPidFile)});
+const args = process.argv.slice(2);
+const logIdx = args.indexOf('--log-file');
+if (logIdx >= 0) {
+  const logFile = args[logIdx + 1];
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.appendFileSync(logFile, 'I1126 18:40:28.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
+}
+const historyPath = ${JSON.stringify(historyPath)};
+const transcriptPath = ${JSON.stringify(transcriptPath)};
+const subagentDoneGate = ${JSON.stringify(subagentDoneGate)};
+process.stdin.setRawMode?.(true);
+const drawIdle = (body) => process.stdout.write(
+  '\\x1b[2J\\x1b[H' + body
+  + '\\r\\n────────\\r\\n>\\r\\n────────\\r\\n? for shortcuts   auto · Gemini 4 Neon · xhigh\\r\\n',
+);
+const drawSubagentWaiting = (body) => process.stdout.write(
+  '\\x1b[2J\\x1b[H' + body
+  + '\\r\\n────────\\r\\n>\\r\\n────────\\r\\n● Agent(research: Reviewer) · Gemini 4 Neon  Checking ... · 12s\\r\\n────────\\r\\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)\\r\\n',
+);
+setTimeout(() => drawIdle('Antigravity ready'), 100);
+let handled = false;
+let buf = '';
+process.stdin.on('data', chunk => {
+  buf += chunk.toString();
+  if (!handled && buf.includes('REUSED_SUBAGENT_TURN_MARKER')) {
+    handled = true;
+    fs.appendFileSync(historyPath, JSON.stringify({
+      display: 'REUSED_SUBAGENT_TURN_MARKER', workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now(),
+    }) + '\\n');
+    fs.writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nREUSED_SUBAGENT_TURN_MARKER\\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: '"reused-sub-1"', Message: '"请开始审查"' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Message sent to "reused-sub-1".' }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已交由审查 subagent，等待反馈。' }),
+    ].join('\\n') + '\\n');
+    drawSubagentWaiting('已交由审查 subagent，等待反馈。');
+    const pollDone = () => {
+      if (!fs.existsSync(subagentDoneGate)) { setTimeout(pollDone, 30); return; }
+      // Simulate BubbleTea differential ANSI redraw on silent subagent exit:
+      // erase ONLY the \`● Agent(...)\` strip and the \` · 1 subagent(s)\` suffix via cursor
+      // positioning WITHOUT re-emitting \`? for shortcuts\`, so IdleDetector cannot fire on
+      // its own and recovery MUST come from the worker's \`subagent-idle\` probe.
+      // Screen layout from drawSubagentWaiting (1-based rows):
+      //   row 1: body
+      //   row 2: ────────
+      //   row 3: >
+      //   row 4: ────────
+      //   row 5: ● Agent(...)
+      //   row 6: ────────
+      //   row 7: ? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)
+      process.stdout.write('\\x1b[5;1H\\x1b[2K\\x1b[7;55H\\x1b[K');
+    };
+    pollDone();
+  }
+});
+setInterval(() => {}, 1_000);
+`);
+    chmodSync(fakeCli, 0o755);
+
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId,
+        BOTMUX_TIME_SCALE: '0.05',
+        LARK_APP_ID: 'app_test',
+        LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+
+    child.send({
+      type: 'init',
+      sessionId,
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: dataDir,
+      cliId: 'antigravity',
+      cliPathOverride: fakeCli,
+      backendType: 'pty',
+      sandbox: false,
+      prompt: '',
+      larkAppId: 'app_test',
+      larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => messages.some(m => m.type === 'prompt_ready')
+        && messages.some(m => m.type === 'screen_update' && m.status === 'idle'),
+      logs,
+    );
+
+    const turnId = 'om_reused_subagent_turn_1';
+    const messageStart = messages.length;
+    child.send({
+      type: 'message',
+      content: 'REUSED_SUBAGENT_TURN_MARKER',
+      turnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => logs.join('').includes('Idle prompt while Antigravity background task(s)/subagent(s) pending')
+        && messages.slice(messageStart).some(m => m.type === 'screen_update' && m.status === 'working' && m.backgroundTasks === 1),
+      logs,
+    );
+
+    const postTurnMessages = messages.slice(messageStart);
+    const originIdx = postTurnMessages.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === turnId);
+    expect(originIdx).toBeGreaterThanOrEqual(0);
+    expect(logs.join('')).not.toContain(`Released active turn authority ${turnId.slice(0, 12)}`);
+    expect(postTurnMessages.filter(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId)).toEqual([]);
+    expect(postTurnMessages.slice(originIdx + 1).filter(m => m.type === 'screen_update' && m.status === 'idle')).toEqual([]);
+
+    // Now the subagent finishes silently (differential ANSI clear without re-emitting \`? for shortcuts\`).
+    writeFileSync(subagentDoneGate, 'done');
+    await waitFor(
+      () => logs.join('').includes('Antigravity subagent-idle idle probe')
+        && new RegExp(`Released active turn authority ${turnId.slice(0, 12)} \\((?:prompt_ready|turn_terminal)\\)`).test(logs.join('')),
+      logs,
+    );
+    await waitFor(
+      () => messages.slice(messageStart).some(m => m.type === 'screen_update' && m.status === 'idle' && !m.backgroundTasks),
+      logs,
+    );
+  }, 60_000);
 });

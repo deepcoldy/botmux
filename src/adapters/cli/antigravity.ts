@@ -273,14 +273,36 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
 
 const ANTIGRAVITY_FOOTER_START_RE = /^(?:\? for shortcuts|esc to cancel)(?:\s|$)/i;
 const ANTIGRAVITY_FOOTER_TASKS_RE = /(?:^|·|\s)(\d+)\s+task\(s\)(?:\s|$|·)/i;
+const ANTIGRAVITY_FOOTER_SUBAGENTS_RE = /(?:^|·|\s)(\d+)\s+subagent(?:\(s\)|s)?(?:\s|$|·)/i;
+const ANTIGRAVITY_FOOTER_WRAP_CONT_RE = /^(?:·|\/(?:tasks|artifact)\b|\d+\s+(?:task\(s\)|subagent(?:\(s\)|s)?)\b|(?:task\(s\)|subagent(?:\(s\)|s)?)\b)/i;
+const MAX_FOOTER_STATUS_STRIP_ROWS = 6;
+const MAX_FOOTER_TAIL_SCAN_ROWS = 4;
 
-/** 从 Antigravity 当前视口底部的原生页脚解析仍在运行的后台任务数。
- *  仅认视口末尾带分隔线边界的真实 `? for shortcuts` / `esc to cancel` 页脚，
- *  避免正文引用或旧滚屏误报：
- *  - 识别到页脚且带 `N task(s)` → 返回 `N`；
- *  - 识别到页脚但不带 `task(s)` → 返回 `0`（用于任务完成/取消后清零）；
- *  - 未见真实页脚（采集失败、遮罩弹层、启动中或无页脚错误态）→ 返回 `undefined`，调用方保留原值。 */
-export function parseAntigravityFooterBackgroundTasks(screen: string): number | undefined {
+/** 跳过原生输入框与页脚之间可选的 `● ...` 后台任务/子代理状态条（最多 6 行，且上方须有分隔线或空行边界）。
+ *  返回状态条之前的游标位置；若当前尾部并非状态条则返回 `undefined`。 */
+function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: number): number | undefined {
+  let stripEnd = cursor;
+  while (stripEnd > 0 && /^[─━]*$/.test(rows[stripEnd - 1]!)) stripEnd--;
+  if (stripEnd === 0 || stripEnd === cursor) return undefined;
+  let stripStart = stripEnd;
+  while (
+    stripStart > 0
+    && !/^[─━]*$/.test(rows[stripStart - 1]!)
+    && stripEnd - stripStart < MAX_FOOTER_STATUS_STRIP_ROWS
+  ) {
+    stripStart--;
+  }
+  if (stripStart === 0 || !/^[─━]*$/.test(rows[stripStart - 1]!)) return undefined;
+  const stripRows = rows.slice(stripStart, stripEnd);
+  if (stripRows.length === 0 || !/^●\s+\S/.test(stripRows[0]!)) return undefined;
+  if (stripRows.some(row => /^[>⎿]/.test(row))) return undefined;
+  return stripStart;
+}
+
+/** 从 Antigravity 当前视口底部的原生页脚同时解析仍在运行的后台 task 数与活跃 subagent 数。
+ *  仅认视口末尾带分隔线边界（或无分隔线时具空输入框正向证据）的真实 `? for shortcuts` / `esc to cancel` 页脚，
+ *  跳过其下方可能由 `statusLine.stack_with_default: true` 渲染的用户自定义状态行，避免正文引用或自定义 statusLine 误报。 */
+export function parseAntigravityFooterCounts(screen: string): { tasks: number; subagents: number } | undefined {
   if (!screen) return undefined;
   const rows = stripAnsiScreenText(screen)
     .replace(/\r\n/g, '\n')
@@ -290,36 +312,64 @@ export function parseAntigravityFooterBackgroundTasks(screen: string): number | 
   while (end > 0 && rows[end - 1] === '') end--;
   if (end === 0) return undefined;
 
-  let footerIdx = -1;
-  if (ANTIGRAVITY_FOOTER_START_RE.test(rows[end - 1]!)) {
-    footerIdx = end - 1;
-  } else if (
-    end >= 2
-    && !/^[─━]+$/.test(rows[end - 1]!)
-    && !/^[>●⎿]/.test(rows[end - 1]!)
-    && ANTIGRAVITY_FOOTER_START_RE.test(rows[end - 2]!)
-  ) {
-    // 窄终端下页脚可能折成两行（如 `? for shortcuts ... ·\n1 task(s) · /tasks`）
-    footerIdx = end - 2;
-  }
-  if (footerIdx <= 0) return undefined;
-  const aboveFooter = rows[footerIdx - 1]!;
-  if (!/^[─━]{4,}$/.test(aboveFooter)) {
+  const hasValidFooterBoundary = (idx: number): boolean => {
+    if (idx <= 0) return false;
+    const aboveFooter = rows[idx - 1]!;
+    if (/^[─━]{4,}$/.test(aboveFooter)) return true;
     // PTY rawSnapshot 会把盒画分隔线清成空行；无可见分隔线时，必须有正向原生空输入框证据，
     // 绝不把普通正文或权限提示后的空行误当成页脚边界。
-    if (aboveFooter !== '') return undefined;
-    const normalizedForComposer = rows
-      .slice(0, footerIdx)
-      .concat('? for shortcuts')
-      .join('\n');
-    if (readyComposerRowAbove(normalizedForComposer) === undefined) return undefined;
+    if (aboveFooter !== '') return false;
+    return readyComposerRowAbove(rows.slice(0, idx).concat('? for shortcuts').join('\n')) !== undefined;
+  };
+
+  let footerIdx = -1;
+  const scanStart = Math.max(1, end - MAX_FOOTER_TAIL_SCAN_ROWS);
+  for (let i = end - 1; i >= scanStart; i--) {
+    if (ANTIGRAVITY_FOOTER_START_RE.test(rows[i]!) && hasValidFooterBoundary(i)) {
+      footerIdx = i;
+      break;
+    }
+  }
+  if (footerIdx <= 0) return undefined;
+
+  // 仅拼接真正属于窄终端折行的原生页脚续行（上一行以 `·` 结尾或续行以原生页脚字段起头），
+  // 绝不把下方 `stack_with_default: true` 的用户自定义 statusLine 拼进页脚文本。
+  const footerRows = [rows[footerIdx]!];
+  if (footerIdx + 1 < end) {
+    const nextRow = rows[footerIdx + 1]!;
+    const prevEndsWithSep = /·\s*$/.test(rows[footerIdx]!);
+    const isNativeContinuation = !/^[─━]+$/.test(nextRow)
+      && !/^[>●⎿]/.test(nextRow)
+      && (prevEndsWithSep || ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow));
+    if (isNativeContinuation) footerRows.push(nextRow);
   }
 
-  const footerText = rows.slice(footerIdx, end).join(' ');
-  const match = ANTIGRAVITY_FOOTER_TASKS_RE.exec(footerText);
-  if (!match) return 0;
-  const count = Number(match[1]);
-  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  const spacedText = footerRows.join(' ');
+  const compactText = footerRows.length > 1 ? footerRows.join('') : spacedText;
+  const taskMatch = ANTIGRAVITY_FOOTER_TASKS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_TASKS_RE.exec(compactText);
+  const subagentMatch = ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(compactText);
+  const rawTasks = taskMatch ? Number(taskMatch[1]) : 0;
+  const rawSubagents = subagentMatch ? Number(subagentMatch[1]) : 0;
+  return {
+    tasks: Number.isSafeInteger(rawTasks) && rawTasks >= 0 ? rawTasks : 0,
+    subagents: Number.isSafeInteger(rawSubagents) && rawSubagents >= 0 ? rawSubagents : 0,
+  };
+}
+
+/** 从 Antigravity 当前视口底部的原生页脚解析仍在运行的后台任务与子代理总数。
+ *  - 识别到页脚且带 `N task(s)` / `M subagent(s)` → 返回两者之和；
+ *  - 识别到页脚但不带任何计数 → 返回 `0`（用于任务/子代理完成或取消后清零）；
+ *  - 未见真实页脚（采集失败、遮罩弹层、启动中或无页脚错误态）→ 返回 `undefined`，调用方保留原值。 */
+export function parseAntigravityFooterBackgroundTasks(screen: string): number | undefined {
+  const counts = parseAntigravityFooterCounts(screen);
+  return counts ? counts.tasks + counts.subagents : undefined;
+}
+
+/** 从 Antigravity 当前视口底部的原生页脚解析仍在运行的活跃子代理数（不含常驻 daemon task）。
+ *  Antigravity 仅在子代理实际执行中显示 `N subagent(s)`，空闲可复用子代理不计入；
+ *  因此可用于在 `send_message` 复用已有子代理期间保持本轮工作态，且子代理静默结束时自动清零。 */
+export function parseAntigravityFooterSubagents(screen: string): number | undefined {
+  return parseAntigravityFooterCounts(screen)?.subagents;
 }
 
 /** Extract `composer:<Error ID>` iff the live viewport ends in Antigravity's
@@ -366,21 +416,25 @@ function readyComposerRowAbove(plain: string): number | undefined {
   const skipBlankRows = (): void => {
     while (end > 0 && rows[end - 1] === '') end--;
   };
-  const skipSeparators = (): void => {
-    // PTY rawSnapshot's display cleanup replaces box-drawing rows with blanks;
-    // the /^[─━]*$/ form matches those emptied rows too.
-    while (end > 0 && /^[─━]*$/.test(rows[end - 1])) end--;
-  };
   skipBlankRows();
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end])) return undefined;
-  skipSeparators();
-  const composerEnd = end;
-  // A wrapped placeholder ends above the separator; walk back only within
-  // that composer block, without consuming earlier output or a draft prompt.
-  while (end > 0 && !rows[end - 1]!.startsWith('>') && !/^[─━]*$/.test(rows[end - 1]!)) end--;
-  if (end === 0 || !isEmptyComposerRow(rows.slice(--end, composerEnd).join('\n'))) return undefined;
-  skipSeparators();
-  return end - 1;
+  const matchComposerAbove = (cursor: number): number | undefined => {
+    let pos = cursor;
+    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    const composerEnd = pos;
+    // A wrapped placeholder ends above the separator; walk back only within
+    // that composer block, without consuming earlier output or a draft prompt.
+    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !/^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
+    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    return pos - 1;
+  };
+  const direct = matchComposerAbove(end);
+  if (direct !== undefined) return direct;
+  // 存在后台任务/子代理时，Antigravity 在输入框与页脚之间插入 `● ...` 状态条；
+  // 跳过该有界状态条后再校验空输入框，避免人工 Esc 打断、/fork 或额度恢复判定失效。
+  const aboveStrip = skipAntigravityStatusStripBefore(rows, end);
+  return aboveStrip !== undefined ? matchComposerAbove(aboveStrip) : undefined;
 }
 
 /** 正常输入框及快捷键页脚证明旧额度错误已退出；原生错误输入框没有此页脚。

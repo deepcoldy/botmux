@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
-import { isAntigravityInterruptedScreen, parseAntigravityFooterBackgroundTasks } from '../src/adapters/cli/antigravity.js';
+import {
+  isAntigravityIdleComposerScreen,
+  isAntigravityInterruptedScreen,
+  parseAntigravityFooterBackgroundTasks,
+  parseAntigravityFooterCounts,
+  parseAntigravityFooterSubagents,
+} from '../src/adapters/cli/antigravity.js';
 import {
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
@@ -236,8 +242,18 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     h.backend = opts.screen !== undefined ? {} : undefined;
     h.backendScreenEvidenceIsAuthoritativeForMutation = () => opts.screen !== undefined;
     h.captureBackendScreen = () => opts.screen ?? '';
+    h.captureAntigravityFooterScreen = () => h.captureBackendScreen();
+    h.isAntigravityIdleComposerScreen = isAntigravityIdleComposerScreen;
     h.isAntigravityInterruptedScreen = isAntigravityInterruptedScreen;
     h.parseAntigravityFooterBackgroundTasks = parseAntigravityFooterBackgroundTasks;
+    h.parseAntigravityFooterCounts = parseAntigravityFooterCounts;
+    h.parseAntigravityFooterSubagents = parseAntigravityFooterSubagents;
+    h.antigravityFooterBackgroundTasks = 0;
+    h.antigravityFooterSubagents = 0;
+    h.antigravityHeldForFooterSubagents = false;
+    h.busyPatternIdleProbeTimer = null;
+    h.cliName = () => 'Antigravity';
+    h.scheduleBusyPatternIdleProbe = vi.fn();
     h.codexBridgeFallbackActive = () => opts.bridgeActive === true;
     h.codexBridgeRolloutPath = opts.bridgeAttached ? transcriptPath : undefined;
     h.codexBridgeBaselineDone = opts.bridgeAttached === true;
@@ -248,6 +264,7 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     h.hasAntigravityTranscriptPendingTasks = hasAntigravityTranscriptPendingTasks;
     h.join = join;
     h.statSync = statSync;
+    h.observeAntigravityFooterBackgroundTasks = loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h);
     h.resolveLiveAntigravityTranscriptPath = loadWorkerFunction('resolveLiveAntigravityTranscriptPath', h);
     h.hasLiveAntigravityPendingTasks = loadWorkerFunction('hasLiveAntigravityPendingTasks', h);
     return { h, cid, transcriptPath };
@@ -503,5 +520,252 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.isPromptReady).toBe(true);
     expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('keeps authority and working status while a send_message-reused subagent is active in the live footer, then releases once it finishes', () => {
+    const subagentRunningScreen = [
+      '已完成基线核对，等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · Gemini 4 Neon  Auditing ... · 1h47m12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    const subagentIdleScreen = [
+      '已完成最终汇总。',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+      '',
+    ].join('\n');
+    let currentScreen = subagentRunningScreen;
+    const { h } = sendModeHarness({
+      screen: subagentRunningScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审第二阶段方案\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: '"sub-reused-1"', Message: '"请开始审查"' } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Message sent to "sub-reused-1".' },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已交由审查 subagent，等待返回。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'screen_update' }));
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+
+    // Once the reused subagent stops running, the footer drops `1 subagent(s)` and the turn settles cleanly.
+    currentScreen = subagentIdleScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it('does not let a subagent episode poison the standing task baseline when only a pre-existing task(s) remains', () => {
+    const cid = '22222222-2222-2222-2222-222222222222';
+    const daemonOnlyScreen = [
+      '开发服务已在后台启动。',
+      '────────',
+      '>',
+      '────────',
+      '● npm run dev',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    const daemonPlusSubagentScreen = [
+      '等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · 1 subagent(s) · /tasks',
+      '',
+    ].join('\n');
+    let currentScreen = daemonOnlyScreen;
+    const { h } = sendModeHarness({
+      screen: daemonOnlyScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n启动 dev server\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-dev\nTask Description: npm run dev\n` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '开发服务已在后台启动。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+    // Standing daemon task already exists when turn-a starts: baseline records tasks=1, sawIncrease=false.
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 1, sawIncrease: false });
+
+    // Subagent starts alongside the standing daemon task -> holds turn authority without flipping task sawIncrease.
+    currentScreen = daemonPlusSubagentScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // Subagent finishes and only the standing daemon `1 task(s)` remains -> settles cleanly to idle.
+    currentScreen = daemonOnlyScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+  });
+
+  it('fails closed on a transient unreadable footer frame while a subagent is already active and uses a single capture in markPromptReady', () => {
+    const subagentRunningScreen = [
+      '等待审查 subagent 返回。',
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    const subagentIdleScreen = [
+      '已完成最终汇总。',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+      '',
+    ].join('\n');
+    const frames = [
+      subagentRunningScreen,
+      'Allow this command?\n1. Yes\n2. No',
+      subagentIdleScreen,
+    ];
+    let frameIdx = 0;
+    const captureSpy = vi.fn(() => frames[Math.min(frameIdx++, frames.length - 1)]!);
+    const { h } = sendModeHarness({
+      screen: subagentRunningScreen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    h.captureBackendScreen = captureSpy;
+    h.captureAntigravityFooterScreen = captureSpy;
+
+    // 1st ready edge: captures ONCE, observes 1 subagent(s), holds authority and arms held-for-subagents latch.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // 2nd ready edge sees a transient overlay frame (footer unparseable -> undefined):
+    // must fail closed using prevSubagents=1 instead of prematurely releasing authority.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(2);
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // 3rd ready edge sees a real idle footer with 0 subagents: clears hold and releases authority.
+    loadWorkerFunction('markPromptReady', h)();
+    expect(captureSpy).toHaveBeenCalledTimes(3);
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterSubagents).toBe(0);
+    expect(h.antigravityHeldForFooterSubagents).toBe(false);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('refuses to flush an Antigravity provisional final on quiet tick while subagents are active or footer is unreadable non-composer', () => {
+    const makeQuietHarness = (screen: string, prevSubagents = 0) => {
+      const scope: Record<string, any> = {
+        structuredBridgeIs: (id: string) => id === 'antigravity',
+        antigravityPendingRebind: false,
+        antigravityBridgeState: () => ({ provisionalFinal: { uuid: 'u-1', text: '等待审查 subagent' } }),
+        hasAntigravityPendingTasks: () => false,
+        antigravityQuietCandidateKey: 'u-1',
+        antigravityQuietCandidateCompleteOffset: 100,
+        antigravityQuietCandidateFirstSeenAtMs: Date.now() - 1000,
+        antigravityObservedWorkingOwner: undefined,
+        antigravityInterruptedViewport: undefined,
+        antigravityInterruptedFallbackWatchdog: { observe: () => false },
+        codexBridgeQueue: { peek: () => [] },
+        codexBridgeOffset: 100,
+        codexBridgePendingTail: false,
+        backend: {},
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        cliAdapter: {
+          busyPattern: /esc to cancel/i,
+          readyPattern: /\? for shortcuts/i,
+        },
+        idleDetector: undefined,
+        shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+        shouldFireIdleAfterAntigravityQuietFlush: () => false,
+        STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+        captureAntigravityFooterScreen: () => screen,
+        captureBackendScreen: () => screen,
+        busyProbeRegion: (s: string) => s,
+        stripAnsiScreenText: (s: string) => s,
+        isAntigravityInterruptedScreen,
+        parseAntigravityFooterBackgroundTasks,
+        parseAntigravityFooterCounts,
+        parseAntigravityFooterSubagents,
+        isAntigravityIdleComposerScreen,
+        antigravityFooterSubagents: prevSubagents,
+        codexBridgeIngest: vi.fn(),
+        lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+        emitReadyCodexTurns: vi.fn(),
+        log: vi.fn(),
+      };
+      scope.maybeFlushAntigravityTrailingFinalOnQuietTick = loadWorkerFunction('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+      return scope;
+    };
+
+    // Active `1 subagent(s)` footer -> must NOT flush provisional final.
+    const activeFooter = makeQuietHarness([
+      '────────',
+      '>',
+      '────────',
+      '● Agent(research: Reviewer) · 12s',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+    ].join('\n'));
+    activeFooter.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(activeFooter.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Unparseable footer (`? for shortcuts` quoted in body without valid composer/separator) -> must fail closed.
+    const quotedFooter = makeQuietHarness('Here is a footer quote:\n? for shortcuts   auto\n');
+    quotedFooter.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(quotedFooter.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Transient unreadable frame when prevSubagents was 1 -> must fail closed even if idle composer text appears.
+    const transientWithPrev = makeQuietHarness('prose\n? for shortcuts\n', 1);
+    transientWithPrev.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(transientWithPrev.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Genuine idle footer with 0 subagents -> flushes provisional final cleanly.
+    const realIdle = makeQuietHarness([
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh',
+    ].join('\n'));
+    realIdle.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(realIdle.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      flushAntigravityTrailingFinal: true,
+      expectedAntigravityTrailingFinal: { uuid: 'u-1', offset: 100 },
+    }));
   });
 });

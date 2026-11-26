@@ -600,7 +600,7 @@ import {
   type AntigravityAccountStoreOptions,
   type ReconcileAntigravityTokenResult,
 } from './services/antigravity-accounts.js';
-import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
+import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
@@ -11241,7 +11241,9 @@ function hasAntigravityFoldedLiveHoldEvidence(): boolean {
   if (!backend || typeof backendScreenEvidenceIsAuthoritativeForMutation !== 'function'
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
   try {
-    const screen = captureBackendScreen(backend);
+    const screen = typeof captureAntigravityFooterScreen === 'function'
+      ? captureAntigravityFooterScreen(backend)
+      : captureBackendScreen(backend);
     observeAntigravityFooterBackgroundTasks(screen);
     // Background footers can report zero while a newer foreground turn is busy.
     // Overlays/capture failures are inconclusive, never permission to settle.
@@ -11352,6 +11354,9 @@ function tryReconcilePendingAntigravityFoldedTurns(reason: string): boolean {
       && !durableTurnInFlight
     ) {
       if (hasAntigravityFoldedLiveHoldEvidence()) {
+        if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+          antigravityHeldForFooterSubagents = true;
+        }
         armAntigravityFoldedBackgroundHold(pending, promotedTurnId);
         return true;
       }
@@ -13139,7 +13144,7 @@ let daemonCotHoldMayBeActive = false;
 /** Tracks whether underlying background tasks are live for sibling-transcript
  *  stop scanning, independent of display flags cleared by `beginCliWriteCycle`. */
 let backgroundTasksTrackedForSiblings = false;
-/** Antigravity 常规模式原生页脚报告的后台任务/计时器数；与前台 activeTurnAuthority 解耦，
+/** Antigravity 常规模式原生页脚报告的后台任务/子代理总数；与前台 activeTurnAuthority 解耦，
  *  仅经 refreshBackgroundWait 汇入 screen_update.backgroundTasks。 */
 interface AntigravityFooterTurnBaseline {
   cliSpawnGeneration: number;
@@ -13156,6 +13161,23 @@ interface AntigravityFooterTurnBaseline {
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
+/** Antigravity 原生页脚报告的活跃子代理数；配合电平保持标记用于检测活跃子代理静默结束。 */
+let antigravityFooterSubagents = 0;
+/** 本轮因 Antigravity 页脚活跃子代理保持为非就绪/working；在真正回到空闲或会话切换前持续有效，
+ *  防止 `isFlushing`、二次截屏竞态或 settle 中止丢掉单次 `>0 → 0` 边沿。 */
+let antigravityHeldForFooterSubagents = false;
+
+/** 采集保留盒画分隔线（`────`）的 Antigravity 原生页脚视口，消除 tmux/PTY 剥离框线导致的不对称。 */
+function captureAntigravityFooterScreen(be: Pick<SessionBackend, 'captureCurrentScreen' | 'captureViewport'> | null = backend): string {
+  if (be) {
+    const direct = be.captureViewport?.() ?? be.captureCurrentScreen?.();
+    if (direct) return direct;
+  }
+  const formatted = renderer?.rawSnapshot?.({ preserveFormatting: true });
+  if (formatted) return formatted;
+  if (be && typeof captureBackendScreen === 'function') return captureBackendScreen(be);
+  return renderer?.rawSnapshot?.() ?? '';
+}
 
 function baselineAntigravityFooterTasksForActiveTurn(): void {
   if (lastInitConfig?.cliId !== 'antigravity') return;
@@ -13174,12 +13196,27 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     antigravityFooterTurnBaseline = undefined;
     return;
   }
-  let count = antigravityFooterBackgroundTasks;
+  let count = Math.max(0, antigravityFooterBackgroundTasks - (typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0));
+  let totalCount = antigravityFooterBackgroundTasks;
   if (backend && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
     && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try {
-      const parsed = parseAntigravityFooterBackgroundTasks(captureBackendScreen(backend));
-      if (parsed !== undefined) count = parsed;
+      const footerScreen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : captureBackendScreen(backend);
+      if (typeof parseAntigravityFooterCounts === 'function') {
+        const counts = parseAntigravityFooterCounts(footerScreen);
+        if (counts) {
+          count = counts.tasks;
+          totalCount = counts.tasks + counts.subagents;
+        }
+      } else {
+        const parsed = parseAntigravityFooterBackgroundTasks(footerScreen);
+        if (parsed !== undefined) {
+          count = parsed;
+          totalCount = parsed;
+        }
+      }
     } catch { /* Use the latest display count when a one-shot capture fails. */ }
   }
   let transcriptPath: string | undefined;
@@ -13196,7 +13233,7 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       transcriptIno = stat?.ino;
     }
   } catch { /* Discovery may lag the write; absence of an anchor stays conservative. */ }
-  antigravityFooterBackgroundTasks = count;
+  antigravityFooterBackgroundTasks = totalCount;
   antigravityFooterTurnBaseline = {
     cliSpawnGeneration,
     turnId: active.turnId,
@@ -13242,11 +13279,46 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
   if (lastInitConfig?.cliId !== 'antigravity' || !screen) return;
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
-  const parsed = parseAntigravityFooterBackgroundTasks(screen);
-  if (parsed === undefined) return;
-  noteAntigravityFooterTaskObservation(parsed);
-  antigravityFooterBackgroundTasks = parsed;
-  const hold = parsed === 0 ? antigravityFoldedBackgroundHold : undefined;
+  let tasksOnly: number | undefined;
+  let tasksAndSubagents: number | undefined;
+  let parsedSubagents: number | undefined;
+  if (typeof parseAntigravityFooterCounts === 'function') {
+    const counts = parseAntigravityFooterCounts(screen);
+    if (!counts) return;
+    tasksOnly = counts.tasks;
+    tasksAndSubagents = counts.tasks + counts.subagents;
+    parsedSubagents = counts.subagents;
+  } else {
+    tasksAndSubagents = parseAntigravityFooterBackgroundTasks(screen);
+    if (tasksAndSubagents === undefined) return;
+    if (typeof parseAntigravityFooterSubagents === 'function') {
+      parsedSubagents = parseAntigravityFooterSubagents(screen);
+    }
+    tasksOnly = Math.max(0, tasksAndSubagents - (parsedSubagents ?? 0));
+  }
+  if (typeof noteAntigravityFooterTaskObservation === 'function') {
+    noteAntigravityFooterTaskObservation(tasksOnly);
+  }
+  antigravityFooterBackgroundTasks = tasksAndSubagents;
+  let subagentCleared = false;
+  if (parsedSubagents !== undefined) {
+    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    antigravityFooterSubagents = parsedSubagents;
+    subagentCleared = prevSubagents > 0 && parsedSubagents === 0;
+    const heldForSubagents = typeof antigravityHeldForFooterSubagents === 'boolean' && antigravityHeldForFooterSubagents;
+    const turnTracked = (typeof activeTurnAuthority !== 'undefined' && activeTurnAuthority?.snapshot()?.started === true)
+      || (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive());
+    const probeIdleArmed = typeof busyPatternIdleProbeTimer !== 'undefined' && busyPatternIdleProbeTimer !== null;
+    if ((prevSubagents > 0 || heldForSubagents) && parsedSubagents === 0
+      && !isPromptReady && !isFlushing && backend && turnTracked && !probeIdleArmed
+      && typeof scheduleBusyPatternIdleProbe === 'function') {
+      scheduleBusyPatternIdleProbe(`${cliName()} subagent-idle`);
+    }
+  }
+  const hold = (tasksAndSubagents === 0 || subagentCleared)
+    && typeof antigravityFoldedBackgroundHold !== 'undefined'
+    ? antigravityFoldedBackgroundHold
+    : undefined;
   if (!hold || hold.clearTimer) return;
   // A footer clear need not write either transcript. Re-drive outside the
   // sampler stack; all normal generation/turn fences run when the timer fires.
@@ -19872,11 +19944,12 @@ function reanchorAntigravityTurnBaseline(
   }
 }
 
-/** Whether the live Antigravity turn still has background work. A fresh
- *  native footer can show running commands missing from the transcript.
- *  Never hold an explicitly interrupted turn or use the footer to hold a
- *  cold/resumed idle startup with no started turn. */
-function hasLiveAntigravityPendingTasks(): boolean {
+/** Whether the live Antigravity turn has pending background command task(s) or
+ *  subagent(s). A fresh native footer can show running commands or active
+ *  subagents (including `send_message`-reused subagents) missing from the
+ *  transcript. Never holds an explicitly interrupted turn or a cold/resumed
+ *  idle startup with no started turn. */
+function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
   if (!structuredBridgeIs('antigravity') || cliAdapter?.runnerFramedInput) return false;
   const activeTurnStarted = activeTurnAuthority.snapshot()?.started === true;
   // In ordinary send mode disk pending state is meaningful only while this
@@ -19884,19 +19957,55 @@ function hasLiveAntigravityPendingTasks(): boolean {
   // later idle edge back to working after the first ready exemption has passed.
   if (!activeTurnStarted && !codexBridgeFallbackActive()) return false;
   if (awaitingFirstPrompt && !activeTurnStarted) return false;
-  if (backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
+  let screen: string | undefined = preCapturedScreen;
+  const activeBackend = backend;
+  const authoritativeScreen = !!activeBackend && backendScreenEvidenceIsAuthoritativeForMutation();
+  if (screen === undefined && authoritativeScreen && activeBackend) {
     try {
-      const screen = captureBackendScreen(backend);
-      if (screen && isAntigravityInterruptedScreen(screen)) return false;
-      // The cached footer count is for display and survives unparseable
-      // frames. Only the current viewport may veto this ready edge.
-      const footerTasks = parseAntigravityFooterBackgroundTasks(screen);
-      if (footerTasks !== undefined) {
-        noteAntigravityFooterTaskObservation(footerTasks);
-        antigravityFooterBackgroundTasks = footerTasks;
-      }
-      if (activeTurnStarted && (footerTasks ?? 0) > 0 && antigravityFooterTaskEvidenceForActiveTurn()) return true;
+      screen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(activeBackend)
+        : captureBackendScreen(activeBackend);
     } catch { /* Missing viewport is not interruption evidence. */ }
+  }
+  if (screen && isAntigravityInterruptedScreen(screen)) return false;
+  if (authoritativeScreen) {
+    let footerTasksOnly: number | undefined;
+    let footerTotal: number | undefined;
+    let parsedSubagents: number | undefined;
+    if (screen) {
+      if (typeof parseAntigravityFooterCounts === 'function') {
+        const counts = parseAntigravityFooterCounts(screen);
+        if (counts) {
+          footerTasksOnly = counts.tasks;
+          footerTotal = counts.tasks + counts.subagents;
+          parsedSubagents = counts.subagents;
+        }
+      } else {
+        footerTotal = parseAntigravityFooterBackgroundTasks(screen);
+        if (typeof parseAntigravityFooterSubagents === 'function') {
+          parsedSubagents = parseAntigravityFooterSubagents(screen);
+        }
+        if (footerTotal !== undefined) {
+          footerTasksOnly = Math.max(0, footerTotal - (parsedSubagents ?? 0));
+        }
+      }
+    }
+    if (footerTotal !== undefined) {
+      if (footerTasksOnly !== undefined && typeof noteAntigravityFooterTaskObservation === 'function') {
+        noteAntigravityFooterTaskObservation(footerTasksOnly);
+      }
+      antigravityFooterBackgroundTasks = footerTotal;
+    }
+    // Active subagents only appear while running (unlike standing daemon tasks),
+    // and fail closed across transient unreadable frames when already observed.
+    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    if (activeTurnStarted && (parsedSubagents ?? prevSubagents) > 0) return true;
+    // The cached task count is for display and survives unparseable frames.
+    // Only the current viewport's task count may veto this ready edge.
+    if (activeTurnStarted && (footerTasksOnly ?? 0) > 0
+      && (typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function' || antigravityFooterTaskEvidenceForActiveTurn())) {
+      return true;
+    }
   }
   if (codexBridgeFallbackActive()) {
     codexBridgeDrainAndMaybeEmit({ signalIdle: false });
@@ -22342,8 +22451,11 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   let screen: string | undefined;
   if ((candidate || owner) && backend && backendScreenEvidenceIsAuthoritativeForMutation()
     && cliAdapter?.busyPattern && cliAdapter.readyPattern) {
-    try { screen = captureBackendScreen(backend); }
-    catch (err: any) { log(`Antigravity quiet-final viewport capture failed: ${err.message}`); }
+    try {
+      screen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : captureBackendScreen(backend);
+    } catch (err: any) { log(`Antigravity quiet-final viewport capture failed: ${err.message}`); }
   }
   const busy = !!screen && cliAdapter?.busyPattern?.test(busyProbeRegion(screen));
   if (busy && owner) noteAntigravityWorkingOwner();
@@ -22416,18 +22528,43 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateFirstSeenAtMs = now;
     return;
   }
+  const footerCounts = screen && typeof parseAntigravityFooterCounts === 'function'
+    ? parseAntigravityFooterCounts(screen)
+    : undefined;
+  const footerTotal = footerCounts
+    ? footerCounts.tasks + footerCounts.subagents
+    : (screen ? parseAntigravityFooterBackgroundTasks(screen) : undefined);
+  const parsedSubagents = footerCounts
+    ? footerCounts.subagents
+    : (screen && typeof parseAntigravityFooterSubagents === 'function' ? parseAntigravityFooterSubagents(screen) : undefined);
+  const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+  const blockedBySubagentOrUnreadableFooter = !!screen && (
+    (parsedSubagents ?? prevSubagents) > 0
+    || (parsedSubagents === undefined
+      && typeof isAntigravityIdleComposerScreen === 'function'
+      && !isAntigravityIdleComposerScreen(screen))
+  );
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))
-    || (parseAntigravityFooterBackgroundTasks(screen) ?? 0) > 0) return;
-  if (shouldDeferAntigravityQuietFinalForProgramStatus({
-    blocked: !!idleDetector?.programStatusBlock(),
-    heldWorking: idleDetector?.programStatusHeldWorking() === true,
-    programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
-    candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
-      ? now - antigravityQuietCandidateFirstSeenAtMs
-      : 0,
-    staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
-  })) {
+    || (footerTotal ?? 0) > 0
+    || blockedBySubagentOrUnreadableFooter) {
+    if (blockedBySubagentOrUnreadableFooter) {
+      antigravityQuietCandidateKey = undefined;
+      antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
+    return;
+  }
+  if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
+    && shouldDeferAntigravityQuietFinalForProgramStatus({
+      blocked: !!idleDetector?.programStatusBlock(),
+      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
+      candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
+        ? now - antigravityQuietCandidateFirstSeenAtMs
+        : 0,
+      staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
+    })) {
     return;
   }
   antigravityQuietCandidateKey = undefined;
@@ -31399,13 +31536,23 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     && !lastInitConfig?.adoptMode && typeof bridgeIngest === 'function') {
     try { bridgeIngest(); } catch { /* best-effort */ }
   }
-  // Check Antigravity's transcript before evaluating readyContinuesTurn so a
-  // running background command or subagent is reflected before this ready edge
-  // can revoke turn authority — in both zero-prompt/adopt mode (via bridge
-  // drain) and ordinary `replyDelivery: 'send'` mode (via direct tail scan).
+  // Check Antigravity's transcript and live footer once before evaluating
+  // readyContinuesTurn so a running background command or subagent is reflected
+  // consistently before this ready edge can revoke turn authority (no TOCTOU
+  // between the hold decision and footer count observation).
+  let antigravityReadyFooterScreen: string | undefined;
+  if (lastInitConfig?.cliId === 'antigravity' && backend
+    && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
+    && backendScreenEvidenceIsAuthoritativeForMutation()) {
+    try {
+      antigravityReadyFooterScreen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : (typeof captureBackendScreen === 'function' ? captureBackendScreen(backend) : undefined);
+    } catch { /* fall back to renderer snapshot */ }
+  }
   let antigravityPendingTasks = false;
   if (typeof hasLiveAntigravityPendingTasks === 'function') {
-    antigravityPendingTasks = hasLiveAntigravityPendingTasks();
+    antigravityPendingTasks = hasLiveAntigravityPendingTasks(antigravityReadyFooterScreen);
   } else if (typeof structuredBridgeIs === 'function' && structuredBridgeIs('antigravity')) {
     if (typeof codexBridgeDrainAndMaybeEmit === 'function') {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
@@ -31571,7 +31718,9 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // 「工作中→等待输入→工作中」 flicker on the open card). The busy arm below owns the
   // correct 'working' publish for these paths, so this idle must not escape first.
   if (typeof observeAntigravityFooterBackgroundTasks === 'function') {
-    observeAntigravityFooterBackgroundTasks(renderer?.rawSnapshot() || lastAnalyzerSnapshot);
+    observeAntigravityFooterBackgroundTasks(
+      antigravityReadyFooterScreen || renderer?.rawSnapshot?.({ preserveFormatting: true }) || renderer?.rawSnapshot?.() || lastAnalyzerSnapshot,
+    );
   }
   refreshBackgroundWait();
   if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
@@ -31630,21 +31779,28 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       // re-wakes the turn. Stay non-ready + re-arm the detector (mirrors the
       // spawn-argv branch above) so the genuine end-of-turn idle after the
       // background work settles is still a real, re-fireable edge.
+      if (antigravityPendingTasks && typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+        antigravityHeldForFooterSubagents = true;
+      }
       revokePromptReadiness();
       idleDetector?.reset();
       publishScreenStatus('working');
       log(backgroundTaskTracker.pendingTurnAgents() > 0
         ? `Idle prompt while ${backgroundTaskTracker.pendingTurnAgents()} background agent(s) pending — reporting working until their completion notification arrives`
         : 'Idle prompt while Antigravity background task(s)/subagent(s) pending — reporting working until completion notification arrives');
-    } else if (!advancedQueuedTurn) {
-      // A promoted folded successor owns the next working episode; never attach
-      // the predecessor's idle completion frame to its new turn identity.
-      publishScreenStatus('idle');
+    } else {
+      antigravityHeldForFooterSubagents = false;
+      if (!advancedQueuedTurn) {
+        // A promoted folded successor owns the next working episode; never attach
+        // the predecessor's idle completion frame to its new turn identity.
+        publishScreenStatus('idle');
+      }
     }
   } else if (hasPendingWork) {
     // Queued path will flip busy via flushPending; drop argv seed flags.
     spawnArgvInitialPromptBusy = false;
     spawnArgvNeedsWorkingSeed = false;
+    antigravityHeldForFooterSubagents = false;
   }
   // barrier 注入必须先于本次 pending 用户消息落地（现存发送方均 barrier=false，
   // 该分支目前不触发；机制保留见 pendingInjections 声明处注释）。跳过本次
@@ -31668,7 +31824,9 @@ function persistCliSessionId(cliSessionId: string): void {
   inputDeliveryObservedCliSessionId = cliSessionId;
   if (lastInitConfig?.cliId === 'antigravity' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
     antigravityFooterBackgroundTasks = 0;
-  antigravityFooterTurnBaseline = undefined;
+    antigravityFooterTurnBaseline = undefined;
+    antigravityFooterSubagents = 0;
+    antigravityHeldForFooterSubagents = false;
     refreshBackgroundWait();
   }
   const published = publishCliSessionIdToDaemon({
@@ -35957,6 +36115,7 @@ function startScreenUpdates(): void {
         let changed = false;
         let refreshed = false;
         let nativeScreen: string | undefined;
+        let footerScreen: string | undefined;
         let commitCapture: (() => void) | undefined;
         const observedAtMs = Date.now();
 
@@ -36019,12 +36178,14 @@ function startScreenUpdates(): void {
               }
             }
             nativeScreen = analyzerSnapshot;
+            footerScreen = pipeText.ansi;
           } else if (renderer) {
             const currentRenderer = renderer;
             const snap = currentRenderer.snapshot();
             content = snap.content;
             changed = snap.changed;
             nativeScreen = currentRenderer.rawSnapshot();
+            footerScreen = currentRenderer.rawSnapshot({ preserveFormatting: true });
             if (suggestionReader) {
               const cells = currentRenderer.viewportCells();
               observeSuggestion = () => promptSuggestions.observe(suggestionReader(cells), screenTurn);
@@ -36044,7 +36205,7 @@ function startScreenUpdates(): void {
           };
         }
 
-        return { content, changed, refreshed, nativeScreen, observedAtMs, commitCapture };
+        return { content, changed, refreshed, nativeScreen, footerScreen, observedAtMs, commitCapture };
       }, projectedRuntimeScreenStatus).finally(() => {
         if (captureAttempt && generalCaptureAttempt === captureAttempt) generalCaptureAttempt = undefined;
       });
@@ -36067,13 +36228,25 @@ function startScreenUpdates(): void {
 
       if (backend === capacityBackend && cliSpawnGeneration === capacityGeneration) {
         observeTraexAutoModelCapacity(lastAnalyzerSnapshot || renderer?.rawSnapshot() || snapshot.content);
-        if (snapshot.refreshed && snapshot.nativeScreen) {
+        if (snapshot.refreshed && (snapshot.footerScreen || snapshot.nativeScreen)) {
           if (typeof observeAntigravityFooterBackgroundTasks === 'function') {
-            observeAntigravityFooterBackgroundTasks(snapshot.nativeScreen);
+            observeAntigravityFooterBackgroundTasks(snapshot.footerScreen ?? snapshot.nativeScreen);
           }
-          if (status === 'idle') {
+          if (status === 'idle' && snapshot.nativeScreen) {
             publishNativeReasoningFooter(snapshot.nativeScreen, snapshot.observedAtMs);
           }
+        } else if (
+          lastInitConfig?.cliId === 'antigravity'
+          && antigravityHeldForFooterSubagents
+          && antigravityFooterSubagents === 0
+          && !isPromptReady
+          && !isFlushing
+          && !busyPatternIdleProbeTimer
+          && backendScreenEvidenceIsAuthoritativeForMutation()
+          && ((activeTurnAuthority.snapshot()?.started === true) || codexBridgeFallbackActive())
+          && typeof scheduleBusyPatternIdleProbe === 'function'
+        ) {
+          scheduleBusyPatternIdleProbe(`${cliName()} subagent-idle`);
         }
       }
       // Kimi paints its cache-expiry menu once and then sits still: the
@@ -36210,6 +36383,8 @@ function stopScreenUpdates(): void {
   lastAnalyzerSnapshot = '';
   antigravityFooterBackgroundTasks = 0;
   antigravityFooterTurnBaseline = undefined;
+  antigravityFooterSubagents = 0;
+  antigravityHeldForFooterSubagents = false;
   cancelAntigravityFoldedReconcilePending();
 }
 
@@ -37579,6 +37754,8 @@ async function spawnCliBody(
   backgroundTasksTrackedForSiblings = false;
   antigravityFooterBackgroundTasks = 0;
   antigravityFooterTurnBaseline = undefined;
+  antigravityFooterSubagents = 0;
+  antigravityHeldForFooterSubagents = false;
   bridgeQueue?.resetBackgroundTasks?.();
   const isolationRuntimeDataDir = process.env.SESSION_DATA_DIR
     ?? join(homedir(), '.botmux', 'data');
