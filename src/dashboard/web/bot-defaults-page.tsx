@@ -1709,6 +1709,7 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -2713,6 +2714,57 @@ export function LongTaskReminderSection(props: { bot: BotDefaultsRow; patchBot: 
       <div className="actions">
         <button type="button" className="primary" data-action="save-long-task-reminder" disabled={busy} onClick={() => void save()}>{tr('botDefaults.longTaskReminderSave')}</button>
         <StatusSpan status={status} attr={{ 'data-long-task-reminder-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/** Explicit opt-in attribution card. Command paths never enter group config. */
+export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+  const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
+  const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
+  const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+    setEnabled(next.enabled === true);
+    setOptionsCommand(next.optionsCommand);
+    setSubmitCommand(next.submitCommand);
+    setTimeoutMs(String(next.timeoutMs ?? 5000));
+  }, [props.bot.larkAppId, props.bot.sessionTag]);
+
+  async function save(): Promise<void> {
+    const timeout = Number(timeoutMs);
+    if ((enabled && (!optionsCommand.trim() || !submitCommand.trim()))
+      || !Number.isInteger(timeout) || timeout <= 0 || timeout > 60000) {
+      setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
+      return;
+    }
+    const payload = { enabled, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => props.patchBot(props.bot.larkAppId, { sessionTag: body.sessionTag ?? payload }),
+    });
+  }
+
+  return (
+    <section className="bd-section bd-session-tag">
+      <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sessionTagHelp')}>{tr('botDefaults.sessionTagTitle')}</FieldTitle></h3>
+      <ToggleRow checked={enabled} disabled={busy} dataAction="toggle-session-tag" title={tr('botDefaults.sessionTagEnabled')} help={tr('botDefaults.sessionTagHelp')} onChange={setEnabled} />
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
+        <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
       </div>
     </section>
   );

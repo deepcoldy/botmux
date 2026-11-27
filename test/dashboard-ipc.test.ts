@@ -6004,6 +6004,68 @@ describe('GET /api/sessions', () => {
   });
 });
 
+describe('GET /api/session-tag', () => {
+  it('returns an owned read-only snapshot to trusted host IPC without leaking nonce', async () => {
+    const appId = 'cli_session_tag_ipc';
+    sessionStore.init(appId);
+    setLarkAppId(appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const session = sessionStore.createSession('oc_tag_ipc', 'om_tag_ipc', 'Tag IPC');
+    session.larkAppId = appId;
+    sessionStore.updateSession(session);
+    sessionStore.updateSessionTag(session.sessionId, () => ({
+      nonce: 'never-expose-me', messageId: 'om_card',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: ['proj-a'], toggles: { security: true } },
+      seq: 2, submittedSeq: 2, sentAt: '2026-11-28T00:00:00.000Z',
+    }));
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const path = '/api/session-tag';
+    const response = await requestJson(handle.port, `${path}?sessionId=${encodeURIComponent(session.sessionId)}`, {
+      headers: trustedHostHeaders('GET', path, handle.port),
+    });
+    expect(response.status).toBe(200);
+    expect(response.json).toEqual({ ok: true, sessionId: session.sessionId, sessionTag: {
+      selection: { path: ['proj-a'], toggles: { security: true } },
+      seq: 2, submittedSeq: 2, sync: 'ok', cardExpired: false,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    } });
+    expect(response.bodyText).not.toContain('never-expose-me');
+    expect(response.bodyText).not.toContain('om_card');
+    sessionStore.init('test-app');
+  });
+
+  it('uses session-scoped auth for untrusted callers and rejects a missing claim', async () => {
+    const session = {
+      sessionId: 'sid_tag_claim', larkAppId: 'cli_tag_claim', chatId: 'oc_tag', rootMessageId: 'om_tag',
+      status: 'active', sessionTag: {
+        nonce: 'private-nonce', messageId: 'om_private', options: { options: [], toggles: [] },
+        selection: { path: ['proj-b'], toggles: {} }, seq: 1, submittedSeq: 0,
+        sentAt: '2026-11-28T00:00:00.000Z',
+      },
+    };
+    const ds = { session, managedTurnOrigin: { capability: 'current-capability', turnId: 'om_turn', dispatchAttempt: 2 } } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    setLarkAppId('cli_tag_claim');
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const url = `/api/session-tag?sessionId=${session.sessionId}`;
+      const denied = await requestJson(handle.port, url);
+      expect(denied.status).toBe(403);
+      expect(denied.bodyText).not.toContain('proj-b');
+      const allowed = await requestJson(handle.port, url, { headers: {
+        'x-botmux-origin-capability': 'current-capability',
+        'x-botmux-origin-turn-id': 'om_turn',
+        'x-botmux-origin-attempt': '2',
+      } });
+      expect(allowed.status).toBe(200);
+      expect(allowed.json.sessionTag.selection.path).toEqual(['proj-b']);
+      expect(allowed.bodyText).not.toContain('private-nonce');
+    } finally { findSpy.mockRestore(); }
+  });
+});
+
 describe('GET /api/sessions/:sessionId', () => {
   it('returns 404 for unknown sessionId', async () => {
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });

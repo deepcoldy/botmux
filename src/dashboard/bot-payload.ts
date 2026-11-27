@@ -13,6 +13,7 @@ import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-ru
 import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
 import { normalizeLongTaskReminderConfig } from '../services/long-task-reminder-policy.js';
+import { normalizeSessionTagConfig } from '../services/session-tag-config.js';
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -358,6 +359,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.sessionOwnerReminder
       : null,
     longTaskReminder: normalizeLongTaskReminderConfig(j?.longTaskReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
     defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
@@ -405,6 +407,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   archiveCodex: boolean | undefined;
   taskRouting: unknown;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
+  sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
 } {
   return {
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
@@ -433,6 +436,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     taskRouting: rawEntry?.taskRouting,
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
   };
 }
 

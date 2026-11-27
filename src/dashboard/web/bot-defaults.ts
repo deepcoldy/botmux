@@ -319,6 +319,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'owner-reminder', tab: 'advanced', titleKey: 'botDefaults.ownerReminderTitle', fieldKeys: ['botDefaults.ownerReminderEnabled', 'botDefaults.ownerReminderText', 'botDefaults.ownerReminderInterval', 'botDefaults.ownerReminderQuietHours', 'botDefaults.ownerReminderQuietHoursStart', 'botDefaults.ownerReminderQuietHoursEnd'] },
   { id: 'long-task-reminder', tab: 'cards', titleKey: 'botDefaults.longTaskReminderTitle', fieldKeys: ['botDefaults.longTaskReminderEnabled', 'botDefaults.longTaskReminderThreshold', 'botDefaults.longTaskReminderInterval'] },
+  { id: 'session-tag', tab: 'cards', titleKey: 'botDefaults.sessionTagTitle', fieldKeys: ['botDefaults.sessionTagEnabled', 'botDefaults.sessionTagOptionsCommand', 'botDefaults.sessionTagSubmitCommand', 'botDefaults.sessionTagTimeout'] },
 
   // 企业微信专属格子（只在企业微信配置页出现），名字与飞书对应的那一格一致：会话页「/summary 总结范围」、
   // 安全页「授权与额度」、高级页「额度耗尽交接」，另有卡片页的可操作终端开关（飞书把它放在共用的「卡片」格里，
@@ -747,6 +748,8 @@ export type BotDefaultsRow = {
   dormantSessionCount?: number;
   /** Per-bot native execution reminder preferences; absent means opt-in defaults. */
   longTaskReminder?: import('../../services/long-task-reminder-policy.js').LongTaskReminderConfig | null;
+  /** Explicit opt-in attribution card and Dashboard-managed command drafts. */
+  sessionTag?: import('../../services/session-tag-config.js').SessionTagConfig | null;
   sessionOwnerReminder?: import('../../core/session-owner-reminder.js').SessionOwnerReminderConfig | null;
   startupCommands?: string;
   customPassthroughCommands?: string;
@@ -901,6 +904,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],
+    ['session-tag', bot.sessionTag?.enabled || text(bot.sessionTag?.optionsCommand)
+      || text(bot.sessionTag?.submitCommand) || bot.sessionTag?.timeoutMs != null],
     ['feedback', fields(bot.feedback)],
     ['oncall', fields(bot.oncallGroup)],
     ['reply-style', fields(bot.replyStyle)],
