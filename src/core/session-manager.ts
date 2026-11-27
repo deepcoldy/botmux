@@ -149,6 +149,10 @@ import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-host
 import { initialLinkRefSources } from './link-ref-turn.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
+import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
+import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
+import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
+import { readTopicSessions } from '../services/topic-search/sources.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
 import { hasInstalledPromptHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
@@ -1268,6 +1272,7 @@ function buildCodexAppTurnInput(opts: {
   chatContextPolicyBlock?: string;
   chatContextBlock?: string;
   groupHistoryBlock?: string;
+  relatedTopicsBlock?: string;
   applicationContextBlock?: string;
   messageContextBlock?: string;
   bufferedFollowUpsBlock?: string;
@@ -1286,6 +1291,7 @@ function buildCodexAppTurnInput(opts: {
   addCodexAppContext(additionalContext, 'botmux_chat_context_policy', opts.chatContextPolicyBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_chat_context', opts.chatContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_group_history', opts.groupHistoryBlock ?? '', 'untrusted');
+  addCodexAppContext(additionalContext, 'botmux_related_topics', opts.relatedTopicsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
@@ -1444,6 +1450,57 @@ function inputPromptInjection(sessionId: string, larkAppId?: string, cliId?: str
   return zeroPromptInjectionForBot(larkAppId, cliId) ? 'none' : 'default';
 }
 
+function relatedTopicsForInput(sessionId: string): string | undefined {
+  try {
+    const registry = getActiveSessionsRegistry();
+    const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
+    if (!ds) return undefined;
+    const botConfig = getBot(ds.larkAppId).config;
+    const enabled = botConfig.sessionTag?.enabled === true && botConfig.sessionTag.relatedTopicsHint === true;
+    const promptInjection = sessionPromptInjection(ds);
+    const tag = normalizeTopicTagPath(ds.session.sessionTag?.selection?.path);
+    const seq = ds.session.sessionTag?.seq ?? 0;
+    if (!enabled || promptInjection === 'none' || ds.session.vcMeetingReceiver
+      || !tag || seq <= 0 || seq <= (ds.lastInjectedRelatedTopicsTagSeq ?? 0)) return undefined;
+    const dataDir = config.session.dataDir;
+    const snapshot = readTopicSessions(dataDir);
+    if (snapshot.unreadableAppIds.includes(ds.larkAppId)) return undefined;
+    const liveSessions = registry
+      ? [...registry.values()].map(candidate => candidate.session)
+        .filter(session => !session.larkAppId || !snapshot.unreadableAppIds.includes(session.larkAppId))
+      : [];
+    const merged = new Map(snapshot.sessions.map(session => [session.sessionId, session]));
+    for (const session of liveSessions) merged.set(session.sessionId, session);
+    let visible = [...merged.values()];
+    visible = visible.filter(session => !session.assistantOwnerOpenId
+      || session.assistantOwnerOpenId === ds.session.assistantOwnerOpenId);
+    if (botConfig.assistantMode === true) {
+      if (!ds.session.assistantOwnerOpenId) return undefined;
+      visible = visible.filter(session => session.assistantOwnerOpenId === ds.session.assistantOwnerOpenId);
+    }
+    const visibleSessionIds = new Set(visible.map(session => session.sessionId));
+    return relatedTopicsHintForSession(ds, {
+      enabled: true,
+      promptInjection,
+      anchor: sessionAnchorId(ds),
+      visibleSessionIds,
+      liveSessions,
+      assistantMode: botConfig.assistantMode === true,
+      assistantOwnerOpenId: ds.session.assistantOwnerOpenId,
+      list: input => listRelatedTopicsByTag(dataDir, {
+        tag: input.tag, excludeAnchor: input.excludeAnchor, limit: 5,
+      }, undefined, {
+        visibleSessionIds: input.visibleSessionIds,
+        liveSessions: input.liveSessions,
+        assistantMode: input.assistantMode,
+        assistantOwnerOpenId: input.assistantOwnerOpenId,
+      }),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 /** Only an already-authorized, message-bound group activation may add history. */
 function backgroundForInput(sessionId: string, cliId: string | undefined, opts?: {
   larkAppId?: string; chatId?: string; turnId?: string; promptInjection?: PromptInjection;
@@ -1480,6 +1537,7 @@ type NewTopicOpts = {
   larkAppId?: string;
   chatId?: string;
   whiteboardId?: string;
+  relatedTopics?: string;
   substituteTrigger?: SubstituteTrigger;
   chatContext?: ChatContext;
   groupJoinContext?: GroupJoinContext;
@@ -1509,7 +1567,7 @@ type NewTopicOpts = {
 
 type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role'
   | 'summaryMemory' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
-  | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
+  | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
 function buildCompactTraexRoutingHints(
@@ -1815,6 +1873,7 @@ function buildNewTopicBlocks(
   if (chatContextPolicyBlock) blocks.push({ key: 'chatContextPolicy', text: chatContextPolicyBlock });
   if (chatContextBlock) blocks.push({ key: 'chatContext', text: chatContextBlock });
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
+  if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
 
   blocks.push({ key: 'userMessage', text: userBlock });
 
@@ -1888,6 +1947,7 @@ export function buildNewTopicCliInput(
     larkAppId?: string;
     chatId?: string;
     whiteboardId?: string;
+    relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
     acceptedInput?: AcceptedCommandInput;
     codexAppText?: string;
@@ -1923,6 +1983,7 @@ export function buildNewTopicCliInput(
 ): CliTurnPayload {
   opts = {
     ...opts,
+    relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
   };
@@ -1960,15 +2021,12 @@ export function buildNewTopicCliInput(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
-    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['whiteboard', 'sender', 'mentions', 'availableBots']);
+    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['whiteboard', 'sender', 'mentions', 'availableBots', 'relatedTopics']);
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = blocks
-      .filter((b) => ENVELOPE_KEYS.has(b.key))
-      .map((b) => b.text)
-      .join('\n\n');
+    const hookEnvelope = buildHookEnvelope(blocks, ENVELOPE_KEYS);
     if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
@@ -2040,6 +2098,7 @@ export function buildNewTopicCliInput(
       chatContextPolicyBlock,
       chatContextBlock,
       groupHistoryBlock: opts?.sharedGroupContext,
+      relatedTopicsBlock: opts?.promptInjection === 'none' ? undefined : opts?.relatedTopics,
       applicationContextBlock: opts?.codexAppApplicationContext,
       messageContextBlock: opts?.codexAppMessageContext,
       bufferedFollowUpsBlock: opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
@@ -2053,7 +2112,7 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'whiteboard' | 'groupHistory' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'whiteboard' | 'groupHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
 
 /**
  * 按既有顺序构造 follow-up 的各个块。inline 模式直接 join；hook 模式
@@ -2074,6 +2133,7 @@ type FollowUpOpts = {
   larkAppId?: string;
   chatId?: string;
   whiteboardId?: string;
+  relatedTopics?: string;
   substituteTrigger?: SubstituteTrigger;
   acceptedInput?: AcceptedCommandInput;
   codexAppText?: string;
@@ -2230,6 +2290,7 @@ function buildFollowUpBlocks(
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
 
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
+  if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
   // In transcript mode the daemon automatically routes the final reply back to
   // the session chat, so same-chat `<message_location>` is redundant noise.
   // Cross-chat followed replies (`crossChatOrigin`) carry `<cross_chat_reply_hint>`
@@ -2322,6 +2383,16 @@ function buildServiceUserPrompt(content: string, formattingGuidance?: string): s
  * 工具调用读取，行为分叉）；8k 留余量。超限的轮次回退 inline 模式。
  */
 const HOOK_ENVELOPE_MAX_CHARS = 8000;
+
+function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
+  const selected = blocks.filter(block => keys.has(block.key));
+  const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
+  const related = selected.find(block => block.key === 'relatedTopics')?.text;
+  if (!related) return core;
+  const available = HOOK_ENVELOPE_MAX_CHARS - core.length - (core ? 2 : 0);
+  const fitted = fitRelatedTopicsHintToBudget(related, available);
+  return fitted ? [core, fitted].filter(Boolean).join('\n\n') : core;
+}
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
  *  hook can run (an allowlist). */
@@ -2736,7 +2807,9 @@ function buildFollowUpCliInputUnmarked(
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  opts = { ...opts, promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
+  opts = { ...opts,
+    relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
+    promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
   const background = backgroundForInput(sessionId, opts.cliId, opts);
   if (background) opts = {
     ...opts, sharedGroupContext: background.body,
@@ -2763,15 +2836,12 @@ function buildFollowUpCliInputUnmarked(
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。
-    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation']);
+    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation', 'relatedTopics']);
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = blocks
-      .filter((b) => ENVELOPE_KEYS.has(b.key))
-      .map((b) => b.text)
-      .join('\n\n');
+    const hookEnvelope = buildHookEnvelope(blocks, ENVELOPE_KEYS);
     if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
@@ -2834,6 +2904,7 @@ function buildFollowUpCliInputUnmarked(
       applicationContextBlock: opts.codexAppApplicationContext,
       messageContextBlock: opts.codexAppMessageContext,
       groupHistoryBlock: opts.sharedGroupContext,
+      relatedTopicsBlock: opts.promptInjection === 'none' ? undefined : opts.relatedTopics,
       attachments: opts.attachments,
     }),
   }, content, opts);

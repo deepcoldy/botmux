@@ -26,6 +26,11 @@ export async function updateSessionTagConfig(
   let bot: ReturnType<typeof getBot>;
   try { bot = getBot(larkAppId); }
   catch { return { ok: false, reason: 'bot_not_registered' }; }
+  const omittedRelatedTopicsHint = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    && !Object.prototype.hasOwnProperty.call(raw, 'relatedTopicsHint');
+  if (omittedRelatedTopicsHint && bot.config.sessionTag?.relatedTopicsHint !== undefined) {
+    normalized.relatedTopicsHint = bot.config.sessionTag.relatedTopicsHint;
+  }
 
   const result = await rmwBotEntry(larkAppId, entry => {
     entry.sessionTag = normalized;

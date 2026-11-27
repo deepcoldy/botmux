@@ -16,6 +16,8 @@ export interface SessionTagConfig {
   submitCommand: string;
   /** 两条命令各自的超时；缺省 5000ms。 */
   timeoutMs?: number;
+  /** Opt-in compact catalog of related tagged topics; independent of card display. */
+  relatedTopicsHint?: boolean;
 }
 
 /** 一级下拉里「不选 / 清空」那一项的值；provider 的选项值不得与它相同（解析时已滤掉）。 */
@@ -48,6 +50,7 @@ export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionT
   if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
     out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
   }
+  if (rec.relatedTopicsHint === true) out.relatedTopicsHint = true;
   return out;
 }
 
