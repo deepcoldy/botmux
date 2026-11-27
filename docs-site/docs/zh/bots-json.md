@@ -783,6 +783,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 会话内可运行 `botmux tag get` 查看实时只读结果，或 `botmux tag get --json` 取 JSON。CLI 启动环境另有 `BOTMUX_SESSION_TAG_PATH`，值是选择路径的 JSON 数组，例如 `["proj-a","proj-a-cache"]`；它在下一次 CLI 启动时按快照更新，没有选择时不设置，`promptInjection: "none"` 时清空。
 
+已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
+
 ## 主动开工
 
 默认 bot 只在被 @ 时才开工。下面这些字段让它主动一点，都可以在 Dashboard「Bot 配置 → 常用 → 默认工作目录」下的「主动开工」里设置。
