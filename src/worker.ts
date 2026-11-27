@@ -23597,6 +23597,17 @@ function maybeSettleMissingStructuredFinal(): void {
     return;
   }
   const { turn } = current;
+  // Retiring a terminal-less Doubao head makes a later id-less final
+  // ambiguous. Both watchdogs must commit the same source barrier first.
+  const doubaoRecovery = structuredBridgeIs('doubao') && !lastInitConfig?.adoptMode && lastResolvedSandboxMode !== 'scratch';
+  if (doubaoRecovery) {
+    try { commitDoubaoExportMode(config.session.dataDir, codexBridgeRolloutPath!); }
+    catch {
+      log('Doubao terminal-source checkpoint failed; keeping the missing-final owner');
+      structuredMissingFinalWatchdog.observe(undefined);
+      return;
+    }
+  }
   // Legacy send markers have no exact turn id: bound their attribution before
   // the drop can advance/replay the next started successor.
   const nextBoundaryMs = codexBridgeQueue.peek().slice(1)
@@ -23625,8 +23636,8 @@ function maybeSettleMissingStructuredFinal(): void {
   try { checkpointCodexAdoptRecovery(true); } catch (error) { checkpointError = error; }
   try { checkpointStructuredBridgeRecovery(true); } catch (error) { checkpointError ??= error; }
   log(`Structured transcript stayed idle without a final for turn ${turn.turnId}; ending the wait and directing the user to the Web terminal`);
-  if (turn.dispatchAttempt !== undefined) {
-    emitTurnTerminal(turn.turnId, 'ambiguous', 'structured_final_not_collected', turn.dispatchAttempt);
+  if (turn.dispatchAttempt !== undefined || (doubaoRecovery && !retireSilently)) {
+    emitTurnTerminal(turn.turnId, 'ambiguous', doubaoRecovery ? 'doubao_reply_not_collected' : 'structured_final_not_collected', turn.dispatchAttempt);
   }
   retireStructuredTurnAttribution([...(dropped.supersededTurns ?? []), dropped]);
   if (turn.dispatchAttempt === undefined && retireSilently) {
@@ -26833,8 +26844,34 @@ function sendTermActionOnce(target: SessionBackend, key: TermActionKey): void | 
  *  Esc in the Web terminal) is NOT an explicit stop: in the TUI it often just
  *  dismisses a menu (e.g. /model), and retiring there would swallow the still
  *  running turn's answer. */
+/** Prepare before sending the managed stop key, not after an irreversible
+ * interrupt. A failed checkpoint leaves the stop unconfirmed and retryable. */
+async function waitForDoubaoSubmissionBeforeStop(turnId: string | undefined): Promise<void> {
+  // The input transaction releases its write lock before the caller publishes
+  // the receipt's SID/path. Stop must wait for that caller's bookkeeping too.
+  while (turnId && cliSubmissionInFlight?.item.turnId === turnId
+    && cliSubmissionInFlight.generation === cliSpawnGeneration) {
+    await new Promise<void>(resolve => setTimeout(resolve, 25));
+  }
+}
+
+function prepareDoubaoStopBarrier(turnId: string | undefined, dispatchAttempt?: number): void {
+  if (lastInitConfig?.cliId !== 'doubao' || !structuredBridgeIs('doubao') || !turnId || lastInitConfig?.adoptMode
+    || lastResolvedSandboxMode === 'scratch' || !inputDeliveryObservedCliSessionId || !codexBridgeRolloutPath) return;
+  const target = codexBridgeQueue.peek().find(turn => turn.turnId === turnId
+    && (dispatchAttempt === undefined || turn.dispatchAttempt === dispatchAttempt)
+    && turn.finalText === undefined);
+  if (target) {
+    // A failed directory fsync can leave a visible marker after rename.
+    // Existence is not evidence that the preceding attempt was durable.
+    commitDoubaoExportMode(config.session.dataDir, codexBridgeRolloutPath);
+  }
+}
+
 function retireDoubaoBridgeTurnOnInterrupt(turnId: string | undefined, dispatchAttempt?: number): boolean {
   if (!structuredBridgeIs('doubao') || !turnId) return false;
+  // Both callers prepared the barrier before the irreversible key write.
+  // Do not perform another fallible checkpoint after key delivery.
   const target = codexBridgeQueue.peek().find(turn =>
     turn.turnId === turnId
     && (dispatchAttempt === undefined || turn.dispatchAttempt === dispatchAttempt)
@@ -26955,6 +26992,7 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   const targetBackend = backend;
   const lifetime = cliLifetimeNonce;
   if (codexCliEffortOperation) await cancelCodexCliEffort();
+  if (requestedKey === 'ctrlc' && lastInitConfig?.cliId === 'doubao') await waitForDoubaoSubmissionBeforeStop(currentBotmuxTurnId);
   if (backend !== targetBackend || cliLifetimeNonce !== lifetime || nativeSessionForkPending()) return;
   const isHalfPage = key === 'half_page_up' || key === 'half_page_down';
 
@@ -26992,6 +27030,10 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
       async () => {
         if (nativeSessionForkPending()) return false;
         if (criticalInterrupt) {
+          if (requestedKey === 'ctrlc' && lastInitConfig?.cliId === 'doubao') {
+            if (backend !== targetBackend || cliLifetimeNonce !== lifetime || nativeSessionForkPending()) return false;
+            prepareDoubaoStopBarrier(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
+          }
           return sendCriticalControlKey(key, () => {
             // Never retry an old interrupt into a replacement CLI generation.
             if (backend !== targetBackend || nativeSessionForkPending()) return true;
@@ -27179,6 +27221,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   const targetBackend = backend;
   const lifetime = cliLifetimeNonce;
   if (codexCliEffortOperation) await cancelCodexCliEffort();
+  if (lastInitConfig?.cliId === 'doubao') await waitForDoubaoSubmissionBeforeStop(turnId);
   if (backend !== targetBackend || cliLifetimeNonce !== lifetime || !isCurrentExact()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
@@ -27191,6 +27234,10 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   try {
     delivered = await runAfterAmbiguousSubmissionWrites(targetBackend, async () => {
       if (backend !== targetBackend || !isCurrentExact()) return false;
+      if (lastInitConfig?.cliId === 'doubao') {
+        if (backend !== targetBackend || cliLifetimeNonce !== lifetime || !isCurrentExact()) return false;
+        prepareDoubaoStopBarrier(turnId, currentBotmuxDispatchAttempt);
+      }
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
         return sendTermActionOnce(targetBackend, interruptKey);

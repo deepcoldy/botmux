@@ -73,6 +73,9 @@ function startScenario(options: { autoAck?: boolean } = {}) {
   const ctlDir = join(root, 'ctl');
   mkdirSync(ctlDir);
   writeFileSync(join(ctlDir, 'no-trajectory'), '');
+  // Neither collection source is available until this scenario releases it.
+  writeFileSync(join(ctlDir, 'export-error'), '');
+  writeFileSync(join(ctlDir, 'export.json'), JSON.stringify([{ query: 'Old prompt', response: 'Old answer' }]));
   const fakeCli = writeFakeDoubaoTui(root, { systemDir, ctlDir, inputLog: join(root, 'input.jsonl') });
 
   tmuxRoot = mkdtempSync('/tmp/bmx-mf-');
@@ -189,8 +192,12 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
     expect(s.finals('om_turn_1')).toEqual([]);
 
     s.clear('no-trajectory');
+    s.clear('export-error');
     s.sendMessage('om_turn_2', 'second question after the timeout');
     await s.waitUntil(() => readFileSync(s.assignment, 'utf8').includes('second question after the timeout'), 'successor native input');
+    appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'LATE_FIRST_FINAL' }) + '\n');
+    await pause(1500);
+    expect(s.finals('om_turn_2')).toEqual([]);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length === 1, 'successor final');
     expect(s.finals('om_turn_2')[0]).toMatchObject({ content: 'SECOND_ANSWER' });
@@ -201,6 +208,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
     const s = startScenario();
     await startFirstTurn(s);
     s.clear('no-trajectory');
+    s.clear('export-error');
     appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'LATE_NATIVE_FINAL' }) + '\n');
     await s.waitUntil(() => s.finals('om_turn_1').length === 1, 'late native final');
     await pause(22_000);
@@ -258,6 +266,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
     expect(s.finals('om_turn_1')).toEqual([]);
 
     s.clear('no-trajectory');
+    s.clear('export-error');
     s.sendMessage('om_turn_2', 'after the stop');
     await s.waitUntil(() => readFileSync(s.assignment, 'utf8').includes('after the stop'), 'post-stop native input');
     s.control('finish-2', 'POST_STOP_ANSWER');

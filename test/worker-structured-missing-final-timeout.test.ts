@@ -8,6 +8,7 @@ import { appendBridgeTurnJournalEntry, readBridgeTurnJournal, stageBridgeTurnNot
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import { RECOVERY_NOTICE_MAX_AGE_MS } from '../src/services/ordinary-recovery-notice.js';
 import { StructuredMissingFinalWatchdog } from '../src/services/structured-missing-final.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 import { PtyOutputGeneration } from '../src/utils/runtime-screen-status.js';
 import {
   attributableBridgeReplyMarkers,
@@ -38,6 +39,8 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     }]);
   }
   const scope: Record<string, any> = {
+    config: { session: { dataDir: rigDir } },
+    commitDoubaoExportMode,
     lastInitConfig: { cliId, replyDelivery: opts.delivery ?? 'transcript', adoptMode: false, chatId: 'oc_own', rootMessageId: 'om_root', larkAppId: 'app-own', ...(opts.ack === false ? {} : { structuredNoticeAck: true as const }) },
     replyDeliveryMode: () => opts.delivery ?? 'transcript',
     zeroPromptTerminalSync: () => opts.zeroPrompt === true,
@@ -112,7 +115,7 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
   scope.notifyMissingFinalTurn = loadWorkerFunction('notifyMissingFinalTurn', scope);
   scope.missingFinalTurnDeliveredBySend = loadWorkerFunction('missingFinalTurnDeliveredBySend', scope);
   const settle = loadWorkerFunction<() => void>('maybeSettleMissingStructuredFinal', scope);
-  return { scope, queue, settle, advance: (ms: number) => { now += ms; } };
+  return { scope, queue, settle, rigDir, advance: (ms: number) => { now += ms; } };
 }
 
 function restoreStartedTurn(r: ReturnType<typeof workerRig>, markTimeMs: number): CodexPendingTurn {
@@ -130,6 +133,45 @@ afterEach(() => {
 });
 
 describe('worker: missing structured final timeout', () => {
+  it('keeps the Doubao owner and retries when its terminal-source barrier cannot be persisted', () => {
+    const r = workerRig('doubao');
+    r.scope.structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog(0);
+    const barrier = join(r.rigDir, 'doubao-export');
+    writeFileSync(barrier, 'not a directory');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle(); clock.mockReturnValue(2); r.settle();
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(false);
+
+    rmSync(barrier);
+    clock.mockReturnValue(3); r.settle(); clock.mockReturnValue(4); r.settle();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.send).toHaveBeenCalledOnce();
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+    r.settle();
+    expect(r.scope.send).toHaveBeenCalledOnce();
+  });
+
+  it('retains the committed Doubao barrier through a partial notice write and finishes once on retry', () => {
+    const r = workerRig('doubao');
+    r.scope.structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog(0);
+    r.scope.stageBridgeTurnNotice = vi.fn().mockImplementationOnce(() => { throw new Error('notice write unavailable'); })
+      .mockImplementation(stageBridgeTurnNotice);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle(); clock.mockReturnValue(2); r.settle();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+
+    clock.mockReturnValue(3); r.settle(); clock.mockReturnValue(4); r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.send).toHaveBeenCalledOnce();
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+  });
+
   it.each(['codex', 'doubao', 'grok'])('retires the same idle started head for %s with a Web-terminal notice', cliId => {
     const r = workerRig(cliId);
     vi.spyOn(Date, 'now').mockImplementation(() => 0);

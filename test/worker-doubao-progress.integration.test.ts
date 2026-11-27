@@ -108,13 +108,14 @@ describe.skipIf(process.platform === 'win32')('Doubao worker execution progress'
     const statusPost = vi.fn(async () => true);
     const scope: Record<string, any> = {
       replyCardModeFor, replyCardAwaitsNativeThinking, trackStartingCardPublication,
+      transferInputGates: new WeakMap(),
       deferredUnifiedReplyTurns: new WeakMap(), remoteRetirementAdmissionPhase: () => undefined,
       postTurnStartingStatusCard: statusPost,
       postUnifiedReplyPlaceholder: (target: DaemonSession, _send: unknown, turnId: string) =>
         updateTurnReplyCard(target, turnId, { kind: 'start' }, cardSend, { dispatchAttempt: replyCardDispatchAttempt(target, turnId) })
           .then(Boolean),
     };
-    for (const name of ['currentCaptureIdentity', 'unifiedReplyTurnNotCapturing', 'rememberDeferredUnifiedReply',
+    for (const name of ['isSessionTransferring', 'currentCaptureIdentity', 'unifiedReplyTurnNotCapturing', 'rememberDeferredUnifiedReply',
       'forgetDeferredUnifiedReply', 'takeReadyUnifiedReply', 'postTurnStartingCard', 'releaseDeferredUnifiedReplyCard']) {
       scope[name] = loadWorkerPoolFunction(name, scope);
     }
