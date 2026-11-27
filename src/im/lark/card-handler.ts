@@ -85,6 +85,7 @@ import {
 } from '../../core/host-overload-alert.js';
 import { restartBrowser, resolveBrowserTargets } from '../../core/browser-restart.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
 import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots } from '../../services/observed-bots-store.js';
@@ -2386,6 +2387,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: '会议监听处理器未启用' } };
     }
     return deps.vcMeetingCardAction(data, larkAppId);
+  }
+
+  // The session-tag handler validates nonce, card id, and owner/operator rights.
+  if (typeof value?.action === 'string' && SESSION_TAG_ACTIONS.has(value.action)) {
+    return handleSessionTagCardAction(
+      { value, option: action?.option, operatorOpenId, larkAppId, cardMessageId },
+      { activeSessions, canOperate },
+    );
   }
 
   // Dashboard / Issue Board callbacks dispatch before session lookup. They do not

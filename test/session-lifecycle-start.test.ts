@@ -68,6 +68,11 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
 }));
 
+const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/session-tag.js', () => ({
+  offerSessionTagOnSpawn: offerSessionTagOnSpawnMock,
+}));
+
 vi.mock('../src/core/self-spawn.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/self-spawn.js')>();
   return {
@@ -8781,6 +8786,38 @@ describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', ()
 });
 
 describe('session.start lifecycle integration', () => {
+  it('offers sessionTag after session.start with a detached read-only snapshot', () => {
+    const base = makeDs();
+    const sessionTag = {
+      nonce: 'nonce-one', messageId: 'om_card',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: ['proj-a'], toggles: {} }, seq: 1, submittedSeq: 1,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    };
+    const ds = makeDs({ session: { ...base.session, sessionTag } });
+    forkWorker(ds, 'hello', false);
+
+    const startCall = emitHookEventMock.mock.calls.find(call => call[0] === 'session.start');
+    expect(startCall).toBeDefined();
+    expect(offerSessionTagOnSpawnMock).toHaveBeenCalledOnce();
+    expect(offerSessionTagOnSpawnMock.mock.invocationCallOrder[0]!)
+      .toBeGreaterThan(emitHookEventMock.mock.invocationCallOrder[emitHookEventMock.mock.calls.indexOf(startCall!)]!);
+    expect(ds.initConfig?.sessionTag).toEqual(sessionTag);
+    expect(ds.initConfig?.sessionTag).not.toBe(sessionTag);
+
+    const options = offerSessionTagOnSpawnMock.mock.calls[0]![1];
+    expect(options.sessionGone()).toBe(false);
+    contractController.value = { store: { read: () => ({ lifecycle: 'closing' }) } };
+    try { expect(options.sessionGone()).toBe(true); }
+    finally { contractController.value = undefined; }
+  });
+
+  it('does not offer sessionTag to a meeting receiver', () => {
+    const base = makeDs();
+    forkWorker(makeDs({ session: { ...base.session, vcMeetingReceiver: true } }), 'hello', false);
+    expect(offerSessionTagOnSpawnMock).not.toHaveBeenCalled();
+  });
+
   it('emits session.start after forkWorker spawns a worker', () => {
     forkWorker(makeDs(), 'hello', false);
 

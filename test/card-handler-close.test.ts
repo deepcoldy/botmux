@@ -25,6 +25,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   getMessageDetail: vi.fn(),
   isHumanOpenId: vi.fn(() => true),
   MessageWithdrawnError: class MessageWithdrawnError extends Error {},
+  MessageUpdateExpiredError: class MessageUpdateExpiredError extends Error {},
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -60,6 +61,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
   updateSession: vi.fn(),
+  updateSessionTag: vi.fn((_id: string, mutate: (current: any) => any) => ({ sessionTag: mutate(undefined) })),
   createSession: vi.fn(),
   getSession: vi.fn(),
 }));
@@ -227,6 +229,30 @@ beforeEach(() => {
   vi.mocked(canOperate).mockReset();
   // Only the admin has operate permission; everyone else is talk-only.
   vi.mocked(canOperate).mockImplementation((_app, _chat, openId) => openId === ADMIN);
+});
+
+// ─── session tag ───────────────────────────────────────────────────────────
+
+describe('session tag card action', () => {
+  it('runs the real nonce/owner state machine through handleCardAction', async () => {
+    const ds = makeDs({ sessionOverrides: { sessionTag: {
+      nonce: 'nonce-current', messageId: 'om_clicked',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: [], toggles: {} }, seq: 0,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    } } });
+    const data = actionData('session_tag_pick', OWNER);
+    data.action.option = 'proj-a';
+    data.action.value.nonce = 'nonce-current';
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(ds.session.sessionTag).toMatchObject({
+      selection: { path: ['proj-a'] }, seq: 1,
+      // The Bot is deliberately not configured in this fixture: the callback
+      // records the choice and visibly reports non-delivery, without spawning.
+      failedSeq: 1,
+    });
+    expect(result?.card?.type).toBe('raw');
+  });
 });
 
 // ─── close ────────────────────────────────────────────────────────────────

@@ -98,6 +98,7 @@ import {
   registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
+  updateSessionTag,
   updateSessionPid,
   persistActiveRemoteLineageExact,
   persistActiveRemoteLineagesExactBatch,
@@ -3752,6 +3753,71 @@ describe('reactivateClosedSession()', () => {
 });
 
 // ─── updateSession() ─────────────────────────────────────────────────────
+
+describe('sessionTag atomic persistence', () => {
+  const tagAt = (seq: number, submittedSeq = 0): import('../src/services/session-tag-config.js').SessionTagState => ({
+    nonce: 'nonce-one',
+    messageId: 'om_card',
+    options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+    selection: { path: ['proj-a'], toggles: {} },
+    seq,
+    submittedSeq,
+    sentAt: '2026-11-28T00:00:00.000Z',
+  });
+
+  it('keeps a newer tag through stale whole-row updates and deletion attempts', () => {
+    const session = createSession('chat-tag', 'root-tag', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(5, 4));
+    const stale = structuredClone(session);
+    stale.sessionTag = tagAt(2, 1);
+    stale.title = 'metadata only';
+    updateSession(stale);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+
+    const erased = structuredClone(session);
+    delete erased.sessionTag;
+    updateSession(erased);
+    init('test-app');
+    expect(getSession(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+  });
+
+  it('mutates the fresh row without rewinding unrelated session fields', () => {
+    const session = createSession('chat-tag-fresh', 'root-tag-fresh', 'before');
+    const staleSnapshot = structuredClone(session);
+    session.title = 'outside writer';
+    session.cliId = 'codex';
+    updateSession(session);
+
+    updateSessionTag(session.sessionId, current => {
+      expect(current).toBeUndefined();
+      expect(getSessionFresh(session.sessionId)).toMatchObject({ title: 'outside writer', cliId: 'codex' });
+      return tagAt(1, 0);
+    });
+    expect(staleSnapshot.title).toBe('before');
+    expect(getSessionFresh(session.sessionId)).toMatchObject({
+      title: 'outside writer', cliId: 'codex', sessionTag: { seq: 1 },
+    });
+  });
+
+  it('does not let an ordinary insert introduce a tag outside the dedicated writer', () => {
+    const session = createSession('chat-tag-insert-source', 'root-tag-insert-source', 'source');
+    const manual = {
+      ...structuredClone(session), sessionId: 'manual-tag-insert',
+      chatId: 'chat-tag-insert', rootMessageId: 'root-tag-insert', sessionTag: tagAt(1, 1),
+    };
+    updateSession(manual);
+    expect(getSessionFresh('manual-tag-insert')?.sessionTag).toBeUndefined();
+  });
+
+  it('rejects sequence regression even on the dedicated writer and allows explicit clear', () => {
+    const session = createSession('chat-tag-clear', 'root-tag-clear', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(3, 2));
+    expect(() => updateSessionTag(session.sessionId, () => tagAt(2, 1))).toThrow(/sequence regression/);
+    updateSessionTag(session.sessionId, current => ({ ...current!, submittedSeq: 3 }));
+    updateSessionTag(session.sessionId, () => undefined);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toBeUndefined();
+  });
+});
 
 describe('updateSession()', () => {
   it('should update a session in place', () => {
