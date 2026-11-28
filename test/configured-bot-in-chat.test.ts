@@ -9,10 +9,11 @@ const hoisted = vi.hoisted(() => {
   class MockClient {
     appId: string;
     constructor(opts: { appId: string }) { this.appId = opts.appId; }
-    async request({ url }: { url: string }) {
+    async request({ url, timeout }: { url: string; timeout?: number }) {
       if (!url.includes('/members/is_in_chat')) throw new Error(`unexpected url ${url}`);
       state.probes.push(this.appId);
-      if (state.hang) return new Promise(() => {});
+      // Like axios: a request that never answers fails at its own deadline.
+      if (state.hang) return new Promise((_, reject) => { if (timeout) setTimeout(() => reject(new Error('timeout')), timeout); });
       return { code: 0, data: { is_in_chat: state.inChat[this.appId] ?? false } };
     }
   }
@@ -30,6 +31,7 @@ vi.mock('../src/bot-registry.js', () => ({
     return new MockClient({ appId });
   }),
   formatLarkError: vi.fn(() => ''),
+  LARK_REQUEST_TIMEOUT_MS: 20,
 }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ LoggerLevel: { error: 4 }, Client: MockClient }));
 

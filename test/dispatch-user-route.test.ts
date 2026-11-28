@@ -239,6 +239,11 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // These cases run after the first prompt was admitted; the TraeX-only
     // native startup fence (covered by traex-startup-input) is inert here.
     traexNativeStartupInputIsPending: () => false,
+    // Secretary v2 settled-turn bookkeeping (worker.ts module-level state):
+    // TRAE is not an explicit-turn-terminal CLI, so these stay inert here.
+    isExistingAppServerSharedBridge: () => false, codexBridgeFallbackActive: () => false,
+    codexRpcEngine: undefined, cliAdapter: undefined, promptReadyDisplacedTurns: [],
+    activeTurnAuthority: { snapshot: () => undefined },
   };
   const run = new Function('scope', `with (scope) { ${readyCode}; return markPromptReady; }`)(scope);
   try { run(); } catch (err) { if (err !== released) throw err; }

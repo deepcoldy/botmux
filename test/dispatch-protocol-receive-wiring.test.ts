@@ -133,7 +133,8 @@ function kickoffEvent(messageId: string): any {
 
 async function bindProtocol(messageId: string): Promise<void> {
   const dataDir = process.env.SESSION_DATA_DIR!;
-  mkdirSync(dataDir, { recursive: true });
+  // 0700 keeps the secret's parent private even under a group-writable umask (e.g. 0002).
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   await deliverWithDispatchTurnProtocol({
     dataDir, secret: loadOrCreateDispatchReportBindingSecret(dataDir),
     sourceAppId: 'cli_dispatch_rx_source', chatId: CHAT, rootId: ROOT, targetAppIds: [APP],

@@ -682,7 +682,16 @@ describe('kickoff completion protocol placement', () => {
     .map((node: { tag: string; text?: string }) => node.text ?? '').join('\n');
 
   it.each(['dispatch', 'into'] as const)('%s --bot-app posts the brief only and hands the protocol over as hidden context', async mode => {
-    const h = harness(mode, { acceptance: 'accepted' });
+    // `--into` keeps the protocol only for a verified binding to this caller.
+    const secret = 'test-placement-binding-secret';
+    const h = harness(mode, mode === 'into' ? {
+      acceptance: 'accepted',
+      bindingSecret: secret,
+      dispatchRegistry: { om_existing: { reportBinding: createDispatchReportBinding(secret, {
+        dispatchRoot: 'om_existing', targetLarkAppId: 'cli_source', targetSessionId: 'source',
+        targetChatId: 'oc_chat', targetScope: 'thread', sourceName: '子任务', issuedAt: '2026-11-24T00:00:00.000Z',
+      }) } },
+    } : { acceptance: 'accepted' });
     await h.run();
     const body = deliveryBody(h);
     expect(postText(body.visibleContent)).toContain('完成任务');
