@@ -13537,16 +13537,71 @@ let heldScheduledWrite: HeldScheduledWrite | undefined;
  *  arrived during the window so the restored write is retired on settlement. */
 let suspendedHeldWrite: { held: HeldScheduledWrite; stopRequested: boolean } | undefined;
 
+/** Move the held writer into the suspended slot for the duration of a literal
+ *  write (a non-keepalive injection or a TUI text submission) that bypasses
+ *  noteCliInputWritten. No-op when nothing is held. The caller settles the slot
+ *  from the write's proven result via restoreSuspendedHeldWrite / by clearing it. */
+function suspendHeldForLiteralWrite(): void {
+  if (heldScheduledWrite) {
+    suspendedHeldWrite = { held: heldScheduledWrite, stopRequested: false };
+    heldScheduledWrite = undefined;
+  }
+}
+
 /** A literal write proven not to have reached the CLI (framed runner's
  *  `untouched`, or any submissionStarted=false refusal) gives the held write
- *  back its STOP ownership. If STOP arrived while the write was in flight, run
- *  the normal STOP retirement, with all its validity checks, immediately. */
+ *  back its STOP ownership. If STOP arrived while the write was in flight AND
+ *  targeted this exact held write, retire it directly — never re-run a global
+ *  target selection, which could drift onto another scheduled turn. */
 function restoreSuspendedHeldWrite(): void {
   const suspended = suspendedHeldWrite;
   suspendedHeldWrite = undefined;
   if (!suspended) return;
   heldScheduledWrite = suspended.held;
-  if (suspended.stopRequested) discardScheduledBacklogForStop();
+  if (!suspended.stopRequested) return;
+  const writing = cliSubmissionInFlight;
+  // Re-validate at settlement: the CLI may have changed again while the write
+  // was in flight. Only the exact suspended item is ever retired here.
+  if (!heldScheduledWriteIsCurrent(suspended.held, writing)) return;
+  const targetTask = automaticScheduledInputTask(suspended.held.item)
+    ?? scheduledRecoveryInputTask(suspended.held.item);
+  if (targetTask) retireScheduledTaskItem(targetTask, writing);
+}
+
+/** The seven conditions under which a held/suspended write is still the writer
+ *  STOP may retire: same backend/generation, still queued, no other writer, the
+ *  current turn has not rotated, and neither input generation has advanced. */
+function heldScheduledWriteIsCurrent(
+  held: HeldScheduledWrite,
+  writing: typeof cliSubmissionInFlight,
+): boolean {
+  return held.backend === backend && held.generation === cliSpawnGeneration
+    && pendingMessages.includes(held.item) && (!writing || writing.item === held.item)
+    && (currentBotmuxTurnId === undefined || currentBotmuxTurnId === held.turnId)
+    && webTerminalSubmitGeneration === held.webSubmitGeneration
+    && rawInputWriteGeneration === held.rawInputGeneration;
+}
+
+/** Retire every queued item carrying this exact scheduled/recovery task, once,
+ *  cancelling its admission retry and emitting the single rejection receipt. */
+function retireScheduledTaskItem(
+  targetTask: string,
+  writing: typeof cliSubmissionInFlight,
+): void {
+  if (writing && (automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item)) === targetTask) {
+    writing.scheduledWriteCancelled = true;
+  }
+  for (const queue of [pendingMessages, pendingAdoptMessages]) {
+    for (let index = queue.length - 1; index >= 0; index--) {
+      const item = queue[index]!;
+      const taskId = automaticScheduledInputTask(item) ?? scheduledRecoveryInputTask(item);
+      if (taskId === targetTask) {
+        queue.splice(index, 1);
+        cancelScheduledAdmissionRetry(item);
+        discardUnwrittenScheduledInput(item);
+      }
+    }
+  }
 }
 
 function settleScheduledCliInputHold(
@@ -15035,10 +15090,6 @@ function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMess
 }
 
 function discardScheduledBacklogForStop(): void {
-  // A literal injection may have suspended the held write at its write edge and
-  // still be in flight. Latch the stop intent; when that write settles as
-  // proven-unwritten the held slot is restored and retired below.
-  if (suspendedHeldWrite) suspendedHeldWrite.stopRequested = true;
   const activeTask = currentBotmuxTurnId ? parseScheduledTurnId(currentBotmuxTurnId) : null;
   const writing = cliSubmissionInFlight;
   const writingTask = writing?.scheduledWritePending
@@ -15046,28 +15097,22 @@ function discardScheduledBacklogForStop(): void {
   // A write this CLI held back into the queue is still that writer between
   // edges, unless another input has since taken (or is taking) the CLI.
   const held = activeTask || writingTask ? undefined : heldScheduledWrite;
-  const heldTask = held && held.backend === backend && held.generation === cliSpawnGeneration
-    && pendingMessages.includes(held.item) && (!writing || writing.item === held.item)
-    && (currentBotmuxTurnId === undefined || currentBotmuxTurnId === held.turnId)
-    && webTerminalSubmitGeneration === held.webSubmitGeneration
-    && rawInputWriteGeneration === held.rawInputGeneration
+  const heldTask = held && heldScheduledWriteIsCurrent(held, writing)
     ? automaticScheduledInputTask(held.item) ?? scheduledRecoveryInputTask(held.item) : undefined;
   const targetTask = activeTask ?? writingTask ?? heldTask;
+  // A literal injection may have suspended the held write at its write edge.
+  // Latch the stop intent ONLY when no active scheduled turn or in-flight writer
+  // owns this STOP and the suspended write itself is still a valid target.
+  // Latching unconditionally here would replay a STOP that actually targeted
+  // another turn onto the suspended write once the injection settles.
+  if (!targetTask && suspendedHeldWrite && heldScheduledWriteIsCurrent(suspendedHeldWrite.held, writing)) {
+    suspendedHeldWrite.stopRequested = true;
+    return;
+  }
   // STOP belongs to a human/non-scheduled turn unless a scheduled writer proves
   // otherwise. Never turn that absence into a wildcard over every queued task.
   if (!targetTask) return;
-  if (writing && writingTask === targetTask) writing.scheduledWriteCancelled = true;
-  for (const queue of [pendingMessages, pendingAdoptMessages]) {
-    for (let index = queue.length - 1; index >= 0; index--) {
-      const item = queue[index]!;
-      const taskId = automaticScheduledInputTask(item) ?? scheduledRecoveryInputTask(item);
-      if (taskId === targetTask) {
-        queue.splice(index, 1);
-        cancelScheduledAdmissionRetry(item);
-        discardUnwrittenScheduledInput(item);
-      }
-    }
-  }
+  retireScheduledTaskItem(targetTask, writing);
 }
 
 function noteCliInputWritten(
@@ -26625,10 +26670,7 @@ async function flushPendingInjections(): Promise<void> {
           // write, also means a STOP arriving while the injection is in flight
           // cannot retire the held write (it latches stopRequested instead).
           // Keep-alive is bot-generated and never touches the held writer.
-          if (item.kind !== 'keepalive' && heldScheduledWrite) {
-            suspendedHeldWrite = { held: heldScheduledWrite, stopRequested: false };
-            heldScheduledWrite = undefined;
-          }
+          if (item.kind !== 'keepalive') suspendHeldForLiteralWrite();
 
           // Record the keep-alive by its actual command fingerprint so the later
           // UserPromptSubmit hook can be matched by content regardless of HTTP
@@ -26715,6 +26757,10 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         isCurrent: () => backend === targetBackend && cliAdapter === targetAdapter
           && cliSpawnGeneration === inputGeneration && !nativeSessionForkPending(),
         writeInput: async (target, content) => {
+          // This operator submission bypasses noteCliInputWritten: suspend any
+          // held scheduled writer at the literal write edge, settled below from
+          // the proven result so a pre-write refusal can restore STOP ownership.
+          suspendHeldForLiteralWrite();
           const result = await targetAdapter.writeInput(target, content);
           submittedInputResult = result;
           if (targetBackend.captureAmbiguousSubmissionFence) {
@@ -26757,6 +26803,15 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         }
       }
       logError('TUI text input was rejected, unconfirmed, or crossed a backend replacement');
+      // An explicit pre-write refusal (no byte buffered) gives the held scheduled
+      // write back its STOP ownership; an unconfirmed/ambiguous result leaves it
+      // invalidated because the CLI state cannot be proven.
+      if (submittedInputResult?.submitted === false
+        && submittedInputResult.submissionDisposition !== 'dirty_unknown') {
+        restoreSuspendedHeldWrite();
+      } else {
+        suspendedHeldWrite = undefined;
+      }
       return false;
     }
     // This picker path bypasses flushPending, but Antigravity still registers a
@@ -26795,9 +26850,19 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         message: err.recoveryFailureReason,
       });
     }
+    // submissionStarted=false proves no byte reached the CLI: restore the held
+    // writer's STOP ownership. Any other failure leaves the state uncertain.
+    if (err instanceof SubmissionWriteError && !err.submissionStarted) {
+      restoreSuspendedHeldWrite();
+    } else {
+      suspendedHeldWrite = undefined;
+    }
     return false;
   }
 
+  // The submission really landed: the held scheduled write stays without STOP
+  // ownership.
+  suspendedHeldWrite = undefined;
   // Clear blocking only after navigation and adapter submission both succeed.
   tuiPromptBlocking = false;
   const wasPromptReady = isPromptReady;
@@ -33332,6 +33397,9 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (webTerminalInputWireDirty()) break;
+      // The auto-model admission above awaits: a lifecycle path may have retired
+      // the head during it, before the next pendingMessages[0] dereference.
+      if (pendingMessages.length === 0) break;
       const continuation = pendingMessages[0]!.traexAutoModelContinuation;
       if (workerSessionEventScope && pendingMessages[0]!.traexAutoModelRecovery && continuation
         && !workerSessionEventScope.canSubmitContinuation(pendingMessages[0]!.turnId!, continuation.execution)) {
@@ -33362,6 +33430,9 @@ async function flushPending(): Promise<void> {
           const generation = cliSpawnGeneration;
           const refused = await cliAdapter.settleInputBox(adapterInputHandle(target));
           if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress || webTerminalInputWireDirty()) break;
+          // A lifecycle path (STOP, coalesce, cancel) may have emptied the queue
+          // while the composer was settling.
+          if (pendingMessages.length === 0) break;
           if (refused) {
             keepPromptReadyAfterHold();
             holdOpeningInput(refused);
