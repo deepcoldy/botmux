@@ -45,7 +45,8 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   let runtimeProven = true;
   const runtimeTrees = candidates.flatMap(entry => {
     try { return [snapshotBytedcliRuntimeTrees(entry, dirname(dirname(entry)), runtimeExecutable)]; }
-    catch { runtimeProven = false; unavailableReason ??= 'unproven ByteCloud runtime dependency tree'; return []; }
+    catch (error) { runtimeProven = false; unavailableReason ??= 'unproven ByteCloud runtime dependency tree';
+      console.error(`[bytedcli-layout] runtime tree rejected: ${(error as Error).message}`); return []; }
   });
   const mcpRuntime = discoverSkillMcpRuntime(process.env.BOTMUX_BYTEDCLI_MCP_PROXY_ROOT, runtimeExecutable);
   const auditRoot=join(privateRoot,'audit');

@@ -35,7 +35,9 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
       || contains(source, requestRoot) || contains(requestRoot, source)) fail('bind-layout');
     if (!existsSync(source)) return; // absent Node ancestor search roots remain frozen by cli.stillCurrent()
     const real = realpathSync(source); const stat = statSync(real);
-    if ((!stat.isDirectory() && !stat.isFile()) || stat.mode & 0o022 || system && stat.uid !== 0) fail('bind-metadata');
+    if ((!stat.isDirectory() && !stat.isFile()) || stat.mode & 0o022 || system && stat.uid !== 0) {
+      fail(`bind-metadata:${source}:uid=${stat.uid}:mode=${(stat.mode & 0o777).toString(8)}`);
+    }
     if (bound.has(source)) return;
     bound.add(source); args.push('--ro-bind', real, source);
   };
