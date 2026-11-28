@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { bytedcliMinimalEnv, discoverBytedcliTrustedCli, runBoundedBytedcliChild } from '../src/core/bytedcli-broker-process.js';
-import { tsEvalArgs, resolveNodeExecutable } from './helpers/ts-runner.js';
+import { tsEvalArgs, copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 function setup() { const root = mkdtempSync(join(tmpdir(), 'broker-process-')); roots.push(root); return root; }
@@ -36,7 +36,7 @@ describe('private bounded CLI processes', () => {
   it('pins an explicit runtime and source entry instead of trusting a shebang Node shim', async () => {
     const root = setup(); const entry = join(root, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")'); chmodSync(entry, 0o700);
     const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
-    const node = realpathSync(resolveNodeExecutable()!);
+    const node = copyTrustedNodeExecutable(root);
     const cli = await discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [root], runtimeExecutable: node,
       path: '/usr/bin:/bin', probeHome: home, probeCwd: cwd, signal: new AbortController().signal });
     expect(cli.executable).toBe(node); expect(cli.prefixArgs).toEqual([entry]);
@@ -49,7 +49,7 @@ describe('private bounded CLI processes', () => {
     const targetA = join(root, 'helpers-a'), targetB = join(root, 'helpers-b'), alias = join(root, 'helpers-link');
     mkdirSync(targetA); mkdirSync(targetB); symlinkSync(targetA, alias);
     const home = join(root, 'home'), cwd = join(root, 'cwd'); mkdirSync(home); mkdirSync(cwd);
-    const node = realpathSync(resolveNodeExecutable()!);
+    const node = copyTrustedNodeExecutable(root);
     const cli = await discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [install], runtimeExecutable: node,
       path: `${alias}:/usr/bin:/bin`, probeHome: home, probeCwd: cwd, signal: new AbortController().signal,
       run: async invocation => invocation.argv[0] === entry
@@ -67,7 +67,7 @@ describe('private bounded CLI processes', () => {
   });
   it('refuses a runtime with a global module search path outside the frozen installation closure before invoking the CLI', async () => {
     const root = setup(); const entry = join(root, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")');
-    const node = realpathSync(resolveNodeExecutable()!); let cliRan = false;
+    const node = copyTrustedNodeExecutable(root); let cliRan = false;
     await expect(discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [root], runtimeExecutable: node,
       path: '/usr/bin:/bin', probeHome: root, probeCwd: root, signal: new AbortController().signal,
       run: async invocation => {
@@ -78,7 +78,7 @@ describe('private bounded CLI processes', () => {
   });
   it('rechecks the frozen entry after the runtime probe completes before invoking CLI code', async () => {
     const root = setup(); const entry = join(root, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")');
-    const node = realpathSync(resolveNodeExecutable()!); let cliRan = false;
+    const node = copyTrustedNodeExecutable(root); let cliRan = false;
     await expect(discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [root], runtimeExecutable: node,
       path: '/usr/bin:/bin', probeHome: root, probeCwd: root, signal: new AbortController().signal,
       run: async invocation => {

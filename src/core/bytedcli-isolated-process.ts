@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { systemBwrapPath } from './system-bwrap.js';
 import { bytedcliNodeBuiltinSupportRoot } from './bytedcli-runtime-integrity.js';
@@ -7,6 +7,12 @@ import { BytedcliBrokerError, type BytedcliChildInvocation, type BytedcliTrusted
 const libraries = ['/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu', '/lib/aarch64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/lib64', '/usr/lib64'];
 const networkFiles = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/pki/tls/certs'];
 const contains = (parent: string, child: string) => { const rel = relative(parent, child); return rel === '' || !rel.startsWith('..') && !isAbsolute(rel); };
+type BytedcliBindOwnership = 'system-code' | 'host-data' | 'reviewed';
+export function bytedcliBindMetadataTrusted(stat: Pick<Stats, 'uid' | 'mode' | 'isDirectory' | 'isFile'>, ownership: BytedcliBindOwnership): boolean {
+  // Resolver/CA inputs can belong to a host service account. They are mounted
+  // read-only data, not code. System libraries and distro Python stay root-owned.
+  return (stat.isDirectory() || stat.isFile()) && !(stat.mode & 0o022) && (ownership !== 'system-code' || stat.uid === 0);
+}
 function fail(reason: string): never {
   console.error(`[bytedcli-isolation] ${reason}`);
   throw new BytedcliBrokerError('executor_unavailable');
@@ -30,19 +36,21 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
   const args = ['--die-with-parent', '--new-session', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
     '--cap-drop', 'ALL', '--clearenv', '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
   const bound = new Set<string>();
-  const bind = (source: string, system = false) => {
+  const bind = (source: string, ownership: BytedcliBindOwnership = 'reviewed') => {
     if (!isAbsolute(source) || resolve(source) !== source || source === '/' || source === process.env.HOME
       || contains(source, requestRoot) || contains(requestRoot, source)) fail('bind-layout');
     if (!existsSync(source)) return; // absent Node ancestor search roots remain frozen by cli.stillCurrent()
     const real = realpathSync(source); const stat = statSync(real);
-    if ((!stat.isDirectory() && !stat.isFile()) || stat.mode & 0o022 || system && stat.uid !== 0) {
+    // resolv.conf can legitimately belong to the host resolver service rather
+    // than root. It is read-only network data, not executable authority.
+    if (!bytedcliBindMetadataTrusted(stat, ownership)) {
       fail(`bind-metadata:${source}:uid=${stat.uid}:mode=${(stat.mode & 0o777).toString(8)}`);
     }
     if (bound.has(source)) return;
     bound.add(source); args.push('--ro-bind', real, source);
   };
-  for (const path of libraries) bind(path, true);
-  for (const path of networkFiles) bind(path, true);
+  for (const path of libraries) bind(path, 'system-code');
+  for (const path of networkFiles) bind(path, 'host-data');
   // The discovery descriptor also protects dirname(runtime), but mounting an
   // entire bin directory is unnecessary. Bind only the executable itself.
   for (const path of cli.protectedPaths ?? []) if (path !== dirname(cli.executable)) bind(path);
@@ -57,8 +65,8 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
   }
   if (cli.pythonRuntime) {
     if (!cli.pythonRuntime.stillCurrent()) fail('python-runtime-stale');
-    for (const path of cli.pythonRuntime.protectedPaths) bind(path, true);
-    bind(cli.pythonRuntime.executable, true);
+    for (const path of cli.pythonRuntime.protectedPaths) bind(path, 'system-code');
+    bind(cli.pythonRuntime.executable, 'system-code');
   }
   if (cli.prefixArgs?.[0] && ![...bound].some(root => contains(root, cli.prefixArgs![0]!))) fail('prefix-not-bound');
   for (const key of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {

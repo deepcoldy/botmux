@@ -4,6 +4,9 @@ vi.mock('../src/im/lark/identity-cache.js', () => ({
   resolveVerifiedUserIdentity: vi.fn(async (_app: string, openId: string) => ({
     openId, type: 'user', email: 'current.user@example.com',
   })),
+  resolveVerifiedUserIdentityByUnionId: vi.fn(async (_app: string, unionId: string) => ({
+    openId: 'ou_current', unionId, type: 'user', email: 'current.user@example.com',
+  })),
 }));
 
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
