@@ -274,6 +274,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'removeTakenUnsentInputs') return removeTakenUnsentInputs;
   if (key === 'pendingMessages') return (scope.pendingMessages ??= []);
   if (key === 'pendingAdoptMessages') return (scope.pendingAdoptMessages ??= []);
+  // Extracted error paths call logError; honour an explicit scope stub, else no-op.
+  if (key === 'logError') return (scope.logError ??= () => {});
   if (key === 'restoredUnsentInputs') return (scope.restoredUnsentInputs ??= new Set());
   if (key === 'scheduledInputReceipts') return (scope.scheduledInputReceipts ??= new Map());
   if (['coalescePendingScheduledInputs', 'discardUnwrittenScheduledInput', 'discardScheduledBacklogForStop', 'requestScheduledInputAdmission', 'runScheduledCliInputWrite', 'unsentInputJournalPath', 'cancelScheduledAdmissionRetry', 'scheduleScheduledAdmissionRetry', 'scheduledCliInputWriteHold', 'settleScheduledCliInputHold', 'restoreSuspendedHeldWrite', 'suspendHeldForLiteralWrite', 'invalidateHeldForLiteralWrite', 'heldScheduledWriteIsCurrent', 'retireScheduledTaskItem'].includes(String(key))) return loadWorkerFunction(String(key), scope);

@@ -26676,10 +26676,17 @@ async function flushPendingInjections(): Promise<void> {
       }
       revokePromptReadiness();
       idleDetector?.reset();
-      // Ownership token for the held write this injection may suspend. A
-      // concurrent TUI submission that never suspended the slot gets no token
-      // and therefore cannot settle this injection's slot.
+      // Three independent facts, kept separate so a token-less injection whose
+      // physical write still lands can invalidate the held writer:
+      //  - isOperatorInjection: channel type — a keep-alive never touches the slot;
+      //  - heldToken: restore ownership only — a suspend that found the slot
+      //    occupied returns undefined and must not restore anyone else's slot;
+      //  - literalWriteStarted: the before-write callback ran past the suspend
+      //    point, so an ambiguous failure below really belongs to this write and
+      //    may invalidate, unlike an early wire-dirty/pre-write refusal.
+      const isOperatorInjection = item.kind !== 'keepalive';
       let heldToken: number | undefined;
+      let literalWriteStarted = false;
       try {
         // Serially：与 startupCommands / raw_input / native-rename 共用同一条
         // 字面命令行写入互斥链（text → beat → Enter 窗口不被拼接）。
@@ -26695,7 +26702,10 @@ async function flushPendingInjections(): Promise<void> {
           // write, also means a STOP arriving while the injection is in flight
           // cannot retire the held write (it latches stopRequested instead).
           // Keep-alive is bot-generated and never touches the held writer.
-          if (item.kind !== 'keepalive') heldToken = suspendHeldForLiteralWrite();
+          if (isOperatorInjection) {
+            heldToken = suspendHeldForLiteralWrite();
+            literalWriteStarted = true;
+          }
 
           // Record the keep-alive by its actual command fingerprint so the later
           // UserPromptSubmit hook can be matched by content regardless of HTTP
@@ -26713,9 +26723,10 @@ async function flushPendingInjections(): Promise<void> {
           }
         });
         await awaitPtyQuiescence(STARTUP_CMD_QUIET_MS, STARTUP_CMD_CAP_MS);
-        // The injection really landed. A keep-alive never suspended the held
-        // writer (heldToken stays undefined), so it must not invalidate it.
-        if (heldToken !== undefined) invalidateHeldForLiteralWrite();
+        // The injection really landed. Any non-keepalive operator input takes the
+        // CLI, token or not: invalidate the held writer (including a slot another
+        // writer still holds). A keep-alive never reaches here as an operator write.
+        if (isOperatorInjection) invalidateHeldForLiteralWrite();
         log(`Injected command: ${cmd}`);
       } catch (e: any) {
         const provenUnwritten = e instanceof SubmissionWriteError && !e.submissionStarted;
@@ -26728,10 +26739,12 @@ async function flushPendingInjections(): Promise<void> {
           // A framed runner's untouched / pre-write refusal proves no byte reached
           // the CLI: restore the held writer (and retire it now if STOP latched).
           restoreSuspendedHeldWrite(heldToken);
-        } else if (heldToken !== undefined) {
-          // Ambiguous (a frame may have buffered) or an ordinary failure leaves
-          // the CLI state uncertain: the held write stays without STOP ownership.
-          // A keep-alive never owned the slot and must leave the held writer alone.
+        } else if (isOperatorInjection && literalWriteStarted) {
+          // Ambiguous (a frame may have buffered) or an ordinary failure of a
+          // write that really reached the write edge leaves the CLI state
+          // uncertain: invalidate the held writer. A keep-alive, or a refusal
+          // thrown before the suspend point (literalWriteStarted still false),
+          // never touches the slot.
           invalidateHeldForLiteralWrite();
         }
         log(`Inject command failed (${cmd}): ${e?.message ?? e}`);

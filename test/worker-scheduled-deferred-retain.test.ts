@@ -1434,4 +1434,83 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(h.scope.pendingMessages).toEqual([runA]);
     expect(rejections(runA.turnId)).toBe(0);
   });
+
+  it('a successful token-less non-keepalive injection invalidates the slot a TUI submission still owns', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    // 1. The TUI submission suspends A first and takes the token, then parks in
+    // its physical writeInput before returning.
+    armTuiTextInput(h.scope, { submitted: true });
+    let releaseTui!: () => void;
+    const tuiInFlight = new Promise<void>(resolve => { releaseTui = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await tuiInFlight;
+      // It later settles as a proven zero-byte refusal.
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'pre-write refused' };
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'hello');
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // 2. A non-keepalive injection reaches its write edge second: its suspend
+    // finds the slot occupied, so it gets no token — but the physical command
+    // really lands successfully.
+    // Stop the injection's finally from re-entering flushPending (which would
+    // re-drive runA and set cliSubmissionInFlight); this case asserts slot
+    // ownership only and never uses the retry timer.
+    h.scope.flushPending = vi.fn();
+    let injectionBeforeWriteRan = false;
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); injectionBeforeWriteRan = true; });
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    expect(injectionBeforeWriteRan).toBe(true);
+    // Bug: the token-less successful injection skipped invalidation, so the TUI
+    // still owns a suspended slot (it must have been invalidated instead).
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // 3. The TUI then settles untouched. With correct invalidation there is no
+    // slot left for its token to restore.
+    releaseTui();
+    const ok = await tuiDone;
+    expect(ok).toBe(false);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The successful /compact owns the CLI: STOP must keep the held write.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('an injection that fails before reaching its write edge does not invalidate the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // The transport fails before the before-write callback ever runs, so the
+    // injection neither suspends nor writes anything (literalWriteStarted false).
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async () => {
+      throw new Error('transport down before write');
+    });
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+
+    // The held writer is untouched: an early failure that never reached the write
+    // edge must not invalidate STOP ownership (and never suspended the slot).
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
 });
