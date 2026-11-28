@@ -1252,4 +1252,90 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(rejections(runA.turnId)).toBe(1);
     expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
   });
+
+  it('an Antigravity unconfirmed TUI result (no disposition, proveConsumed) stays invalidated: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The real Antigravity unconfirmed shape (antigravity.ts): no
+    // submissionDisposition, but it may already have produced USER_INPUT.
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false,
+      recheck: () => false,
+      proveConsumed: () => ({}),
+      settleConsumed: () => {},
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    // Ambiguous, not a proven zero-byte refusal: the held writer stays gone.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a flushed_invalid TUI frame is a proven zero-byte refusal and restores STOP ownership', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false, submissionDisposition: 'flushed_invalid', failureReason: 'invalid frame',
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a TUI submission settling while an injection still owns the suspended slot cannot restore or clear it', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The injection suspends A at its write edge, then its physical write stays
+    // in flight (the deferred fence does not settle yet).
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await injectionInFlight; });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // A concurrent TUI submission starts after the injection already owns the
+    // slot: it gets no token. Its untouched settlement must not touch the slot.
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false, submissionDisposition: 'untouched', failureReason: 'pre-write refused',
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    // The injection still owns the suspended A; the foreign TUI did not restore it.
+    expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The injection then succeeds: only its own token clears the slot.
+    releaseInjection();
+    await flushInjections;
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The injection really landed, so STOP must not retire the held write.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
 });

@@ -13534,26 +13534,40 @@ let heldScheduledWrite: HeldScheduledWrite | undefined;
 /** A held write temporarily displaced while a literal command-line write (a
  *  non-keepalive injection) is in flight. It is restored when that write is
  *  proven not to have reached the CLI; `stopRequested` latches a STOP that
- *  arrived during the window so the restored write is retired on settlement. */
-let suspendedHeldWrite: { held: HeldScheduledWrite; stopRequested: boolean } | undefined;
+ *  arrived during the window so the restored write is retired on settlement.
+ *  `id` is the ownership token returned to the writer that suspended it: only
+ *  that writer may settle this slot, so two concurrent literal writers cannot
+ *  restore/clear a slot they do not own. */
+let suspendedHeldWrite: { id: number; held: HeldScheduledWrite; stopRequested: boolean } | undefined;
+let suspendedWriteSeq = 0;
 
 /** Move the held writer into the suspended slot for the duration of a literal
  *  write (a non-keepalive injection or a TUI text submission) that bypasses
- *  noteCliInputWritten. No-op when nothing is held. The caller settles the slot
- *  from the write's proven result via restoreSuspendedHeldWrite / by clearing it. */
-function suspendHeldForLiteralWrite(): void {
-  if (heldScheduledWrite) {
-    suspendedHeldWrite = { held: heldScheduledWrite, stopRequested: false };
-    heldScheduledWrite = undefined;
-  }
+ *  noteCliInputWritten. Returns an ownership token, or undefined when nothing
+ *  was held (including when another writer already suspended it). The caller
+ *  settles ONLY its own token via restore/clear; a foreign token is a no-op. */
+function suspendHeldForLiteralWrite(): number | undefined {
+  if (!heldScheduledWrite) return undefined;
+  const id = ++suspendedWriteSeq;
+  suspendedHeldWrite = { id, held: heldScheduledWrite, stopRequested: false };
+  heldScheduledWrite = undefined;
+  return id;
+}
+
+/** Clear a suspended slot only when `token` owns it. A concurrent writer that
+ *  never suspended anything (undefined token) or owns a different slot cannot
+ *  disturb the writer that actually holds the suspended item. */
+function clearSuspendedHeldWrite(token: number | undefined): void {
+  if (token !== undefined && suspendedHeldWrite?.id === token) suspendedHeldWrite = undefined;
 }
 
 /** A literal write proven not to have reached the CLI (framed runner's
  *  `untouched`, or any submissionStarted=false refusal) gives the held write
- *  back its STOP ownership. If STOP arrived while the write was in flight AND
- *  targeted this exact held write, retire it directly — never re-run a global
- *  target selection, which could drift onto another scheduled turn. */
-function restoreSuspendedHeldWrite(): void {
+ *  back its STOP ownership — but only when `token` owns the suspended slot.
+ *  If STOP arrived while the write was in flight AND targeted this exact held
+ *  write, retire it directly, never re-running a global target selection. */
+function restoreSuspendedHeldWrite(token: number | undefined): void {
+  if (token === undefined || suspendedHeldWrite?.id !== token) return;
   const suspended = suspendedHeldWrite;
   suspendedHeldWrite = undefined;
   if (!suspended) return;
@@ -26655,6 +26669,10 @@ async function flushPendingInjections(): Promise<void> {
       }
       revokePromptReadiness();
       idleDetector?.reset();
+      // Ownership token for the held write this injection may suspend. A
+      // concurrent TUI submission that never suspended the slot gets no token
+      // and therefore cannot settle this injection's slot.
+      let heldToken: number | undefined;
       try {
         // Serially：与 startupCommands / raw_input / native-rename 共用同一条
         // 字面命令行写入互斥链（text → beat → Enter 窗口不被拼接）。
@@ -26670,7 +26688,7 @@ async function flushPendingInjections(): Promise<void> {
           // write, also means a STOP arriving while the injection is in flight
           // cannot retire the held write (it latches stopRequested instead).
           // Keep-alive is bot-generated and never touches the held writer.
-          if (item.kind !== 'keepalive') suspendHeldForLiteralWrite();
+          if (item.kind !== 'keepalive') heldToken = suspendHeldForLiteralWrite();
 
           // Record the keep-alive by its actual command fingerprint so the later
           // UserPromptSubmit hook can be matched by content regardless of HTTP
@@ -26689,23 +26707,23 @@ async function flushPendingInjections(): Promise<void> {
         });
         await awaitPtyQuiescence(STARTUP_CMD_QUIET_MS, STARTUP_CMD_CAP_MS);
         // The injection really landed: the held write stays without STOP ownership.
-        suspendedHeldWrite = undefined;
+        clearSuspendedHeldWrite(heldToken);
         log(`Injected command: ${cmd}`);
       } catch (e: any) {
         const provenUnwritten = e instanceof SubmissionWriteError && !e.submissionStarted;
         if (provenUnwritten && webTerminalInputWireDirty()) {
           pendingInjections.unshift(item);
-          restoreSuspendedHeldWrite();
+          restoreSuspendedHeldWrite(heldToken);
           return;
         }
         if (provenUnwritten) {
           // A framed runner's untouched / pre-write refusal proves no byte reached
           // the CLI: restore the held writer (and retire it now if STOP latched).
-          restoreSuspendedHeldWrite();
+          restoreSuspendedHeldWrite(heldToken);
         } else {
           // Ambiguous (a frame may have buffered) or an ordinary failure leaves
           // the CLI state uncertain: the held write stays without STOP ownership.
-          suspendedHeldWrite = undefined;
+          clearSuspendedHeldWrite(heldToken);
         }
         log(`Inject command failed (${cmd}): ${e?.message ?? e}`);
       }
@@ -26746,6 +26764,10 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
 
   log(`TUI text input: writing "${text.substring(0, 80)}" to PTY (after ${navKeyCount} nav keys)`);
   let submittedInputResult: Awaited<ReturnType<CliAdapter['writeInput']>> | undefined;
+  // Owns any held write this TUI submission suspended. Undefined when another
+  // literal writer (e.g. an in-flight injection) already owns the slot; this
+  // submission then never settles that foreign slot.
+  let heldToken: number | undefined;
   try {
     const transaction = await runAmbiguousSubmissionTransaction(
       targetBackend,
@@ -26760,7 +26782,7 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
           // This operator submission bypasses noteCliInputWritten: suspend any
           // held scheduled writer at the literal write edge, settled below from
           // the proven result so a pre-write refusal can restore STOP ownership.
-          suspendHeldForLiteralWrite();
+          heldToken = suspendHeldForLiteralWrite();
           const result = await targetAdapter.writeInput(target, content);
           submittedInputResult = result;
           if (targetBackend.captureAmbiguousSubmissionFence) {
@@ -26803,14 +26825,17 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         }
       }
       logError('TUI text input was rejected, unconfirmed, or crossed a backend replacement');
-      // An explicit pre-write refusal (no byte buffered) gives the held scheduled
-      // write back its STOP ownership; an unconfirmed/ambiguous result leaves it
-      // invalidated because the CLI state cannot be proven.
-      if (submittedInputResult?.submitted === false
-        && submittedInputResult.submissionDisposition !== 'dirty_unknown') {
-        restoreSuspendedHeldWrite();
+      // Only an EXPLICIT zero-byte disposition restores STOP ownership. A result
+      // with no disposition (e.g. Antigravity's unconfirmed {recheck,
+      // proveConsumed}, which may already have produced USER_INPUT) or a
+      // dirty_unknown frame leaves the CLI state unproven, so the held writer
+      // stays invalidated rather than being restored on an ambiguous result.
+      const provenUnwritten = submittedInputResult?.submissionDisposition === 'untouched'
+        || submittedInputResult?.submissionDisposition === 'flushed_invalid';
+      if (provenUnwritten) {
+        restoreSuspendedHeldWrite(heldToken);
       } else {
-        suspendedHeldWrite = undefined;
+        clearSuspendedHeldWrite(heldToken);
       }
       return false;
     }
@@ -26853,16 +26878,16 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
     // submissionStarted=false proves no byte reached the CLI: restore the held
     // writer's STOP ownership. Any other failure leaves the state uncertain.
     if (err instanceof SubmissionWriteError && !err.submissionStarted) {
-      restoreSuspendedHeldWrite();
+      restoreSuspendedHeldWrite(heldToken);
     } else {
-      suspendedHeldWrite = undefined;
+      clearSuspendedHeldWrite(heldToken);
     }
     return false;
   }
 
   // The submission really landed: the held scheduled write stays without STOP
-  // ownership.
-  suspendedHeldWrite = undefined;
+  // ownership. Only this submission's own slot (if any) is cleared.
+  clearSuspendedHeldWrite(heldToken);
   // Clear blocking only after navigation and adapter submission both succeed.
   tuiPromptBlocking = false;
   const wasPromptReady = isPromptReady;
