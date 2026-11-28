@@ -257,6 +257,9 @@ export interface OrdinaryTurnRecoveryState {
    *  whether it was the prompt cache's — for the user-facing explanation. */
   windowMinutes?: number;
   windowFollowsCache?: true;
+  /** Number of absorbed queued follow-up turns folded into this logical turn's
+   *  failure so the failure card can inform the user without spamming N cards. */
+  unprocessedQueuedCount?: number;
 }
 
 /** A continuation has been delivered and is still awaiting its own terminal. */
@@ -295,6 +298,14 @@ export interface OrdinaryTurnRecoveryTerminal {
   providerRetryAtMs?: number;
   /** Worker-reported last answered request (turn_terminal field). */
   providerLastSuccessAtMs?: number;
+  /** Verified host turn into which this queued turn was deterministically folded
+   *  (Claude mid-turn absorption). When it matches the current recovery owner,
+   *  pruning this turn must not raise a separate `recovery_queued_unrecovered`
+   *  card or adopt/clobber the owner. */
+  absorbedIntoHostTurnId?: string;
+  /** Number of unshown/folded absorbed follow-up turns that failed alongside
+   *  this host turn. Carried onto the host's recovery notice when > 0. */
+  unprocessedQueuedCount?: number;
 }
 
 export interface OrdinaryTurnRecoveryDispatch {
@@ -566,6 +577,16 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       const queued = current.queuedLogicalTurnIds ?? [];
       if (!queued.includes(terminal.turnId)) return current;
       const remaining = withQueuedLogicalTurnIds(current, queued.filter(id => id !== terminal.turnId));
+      // A queued follow-up deterministically folded into the current owner's
+      // turn failed (or completed) with that owner rather than running on its
+      // own. Prune it silently so it neither clobbers an awaiting host nor
+      // spams a duplicate `recovery_queued_unrecovered` failure card.
+      const foldedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
+        && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
+          || terminal.absorbedIntoHostTurnId === current.currentTurnId);
+      if (foldedIntoCurrentOwner) {
+        return this.commit(remaining);
+      }
       // The owner's own recovery is in flight (backoff timer, dispatching, or
       // an already-delivered continuation that is still running) or the owner
       // already settled: the successor ran on its own and is simply forgotten
@@ -612,7 +633,10 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     if (current.status !== 'running') return current;
     if (terminal.status === 'completed') {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
-      if (next === undefined) return this.commit({ ...current, status: 'completed' });
+      if (next === undefined) {
+        const { unprocessedQueuedCount: _dropped, ...completedBase } = current;
+        return this.commit({ ...completedBase, status: 'completed' });
+      }
       // Hand the slot to the type-ahead successor Claude is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.
       // The silent marks ride along; commit prunes them to the new owner + queue.
@@ -631,29 +655,37 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       return this.commit({ ...current, status: 'cancelled', nextAttemptAt: undefined });
     }
     if (terminal.errorCode === 'provider_rate_limited') return current;
+    const unprocessedQueuedCount = typeof terminal.unprocessedQueuedCount === 'number'
+      && Number.isInteger(terminal.unprocessedQueuedCount)
+      && terminal.unprocessedQueuedCount > 0
+      ? Math.max(current.unprocessedQueuedCount ?? 0, terminal.unprocessedQueuedCount)
+      : current.unprocessedQueuedCount;
+    const currentWithQueued = unprocessedQueuedCount !== undefined
+      ? { ...current, unprocessedQueuedCount }
+      : current;
     if (this.restoredRunningWithoutRecoveryAuthority) {
-      return this.requireAttention(current, 'recovery_restart_unverified');
+      return this.requireAttention(currentWithQueued, 'recovery_restart_unverified');
     }
     if (terminal.status !== 'failed'
       || terminal.retryable === false
       || (!this.deps.recoverableErrorCodes && terminal.retryable !== true)) {
       const next = {
-        ...current,
+        ...currentWithQueued,
         status: 'attention_required' as const,
         ...(terminal.errorCode ? { lastErrorCode: terminal.errorCode } : {}),
       };
       this.warnOnce(next);
       return next;
     }
-    const causeErrorCode = terminal.errorCode ?? current.causeErrorCode;
-    if (this.deps.continuationsEnabled?.() === false) return this.settleNotContinued(current, terminal, causeErrorCode);
+    const causeErrorCode = terminal.errorCode ?? currentWithQueued.causeErrorCode;
+    if (this.deps.continuationsEnabled?.() === false) return this.settleNotContinued(currentWithQueued, terminal, causeErrorCode);
     if (this.pacing) {
       const pacing = typeof this.pacing === 'function' ? this.pacing() : this.pacing;
-      return this.scheduleWindowedContinuation(current, terminal, causeErrorCode, pacing);
+      return this.scheduleWindowedContinuation(currentWithQueued, terminal, causeErrorCode, pacing);
     }
-    if (current.continuationsStarted >= this.backoffMs.length) {
+    if (currentWithQueued.continuationsStarted >= this.backoffMs.length) {
       const exhausted = {
-        ...current,
+        ...currentWithQueued,
         status: 'exhausted' as const,
         lastErrorCode: terminal.errorCode,
         ...(causeErrorCode ? { causeErrorCode } : {}),
@@ -661,9 +693,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       this.warnOnce(exhausted);
       return exhausted;
     }
-    const delayMs = this.backoffMs[current.continuationsStarted];
+    const delayMs = this.backoffMs[currentWithQueued.continuationsStarted];
     const next = this.commit({
-      ...current,
+      ...currentWithQueued,
       status: 'backoff',
       nextAttemptAt: this.now() + delayMs,
       lastErrorCode: terminal.errorCode,
@@ -1212,9 +1244,16 @@ export function ordinaryTurnRecoveryHandlesTerminal(
   // original owner itself is still running (no continuation dispatched). In any
   // other state its terminal is forgotten by the slot; a failure that the
   // policy owns is raised as the successor's own durable notice, anything else
-  // leaves the fallback notice in charge.
+  // leaves the fallback notice in charge. A queued successor deterministically
+  // folded into the current owner's failure is owned by the host's notice and
+  // silently pruned by onTerminal, so fallback notices must stay quiet too.
+  const queued = current.queuedLogicalTurnIds ?? [];
+  const foldedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
+    && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
+      || terminal.absorbedIntoHostTurnId === current.currentTurnId);
+  if (foldedIntoCurrentOwner && queued.includes(terminal.turnId)) return true;
   return (ownerAwaitingOwnTerminal(current)
-      && (current.queuedLogicalTurnIds ?? []).includes(terminal.turnId))
+      && queued.includes(terminal.turnId))
     || attachedRecoveries.get(session.sessionId)!.coordinator.handlesQueuedFailure(terminal, current);
 }
 

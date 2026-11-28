@@ -3915,6 +3915,8 @@ export function buildOrdinaryRecoveryNoticeCard(
     } : {}),
     errorCodes: [record.causeErrorCode, record.errorCode].filter((code): code is string => !!code),
     ...(record.task ? { task: record.task } : {}),
+    ...(record.unprocessedQueuedCount && record.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: record.unprocessedQueuedCount } : {}),
     failedAt: new Date(record.createdAt),
     ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
     retry: retried
@@ -31135,6 +31137,7 @@ function setupWorkerHandlers(
         // post-terminal summon would create a bubble nobody ever finishes).
         let terminalCardSettlement: Promise<unknown> | undefined;
         let terminalReplyCardSend: Parameters<typeof settleTurnReplyCardTerminal>[2] | undefined;
+        let hostUnshownAbsorbedCount: number | undefined;
         if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
           if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
           terminalReplyCardSend = (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite });
@@ -31144,14 +31147,32 @@ function setupWorkerHandlers(
           try {
             ownReplyRecord = replyCardStore.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
           } catch { /* unreadable record falls through to normal publisher */ }
+          if ((msg.status === 'failed' || msg.status === 'ambiguous') && confirmedHostMembers.size > 0) {
+            let unshownCount = 0;
+            for (const memberId of confirmedHostMembers) {
+              let memberRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+              try {
+                memberRecord = replyCardStore.read(replyCardKey(ds, memberId));
+              } catch { /* unreadable record treated as unshown */ }
+              const memberAlreadyVisible = !!memberRecord?.messageId
+                || !!memberRecord?.pendingCreate
+                || !!memberRecord?.finalCard
+                || memberRecord?.externalFinal === true;
+              if (!memberAlreadyVisible) unshownCount++;
+            }
+            hostUnshownAbsorbedCount = unshownCount;
+          }
           const hasOwnUnifiedFinal = !!ownReplyRecord?.finalCard
             || ownReplyRecord?.externalFinal === true
             || ownAnswered();
+          const memberHasVisibleCard = !!ownReplyRecord?.messageId || !!ownReplyRecord?.pendingCreate;
           const requiresReplyUnansweredNow = requiresReply && msg.status === 'completed' && !answered();
           const foldAbsorbedReplyCard = shouldFoldAbsorbedTurnReplyCard({
             turnId: msg.turnId,
             absorbedIntoTurnId: absorbedHost?.hostTurnId,
             absorbedCoverage: msg.absorbedCoverage,
+            status: msg.status,
+            memberHasVisibleCard,
             scope: ds.scope,
             privateReply: isPrivateReplySession,
             samePrivateReplyRecipient: absorbedSamePrivateRecipient(),
@@ -31173,13 +31194,26 @@ function setupWorkerHandlers(
             && supersededFinalAllowed;
           const waitingForReply = !foldAbsorbedReplyCard && !retireUnshownSupersededFinal
             && requiresReply && msg.status === 'completed' && !answered() && !emptyRequiredReply;
-          const cardTerminal = cardTerminalForRequiredReply(msg, requiresReply, answered);
+          const baseCardTerminal = cardTerminalForRequiredReply(msg, requiresReply, answered);
+          const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
+            ? { ...baseCardTerminal, unprocessedQueuedCount: hostUnshownAbsorbedCount }
+            : baseCardTerminal;
           if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
             forgetDeferredUnifiedReply(ds, msg.turnId);
           }
           const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal)
-            ? retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true },
-              replyCardSend, ownsLifecycleMutation)
+            ? retireReplyCardDisplay(ds, {
+                turnId: msg.turnId,
+                dispatchAttempt: msg.dispatchAttempt,
+                silent: true,
+                ...(foldAbsorbedReplyCard && cardTerminal.status !== 'completed'
+                  ? {
+                      phase: cardTerminal.status,
+                      durationMs: cardTerminal.durationMs,
+                      completedAtMs: cardTerminal.completedAtMs,
+                    }
+                  : {}),
+              }, replyCardSend, ownsLifecycleMutation)
             : waitingForReply
               ? retireReplyCardDisplay(ds, { ...msg, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
                 replyCardSend, ownsLifecycleMutation)
@@ -31295,8 +31329,20 @@ function setupWorkerHandlers(
         // footer receipt, then the 下一步 row and 本轮回顾 panel. Counting the
         // claim here kept every Claude reply card bare. A readonly task
         // continuation does continue a completed turn, so it still owns it.
+        const recoveryUnprocessedQueuedCount = (msg.status === 'failed' || msg.status === 'ambiguous')
+          && confirmedHostMembers.size > 0
+          ? (hostUnshownAbsorbedCount ?? confirmedHostMembers.size)
+          : 0;
+        const recoveryAbsorbedHostId = absorbedLinkEligible() && absorbedHost ? absorbedHost.hostTurnId : undefined;
+        const ordinaryRecoveryTerminal = recoveryAbsorbedHostId || recoveryUnprocessedQueuedCount > 0
+          ? {
+              ...msg,
+              ...(recoveryAbsorbedHostId ? { absorbedIntoHostTurnId: recoveryAbsorbedHostId } : {}),
+              ...(recoveryUnprocessedQueuedCount > 0 ? { unprocessedQueuedCount: recoveryUnprocessedQueuedCount } : {}),
+            }
+          : msg;
         const recoveryOwnsTerminal = (!ordinaryHttpTerminal && msg.status !== 'completed'
-          && ordinaryTurnRecoveryHandlesTerminal(ds.session, msg))
+          && ordinaryTurnRecoveryHandlesTerminal(ds.session, ordinaryRecoveryTerminal))
           || readonlyContinuationOwnsTerminal;
         let recoveryHandled = false;
         // `turn.finished` means this durable callback accepted the worker
@@ -31343,7 +31389,7 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewCompleted(msg.turnId);
         }
         try {
-          if (!ordinaryHttpTerminal) handleOrdinaryTurnRecoveryTerminal(ds.session, msg);
+          if (!ordinaryHttpTerminal) handleOrdinaryTurnRecoveryTerminal(ds.session, ordinaryRecoveryTerminal);
           recoveryHandled = recoveryOwnsTerminal;
         } catch (err) {
           // Recovery projection is durable fail-closed state, but a temporary
@@ -33341,10 +33387,27 @@ function setupWorkerHandlers(
           && msg.status === 'completed'
           && !historicalOwnLedgerFinal
           && !historicalSettledByHost;
+        let historicalHostUnshownCount = 0;
+        if (!historicalLegacy && (msg.status === 'failed' || msg.status === 'ambiguous') && historicalConfirmedMembers.size > 0) {
+          for (const memberId of historicalConfirmedMembers) {
+            let memberRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+            try {
+              memberRecord = historicalReplyStore.read(replyCardKey(ds, memberId));
+            } catch { /* unreadable record treated as unshown */ }
+            const memberAlreadyVisible = !!memberRecord?.messageId
+              || !!memberRecord?.pendingCreate
+              || !!memberRecord?.finalCard
+              || memberRecord?.externalFinal === true;
+            if (!memberAlreadyVisible) historicalHostUnshownCount++;
+          }
+        }
+        const historicalMemberHasVisibleCard = !!historicalOwnRecord?.messageId || !!historicalOwnRecord?.pendingCreate;
         const historicalFoldAbsorbed = !historicalLegacy && shouldFoldAbsorbedTurnReplyCard({
           turnId,
           absorbedIntoTurnId: historicalAbsorbedHost?.hostTurnId,
           absorbedCoverage: msg.absorbedCoverage,
+          status: msg.status,
+          memberHasVisibleCard: historicalMemberHasVisibleCard,
           scope: ds.scope,
           privateReply: historicalPrivateReply,
           samePrivateReplyRecipient: historicalSamePriv,
@@ -33367,8 +33430,18 @@ function setupWorkerHandlers(
         const historicalReplySend: Parameters<typeof settleTurnReplyCardTerminal>[2] =
           (body, type, uuid, beforeWrite) => scopedReply(body, type, turnId, { uuid, beforeWrite });
         if (historicalFoldAbsorbed || historicalRetireUnshownSuperseded) {
-          await retireReplyCardDisplay(ds, { turnId, dispatchAttempt: historicalDispatchAttempt, silent: true },
-            historicalReplySend, ownsDisplay)
+          await retireReplyCardDisplay(ds, {
+            turnId,
+            dispatchAttempt: historicalDispatchAttempt,
+            silent: true,
+            ...(historicalFoldAbsorbed && msg.status !== 'completed'
+              ? {
+                  phase: msg.status,
+                  durationMs: msg.durationMs,
+                  completedAtMs: msg.completedAtMs,
+                }
+              : {}),
+          }, historicalReplySend, ownsDisplay)
             .catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
         } else {
           if (historicalMarkVisibleSuperseded) {
@@ -33377,10 +33450,13 @@ function setupWorkerHandlers(
               ds.chatId,
             ).catch(() => false);
           }
-          const historicalCardTerminal = historicalLegacy
+          const baseHistoricalCardTerminal = historicalLegacy
             ? msg
             : cardTerminalForHistoricalReply(msg, historicalSink, () =>
               readHistoricalOwnFinalId() ?? (historicalSettledByHost ? 'host-settled' : undefined));
+          const historicalCardTerminal = historicalHostUnshownCount > 0
+            ? { ...baseHistoricalCardTerminal, unprocessedQueuedCount: historicalHostUnshownCount }
+            : baseHistoricalCardTerminal;
           await settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay)
             .catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
         }

@@ -103,6 +103,9 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
    *  created by `botmux send`, which may target a consumed mid-turn follow-up
    *  in chat scope rather than the host turn's original topic). */
   deliveredTarget?: import('../core/reply-target.js').SessionReplyTarget;
+  /** Number of unshown queued/absorbed follow-up turns folded into this turn's
+   *  failure card so the user knows those messages were also not processed. */
+  unprocessedQueuedCount?: number;
 }
 
 export type TurnReplyCardEvent =
@@ -112,8 +115,8 @@ export type TurnReplyCardEvent =
   | { kind: 'progress'; text: string }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback'] }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
-  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean }
-  | { kind: 'display_retired'; notice?: string; silent?: boolean }
+  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
+  | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
   | { kind: 'refresh' }
   /** Set or clear the next-step row; valid after the terminal edge too. */
   | { kind: 'next_step'; nextStep?: import('../im/lark/next-step-card.js').NextStepButton }
@@ -332,14 +335,18 @@ export class TurnReplyCardStore {
           : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds: event.orphanAskIds };
       }
       if (event.kind === 'display_retired' && event.silent) {
+        const retiredPhase = event.phase ?? 'completed';
         // A genuinely unshown display needs no provider write. This fast path
         // deliberately shares update()'s lock and beforeEffect/owns barrier:
         // an uncertain first POST, any final payload or an existing terminal
         // outcome must instead use the full publication/recovery protocol below.
-        if ((!replyCardIsTerminal(record) || (record.displayRetired && record.phase === 'completed'))
+        if ((!replyCardIsTerminal(record) || (record.displayRetired && record.phase === retiredPhase))
           && !record.messageId && !record.pendingCreate && !record.finalCard) {
           record.displayRetired = true;
-          record.phase = 'completed';
+          record.phase = retiredPhase;
+          if (event.durationMs !== undefined) record.durationMs = event.durationMs;
+          if (event.completedAtMs !== undefined) record.completedAtMs = event.completedAtMs;
+          if (retiredPhase !== 'completed') delete record.silentTurn;
           delete record.pendingPatch;
           delete record.publishPending;
           delete record.forceRepublish;
@@ -348,10 +355,30 @@ export class TurnReplyCardStore {
         }
       }
       const displayRetirement = event.kind === 'display_retired';
+      let silentVisibleTerminalFallback = false;
       if (event.kind === 'display_retired') {
-        if (!replyCardIsTerminal(record) || record.displayRetired) record.displayRetired = true;
-        event = { kind: 'terminal', phase: record.finalDelivered || event.silent ? 'completed' : 'ambiguous',
-          ...(record.finalDelivered || event.silent ? {} : { notice: event.notice }) };
+        if (event.silent && event.phase && event.phase !== 'completed' && !record.finalDelivered) {
+          // A concurrent start POST beat us to the lock and created a visible
+          // card for this failed/non-completed turn. Settle that visible card in
+          // place with its real terminal phase rather than painting it completed
+          // or blanking its body via displayRetired.
+          silentVisibleTerminalFallback = true;
+          event = {
+            kind: 'terminal',
+            phase: event.phase,
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            ...(event.completedAtMs !== undefined ? { completedAtMs: event.completedAtMs } : {}),
+          };
+        } else {
+          if (!replyCardIsTerminal(record) || record.displayRetired) record.displayRetired = true;
+          event = {
+            kind: 'terminal',
+            phase: record.finalDelivered || event.silent ? 'completed' : 'ambiguous',
+            ...(record.finalDelivered || event.silent ? {} : { notice: event.notice }),
+            ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            ...(event.completedAtMs !== undefined ? { completedAtMs: event.completedAtMs } : {}),
+          };
+        }
       }
       const terminal = replyCardIsTerminal(record) && !record.disconnected;
       record.updatedAtMs = Date.now();
@@ -429,11 +456,24 @@ export class TurnReplyCardStore {
           && record.phase === 'completed' && record.silentTurn === true
           && event.phase === 'failed'
           && !record.finalDelivered && !record.finalCard && !record.displayRetired;
-        if (!terminal || silentFailureReconciliation
+        const queuedCount = typeof event.unprocessedQueuedCount === 'number'
+          && Number.isInteger(event.unprocessedQueuedCount)
+          && event.unprocessedQueuedCount > 0
+          ? event.unprocessedQueuedCount
+          : undefined;
+        const queuedCountUpgrade = terminal
+          && (record.phase === 'failed' || record.phase === 'ambiguous')
+          && (event.phase === 'failed' || event.phase === 'ambiguous')
+          && queuedCount !== undefined
+          && queuedCount > (record.unprocessedQueuedCount ?? 0);
+        if (!terminal || silentFailureReconciliation || queuedCountUpgrade
           || (record.displayRetired && (!displayRetirement || record.finalDelivered))) {
           if (silentFailureReconciliation) {
             record.phase = 'failed';
             delete record.silentTurn;
+            if (queuedCount !== undefined) record.unprocessedQueuedCount = queuedCount;
+          } else if (queuedCountUpgrade) {
+            record.unprocessedQueuedCount = queuedCount;
           } else {
             // Publish a retirement notice with its terminal edge under one lock.
             // A duplicate retirement must never append progress after completion
@@ -453,7 +493,12 @@ export class TurnReplyCardStore {
             // a failed/cancelled card can never also read "no reply needed".
             if (event.silent && record.phase === 'completed') record.silentTurn = true;
             else if (record.phase !== 'completed') delete record.silentTurn;
-            if (!displayRetirement && !recovering) delete record.displayRetired;
+            if ((record.phase === 'failed' || record.phase === 'ambiguous') && queuedCount !== undefined) {
+              record.unprocessedQueuedCount = queuedCount;
+            } else if (record.phase !== 'failed' && record.phase !== 'ambiguous') {
+              delete record.unprocessedQueuedCount;
+            }
+            if ((!displayRetirement || silentVisibleTerminalFallback) && !recovering) delete record.displayRetired;
           }
         }
       } else if (!terminal || allowBackgroundTools) {

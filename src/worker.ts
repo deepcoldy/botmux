@@ -18970,6 +18970,10 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         || emittedFinalOutputTurns.has(candidate)
         || handoffOfferedTurns.has(candidate)
         || (adoptMode && candidate.absorbedReplySent === true);
+      const hostStatus = host?.terminalOutcome?.status;
+      const candidateStatus = candidate.terminalOutcome?.status;
+      const hostAndMemberFailed = (hostStatus === 'failed' || hostStatus === 'ambiguous')
+        && (candidateStatus === 'failed' || candidateStatus === 'ambiguous');
       const coverage = resolveAbsorbedTurnCoverage({
         turnId: candidate.turnId,
         turnDispatchAttempt: candidate.dispatchAttempt,
@@ -18991,6 +18995,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           ? absorbedMarkerWrittenAtMsByKey.get(settledKey)
           : undefined,
         crossPrincipalMismatch,
+        ...(hostAndMemberFailed ? { hostAndMemberFailed: true } : {}),
       });
       if (coverage) absorbedCoverageByTurn.set(candidate, coverage);
     }
@@ -36271,7 +36276,88 @@ function handleClaudeStopFailure(
     },
     now: Date.now,
     emit: (turnId, status, errorCode, dispatchAttempt, retryable, errorDetail) => {
-      emitTurnTerminal(turnId, status, errorCode, dispatchAttempt, undefined, retryable, undefined, errorDetail);
+      const hostTurn = typeof bridgeQueue !== 'undefined' && typeof bridgeQueue.peek === 'function'
+        ? bridgeQueue.peek().find(t => t.turnId === turnId && t.dispatchAttempt === dispatchAttempt)
+        : undefined;
+      const absorbedMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
+      if (typeof resolveAbsorbedTurnCoverage === 'function') {
+        const seen = new Set<string>();
+        const activeSnap = typeof activeTurnAuthority !== 'undefined'
+          ? activeTurnAuthority.snapshot()
+          : undefined;
+        const hostCaller = activeSnap
+          && activeSnap.turnId === turnId
+          && activeSnap.dispatchAttempt === dispatchAttempt
+          ? activeSnap.caller
+          : undefined;
+        const xpiOn = typeof crossPrincipalIsolationOn === 'function' && crossPrincipalIsolationOn();
+        const consider = (memberTurnId: string, memberDispatchAttempt: number | undefined, hasOwnFinal: boolean): void => {
+          if (!memberTurnId || memberTurnId === turnId || seen.has(memberTurnId)) return;
+          if (emittedTurnTerminals.statusOf(sessionId, memberTurnId, memberDispatchAttempt) !== undefined) return;
+          const queuedRecord = queuedTypeAheadTurns.find(q =>
+            q.turnId === memberTurnId && q.dispatchAttempt === memberDispatchAttempt);
+          const crossPrincipalMismatch = xpiOn
+            && (!hostCaller
+              || !queuedRecord?.trustedCaller
+              || typeof compatibleAuthorityPrincipal !== 'function'
+              || !compatibleAuthorityPrincipal(hostCaller, queuedRecord.trustedCaller));
+          const coverage = resolveAbsorbedTurnCoverage({
+            turnId: memberTurnId,
+            turnDispatchAttempt: memberDispatchAttempt,
+            hostTurnId: turnId,
+            hostDispatchAttempt: dispatchAttempt,
+            hostIsLocal: hostTurn?.isLocal === true,
+            hasOwnFinal,
+            hostHasExplicitFinal: false,
+            settledByHostFinal: false,
+            crossPrincipalMismatch,
+            hostAndMemberFailed: true,
+          });
+          if (!coverage) return;
+          seen.add(memberTurnId);
+          absorbedMembers.push({
+            turnId: memberTurnId,
+            ...(memberDispatchAttempt !== undefined ? { dispatchAttempt: memberDispatchAttempt } : {}),
+          });
+        };
+        for (const absorbed of hostTurn?.absorbedTurns ?? []) {
+          consider(absorbed.turnId, absorbed.dispatchAttempt, absorbed.absorbedReplySent === true);
+        }
+        for (const queued of queuedTypeAheadTurns) {
+          if (queued.inputConsumed === true
+            && queued.absorbedIntoTurnId === turnId
+            && queued.absorbedIntoDispatchAttempt === dispatchAttempt) {
+            consider(queued.turnId, queued.dispatchAttempt, false);
+          }
+        }
+      }
+      if (hostTurn) {
+        hostTurn.terminalOutcome = status === 'ambiguous'
+          ? { status: 'ambiguous', errorCode, retryable: false }
+          : { status: 'failed', errorCode, retryable };
+        hostTurn.terminalObserved = true;
+        if (errorDetail) hostTurn.terminalErrorDetail = errorDetail;
+      }
+      if (absorbedMembers.length > 0) {
+        emitTurnTerminal(
+          turnId, status, errorCode, dispatchAttempt, undefined, retryable, undefined, errorDetail,
+          undefined, undefined, undefined,
+          { absorbedTurnIds: absorbedMembers.map(member => member.turnId) },
+        );
+        for (const member of absorbedMembers) {
+          emitTurnTerminal(
+            member.turnId, status, errorCode, member.dispatchAttempt, undefined, retryable, undefined, errorDetail,
+            undefined, undefined, undefined,
+            {
+              absorbedIntoTurnId: turnId,
+              ...(dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: dispatchAttempt } : {}),
+              absorbedCoverage: 'host_execution',
+            },
+          );
+        }
+      } else {
+        emitTurnTerminal(turnId, status, errorCode, dispatchAttempt, undefined, retryable, undefined, errorDetail);
+      }
     },
     notify: (errorCode, replyTurnId) => {
       send({

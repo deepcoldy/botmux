@@ -95,6 +95,10 @@ export interface AbsorbedTurnCoverageInput {
   absorbedMarkerWrittenAtMs?: number;
   /** Cross-principal isolation detected incompatible or unproven principals between host and member. */
   crossPrincipalMismatch?: boolean;
+  /** Both host and absorbed member ended in a failed/ambiguous terminal
+   *  propagated from the host's failure (e.g. StopFailure / API error). An
+   *  earlier explicit final on the host must not prevent failure-folding. */
+  hostAndMemberFailed?: boolean;
 }
 
 /** Worker-side deterministic classification of whether an absorbed turn was
@@ -110,7 +114,7 @@ export function resolveAbsorbedTurnCoverage(
   if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
   if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
-  if (!input.hostHasExplicitFinal) return 'host_execution';
+  if (!input.hostHasExplicitFinal || input.hostAndMemberFailed === true) return 'host_execution';
   if (input.settledByHostFinal) return 'settled';
   if (input.ledgerKind === 'unknown') return undefined;
   if (input.hostFinalSettlementIneligible) return undefined;
@@ -135,6 +139,10 @@ export interface DaemonAbsorbedFoldInput {
   turnId: string;
   absorbedIntoTurnId?: string;
   absorbedCoverage?: AbsorbedTurnCoverage;
+  /** Terminal status of this absorbed member turn (defaults to 'completed' when omitted). */
+  status?: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+  /** True when this member turn already has a visible reply card (created or POST in flight). */
+  memberHasVisibleCard?: boolean;
   /** Whether the daemon session's scope is `'thread'` or `'chat'`. */
   scope?: 'chat' | 'thread';
   /** Whether private-reply mode is active on this session. */
@@ -158,6 +166,12 @@ export interface DaemonAbsorbedFoldInput {
 export function shouldFoldAbsorbedTurnReplyCard(input: DaemonAbsorbedFoldInput): boolean {
   if (!input.absorbedIntoTurnId || input.absorbedIntoTurnId === input.turnId) return false;
   if (!input.absorbedCoverage) return false;
+  // A failed/non-completed absorbed member that already created its own visible
+  // card must update that existing card in place (never turn green or stay stuck
+  // working). Only unshown queued/absorbed failures fold into the host card.
+  if (input.status && input.status !== 'completed' && input.memberHasVisibleCard === true) {
+    return false;
+  }
   if (input.hasOwnFinal || input.requiresReplyUnanswered) return false;
   if (input.memberHasCrossChatOrigin) return false;
   if (input.privateReply && input.samePrivateReplyRecipient !== true) return false;
