@@ -24052,24 +24052,7 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v': {
-    if (process.argv.includes('--json')) {
-      const { runningBuildProvenance } = await import('./utils/build-provenance.js');
-      const { runtimeBuildIdentity } = await import('./utils/runtime-build-id.js');
-      const runtime = runtimeBuildIdentity();
-      const provenance = runningBuildProvenance();
-      console.log(JSON.stringify({
-        version: getVersion(),
-        gitSha: provenance?.commit ?? null,
-        dirty: provenance?.dirty ?? null,
-        sourceId: provenance?.sourceId ?? null,
-        runtimeBuildId: runtime.status === 'known' ? runtime.id : null,
-      }));
-    } else {
-      console.log(getVersion());
-    }
-    break;
-  }
+  case '-v':      console.log(getVersion()); break;
   case '__pty-smoke': {
     try {
       const { runNativePtySmoke } = await import('./cli/pty-smoke.js');

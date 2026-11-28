@@ -13,4 +13,3 @@ const distRoot = join(projectRoot, 'dist');
 const buildId = computeRuntimeBuildId(collectCompiledRuntimeEntries(sourceRoot, distRoot));
 writeFileSync(join(distRoot, '.runtime-build-id'), `${buildId}\n`, 'utf8');
 process.stdout.write(`runtime build id: ${buildId.slice(0, 12)}\n`);
-

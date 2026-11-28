@@ -32,7 +32,6 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { execFileSync } from 'node:child_process';
 import { makeNativeEmbedPlugin } from './bun-native-embed-plugin.mjs';
 import { warnIfBunVersionDrifts } from './check-bun-version.mjs';
 import { resolveCanvasSkiaNative } from './resolve-canvas-native.mjs';
@@ -65,25 +64,15 @@ const RELEASE_TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const args = { target: undefined, out: undefined, all: false, allowDirty: false };
+  const args = { target: undefined, out: undefined, all: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') args.all = true;
     else if (a === '--target') args.target = argv[++i];
     else if (a === '--out') args.out = argv[++i];
-    else if (a === '--allow-dirty') args.allowDirty = true;
     else throw new Error(`unknown arg: ${a}`);
   }
   return args;
-}
-
-function gitHead() {
-  try {
-    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return /^[a-f0-9]{40}$/.test(head) ? head : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Map a `bun-<plat>-<arch>` target string to Node's platform/arch tokens. */
@@ -252,7 +241,7 @@ function adhocResignDarwin(outfile) {
   console.log(`🔐 ad-hoc signed ${outfile}`);
 }
 
-async function buildOne({ target, out, allowDirty }) {
+async function buildOne({ target, out }) {
   const { platform, arch } = targetToPlatformArch(target);
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
   // resolveCanvasSkiaNative below may download a ~30 MB tarball for the target —
@@ -262,20 +251,6 @@ async function buildOne({ target, out, allowDirty }) {
   if (!existsSync(entry)) {
     throw new Error('dist/standalone-entry.js missing — run `bun run build` first (this bundles from dist/, it does not run tsc).');
   }
-
-  // dist 必须由当前 src 编译：本脚本不跑 tsc，陈旧 dist 会打出「版本号新、代码旧」的包，
-  // 版本串与 smoke 都看不出来。provenance 随包烧进二进制，部署端用 --version --json 核对提交。
-  const { BUILD_PROVENANCE_FILE, checkDistFreshness, distFingerprint, sourceFingerprint } = await import('../dist/utils/build-provenance.js');
-  const provenancePath = join(REPO_ROOT, 'dist', BUILD_PROVENANCE_FILE);
-  const recorded = existsSync(provenancePath) ? readFileSync(provenancePath, 'utf8') : undefined;
-  const freshness = checkDistFreshness(recorded, sourceFingerprint(join(REPO_ROOT, 'src')), {
-    currentDistId: distFingerprint(join(REPO_ROOT, 'dist')),
-    currentCommit: gitHead(),
-    // CI 的 checkout 一次性且由 tag 定版，流水线自身还会改写 package.json 等；本地默认拒绝脏树。
-    allowDirty: Boolean(allowDirty) || process.env.CI === 'true',
-  });
-  if (!freshness.ok) throw new Error(`refusing to bundle stale dist (${freshness.reason}): ${freshness.detail}`);
-  const provenance = freshness.provenance;
 
   const libc = platform === 'linux' && target ? (target.includes('-musl') ? 'musl' : 'glibc') : null;
   const { ptyNode, spawnHelper } = resolveNodePtyNative(platform, arch, libc);
@@ -297,8 +272,7 @@ async function buildOne({ target, out, allowDirty }) {
     // identifier is absent under Node — where the disk read still works — and only
     // this compiled path needs the constant.
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
-      '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId),
-      '__BOTMUX_BUILD_PROVENANCE__': JSON.stringify(JSON.stringify(provenance)) },
+      '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId) },
     plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode })],
   });
   if (!result.success) {
@@ -306,7 +280,7 @@ async function buildOne({ target, out, allowDirty }) {
     throw new Error(`bun build failed for ${target ?? 'host'}`);
   }
   if (platform === 'darwin') adhocResignDarwin(outfile);
-  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; commit=${provenance.commit ?? 'no-git'}${provenance.dirty ? '+dirty' : ''}; pty.node=${ptyNode}${spawnHelper ? `, spawn-helper=${spawnHelper}` : ''}${skiaNode ? `, skia=${skiaNode}` : ''})`);
+  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; pty.node=${ptyNode}${spawnHelper ? `, spawn-helper=${spawnHelper}` : ''}${skiaNode ? `, skia=${skiaNode}` : ''})`);
   return outfile;
 }
 
@@ -319,7 +293,7 @@ async function main() {
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
   if (args.all) {
-    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined, allowDirty: args.allowDirty });
+    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined });
   } else {
     await buildOne(args);
   }
