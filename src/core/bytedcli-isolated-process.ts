@@ -7,32 +7,35 @@ import { BytedcliBrokerError, type BytedcliChildInvocation, type BytedcliTrusted
 const libraries = ['/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu', '/lib/aarch64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/lib64', '/usr/lib64'];
 const networkFiles = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/pki/tls/certs'];
 const contains = (parent: string, child: string) => { const rel = relative(parent, child); return rel === '' || !rel.startsWith('..') && !isAbsolute(rel); };
-function fail(): never { throw new BytedcliBrokerError('executor_unavailable'); }
+function fail(reason: string): never {
+  console.error(`[bytedcli-isolation] ${reason}`);
+  throw new BytedcliBrokerError('executor_unavailable');
+}
 
 /** Only the runtime, frozen installation/dependency trees, fixed system
  * libraries/CA/DNS and this request enter a new root. In particular, neither
  * the host root, HOME, privateRoot, nor the host PID view is mounted. A missing
  * kernel feature is an execution failure, never permission to run natively. */
 export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, cli: BytedcliTrustedCli, requestRoot: string): BytedcliChildInvocation {
-  if (process.platform !== 'linux') fail();
-  const bwrap = systemBwrapPath(); if (!bwrap) fail();
+  if (process.platform !== 'linux') fail('platform');
+  const bwrap = systemBwrapPath(); if (!bwrap) fail('bwrap-missing');
   const tool = statSync(bwrap);
-  if (tool.uid !== 0 || tool.mode & 0o022 || !cli.stillCurrent()) fail();
+  if (tool.uid !== 0 || tool.mode & 0o022 || !cli.stillCurrent()) fail('bwrap-metadata');
   const home = invocation.env.HOME;
   if (!home || !isAbsolute(requestRoot) || resolve(requestRoot) !== requestRoot || requestRoot === '/'
-    || dirname(home) !== requestRoot || dirname(invocation.cwd) !== requestRoot) fail();
+    || dirname(home) !== requestRoot || dirname(invocation.cwd) !== requestRoot) fail('request-layout');
   const requestStat = lstatSync(requestRoot);
   if (!requestStat.isDirectory() || requestStat.isSymbolicLink() || requestStat.mode & 0o077
-    || process.getuid && requestStat.uid !== process.getuid()) fail();
+    || process.getuid && requestStat.uid !== process.getuid()) fail('request-root');
   const args = ['--die-with-parent', '--new-session', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
     '--cap-drop', 'ALL', '--clearenv', '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
   const bound = new Set<string>();
   const bind = (source: string, system = false) => {
     if (!isAbsolute(source) || resolve(source) !== source || source === '/' || source === process.env.HOME
-      || contains(source, requestRoot) || contains(requestRoot, source)) fail();
+      || contains(source, requestRoot) || contains(requestRoot, source)) fail('bind-layout');
     if (!existsSync(source)) return; // absent Node ancestor search roots remain frozen by cli.stillCurrent()
     const real = realpathSync(source); const stat = statSync(real);
-    if ((!stat.isDirectory() && !stat.isFile()) || stat.mode & 0o022 || system && stat.uid !== 0) fail();
+    if ((!stat.isDirectory() && !stat.isFile()) || stat.mode & 0o022 || system && stat.uid !== 0) fail('bind-metadata');
     if (bound.has(source)) return;
     bound.add(source); args.push('--ro-bind', real, source);
   };
@@ -45,19 +48,19 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
   if (builtinSupport) bind(builtinSupport);
   bind(cli.executable);
   if (cli.dbRuntime) {
-    if (!cli.dbRuntime.stillCurrent()) fail();
+    if (!cli.dbRuntime.stillCurrent()) fail('db-runtime-stale');
     // Source aliases are protected host paths, but only the independent code
     // executable is needed inside the request namespace.
     bind(cli.dbRuntime.executable);
   }
   if (cli.pythonRuntime) {
-    if (!cli.pythonRuntime.stillCurrent()) fail();
+    if (!cli.pythonRuntime.stillCurrent()) fail('python-runtime-stale');
     for (const path of cli.pythonRuntime.protectedPaths) bind(path, true);
     bind(cli.pythonRuntime.executable, true);
   }
-  if (cli.prefixArgs?.[0] && ![...bound].some(root => contains(root, cli.prefixArgs![0]!))) fail();
+  if (cli.prefixArgs?.[0] && ![...bound].some(root => contains(root, cli.prefixArgs![0]!))) fail('prefix-not-bound');
   for (const key of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
-    const path = invocation.env[key]; if (path) { if (!existsSync(path)) fail(); bind(path); }
+    const path = invocation.env[key]; if (path) { if (!existsSync(path)) fail('certificate-missing'); bind(path); }
   }
   args.push('--ro-bind', requestRoot, requestRoot, '--bind', home, home, '--bind', invocation.cwd, invocation.cwd,
     '--chdir', invocation.cwd, '--remount-ro', '/tmp', '--remount-ro', '/');
