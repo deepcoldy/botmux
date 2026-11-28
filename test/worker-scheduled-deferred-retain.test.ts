@@ -1338,4 +1338,100 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(h.scope.pendingMessages).toEqual([runA]);
     expect(rejections(runA.turnId)).toBe(0);
   });
+
+  it('a successful token-less TUI submission invalidates the slot so a later untouched injection cannot restore the held write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // Injection suspends A (takes the token), then its physical write stays in
+    // flight. Releasing it throws a proven-unwritten error so the injection's
+    // own settlement tries to restore its token.
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => {
+      beforeWrite?.();
+      await injectionInFlight;
+      throw new h.scope.SubmissionWriteError('framed untouched', undefined, false);
+    });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+
+    // A concurrent TUI submit succeeds while the injection still owns the slot.
+    // It gets no token, but a REAL successful operator input must invalidate the
+    // held ownership regardless of token ownership.
+    const handleTuiTextInput = armTuiTextInput(h.scope, { submitted: true });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(true);
+
+    // The injection then settles as proven-unwritten and tries to restore A.
+    releaseInjection();
+    await flushInjections;
+    // The successful TUI already invalidated the slot: A is not restored.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    // STOP must keep A: the TUI success, not the held write, owns the CLI now.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a successful token-less TUI submission after the injection restored A still invalidates the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // Both writes park on their own deferred edges. The injection suspends A
+    // first; the TUI's suspend finds the slot occupied and gets no token.
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    let releaseTui!: () => void;
+    const tuiInFlight = new Promise<void>(resolve => { releaseTui = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => {
+      beforeWrite?.();
+      await injectionInFlight;
+      throw new h.scope.SubmissionWriteError('framed untouched', undefined, false);
+    });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+
+    // TUI write parks AFTER its (token-less) suspend, before returning success.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await tuiInFlight;
+      return { submitted: true };
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'hello');
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1));
+
+    // Injection settles untouched first: its token restores A to the held slot.
+    releaseInjection();
+    await vi.waitFor(() => expect(h.scope.heldScheduledWrite?.item).toBe(runA));
+
+    // TUI then succeeds with no token: it must still clear the restored held writer.
+    releaseTui();
+    const ok = await tuiDone;
+    expect(ok).toBe(true);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
 });

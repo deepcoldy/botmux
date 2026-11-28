@@ -13554,18 +13554,25 @@ function suspendHeldForLiteralWrite(): number | undefined {
   return id;
 }
 
-/** Clear a suspended slot only when `token` owns it. A concurrent writer that
- *  never suspended anything (undefined token) or owns a different slot cannot
- *  disturb the writer that actually holds the suspended item. */
-function clearSuspendedHeldWrite(token: number | undefined): void {
-  if (token !== undefined && suspendedHeldWrite?.id === token) suspendedHeldWrite = undefined;
+/** A literal write that really landed — or whose result is ambiguous/unconfirmed
+ *  and may have reached the CLI — takes the CLI away from any held scheduled
+ *  writer. Invalidate BOTH the active held slot and one another writer may still
+ *  have suspended. Unlike restore, this takes no ownership token: a successful
+ *  operator input must not leave STOP ownership on a write that no longer owns
+ *  the CLI even when the settling writer never suspended the slot itself (e.g.
+ *  a TUI submit that started while an injection already held the suspended slot). */
+function invalidateHeldForLiteralWrite(): void {
+  heldScheduledWrite = undefined;
+  suspendedHeldWrite = undefined;
 }
 
 /** A literal write proven not to have reached the CLI (framed runner's
  *  `untouched`, or any submissionStarted=false refusal) gives the held write
  *  back its STOP ownership — but only when `token` owns the suspended slot.
- *  If STOP arrived while the write was in flight AND targeted this exact held
- *  write, retire it directly, never re-running a global target selection. */
+ *  A foreign/undefined token is a no-op: a writer that never suspended the slot
+ *  must not restore a held item another writer displaced. If STOP arrived while
+ *  the write was in flight AND targeted this exact held write, retire it
+ *  directly, never re-running a global target selection. */
 function restoreSuspendedHeldWrite(token: number | undefined): void {
   if (token === undefined || suspendedHeldWrite?.id !== token) return;
   const suspended = suspendedHeldWrite;
@@ -26706,8 +26713,9 @@ async function flushPendingInjections(): Promise<void> {
           }
         });
         await awaitPtyQuiescence(STARTUP_CMD_QUIET_MS, STARTUP_CMD_CAP_MS);
-        // The injection really landed: the held write stays without STOP ownership.
-        clearSuspendedHeldWrite(heldToken);
+        // The injection really landed. A keep-alive never suspended the held
+        // writer (heldToken stays undefined), so it must not invalidate it.
+        if (heldToken !== undefined) invalidateHeldForLiteralWrite();
         log(`Injected command: ${cmd}`);
       } catch (e: any) {
         const provenUnwritten = e instanceof SubmissionWriteError && !e.submissionStarted;
@@ -26720,10 +26728,11 @@ async function flushPendingInjections(): Promise<void> {
           // A framed runner's untouched / pre-write refusal proves no byte reached
           // the CLI: restore the held writer (and retire it now if STOP latched).
           restoreSuspendedHeldWrite(heldToken);
-        } else {
+        } else if (heldToken !== undefined) {
           // Ambiguous (a frame may have buffered) or an ordinary failure leaves
           // the CLI state uncertain: the held write stays without STOP ownership.
-          clearSuspendedHeldWrite(heldToken);
+          // A keep-alive never owned the slot and must leave the held writer alone.
+          invalidateHeldForLiteralWrite();
         }
         log(`Inject command failed (${cmd}): ${e?.message ?? e}`);
       }
@@ -26835,7 +26844,7 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
       if (provenUnwritten) {
         restoreSuspendedHeldWrite(heldToken);
       } else {
-        clearSuspendedHeldWrite(heldToken);
+        invalidateHeldForLiteralWrite();
       }
       return false;
     }
@@ -26880,14 +26889,14 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
     if (err instanceof SubmissionWriteError && !err.submissionStarted) {
       restoreSuspendedHeldWrite(heldToken);
     } else {
-      clearSuspendedHeldWrite(heldToken);
+      invalidateHeldForLiteralWrite();
     }
     return false;
   }
 
   // The submission really landed: the held scheduled write stays without STOP
   // ownership. Only this submission's own slot (if any) is cleared.
-  clearSuspendedHeldWrite(heldToken);
+  invalidateHeldForLiteralWrite();
   // Clear blocking only after navigation and adapter submission both succeed.
   tuiPromptBlocking = false;
   const wasPromptReady = isPromptReady;
