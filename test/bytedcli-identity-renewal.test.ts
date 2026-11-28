@@ -11,7 +11,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const renew = vi.fn();
-vi.mock('../src/services/bytedcli-auth.js', () => ({ renewBytedcliJwts: (openId: string) => renew(openId) }));
+vi.mock('../src/services/bytedcli-auth.js', () => ({
+  renewBytedcliJwts: (openId: string) => renew(openId),
+  // Bun rejects a missing named export eagerly, including transitive consumers
+  // loaded by cli-identity; the renewal test still owns the mocked renewal call.
+  bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
+}));
 
 const {
   trackBytedcliIdentityRenewal,
