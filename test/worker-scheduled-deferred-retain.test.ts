@@ -1513,4 +1513,57 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(h.scope.pendingMessages).toEqual([]);
     expect(rejections(runA.turnId)).toBe(1);
   });
+
+  it('a TUI submission whose navigation is rejected before writeInput never touches the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // Real submitTuiTextInput: the first navigation key is rejected, so it
+    // returns false before writeInput is ever invoked.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.backend.sendSpecialKeys = vi.fn(() => false);
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const ok = await handleTuiTextInput(['Down'], 'hello');
+    expect(ok).toBe(false);
+    // The write edge was never reached: no adapter write, no suspend, and the
+    // held writer must survive untouched.
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    // STOP still owns the held write: retire it once.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a TUI submission whose transaction throws before writeInput leaves the held writer untouched', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // The submission transaction fails before the submit callback (and thus
+    // writeInput) ever runs: nothing reaches the CLI.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.runAmbiguousSubmissionTransaction = vi.fn(async () => {
+      throw new Error('journal unavailable before submit');
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const ok = await handleTuiTextInput(['Down'], 'hello');
+    expect(ok).toBe(false);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
 });

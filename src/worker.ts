@@ -26790,6 +26790,12 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
   // literal writer (e.g. an in-flight injection) already owns the slot; this
   // submission then never settles that foreign slot.
   let heldToken: number | undefined;
+  // Set only once the adapter's writeInput callback runs (the literal write
+  // edge). A navigation-key rejection or a failed isCurrent() check makes
+  // submitTuiTextInput return before writeInput, so an early failure must not
+  // invalidate/restore the held writer — nothing reached the CLI yet. Distinct
+  // from submittedInputResult, since an adapter may legally return void.
+  let literalWriteStarted = false;
   try {
     const transaction = await runAmbiguousSubmissionTransaction(
       targetBackend,
@@ -26804,6 +26810,7 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
           // This operator submission bypasses noteCliInputWritten: suspend any
           // held scheduled writer at the literal write edge, settled below from
           // the proven result so a pre-write refusal can restore STOP ownership.
+          literalWriteStarted = true;
           heldToken = suspendHeldForLiteralWrite();
           const result = await targetAdapter.writeInput(target, content);
           submittedInputResult = result;
@@ -26856,7 +26863,9 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         || submittedInputResult?.submissionDisposition === 'flushed_invalid';
       if (provenUnwritten) {
         restoreSuspendedHeldWrite(heldToken);
-      } else {
+      } else if (literalWriteStarted) {
+        // The write edge was reached but its result is ambiguous/unconfirmed:
+        // the CLI state cannot be proven, so the held writer loses STOP ownership.
         invalidateHeldForLiteralWrite();
       }
       return false;
@@ -26898,17 +26907,20 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
       });
     }
     // submissionStarted=false proves no byte reached the CLI: restore the held
-    // writer's STOP ownership. Any other failure leaves the state uncertain.
+    // writer's STOP ownership. Any other failure after the write edge leaves the
+    // state uncertain; a failure before writeInput (navigation rejected) must
+    // leave the held writer completely untouched.
     if (err instanceof SubmissionWriteError && !err.submissionStarted) {
       restoreSuspendedHeldWrite(heldToken);
-    } else {
+    } else if (literalWriteStarted) {
       invalidateHeldForLiteralWrite();
     }
     return false;
   }
 
   // The submission really landed: the held scheduled write stays without STOP
-  // ownership. Only this submission's own slot (if any) is cleared.
+  // ownership. Only reached after the write edge, so this is always a real
+  // operator input that took the CLI.
   invalidateHeldForLiteralWrite();
   // Clear blocking only after navigation and adapter submission both succeed.
   tuiPromptBlocking = false;
