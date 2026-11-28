@@ -12,7 +12,7 @@ export function discoverBytedcliPythonRuntime(): BytedcliTrustedPythonRuntime | 
   try {
     if (process.platform !== 'linux') return undefined;
     const alias = '/usr/bin/python3', executable = realpathSync(alias);
-    const version = /^\/usr\/bin\/python(3\.(?:1[1-9]|[2-9]\d))$/.exec(executable)?.[1];
+    const version = /^\/usr\/bin\/python(3\.(?:1[0-9]|[2-9]\d))$/.exec(executable)?.[1];
     if (!version) return undefined;
     const library = `/usr/lib/python${version}`;
     for (const path of [executable, library]) {
