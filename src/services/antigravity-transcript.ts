@@ -400,6 +400,14 @@ export interface AntigravityTranscriptState {
    *  accepted as callback-less command-result evidence; poll results can be
    *  physically written before their lower-step tool_call. */
   pendingTaskRunningStep?: number;
+  /** End step of the `PLANNER_RESPONSE` batch that launched `pendingTaskRunningStep`.
+   *  A sibling tool call at `pendingTaskRunningStep + 1 <= pendingTaskRunningBatchEndStep`
+   *  is another call in the same batch, never this command's completion result. */
+  pendingTaskRunningBatchEndStep?: number;
+  /** True when `hasPendingTaskResult` / `pendingTaskResultIds` was tentatively
+   *  recorded from `pendingTaskRunningStep + 1` (used when the launching
+   *  `PLANNER_RESPONSE` arrives physically after its `GENERIC` records). */
+  pendingTaskRunningResultAtNextStep?: boolean;
   /** Task ID that owns pendingTaskRunningStep and any adjacent DONE evidence.
    *  Recovery of one known command must not clear its running siblings. */
   pendingTaskRunningTaskId?: string;
@@ -410,6 +418,9 @@ export interface AntigravityTranscriptState {
   /** Known task IDs with their own adjacent DONE evidence. Unlike the legacy
    *  singleton fields, this survives interleaved RUNNING records. */
   pendingTaskResultIds?: string[];
+  /** Step range `[startStep, endStep]` of the latest `PLANNER_RESPONSE`
+   *  `tool_calls` batch in the current turn (`step + 1 .. step + length`). */
+  pendingToolBatch?: { startStep: number; endStep: number };
   /** Launched subagents whose first notifications have not arrived,
    *  deduplicated by id. A notification can request guidance rather than
    *  finish the work; send_message does not re-arm this wait because it does
@@ -507,6 +518,12 @@ export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): b
   return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length;
 }
 
+function toolBatchState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  return state?.pendingToolBatch
+    ? { pendingToolBatch: { ...state.pendingToolBatch } }
+    : {};
+}
+
 function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const hasPending = !!state?.hasPendingTask || !!state?.pendingTaskIds?.length;
   const resultIds = state?.pendingTaskResultIds?.filter(id => state.pendingTaskIds?.includes(id));
@@ -515,6 +532,9 @@ function commandState(state: AntigravityTranscriptState | undefined): Antigravit
     ...(state?.pendingTaskIds?.length ? { pendingTaskIds: [...state.pendingTaskIds] } : {}),
     ...(state?.hasPendingAnonymousTask ? { hasPendingAnonymousTask: true } : {}),
     ...(state?.pendingTaskRunningStep !== undefined ? { pendingTaskRunningStep: state.pendingTaskRunningStep } : {}),
+    ...(state?.pendingTaskRunningBatchEndStep !== undefined
+      ? { pendingTaskRunningBatchEndStep: state.pendingTaskRunningBatchEndStep } : {}),
+    ...(state?.pendingTaskRunningResultAtNextStep ? { pendingTaskRunningResultAtNextStep: true } : {}),
     ...(state?.pendingTaskRunningTaskId ? { pendingTaskRunningTaskId: state.pendingTaskRunningTaskId } : {}),
     ...(state?.hasPendingTaskResult ? { hasPendingTaskResult: true } : {}),
     ...(resultIds?.length ? { pendingTaskResultIds: [...resultIds] } : {}),
@@ -526,6 +546,7 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
     ...commandState(state),
     ...(state?.pendingSubagentIds?.length ? { pendingSubagentIds: [...state.pendingSubagentIds] } : {}),
     ...ignoredDaemonTaskState(state),
+    ...toolBatchState(state),
   };
 }
 
@@ -736,6 +757,8 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
       pendingTaskIds: _taskIds,
       hasPendingAnonymousTask: _anonymous,
       pendingTaskRunningStep: _step,
+      pendingTaskRunningBatchEndStep: _batchEnd,
+      pendingTaskRunningResultAtNextStep: _resAtNext,
       pendingTaskRunningTaskId: _taskId,
       hasPendingTaskResult: _res,
       pendingTaskResultIds: _resultIds,
@@ -832,9 +855,16 @@ function foldRecord(
       state = abandonSubagentWaits(state, obj.tool_calls);
       state = abandonCommandWaits(state, obj.tool_calls);
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
+      const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
+        ? { startStep: obj.step_index + 1, endStep: obj.step_index + obj.tool_calls.length }
+        : undefined;
       if (obj.tool_calls.every(isTaskPollToolCall)) {
         const { pendingDaemonHints: _staleDaemon, ...rest } = state;
-        return daemonHints ? { ...rest, pendingDaemonHints: daemonHints } : rest;
+        return {
+          ...rest,
+          ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
+          ...(batch ? { pendingToolBatch: batch } : {}),
+        };
       }
       const hasOrdinaryForeground = obj.tool_calls.some((call: any) =>
         !isTaskPollToolCall(call) && !isSubagentLaunchToolCall(call));
@@ -842,11 +872,37 @@ function foldRecord(
       // planner batch's immediate tool-result range. It is provenance for that
       // wait, not foreground recovery; genuinely separate foreground work
       // (including older step numbers from observed real logs) may still clear.
-      const runningBelongsToPlannerBatch = state.pendingTaskRunningStep !== undefined
-        && typeof obj.step_index === 'number'
-        && Number.isInteger(obj.step_index)
-        && obj.step_index < state.pendingTaskRunningStep
-        && state.pendingTaskRunningStep <= obj.step_index + obj.tool_calls.length;
+      const runningBelongsToPlannerBatch = batch !== undefined
+        && state.pendingTaskRunningStep !== undefined
+        && batch.startStep <= state.pendingTaskRunningStep
+        && state.pendingTaskRunningStep <= batch.endStep;
+      // When the launching PLANNER_RESPONSE arrives physically after its GENERIC
+      // records, discard a tentative `step + 1` result that was actually a
+      // sibling tool call slot in this same batch.
+      if (runningBelongsToPlannerBatch && batch
+        && state.pendingTaskRunningResultAtNextStep
+        && state.pendingTaskRunningStep! + 1 <= batch.endStep) {
+        const siblingTaskId = state.pendingTaskRunningTaskId;
+        const filteredResultIds = siblingTaskId
+          ? state.pendingTaskResultIds?.filter(id => id !== siblingTaskId)
+          : state.pendingTaskResultIds;
+        const {
+          hasPendingTaskResult: _siblingRes,
+          pendingTaskResultIds: _siblingResIds,
+          pendingTaskRunningResultAtNextStep: _siblingAtNext,
+          ...withoutSiblingResult
+        } = state;
+        state = {
+          ...withoutSiblingResult,
+          ...(filteredResultIds?.length ? {
+            pendingTaskResultIds: filteredResultIds,
+            hasPendingTaskResult: true,
+          } : {}),
+        };
+      }
+      if (runningBelongsToPlannerBatch && batch && state.hasPendingTask) {
+        state = { ...state, pendingTaskRunningBatchEndStep: batch.endStep };
+      }
       const foregroundRecovery = hasOrdinaryForeground && !runningBelongsToPlannerBatch;
       // Ordinary foreground work retains the legacy recovery heuristic. A
       // subagent launch is narrower: it recovers a missing callback only after
@@ -877,6 +933,7 @@ function foldRecord(
         ...subagentState(state.pendingSubagentIds),
         ...ignoredDaemonTaskState(state),
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
+        ...(batch ? { pendingToolBatch: batch } : {}),
       };
     }
     const text = typeof obj.content === 'string' ? obj.content : '';
@@ -921,12 +978,20 @@ function foldRecord(
     const {
       hasPendingTaskResult: _staleResult,
       pendingTaskRunningStep: _staleStep,
+      pendingTaskRunningBatchEndStep: _staleBatchEndStep,
+      pendingTaskRunningResultAtNextStep: _staleResultAtNextStep,
       pendingTaskRunningTaskId: _staleTaskId,
       pendingTaskResultIds: _staleResultIds,
       ...rest
     } = state;
     const runningStep = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
       ? obj.step_index
+      : undefined;
+    const runningBatchEndStep = runningStep !== undefined
+      && state.pendingToolBatch
+      && state.pendingToolBatch.startStep <= runningStep
+      && runningStep <= state.pendingToolBatch.endStep
+      ? state.pendingToolBatch.endStep
       : undefined;
     const taskId = backgroundTaskId(obj);
     const nextTaskIds = taskId
@@ -939,6 +1004,7 @@ function foldRecord(
       ...(nextTaskIds?.length ? { pendingTaskIds: nextTaskIds } : {}),
       ...(!taskId ? { hasPendingAnonymousTask: true } : {}),
       ...(runningStep !== undefined ? { pendingTaskRunningStep: runningStep } : {}),
+      ...(runningBatchEndStep !== undefined ? { pendingTaskRunningBatchEndStep: runningBatchEndStep } : {}),
       ...(taskId ? { pendingTaskRunningTaskId: taskId } : {}),
       ...(nextResultIds?.length ? { pendingTaskResultIds: nextResultIds } : {}),
     };
@@ -953,15 +1019,22 @@ function foldRecord(
     // Real background RUNNING/result pairs are consecutive logical steps even
     // when lower-step planner records physically land between them. Poll DONE
     // or ERROR records have no such relationship, including reversed writes.
+    // A sibling tool call in the same PLANNER_RESPONSE batch also occupies
+    // `runningStep + 1` and is never that running task's completion result.
+    const siblingInRunningBatch = state.pendingTaskRunningBatchEndStep !== undefined
+      && typeof obj.step_index === 'number'
+      && obj.step_index <= state.pendingTaskRunningBatchEndStep;
     const commandResult = state.hasPendingTask
       && obj.status === 'DONE'
       && ids.length === 0
       && state.pendingTaskRunningStep !== undefined
-      && obj.step_index === state.pendingTaskRunningStep + 1;
+      && obj.step_index === state.pendingTaskRunningStep + 1
+      && !siblingInRunningBatch;
     const resultOwner = commandResult ? state.pendingTaskRunningTaskId : undefined;
     const withCommandResult = commandResult ? {
       ...state,
       hasPendingTaskResult: true,
+      pendingTaskRunningResultAtNextStep: true,
       ...(resultOwner ? {
         pendingTaskResultIds: [...new Set([...(state.pendingTaskResultIds ?? []), resultOwner])],
       } : {}),
@@ -1024,14 +1097,17 @@ function foldRecord(
       return state;
     }
     if (ignoredDaemonCompletion) return state;
+    const nextCommand = taskSender || legacyTaskResult
+      ? removePendingTaskId(state, taskSender ? sender : legacyTaskId)
+      : commandState(state);
+    const stillPending = hasAntigravityPendingTasks({ ...nextCommand, ...subagentState(ids) });
     return {
       ...turn,
-      ...(taskSender || legacyTaskResult
-        ? removePendingTaskId(state, taskSender ? sender : legacyTaskId)
-        : commandState(state)),
+      ...nextCommand,
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
+      ...(stillPending ? toolBatchState(state) : {}),
     };
   }
   if (type === 'ERROR_MESSAGE' || type === 'ERROR') {

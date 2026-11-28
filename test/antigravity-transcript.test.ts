@@ -925,6 +925,53 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 
+  it('does not mistake a sibling tool_call DONE in a parallel PLANNER_RESPONSE batch for the running task result', () => {
+    const taskId = `${convId}/task-105`;
+    const batchRecords = [
+      line(userRecord('部署环境并顺便检查 MR')),
+      line(plannerStep({
+        step: 103,
+        toolCalls: [
+          { name: 'update_steps', args: {} },
+          { name: 'run_command', args: { CommandLine: 'tools/check-ppe-status' } },
+          { name: 'run_command', args: { CommandLine: 'bytedcli codebase mr pipeline list' } },
+        ],
+      })),
+      line({ step_index: 104, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'OK' }),
+      line(taskRunning(105, taskId, 'tools/check-ppe-status')),
+      line({ step_index: 106, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'error: unknown option' }),
+      line(plannerStep({ step: 109, toolCalls: [{ name: 'read_file', args: { path: 'README.md' } }] })),
+      line(plannerStep({ step: 110, content: '仍在等待部署完成。' })),
+    ];
+    writeFileSync(path, batchRecords.join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.pendingTaskIds).toEqual([taskId]);
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+
+    // Same batch when the launching PLANNER_RESPONSE lands physically after its GENERIC records.
+    const outOfOrder = [
+      batchRecords[0],
+      batchRecords[3],
+      batchRecords[4],
+      batchRecords[1],
+      batchRecords[2],
+      batchRecords[5],
+      batchRecords[6],
+    ];
+    writeFileSync(path, outOfOrder.join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drainedOop = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drainedOop.state.pendingTaskIds).toEqual([taskId]);
+
+    appendFileSync(path, line(taskDoneMsg(111, taskId)) + line(plannerStep({ step: 112, content: '部署完成。' })));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const settled = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(settled.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+      .toEqual(['部署完成。']);
+  });
+
   it.each([
     { name: 'different descriptions', ordinaryCommand: 'npm test', daemonCommand: 'pnpm dev' },
     { name: 'identical descriptions', ordinaryCommand: 'npm test', daemonCommand: 'npm test' },
