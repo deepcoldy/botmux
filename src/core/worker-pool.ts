@@ -17501,6 +17501,14 @@ function forkTransferReplacement(
   forkWorkerImpl: typeof forkWorker,
 ): void {
   const gate = transferInputGates.get(ds);
+  const retirementAware = (() => {
+    try { return requireCallbacks().onWorkerGenerationRetired !== undefined; } catch { return false; }
+  })();
+  if (!retirementAware) {
+    transferReplacementForkBypass.add(ds);
+    try { forkWorkerImpl(ds, '', true); } finally { transferReplacementForkBypass.delete(ds); }
+    return;
+  }
   let deferred = false;
   transferReplacementForkBypass.add(ds);
   try {
