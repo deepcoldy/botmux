@@ -13524,11 +13524,126 @@ function scheduledCliInputWriteHold(
   return !isCurrent() || (requireQueueOwner && owner?.item !== item) ? 'retain' : undefined;
 }
 
+/** The scheduled write this CLI's flushPending had begun when it was held
+ *  (retained) back into the queue. Until it is retired or any other input takes
+ *  the CLI, STOP owns it as it owned that in-flight writer. */
+type HeldScheduledWrite = {
+  item: PendingCliInput;
+  backend: SessionBackend;
+  generation: number;
+  turnId: string | undefined;
+  webSubmitGeneration: number;
+  rawInputGeneration: number;
+};
+let heldScheduledWrite: HeldScheduledWrite | undefined;
+
+/** A held write temporarily displaced while a literal command-line write (a
+ *  non-keepalive injection) is in flight. It is restored when that write is
+ *  proven not to have reached the CLI; `stopRequested` latches a STOP that
+ *  arrived during the window so the restored write is retired on settlement.
+ *  `id` is the ownership token returned to the writer that suspended it: only
+ *  that writer may settle this slot, so two concurrent literal writers cannot
+ *  restore/clear a slot they do not own. */
+let suspendedHeldWrite: { id: number; held: HeldScheduledWrite; stopRequested: boolean } | undefined;
+let suspendedWriteSeq = 0;
+
+/** Move the held writer into the suspended slot for the duration of a literal
+ *  write (a non-keepalive injection or a TUI text submission) that bypasses
+ *  noteCliInputWritten. Returns an ownership token, or undefined when nothing
+ *  was held (including when another writer already suspended it). The caller
+ *  settles ONLY its own token via restore/clear; a foreign token is a no-op. */
+function suspendHeldForLiteralWrite(): number | undefined {
+  if (!heldScheduledWrite) return undefined;
+  const id = ++suspendedWriteSeq;
+  suspendedHeldWrite = { id, held: heldScheduledWrite, stopRequested: false };
+  heldScheduledWrite = undefined;
+  return id;
+}
+
+/** A literal write that really landed — or whose result is ambiguous/unconfirmed
+ *  and may have reached the CLI — takes the CLI away from any held scheduled
+ *  writer. Invalidate BOTH the active held slot and one another writer may still
+ *  have suspended. Unlike restore, this takes no ownership token: a successful
+ *  operator input must not leave STOP ownership on a write that no longer owns
+ *  the CLI even when the settling writer never suspended the slot itself (e.g.
+ *  a TUI submit that started while an injection already held the suspended slot). */
+function invalidateHeldForLiteralWrite(): void {
+  heldScheduledWrite = undefined;
+  suspendedHeldWrite = undefined;
+}
+
+/** A literal write proven not to have reached the CLI (framed runner's
+ *  `untouched`, or any submissionStarted=false refusal) gives the held write
+ *  back its STOP ownership — but only when `token` owns the suspended slot.
+ *  A foreign/undefined token is a no-op: a writer that never suspended the slot
+ *  must not restore a held item another writer displaced. If STOP arrived while
+ *  the write was in flight AND targeted this exact held write, retire it
+ *  directly, never re-running a global target selection. */
+function restoreSuspendedHeldWrite(token: number | undefined): void {
+  if (token === undefined || suspendedHeldWrite?.id !== token) return;
+  const suspended = suspendedHeldWrite;
+  suspendedHeldWrite = undefined;
+  if (!suspended) return;
+  heldScheduledWrite = suspended.held;
+  if (!suspended.stopRequested) return;
+  const writing = cliSubmissionInFlight;
+  // Re-validate at settlement: the CLI may have changed again while the write
+  // was in flight. Only the exact suspended item is ever retired here.
+  if (!heldScheduledWriteIsCurrent(suspended.held, writing)) return;
+  const targetTask = automaticScheduledInputTask(suspended.held.item)
+    ?? scheduledRecoveryInputTask(suspended.held.item);
+  if (targetTask) retireScheduledTaskItem(targetTask, writing);
+}
+
+/** The seven conditions under which a held/suspended write is still the writer
+ *  STOP may retire: same backend/generation, still queued, no other writer, the
+ *  current turn has not rotated, and neither input generation has advanced. */
+function heldScheduledWriteIsCurrent(
+  held: HeldScheduledWrite,
+  writing: typeof cliSubmissionInFlight,
+): boolean {
+  return held.backend === backend && held.generation === cliSpawnGeneration
+    && pendingMessages.includes(held.item) && (!writing || writing.item === held.item)
+    && (currentBotmuxTurnId === undefined || currentBotmuxTurnId === held.turnId)
+    && webTerminalSubmitGeneration === held.webSubmitGeneration
+    && rawInputWriteGeneration === held.rawInputGeneration;
+}
+
+/** Retire every queued item carrying this exact scheduled/recovery task, once,
+ *  cancelling its admission retry and emitting the single rejection receipt. */
+function retireScheduledTaskItem(
+  targetTask: string,
+  writing: typeof cliSubmissionInFlight,
+): void {
+  if (writing && (automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item)) === targetTask) {
+    writing.scheduledWriteCancelled = true;
+  }
+  for (const queue of [pendingMessages, pendingAdoptMessages]) {
+    for (let index = queue.length - 1; index >= 0; index--) {
+      const item = queue[index]!;
+      const taskId = automaticScheduledInputTask(item) ?? scheduledRecoveryInputTask(item);
+      if (taskId === targetTask) {
+        queue.splice(index, 1);
+        cancelScheduledAdmissionRetry(item);
+        discardUnwrittenScheduledInput(item);
+      }
+    }
+  }
+}
+
 function settleScheduledCliInputHold(
   item: PendingCliInput,
   held: 'reject' | 'retain',
   onHold: (decision: 'reject' | 'retain') => void,
 ): void {
+  const owner = cliSubmissionInFlight;
+  if (held === 'retain' && backend && owner?.item === item && owner.scheduledWritePending
+    && owner.generation === cliSpawnGeneration) {
+    heldScheduledWrite = {
+      item, backend, generation: cliSpawnGeneration, turnId: currentBotmuxTurnId,
+      webSubmitGeneration: webTerminalSubmitGeneration, rawInputGeneration: rawInputWriteGeneration,
+    };
+  }
   if (held === 'retain') scheduleScheduledAdmissionRetry(item);
   else cancelScheduledAdmissionRetry(item);
   onHold(held);
@@ -14983,6 +15098,7 @@ function saveUnsentInputsForSuccessor(reason: string): void {
 }
 
 function discardUnwrittenScheduledInput(item: PendingCliInput): void {
+  if (heldScheduledWrite?.item === item) heldScheduledWrite = undefined;
   if (item.turnId) send({ type: 'turn_input_rejected', turnId: item.turnId,
     ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
     reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
@@ -15005,27 +15121,33 @@ function discardScheduledBacklogForStop(): void {
   const writing = cliSubmissionInFlight;
   const writingTask = writing?.scheduledWritePending
     ? automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item) : undefined;
-  const targetTask = activeTask ?? writingTask;
+  // A write this CLI held back into the queue is still that writer between
+  // edges, unless another input has since taken (or is taking) the CLI.
+  const held = activeTask || writingTask ? undefined : heldScheduledWrite;
+  const heldTask = held && heldScheduledWriteIsCurrent(held, writing)
+    ? automaticScheduledInputTask(held.item) ?? scheduledRecoveryInputTask(held.item) : undefined;
+  const targetTask = activeTask ?? writingTask ?? heldTask;
+  // A literal injection may have suspended the held write at its write edge.
+  // Latch the stop intent ONLY when no active scheduled turn or in-flight writer
+  // owns this STOP and the suspended write itself is still a valid target.
+  // Latching unconditionally here would replay a STOP that actually targeted
+  // another turn onto the suspended write once the injection settles.
+  if (!targetTask && suspendedHeldWrite && heldScheduledWriteIsCurrent(suspendedHeldWrite.held, writing)) {
+    suspendedHeldWrite.stopRequested = true;
+    return;
+  }
   // STOP belongs to a human/non-scheduled turn unless a scheduled writer proves
   // otherwise. Never turn that absence into a wildcard over every queued task.
   if (!targetTask) return;
-  if (writing && writingTask === targetTask) writing.scheduledWriteCancelled = true;
-  for (const queue of [pendingMessages, pendingAdoptMessages]) {
-    for (let index = queue.length - 1; index >= 0; index--) {
-      const item = queue[index]!;
-      const taskId = automaticScheduledInputTask(item) ?? scheduledRecoveryInputTask(item);
-      if (taskId === targetTask) {
-        queue.splice(index, 1);
-        discardUnwrittenScheduledInput(item);
-      }
-    }
-  }
+  retireScheduledTaskItem(targetTask, writing);
 }
 
 function noteCliInputWritten(
   item: PendingCliInput,
   antigravityAnchor?: AntigravityTranscriptWriteBoundary,
 ): void {
+  // This input now owns the CLI: a held scheduled write is no longer its writer.
+  heldScheduledWrite = undefined;
   lastWrittenCliInput = item;
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
@@ -26560,6 +26682,17 @@ async function flushPendingInjections(): Promise<void> {
       }
       revokePromptReadiness();
       idleDetector?.reset();
+      // Three independent facts, kept separate so a token-less injection whose
+      // physical write still lands can invalidate the held writer:
+      //  - isOperatorInjection: channel type — a keep-alive never touches the slot;
+      //  - heldToken: restore ownership only — a suspend that found the slot
+      //    occupied returns undefined and must not restore anyone else's slot;
+      //  - literalWriteStarted: the before-write callback ran past the suspend
+      //    point, so an ambiguous failure below really belongs to this write and
+      //    may invalidate, unlike an early wire-dirty/pre-write refusal.
+      const isOperatorInjection = item.kind !== 'keepalive';
+      let heldToken: number | undefined;
+      let literalWriteStarted = false;
       try {
         // Serially：与 startupCommands / raw_input / native-rename 共用同一条
         // 字面命令行写入互斥链（text → beat → Enter 窗口不被拼接）。
@@ -26567,6 +26700,18 @@ async function flushPendingInjections(): Promise<void> {
           if (webTerminalInputWireDirty()) throw new SubmissionWriteError(
             'Web terminal wire is dirty before injection', 'web_terminal_input_wire_dirty', false,
           );
+
+          // A non-keepalive injection is a fresh operator input taking the CLI
+          // at this literal write edge: suspend the held writer rather than drop
+          // it outright, so a write later proven not to have reached the CLI can
+          // give back its STOP ownership. Suspending here, before the physical
+          // write, also means a STOP arriving while the injection is in flight
+          // cannot retire the held write (it latches stopRequested instead).
+          // Keep-alive is bot-generated and never touches the held writer.
+          if (isOperatorInjection) {
+            heldToken = suspendHeldForLiteralWrite();
+            literalWriteStarted = true;
+          }
 
           // Record the keep-alive by its actual command fingerprint so the later
           // UserPromptSubmit hook can be matched by content regardless of HTTP
@@ -26584,12 +26729,29 @@ async function flushPendingInjections(): Promise<void> {
           }
         });
         await awaitPtyQuiescence(STARTUP_CMD_QUIET_MS, STARTUP_CMD_CAP_MS);
+        // The injection really landed. Any non-keepalive operator input takes the
+        // CLI, token or not: invalidate the held writer (including a slot another
+        // writer still holds). A keep-alive never reaches here as an operator write.
+        if (isOperatorInjection) invalidateHeldForLiteralWrite();
         log(`Injected command: ${cmd}`);
       } catch (e: any) {
-        if (e instanceof SubmissionWriteError && !e.submissionStarted
-          && webTerminalInputWireDirty()) {
+        const provenUnwritten = e instanceof SubmissionWriteError && !e.submissionStarted;
+        if (provenUnwritten && webTerminalInputWireDirty()) {
           pendingInjections.unshift(item);
+          restoreSuspendedHeldWrite(heldToken);
           return;
+        }
+        if (provenUnwritten) {
+          // A framed runner's untouched / pre-write refusal proves no byte reached
+          // the CLI: restore the held writer (and retire it now if STOP latched).
+          restoreSuspendedHeldWrite(heldToken);
+        } else if (isOperatorInjection && literalWriteStarted) {
+          // Ambiguous (a frame may have buffered) or an ordinary failure of a
+          // write that really reached the write edge leaves the CLI state
+          // uncertain: invalidate the held writer. A keep-alive, or a refusal
+          // thrown before the suspend point (literalWriteStarted still false),
+          // never touches the slot.
+          invalidateHeldForLiteralWrite();
         }
         log(`Inject command failed (${cmd}): ${e?.message ?? e}`);
       }
@@ -26630,6 +26792,16 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
 
   log(`TUI text input: writing "${text.substring(0, 80)}" to PTY (after ${navKeyCount} nav keys)`);
   let submittedInputResult: Awaited<ReturnType<CliAdapter['writeInput']>> | undefined;
+  // Owns any held write this TUI submission suspended. Undefined when another
+  // literal writer (e.g. an in-flight injection) already owns the slot; this
+  // submission then never settles that foreign slot.
+  let heldToken: number | undefined;
+  // Set only once the adapter's writeInput callback runs (the literal write
+  // edge). A navigation-key rejection or a failed isCurrent() check makes
+  // submitTuiTextInput return before writeInput, so an early failure must not
+  // invalidate/restore the held writer — nothing reached the CLI yet. Distinct
+  // from submittedInputResult, since an adapter may legally return void.
+  let literalWriteStarted = false;
   try {
     const transaction = await runAmbiguousSubmissionTransaction(
       targetBackend,
@@ -26641,6 +26813,11 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         isCurrent: () => backend === targetBackend && cliAdapter === targetAdapter
           && cliSpawnGeneration === inputGeneration && !nativeSessionForkPending(),
         writeInput: async (target, content) => {
+          // This operator submission bypasses noteCliInputWritten: suspend any
+          // held scheduled writer at the literal write edge, settled below from
+          // the proven result so a pre-write refusal can restore STOP ownership.
+          literalWriteStarted = true;
+          heldToken = suspendHeldForLiteralWrite();
           const result = await targetAdapter.writeInput(target, content);
           submittedInputResult = result;
           if (targetBackend.captureAmbiguousSubmissionFence) {
@@ -26683,6 +26860,20 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         }
       }
       logError('TUI text input was rejected, unconfirmed, or crossed a backend replacement');
+      // Only an EXPLICIT zero-byte disposition restores STOP ownership. A result
+      // with no disposition (e.g. Antigravity's unconfirmed {recheck,
+      // proveConsumed}, which may already have produced USER_INPUT) or a
+      // dirty_unknown frame leaves the CLI state unproven, so the held writer
+      // stays invalidated rather than being restored on an ambiguous result.
+      const provenUnwritten = submittedInputResult?.submissionDisposition === 'untouched'
+        || submittedInputResult?.submissionDisposition === 'flushed_invalid';
+      if (provenUnwritten) {
+        restoreSuspendedHeldWrite(heldToken);
+      } else if (literalWriteStarted) {
+        // The write edge was reached but its result is ambiguous/unconfirmed:
+        // the CLI state cannot be proven, so the held writer loses STOP ownership.
+        invalidateHeldForLiteralWrite();
+      }
       return false;
     }
     // This picker path bypasses flushPending, but Antigravity still registers a
@@ -26721,9 +26912,22 @@ async function handleTuiTextInput(keys: string[], text: string): Promise<boolean
         message: err.recoveryFailureReason,
       });
     }
+    // submissionStarted=false proves no byte reached the CLI: restore the held
+    // writer's STOP ownership. Any other failure after the write edge leaves the
+    // state uncertain; a failure before writeInput (navigation rejected) must
+    // leave the held writer completely untouched.
+    if (err instanceof SubmissionWriteError && !err.submissionStarted) {
+      restoreSuspendedHeldWrite(heldToken);
+    } else if (literalWriteStarted) {
+      invalidateHeldForLiteralWrite();
+    }
     return false;
   }
 
+  // The submission really landed: the held scheduled write stays without STOP
+  // ownership. Only reached after the write edge, so this is always a real
+  // operator input that took the CLI.
+  invalidateHeldForLiteralWrite();
   // Clear blocking only after navigation and adapter submission both succeed.
   tuiPromptBlocking = false;
   const wasPromptReady = isPromptReady;
@@ -27658,6 +27862,10 @@ async function handleAntigravitySideQuestion(
       if (!current() || heldStuckPage(screen) || !hasAntigravitySideQuestionComposer(screen) || !firstWriteMayProceed()) {
         throw new SubmissionWriteError('Antigravity /btw requires an empty native composer', undefined, false);
       }
+      // The side question is a fresh operator input opening its own native
+      // conversation: any scheduled write held back in the queue is no longer
+      // the writer a later STOP should retire.
+      heldScheduledWrite = undefined;
     });
     // The terminal command launches a different native conversation. A
     // receipt and matching input are required before any output can cross
@@ -33213,6 +33421,9 @@ async function flushPending(): Promise<void> {
         if (await postTerminalInputIsBlocked(target)
           || backend !== target || generation !== cliSpawnGeneration
           || cliRestartInProgress || webTerminalInputWireDirty()) break;
+        // A lifecycle path (STOP, coalesce, cancel) may have emptied the queue
+        // during that await.
+        if (pendingMessages.length === 0) break;
       }
       if (activeTurnBlocks(pendingMessages[0]!)) {
         if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()) {
@@ -33251,6 +33462,9 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (webTerminalInputWireDirty()) break;
+      // The auto-model admission above awaits: a lifecycle path may have retired
+      // the head during it, before the next pendingMessages[0] dereference.
+      if (pendingMessages.length === 0) break;
       const continuation = pendingMessages[0]!.traexAutoModelContinuation;
       if (workerSessionEventScope && pendingMessages[0]!.traexAutoModelRecovery && continuation
         && !workerSessionEventScope.canSubmitContinuation(pendingMessages[0]!.turnId!, continuation.execution)) {
@@ -33281,6 +33495,9 @@ async function flushPending(): Promise<void> {
           const generation = cliSpawnGeneration;
           const refused = await cliAdapter.settleInputBox(adapterInputHandle(target));
           if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress || webTerminalInputWireDirty()) break;
+          // A lifecycle path (STOP, coalesce, cancel) may have emptied the queue
+          // while the composer was settling.
+          if (pendingMessages.length === 0) break;
           if (refused) {
             keepPromptReadyAfterHold();
             holdOpeningInput(refused);
