@@ -14049,6 +14049,38 @@ function settleAcceptedInputTurn(
   if (rememberTerminal) noteSettledInputTurn(ds, key);
 }
 
+/**
+ * Settle ONLY the explicitly named turn(s) reported by `prompt_ready` for the
+ * live worker generation.
+ *
+ * The worker itself is the single source of truth for whether its actual
+ * runtime mode emits explicit completion `turn_terminal` events (accounting
+ * for resolved sandbox/env state such as global `BOTMUX_SANDBOX=scratch` for
+ * Cursor, zero-prompt Antigravity, ACP transport, structured bridges, and
+ * durable turns) and only attaches `settledTurn`/`displacedTurns` when it does
+ * not. The daemon therefore does not re-guess runtime mode from `initConfig`,
+ * does not consult process-global `turnTerminalReportingCliIds`, and never
+ * infers displaced turns from `acceptedInputTurns` Map order (duplicate ACKs
+ * reorder Map entries and would falsely settle queued later turns). It keeps
+ * strict worker identity (`ds.worker === worker` at the IPC handler),
+ * `workerGeneration` fencing, and exact `(turnId, dispatchAttempt)` matching.
+ */
+export function settlePromptReadyAcceptedInputTurn(
+  ds: DaemonSession,
+  settledTurn: { turnId: string; dispatchAttempt?: number } | undefined,
+  workerGeneration: number,
+  displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>,
+): void {
+  if (!settledTurn?.turnId || ds.workerGeneration !== workerGeneration) return;
+  if (displacedTurns?.length) {
+    for (const entry of displacedTurns) {
+      if (!entry?.turnId) continue;
+      settleAcceptedInputTurn(ds, entry.turnId, entry.dispatchAttempt, true);
+    }
+  }
+  settleAcceptedInputTurn(ds, settledTurn.turnId, settledTurn.dispatchAttempt, true);
+}
+
 /** The worker generation is ending; its accepted queue dies with it. */
 function clearAcceptedInputTurns(ds: DaemonSession): void {
   ds.acceptedInputTurns = undefined;
@@ -19321,13 +19353,19 @@ function rollbackAcceptedCodexAppDispatch(
  * @throws when the authoritative async truth is unreadable, or the retirement
  *  cannot be durably persisted — the caller (forkWorker) must abort this fork.
  */
+/** 已删除的旧秘书通知唤醒回合的 turnId 前缀，只用于升级时退役遗留账本条目。 */
+const LEGACY_SECRETARY_NOTIFICATION_TURN_PREFIX = 'secretary-notification:';
 function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): void {
   const ledger = ds.session.codexAppDispatchLedger;
   if (!ledger || ledger.length === 0) return;
   const ownerLarkAppId = ds.larkAppId;
   const toRetire = ledger.filter(entry =>
     entry.state === 'accepted'
-    && (() => {
+    // 升级兼容栅栏：旧版秘书的通知唤醒回合（turnId 前缀 `secretary-notification:`）以 atMostOnce
+    // 投递，生产方已删除，但升级前留在会话账本里的 accepted 条目不能在恢复时当普通输入重放。
+    // 只按这个旧前缀 + accepted 精确退役；prepared 与普通回合不受影响。
+    && (entry.turnId.startsWith(LEGACY_SECRETARY_NOTIFICATION_TURN_PREFIX)
+    || (() => {
       // STRICT read: a present-but-unreadable / corrupt terminal file THROWS
       // (fail-closed) instead of folding into "no record" and replaying. ONLY
       // our own durable dispatch_unknown failed counts (async-trigger-store is
@@ -19339,7 +19377,7 @@ function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): 
         && rec.ownerLarkAppId === ownerLarkAppId
         && rec.result.status === 'failed'
         && rec.result.reason === 'dispatch_unknown';
-    })());
+    })()));
   if (toRetire.length === 0) return;
   // TRANSACTIONAL retirement (codex #818 exact-retirement fail-open). All work is
   // done against an in-memory working copy; nothing is persisted until EVERY
@@ -19381,8 +19419,8 @@ function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): 
     sessionStore.updateSession(ds.session);
     for (const turnId of retiredTurnIds) {
       logger.warn(
-        `[${ds.session.sessionId.slice(0, 8)}] Recovery fence retired at-most-once terminalized `
-        + `Codex App dispatch turn=${turnId.slice(0, 12)} (durable failed:dispatch_unknown; not replayed)`,
+        `[${ds.session.sessionId.slice(0, 8)}] Recovery fence retired at-most-once `
+        + `Codex App dispatch turn=${turnId.slice(0, 12)} (legacy secretary notification or durable failed:dispatch_unknown; not replayed)`,
       );
     }
     if (!hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)) {
@@ -27660,7 +27698,10 @@ function setupWorkerHandlers(
         break;
       }
       case 'prompt_ready': {
-        if (ds.worker !== worker) break;
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (msg.settledTurn?.turnId) {
+          settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
+        }
         syncAntigravityGroupTitle();
         // Readiness over IPC is not a rendered screen frame. Keep the starting
         // watchdog armed so a capture outage cannot be hidden by prompt_ready.

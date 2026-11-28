@@ -617,3 +617,40 @@ describe('handleFederationApi', () => {
     expect(json(res).error).toBe('deployment_required');
   });
 });
+
+describe('dispatchExcluded (不参与调度) across the federation roster', () => {
+  it('keeps only an explicit true from a spoke sync and from the hub\'s own bots.json', async () => {
+    writeBots([{ larkAppId: 'cli_hub_out', botOpenId: null, botName: 'HubOut', cliId: 'claude' },
+      { larkAppId: 'cli_hub_in', botOpenId: null, botName: 'HubIn', cliId: 'claude' }]);
+    const botsJson = join(dataDir, 'bots.json');
+    writeFileSync(botsJson, JSON.stringify([
+      { larkAppId: 'cli_hub_out', larkAppSecret: 's', cliId: 'claude-code', dispatchExcluded: true },
+      { larkAppId: 'cli_hub_in', larkAppSecret: 's', cliId: 'claude-code' },
+    ]));
+    const previous = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsJson;
+    try {
+      ensureDefaultTeam(dataDir);
+      addMember(dataDir, DEFAULT_TEAM_ID, { unionId: 'on_owner' });
+      const { code } = createInvite(dataDir, DEFAULT_TEAM_ID, 'on_owner');
+      let res = makeRes();
+      await call(makeReq('POST', '/api/federation/join', {
+        inviteCode: code, deployment: { deploymentId: 'dep_x', name: 'X', bots: [] },
+      }), res, '/api/federation/join');
+      const { syncToken } = json(res);
+      res = makeRes();
+      await call(makeReq('POST', '/api/federation/sync', { syncToken, bots: [
+        { larkAppId: 'cli_r_out', botName: 'ROut', cliId: 'codex', dispatchExcluded: true },
+        { larkAppId: 'cli_r_str', botName: 'RStr', cliId: 'codex', dispatchExcluded: 'yes' },
+        { larkAppId: 'cli_r_legacy', botName: 'RLegacy', cliId: 'codex' },
+      ] }), res, '/api/federation/sync');
+      expect(res.statusCode).toBe(200);
+      res = makeRes();
+      await call(makeReq('GET', '/api/federation/roster', undefined, bearer(syncToken)), res, '/api/federation/roster');
+      const excluded = json(res).bots.filter((b: any) => b.dispatchExcluded === true).map((b: any) => b.larkAppId).sort();
+      expect(excluded).toEqual(['cli_hub_out', 'cli_r_out']);
+    } finally {
+      if (previous === undefined) delete process.env.BOTS_CONFIG; else process.env.BOTS_CONFIG = previous;
+    }
+  });
+});

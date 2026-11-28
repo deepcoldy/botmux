@@ -67,6 +67,7 @@ export function v3BotStaticExclusion(bot: BotConfig): string | undefined {
 }
 
 const STEWARD_EXCLUSION = '是管家 Bot，不执行工作流节点';
+const DISPATCH_EXCLUDED = '标记了不参与调度，不自动分配工作流节点';
 
 async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length);
@@ -114,6 +115,8 @@ export async function buildV3BotRoster(input: {
     // workflow-dashboard-orchestration §4.4). The orchestrator itself is kept:
     // its nodes default to it whatever the roster says.
     if (isStewardBot(bot.steward)) return STEWARD_EXCLUSION;
+    // Owner opted this bot out of dispatch (BotConfig.dispatchExcluded).
+    if (bot.dispatchExcluded === true) return DISPATCH_EXCLUDED;
     const problem = await judgeV3BotEligibility(bot.larkAppId, input.probe, { grant: false });
     return problem
       ? describeV3BotEligibilityCode(problem.code) + (problem.detail ? `（${problem.detail}）` : '')

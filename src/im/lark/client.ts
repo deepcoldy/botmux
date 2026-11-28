@@ -262,8 +262,10 @@ const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number 
  * retries inside this call cannot post the message twice.
  */
 export interface OutboundMessageOptions {
+  singleAttempt?: boolean;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
+  onReplyRejected?: (error: unknown) => void;
   /** Exact native author, supplied only for model-authored public content. */
   groupContextAuthorOrigin?: GroupContextDeliveryBinding;
   /** The provider request is reconciling an already-attempted stable UUID.
@@ -448,7 +450,7 @@ export async function sendMessage(
         content,
       });
     return messageId;
-  });
+  }, { singleAttempt: options?.singleAttempt });
 }
 
 /**
@@ -471,6 +473,14 @@ export async function replyMessage(
   assertLarkTransport(larkAppId, 'replyMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   const wireUuid = dedupeUuid(uuid);
+  let callbackFailure: { error: unknown } | undefined;
+  const onReplyRejected = (error: unknown): void => {
+    try { options?.onReplyRejected?.(error); }
+    catch (error) {
+      callbackFailure = { error };
+      throw new Error('reply rejection callback failed', { cause: error });
+    }
+  };
   return executeWithLarkGate(larkAppId, 'replyMessage', async () => {
     options?.onAttemptStart?.();
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
@@ -496,6 +506,7 @@ export async function replyMessage(
         },
       });
     } catch (err: any) {
+      onReplyRejected(err);
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
       }
@@ -503,8 +514,10 @@ export async function replyMessage(
     }
 
     if (res.code !== 0) {
+      const error = larkApiError('reply message', res);
+      onReplyRejected(error);
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
-      throw larkApiError('reply message', res);
+      throw error;
     }
 
     const replyId = res.data?.message_id;
@@ -530,6 +543,8 @@ export async function replyMessage(
         content,
       });
     return replyId;
+  }, { singleAttempt: options?.singleAttempt }).catch(error => {
+    throw callbackFailure ? callbackFailure.error : error;
   });
 }
 
@@ -4192,10 +4207,13 @@ export async function getChatInviteLink(larkAppId: string, chatId: string): Prom
   return response.data.share_link;
 }
 
-export async function isCurrentBotInChat(larkAppId: string, chatId: string): Promise<boolean> {
-  const response: any = await larkGet(getBotClient(larkAppId),
-    `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
+async function probeBotInChat(client: unknown, chatId: string): Promise<boolean> {
+  const response: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
   if (response.code !== 0 && response.code !== undefined) throw larkApiError('check bot chat membership', response);
   if (typeof response.data?.is_in_chat !== 'boolean') throw new Error('chat_membership_unknown');
   return response.data.is_in_chat;
+}
+
+export async function isCurrentBotInChat(larkAppId: string, chatId: string): Promise<boolean> {
+  return probeBotInChat(getBotClient(larkAppId), chatId);
 }

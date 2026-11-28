@@ -103,7 +103,8 @@ console.log(`▶ compiling ${hostTarget} (version=${version}) …`);
 const compileStart = Date.now();
 const compile = spawnSync(
   process.execPath,
-  [join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'), '--target', hostTarget, '--out', out],
+  // 本地自检常在未提交的工作区里跑：放行脏树，产物如实自报 dirty=true（部署门禁会拒收）。
+  [join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'), '--target', hostTarget, '--out', out, '--allow-dirty'],
   { cwd: REPO_ROOT, stdio: 'inherit', env: { ...process.env, BOTMUX_VERIFY_BAKED_VERSION: version } },
 );
 if (compile.status !== 0) {

@@ -22,6 +22,7 @@ import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { validateCodexAppManagedSendOrigin } from '../src/utils/codex-app-dispatch-ledger.js';
 import { DISPATCH_USER_DELIVERY_MAX_BYTES, directHumanForDispatchOnly, dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../src/core/reply-target.js';
+import { deliverWithDispatchTurnProtocol, selectDispatchKickoffContent } from '../src/core/dispatch-turn-protocol.js';
 import {
   isDispatchOriginNotSendableError,
   isolatedDispatchOutputSinkAllowed,
@@ -77,7 +78,8 @@ function run(
   ds: any,
   body: Record<string, unknown>,
   trustedHost: boolean,
-  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean } = {},
+  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean;
+    registration?: Record<string, unknown> } = {},
 ) {
   // Provider seams behave like the real Lark client: whatever happens inside
   // the provider call (token fetch, retry wait) comes first, then the caller's
@@ -106,12 +108,13 @@ function run(
     isMultiTopicOrchestrationEnabled: () => hooks.multiTopicEnabled ?? true,
     readGroupCollaborationMode: () => undefined,
     evaluateProjectDispatchPolicy: () => ({ ok: true }),
+    readDispatchRegistryLoose: (dataDir: string) => dataDir === '/nonexistent' ? { om_child: hooks.registration } : {},
     lookupMessageChatId: async () => {
       await Promise.resolve();
       hooks.duringLookup?.();
       return 'oc_target';
     },
-    sendMessage, replyMessage,
+    sendMessage, replyMessage, selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
     loadOrCreateDispatchReportBindingSecret: () => 'secret',
     createDispatchReportBinding: () => ({}),
     recordDispatchRegistryEntry: async () => undefined,

@@ -90,6 +90,18 @@ afterEach(() => {
 });
 
 describe('codex-app recovery fence — terminalized keyed turn is not replayed (PR #818)', () => {
+  it('does not recover an accepted legacy secretary notification as a new Codex App input', () => {
+    const legacyWake = accepted('secretary-notification:legacy-fixture');
+    const normalTurn = accepted('ordinary-queued-turn');
+    const session = ds([legacyWake, normalTurn]);
+
+    retireFence(session);
+
+    expect(session.session.codexAppDispatchLedger!.map(entry => entry.turnId))
+      .toEqual([normalTurn.turnId]);
+    expect(updateSessionMock).toHaveBeenCalledTimes(1);
+  });
+
   it('retires an accepted entry whose OWN async terminal is failed(dispatch_unknown), keeps a pending sibling', () => {
     const term = accepted('turn-terminalized');
     const live = accepted('turn-still-pending');

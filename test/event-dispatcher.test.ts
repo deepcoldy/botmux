@@ -54,6 +54,11 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string) => true) }));
+vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
+  return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, humanMessage: vi.fn() }) } };
+});
 vi.mock('node-pty', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
@@ -341,7 +346,6 @@ import { _resetMentionDropCountsForTest } from '../src/im/lark/mention-drop-tele
 import { resolve } from 'node:path';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
 const MY_APP_ID = 'app-bot-a';
 const MY_OPEN_ID = 'ou_bot_a_open_id';
 const OTHER_BOT_OPEN_ID = 'ou_bot_b_open_id';
@@ -7202,6 +7206,93 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  describe('receiver-side bot loop breaker', () => {
+    const atMe = (title?: string) => JSON.stringify({ zh_cn: { ...(title ? { title } : {}), content: [[{ tag: 'at', user_id: MY_OPEN_ID }, { tag: 'text', text: ' hi' }]] } });
+    beforeEach(() => { breakerAdmit.fn.mockReset(); breakerAdmit.fn.mockReturnValue(true); });
+    afterEach(() => { breakerAdmit.fn.mockReset(); breakerAdmit.fn.mockReturnValue(true); });
+
+    it('does not spend the budget on an unauthorized bot', async () => {
+      setupBotState({ allowedUsers: ['ou_owner'], autoGrantRequestCards: true });
+      mockGetOwnerOpenId.mockReturnValue('ou_owner');
+      mockReadFileSync.mockReturnValue('{}');
+      const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', chatId: 'chat-loop', rootId: 'om_loop_root',
+        messageId: 'om_unauthorized', content: atMe(), messageType: 'post' });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(breakerAdmit.fn).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
+
+    it('counts an authorized bot and drops it once the breaker trips', async () => {
+      setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-loop');
+      breakerAdmit.fn.mockReturnValue(false);
+      const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', chatId: 'chat-loop', rootId: 'om_loop_root',
+        messageId: 'om_authorized', content: atMe(), messageType: 'post', chatType: 'group' });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.stringContaining('om_loop_root'), 'om_authorized');
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
+
+    it('does not exempt a program-looking title from the bot loop breaker', async () => {
+      setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-loop');
+      const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', chatId: 'chat-loop', rootId: 'om_loop_root',
+        messageId: 'om_fake_followup', content: atMe('补充要求'), messageType: 'post', chatType: 'group' });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.any(String), 'om_fake_followup');
+    });
+  });
+
+  describe('task topic: follows standard botmux mention routing without special-case silencing', () => {
+    const mentionedPost = JSON.stringify({ zh_cn: { content: [[{ tag: 'at', user_id: MY_OPEN_ID }, { tag: 'text', text: ' [abc12345] 已交付：done' }]] } });
+    const unmentionedReceipt = JSON.stringify({ text: '[abc12345] 已交付：done' });
+    for (const mode of ['shared', 'chat'] as const) {
+      it(`${mode} mode: a bot that explicitly @-mentions the bot in a topic follows normal bot-talk routing`, async () => {
+        setupBotState({ chatReplyModes: { 'chat-reply-mode': mode } });
+        mockGetChatMode.mockResolvedValue('group');
+        mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+        handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-reply-mode');
+        const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', content: mentionedPost, messageType: 'post',
+          rootId: 'om_task_topic', messageId: `om_mentioned_${mode}`, chatId: 'chat-reply-mode', chatType: 'group' });
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+        expect([...handlers.handleThreadReply.mock.calls, ...handlers.handleNewTopic.mock.calls].length).toBe(1);
+      });
+
+      it(`${mode} mode: a plain-text status receipt without @mention is ignored by standard botmux routing`, async () => {
+        setupBotState({ chatReplyModes: { 'chat-reply-mode': mode } });
+        mockGetChatMode.mockResolvedValue('group');
+        mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+        handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-reply-mode');
+        const event = makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot', content: unmentionedReceipt, messageType: 'text',
+          rootId: 'om_task_topic', messageId: `om_plain_receipt_${mode}`, chatId: 'chat-reply-mode', chatType: 'group', mentions: [] });
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+        expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+        expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      });
+    }
+
+    it('still routes a human who @-mentions the bot in the same task topic', async () => {
+      setupBotState({ chatReplyModes: { 'chat-reply-mode': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-reply-mode');
+      const event = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: '@_user_1 进度怎么样' }),
+        rootId: 'om_task_topic', messageId: 'om_human_in_task', chatId: 'chat-reply-mode', chatType: 'group',
+        mentions: [{ key: '@_user_1', name: 'Me', id: { open_id: MY_OPEN_ID } }] });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect([...handlers.handleThreadReply.mock.calls, ...handlers.handleNewTopic.mock.calls].length).toBe(1);
+    });
+  });
+
   for (const senderType of ['user', 'app', 'bot']) {
     for (const chatMode of ['group', 'topic'] as const) {
       it(`App ID substitute: ${senderType} mentions a third-party bot in ${chatMode}`, async () => {
@@ -13885,7 +13976,6 @@ describe('im.message.receive_v1 — mention-drop WARN for silently dropped @', (
     '/mention-mode never',
     '/reply-mode chat',
     '/tabs',
-    '/secretary on',
     '/substitute on',
     '/grant',
     '/invite cli_someone',

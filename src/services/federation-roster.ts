@@ -10,6 +10,9 @@ import { buildTeamRoster, type LiveBot } from './team-roster.js';
 import { listFederatedDeployments } from './federation-store.js';
 import { getDeploymentIdentity } from './deployment-identity.js';
 import { getTeam, getDefaultTeam, DEFAULT_TEAM_ID } from './team-store.js';
+import { getBotUnionId } from './bot-union-ids-store.js';
+import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from './federated-bot-admins.js';
+import { loadBotConfigs } from '../bot-registry.js';
 
 /** A federated deployment is considered stale (likely offline) if it hasn't
  *  synced within this window — its bots are flagged so the UI can de-emphasize them. */
@@ -25,8 +28,13 @@ export interface AggregatedRosterBot {
    *  neither group creator nor invited member. undefined = unknown/legacy →
    *  callers treat as transport-enabled (normal) for backward compatibility. */
   larkTransportEnabled?: boolean;
+  /** true = owner excluded this bot from dispatch (see FederatedBot.dispatchExcluded). */
+  dispatchExcluded?: boolean;
+
   /** Tenant-stable bot id (kept now so P2 拉群 by union_id needs no schema change). */
   botUnionId?: string;
+  adminUnionIds?: string[];
+  dispatchAdminUnionIds?: string[];
   /** Owner (person) of this bot — union_id is tenant-stable, used to pull the
    *  owner into a federated group regardless of app scope. */
   owner?: { unionId?: string; name?: string };
@@ -54,6 +62,11 @@ export function buildFederatedRoster(dataDir: string, teamId: string = DEFAULT_T
   const team = getTeam(dataDir, teamId) ?? getDefaultTeam(dataDir);
   const localId = getDeploymentIdentity(dataDir);
   const local = buildTeamRoster(dataDir, teamId, configOrder, liveBots);
+  let localExcluded = new Set<string>();
+  try {
+    const configs = loadBotConfigs();
+    localExcluded = new Set(configs.filter(b => b.dispatchExcluded === true).map(b => b.larkAppId));
+  } catch { /* unknown → participates */ }
 
   const deployments: AggregatedDeployment[] = [
     { id: localId.deploymentId, name: localId.name, local: true, botCount: local.bots.length, stale: false },
@@ -69,6 +82,10 @@ export function buildFederatedRoster(dataDir: string, teamId: string = DEFAULT_T
     // core-only bots too — same #668 invariant as remote-dep bots below.
     // undefined (no liveBots passed / legacy) → caller treats as normal.
     larkTransportEnabled: b.larkTransportEnabled,
+    ...(localExcluded.has(b.larkAppId) ? { dispatchExcluded: true } : {}),
+    botUnionId: getBotUnionId(dataDir, b.larkAppId),
+    adminUnionIds: advertisedBotAdminUnions(dataDir, b.larkAppId),
+    dispatchAdminUnionIds: advertisedDispatchAdminUnions(dataDir, b.larkAppId),
     owner: b.owner ? { unionId: b.owner.unionId, name: b.owner.name } : undefined,
     deployment: { id: localId.deploymentId, name: localId.name, local: true, stale: false },
   }));
@@ -86,7 +103,10 @@ export function buildFederatedRoster(dataDir: string, teamId: string = DEFAULT_T
         // Remote transport capability, as federated by the spoke. undefined for a
         // pre-capability spoke → treated as legacy normal (transport-enabled).
         larkTransportEnabled: b.larkTransportEnabled,
+        ...(b.dispatchExcluded === true ? { dispatchExcluded: true } : {}),
         botUnionId: b.botUnionId,
+        adminUnionIds: b.adminUnionIds,
+        dispatchAdminUnionIds: b.dispatchAdminUnionIds,
         owner: (b.ownerUnionId || b.ownerName) ? { unionId: b.ownerUnionId, name: b.ownerName } : undefined,
         deployment: { id: dep.deploymentId, name: dep.name, local: false, stale },
       });
