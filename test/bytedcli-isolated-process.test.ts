@@ -10,7 +10,7 @@ import { runBytedcliExecClient } from '../src/cli/bytedcli-exec.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
-import { bytedcliBindMetadataTrusted, isolateBytedcliInvocation } from '../src/core/bytedcli-isolated-process.js';
+import { bytedcliBindMetadataTrusted, bytedcliHostNetworkBindOwnership, isolateBytedcliInvocation } from '../src/core/bytedcli-isolated-process.js';
 import * as systemBwrap from '../src/core/system-bwrap.js';
 import { discoverBytedcliDbRuntime } from '../src/core/bytedcli-broker-process.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
@@ -23,6 +23,10 @@ describe('read-only bind ownership', () => {
     expect(bytedcliBindMetadataTrusted(file(989), 'host-data')).toBe(true);
     expect(bytedcliBindMetadataTrusted(file(989), 'system-code')).toBe(false);
     expect(bytedcliBindMetadataTrusted(file(0), 'system-code')).toBe(true);
+    expect(bytedcliBindMetadataTrusted(file(989), bytedcliHostNetworkBindOwnership('/etc/resolv.conf'))).toBe(true);
+  });
+  it.each(['/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/pki/tls/certs'])('keeps %s root-owned', path => {
+    expect(bytedcliBindMetadataTrusted(file(989), bytedcliHostNetworkBindOwnership(path))).toBe(false);
   });
   it('still rejects group/other-writable data and non-file mounts', () => {
     expect(bytedcliBindMetadataTrusted(file(989, 0o100664), 'host-data')).toBe(false);

@@ -8,6 +8,11 @@ const libraries = ['/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu', '/lib/a
 const networkFiles = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/pki/tls/certs'];
 const contains = (parent: string, child: string) => { const rel = relative(parent, child); return rel === '' || !rel.startsWith('..') && !isAbsolute(rel); };
 type BytedcliBindOwnership = 'system-code' | 'host-data' | 'reviewed';
+export function bytedcliHostNetworkBindOwnership(path: string): BytedcliBindOwnership {
+  // Only the resolver service's configuration crosses the root-ownership
+  // boundary. Hosts, nsswitch and certificate authorities remain host authority.
+  return path === '/etc/resolv.conf' ? 'host-data' : 'system-code';
+}
 export function bytedcliBindMetadataTrusted(stat: Pick<Stats, 'uid' | 'mode' | 'isDirectory' | 'isFile'>, ownership: BytedcliBindOwnership): boolean {
   // Resolver input can belong to a host service account. It is mounted
   // read-only data, not code. System libraries and distro Python stay root-owned.
@@ -50,7 +55,7 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
     bound.add(source); args.push('--ro-bind', real, source);
   };
   for (const path of libraries) bind(path, 'system-code');
-  for (const path of networkFiles) bind(path, path === '/etc/resolv.conf' ? 'host-data' : 'system-code');
+  for (const path of networkFiles) bind(path, bytedcliHostNetworkBindOwnership(path));
   // The discovery descriptor also protects dirname(runtime), but mounting an
   // entire bin directory is unnecessary. Bind only the executable itself.
   for (const path of cli.protectedPaths ?? []) if (path !== dirname(cli.executable)) bind(path);
