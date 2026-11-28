@@ -99,7 +99,10 @@ describe('independent VC notification adversarial boundaries', () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('queues a changed administrator behind an hour-long delivery without duplicating either recipient', async () => {
+  // Upstream folds a check that starts while another check of the same app is
+  // still running into that check (#3416). These cases pin that folding and
+  // that the next check after it applies the fresh state exactly once.
+  it('folds checks started during an hour-long delivery, then warns a changed administrator once', async () => {
     vi.useFakeTimers();
     const started = deferred();
     const delivery = deferred();
@@ -118,12 +121,15 @@ describe('independent VC notification adversarial boundaries', () => {
       await Promise.all([first, second, third]);
     }
     expect(pendingCalls).toBe(1);
+    expect(transport.dm.mock.calls.map(call => call[1])).toEqual(['ou_admin']);
+    await checkRequiredScopes(appId);
+    await checkRequiredScopes(appId);
     expect(transport.dm.mock.calls.map(call => call[1])).toEqual(['ou_admin', 'ou_replacement']);
     const record = JSON.parse(fs.readFileSync(markerPath(), 'utf8'));
     expect(JSON.parse(record.fingerprint)).toEqual(['ou_replacement', [voiceScope]]);
   });
 
-  it('applies a healthy manual scope observation after a long delivery and warns on a later regression', async () => {
+  it('folds a healthy check started during a long delivery; the next healthy check clears and a later regression warns', async () => {
     vi.useFakeTimers();
     const started = deferred();
     const delivery = deferred();
@@ -139,13 +145,16 @@ describe('independent VC notification adversarial boundaries', () => {
       delivery.resolve();
       await Promise.all([first, healthy]);
     }
+    // The folded healthy check observed nothing, so the delivered warning stays recorded.
+    expect(fs.existsSync(markerPath())).toBe(true);
+    await checkRequiredScopes(appId);
     expect(fs.existsSync(markerPath())).toBe(false);
     transport.missing = [voiceScope];
     await checkRequiredScopes(appId);
     expect(transport.dm).toHaveBeenCalledTimes(2);
   });
 
-  it('does not lose the next regression when an older missing-scope response arrives after a healthy check', async () => {
+  it('does not lose the next regression when a healthy check was folded into an older missing-scope check', async () => {
     await checkRequiredScopes(appId);
     const snapshotStarted = deferred();
     const snapshotRelease = deferred();
@@ -159,11 +168,12 @@ describe('independent VC notification adversarial boundaries', () => {
     transport.missing = [];
     try {
       await checkRequiredScopes(appId);
-      expect(fs.existsSync(markerPath())).toBe(false);
     } finally {
       snapshotRelease.resolve();
       await stale;
     }
+    await checkRequiredScopes(appId);
+    expect(fs.existsSync(markerPath())).toBe(false);
     const beforeRegression = transport.dm.mock.calls.length;
     transport.missing = [voiceScope];
     await checkRequiredScopes(appId);
@@ -220,11 +230,9 @@ describe('independent VC notification adversarial boundaries', () => {
     expect(fs.existsSync(markerPath())).toBe(true);
   });
 
-  it('does not apply an old observation queued behind a newer long-running notification', async () => {
+  it('folds a newer check into a running one, then reports the newer missing scope on the next check', async () => {
     const snapshotStarted = deferred();
     const snapshotRelease = deferred();
-    const deliveryStarted = deferred();
-    const deliveryRelease = deferred();
     transport.replies.push(async () => {
       snapshotStarted.resolve();
       await snapshotRelease.promise;
@@ -234,24 +242,16 @@ describe('independent VC notification adversarial boundaries', () => {
     await snapshotStarted.promise;
     const newerMissingScope = VC_MEETING_FEATURE_SCOPES[0]!.name;
     transport.missing = [newerMissingScope];
-    transport.dm.mockImplementationOnce(async () => {
-      deliveryStarted.resolve();
-      await deliveryRelease.promise;
-      return 'newer-message';
-    });
-    const newCheck = checkRequiredScopes(appId);
-    await deliveryStarted.promise;
+    // Folded: returns without its own scope read while the first check runs.
+    await checkRequiredScopes(appId);
+    expect(transport.dm).not.toHaveBeenCalled();
     snapshotRelease.resolve();
-    try {
-      await new Promise(resolve => setImmediate(resolve));
-    } finally {
-      deliveryRelease.resolve();
-      await Promise.all([oldCheck, newCheck]);
-    }
+    await oldCheck;
+    await checkRequiredScopes(appId);
     await checkRequiredScopes(appId);
     const sentScopes = transport.dm.mock.calls.map(call => String(call[2]).includes(voiceScope) ? 'old' : 'new');
-    console.log('queued-stale sequence', sentScopes);
-    expect(sentScopes).toEqual(['new']);
+    console.log('folded-check sequence', sentScopes);
+    expect(sentScopes).toEqual(['old', 'new']);
   });
 
   it('does not suppress the next real regression after a transient marker-clear failure', async () => {
