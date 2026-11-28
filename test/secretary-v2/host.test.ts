@@ -303,6 +303,22 @@ describe('secretary v2 read and nudge', () => {
     expect(out.text.match(/<\/secretary_data>/g)).toHaveLength(1);
   });
 
+  it('never shows a TRAE login callback to the secretary model', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const secret = 'SECRETARY_V2_TRAE_CALLBACK_SECRET';
+    world.groupMessages = [
+      { message_id: 'om_t', msg_type: 'text', body: { content: JSON.stringify({ text: `/dashboard trae-login complete req-1 http://127.0.0.1:1234/authorize?token=${secret}` }) },
+        text: `/dashboard trae-login complete req-1 http://127.0.0.1:1234/authorize?token=${secret}`, sender: { sender_type: 'user', id: 'ou_x' }, create_time: '1' },
+      { message_id: 'om_o', text: 'ordinary', sender: { sender_type: 'user', id: 'ou_x' }, create_time: '2' },
+    ];
+    const out = await run(world, ownerFacts(DM), { action: 'read', target: String(created.data?.ref) });
+    expect(out.text).not.toContain(secret);
+    expect(out.text).toContain('已隐藏：TRAE 登录回调');
+    expect(out.text).toContain('ordinary');
+  });
+
   it('sends a nudge once per request key, neutralizes body mentions and refuses unknown mentions', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
