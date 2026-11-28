@@ -42,7 +42,7 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
   // entire bin directory is unnecessary. Bind only the executable itself.
   for (const path of cli.protectedPaths ?? []) if (path !== dirname(cli.executable)) bind(path);
   const builtinSupport = bytedcliNodeBuiltinSupportRoot(cli.executable);
-  if (builtinSupport) bind(builtinSupport, true);
+  if (builtinSupport) bind(builtinSupport);
   bind(cli.executable);
   if (cli.dbRuntime) {
     if (!cli.dbRuntime.stillCurrent()) fail();
