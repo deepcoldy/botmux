@@ -13,7 +13,7 @@ import { parseAskBody } from '../src/core/ask-api.js';
 import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 import { buildAskCard, handleAskCardAction } from '../src/im/lark/ask-card.js';
 import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
-import { t } from '../src/i18n/index.js';
+import { deadlineLine } from '../src/im/lark/ask-card-look.js';
 
 const base: CreateAskInput = {
   larkAppId: 'cli_app', chatId: 'oc_chat', rootMessageId: 'om_root', sessionId: 'session',
@@ -140,6 +140,7 @@ describe('ordinary delegated Ask owner answers', () => {
 
   it('keeps timeout and cancellation authoritative while an owner is answering', async () => {
     const waiting = registerHostAsk(base);
+    await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(60_001);
     await expect(waiting).resolves.toMatchObject({ kind: 'timedOut', by: null });
     expect(submitCustomReply({ askId: card.askId, by: 'ou_owner', text: 'late' })).toBe('already_settled');
@@ -170,12 +171,21 @@ describe('ordinary delegated Ask owner answers', () => {
     await expect(reattached).resolves.toMatchObject({ kind: 'answered', by: 'ou_owner' });
   });
 
-  it.each(['form', 'choices'] as const)('shows the same owner policy in standalone and embedded %s cards', async mode => {
-    registerHostAsk(mode === 'form' ? base : { ...base, questions: [{ prompt: 'Choose?', multiSelect: false,
-      options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
+  it.each(['form', 'choices', 'text'] as const)('preserves the designated mention and shared footer in standalone and embedded %s cards', async mode => {
+    registerHostAsk(mode === 'form' ? base : { ...base, questions: [mode === 'text'
+      ? { prompt: 'Which review thread?', multiSelect: false, options: [], inputMode: 'text' }
+      : { prompt: 'Choose?', multiSelect: false,
+        options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
     await vi.advanceTimersByTimeAsync(0);
-    const policy = t('card.ask.footer.designated_or_owner', undefined, 'zh');
-    expect(buildAskCard(card)).toContain(policy);
-    expect(JSON.stringify(buildTurnReplyAskElements({ ask: card }, 'zh'))).toContain(policy);
+    const footer = deadlineLine(card, 'zh');
+    expect(footer).toContain('<at id=ou_collaborator></at>');
+    const markdown = (node: unknown): string[] => {
+      if (!node || typeof node !== 'object') return [];
+      const element = node as Record<string, unknown>;
+      return [...(element.tag === 'markdown' && typeof element.content === 'string' ? [element.content] : []),
+        ...Object.values(element).flatMap(markdown)];
+    };
+    expect(markdown(JSON.parse(buildAskCard(card))).some(content => content.startsWith(footer))).toBe(true);
+    expect(markdown(buildTurnReplyAskElements({ ask: card }, 'zh')).some(content => content.startsWith(footer))).toBe(true);
   });
 });

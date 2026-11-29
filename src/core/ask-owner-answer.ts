@@ -1,11 +1,12 @@
 import type { PendingAsk } from './ask-types.js';
 
 export type AskOwnerBinding = Pick<PendingAsk,
-  'larkAppId' | 'chatId' | 'rootMessageId' | 'sessionId' | 'originKind' | 'deliveryTarget'>;
+  'larkAppId' | 'chatId' | 'rootMessageId' | 'sessionId' | 'originKind' | 'deliveryTarget' | 'nativeGatewayOrigin'>;
 
 /** System approvals and private document questions retain their exact responder. */
 export function allowsTaskOwnerAnswer(ask: AskOwnerBinding): boolean {
-  return !ask.deliveryTarget && (ask.originKind === 'explicit' || ask.originKind === 'host_explicit');
+  return !ask.deliveryTarget && !ask.nativeGatewayOrigin
+    && (ask.originKind === 'explicit' || ask.originKind === 'host_explicit');
 }
 
 /** Resolve from the live host session, never the request body or another app's owner. */

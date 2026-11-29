@@ -1,7 +1,7 @@
 import type { PendingAsk, AskResult } from '../../core/ask-types.js';
 import { t, type Locale } from '../../i18n/index.js';
 import {
-  askEyebrow, askFooter, askForm, buildAskSettledBody, deadlineText, optionControls, questionBlock, questionHeading,
+  askEyebrow, askFooter, askForm, buildAskSettledBody, deadlineLine, optionControls, questionBlock, questionHeading,
   submitButton, submittedByLine, type AskDensity,
 } from './ask-card-look.js';
 
@@ -9,7 +9,6 @@ import {
 // ONE Card 2.0 form: no toggle callback/repaint may discard an unfinished input.
 const safe = (s: string) => s.replace(/[\\`*_[\]<>!~&]/g, c => `\\${c}`);
 const plain = (content: string) => ({ tag: 'plain_text', content });
-const grey = (text: string) => `<font color='grey'>${text}</font>`;
 
 export interface AskFormOptions {
   /** A ready `<at>` tag, drawn only while unsettled. */
@@ -29,18 +28,13 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   const en = locale === 'en';
   const descriptionCap = extras.descriptionCap ?? Infinity;
   const total = ask.questions.length;
-  const ownerMayAnswer = ask.ownerAnswererOpenId && ask.ownerAnswererOpenId !== ask.answererOpenId;
-  const who = ask.answererOpenId ? ownerMayAnswer
-    ? t('card.ask.footer.designated_or_owner', undefined, locale)
-    : (en ? 'Only the designated respondent may submit' : '仅指定答题人可提交')
-    : (en ? 'Members allowed to talk to this bot may answer; this does not grant business approval' : '本会话可对话成员可作答；不代表具备业务批准权');
   if (result) {
     const detail = result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
       : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
         : undefined;
     const body = buildAskSettledBody(ask, result, { locale, prompt: safe, descriptionCap, valueCap, detail, density: extras.density });
     return { descriptionsTruncated: body.descriptionsTruncated, elements: [...body.elements, askFooter(result.kind === 'answered'
-      ? submittedByLine(result.by, ask, locale) : grey(`${deadlineText(ask, locale)} · ${who}`))] };
+      ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale))] };
   }
   const density = extras.density ?? 'rows';
   let descriptionsTruncated = false;
@@ -69,7 +63,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   return { descriptionsTruncated, elements: [
     ...(extras.mention ? [{ tag: 'markdown', content: extras.mention }] : []),
     askForm(ask, [...blocks, submit]),
-    askFooter(grey(`${deadlineText(ask, locale)} · ${who}`), [
+    askFooter(deadlineLine(ask, locale), [
       en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
         : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。',
       descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
