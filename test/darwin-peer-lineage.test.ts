@@ -17,6 +17,7 @@ import {
   __setForceNodeBunBridgeForTest,
   DARWIN_MAX_FD_BUFFER_BYTES,
   DARWIN_PROC_BSDINFO_SIZE,
+  DARWIN_PROC_BSDSHORTINFO_SIZE,
   DARWIN_PROC_FDINFO_SIZE,
   DARWIN_PROC_FP_SHARED,
   DARWIN_PROX_FDTYPE_SOCKET,
@@ -29,6 +30,7 @@ import {
   formatDarwinProcessStartIdentity,
   parseDarwinProcArgs2,
   parseDarwinProcessBsdInfo,
+  parseDarwinProcessParentInfo,
   parseDarwinSocketFdInfo,
   parseDarwinSocketFdList,
   readDarwinFdBufferWithCap,
@@ -236,6 +238,15 @@ describe('darwin libproc XNU binary buffer parsers', () => {
     expect(parseDarwinProcessBsdInfo(0, raw)).toBeUndefined();
   });
 
+  it('parses the cross-UID parent/status subset from proc_bsdshortinfo', () => {
+    const raw = new Uint8Array(DARWIN_PROC_BSDSHORTINFO_SIZE);
+    const view = new DataView(raw.buffer);
+    view.setUint32(4, 4242, true);
+    view.setUint32(12, 2, true);
+    expect(parseDarwinProcessParentInfo(9001, raw)).toEqual({ pid: 9001, ppid: 4242, status: 2 });
+    expect(parseDarwinProcessParentInfo(9001, raw.subarray(0, 63))).toBeUndefined();
+  });
+
   it('extracts only socket fds from PROC_PIDLISTFDS buffers', () => {
     const buf = new Uint8Array(DARWIN_PROC_FDINFO_SIZE * 4 + 3);
     const view = new DataView(buf.buffer);
@@ -400,6 +411,24 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
       findSession: () => ds,
       resolveIdentity: async () => ({ openId: 'ou_actor', type: 'user', email: 'u@example.com' }),
     })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
+  });
+
+  it('invalidates a snapshot when parent enumeration fails, then returns only a complete rescan', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [103, makeProc(103, 100, { tvsec: 1003n, tvusec: 30n })],
+    ]);
+    let fail103 = true;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      readProcessParentInfo: (pid) => pid === 103 && fail103 ? undefined : procs.get(pid)?.bsd,
+    });
+
+    expect(snapshotProcessIdentities(100)).toBeUndefined();
+    fail103 = false;
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '103:1003.000030']);
   });
 
   it('rejects same-second CLI root or peer PID replacement across worker publication and daemon attestation', async () => {
@@ -569,6 +598,37 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
       remotePort: 51_004,
       localPort: 7_956,
     })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
+  });
+
+  it('refuses to pair a matched socket with a same-second replacement process identity', async () => {
+    setPlatformForTest('darwin');
+    const socket: DarwinSocketFdEntry = {
+      fd: 4, shared: false, inode: 7n, pcb: 0xabc7n, family: 2,
+      kind: DARWIN_SOCKINFO_TCP, localPort: 51_007, remotePort: 7_956,
+      tcpState: DARWIN_TCPS_ESTABLISHED,
+    };
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 100n })],
+      [104, makeProc(104, 100, { tvsec: 1000n, tvusec: 104n, sockets: [socket] })],
+    ]);
+    const base = createSyntheticDarwinProvider(procs);
+    let replaced = false;
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      readProcessSocketFdInfo: (pid, fd) => {
+        const result = base.readProcessSocketFdInfo(pid, fd);
+        if (pid === 104 && fd === 4 && !replaced) {
+          replaced = true;
+          procs.set(104, makeProc(104, 100, { tvsec: 1000n, tvusec: 999n }));
+        }
+        return result;
+      },
+    });
+
+    await expect(resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1', remotePort: 51_007, localPort: 7_956,
+    })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(replaced).toBe(true);
   });
 
   it('enforces total budgetMs across birth-identity lookup and fails closed when any PID hits the FD buffer cap', async () => {

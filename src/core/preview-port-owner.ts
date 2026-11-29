@@ -237,12 +237,16 @@ function listProcPids(procRoot: string): number[] | undefined {
  * 被 daemon 化（setsid / 双 fork）而被 init 收养的 dev server 会脱离血缘——那正是
  * 这里要拒绝的一类：它已经不能证明自己属于本会话。
  */
-export function collectSessionLineagePids(procRoot: string, roots: number[]): Set<number> | undefined {
+export function collectSessionLineagePids(
+  procRoot: string,
+  roots: number[],
+  options: { strict?: boolean } = {},
+): Set<number> | undefined {
   const seeds = roots.filter(pid => Number.isSafeInteger(pid) && pid > 1);
   if (seeds.length === 0) return new Set();
   const children = new Map<number, number[]>();
   if (procRoot === DEFAULT_PROC_ROOT && process.platform === 'darwin') {
-    const entries = darwinListLiveProcessParents();
+    const entries = darwinListLiveProcessParents({ strict: options.strict === true });
     if (!entries) return undefined;
     for (const { pid, ppid } of entries) {
       const siblings = children.get(ppid);
@@ -254,7 +258,10 @@ export function collectSessionLineagePids(procRoot: string, roots: number[]): Se
     if (!pids) return undefined;
     for (const pid of pids) {
       const stat = readProcStat(procRoot, pid);
-      if (!stat) continue;
+      if (!stat) {
+        if (options.strict) return undefined;
+        continue;
+      }
       const siblings = children.get(stat.ppid);
       if (siblings) siblings.push(pid);
       else children.set(stat.ppid, [pid]);

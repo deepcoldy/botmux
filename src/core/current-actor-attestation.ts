@@ -60,15 +60,21 @@ export function snapshotProcessIdentities(
   procRoot = '/proc',
 ): string[] | undefined {
   if (!supportsKernelProcessInspection(procRoot)) return undefined;
-  const lineage = collectSessionLineagePids(procRoot, [cliPid]);
-  if (!lineage || lineage.size === 0) return undefined;
-  const identities: string[] = [];
-  for (const pid of lineage) {
-    const raw = readProcStart(pid, procRoot);
-    if (!raw) return undefined;
-    identities.push(`${pid}:${raw}`);
+  // Enumeration and birth reads are one all-or-nothing operation. Immediate
+  // rescans absorb ordinary process-exit races without accepting a partial tree.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const lineage = collectSessionLineagePids(procRoot, [cliPid], { strict: true });
+    if (!lineage || lineage.size === 0) continue;
+    const identities: string[] = [];
+    let complete = true;
+    for (const pid of lineage) {
+      const raw = readProcStart(pid, procRoot);
+      if (!raw) { complete = false; break; }
+      identities.push(`${pid}:${raw}`);
+    }
+    if (complete && identities.length > 0) return identities.sort();
   }
-  return identities.length > 0 ? identities.sort() : undefined;
+  return undefined;
 }
 
 function peerSocketInodes(procRoot: string, clientPort: number, serverPort: number): Set<string> | undefined {

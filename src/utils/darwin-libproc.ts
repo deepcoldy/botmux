@@ -7,6 +7,7 @@ import { delimiter, join } from 'node:path';
 export const DARWIN_PROC_ALL_PIDS = 1;
 export const DARWIN_PROC_PIDLISTFDS = 1;
 export const DARWIN_PROC_PIDTBSDINFO = 3;
+export const DARWIN_PROC_PIDT_SHORTBSDINFO = 13;
 export const DARWIN_PROC_PIDFDSOCKETINFO = 3;
 export const DARWIN_PROX_FDTYPE_SOCKET = 2;
 export const DARWIN_PROC_FP_SHARED = 1;
@@ -16,6 +17,7 @@ export const DARWIN_SZOMB = 5;
 
 export const DARWIN_PROC_FDINFO_SIZE = 8;
 export const DARWIN_PROC_BSDINFO_SIZE = 136;
+export const DARWIN_PROC_BSDSHORTINFO_SIZE = 64;
 export const DARWIN_SOCKET_FDINFO_SIZE = 792;
 export const DARWIN_PROC_PIDPATHINFO_MAXSIZE = 4096;
 export const DARWIN_CTL_KERN = 1;
@@ -37,6 +39,12 @@ export interface DarwinProcessBsdInfo {
   name: string;
   startTvsec: bigint;
   startTvusec: bigint;
+}
+
+export interface DarwinProcessParentInfo {
+  pid: number;
+  ppid: number;
+  status: number;
 }
 
 export interface DarwinSocketFdEntry {
@@ -61,6 +69,8 @@ export interface DarwinProcArgs {
 export interface DarwinLibprocProvider {
   listAllPids(): number[] | undefined;
   readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined;
+  /** PROC_PIDT_SHORTBSDINFO is readable across UIDs and used for complete parent enumeration. */
+  readProcessParentInfo?(pid: number): DarwinProcessParentInfo | undefined;
   listProcessSocketFds(pid: number): number[] | 'overflow' | undefined;
   readProcessSocketFdInfo(pid: number, fd: number): DarwinSocketFdEntry | undefined;
   readProcessPath(pid: number): string | undefined;
@@ -105,6 +115,15 @@ export function parseDarwinProcessBsdInfo(pid: number, buf: Uint8Array): DarwinP
   return { pid, ppid, uid, status, comm, name, startTvsec, startTvusec };
 }
 
+/** Parse the cross-UID-readable `proc_bsdshortinfo` parent/status subset. */
+export function parseDarwinProcessParentInfo(pid: number, buf: Uint8Array): DarwinProcessParentInfo | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || buf.byteLength < DARWIN_PROC_BSDSHORTINFO_SIZE) {
+    return undefined;
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, DARWIN_PROC_BSDSHORTINFO_SIZE);
+  return { pid, ppid: view.getUint32(4, true), status: view.getUint32(12, true) };
+}
+
 /** Extract socket file descriptors from a `PROC_PIDLISTFDS` `proc_fdinfo[]` buffer. */
 export function parseDarwinSocketFdList(buf: Uint8Array): number[] {
   const usable = buf.byteLength - (buf.byteLength % DARWIN_PROC_FDINFO_SIZE);
@@ -146,6 +165,17 @@ export function parseDarwinSocketFdInfo(fd: number, buf: Uint8Array): DarwinSock
     remotePort,
     tcpState,
   };
+}
+
+function sameDarwinSocketConnection(a: DarwinSocketFdEntry, b: DarwinSocketFdEntry): boolean {
+  return a.pcb === b.pcb
+    && a.inode === b.inode
+    && a.family === b.family
+    && a.kind === b.kind
+    && a.localPort === b.localPort
+    && a.remotePort === b.remotePort
+    && a.tcpState === b.tcpState
+    && a.shared === b.shared;
 }
 
 /**
@@ -307,6 +337,7 @@ function getBunFfiSymbols(): BunFfiSymbols | null {
 
 function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
   const bsdScratch = new Uint8Array(DARWIN_PROC_BSDINFO_SIZE);
+  const shortBsdScratch = new Uint8Array(DARWIN_PROC_BSDSHORTINFO_SIZE);
   const sockScratch = new Uint8Array(DARWIN_SOCKET_FDINFO_SIZE);
   const pathScratch = new Uint8Array(DARWIN_PROC_PIDPATHINFO_MAXSIZE);
   const mibScratch = new Int32Array(3);
@@ -354,6 +385,20 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       );
       if (got !== DARWIN_PROC_BSDINFO_SIZE) return undefined;
       return parseDarwinProcessBsdInfo(pid, bsdScratch);
+    },
+
+    readProcessParentInfo(pid: number): DarwinProcessParentInfo | undefined {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+      shortBsdScratch.fill(0);
+      const got = ffi.proc_pidinfo(
+        pid,
+        DARWIN_PROC_PIDT_SHORTBSDINFO,
+        0n,
+        ffi.ptr(shortBsdScratch),
+        DARWIN_PROC_BSDSHORTINFO_SIZE,
+      );
+      if (got !== DARWIN_PROC_BSDSHORTINFO_SIZE) return undefined;
+      return parseDarwinProcessParentInfo(pid, shortBsdScratch);
     },
 
     listProcessSocketFds(pid: number): number[] | 'overflow' | undefined {
@@ -449,7 +494,8 @@ function resolveBunExecutableForNodeBridge(): string | null {
  * no built-in FFI while production compiled binaries and `bun test` run in Bun
  * and use the zero-subprocess in-process `dlopen` provider above.
  */
-const NODE_BUN_BRIDGE_SCRIPT = `
+/** @internal Exported so tests can execute the embedded bridge with a mock libproc. */
+export const NODE_BUN_BRIDGE_SCRIPT = `
 import { dlopen, ptr } from 'bun:ffi';
 const lib = dlopen('/usr/lib/libSystem.B.dylib', {
   proc_listpids: { args: ['u32', 'u32', 'ptr', 'i32'], returns: 'i32' },
@@ -503,6 +549,13 @@ const readBsd = (pid) => {
     startTvusec: dv.getBigUint64(128, true).toString(),
   };
 };
+const shortBsdBuf = new Uint8Array(64);
+const readParent = (pid) => {
+  shortBsdBuf.fill(0);
+  if (lib.symbols.proc_pidinfo(pid, 13, 0n, ptr(shortBsdBuf), 64) !== 64) return null;
+  const dv = new DataView(shortBsdBuf.buffer);
+  return { pid, ppid: dv.getUint32(4, true), status: dv.getUint32(12, true) };
+};
 const op = process.argv[1];
 if (op === 'bsd') {
   console.log(JSON.stringify(readBsd(Number(process.argv[2]))));
@@ -526,12 +579,14 @@ if (op === 'bsd') {
   }
   console.log(JSON.stringify(Buffer.from(b.subarray(0, Number(sz[0]))).toString('base64')));
 } else if (op === 'parents') {
+  const strict = process.argv[2] === '1';
   const pids = listPids();
   if (!pids) { console.log('null'); process.exit(0); }
   const out = [];
   for (const pid of pids) {
     if (pid === process.pid) continue;
-    const info = readBsd(pid);
+    const info = readParent(pid);
+    if (!info && strict) { console.log('null'); process.exit(0); }
     if (info && info.status !== 5) out.push([pid, info.ppid]);
   }
   console.log(JSON.stringify(out));
@@ -546,8 +601,18 @@ if (op === 'bsd') {
     const arr = byKey.get(k);
     if (arr) arr.push(idx); else byKey.set(k, [idx]);
   });
-  const sbuf = new Uint8Array(792);
-  const startByPid = new Map();
+  const sbuf = new Uint8Array(792), recheckBuf = new Uint8Array(792);
+  const failScan = () => { console.log('null'); process.exit(0); };
+  const sameConnection = (a, b) => (
+    a.getUint32(4, true) === b.getUint32(4, true)
+    && a.getBigUint64(32, true) === b.getBigUint64(32, true)
+    && a.getBigUint64(168, true) === b.getBigUint64(168, true)
+    && a.getInt32(184, true) === b.getInt32(184, true)
+    && a.getInt32(256, true) === b.getInt32(256, true)
+    && a.getInt32(264, true) === b.getInt32(264, true)
+    && a.getInt32(268, true) === b.getInt32(268, true)
+    && a.getInt32(344, true) === b.getInt32(344, true)
+  );
   for (const pid of pids) {
     if (pid === process.pid) continue;
     const est = lib.symbols.proc_pidinfo(pid, 1, 0n, null, 0);
@@ -582,18 +647,18 @@ if (op === 'bsd') {
       const lport = ((lpRaw & 0xff) << 8) | ((lpRaw >>> 8) & 0xff);
       const idxs = byKey.get(lport + ':' + fport);
       if (!idxs) continue;
+      const before = pid > 1 ? readBsd(pid) : null;
+      if (!before || before.status === 5) failScan();
+      recheckBuf.fill(0);
+      if (lib.symbols.proc_pidfdinfo(pid, fd, 3, ptr(recheckBuf), 792) !== 792) failScan();
+      const rdv = new DataView(recheckBuf.buffer);
+      if (!sameConnection(sdv, rdv)) failScan();
+      const after = readBsd(pid);
+      if (!after || after.status === 5
+        || after.startTvsec !== before.startTvsec || after.startTvusec !== before.startTvusec) failScan();
+      const procStart = before.startTvsec + '.' + before.startTvusec.padStart(6, '0');
       const shared = (sdv.getUint32(4, true) & 1) !== 0;
       const pcbStr = pcb.toString();
-      if (!startByPid.has(pid)) {
-        const info = pid > 1 ? readBsd(pid) : null;
-        startByPid.set(
-          pid,
-          info && info.status !== 5
-            ? info.startTvsec + '.' + info.startTvusec.padStart(6, '0')
-            : null,
-        );
-      }
-      const procStart = startByPid.get(pid);
       for (const idx of idxs) {
         if (!res[idx].pcbs.includes(pcbStr)) res[idx].pcbs.push(pcbStr);
         res[idx].holders.push({ pid, pcb: pcbStr, shared, procStart });
@@ -648,6 +713,7 @@ export function __setDarwinLibprocProviderForTest(provider: DarwinLibprocProvide
 /** @internal Force the Node->Bun subprocess bridge path even when running under Bun in tests. */
 export function __setForceNodeBunBridgeForTest(force: boolean): void {
   forceNodeBunBridgeForTest = force;
+  cachedBunExecutable = undefined;
 }
 
 /** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`. */
@@ -702,22 +768,31 @@ export function darwinReadProcessArgsAndEnv(pid: number): DarwinProcArgs | undef
 
 /**
  * Read `(pid, ppid)` for every live non-zombie process on Darwin via
- * `proc_listpids(PROC_ALL_PIDS)` + `proc_pidinfo(PROC_PIDTBSDINFO)`.
+ * `proc_listpids(PROC_ALL_PIDS)` + `PROC_PIDT_SHORTBSDINFO` (cross-UID readable).
+ * Strict mode treats any enumeration failure as an incomplete snapshot.
  */
-export function darwinListLiveProcessParents(): Array<{ pid: number; ppid: number }> | undefined {
+export function darwinListLiveProcessParents(
+  options: { strict?: boolean } = {},
+): Array<{ pid: number; ppid: number }> | undefined {
   const provider = getInProcessDarwinProvider();
   if (provider) {
     const pids = provider.listAllPids();
     if (!pids) return undefined;
     const out: Array<{ pid: number; ppid: number }> = [];
     for (const pid of pids) {
-      const info = provider.readProcessBsdInfo(pid);
-      if (!info || info.status === DARWIN_SZOMB) continue;
+      const info = provider.readProcessParentInfo
+        ? provider.readProcessParentInfo(pid)
+        : provider.readProcessBsdInfo(pid);
+      if (!info) {
+        if (options.strict) return undefined;
+        continue;
+      }
+      if (info.status === DARWIN_SZOMB) continue;
       out.push({ pid, ppid: info.ppid });
     }
     return out;
   }
-  const raw = runNodeBunBridgeSync(['parents']) as Array<[number, number]> | null;
+  const raw = runNodeBunBridgeSync(['parents', options.strict ? '1' : '0']) as Array<[number, number]> | null;
   if (!Array.isArray(raw)) return undefined;
   return raw.map(([pid, ppid]) => ({ pid, ppid }));
 }
@@ -810,7 +885,6 @@ export async function darwinRunPeerSocketScanPass(
     const fds = provider.listProcessSocketFds(pid);
     if (fds === 'overflow') return 'scan_failed';
     if (!fds) continue;
-    let pinnedProcStart: { resolved: boolean; value: string | undefined } | undefined;
     for (const fd of fds) {
       if (!await advanceClock(false)) return 'budget_exceeded';
       const sock = provider.readProcessSocketFdInfo(pid, fd);
@@ -820,21 +894,27 @@ export async function darwinRunPeerSocketScanPass(
       }
       const matchedTargets = byTuple.get(`${sock.localPort}:${sock.remotePort}`);
       if (!matchedTargets) continue;
-      if (!pinnedProcStart) {
-        const bsd = pid > 1 ? provider.readProcessBsdInfo(pid) : undefined;
-        const procStart = bsd && bsd.status !== DARWIN_SZOMB
-          ? formatDarwinProcessStartIdentity(bsd)
-          : undefined;
-        pinnedProcStart = { resolved: true, value: procStart };
-        if (!await advanceClock(true)) return 'budget_exceeded';
+      // The first FD read only selects a candidate. Bracket a second read with
+      // the same process birth tuple so a same-second PID replacement cannot
+      // pair the old socket with the replacement process's identity.
+      const before = pid > 1 ? provider.readProcessBsdInfo(pid) : undefined;
+      if (!before || before.status === DARWIN_SZOMB) return 'scan_failed';
+      const rechecked = provider.readProcessSocketFdInfo(pid, fd);
+      if (!rechecked || !sameDarwinSocketConnection(sock, rechecked)) return 'scan_failed';
+      const after = provider.readProcessBsdInfo(pid);
+      if (!after || after.status === DARWIN_SZOMB
+        || after.startTvsec !== before.startTvsec || after.startTvusec !== before.startTvusec) {
+        return 'scan_failed';
       }
+      if (!await advanceClock(true)) return 'budget_exceeded';
+      const procStart = formatDarwinProcessStartIdentity(before);
       for (const target of matchedTargets) {
         target.pcbs.add(sock.pcb);
         const existing = target.holdersByPid.get(pid);
         if (!existing) {
           target.holdersByPid.set(pid, {
             pid,
-            procStart: pinnedProcStart.value,
+            procStart,
             pcb: sock.pcb,
             fdCount: 1,
             shared: sock.shared,
