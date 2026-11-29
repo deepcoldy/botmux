@@ -132,6 +132,12 @@ describe('manually registered command declarations', () => {
       parameters:{flags:[{name:'--mode',type:'string',choices:['fast','safe']}],positionals:[]}}]);
     expect(ok.customCommands).toHaveLength(1);
   });
+  it('rejects region selector flags in custom declarations (only built-in catalog may use them)',()=>{
+    for(const name of ['--vregion','--cloud-site']){
+      expect(()=>policy([{path:['new-service','apply'],rule:'actor',
+        parameters:{flags:[{name,type:'string'}],positionals:[]}}])).toThrow();
+    }
+  });
   it('stages a custom --attachment snapshot through the closed fallback path',()=>{
     const files=[{id:'input0-png',dataBase64:Buffer.from('image-bytes').toString('base64')}];
     for(const argv of [['new-service','apply','--attachment','input0-png'],['new-service','apply','--attachment=input0-png']]){

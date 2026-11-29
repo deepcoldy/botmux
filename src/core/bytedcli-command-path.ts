@@ -2,9 +2,14 @@
 const controlWords = new Set(['auth', 'profile', 'profiles', 'self', 'plugin', 'plugins', 'upgrade', 'update-cli',
   'install', 'uninstall', 'completion', 'completions', 'mcp', 'skill', 'skills', 'credential', 'credentials', 'login', 'logout']);
 export const isBytedcliControlWord = (word: string): boolean => controlWords.has(word);
-export const bytedcliForbiddenFlags = /^(?:--(?:as|profile|auth-site|bytecloud-user-jwt-file|jwt-file|token|ak|sk|vdc|network-profile|ai-auth-.+|socks5-proxy|http-proxy|http-header|http-debug|http-print|http-trace-file|http-body-limit|http-timeout-ms|http-retry-.+|jq|nomask|no-redact|debug|tls1\.2|color|no-color|version|all-help|help)|-d|-V|-h)$/;
+export const bytedcliForbiddenFlags = /^(?:--(?:as|profile|auth-site|bytecloud-user-jwt-file|jwt-file|token|ak|sk|vdc|cloud-site|network-profile|ai-auth-.+|socks5-proxy|http-proxy|http-header|http-debug|http-print|http-trace-file|http-body-limit|http-timeout-ms|http-retry-.+|jq|nomask|no-redact|debug|tls1\.2|color|no-color|version|all-help|help)|-d|-V|-h)$/;
+/** Region selector that built-in catalog commands expose behind a closed CN
+ * whitelist, but which must never reach an unregistered fallback/custom command
+ * (where it would be silently audited as cn while changing the real region). */
+export const bytedcliFallbackForbiddenFlags = /^--vregion$/;
 export const bytedcliCredentialFlag = /^--(?:.*-)?(?:access-token|refresh-token|id-token|user-token|token-file|jwt|jwt-file|authorization|cookie|password|secret|client-secret|credential|credentials|identity|profile)(?:-.*)?$/;
-export const isBytedcliForbiddenParameterFlag = (flag: string): boolean => bytedcliForbiddenFlags.test(flag) || bytedcliCredentialFlag.test(flag);
+export const isBytedcliForbiddenParameterFlag = (flag: string): boolean =>
+  bytedcliForbiddenFlags.test(flag) || bytedcliFallbackForbiddenFlags.test(flag) || bytedcliCredentialFlag.test(flag);
 /** Reject accessors, sparse arrays and extra keys before reading values. */
 export function bytedcliPolicyArray(raw: unknown, max: number): readonly unknown[] {
   if (!Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype || raw.length > max
