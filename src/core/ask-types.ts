@@ -296,6 +296,9 @@ export interface PendingAsk {
   rootMessageId: string | null;
   cardRootMessageId?: string;
   sessionId: string;
+  /** Stable invocation identity for display-history receipt lookup. Not a bearer
+   *  secret or answer authority; older stored cards may omit it. */
+  requestId?: string;
   /** 发起 ask 的会话类型（见 CreateAskInput.chatType）。 */
   chatType?: 'group' | 'p2p';
   /** Exact responder for system approvals; ordinary explicit asks also admit

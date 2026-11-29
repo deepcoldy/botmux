@@ -1873,6 +1873,7 @@ function snapshot(ask: InternalPending): PendingAsk {
   } = ask;
   return {
     ...rest,
+    requestId: ask.requestId,
     ownerAnswererOpenId: ownerAnswerer(ask),
     ...(ask.customAnswers ? { customAnswers: [...ask.customAnswers] } : {}),
     ...(ask.deliveryTarget ? { deliveryTarget: { ...ask.deliveryTarget } } : {}),

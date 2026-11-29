@@ -552,6 +552,9 @@ export class TurnReplyCardStore {
       // pointing at an attachment containing the previous progress/answer.
       if (record.overflowMessageId && overflowText !== priorOverflowText) delete record.overflowMessageId;
       if (record.omitImages && record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
+      // A recovered same-content pending PATCH carries a forced repair intent:
+      // preserve it even when the newly rendered body still equals lastCard.
+      if (recovering && record.pendingPatch?.content === record.lastCard) record.forceRepublish = true;
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;
