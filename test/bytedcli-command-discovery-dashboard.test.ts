@@ -184,3 +184,31 @@ it('resets read even when the path change happens while the parameter draft is i
     expect(p.saves[0]).not.toMatchObject({effect: 'read'});
   } finally {await p.close();}
 });
+
+it('resets a declaration that was invalid from the start once the path changes', async () => {
+  // The declaration never parses successfully before the path moves: two rows
+  // are both named --id, so no "ever substantial" latch can fire. A reset must
+  // still happen purely because the command path changed.
+  const p = await form(async () => discovered);
+  try {
+    await p.typePath('new-service inspect');
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-0-name').props.onChange({currentTarget: {value: '--id'}}));
+    await act(async () => p.control('bytedcli-parameter-flag-1-name').props.onChange({currentTarget: {value: '--id'}}));
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    // Still invalid (duplicate flag), so save is blocked.
+    expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+    // Move to a different path while it has never been valid.
+    await p.typePath('other-service mutate');
+    // Repair into the first valid declaration on the NEW path if a row remains.
+    const remove = p.renderer.root.findAllByProps({'data-action': 'bytedcli-parameter-flag-1-remove'});
+    if (remove.length) await act(async () => remove[0].props.onClick());
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    // New path with a fresh unknown floor, never the read chosen for the old path.
+    expect(p.saves[0]).toMatchObject({path: ['other-service', 'mutate'], effect: 'unknown'});
+    expect(p.saves[0]).not.toMatchObject({effect: 'read'});
+  } finally {await p.close();}
+});
