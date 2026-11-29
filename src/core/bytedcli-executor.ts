@@ -16,7 +16,7 @@ import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
-import {normalizeBytedcliDeclaredBooleanFlags,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
+import {normalizeBytedcliDeclaredBooleanFlags,collectBytedcliFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 
 /** Constructed only by host peer/admission/turn/delegation resolution. */
 export interface BytedcliFrozenAuthority {
@@ -211,8 +211,10 @@ export class BytedcliExecutor {
         throw new BytedcliBrokerError('busy');
       }
       const manual=/^unknown\.[a-f0-9]{64}$/.test(operation.id);
-      const declarations=manual?[...authority.operationPolicy?.globalPolicy?.customCommands??[],...authority.operationPolicy?.botPolicy?.customCommands??[]]
-        .filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv)):[];
+      const allCustom=manual?[...authority.operationPolicy?.globalPolicy?.customCommands??[],...authority.operationPolicy?.botPolicy?.customCommands??[]]:[];
+      // Reuse the pooled schema arity so an option interleaved before the path
+      // words is resolved exactly as it was in authority, not re-guessed blind.
+      const declarations=allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,collectBytedcliFlagArity(allCustom)));
       const entry: Entry = { digest, tuple, execution, requestId: request.requestId, effect: operation.effect, manual,
         ...(declarations.length?{commandDeclarations:Object.freeze(declarations)}:{}), sessionId: authority.sessionId, workerGeneration:authority.workerGeneration, promise: Promise.resolve(rejectResponse(request, 'internal_error')),
         settled: false, outputBytes: 0, overflow };

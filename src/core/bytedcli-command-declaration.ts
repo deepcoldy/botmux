@@ -1,4 +1,5 @@
-import { bytedcliCustomCommandMatches, bytedcliPolicyArray, parseBytedcliCommandPath,
+import { bytedcliClassifyCommandPath, bytedcliContentOffset, type BytedcliFlagArity,
+  bytedcliPolicyArray, parseBytedcliCommandPath,
   isBytedcliForbiddenParameterFlag, isBytedcliControlWord } from './bytedcli-command-path.js';
 
 export interface BytedcliCommandParameter {
@@ -101,30 +102,57 @@ export function parseBytedcliCommandDeclaration(raw: unknown): BytedcliCustomCom
   return Object.freeze({path, rule:row.rule as BytedcliCustomCommandRule['rule'],
     ...(parameters ? {parameters} : {}), ...(effect !== undefined ? {effect} : {})});
 }
+/** Flag arity declared by a closed schema, shared with the path tokenizer so
+ * matching and argument parsing resolve interleaved options identically. */
+function flagArity(command: BytedcliCustomCommandRule): BytedcliFlagArity {
+  const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
+  for (const spec of command.parameters?.flags ?? []) {
+    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
+  }
+  return { valueFlags, switchFlags };
+}
+/** Pooled arity across every command a caller may match against, so downstream
+ * filters (broker/executor) resolve interleaved options with the same flag
+ * knowledge the authority used instead of re-guessing with an empty schema. */
+export function collectBytedcliFlagArity(commands: readonly BytedcliCustomCommandRule[]): BytedcliFlagArity {
+  const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
+  for (const command of commands) for (const spec of command.parameters?.flags ?? []) {
+    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
+  }
+  return { valueFlags, switchFlags };
+}
 function argumentsOf(command: BytedcliCustomCommandRule, argv: readonly string[]): Map<string,string> {
   const values = new Map<string,string>();
   if (!command.parameters) return values;
-  const offset = argv[0] === '--json' ? 3 : 2;
-  const args = argv.slice(offset + command.path.length), positional: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i]!, equal = token.indexOf('='), name = equal < 0 ? token : token.slice(0,equal);
-    const positionalSpec=command.parameters.positionals[positional.length];
-    if (!token.startsWith('-') || /^-\d/.test(token) && positionalSpec && ['integer','number'].includes(positionalSpec.type)) {
-      positional.push(token); continue;
-    }
+  // Arity-aware walk: positional words (command path + positional parameters)
+  // are collected regardless of where options interleave, so a flag between
+  // path words can no longer shift the fixed slice and misclassify the effect.
+  const positionalWords: string[] = [];
+  for (let i = bytedcliContentOffset(argv); i < argv.length; i++) {
+    const token = argv[i]!;
+    // A leading-dash numeric literal is a positional value, never a flag here.
+    if (!token.startsWith('-') || /^-\d/.test(token)) { positionalWords.push(token); continue; }
+    const equal = token.indexOf('='); const name = equal < 0 ? token : token.slice(0, equal);
     const spec = command.parameters.flags.find(p => p.name === name);
     if (!spec || values.has(name)) invalid();
-    const value = equal >= 0 ? token.slice(equal + 1) : spec.type === 'boolean' ? 'true' : args[++i];
-    if (equal < 0 && value?.startsWith('-') && value!=='-' && !(['integer','number'].includes(spec.type) && /^-\d/.test(value))) invalid();
-    if (value === undefined || !bytedcliParameterAccepts(spec,value)) invalid();
-    values.set(name,value);
+    const value = equal >= 0 ? token.slice(equal + 1) : spec.type === 'boolean' ? 'true' : argv[++i];
+    if (equal < 0 && value?.startsWith('-') && value !== '-' && !(['integer','number'].includes(spec.type) && /^-\d/.test(value))) invalid();
+    if (value === undefined || !bytedcliParameterAccepts(spec, value)) invalid();
+    values.set(name, value);
   }
-  if (positional.length > command.parameters.positionals.length) invalid();
+  // The leading positional words are the command path; only the remainder are
+  // declared positional parameters. The matcher already verified the prefix.
+  if (positionalWords.length < command.path.length) invalid();
+  const positionals = positionalWords.slice(command.path.length);
+  if (positionals.length > command.parameters.positionals.length) invalid();
   for (const spec of command.parameters.flags) if (spec.required && !values.has(spec.name)) invalid();
-  command.parameters.positionals.forEach((spec,i) => {
-    const value = positional[i];
-    if (value === undefined ? spec.required : !bytedcliParameterAccepts(spec,value)) invalid();
-    if (value !== undefined) values.set(spec.name,value);
+  command.parameters.positionals.forEach((spec, i) => {
+    const value = positionals[i];
+    // Preserve the closed grammar: a leading-dash numeric literal is only a
+    // positional value when that slot is numeric; elsewhere it must stay a flag.
+    if (value !== undefined && /^-\d/.test(value) && !['integer','number'].includes(spec.type)) invalid();
+    if (value === undefined ? spec.required : !bytedcliParameterAccepts(spec, value)) invalid();
+    if (value !== undefined) values.set(spec.name, value);
   });
   return values;
 }
@@ -157,11 +185,16 @@ export function evaluateBytedcliCommandDeclarations(argv: readonly string[], com
   const effects: ('read'|'write'|'unknown')[] = [];
   const arities=new Map<string,string>();
   for (const command of commands) {
-    if (!bytedcliCustomCommandMatches(command.path,argv)) continue;
+    const arity = flagArity(command);
+    const classification = bytedcliClassifyCommandPath(command.path, argv, arity);
+    if (classification === 'none') continue;
+    // A closed-schema command that still cannot resolve a token is an illegal
+    // invocation, not a miss: fail closed rather than weakening the floor.
+    if (classification === 'ambiguous') invalid();
     for(const spec of command.parameters?.flags??[]) {
-      const arity=spec.type==='boolean'?'switch':'value';
-      if(arities.has(spec.name)&&arities.get(spec.name)!==arity)invalid();
-      arities.set(spec.name,arity);
+      const arityName=spec.type==='boolean'?'switch':'value';
+      if(arities.has(spec.name)&&arities.get(spec.name)!==arityName)invalid();
+      arities.set(spec.name,arityName);
     }
     const values = argumentsOf(command,argv), effect = command.effect;
     if (effect === undefined) continue;
@@ -181,8 +214,13 @@ export function evaluateBytedcliCommandDeclarations(argv: readonly string[], com
 /** Boolean declarations describe switch presence. Commander switches do not
  * consume a following boolean or accept =false; translate after staging bytes. */
 export function normalizeBytedcliDeclaredBooleanFlags(argv: readonly string[], commands: readonly BytedcliCustomCommandRule[]): string[] {
-  const switches=new Set(commands.filter(c=>bytedcliCustomCommandMatches(c.path,argv))
-    .flatMap(c=>c.parameters?.flags.filter(p=>p.type==='boolean').map(p=>p.name)??[]));
+  const switches=new Set();
+  for (const c of commands) {
+    const classification = bytedcliClassifyCommandPath(c.path, argv, flagArity(c));
+    if (classification === 'ambiguous') invalid();
+    if (classification !== 'match') continue;
+    for (const p of c.parameters?.flags ?? []) if (p.type === 'boolean') switches.add(p.name);
+  }
   return argv.flatMap(arg=>{
     const equal=arg.indexOf('='),name=equal<0?arg:arg.slice(0,equal);
     if(!switches.has(name)||equal<0)return [arg];

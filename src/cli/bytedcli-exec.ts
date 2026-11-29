@@ -6,6 +6,7 @@ import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
 import { parseBytedcliOperation, isBytedcliWriteLike } from '../core/bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
+import {collectBytedcliFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
   readonly sessionId:string;readonly port:number;readonly requestId?:string;readonly argv:readonly string[];
   readonly stdout:(buffer:Buffer)=>void;readonly stderr:(buffer:Buffer)=>void;
@@ -86,7 +87,7 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     submitted=true;
     const response=parseBytedcliExecResponse(await send(options.port,body,controller.signal));
     if(response.requestId!==requestId||(response.operationId!==operation.id&&response.operationId!=='unparsed'))throw new Error('response_unverified');
-    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,operation.argv))) throw new Error('response_unverified');
+    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,operation.argv,collectBytedcliFlagArity(response.commandDeclarations!)))) throw new Error('response_unverified');
     response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
     const verified = response.commandDeclarations ? parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations) : operation;
     if(verified.id !== operation.id || response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');

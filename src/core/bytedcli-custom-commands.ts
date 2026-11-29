@@ -1,6 +1,7 @@
 import { BYTEDCLI_OPERATION_CATALOG } from './bytedcli-operation-catalog.js';
 import {parseBytedcliCommandPath} from './bytedcli-command-path.js';
-export {bytedcliPolicyArray, bytedcliCustomCommandMatches, isBytedcliControlWord,
+export {bytedcliPolicyArray, bytedcliCustomCommandMatches, bytedcliClassifyCommandPath, tokenizeBytedcliContent,
+  bytedcliContentOffset, isBytedcliControlWord, type BytedcliFlagArity, type BytedcliPathClassification,
   bytedcliForbiddenFlags, bytedcliCredentialFlag, isBytedcliForbiddenParameterFlag} from './bytedcli-command-path.js';
 const prefix = (a: readonly string[], b: readonly string[]) => a.length <= b.length && a.every((word, index) => b[index] === word);
 /** Preserve the catalog's closed schemas, including all aliases. */

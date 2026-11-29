@@ -19,6 +19,19 @@ describe('sandbox broker client',()=>{
         operationEffect:effect,commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
     let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);expect(stdout).toBe('ok');
   });
+  it('accepts a declared boolean switch interleaved before the last path word',async()=>{
+    // The switch is known (closed schema) not to consume a value, so the client
+    // must resolve the path despite the option sitting between the path words.
+    const argv=['new-business','--check-only','inspect'],op=parseBytedcliOperation(argv);
+    const declarations=[{path:['new-business','inspect'],rule:'machine',
+      parameters:{flags:[{name:'--check-only',type:'boolean'}],positionals:[]},effect:'read'}];
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,operationId:op.id,
+        operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));});});
+    let stdout='';
+    await expect(runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).resolves.toBe(0);
+    expect(stdout).toBe('ok');
+  });
   it.each(['wrong-path','invalid-args','wrong-effect'])('suppresses output for %s manual classification proof',async mode=>{
     const argv=['new-business','inspect','--id','3'],op=parseBytedcliOperation(argv);
     const declarations=[{path:['new-business','inspect'],rule:'machine',

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../src/core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, parseBytedcliOperationPolicy, projectBytedcliOperationPolicyStatus,
-  resolveBytedcliOperationRule } from '../src/core/bytedcli-operation-policy-config.js';
+  resolveBytedcliOperationRule, BytedcliAmbiguousCommandPathError } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { parseBytedcliCommandDeclaration } from '../src/core/bytedcli-command-declaration.js';
 
 const raw = (customCommands: unknown, rules = {}) => ({schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
   cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules, customCommands});
@@ -51,22 +52,50 @@ describe('custom business command policy', () => {
     const op = parseBytedcliOperation(['new-service','config','get','--id','123']);
     expect(resolveBytedcliOperationRule(op.id, policy, undefined, op.argv)).toMatchObject({identity:'machine',effect:'unknown'});
   });
-  it('applies a deny rule even when an option is interleaved between the path words', () => {
+  it('fails closed when an option interleaves before the command path is complete', () => {
     const policy = parseBytedcliOperationPolicy(raw([command('deny', ['new-service','inspect'])]));
-    // Fixed-index matching would shift the second path word past the option and
-    // skip the deny; positional-word matching must catch every ordering.
+    // An option placed AFTER the full path cannot move the path words, so the
+    // deny still applies deterministically (including a self-contained =value
+    // flag interleaved before the last path word).
     for (const argv of [
       ['new-service', 'inspect', '--yes'],
-      ['new-service', '--yes', 'inspect'],
-      ['new-service', '--yes', 'inspect', 'extra'],
-      ['--json', 'new-service', '--yes', 'inspect'],
+      ['new-service', '--mode=fast', 'inspect'],
     ]) {
       const op = parseBytedcliOperation(argv);
       expect(resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toMatchObject({ enabled: false });
     }
-    // an option-only command with no matching path words stays at the actor default
+    // An UNKNOWN flag whose value/path-word role cannot be told apart while the
+    // path is still forming must reject, never silently fall back to actor.
+    for (const argv of [
+      ['new-service', '--yes', 'inspect'],
+      ['new-service', '--yes', 'inspect', 'extra'],
+      ['new-service', '--mode', 'fast', 'inspect'],
+      ['new-service', '--mode', 'inspect'],
+      ['--json', 'new-service', '--yes', 'inspect'],
+    ]) {
+      const op = parseBytedcliOperation(argv);
+      expect(() => resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toThrow(BytedcliAmbiguousCommandPathError);
+    }
+    // an option-only command with no matching command root stays at the actor default
     const other = parseBytedcliOperation(['other-service', '--yes', 'inspect']);
     expect(resolveBytedcliOperationRule(other.id, undefined, policy, other.argv)).toMatchObject({ enabled: true, identity: 'actor' });
+  });
+  it('resolves interleaved options precisely once the closed schema supplies arity', () => {
+    // A declared boolean switch interleaved before the last path word is known
+    // not to consume a value, so the path resolves without ambiguity and the
+    // conditional effect still fires (write), regardless of token ordering.
+    const row = parseBytedcliCommandDeclaration({ path: ['new-service','inspect'], rule: 'actor',
+      parameters: { flags: [{ name: '--execute', type: 'boolean' }], positionals: [] },
+      effect: { default: 'read', rules: [{ flag: '--execute', equals: 'true', effect: 'write' }] } });
+    const policy = parseBytedcliOperationPolicy(raw([row]));
+    for (const argv of [
+      ['new-service', 'inspect', '--execute'],
+      ['new-service', '--execute', 'inspect'],
+    ]) {
+      const op = parseBytedcliOperation(argv, undefined, policy.customCommands);
+      expect(op.effect).toBe('write');
+      expect(resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toMatchObject({ enabled: true });
+    }
   });
   it('refuses new definitions on historical catalogs and keeps built-in policies independent', () => {
     expect(() => parseBytedcliOperationPolicy({...raw([command('machine')]), catalogVersion: '2026-11-27.1'})).toThrow();

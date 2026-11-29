@@ -1,7 +1,7 @@
 import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_CATALOG,
 } from './bytedcli-operation-catalog.js';
-import { bytedcliCustomCommandMatches, bytedcliPolicyArray, parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
+import { bytedcliClassifyCommandPath, bytedcliPolicyArray, parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
 import { parseBytedcliCommandDeclaration, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 export type { BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
@@ -19,6 +19,11 @@ export class BytedcliOperationPolicyConfigError extends Error {
     super('Invalid bytedcli operation policy: use audited versions, business IDs and permitted rules');
     this.name = 'BytedcliOperationPolicyConfigError';
   }
+}
+/** Thrown when argv cannot be mapped to a custom command path safely, so the
+ * authority layer fails closed instead of applying a default identity. */
+export class BytedcliAmbiguousCommandPathError extends BytedcliOperationPolicyConfigError {
+  constructor() { super(); this.message = 'ambiguous_custom_command_path'; this.name = 'BytedcliAmbiguousCommandPathError'; }
 }
 function invalid(): never { throw new BytedcliOperationPolicyConfigError(); }
 function record(raw: unknown): Record<string, unknown> {
@@ -144,8 +149,17 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
 export function resolveBytedcliCustomCommandRule(
   canonicalArgv: readonly string[], globalPolicy?: BytedcliOperationPolicy, botPolicy?: BytedcliOperationPolicy,
 ): { readonly effect: 'unknown'; readonly enabled: boolean; readonly identity: 'machine' | 'actor' } {
-  const rules = [...globalPolicy?.customCommands ?? [], ...botPolicy?.customCommands ?? []]
-    .filter(row => bytedcliCustomCommandMatches(row.path, canonicalArgv)).map(row => row.rule);
+  const rows = [...globalPolicy?.customCommands ?? [], ...botPolicy?.customCommands ?? []];
+  const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
+  for (const row of rows) for (const spec of row.parameters?.flags ?? []) {
+    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
+  }
+  const rules: BytedcliOperationRule[] = [];
+  for (const row of rows) {
+    const classification = bytedcliClassifyCommandPath(row.path, canonicalArgv, { valueFlags, switchFlags });
+    if (classification === 'ambiguous') throw new BytedcliAmbiguousCommandPathError();
+    if (classification === 'match') rules.push(row.rule);
+  }
   return Object.freeze({ effect: 'unknown', enabled: !rules.includes('deny'),
     identity: rules.includes('actor') || !rules.includes('machine') ? 'actor' : 'machine' });
 }
