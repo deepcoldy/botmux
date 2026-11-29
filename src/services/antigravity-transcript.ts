@@ -396,20 +396,40 @@ export interface AntigravityTranscriptState {
   /** A background RUNNING record without a task ID is a separate anonymous
    *  wait. Removing the last known sibling ID must not clear it. */
   hasPendingAnonymousTask?: boolean;
-  /** The RUNNING record's logical step. Only its immediate DONE successor is
-   *  accepted as callback-less command-result evidence; poll results can be
-   *  physically written before their lower-step tool_call. */
+  /** Legacy anonymous-command adjacency projection. Known task IDs use the
+   *  per-run journal below so an interleaved RUNNING cannot overwrite their
+   *  ownership or completion evidence. */
   pendingTaskRunningStep?: number;
-  /** Task ID that owns pendingTaskRunningStep and any adjacent DONE evidence.
-   *  Recovery of one known command must not clear its running siblings. */
-  pendingTaskRunningTaskId?: string;
-  /** The command RUNNING step's immediate non-launch DONE successor landed.
-   *  invoke_subagent may use this narrower callback-less recovery signal;
-   *  the launch alone does not prove an independent command ended. */
+  /** The anonymous command RUNNING step's immediate non-launch DONE successor
+   *  landed. invoke_subagent may use this narrower callback-less recovery
+   *  signal; the launch alone does not prove an independent command ended. */
   hasPendingTaskResult?: boolean;
-  /** Known task IDs with their own adjacent DONE evidence. Unlike the legacy
-   *  singleton fields, this survives interleaved RUNNING records. */
+  /** Projected known task IDs with their own adjacent DONE evidence. The run
+   *  journal is authoritative; this array retains the established carried-state
+   *  shape and supports legacy callers that only inspect the projection. */
   pendingTaskResultIds?: string[];
+  /** Turn-scoped RUNNING/result journal keyed by task ID (one anonymous slot).
+   *  A heuristic recovery keeps a tombstone (`recovered`) until its launching
+   *  planner arrives: if the adjacent DONE was actually a sibling slot, the
+   *  evidence is retracted and that task becomes pending again. A genuine
+   *  completion notification or explicit kill removes the journal entry. For a
+   *  notification-addressable `/task-*` ID, an unresolved recovered tombstone
+   *  remains turn-blocking so quiet flush cannot destroy it before reconciliation;
+   *  legacy IDs and anonymous waits retain their historical recovery behavior. */
+  taskRuns?: {
+    taskId?: string;
+    runningStep?: number;
+    resultStep?: number;
+    recovered?: boolean;
+  }[];
+  /** DONE slots observed before their adjacent RUNNING record. A later RUNNING
+   *  consumes the exact `runningStep + 1` entry and applies the same sibling
+   *  batch check as a normally ordered result. */
+  unmatchedDoneSteps?: number[];
+  /** Every observed PLANNER_RESPONSE tool-call range in the current turn.
+   *  Physical write order is not logical provenance: a newer planner must not
+   *  erase an older range whose GENERIC records have not all landed yet. */
+  toolCallBatches?: { startStep: number; endStep: number }[];
   /** Launched subagents whose first notifications have not arrived,
    *  deduplicated by id. A notification can request guidance rather than
    *  finish the work; send_message does not re-arm this wait because it does
@@ -440,6 +460,7 @@ export interface AntigravityTranscriptState {
  *  for foreground tool results in observed logs). */
 const BACKGROUND_TASK_PHRASE_RE = /running as a background task/i;
 const BACKGROUND_TASK_ID_RE = /(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
+const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
 const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
 // Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
 // clear-all reset to an explicit user/request/turn cancellation (or a terse
@@ -504,21 +525,105 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
 
 /** Shared by the worker's quiet latch and both drainer flush paths. */
 export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): boolean {
-  return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length;
+  return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length
+    || hasUnresolvedRecoveredTask(state);
+}
+
+type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[number];
+type AntigravityToolCallBatch = NonNullable<AntigravityTranscriptState['toolCallBatches']>[number];
+
+function batchContainsStep(batch: AntigravityToolCallBatch, step: number | undefined): step is number {
+  return step !== undefined && batch.startStep <= step && step <= batch.endStep;
+}
+
+function batchForRunningStep(
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+  runningStep: number | undefined,
+): AntigravityToolCallBatch | undefined {
+  return runningStep === undefined ? undefined : batches?.find(batch => batchContainsStep(batch, runningStep));
+}
+
+function isSiblingResult(
+  run: AntigravityTaskRun,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+): boolean {
+  if (run.runningStep === undefined || run.resultStep === undefined) return false;
+  const batch = batchForRunningStep(batches, run.runningStep);
+  return !!batch && run.resultStep > run.runningStep && run.resultStep <= batch.endStep;
+}
+
+function hasRunResult(
+  run: AntigravityTaskRun,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+): boolean {
+  return run.resultStep !== undefined && !isSiblingResult(run, batches);
+}
+
+function hasUnresolvedRecoveredTask(state: AntigravityTranscriptState): boolean {
+  return state.taskRuns?.some(run => run.recovered && run.taskId
+    && TASK_NOTIFICATION_ID_RE.test(run.taskId)
+    && run.runningStep !== undefined
+    && !batchForRunningStep(state.toolCallBatches, run.runningStep)) === true;
 }
 
 function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
-  const hasPending = !!state?.hasPendingTask || !!state?.pendingTaskIds?.length;
-  const resultIds = state?.pendingTaskResultIds?.filter(id => state.pendingTaskIds?.includes(id));
-  return hasPending ? {
-    hasPendingTask: true,
-    ...(state?.pendingTaskIds?.length ? { pendingTaskIds: [...state.pendingTaskIds] } : {}),
-    ...(state?.hasPendingAnonymousTask ? { hasPendingAnonymousTask: true } : {}),
-    ...(state?.pendingTaskRunningStep !== undefined ? { pendingTaskRunningStep: state.pendingTaskRunningStep } : {}),
-    ...(state?.pendingTaskRunningTaskId ? { pendingTaskRunningTaskId: state.pendingTaskRunningTaskId } : {}),
-    ...(state?.hasPendingTaskResult ? { hasPendingTaskResult: true } : {}),
-    ...(resultIds?.length ? { pendingTaskResultIds: [...resultIds] } : {}),
-  } : {};
+  const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds] : undefined;
+  const hasAnonymous = !!state?.hasPendingAnonymousTask;
+  const hasPending = !!state?.hasPendingTask || !!pendingTaskIds?.length || hasAnonymous;
+  const batches = state?.toolCallBatches?.length
+    ? state.toolCallBatches.map(batch => ({ ...batch }))
+    : undefined;
+  const unmatchedDoneSteps = state?.unmatchedDoneSteps?.length
+    ? [...state.unmatchedDoneSteps]
+    : undefined;
+  const runs = state?.taskRuns?.filter(run => run.recovered
+    || (run.taskId ? pendingTaskIds?.includes(run.taskId) : hasAnonymous));
+  const anonymousRun = runs?.find(run => !run.taskId && !run.recovered);
+  const hasAnonymousJournal = runs?.some(run => !run.taskId) === true;
+  const resultIds = pendingTaskIds?.filter(id => {
+    const run = runs?.find(candidate => candidate.taskId === id && !candidate.recovered);
+    return run ? hasRunResult(run, batches) : state?.pendingTaskResultIds?.includes(id) === true;
+  });
+  return {
+    ...(hasPending ? {
+      hasPendingTask: true,
+      ...(pendingTaskIds?.length ? { pendingTaskIds } : {}),
+      ...(hasAnonymous ? { hasPendingAnonymousTask: true } : {}),
+      ...(anonymousRun
+        ? (anonymousRun.runningStep !== undefined ? { pendingTaskRunningStep: anonymousRun.runningStep } : {})
+        : (!hasAnonymousJournal && state?.pendingTaskRunningStep !== undefined
+          ? { pendingTaskRunningStep: state.pendingTaskRunningStep } : {})),
+      ...(anonymousRun
+        ? (hasRunResult(anonymousRun, batches) ? { hasPendingTaskResult: true } : {})
+        : (!hasAnonymousJournal && state?.hasPendingTaskResult ? { hasPendingTaskResult: true } : {})),
+      ...(resultIds?.length ? { pendingTaskResultIds: [...new Set(resultIds)] } : {}),
+    } : {}),
+    ...(runs?.length ? { taskRuns: runs.map(run => ({ ...run })) } : {}),
+    ...(batches?.length ? { toolCallBatches: batches } : {}),
+    ...(unmatchedDoneSteps?.length ? { unmatchedDoneSteps } : {}),
+  };
+}
+
+/** Replace every command-wait/provenance field while retaining final/daemon
+ *  turn state. In particular, absent arrays must delete their old value rather
+ *  than leaving a stale projection beside the authoritative run journal. */
+function replaceCommandState(
+  state: AntigravityTranscriptState,
+  command: AntigravityTranscriptState,
+): AntigravityTranscriptState {
+  const {
+    hasPendingTask: _pending,
+    pendingTaskIds: _ids,
+    hasPendingAnonymousTask: _anonymous,
+    pendingTaskRunningStep: _step,
+    hasPendingTaskResult: _result,
+    pendingTaskResultIds: _resultIds,
+    taskRuns: _runs,
+    toolCallBatches: _batches,
+    unmatchedDoneSteps: _unmatchedDoneSteps,
+    ...rest
+  } = state;
+  return { ...rest, ...command };
 }
 
 function pendingState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
@@ -634,33 +739,116 @@ function isDaemonBackgroundRecord(
 function removePendingTaskId(
   state: AntigravityTranscriptState,
   completedId: string | undefined,
+  recoverable = false,
 ): AntigravityTranscriptState {
-  const ids = state.pendingTaskIds;
-  if (ids && ids.length > 0) {
+  const ids = state.pendingTaskIds ?? [];
+  const runs = state.taskRuns ?? [];
+  const isActiveKnown = completedId !== undefined && ids.includes(completedId);
+  const targetRun = runs.find(run => run.taskId === completedId);
+
+  if (recoverable) {
+    if (!isActiveKnown) return state;
+    const remaining = ids.filter(id => id !== completedId);
+    const nextRuns = targetRun
+      ? runs.map(run => run.taskId === completedId ? { ...run, recovered: true } : { ...run })
+      : runs;
+    return replaceCommandState(state, commandState({
+      ...state,
+      hasPendingTask: remaining.length > 0 || !!state.hasPendingAnonymousTask,
+      pendingTaskIds: remaining,
+      taskRuns: nextRuns,
+    }));
+  }
+
+  // A completion/kill can arrive after heuristic recovery removed the active
+  // ID. It is still authoritative and must delete the recoverable tombstone.
+  if (completedId && targetRun?.recovered && !isActiveKnown) {
+    return replaceCommandState(state, commandState({
+      ...state,
+      taskRuns: runs.filter(run => run.taskId !== completedId),
+    }));
+  }
+
+  if (ids.length > 0) {
     // Once concrete IDs are tracked, an absent or unrelated ID proves nothing
     // about those waits. This applies to completion notifications and explicit
     // manage_task kills alike, including a sole tracked task.
-    if (!completedId || !ids.includes(completedId)) return commandState(state);
+    if (!isActiveKnown) return state;
     const remaining = ids.filter(id => id !== completedId);
-    if (remaining.length > 0) {
-      const remainingResultIds = state.pendingTaskResultIds?.filter(id => remaining.includes(id));
-      // RUNNING-step/result evidence belongs to the command that produced it.
-      // The legacy fields do not record that owner, so never transfer them to
-      // a surviving sibling after another task completes.
-      return {
-        hasPendingTask: true,
-        pendingTaskIds: remaining,
-        ...(state.hasPendingAnonymousTask ? { hasPendingAnonymousTask: true } : {}),
-        ...(remainingResultIds?.length ? { pendingTaskResultIds: remainingResultIds } : {}),
-      };
-    }
-    return state.hasPendingAnonymousTask
-      ? { hasPendingTask: true, hasPendingAnonymousTask: true }
-      : {};
+    return replaceCommandState(state, commandState({
+      ...state,
+      hasPendingTask: remaining.length > 0 || !!state.hasPendingAnonymousTask,
+      pendingTaskIds: remaining,
+      taskRuns: runs.filter(run => run.taskId !== completedId),
+    }));
   }
+
   // Legacy RUNNING records without an ID retain their historical clear-all
-  // completion behavior; there is no concrete wait identity to preserve.
-  return {};
+  // completion behavior. Known recovered tombstones are independent identities
+  // and survive an unrelated legacy/anonymous completion.
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: false,
+    hasPendingAnonymousTask: false,
+    pendingTaskRunningStep: undefined,
+    hasPendingTaskResult: false,
+    pendingTaskResultIds: undefined,
+    taskRuns: runs.filter(run => run.taskId),
+  }));
+}
+
+function recoverAnonymousWait(state: AntigravityTranscriptState): AntigravityTranscriptState {
+  const runs = state.taskRuns?.map(run => !run.taskId && state.hasPendingAnonymousTask
+    ? { ...run, recovered: true }
+    : { ...run });
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: false,
+    hasPendingAnonymousTask: false,
+    taskRuns: runs,
+  }));
+}
+
+/** Add one logical planner range and reconcile every matching run, including
+ *  heuristic-recovery tombstones. A sibling DONE can be retracted for every
+ *  task in the batch rather than only for the most recently observed RUNNING. */
+function reconcileToolCallBatch(
+  state: AntigravityTranscriptState,
+  batch: AntigravityToolCallBatch,
+): AntigravityTranscriptState {
+  const batches = state.toolCallBatches?.some(candidate =>
+    candidate.startStep === batch.startStep && candidate.endStep === batch.endStep)
+    ? [...state.toolCallBatches!]
+    : [...(state.toolCallBatches ?? []), batch];
+  const reactivatedIds: string[] = [];
+  let reactivateAnonymous = false;
+  const runs = state.taskRuns?.map(run => {
+    if (!batchContainsStep(batch, run.runningStep) || !isSiblingResult(run, batches)) return { ...run };
+    const { resultStep: _siblingResult, recovered: _recovered, ...withoutEvidence } = run;
+    if (run.recovered) {
+      if (run.taskId) reactivatedIds.push(run.taskId);
+      else reactivateAnonymous = true;
+    }
+    return withoutEvidence;
+  });
+  const pendingTaskIds = [...new Set([...(state.pendingTaskIds ?? []), ...reactivatedIds])];
+  const hasAnonymous = !!state.hasPendingAnonymousTask || reactivateAnonymous;
+  return replaceCommandState(state, commandState({
+    ...state,
+    hasPendingTask: !!state.hasPendingTask || reactivatedIds.length > 0 || reactivateAnonymous,
+    pendingTaskIds,
+    hasPendingAnonymousTask: hasAnonymous,
+    taskRuns: runs,
+    toolCallBatches: batches,
+  }));
+}
+
+function hasRunInToolCallBatch(
+  state: AntigravityTranscriptState,
+  batch: AntigravityToolCallBatch,
+): boolean {
+  return state.taskRuns?.some(run => batchContainsStep(batch, run.runningStep)) === true
+    || batchContainsStep(batch, state.pendingTaskRunningStep);
 }
 
 /** Match the tool's result header, not arbitrary conversationIds in output. */
@@ -728,20 +916,12 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
     // A concrete kill ID cannot be correlated to an anonymous legacy wait.
     // Completion notifications retain their legacy recovery semantics, but an
     // explicit kill for another/unknown task must not erase that wait.
-    if (!state.pendingTaskIds?.length && state.hasPendingTask) continue;
-    const nextCmd = removePendingTaskId(state, taskId.trim());
-    const {
-      provisionalFinal: _final,
-      hasPendingTask: _pending,
-      pendingTaskIds: _taskIds,
-      hasPendingAnonymousTask: _anonymous,
-      pendingTaskRunningStep: _step,
-      pendingTaskRunningTaskId: _taskId,
-      hasPendingTaskResult: _res,
-      pendingTaskResultIds: _resultIds,
-      ...rest
-    } = state;
-    state = { ...rest, ...nextCmd };
+    const normalizedTaskId = taskId.trim();
+    const hasKnownRun = state.taskRuns?.some(run => run.taskId === normalizedTaskId) === true;
+    if (!state.pendingTaskIds?.length && state.hasPendingTask && !hasKnownRun) continue;
+    state = removePendingTaskId(state, normalizedTaskId);
+    const { provisionalFinal: _final, ...rest } = state;
+    state = rest;
   }
   return state;
 }
@@ -832,48 +1012,51 @@ function foldRecord(
       state = abandonSubagentWaits(state, obj.tool_calls);
       state = abandonCommandWaits(state, obj.tool_calls);
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
+      const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
+        ? { startStep: obj.step_index + 1, endStep: obj.step_index + obj.tool_calls.length }
+        : undefined;
+      // Reconcile before every return, including task-poll batches. The journal
+      // covers all matching tasks and any heuristic-recovery tombstones, so a
+      // late planner can retract several sibling results or re-arm a task whose
+      // false evidence was already consumed by earlier foreground work.
+      if (batch) state = reconcileToolCallBatch(state, batch);
+      const runningBelongsToPlannerBatch = batch !== undefined
+        && hasRunInToolCallBatch(state, batch);
       if (obj.tool_calls.every(isTaskPollToolCall)) {
         const { pendingDaemonHints: _staleDaemon, ...rest } = state;
-        return daemonHints ? { ...rest, pendingDaemonHints: daemonHints } : rest;
+        return {
+          ...rest,
+          ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
+        };
       }
       const hasOrdinaryForeground = obj.tool_calls.some((call: any) =>
         !isTaskPollToolCall(call) && !isSubagentLaunchToolCall(call));
-      // A physically late launch has its RUNNING logical step inside this
-      // planner batch's immediate tool-result range. It is provenance for that
-      // wait, not foreground recovery; genuinely separate foreground work
-      // (including older step numbers from observed real logs) may still clear.
-      const runningBelongsToPlannerBatch = state.pendingTaskRunningStep !== undefined
-        && typeof obj.step_index === 'number'
-        && Number.isInteger(obj.step_index)
-        && obj.step_index < state.pendingTaskRunningStep
-        && state.pendingTaskRunningStep <= obj.step_index + obj.tool_calls.length;
+      // A launching planner is provenance, not subsequent foreground recovery.
+      // This applies to active and recoverable runs from the same logical batch.
       const foregroundRecovery = hasOrdinaryForeground && !runningBelongsToPlannerBatch;
       // Ordinary foreground work retains the legacy recovery heuristic. A
       // subagent launch is narrower: it recovers a missing callback only after
       // a command-result DONE, never while the command is still merely RUNNING.
       const launchRecovery = (state.hasPendingTaskResult || !!state.pendingTaskResultIds?.length)
         && obj.tool_calls.some(isSubagentLaunchToolCall);
-      const provenResultIds = [...new Set([
-        ...(state.pendingTaskResultIds ?? []),
-        ...(state.hasPendingTaskResult && state.pendingTaskRunningTaskId ? [state.pendingTaskRunningTaskId] : []),
-      ])];
-      let recoveredCommand = commandState(state);
+      const provenResultIds = [...new Set(state.pendingTaskResultIds ?? [])];
       if (foregroundRecovery || launchRecovery) {
         if (state.pendingTaskIds?.length) {
-          // Each known command needs its own adjacent DONE. Recover every
-          // proven ID while retaining any sibling still lacking that evidence.
+          // Keep a per-task tombstone for heuristic recovery. If a later
+          // planner proves this DONE was a sibling slot, reconciliation restores
+          // the wait instead of permanently losing the still-running task.
           for (const taskId of provenResultIds) {
-            recoveredCommand = removePendingTaskId(recoveredCommand, taskId);
+            state = removePendingTaskId(state, taskId, true);
           }
         } else if (commandWaitCount(state) <= 1) {
           // Only the anonymous legacy wait retains the old foreground recovery
           // heuristic; a concrete task ID requires its own result evidence.
-          recoveredCommand = {};
+          state = recoverAnonymousWait(state);
         }
       }
       return {
         ...turn,
-        ...recoveredCommand,
+        ...commandState(state),
         ...subagentState(state.pendingSubagentIds),
         ...ignoredDaemonTaskState(state),
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
@@ -918,13 +1101,6 @@ function foldRecord(
       } : state;
       return { ...turn, ...pendingState(withDaemonId), ...daemonHintState(state) };
     }
-    const {
-      hasPendingTaskResult: _staleResult,
-      pendingTaskRunningStep: _staleStep,
-      pendingTaskRunningTaskId: _staleTaskId,
-      pendingTaskResultIds: _staleResultIds,
-      ...rest
-    } = state;
     const runningStep = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
       ? obj.step_index
       : undefined;
@@ -932,16 +1108,40 @@ function foldRecord(
     const nextTaskIds = taskId
       ? [...new Set([...(state.pendingTaskIds ?? []), taskId])]
       : state.pendingTaskIds;
-    const nextResultIds = state.pendingTaskResultIds?.filter(id => id !== taskId);
-    return {
-      ...rest,
+    // Rebind only this task's adjacency anchor. Other known tasks and the
+    // anonymous slot retain their own evidence across interleaved RUNNINGs.
+    const nextRuns = (state.taskRuns ?? []).filter(run => taskId
+      ? run.taskId !== taskId
+      : run.taskId !== undefined);
+    const orphanResultStep = runningStep !== undefined
+      && state.unmatchedDoneSteps?.includes(runningStep + 1)
+      ? runningStep + 1
+      : undefined;
+    const orphanCandidate: AntigravityTaskRun = {
+      ...(taskId ? { taskId } : {}),
+      ...(runningStep !== undefined ? { runningStep } : {}),
+      ...(orphanResultStep !== undefined ? { resultStep: orphanResultStep } : {}),
+    };
+    // A physically early DONE is consumed by its exact adjacent RUNNING, but a
+    // known sibling slot still never becomes completion evidence.
+    const acceptOrphanResult = orphanResultStep !== undefined
+      && !isSiblingResult(orphanCandidate, state.toolCallBatches);
+    nextRuns.push({
+      ...(taskId ? { taskId } : {}),
+      ...(runningStep !== undefined ? { runningStep } : {}),
+      ...(acceptOrphanResult ? { resultStep: orphanResultStep } : {}),
+    });
+    const unmatchedDoneSteps = orphanResultStep === undefined
+      ? state.unmatchedDoneSteps
+      : state.unmatchedDoneSteps?.filter(step => step !== orphanResultStep);
+    return replaceCommandState(state, commandState({
+      ...state,
       hasPendingTask: true,
       ...(nextTaskIds?.length ? { pendingTaskIds: nextTaskIds } : {}),
-      ...(!taskId ? { hasPendingAnonymousTask: true } : {}),
-      ...(runningStep !== undefined ? { pendingTaskRunningStep: runningStep } : {}),
-      ...(taskId ? { pendingTaskRunningTaskId: taskId } : {}),
-      ...(nextResultIds?.length ? { pendingTaskResultIds: nextResultIds } : {}),
-    };
+      hasPendingAnonymousTask: taskId ? state.hasPendingAnonymousTask : true,
+      taskRuns: nextRuns,
+      unmatchedDoneSteps,
+    }));
   }
   if (type === 'GENERIC') {
     // Foreground tool output after a content-only step cancels the candidate;
@@ -953,19 +1153,34 @@ function foldRecord(
     // Real background RUNNING/result pairs are consecutive logical steps even
     // when lower-step planner records physically land between them. Poll DONE
     // or ERROR records have no such relationship, including reversed writes.
-    const commandResult = state.hasPendingTask
-      && obj.status === 'DONE'
-      && ids.length === 0
-      && state.pendingTaskRunningStep !== undefined
-      && obj.step_index === state.pendingTaskRunningStep + 1;
-    const resultOwner = commandResult ? state.pendingTaskRunningTaskId : undefined;
-    const withCommandResult = commandResult ? {
-      ...state,
-      hasPendingTaskResult: true,
-      ...(resultOwner ? {
-        pendingTaskResultIds: [...new Set([...(state.pendingTaskResultIds ?? []), resultOwner])],
-      } : {}),
-    } : state;
+    let withCommandResult = state;
+    if (obj.status === 'DONE' && ids.length === 0 && Number.isInteger(obj.step_index)) {
+      const resultStep = obj.step_index as number;
+      const runIndex = state.taskRuns?.findIndex(run =>
+        run.runningStep !== undefined && resultStep === run.runningStep + 1) ?? -1;
+      if (runIndex >= 0) {
+        const run = state.taskRuns![runIndex]!;
+        const candidate = { ...run, resultStep };
+        // Without a known launching range this is provisional legacy evidence;
+        // reconciliation may retract it later. With a known sibling range it
+        // never becomes completion evidence in the first place.
+        if (!isSiblingResult(candidate, state.toolCallBatches)) {
+          const nextRuns = state.taskRuns!.map((current, index) =>
+            index === runIndex ? candidate : { ...current });
+          withCommandResult = replaceCommandState(state, commandState({ ...state, taskRuns: nextRuns }));
+        }
+      } else if (state.hasPendingTask
+        && state.pendingTaskRunningStep !== undefined
+        && resultStep === state.pendingTaskRunningStep + 1) {
+        // Compatibility for a legacy incoming anonymous state with no journal.
+        withCommandResult = { ...state, hasPendingTaskResult: true };
+      } else {
+        // The adjacent RUNNING may be the record whose physical write is late.
+        // Retain only its logical step; no wait is created until RUNNING lands.
+        const unmatchedDoneSteps = [...new Set([...(state.unmatchedDoneSteps ?? []), resultStep])];
+        withCommandResult = replaceCommandState(state, commandState({ ...state, unmatchedDoneSteps }));
+      }
+    }
     return {
       ...turn,
       ...pendingState(withCommandResult),
@@ -980,7 +1195,7 @@ function foldRecord(
     const sender = header.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
-    const taskSender = sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender);
+    const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
     const payload = header
       ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
       : systemMessagePayload(content);
@@ -990,6 +1205,9 @@ function foldRecord(
     const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
     const legacyTaskResult = !!legacyMatch;
     const legacyTaskId = legacyMatch?.[1];
+    const terminalTaskId = taskSender ? sender : legacyTaskId;
+    const completionMatchesKnownRun = !!terminalTaskId
+      && state.taskRuns?.some(run => run.taskId === terminalTaskId) === true;
     // Pure system notices do not wake the planner with a result and may land
     // after its real final. Preserve both pending work and the held candidate,
     // except explicit user cancellation notices which terminate pending waits.
@@ -1018,17 +1236,19 @@ function foldRecord(
     // daemon identity instead of being latched or killed as ordinary work.
     if (!ignoredDaemonCompletion
       && (taskSender || legacyTaskResult)
+      && !completionMatchesKnownRun
       && !state.pendingTaskIds?.length
       && state.hasPendingTask
       && state.pendingDaemonHints) {
       return state;
     }
     if (ignoredDaemonCompletion) return state;
+    const nextState = taskSender || legacyTaskResult
+      ? removePendingTaskId(state, terminalTaskId)
+      : state;
     return {
       ...turn,
-      ...(taskSender || legacyTaskResult
-        ? removePendingTaskId(state, taskSender ? sender : legacyTaskId)
-        : commandState(state)),
+      ...commandState(nextState),
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
@@ -1078,7 +1298,7 @@ export function drainAntigravityTranscript(
     // screen cannot prove the turn is done.
     if (incomingState.provisionalFinal && canFlush(incomingState, fromOffset)) {
       const events = [incomingState.provisionalFinal];
-      const nextState = pendingState(incomingState);
+      const nextState = ignoredDaemonTaskState(incomingState);
       return { events, newOffset: fromOffset, pendingTail: '', state: nextState };
     }
     return { events: [], newOffset: fromOffset, pendingTail: '', state: cloneState(incomingState) };
@@ -1114,8 +1334,9 @@ export function drainAntigravityTranscript(
   // until the corresponding result / next user turn clears the wait.
   if (state.provisionalFinal && !pendingTail && canFlush(state, newOffset)) {
     events.push(state.provisionalFinal);
-    state.provisionalFinal = undefined;
-    delete state.sourceTurnId;
+    // The turn is now delivered and no wait remains. Turn-scoped journals must
+    // not leak into the next turn; daemon identity deliberately survives.
+    state = ignoredDaemonTaskState(state);
   }
   return { events, newOffset, pendingTail, state };
 }

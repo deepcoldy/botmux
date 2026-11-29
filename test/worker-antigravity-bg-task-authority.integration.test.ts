@@ -133,6 +133,23 @@ const extraTurns = {
       { step_index: 76, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'daemon 通知已到达，匿名普通任务仍在运行。' },
     ],
   },
+  MULTI_TOOL_BATCH_TURN_MARKER: {
+    body: '并行多工具批处理中的后台任务仍在运行。',
+    records: [
+      { step_index: 80, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nMULTI_TOOL_BATCH_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 81, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'update_steps', args: {} },
+        { name: 'run_command', args: { CommandLine: 'tools/check-ppe-status' } },
+        { name: 'run_command', args: { CommandLine: 'bytedcli codebase mr checks' } },
+      ] },
+      { step_index: 82, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'OK' },
+      { step_index: 83, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-batch-bg\\nTask Description: tools/check-ppe-status\\n' },
+      { step_index: 84, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0.\\n' },
+      { step_index: 85, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { path: 'README.md' } }] },
+      { step_index: 86, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok' },
+      { step_index: 87, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '并行多工具批处理中的后台任务仍在运行。' },
+    ],
+  },
 };
 const handledExtraTurns = new Set();
 process.stdin.setRawMode?.(true);
@@ -376,5 +393,6 @@ setInterval(() => {}, 1_000);
     await assertTurnHeld('om_bg_turn_multi_recovery', 'MULTI_RECOVERY_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_late_daemon', 'LATE_DAEMON_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_anon_daemon', 'ANON_DAEMON_TURN_MARKER');
+    await assertTurnHeld('om_bg_turn_multi_tool_batch', 'MULTI_TOOL_BATCH_TURN_MARKER');
   }, 90_000);
 });
