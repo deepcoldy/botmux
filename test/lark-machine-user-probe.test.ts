@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { verifyMachineLarkUser } from '../src/services/lark-machine-user-probe.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 
@@ -37,7 +37,6 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
   };
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date'] });
     root = mkdtempSync(join(tmpdir(), 'lark-machine-probe-'));
     bin = join(root, 'bin');
     mkdirSync(bin);
@@ -66,7 +65,6 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
       }
     }
     children.length = 0;
-    vi.useRealTimers();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -80,7 +78,6 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
       await trackReadyChildren();
       const native = children[0];
       expect(running(native)).toBe(true);
-      vi.setSystemTime(Date.now() + 1000);
       controller.abort();
       expect((await settled).error).toBeDefined();
       await expectStopped(children[1]);
@@ -92,18 +89,20 @@ describe.skipIf(process.platform !== 'linux')('native machine credential probe l
   });
 
   it('terminates the launcher and native child when verification times out', async () => {
-    vi.useRealTimers();
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    // Real timers only: Bun's fake timers freeze the real event loop, so process
+    // exit polling could never observe the group kill. The timeout ceiling is
+    // injected instead of fast-forwarded.
     const controller = new AbortController();
     const settled = verifyMachineLarkUser({
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-      profile: 'machine-fixture', signal: controller.signal,
+      profile: 'machine-fixture', signal: controller.signal, timeoutMs: 250,
     }).then(() => ({ error: undefined }), error => ({ error }));
     try {
       await trackReadyChildren();
       expect(running(children[0])).toBe(true);
-      await vi.runAllTimersAsync();
-      expect((await settled).error).toBeDefined();
+      const outcome = await settled;
+      expect(outcome.error).toBeDefined();
+      expect(String(outcome.error)).toContain('native_lark_user_verification_timeout');
       await expectStopped(children[1]);
       await expectStopped(children[0]);
     } finally {

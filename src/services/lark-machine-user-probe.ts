@@ -1,7 +1,15 @@
 import { spawn } from 'node:child_process';
 import { findRealToolBinary } from '../core/cli-identity.js';
 
-export interface MachineLarkProbeInput { env: NodeJS.ProcessEnv; profile: string; signal?: AbortSignal }
+export interface MachineLarkProbeInput {
+  env: NodeJS.ProcessEnv;
+  profile: string;
+  signal?: AbortSignal;
+  /** Override the 30s verification ceiling. Kept injectable so the timeout path
+   * is exercised with real timers on every test runtime (Bun's fake timers freeze
+   * the real event loop, which process-exit polling depends on). */
+  timeoutMs?: number;
+}
 
 /** Fixed read-only CLI operation. The native CLI owns refresh locks and token
  * rotation; no business argv, credential paths or environment come from IPC. */
@@ -29,7 +37,9 @@ export async function verifyMachineLarkUser(input: MachineLarkProbeInput): Promi
     };
     const abort = () => finish(input.signal?.reason instanceof Error
       ? input.signal.reason : new DOMException('Native lark-cli verification aborted', 'AbortError'));
-    const timer = setTimeout(() => finish(new Error('native_lark_user_verification_timeout')), 30_000);
+    const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? input.timeoutMs : 30_000;
+    const timer = setTimeout(() => finish(new Error('native_lark_user_verification_timeout')), timeoutMs);
     input.signal?.addEventListener('abort', abort, { once: true });
     const consume = (data: Buffer, output: boolean) => {
       size += data.length;
