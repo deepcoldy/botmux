@@ -1,4 +1,5 @@
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
+import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
 import {
@@ -5067,8 +5068,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
+    || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
     || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
@@ -5098,8 +5100,67 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
+    if (body.machineCredential === true) {
+      const machineExecutionInput = ds && peer?.ok
+        ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId, allowScheduledToolActor: true }
+        : undefined;
+      const machineExecution = machineExecutionInput ? attestCurrentExecutionLoopbackPeer(machineExecutionInput) : null;
+      if (ds && !machineExecution) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+      const identityTurnId = ds?.managedTurnOrigin?.identityTurnId;
+      const headlessShape = JSON.stringify(ds?.session.headless);
+      const machineTargetSessionChatId = ds?.session.chatId ?? detachedScheduled?.session.chatId;
+      const machineWithheld = (cfg: typeof bot, background = detachedScheduled): boolean => cfg.assistantMode === true
+        || ds?.session.sandboxWithholdBotSecret === true || background?.session.sandboxWithholdBotSecret === true
+        || background?.ds?.session.sandboxWithholdBotSecret === true;
+      if (machineWithheld(bot)) return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_withheld' });
+      let identity: Awaited<ReturnType<typeof resolveMachineLarkUserCredential>>;
+      const controller = new AbortController();
+      const onClose = () => { if (!res.writableEnded) controller.abort(); };
+      res.once('close', onClose);
+      try { identity = await resolveMachineLarkUserCredential({ signal: controller.signal }); }
+      catch (error) {
+        return jsonRes(res, 409, { ok: false,
+          code: error instanceof MachineLarkCredentialError ? error.code : 'lark_machine_user_config_unavailable',
+          error: error instanceof MachineLarkCredentialError ? error.message : '本机 lark-cli 用户登录不可用；不要申请触发者授权。' });
+      }
+      finally { res.removeListener('close', onClose); }
+      // A refresh can await across an operator edit, session stop or transport change.
+      try {
+        const live = getBot(targetLarkAppId!).config;
+        // Stored sessions are read as new objects. Reacquire the complete target,
+        // rather than validating a job id and then using its earlier session.
+        const liveBackground = !ds && backgroundInput ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+        const targetMatches = (candidate: Pick<DaemonSession, 'session' | 'larkAppId' | 'chatId'>): boolean =>
+          candidate.larkAppId === targetLarkAppId && candidate.chatId === targetChatId
+          && candidate.session.sessionId === params.sessionId && candidate.session.chatId === machineTargetSessionChatId;
+        if (machineWithheld(live, liveBackground)) return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_withheld' });
+        const targetStillValid = ds
+          ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+            && !!machineExecution && !!machineExecutionInput && currentTurnPeerAttestationStable(machineExecution, machineExecutionInput)
+            && ds.managedTurnOrigin?.identityTurnId === identityTurnId
+            && JSON.stringify(ds.session.headless) === headlessShape
+            && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
+            && ds.session.chatId === targetSessionChatId
+            && (!isHeadlessSessionChatId(ds.chatId) || validHeadlessSession)
+            && (validHeadlessSession || !sessionTransportDisabled(ds))
+          : !!liveBackground && liveBackground.job.id === detachedScheduled?.job.id
+            && targetMatches(liveBackground) && !liveBackground.session.headless
+            && (!liveBackground.ds || (targetMatches(liveBackground.ds) && !liveBackground.ds.session.headless))
+            && !sessionTransportDisabled(liveBackground);
+        if (!targetStillValid || live.apiOnly === true || !larkUserNative(live.triggerUserAuth)
+          || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
+          return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
+        }
+        if (liveBackground?.session.protectedResults === true || liveBackground?.ds?.session.protectedResults === true) {
+          return jsonRes(res, 403, { ok: false, error: 'protected_result_credential_export_denied' });
+        }
+      } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
+      if (refuseProtectedCredential()) return;
+      return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
+    }
     return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true });
   }
+  if (body.machineCredential === true) return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
   if (body.mode === 'user' && validHeadlessSession) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_user_transport_required' });
   }

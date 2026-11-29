@@ -45,11 +45,19 @@ Botmux 提供的短期 bot token。
 | `larkToolBinding` | `triggerUserAuth` | `lark-cli` 行为 |
 |---|---|---|
 | 开启（默认） | 关闭，或开启且含 `lark-user` | 默认使用当前 Bot 身份；`--as user` 使用当轮触发人授权；`--profile <other>` 透传宿主对应 profile |
-| 开启（默认） | 显式写了 `capabilities` 且不含 `lark-user`（只写 `tools` 的旧配置不算，行为与上游一致） | 默认使用当前 Bot 身份；`--as user` 原生执行：使用这台机器自己的 lark-cli 配置和用户登录，botmux 不注入凭据、不发授权请求；每次调用会在 stderr 提示所用账号（取自 `lark-cli auth status --json`，取不到则不显示名字）（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`） |
+| 开启（默认） | 显式写了 `capabilities` 且不含 `lark-user`（只写 `tools` 的旧配置不算，行为与上游一致） | 默认使用当前 Bot 身份；`--as user` 使用这台机器自己的 lark-cli 用户登录，不发触发者授权请求；Linux 通过下述宿主凭据通道调用，其他平台保持原生透传。每次调用在 stderr 提示所用机器账号（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`） |
 | 关闭 | 关闭（默认） | 沿用宿主机默认凭证及用户 profile 切换 |
 | 关闭 | 开启（含 `lark-cli`） | 遵循按触发人鉴权（以当轮触发人身份运行，未授权直接拒绝并提示授权，不降级为机器账号） |
 
 关闭所有个人能力并显式关闭应用绑定时，调度和已授权委派任务可以使用原生 CLI，继续核验控制人、群成员、任务状态及授予范围。`execution current --json --cli` 可核验实际启动模式；原生程序沿用其宿主登录和默认 profile，不代表按提问人隔离，也不改变文件沙箱约束。
+
+### Linux 沙箱中的机器用户登录
+
+绑定的 `lark-cli --as user` 使用机器身份时，daemon 从自己的环境读取 `LARKSUITE_CLI_CONFIG_DIR` / `LARKSUITE_CLI_DATA_DIR`，未设置则使用宿主 `~/.lark-cli` / `~/.local/share`。账号选择与原生 CLI 一致：当前 profile（未选则第一项）下的第一个登录用户。Agent 的环境和会话绑定文件不能指定宿主执行程序、凭据目录或用户。
+
+daemon 只向当前会话的已核验执行回合提供访问令牌与应用 ID；沙箱里的 CLI 继续使用会话专用配置目录。本机配置、共享 `master.key`、应用密钥、刷新令牌均不开放给沙箱。接近过期时由 daemon 执行固定的 `lark-cli auth status --verify --json --profile <选中 profile>`，让原生 CLI 自行处理刷新锁和凭据更新；调用超时或客户端断开会终止这个检查。刷新期间切换登录、身份规则、执行回合或结束会话时，本次请求被拒绝，需重新执行命令。
+
+本机没有用户登录时，会明确提示在**宿主机终端**运行 `lark-cli auth login`，不会申请触发者授权，也不会改用 Bot 身份。`--as bot`、触发者用户模式、显式其他 `--profile` 的既有行为保持不变。此通道支持 Linux 原生 Bearer 登录；绑定密钥的 DPoP 登录、仅允许 Bot 的原生严格模式或存在本机 `policy.yml` 时会明确拒绝，不会绕过原生策略。受保护结果、个人助理模式和扣留 Bot 凭据的会话不导出机器用户令牌。
 
 ## 凭据来源：中心化平台（`triggerUserAuth.credentialSource`）
 
