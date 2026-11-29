@@ -223,6 +223,44 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: promptId, result: { stopReason: 'end_turn' } });
       continue;
     }
+    if (promptText === 'cot-rich') {
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '先检查' } });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '命令输出。\n' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '准备执行检查命令。' } });
+      update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-bash',
+        title: 'bash',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command: 'echo hello-cot' },
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'still running' } }],
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'hello-cot\n' } }],
+      });
+      update({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: '检查输出', priority: 'low', status: 'completed' },
+          { content: '汇总结果', priority: 'low', status: 'in_progress' },
+        ],
+      });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm2', content: { type: 'text', text: '输出已确认' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: '最终答复' } });
+      const idToFinish = promptId;
+      promptId = undefined;
+      if (idToFinish !== undefined) send({ id: idToFinish, result: { stopReason: 'end_turn' } });
+      continue;
+    }
     if (promptText === 'ask-form') {
       send({
         id: 'form-1',

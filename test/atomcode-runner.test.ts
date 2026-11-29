@@ -273,4 +273,37 @@ describe('atomcode-runner', () => {
     expect(r.h.stderr).not.toContain('EPIPE');
     expect(existsSync(leaseFile)).toBe(false);
   });
+
+  it('emits structured cot markers for thinking, interim text, tools, and plan before final without leaking final reply', async () => {
+    const r = startRunner();
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    r.send('cot-rich', 'turn-cot', 1);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-cot'));
+
+    const allMarkers = markers(r.h.stdout);
+    const finalIdx = allMarkers.findIndex(m => m.kind === 'final' && m.payload.turnId === 'turn-cot');
+    const cotMarkers = allMarkers.filter(m => m.kind === 'cot');
+    expect(cotMarkers.length).toBeGreaterThan(0);
+    expect(allMarkers.findLastIndex(m => m.kind === 'cot')).toBeLessThan(finalIdx);
+    for (const marker of cotMarkers) {
+      expect(marker.payload.turnId).toBe('turn-cot');
+      expect(marker.payload.dispatchAttempt).toBe(1);
+    }
+
+    const entries = cotMarkers.flatMap(m => m.payload.entries);
+    expect(entries).toEqual([
+      { kind: 'thinking', text: '先检查命令输出。' },
+      { kind: 'text', text: '准备执行检查命令。' },
+      { kind: 'tool_call', id: 'tc-bash', name: 'bash', args: '{"command":"echo hello-cot"}', subject: 'echo hello-cot' },
+      { kind: 'tool_result', id: 'tc-bash', result: 'hello-cot\n' },
+      { kind: 'thinking', text: '计划进度：\n- [x] 检查输出\n- [~] 汇总结果' },
+      { kind: 'thinking', text: '输出已确认' },
+    ]);
+    expect(allMarkers[finalIdx]?.payload).toMatchObject({
+      content: '最终答复',
+      turnId: 'turn-cot',
+      dispatchAttempt: 1,
+    });
+  });
 });
