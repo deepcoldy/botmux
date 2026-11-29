@@ -2114,7 +2114,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     const engineCliGeneration = cliSpawnGeneration + 1;
     const resolvedCliBin = createCliAdapterSync(cfg.cliId as CliId, cfg.cliPathOverride).resolvedBin;
     let cliBin = resolvedCliBin;
-    if (cfg.cliId === 'traex' && traexLaunchUsesSharedRuntimeGate(cfg)) {
+    if (cfg.cliId === 'traex' && traexLaunchUsesSharedRuntimeGate(cfg, resolvedCliBin)) {
       const fixedPath = typeof cfg.cliPathOverride === 'string' && cfg.cliPathOverride.trim().length > 0;
       const configuredEntry = fixedPath ? resolveCommandEntry(cfg.cliPathOverride!.trim()) : resolveCommandEntry('traex');
       const resolvedEntry = resolveCommandReal(configuredEntry);
@@ -2746,6 +2746,13 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     delete context.scope.runtime;
     delete context.scope.operationId;
     delete context.bindingId;
+  }
+  // Runtime-handoff waits are emitted BEFORE a CLI can acquire a runtime.
+  // Keep the pending binding as a wait-episode fence, not runtime authority:
+  // the controller validates that it still has not started/been abandoned.
+  if (msg.type === 'traex_runtime_deferred') {
+    delete context.scope.runtime;
+    delete context.scope.operationId;
   }
   // turn_input_rejected is a worker-scoped event (workerEvents) that may reject
   // a predecessor execution (execution_reconciliation_required) from inside a
@@ -37388,10 +37395,11 @@ async function registerAdoptedTraexRuntime(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   adoptBackendPid?: number | null,
 ): Promise<TraexSpawnLeaseContext | undefined> {
-  if (cfg.adoptMode !== true || cfg.cliId !== 'traex' || !traexLaunchUsesSharedRuntimeGate(cfg)) return undefined;
+  if (cfg.adoptMode !== true || cfg.cliId !== 'traex') return undefined;
   const fixedPath = typeof cfg.cliPathOverride === 'string' && cfg.cliPathOverride.trim().length > 0;
   const configuredEntry = fixedPath ? resolveCommandEntry(cfg.cliPathOverride!.trim()) : resolveCommandEntry('traex');
   const resolvedEntry = resolveCommandReal(configuredEntry);
+  if (!traexLaunchUsesSharedRuntimeGate(cfg, resolvedEntry)) return undefined;
   const candidatePid = cfg.adoptCliPid && isTraexProcess(cfg.adoptCliPid)
     ? cfg.adoptCliPid : adoptBackendPid;
   const cliPid = candidatePid && isTraexProcess(candidatePid) ? candidatePid : undefined;
@@ -39744,13 +39752,16 @@ async function spawnCliBody(
     || willReattachPersistent
     || cfg.existingAppServerEndpoint !== undefined
   );
-  // Wrapper/forge launches intentionally keep their pre-handoff behaviour.
+  // Wrapper/forge/script launches intentionally keep their pre-handoff behaviour.
   // Their content cannot be proven before exec, so registering an unknown
   // occupant would serialise all same-domain sessions without providing the
   // version-safety guarantee this gate gives direct managed launches.
-  const traexGateExcluded = traexRuntimeRelevant && !traexLaunchUsesSharedRuntimeGate(cfg);
+  const traexConfiguredEntry = traexRuntimeRelevant
+    ? resolveCommandEntry(cfg.cliPathOverride?.trim() || 'traex') : undefined;
+  const traexResolvedEntry = traexConfiguredEntry ? resolveCommandReal(traexConfiguredEntry) : undefined;
+  const traexGateExcluded = traexRuntimeRelevant && !traexLaunchUsesSharedRuntimeGate(cfg, traexResolvedEntry);
   if (traexGateExcluded) {
-    log('[traex-runtime] wrapperCli/forge-traex launch excluded from the shared-cache gate');
+    log('[traex-runtime] opaque wrapper/forge/script launch excluded from the shared-cache gate');
   }
   const sharedRpcViewerLease = traexRuntimeRelevant
     ? resolveTraexRpcViewerLease(cfg, codexRpcEngine, traexRpcLeaseContext)
@@ -39790,10 +39801,8 @@ async function spawnCliBody(
     //     last alias so the install watcher can observe `current -> B` later.
     //   - resolvedEntry: the physical leaf now, used for the release layout,
     //     snapshot materialisation and exec.
-    const configuredEntry = fixedPath
-      ? resolveCommandEntry(cfg.cliPathOverride!.trim())
-      : resolveCommandEntry('traex');
-    const resolvedEntry = resolveCommandReal(configuredEntry);
+    const configuredEntry = traexConfiguredEntry!;
+    const resolvedEntry = traexResolvedEntry!;
     if (!isAbsolute(resolvedEntry) || !existsSync(resolvedEntry)) {
       // Nothing can exec; let the existing launch preflight report the missing
       // CLI instead of reserving a slot for a binary that does not exist.

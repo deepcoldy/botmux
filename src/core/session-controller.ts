@@ -471,6 +471,37 @@ export class SessionController {
       || !Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`
       || (message.turnId && context.scope.execution && (message.turnId !== context.scope.execution.turnId || ('dispatchAttempt' in message && message.dispatchAttempt !== context.scope.execution.dispatchAttempt)))) return { kind: 'reject', reason: 'session_event_reference_mismatch' };
     if (context.scope.execution && !sameExecution(this.store.execution(this.ref, context.scope.execution.executionId)?.ref, context.scope.execution)) return { kind: 'reject', reason: 'execution_scope_unproven' };
+    if (message.type === 'traex_runtime_deferred') {
+      const state = this.store.read(this.ref);
+      const attempt = context.scope.execution
+        ? this.store.execution(this.ref, context.scope.execution.executionId) : undefined;
+      // This is a wait, not an acceptance receipt. Once input has started,
+      // ended or been cancelled, a delayed wait must not describe it as queued.
+      if (!state || !sameWorker(state.worker, channel) || state.lifecycle !== 'active'
+        || state.activeOperationId || (message.turnId && !attempt)
+        || (attempt && (attempt.phase !== 'queued' || attempt.cancelRequested))) {
+        return { kind: 'reject', reason: 'runtime_wait_no_longer_pending' };
+      }
+      if (context.bindingId) {
+        const pending = this.store.binding(this.ref, context.bindingId);
+        // Respect an abort even if its durable write failed, and a successor
+        // whose reservation/bind arrived before the old abort receipt. Use
+        // real pending/active bindings, not the allocator's orphan epoch floor.
+        if (!pending || pending.identity || !this.bindingMayStart(context.bindingId)
+          || this.store.hasPendingRuntimeReplacement(this.ref, pending.ref)
+          || (state.activeRuntime && state.activeRuntime.epoch > pending.ref.epoch)
+          || !this.store.bindingProducer(this.ref, context.bindingId, channel)) {
+          return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
+        }
+      } else if (!attempt) {
+        return { kind: 'reject', reason: 'runtime_wait_origin_missing' };
+      }
+      // The still-pending binding proves WHICH wait this is. Do not enqueue
+      // the explanation behind the very runtime it explains cannot start.
+      delete context.bindingId;
+      delete context.scope.runtime;
+      delete context.scope.operationId;
+    }
     if (context.bindingId) {
       const runtime = this.store.binding(this.ref, context.bindingId);
       if (runtime && this.store.bindingProducer(this.ref, context.bindingId, channel)) {

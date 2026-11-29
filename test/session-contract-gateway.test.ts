@@ -88,6 +88,142 @@ afterEach(() => {
 });
 
 describe('contract gateway and real worker boundaries', () => {
+  it.each([false, true])('admits runtime-handoff wait before a runtime exists (reserved binding: %s)', reserved => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_handoff');
+    const producer = s.controller.bindWorker(2).worker;
+    const scope = new WorkerSessionEventScope(s.ref, producer);
+    scope.noteAdmission({ ref: execution, phase: 'queued' });
+    const pending = reserved ? scope.beginRuntime() : undefined;
+    if (pending) s.controller.reserveBinding(pending.bindingId, producer);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+    const emit = () => metadata({
+      type: 'traex_runtime_deferred', turnId: execution.turnId,
+      detail: 'waiting for incompatible content', blockers: [],
+    });
+    const message = pending ? scope.run(pending, emit) : emit();
+    const admission = s.controller.ingest(message, producer);
+    expect(admission).toMatchObject({ kind: 'worker' });
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+    // Informational readiness must not claim that input was executed, bind a
+    // native runtime, or get buffered until the blocked runtime finally starts.
+    expect(message.sessionContract.scope.runtime).toBeUndefined();
+    expect(message.sessionContract.scope.execution).toEqual(execution);
+    expect(message.sessionContract.bindingId).toBe(pending?.bindingId);
+    if (admission.kind === 'worker') expect(admission.context.bindingId).toBeUndefined();
+    const forged = {
+      ...message,
+      sessionContract: { ...message.sessionContract, producer: s.worker },
+    };
+    expect(s.controller.ingest(forged, producer)).toMatchObject({ kind: 'reject' });
+    const unadmitted = {
+      ...message,
+      sessionContract: {
+        ...message.sessionContract,
+        scope: { execution: { executionId: 'unadmitted', turnId: 'om_forged' } },
+      },
+    };
+    expect(s.controller.ingest(unadmitted, producer)).toMatchObject({ kind: 'reject' });
+  });
+
+  it.each(['abandoned', 'started', 'succeeded', 'cancelled'] as const)(
+    'rejects a delayed runtime wait after its episode is %s',
+    transition => {
+      const s = fixture();
+      const execution = s.controller.admitInput('om_wait');
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      scope.noteAdmission({ ref: execution, phase: 'queued' });
+      const pending = scope.beginRuntime();
+      const runtime = s.controller.reserveBinding(pending.bindingId, s.worker);
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+      const message = scope.run(pending, () => metadata({
+        type: 'traex_runtime_deferred', turnId: execution.turnId, detail: 'waiting', blockers: [],
+      }));
+      if (transition === 'abandoned') {
+        s.controller.abandonBinding(pending.bindingId, s.worker, 'abort-wait');
+      } else if (transition === 'cancelled') {
+        const operation = s.controller.beginControl('cancel', undefined, execution).operation;
+        s.controller.controlStarted(operation.operationId);
+        s.controller.controlResult(operation.operationId, 'confirmed');
+      } else {
+        s.controller.bindRuntime(pending.bindingId, s.worker, {
+          backend: 'pty', physicalId: 'next-cli:start', proof: 'process_start',
+        });
+        if (transition === 'succeeded') {
+          s.store.bindQueuedExecution(s.ref, execution, runtime);
+          s.store.apply(s.ref, { type: 'execution_terminal', execution, runtime, status: 'succeeded', evidence: 'native_terminal' });
+        }
+      }
+      expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'reject' });
+    },
+  );
+
+  it.each(['accepted', 'succeeded', 'cancelled'] as const)(
+    'rejects an unbound RPC wait whose execution is now %s',
+    phase => {
+      const s = fixture();
+      const execution = s.controller.admitInput('om_rpc_wait');
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      scope.noteAdmission({ ref: execution, phase: 'queued' });
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+      const message = metadata({ type: 'traex_runtime_deferred', turnId: execution.turnId, detail: 'waiting', blockers: [] });
+      expect(message.sessionContract.bindingId).toBeUndefined();
+      s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+      if (phase === 'cancelled') {
+        const operation = s.controller.beginControl('cancel', undefined, execution).operation;
+        s.controller.controlStarted(operation.operationId);
+        s.controller.controlResult(operation.operationId, 'confirmed');
+      } else if (phase === 'accepted') {
+        s.store.apply(s.ref, { type: 'execution_phase', execution, runtime: s.runtime, phase });
+      } else {
+        s.store.apply(s.ref, { type: 'execution_terminal', execution, runtime: s.runtime, status: phase, evidence: 'native_terminal' });
+      }
+      expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'reject' });
+    },
+  );
+
+  it.each(['abort-write-failed', 'replacement-reserved', 'replacement-bound', 'orphan-reservation'] as const)(
+    'fences a runtime wait across %s without trusting the allocator high-water mark',
+    scenario => {
+      const s = fixture();
+      const execution = s.controller.admitInput('om_pending_wait');
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      scope.noteAdmission({ ref: execution, phase: 'queued' });
+      const pending = scope.beginRuntime();
+      s.controller.reserveBinding(pending.bindingId, s.worker);
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+      const message = scope.run(pending, () => metadata({
+        type: 'traex_runtime_deferred', turnId: execution.turnId, detail: 'waiting', blockers: [],
+      }));
+      if (scenario === 'abort-write-failed') {
+        const original = s.store.apply.bind(s.store);
+        const write = vi.spyOn(s.store, 'apply').mockImplementation((...args) => {
+          if (args[1].type === 'runtime_lost') throw new Error('controlled abort write failure');
+          return original(...args);
+        });
+        try {
+          expect(() => s.controller.abandonBinding(pending.bindingId, s.worker, 'failed-abort')).toThrow('controlled abort write failure');
+        } finally { write.mockRestore(); }
+        expect(s.controller.bindingMayStart(pending.bindingId)).toBe(false);
+        expect(s.store.binding(s.ref, pending.bindingId)?.phase).toBe('starting');
+      } else if (scenario === 'orphan-reservation') {
+        // A reservation without a binding is NOT an observed successor.
+        s.store.reserveRuntime(s.ref, s.worker);
+      } else {
+        const replacement = scope.beginRuntime();
+        s.controller.reserveBinding(replacement.bindingId, s.worker);
+        if (scenario === 'replacement-bound') {
+          s.controller.bindRuntime(replacement.bindingId, s.worker, {
+            backend: 'pty', physicalId: 'replacement:start', proof: 'process_start',
+          });
+        }
+      }
+      expect(s.controller.ingest(message, s.worker)).toMatchObject({
+        kind: scenario === 'orphan-reservation' ? 'worker' : 'reject',
+      });
+    },
+  );
+
   it('binds each periodic screen sample after spawn and fences samples waiting across a physical replacement', async () => {
     vi.useFakeTimers();
     const s = fixture();

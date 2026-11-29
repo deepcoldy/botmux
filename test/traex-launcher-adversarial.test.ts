@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
@@ -22,6 +23,7 @@ import {
 } from '../src/core/traex-leaf-pid.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { isObserveBackend } from '../src/adapters/backend/types.js';
+import { traexLaunchUsesSharedRuntimeGate } from '../src/services/traex-runtime-gate.js';
 
 const ROOT = 100;
 const LEAF = 200;
@@ -485,6 +487,31 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
 });
 
 describe('TraeX lease lifecycle', () => {
+  it('does not register opaque adopted launchers as unknown native occupants', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'traex-adopt-launcher-'));
+    try {
+      const entry = join(dir, 'traex');
+      writeFileSync(entry, '#!/bin/sh\nexec ./native-cli "$@"\n');
+      const acquire = vi.fn(() => { throw new Error('opaque launcher must not reserve native occupancy'); });
+      const register = loadWorkerFunction<(cfg: any) => Promise<unknown>>('registerAdoptedTraexRuntime', {
+        traexLaunchUsesSharedRuntimeGate,
+        resolveCommandEntry: (path: string) => path,
+        resolveCommandReal: (path: string) => path,
+        releaseDirForExecutable: (path: string) => `${path}/..`,
+        resolveTraexChildHome: () => dir,
+        botInjectedEnv: () => ({}),
+        isTraexProcess: () => false,
+        readProcessStartIdentity: () => undefined,
+        daemonBirthIdentity: () => ({ daemonPid: process.ppid }),
+        acquireTraexRuntimeOccupancy: acquire,
+      });
+      await expect(register({ adoptMode: true, cliId: 'traex', cliPathOverride: entry })).resolves.toBeUndefined();
+      expect(acquire).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   function leaseHarness(lease: any) {
     const scope: Record<string, any> = {
       traexRuntimeLeaseContext: undefined,

@@ -17,7 +17,7 @@
  *   3. reserve `starting` in the registry (lock failure -> refuse)
  * Only after all three succeed may the caller exec the CLI.
  */
-import { realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from '../utils/child-env.js';
 
@@ -61,13 +61,32 @@ import {
 /** Wrapper and Forge launches do not expose a content identity BotMux can
  * verify before exec. They deliberately retain their pre-handoff behaviour
  * instead of registering an unknown occupant that would serialise every
- * session sharing the same TRAE_HOME. Direct launches and existing-runtime
- * reattachment without those launch modes remain coordinated. */
+ * session sharing the same TRAE_HOME. A shebang entry selected via PATH or
+ * cliPathOverride is equally opaque: snapshotting the script cannot freeze the
+ * interpreter/leaf it launches, and moving it can break relative dependencies.
+ * Native and unprovable entries remain coordinated; only a positively read
+ * shebang is excluded. Callers pass the executable selected for THIS launch,
+ * including the frozen session choice rather than the bot's current default. */
 export function traexLaunchUsesSharedRuntimeGate(launch: {
   wrapperCli?: string | null;
   cliLaunchMode?: string | null;
-}): boolean {
-  return !launch.wrapperCli?.trim() && launch.cliLaunchMode !== 'forge-traex';
+}, executablePath?: string): boolean {
+  if (launch.wrapperCli?.trim() || launch.cliLaunchMode === 'forge-traex') return false;
+  if (!executablePath) return true;
+  let fd: number | undefined;
+  try {
+    // Bound the read even for a large CLI. NONBLOCK plus fstat keeps a bad
+    // configured FIFO/device from hanging the worker before it can report an
+    // error. Follow symlinks, like exec, but never infer a wrapper from a name.
+    fd = openSync(executablePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return true;
+    const magic = Buffer.alloc(2);
+    return readSync(fd, magic, 0, magic.length, 0) !== 2 || magic[0] !== 0x23 || magic[1] !== 0x21;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export interface TraexRuntimeGateInput {
@@ -184,6 +203,7 @@ export type TraexGateAcquireResult =
       kind: 'error';
       reason:
         | 'uncoordinated'
+        | 'launch-entry-changed'
         | 'snapshot-failed'
         | 'lock-timeout'
         | 'lock-unavailable'
@@ -359,6 +379,12 @@ export async function acquireTraexRuntimeLease(
     return { releaseDir: input.releaseDir };
   };
   const initialTarget = resolveLaunchTarget();
+  const opaqueEntryError = (executablePath: string): TraexGateAcquireResult | undefined =>
+    traexLaunchUsesSharedRuntimeGate({}, executablePath) ? undefined : {
+      kind: 'error',
+      reason: 'launch-entry-changed',
+      detail: 'TRAE entry is now an opaque script; retry startup so the launcher is prepared at its original path',
+    };
   const occupantId = [
     input.workerPid,
     input.workerStart ?? 'nostart',
@@ -378,6 +404,8 @@ export async function acquireTraexRuntimeLease(
     // change what this runtime loads, but do not take a shared-domain lease.
     const aborted = input.abort?.();
     if (aborted) return { kind: 'aborted', reason: aborted };
+    const changedEntry = opaqueEntryError(initialTarget.executablePath ?? join(initialTarget.releaseDir, 'traex'));
+    if (changedEntry) return changedEntry;
     try {
       const snapshot = shouldMaterialize
         ? await materializeTraexSnapshot({
@@ -386,6 +414,8 @@ export async function acquireTraexRuntimeLease(
             snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
           })
         : await captureTraexExecutableIdentity(initialTarget.executablePath!);
+      const changedSnapshot = opaqueEntryError(snapshot.traexPath);
+      if (changedSnapshot) return changedSnapshot;
       return {
         kind: 'granted',
         lease: {
@@ -431,6 +461,11 @@ export async function acquireTraexRuntimeLease(
     // registered `comboKey` therefore always names the bytes we are about to
     // exec, never the content that happened to be on disk earlier.
     const target = resolveLaunchTarget();
+    // The entry can change while another runtime owns the domain. Never keep
+    // the original native classification across that wait: end this attempt
+    // visibly and let a fresh launch reclassify the newly selected script.
+    const changedEntry = opaqueEntryError(target.executablePath ?? join(target.releaseDir, 'traex'));
+    if (changedEntry) return changedEntry;
     const currentSignature = computeTraexInstallSignature(target.releaseDir, target.executablePath);
     if (!snapshot || currentSignature !== snapshotSignature) {
       try {
@@ -448,6 +483,8 @@ export async function acquireTraexRuntimeLease(
         return { kind: 'error', reason: 'snapshot-failed', detail: errorText(err) };
       }
     }
+    const changedSnapshot = opaqueEntryError(snapshot.traexPath);
+    if (changedSnapshot) return changedSnapshot;
     const decision = await acquireTraexRuntimeStart(domain, {
       occupantId,
       comboKey: snapshot.comboKey,
