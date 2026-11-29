@@ -326,11 +326,11 @@ export function occupantLiveness(occupant: TraexRuntimeOccupant, now = Date.now(
     const cli = traexCliLiveness(occupant);
     if (cli !== 'dead') return cli;
     // The leaf is gone, but a launcher/helper from the same snapshot can still
-    // be alive and writing the shared cache. `undefined` means the platform
-    // cannot answer (macOS); fall back to the CLI verdict rather than blocking
-    // the domain forever.
+    // be alive and writing the shared cache. On supported scanner platforms,
+    // incomplete evidence is NOT proof that the last writer exited.
     if (occupant.snapshotDir) {
       const writers = findProcessesRunningUnder(occupant.snapshotDir, processOwnershipFor(occupant));
+      if (writers === undefined && (process.platform === 'linux' || process.platform === 'darwin')) return 'unknown';
       if (writers !== undefined && writers.length > 0) return 'alive';
     }
     return 'dead';
@@ -349,7 +349,8 @@ export function occupantLiveness(occupant: TraexRuntimeOccupant, now = Date.now(
  * liveness path can release it once it exits. When the scan is DEFINITELY empty
  * and the grace has passed, the reservation is released: the worker can no
  * longer exec (it is dead) and nothing is writing from the recorded path. An
- * unanswered scan (`undefined`, e.g. macOS) keeps the record; a forked launcher
+ * unanswered scan (permissions, changing evidence or unsupported layout) keeps
+ * the record; a forked launcher
  * may still appear, so "cannot tell" is never "gone".
  *
  * Occupancy-only records have no snapshot; their conservative scan path is the
@@ -725,14 +726,15 @@ export async function releaseTraexRuntime(
       //
       // The CLI leaf alone is not the whole writer tree: a launcher/helper of
       // the same private snapshot can outlive it. On Linux, scan `/proc/*/exe`
-      // for any process still running from the recorded snapshot. `undefined`
-      // means the platform cannot answer (macOS); fall back to the CLI verdict
-      // rather than blocking forever, matching `occupantLiveness`.
+      // for any process still running from the recorded snapshot. A failed
+      // supported-platform scan keeps the lease, matching occupantLiveness.
       const cli = target.deathUnproven === true ? occupantLiveness(target) : traexCliLiveness(target);
       const writers = target.snapshotDir
         ? findProcessesRunningUnder(target.snapshotDir, processOwnershipFor(target))
         : undefined;
-      const writersGone = writers === undefined || writers.length === 0;
+      const supportedScan = process.platform === 'linux' || process.platform === 'darwin';
+      const writersGone = !target.snapshotDir || (writers !== undefined
+        ? writers.length === 0 : !supportedScan);
       if (cli !== 'dead' || !writersGone) {
         if (target.phase !== 'draining') {
           const now = options.now ?? Date.now();

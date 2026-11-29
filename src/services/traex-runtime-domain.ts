@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isPrivateDarwinRuntimeDirectory } from '../utils/darwin-runtime-directory.js';
 
 export const TRAEX_RUNTIME_LOCK_NAME = '.botmux-traex-runtime.lock';
 export const TRAEX_RUNTIME_REGISTRY_NAME = '.botmux-traex-runtime.json';
@@ -93,6 +94,12 @@ export function resolveTraexRuntimeDomain(
     accessSync(physical, constants.W_OK);
   } catch (err) {
     return { kind: 'uncoordinated', reason: 'skills-dir-not-writable', detail: errorText(err) };
+  }
+  if (process.platform === 'darwin' && !isPrivateDarwinRuntimeDirectory(physical)) {
+    return {
+      kind: 'uncoordinated', reason: 'identity-unprovable',
+      detail: 'Darwin runtime coordination requires a current-user-owned skills directory without writable sharing or extended ACLs',
+    };
   }
   const domainKey = createHash('sha256')
     .update(`${stat.dev}:${stat.ino}`)
