@@ -15,7 +15,9 @@ export type MissingBackendRecoveryResult = 'recovered' | 'retry' | 'unavailable'
 
 export interface MissingBackendRecoveryDeps {
   snapshot(): MissingBackendSnapshot;
-  recover(generation: number): Promise<MissingBackendRecoveryResult>;
+  /** The epoch witness is called by each internally-owned follow-up restart.
+   * External successors never call it, so the original episode still retires. */
+  recover(generation: number, witnessRestartEpoch: (restartEpoch: number) => void): Promise<MissingBackendRecoveryResult>;
   unavailable(): void;
 }
 
@@ -72,7 +74,11 @@ export class MissingBackendRecovery {
   private current(episode: RecoveryEpisode): boolean {
     if (this.disposed || this.episode !== episode) return false;
     const state = this.deps.snapshot();
-    if (state.backendPresent || !state.inputPending || state.retiring) {
+    // Installing a backend object is not restart completion: spawn/teardown
+    // can still await indefinitely with the input queue owned by this episode.
+    // Only a settled recovery may use backend presence as its success witness.
+    const ownedRestartInFlight = episode.recovering && state.restarting;
+    if ((state.backendPresent && !ownedRestartInFlight) || !state.inputPending || state.retiring) {
       this.clear();
       return false;
     }
@@ -120,10 +126,15 @@ export class MissingBackendRecovery {
     deadline.unref?.();
     let outcome: MissingBackendRecoveryResult;
     try {
-      const recovery = this.deps.recover(episode.generation);
+      const recovery = this.deps.recover(episode.generation, restartEpoch => {
+        // An owned replacement-exit / convergence follow-up advances the epoch
+        // without creating a new recovery episode. A stale callback must never
+        // retarget a newer episode after this one has retired.
+        if (!this.disposed && this.episode === episode) episode.restartEpoch = restartEpoch;
+      });
       // The recovery synchronously enters its own restart before returning
       // the promise. Keep that operation's witness: generation increments
-      // during its spawn are normal, a later restart epoch is a successor.
+      // during its spawn are normal, a later unwitnessed epoch is a successor.
       episode.restartEpoch = this.deps.snapshot().restartEpoch;
       outcome = await recovery;
     } catch {

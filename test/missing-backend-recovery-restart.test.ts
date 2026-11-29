@@ -146,8 +146,93 @@ describe('missing backend recovery across the real restart continuation', () => 
     const h = harness(); h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; });
     h.input('initial', 'om_0'); await vi.advanceTimersByTimeAsync(600);
     await advanceUntil(() => h.writes.length === 1);
-    expect(h.scope.spawnCli).toHaveBeenCalledTimes(2); expect(h.writes).toEqual(['om_0']); expect(h.notifications).toEqual([]); h.controller.dispose();
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(2); expect(h.writes).toEqual(['om_0']); expect(h.notifications).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    h.controller.dispose();
   });
+  it('settles only after the final success across multiple owned follow-ups', async () => {
+    const h = harness();
+    h.scope.prepareCodexNativeTitleGeneration
+      .mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; })
+      .mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; });
+    h.scope.spawnCli.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    h.input('initial', 'om_multi_followup');
+    await advanceUntil(() => h.writes.length === 1);
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(3);
+    expect(h.writes).toEqual(['om_multi_followup']);
+    expect(h.notifications).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    h.controller.dispose();
+  });
+  it('keeps the recovery deadline through a permanently pending replacement-exit follow-up', async () => {
+    const h = harness();
+    h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; });
+    h.scope.spawnCli.mockResolvedValueOnce(undefined).mockImplementationOnce(() => new Promise<void>(() => {}));
+    h.input('accepted before recovery', 'om_pending_followup');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(2);
+    expect(h.scope.cliRestartInProgress).toBe(true);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0]).toMatchObject({ time: 5000, restarting: true, queue: ['om_pending_followup'] });
+    expect(h.input('arrived during the pending follow-up', 'om_still_queued')).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.queue.normal.map(item => item.turnId)).toEqual(['om_pending_followup', 'om_still_queued']);
+    expect(h.writes).toEqual([]);
+    h.controller.dispose();
+  });
+
+  it('keeps the deadline when spawn installs a backend but never finishes starting', async () => {
+    const h = harness();
+    h.scope.spawnCli.mockImplementationOnce(async () => {
+      h.scope.cliSpawnGeneration++;
+      h.scope.backend = { installed: true };
+      await new Promise<void>(() => {});
+    });
+    h.input('accepted before recovery', 'om_installed_backend_hang');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(1);
+    expect(h.scope.backend).not.toBeNull();
+    expect(h.scope.cliRestartInProgress).toBe(true);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.queue.normal.map(item => item.turnId)).toEqual(['om_installed_backend_hang']);
+    h.controller.dispose();
+  });
+
+  it('keeps the deadline while an owned live-backend follow-up is blocked in teardown', async () => {
+    const h = harness();
+    h.scope.spawnCli.mockImplementationOnce(async () => {
+      h.scope.cliSpawnGeneration++;
+      h.scope.backend = { destroySession: vi.fn(() => new Promise<void>(() => {})) };
+      h.scope.isPromptReady = true;
+    });
+    h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => {
+      h.scope.lastInitConfig.workingDir = '/tmp/converged-after-spawn';
+    });
+    h.input('accepted before recovery', 'om_live_followup');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(1);
+    expect(h.scope.cliRestartEpoch).toBe(2);
+    expect(h.scope.backend).not.toBeNull();
+    expect(h.scope.cliRestartInProgress).toBe(true);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.queue.normal.map(item => item.turnId)).toEqual(['om_live_followup']);
+    h.controller.dispose();
+  });
+
+  it('retires the recovery deadline when an external epoch supersedes a pending follow-up', async () => {
+    const h = harness();
+    h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; });
+    h.scope.spawnCli.mockResolvedValueOnce(undefined).mockImplementationOnce(() => new Promise<void>(() => {}));
+    h.input('accepted before recovery', 'om_external_successor');
+    await advanceUntil(() => h.scope.spawnCli.mock.calls.length === 2);
+    expect(h.notifications).toEqual([]);
+    h.scope.cliRestartEpoch++;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(h.notifications).toEqual([]);
+    h.controller.dispose();
+  });
+
   it('preserves ordinary inputs when a replacement-exit follow-up fails', async () => {
     const h = harness();
     h.scope.sessionId = `followup-failure-${randomUUID()}`;
@@ -168,6 +253,31 @@ describe('missing backend recovery across the real restart continuation', () => 
     expect(h.scope.process.exit).toHaveBeenCalledWith(1);
     expect(h.queue.normal.map(item => item.turnId)).toEqual(['om_preserve_me']);
     expect(JSON.parse(readFileSync(h.scope.unsentInputJournalPath(), 'utf8')).inputs.map((item: any) => item.turnId)).toEqual(['om_preserve_me']); expect(h.writes).toEqual([]);
+    h.controller.dispose();
+  });
+
+  it('retires a pending owned follow-up when suspend begins its journal handoff', async () => {
+    const h = harness(); let finishSuspend!: (stopped: boolean) => void;
+    h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => { h.scope.backend = null; h.scope.isPromptReady = false; });
+    h.scope.spawnCli.mockResolvedValueOnce(undefined).mockImplementationOnce(() => new Promise<void>(() => {}));
+    Object.assign(h.scope, {
+      process: { env: process.env, exit: vi.fn() },
+      stopScreenshotLoop: vi.fn(), stopBridgeWatcher: vi.fn(), destroyCrashDiagnosticTerminal: vi.fn(),
+      stopOwnedProcessesForTraexSettlement: vi.fn(() => new Promise<boolean>(resolve => { finishSuspend = resolve; })),
+      revokePromptReadiness: vi.fn(), sandboxStopWatcher: null, sandboxCleanup: null, sandboxTeardownDone: false,
+      cleanup: vi.fn(),
+    });
+    const suspend = loadWorkerMessageHandler('suspend', h.scope);
+    h.input('accepted before recovery', 'om_suspend_handoff');
+    await advanceUntil(() => h.scope.spawnCli.mock.calls.length === 2);
+    const suspending = suspend({ type: 'suspend' });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(h.notifications).toEqual([]);
+    expect(h.queue.normal.map(item => item.turnId)).toEqual(['om_suspend_handoff']);
+    expect(JSON.parse(readFileSync(h.scope.unsentInputJournalPath(), 'utf8')).inputs.map((item: any) => item.turnId)).toEqual(['om_suspend_handoff']);
+    finishSuspend(false); await suspending;
+    expect(h.scope.cleanup).toHaveBeenCalledOnce();
+    expect(h.scope.process.exit).toHaveBeenCalledWith(0);
     h.controller.dispose();
   });
 

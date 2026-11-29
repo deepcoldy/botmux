@@ -6,7 +6,7 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 
 function fixture() {
   const state: MissingBackendSnapshot = { generation: 1, restartEpoch: 0, backendPresent: false, inputPending: true, initializing: false, restarting: false, retiring: false };
-  const recover = vi.fn<(generation: number) => Promise<MissingBackendRecoveryResult>>(async () => {
+  const recover = vi.fn<(generation: number, witnessRestartEpoch: (restartEpoch: number) => void) => Promise<MissingBackendRecoveryResult>>(async () => {
     state.backendPresent = true;
     return 'recovered';
   });
@@ -25,7 +25,7 @@ describe('missing backend recovery', () => {
     for (const _ of inputs) f.controller.request();
     await vi.advanceTimersByTimeAsync(10);
     expect(f.recover).toHaveBeenCalledTimes(1);
-    expect(f.recover).toHaveBeenCalledWith(1);
+    expect(f.recover).toHaveBeenCalledWith(1, expect.any(Function));
     expect(inputs).toHaveLength(150);
     expect(f.unavailable).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
@@ -43,7 +43,7 @@ describe('missing backend recovery', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(f.recover).not.toHaveBeenCalled();
     f.controller.request(); await vi.advanceTimersByTimeAsync(10);
-    expect(f.recover).toHaveBeenCalledWith(2);
+    expect(f.recover).toHaveBeenCalledWith(2, expect.any(Function));
   });
 
   it('does not reuse a grace timer after a lifecycle epoch changes without a new generation', async () => {
@@ -141,6 +141,30 @@ describe('missing backend recovery', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(f.unavailable).toHaveBeenCalledTimes(1);
   });
+
+  it('does not let a stale witness rewrite a successor episode deadline', async () => {
+    const f = fixture(); const notifiedAt: number[] = [];
+    const witnesses: Array<(restartEpoch: number) => void> = [];
+    f.unavailable.mockImplementation(() => { notifiedAt.push(Date.now()); });
+    f.recover.mockImplementation((_generation, witness) => {
+      witnesses.push(witness);
+      return new Promise<MissingBackendRecoveryResult>(() => {});
+    });
+    f.controller.request(); await vi.advanceTimersByTimeAsync(10);
+    expect(witnesses).toHaveLength(1);
+    // An unwitnessed external successor retires episode A at its old deadline.
+    f.state.restartEpoch = 1;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notifiedAt).toEqual([]);
+    // Episode B starts under the successor epoch. A's late witness must not
+    // rewrite B's witness and disarm its notification.
+    f.controller.request(); await vi.advanceTimersByTimeAsync(10);
+    expect(witnesses).toHaveLength(2);
+    witnesses[0](999);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notifiedAt).toEqual([210]);
+    f.controller.dispose();
+  });
 });
 
 function workerScope(cliId = 'traex') {
@@ -182,7 +206,7 @@ describe('worker missing-backend recovery integration', () => {
     expect(await f.recover(1)).toBe('unavailable');
   });
 
-  it.each(['adopt', 'remote', 'unconfirmed-write', 'started-turn', 'durable', 'workflow', 'queued-activation', 'sandbox', 'credential-view',
+  it.each(['adopt', 'remote', 'unconfirmed-write', 'started-turn', 'durable', 'workflow', 'queued-activation', 'sandbox', 'sandbox-tree', 'credential-view',
     'app-server', 'codex-app', 'rpc-engine', 'durable-turn', 'submission-in-flight', 'flushing', 'custom-target'])('does not replay a %s-owned execution', async kind => {
     const f = workerScope();
     if (kind === 'adopt') f.scope.lastInitConfig.adoptMode = true;
@@ -197,6 +221,7 @@ describe('worker missing-backend recovery integration', () => {
     if (kind === 'workflow') f.scope.isWorkflowWorker = () => true;
     if (kind === 'queued-activation') f.scope.queuedActivationReceipts.size = () => 1;
     if (kind === 'sandbox') f.scope.sandboxEnabled = () => true;
+    if (kind === 'sandbox-tree') f.scope.sandboxTreeOutlivesWorker = true;
     if (kind === 'credential-view') f.scope.currentCliCredentialIsolated = true;
     if (kind === 'app-server') f.scope.lastInitConfig.existingAppServerEndpoint = 'http://127.0.0.1:9/app';
     if (kind === 'codex-app') f.scope.isCodexAppCliId = () => true;
@@ -265,5 +290,57 @@ describe('worker missing-backend recovery integration', () => {
     await message({ type: 'message', content: 'retry accepted input', turnId: 'om_existing' });
     expect(f.scope.acknowledgeTurnInputCommitted).toHaveBeenCalledWith('om_existing');
     expect(f.scope.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['inflight', 'queued-ordinary', 'queued-durable', 'queued-adopt', 'live-turn'])(
+    'does not reject an already accepted %s input while fatal shutdown starts', async kind => {
+      const f = workerScope(); f.scope.fatalWorkerErrorPending = true;
+      f.scope.ordinaryImTurnDedupe = new InputTurnDeduper();
+      f.scope.pendingAdoptMessages = [];
+      f.scope.acknowledgeTurnInputCommitted = vi.fn(); f.scope.send = vi.fn();
+      const msg: any = { type: 'message', content: 'retry accepted input', turnId: 'om_existing' };
+      if (kind === 'inflight') f.scope.ordinaryImTurnDedupe.begin('om_existing');
+      if (kind === 'queued-ordinary') f.pendingMessages.push({ content: msg.content, turnId: msg.turnId });
+      if (kind === 'queued-durable') {
+        msg.turnId = 'lease_existing'; msg.dispatchAttempt = 2;
+        f.pendingMessages.push({ content: msg.content, turnId: msg.turnId, dispatchAttempt: 2 });
+      }
+      if (kind === 'queued-adopt') {
+        f.scope.lastInitConfig.adoptMode = true;
+        f.scope.pendingAdoptMessages.push({ content: msg.content, turnId: msg.turnId });
+      }
+      if (kind === 'live-turn') {
+        f.scope.inflightInputs.onWrite({ content: msg.content, turnId: msg.turnId });
+        f.scope.inflightInputs.onTurnStarted(msg.turnId);
+      }
+      const message = loadWorkerMessageHandler('message', f.scope);
+      await message(msg);
+      expect(f.scope.acknowledgeTurnInputCommitted).not.toHaveBeenCalled();
+      expect(f.scope.send).not.toHaveBeenCalled();
+    });
+
+  it('rejects a new durable attempt even when an older attempt is still queued during fatal shutdown', async () => {
+    const f = workerScope(); f.scope.fatalWorkerErrorPending = true;
+    f.scope.ordinaryImTurnDedupe = new InputTurnDeduper();
+    f.scope.pendingAdoptMessages = []; f.scope.send = vi.fn();
+    f.pendingMessages.push({ content: 'older accepted attempt', turnId: 'lease_existing', dispatchAttempt: 1 });
+    const message = loadWorkerMessageHandler('message', f.scope);
+    await message({ type: 'message', content: 'new attempt', turnId: 'lease_existing', dispatchAttempt: 2 });
+    expect(f.scope.send).toHaveBeenCalledWith({
+      type: 'turn_input_rejected', turnId: 'lease_existing', dispatchAttempt: 2,
+      reason: 'cli_input_unavailable', rejectedBeforeAdmission: true,
+    });
+  });
+
+  it('does not enter the real flushPending queue path during fatal acknowledgement', async () => {
+    const scope = {
+      fatalWorkerErrorPending: true,
+      settleFailedTurnRewindOffQueue: vi.fn(),
+      webTerminalInputWireDirty: vi.fn(() => true),
+    };
+    const flush = loadWorkerFunction<() => Promise<void>>('flushPending', scope);
+    await flush();
+    expect(scope.settleFailedTurnRewindOffQueue).not.toHaveBeenCalled();
+    expect(scope.webTerminalInputWireDirty).not.toHaveBeenCalled();
   });
 });
