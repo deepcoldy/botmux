@@ -518,7 +518,8 @@ export function cardTerminalForHistoricalReply<
  * it must not wait on this card's network PATCH. */
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number;
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' },
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    unprocessedQueuedCount?: number },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
   if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
@@ -528,17 +529,20 @@ export async function settleTurnReplyCardTerminal(
   await updateTurnReplyCard(ds, msg.turnId, {
     kind: 'terminal', phase: msg.status, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
+    ...(msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
   }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
 }
 
 /** UI retirement never asserts native task failure or changes task settlement. */
 export async function retireReplyCardDisplay(
-  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean },
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean;
+    phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<boolean> {
   if (!owns()) return false;
   if (replyCardModeFor(ds, msg.turnId) === 'legacy') {
-    finalizeCotMessage(ds, msg.turnId, msg.silent ? 'completed' : 'ambiguous', msg.dispatchAttempt);
+    finalizeCotMessage(ds, msg.turnId, msg.phase ?? (msg.silent ? 'completed' : 'ambiguous'), msg.dispatchAttempt);
     return false;
   }
   try {
@@ -557,7 +561,12 @@ export async function retireReplyCardDisplay(
     // Silent retirement uses the ordinary publisher: its lock, beforeEffect/
     // owns gate and pendingCreate UUID replay also cover this display-only edge.
     const retired = await updateTurnReplyCard(ds, msg.turnId, {
-      kind: 'display_retired', ...(msg.message ? { notice: msg.message } : {}), silent: msg.silent === true,
+      kind: 'display_retired',
+      ...(msg.message ? { notice: msg.message } : {}),
+      silent: msg.silent === true,
+      ...(msg.phase ? { phase: msg.phase } : {}),
+      ...(msg.durationMs !== undefined ? { durationMs: msg.durationMs } : {}),
+      ...(msg.completedAtMs !== undefined ? { completedAtMs: msg.completedAtMs } : {}),
     }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
     if (retired && owns() && ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
     return retired !== undefined;
@@ -566,8 +575,10 @@ export async function retireReplyCardDisplay(
       const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
       // Silent retirement is a DISPLAY-only close after delivery/an earlier
       // notice; it must not turn that evidence into a native failure assertion.
+      // When a failed/non-completed folded turn explicitly passes its phase,
+      // preserve that phase for CoT finalization.
       finalizeCotMessage(ds, msg.turnId,
-        msg.silent ? 'completed' : record?.finalDelivered && record.phase === 'completed' ? 'completed' : 'ambiguous',
+        msg.phase ?? (msg.silent ? 'completed' : record?.finalDelivered && record.phase === 'completed' ? 'completed' : 'ambiguous'),
         msg.dispatchAttempt);
     }
   }

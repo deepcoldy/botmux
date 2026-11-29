@@ -56,6 +56,28 @@ export const PASSTHROUGH_COMMANDS = new Set([
 ]);
 
 /**
+ * CLI slash commands answered locally with no model request: delivered as a
+ * passthrough (`raw_input`) turn, they neither arm a warm idle-auto-compact
+ * stretch nor produce an assistant transcript reply (so interactive workers
+ * settle their turn on the post-write idle prompt edge instead of stranding
+ * unified reply cards in "working"). Anything else typed as a passthrough
+ * (`/compact`, `/review`, `/code-review`, `/security-review`, `/btw`, `/goal`,
+ * custom skills/commands, …) reaches the model and must NEVER appear here.
+ */
+export const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
+  '/model', '/cost', '/context', '/usage', '/status', '/mcp', '/effort', '/fast',
+  '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
+  '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
+  '/export', '/theme', '/vim', '/statusline', '/output-style',
+]);
+
+export function isLocalCliCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return false;
+  return LOCAL_CLI_COMMANDS.has(trimmed.split(/\s+/)[0]!.toLowerCase());
+}
+
+/**
  * Shape of a slash-command token: leading `/`, an alphanumeric first char, then
  * `[a-z0-9:_-]`. Shared by passthrough normalization AND the grant-restriction
  * gate ({@link ../daemon.js}'s `grantRestrictedSlashCommandText`) so a custom

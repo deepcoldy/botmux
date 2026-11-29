@@ -175,6 +175,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     promptId = id;
     promptText = params.prompt[0].text;
     if (promptText === 'hang') continue;
+    if (promptText === 'hang-with-cot') {
+      // Emit an unclosed tool call plus a boundary-less thought stuck in the
+      // buffer, then hang until the runner cancels: a cancelled turn must not
+      // flush a settling tool_result nor drain the trailing thought buffer.
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm-hang', content: { type: 'text', text: '挂起前的思考' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'tc-hang', title: 'bash', status: 'in_progress', rawInput: { command: 'sleep 999' } });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm-hang-2', content: { type: 'text', text: '未到边界的尾部思考' } });
+      continue;
+    }
     if (promptText === 'stream-then-slow-cancel') {
       update({ sessionUpdate: 'agent_message_chunk', messageId: 'm-stream', content: { type: 'text', text: 'chunk1' } });
       setTimeout(() => {
@@ -221,6 +230,44 @@ for await (const line of createInterface({ input: process.stdin })) {
       update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'final ' } });
       update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: 'answer' } });
       send({ id: promptId, result: { stopReason: 'end_turn' } });
+      continue;
+    }
+    if (promptText === 'cot-rich') {
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '先检查' } });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm1', content: { type: 'text', text: '命令输出。\n' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '准备执行检查命令。' } });
+      update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-bash',
+        title: 'bash',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command: 'echo hello-cot' },
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'still running' } }],
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bash',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'hello-cot\n' } }],
+      });
+      update({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: '检查输出', priority: 'low', status: 'completed' },
+          { content: '汇总结果', priority: 'low', status: 'in_progress' },
+        ],
+      });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm2', content: { type: 'text', text: '输出已确认' } });
+      update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: '最终答复' } });
+      const idToFinish = promptId;
+      promptId = undefined;
+      if (idToFinish !== undefined) send({ id: idToFinish, result: { stopReason: 'end_turn' } });
       continue;
     }
     if (promptText === 'ask-form') {

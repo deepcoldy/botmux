@@ -5,6 +5,7 @@ import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import { AtomcodeAcpSession, parseAtomcodeIdleTimeout } from './services/atomcode-acp.js';
+import { AtomcodeCotCollector, batchAtomcodeCotEntries } from './services/atomcode-cot.js';
 import { bridgeAtomcodeForm, bridgeAtomcodePermission } from './services/atomcode-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
@@ -124,6 +125,17 @@ async function drain(): Promise<void> {
       const controller = new AbortController();
       active = controller;
       const budget = new MinimaxTurnBudget(timeoutMs, () => controller.abort('turn_budget_exhausted'));
+      const cot = new AtomcodeCotCollector();
+      const emitCot = (entries: ReturnType<AtomcodeCotCollector['observe']>) => {
+        if (closing || controller.signal.aborted || entries.length === 0) return;
+        for (const batch of batchAtomcodeCotEntries(entries)) {
+          output.marker('cot', {
+            entries: batch,
+            ...(turn.turnId ? { turnId: turn.turnId } : {}),
+            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+          });
+        }
+      };
       output.line('[AtomCode] running…');
       try {
         const result = await session.runTurn({
@@ -154,9 +166,13 @@ async function drain(): Promise<void> {
               displayText(`[tool] ${update.title ?? 'tool'}`);
               finishDisplay();
             }
+            // CoT is strictly cosmetic: never let a display error tear down the ACP wire.
+            try { emitCot(cot.observe(update)); } catch { /* ignore */ }
           },
         }, controller.signal);
         if (!closing) {
+          // Flush any trailing reasoning and open tools before final settles the reply card.
+          try { emitCot(cot.flush()); } catch { /* ignore */ }
           writeMinimaxFinal(output, {
             content: result.content,
             ...(turn.turnId ? { turnId: turn.turnId } : {}),
@@ -167,6 +183,10 @@ async function drain(): Promise<void> {
         }
       } catch (error) {
         if (!closing) {
+          // Never emit trailing CoT on an aborted/preempted turn whose terminal may already be settled.
+          if (!controller.signal.aborted) {
+            try { emitCot(cot.flush()); } catch { /* ignore */ }
+          }
           const errorCode = controller.signal.reason === 'turn_budget_exhausted'
             ? 'turn_budget_exhausted'
             : controller.signal.aborted

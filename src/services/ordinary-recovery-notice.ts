@@ -113,6 +113,9 @@ export interface OrdinaryRecoveryNoticeRecord {
   initiatorOpenId?: string;
   /** Short excerpt of the original message, for "which message was this". */
   task?: string;
+  /** Number of absorbed queued follow-up messages that failed alongside this
+   *  logical turn and were folded into its single failure card. */
+  unprocessedQueuedCount?: number;
   /** Re-delivery material. Absent ⇒ the card offers no retry button. */
   retry?: { cliInput: string; hookEnvelope?: string; trustedCaller: TrustedCaller };
   delivery: {
@@ -192,6 +195,8 @@ export function createOrdinaryRecoveryNotice(
     ...(state.status === 'exhausted' && state.stopReason && state.windowFollowsCache ? { windowFollowsCache: true as const } : {}),
     ...(context.initiatorOpenId ? { initiatorOpenId: context.initiatorOpenId } : {}),
     ...(task ? { task } : {}),
+    ...(state.unprocessedQueuedCount && state.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: state.unprocessedQueuedCount } : {}),
     ...(context.retrySupported && input && context.retryCaller
       ? {
           retry: {

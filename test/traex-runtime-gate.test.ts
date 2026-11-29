@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -494,6 +494,24 @@ describe('traex runtime registry', () => {
 });
 
 describe('traex release snapshots', () => {
+  it.each([false, true])('keeps snapshot executables usable without the root symlink (reused=%s)', async (reuse) => {
+    const source = release('a');
+    writeFileSync(join(source, 'traex-code-mode-host'), '#!/bin/sh\nprintf helper-started');
+    const physicalRoot = join(tempDir('botmux-traex-physical-'), 'snapshots');
+    const alias = join(tempDir('botmux-traex-alias-'), 'home');
+    mkdirSync(physicalRoot);
+    symlinkSync(physicalRoot, alias, 'dir');
+    if (reuse) await materializeTraexSnapshot({ releaseDir: source, snapshotsRoot: physicalRoot });
+
+    const snapshot = await materializeTraexSnapshot({ releaseDir: source, snapshotsRoot: alias });
+    expect(snapshot.reused).toBe(reuse);
+    // Linux sandbox binds the physical directory without the host's home alias.
+    unlinkSync(alias);
+    expect(readFileSync(snapshot.traexPath, 'utf8')).toBe('traex-a');
+    expect(readFileSync(snapshot.installationPath!, 'utf8')).toBe('{"version":"a"}');
+    expect(execFileSync(snapshot.helperPath!, [], { encoding: 'utf8' })).toBe('helper-started');
+  });
+
   it('derives the combo key from content only and reuses one snapshot per combination', async () => {
     const a1 = release('a');
     const a2 = release('a');

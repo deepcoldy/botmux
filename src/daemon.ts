@@ -1,3 +1,4 @@
+import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
 import { wireAskCardDelivery } from './core/native-gateway-ask-control.js';
 import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './core/runtime-mode.js';
@@ -5242,6 +5243,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     noteScheduledIdentityRestored(ds, task, turnId, identity);
   } else noteScheduledIdentityGap(ds, task, turnId, identity);
   const outcomes = await publishTurnCliIdentity({
+    currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
@@ -5415,6 +5417,7 @@ async function prepareDelegatedScheduledTurnIdentity(
     noteScheduledIdentityRestored(ds, authorized.task, turnId, identity);
     const publicationSnapshot = scheduledPublicationSnapshot();
     await publishTurnCliIdentity({
+      currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
       botConfig: getBot(ds.larkAppId).config,
       sessionDataDir: config.session.dataDir,
       sessionId: ds.session.sessionId,
@@ -5433,6 +5436,7 @@ async function prepareDelegatedScheduledTurnIdentity(
   } else {
     const publicationSnapshot = scheduledPublicationSnapshot();
     await publishTurnCliIdentity({
+      currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
       botConfig: getBot(ds.larkAppId).config,
       sessionDataDir: config.session.dataDir,
       sessionId: ds.session.sessionId,
@@ -5574,6 +5578,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
   const outcomes = await publishTurnCliIdentity({
+    currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
@@ -8311,6 +8316,7 @@ async function withdrawWorkflowHandoffIdentity(ds: DaemonSession, turnId: string
   // (its attempt not yet closed), yet its delegation is done.
   const { recheck: _recheck, targetOpenId: _target, ...rest } = remembered;
   await publishTurnCliIdentity({
+    currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
@@ -27908,6 +27914,7 @@ function deliverPassthroughToExistingSession(
       ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
       : 'thread';
     // Passthrough is a raw CLI command (no @-mentions) — window is the sender only.
+    const localCliCommand = isLocalCliCommand(cmd);
     const passthroughWindow = buildTurnParticipants(larkAppId, turn.senderOpenId, turn.senderIsBot, undefined);
     beginReplyTargetTurn(ds, turn.replyRootId, turnId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
@@ -27918,6 +27925,10 @@ function deliverPassthroughToExistingSession(
       inThread: turn.inThread,
       // A cascade's derived turnId is not a Lark message id; keep the exact inbound id.
       sourceMessageId: turn.messageId,
+      // Local-only CLI commands (/clear, /model, /cost, …) never send a model
+      // request or reply; never mark them answerRequired or durable IM replies
+      // will downgrade their completed(nothing_to_send) terminal to failed.
+      ...(localCliCommand ? { noAnswerRequired: true as const } : {}),
     });
     if (turn.senderOpenId && ds.session.lastCallerOpenId !== turn.senderOpenId) {
       ds.session.lastCallerOpenId = turn.senderOpenId;
@@ -27932,7 +27943,6 @@ function deliverPassthroughToExistingSession(
     // clearing the marker would lose the opening for the next real turn.
     // `/model` on an empty-started session therefore stays literal and the
     // FOLLOWING business message still opens as a new topic.
-    const localCliCommand = isLocalCliCommand(cmd);
     const retryInvalidation = invalidateIdleAutoCompactRetryForTurn(ds, turnId, { preserveRetry: localCliCommand });
     let accepted: boolean;
     try {
@@ -36574,6 +36584,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  let bytedcliRetireSession: ((sessionId: string, workerGeneration?: number) => Promise<void>) | undefined;
   initWorkerPool({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
@@ -37014,12 +37025,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         startReplacementRuntimeAfterReclaim(ds, true);
       }
     },
+    async onWorkerGenerationRetired(session, context) {
+      await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
+    },
     onSessionRetired(ds) {
       void cancelQueuedForks(ds, 'source_changed').catch(error =>
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
     async onSessionClosed(session, context) {
       autoCompactCoordinator.cancel(session.sessionId);
+      await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
       await finalizeClosedXpiSharedCwdMember(session, context);
     },
     onReceiverResetReady(_ds, context) {
@@ -37353,6 +37368,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (coreOnly) armCoreOnlyReadinessGate();
   setCrossPrincipalInterruptionDisableHandler(() => cancelAllCrossPrincipalInterruptionsForFeatureDisable());
   const ipcHandle = await startIpcServer({
+    bytedcliHostLayout: freezeBytedcliHostLayout(),
     port: ipcPort,
     host: '127.0.0.1',
     authRequired: true,
@@ -37363,6 +37379,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     // never silently drift to another (client would dial a dead port).
     ...(coreOnly ? { maxProbe: 0 } : {}),
   });
+  bytedcliRetireSession = ipcHandle.retireBytedcliSession;
   // startIpcServer probes upward on EADDRINUSE (e.g. a second botmux instance on
   // this host already holds ipcBasePort+idx), so the bound port may differ from
   // the requested one. Republish the ACTUAL port into the descriptor before it
@@ -40098,7 +40115,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     // writer cannot slip a commit under a write-back that is still coming.
     claimOccupancy();
     removeDaemonDescriptor(cfg.larkAppId, desc.bootInstanceId);
-    ipcHandle.close().catch(() => { /* swallow */ });
+    await ipcHandle.close().catch(() => { logger.warn('[bytedcli-broker] IPC close failed after cancellation'); });
     if (terminalProxy) terminalProxy.close().catch(() => { /* swallow */ });
 
     // Producer-closed fence. We must not close the turn-terminal queue admission

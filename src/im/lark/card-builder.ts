@@ -2478,6 +2478,8 @@ export interface RecoveryFailedCardOpts {
   failedAt?: Date;
   /** See {@link TurnFailedCardOpts.repeatedFailures}. */
   repeatedFailures?: number;
+  /** Number of absorbed queued follow-up messages folded into this host failure card. */
+  unprocessedQueuedCount?: number;
   /** `available` renders the retry button; `retried` replaces it with who
    *  retried and when; `none` explains why there is nothing to re-deliver. */
   retry:
@@ -2519,6 +2521,11 @@ export function buildRecoveryFailedCard(o: RecoveryFailedCardOpts): string {
   }
   if (o.task) {
     lines.push(t('card.recovery_failed.field_task', { task: escapeMd(o.task) }, locale));
+  }
+  if (o.unprocessedQueuedCount !== undefined && o.unprocessedQueuedCount > 0) {
+    lines.push(t('card.recovery_failed.field_queued_unprocessed', {
+      count: String(o.unprocessedQueuedCount),
+    }, locale));
   }
   if (o.failedAt) {
     lines.push(t('card.recovery_failed.field_when', {

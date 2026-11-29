@@ -242,6 +242,22 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
       .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
   }
+  if (terminal && (record.phase === 'failed' || record.phase === 'ambiguous')
+    && typeof record.unprocessedQueuedCount === 'number' && record.unprocessedQueuedCount > 0
+    && !pendingAsks.length) {
+    const count = record.unprocessedQueuedCount;
+    const noticeElement = {
+      tag: 'markdown' as const,
+      element_id: 'botmux_turn_queued_failed_notice',
+      content: en
+        ? `<font color='orange'>⚠️ ${count} queued follow-up ${count === 1 ? 'message was' : 'messages were'} also not processed. You can retry or resend ${count === 1 ? 'it' : 'them'}.</font>`
+        : `<font color='orange'>⚠️ 后续排队的 ${count} 条消息也未处理，可重试或重发。</font>`,
+    };
+    const footerIndex = card.body.elements.findIndex(element =>
+      element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
+      || element.element_id === 'botmux_reply_actions');
+    card.body.elements.splice(footerIndex < 0 ? card.body.elements.length : footerIndex, 0, noticeElement);
+  }
 
   const process: ProcessEntry[] = [];
   let setProcessPreview: ((preview: ProcessPreview) => void) | undefined;

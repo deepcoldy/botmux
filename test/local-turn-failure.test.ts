@@ -153,7 +153,7 @@ describe('worker emitReadyTurns: failed turns', () => {
     // No provider timing in this fixture: the trailing continuation-failure and
     // provider-timing arguments stay empty.
     expect(h.terminals).toEqual([['om_review', 'failed', 'provider_server_error', 1, undefined, true,
-      undefined, 'API Error: Connection lost mid-response.', undefined, undefined]]);
+      undefined, 'API Error: Connection lost mid-response.', undefined, undefined, undefined, undefined]]);
     expect(h.sent).toEqual([]);
   });
 
