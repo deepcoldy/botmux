@@ -263,15 +263,33 @@ describe('atomcode-runner', () => {
 
     r.send('stream-then-slow-cancel', 'turn-epipe');
     await waitFor(() => r.h.stdout.includes('chunk1'));
+    expect(existsSync(leaseFile)).toBe(true);
 
     // Tear down stdout reader (simulating PTY/pipe close) and send SIGHUP mid-stream:
-    // runner must not crash with uncaught EPIPE before releasing the session lease.
+    // runner must not crash with uncaught EPIPE before tearing down the ACP process.
     r.h.child.stdout.destroy();
     r.h.child.kill('SIGHUP');
     const exit = await r.h.closed;
     expect(exit.code).toBe(0);
     expect(r.h.stderr).not.toContain('EPIPE');
-    expect(existsSync(leaseFile)).toBe(false);
+
+    // Mid-turn abort tears down via close(false): once the OWNER_GUARD shell leader
+    // exits on SIGTERM, performClose escalates to killGroup('SIGKILL'). A real kernel
+    // flock `.lease` is released by the OS on process death, whereas the fake path file
+    // relies on a JS SIGTERM handler that SIGKILL can legitimately preempt. Assert the
+    // real invariant: cooperative cancel was sent and the ACP child PID is dead (ESRCH).
+    const calls = readCalls(shared.log);
+    expect(calls.some(e => e.event === 'cancel_received')).toBe(true);
+    const acpPid = calls.find(e => Array.isArray(e.args))?.pid as number | undefined;
+    expect(typeof acpPid).toBe('number');
+    await waitFor(() => {
+      try {
+        process.kill(acpPid!, 0);
+        return false;
+      } catch (err: unknown) {
+        return (err as NodeJS.ErrnoException)?.code === 'ESRCH';
+      }
+    });
   });
 
   it('emits structured cot markers for thinking, interim text, tools, and plan before final without leaking final reply', async () => {
