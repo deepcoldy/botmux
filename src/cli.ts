@@ -412,6 +412,7 @@ import {
   loadBotMentionIdentityMap,
   mentionedBotAppIds,
   orderedFooterRecipients,
+  dispatcherHasLiveSessionInTopic,
   withoutDispatchDispatcherAddressing,
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
@@ -12751,7 +12752,8 @@ function resolveDispatchDispatcherAppId(input: {
   }
   if (!resolved.ok) return undefined;
   const dispatcherAppId = resolved.binding.targetLarkAppId;
-  return !dispatcherAppId || dispatcherAppId === input.selfAppId ? undefined : dispatcherAppId;
+  if (!dispatcherAppId || dispatcherAppId === input.selfAppId) return undefined;
+  return dispatcherAppId;
 }
 
 async function cmdSend(
@@ -16654,7 +16656,14 @@ async function cmdSend(
         entries: botEntries, crossRef, selfAppId: appId,
         mentionIds: mentions.map(mention => mention.open_id),
       });
-      if (addressedMentions.length !== mentions.length) {
+      // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
+      // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
+      // （那份快照读在图片上传等等待之前）
+      if (addressedMentions.length !== mentions.length && !dispatcherHasLiveSessionInTopic({
+        dispatcherAppId: dispatchDispatcherAppId,
+        dispatchRoot: sendTarget.rootMessageId,
+        sessions: loadSessions().values(),
+      })) {
         mentions = mentions.filter(mention => addressedMentions.includes(mention.open_id));
         console.error(
           'botmux send: 本话题是派单话题，已去掉对派单 Bot 的 @（避免群内循环触发）；botmux send 不会自动向主控交回结果：本轮还没回报的，请在前台执行 `botmux report --status in_progress|completed "<正文>"` 回报原会话；本轮已经回报过的不要重复执行。',

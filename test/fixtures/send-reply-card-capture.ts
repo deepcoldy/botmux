@@ -105,6 +105,13 @@ let providerFileUploadSequence = 0;
       ? { code: 99991400, msg: 'upload rejected by test' }
       : { code: 0, data: { file_key: 'file_test_upload' } };
   } else if (url.pathname.includes('/im/v1/images') && process.env.BOTMUX_TEST_ALLOW_IMAGE_UPLOAD === '1') {
+    // `<appId>:<sessionId>:<status>`: another process flips that session row
+    // while this send is still awaiting its image upload.
+    const flip = process.env.BOTMUX_TEST_IMAGE_UPLOAD_SESSION_STATUS?.split(':');
+    if (flip?.length === 3) {
+      const { mutatePersistedSessionRow } = await import('../helpers/session-store-disk.js');
+      mutatePersistedSessionRow(process.env.SESSION_DATA_DIR!, flip[0]!, flip[1]!, row => { row.status = flip[2]; });
+    }
     data = { code: 0, data: { image_key: 'img_test_upload' } };
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
