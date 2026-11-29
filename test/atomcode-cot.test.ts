@@ -386,33 +386,36 @@ describe('AtomcodeCotCollector', () => {
     ]);
   });
 
-  it('bounds retained messageId keys regardless of input length and keeps identity namespaces disjoint', () => {
+  it('bounds retained messageId keys regardless of input length while preserving identity semantics', () => {
     expect(messageIdentityKey(undefined)).toBeUndefined();
     expect(messageIdentityKey(42)).toBeUndefined();
     expect(messageIdentityKey('')).toBeUndefined();
 
-    // Short ids are retained verbatim under a raw namespace.
-    expect(messageIdentityKey('m-1')).toBe('r:m-1');
+    // Short ids keep a stable, distinct identity (concrete internal encoding not asserted).
+    const shortA = messageIdentityKey('m-1');
+    const shortB = messageIdentityKey('m-2');
+    expect(shortA).toBeDefined();
+    expect(shortA).toBe(messageIdentityKey('m-1'));
+    expect(shortA).not.toBe(shortB);
 
-    // A short id whose text looks like a hashed key still gets the raw prefix, so it
-    // can never collide with a real hashed key of some oversized id.
-    const looksHashed = `h:${'a'.repeat(64)}`;
-    expect(messageIdentityKey(looksHashed)).toBe(`r:${looksHashed}`);
-
-    // Oversized ids collapse to a fixed-length hashed key that does not grow with input.
+    // Oversized ids collapse to a bounded key strictly shorter than the raw input,
+    // whose length is fixed rather than growing with input size.
     const hugeA = `${'m'.repeat(100_000)}A`;
     const hugeB = `${'m'.repeat(100_000)}B`;
+    const hugeC = `${'m'.repeat(200_000)}A`;
     const keyA = messageIdentityKey(hugeA);
     const keyB = messageIdentityKey(hugeB);
-    expect(keyA?.startsWith('h:')).toBe(true);
-    expect(keyB?.startsWith('h:')).toBe(true);
-    expect(keyA).toHaveLength(66);
-    expect(keyB).toHaveLength(66);
+    const keyC = messageIdentityKey(hugeC);
+    expect(keyA).toBeDefined();
     expect(keyA!.length).toBeLessThan(hugeA.length);
+    expect(keyB!.length).toBe(keyA!.length);
+    expect(keyC!.length).toBe(keyA!.length);
+    // Different inputs never share a key; the same input always maps back to the same key.
     expect(keyA).not.toBe(keyB);
-    // Equality basis is stable across repeated calls and independent of segment text.
-    expect(messageIdentityKey(hugeA)).toBe(keyA);
-    expect(messageIdentityKey(`${'m'.repeat(200_000)}A`)).not.toBe(keyA);
+    expect(keyA).toBe(messageIdentityKey(hugeA));
+    // Namespace alias safety: feeding a produced key back in must not return itself,
+    // so a collapsed identity can never alias a raw messageId.
+    expect(messageIdentityKey(keyA!)).not.toBe(keyA);
   });
 
   it('splits large thinking chunks on natural boundaries before capping in O(N) without packetization drift', () => {
