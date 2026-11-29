@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, stat
 import { basename, dirname, join } from 'node:path';
 
 import { darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
-import { isPrivateDarwinRuntimeDirectory } from './darwin-runtime-directory.js';
+import { isPrivateDarwinRuntimeDirectory, isPrivateDarwinRuntimeFile } from './darwin-runtime-directory.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
 
@@ -290,41 +290,87 @@ function findDarwinProcessesRunningUnder(dir: string): number[] | undefined {
   const canonical = canonicalPathAllowMissing(dir);
   const uid = process.geteuid?.();
   if (canonical === undefined || uid === undefined) return undefined;
-  // A per-user process scan is not authority to clean somebody else's or a
-  // group/world-writable shared directory. For a vanished path, inspect its
-  // nearest existing ancestor without interpreting a failed stat as empty.
-  let ancestor = canonical;
-  let directoryIdentity: string;
+  // Without persisted evidence, a vanished directory's former owner/mode/ACL
+  // cannot be inferred from its current parent. The UID-filtered inventory is
+  // authoritative only for a scope that is private right now.
   const directoryStamp = (path: string): string => {
     const st = statSync(path, { bigint: true });
     return `${st.dev}:${st.ino}:${st.uid}:${st.mode}:${st.ctimeNs}`;
   };
-  for (;;) {
-    try {
-      const st = statSync(ancestor);
-      const before = directoryStamp(ancestor);
-      if (!st.isDirectory() || st.uid !== uid || !isPrivateDarwinRuntimeDirectory(ancestor)) return undefined;
-      if (directoryStamp(ancestor) !== before) return undefined;
-      directoryIdentity = before;
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
-      const parent = dirname(ancestor);
-      if (parent === ancestor) return undefined;
-      ancestor = parent;
-    }
+  let directoryIdentity: string;
+  try {
+    const st = statSync(canonical, { bigint: true });
+    const before = directoryStamp(canonical);
+    if (!st.isDirectory() || st.uid !== BigInt(uid) || !isPrivateDarwinRuntimeDirectory(canonical)) return undefined;
+    if (directoryStamp(canonical) !== before) return undefined;
+    directoryIdentity = before;
+  } catch {
+    return undefined;
   }
+  const readManifestEvidence = (): { objects: string[]; stamp: string } | undefined => {
+    const path = join(canonical, 'manifest.json');
+    const targetIdentity = (value: unknown): string | undefined => {
+      if (!value || typeof value !== 'object') return undefined;
+      const devIno = (value as { devIno?: unknown }).devIno;
+      if (typeof devIno !== 'string') return undefined;
+      const match = /^(-?\d+):([1-9]\d*)$/.exec(devIno);
+      if (!match) return undefined;
+      try {
+        return `${BigInt.asUintN(32, BigInt(match[1]))}:${BigInt(match[2])}`;
+      } catch {
+        return undefined;
+      }
+    };
+    try {
+      // The manifest itself is cleanup authority: another UID or a writable
+      // shared manifest must not be able to erase the historical helper list.
+      if (!isPrivateDarwinRuntimeFile(path)) throw new Error('unproven manifest privacy');
+      const raw = readFileSync(path, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        version?: unknown; verified?: unknown; comboKey?: unknown; traex?: unknown; helper?: unknown;
+      };
+      if (parsed.version !== 1 || parsed.verified !== true
+        || typeof parsed.comboKey !== 'string' || parsed.comboKey.length === 0) return undefined;
+      const traex = targetIdentity(parsed.traex);
+      const helper = parsed.helper === undefined ? undefined : targetIdentity(parsed.helper);
+      if (!traex || (parsed.helper !== undefined && !helper)) return undefined;
+      return { objects: helper ? [traex, helper] : [traex], stamp: raw };
+    } catch {
+      return undefined;
+    }
+  };
   const readTargets = (): { objects: Set<string>; stamp: string } => {
     const objects = new Set<string>(), stamps: string[] = [];
+    let mainMissing = false, helperMissing = false;
     for (const name of ['traex', 'traex-code-mode-host']) {
+      const path = join(canonical, name);
       try {
-        const st = statSync(join(canonical, name), { bigint: true });
+        const st = statSync(path, { bigint: true });
+        // A private directory may still contain another UID's or a writable
+        // shared executable. PROC_UID_ONLY cannot prove that such a writer is
+        // gone, so validate both the entry and its canonical destination.
+        if (!isPrivateDarwinRuntimeFile(path)) throw new Error('unproven executable privacy');
         objects.add(`${BigInt.asUintN(32, st.dev)}:${st.ino}`);
         stamps.push(`${name}:${st.dev}:${st.ino}:${st.nlink}:${st.mode}:${st.uid}:${st.ctimeNs}`);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (name === 'traex') mainMissing = true;
+        else helperMissing = true;
         stamps.push(`${name}:missing`);
       }
+    }
+    const manifest = readManifestEvidence();
+    if (manifest) {
+      for (const object of manifest.objects) objects.add(object);
+      stamps.push(`manifest:${manifest.stamp}`);
+    } else {
+      stamps.push('manifest:unproven');
+    }
+    // A missing path otherwise erases the dev/inode needed to recognize a live
+    // external hardlink. Only a verified snapshot manifest can supply that
+    // historical identity or prove that the optional helper never existed.
+    if ((mainMissing || helperMissing) && !manifest) {
+      throw new Error('missing executable without persisted identity');
     }
     return { objects, stamp: stamps.join('|') };
   };
@@ -334,7 +380,7 @@ function findDarwinProcessesRunningUnder(dir: string): number[] | undefined {
     if (!images) return undefined;
     // Permission/ACL, directory replacement, symlink and file-object changes
     // during the scan invalidate its scope. Never release using stale proof.
-    if (!isPrivateDarwinRuntimeDirectory(ancestor) || directoryStamp(ancestor) !== directoryIdentity
+    if (!isPrivateDarwinRuntimeDirectory(canonical) || directoryStamp(canonical) !== directoryIdentity
       || canonicalPathAllowMissing(dir) !== canonical || readTargets().stamp !== targets.stamp) return undefined;
     const prefix = canonical.endsWith('/') ? canonical : `${canonical}/`;
     return images.filter(image => image.path.startsWith(prefix)

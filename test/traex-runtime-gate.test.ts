@@ -1277,8 +1277,15 @@ time.sleep(60)
     children.push(child);
     await new Promise(resolve => setTimeout(resolve, 25));
     rmSync(snapshot.dir, { recursive: true, force: true });
-    expect(findProcessesRunningUnder(snapshot.dir)).toContain(child.pid);
-    expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toEqual([]);
+    if (process.platform === 'darwin') {
+      // Without persisted privacy for the vanished directory, even a
+      // UID-complete inventory cannot authorize a definitive empty result.
+      expect(findProcessesRunningUnder(snapshot.dir)).toBeUndefined();
+      expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toBeUndefined();
+    } else {
+      expect(findProcessesRunningUnder(snapshot.dir)).toContain(child.pid);
+      expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toEqual([]);
+    }
     await exited(child);
   });
 });

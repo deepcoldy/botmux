@@ -17,6 +17,7 @@ import {
 import { findProcessesRunningUnder, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as processIdentity from '../src/utils/process-identity.js';
 import { isPrivateDarwinRuntimeDirectory } from '../src/utils/darwin-runtime-directory.js';
+import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
 import { resolveTraexRuntimeDomain } from '../src/services/traex-runtime-domain.js';
 import { acquireTraexRuntimeStart, occupantLiveness, readTraexRuntimeOccupants, releaseTraexRuntime } from '../src/services/traex-runtime-registry.js';
 import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
@@ -239,6 +240,148 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))('supported-plat
   });
 });
 
+describe('Darwin filesystem scope fail-closed behavior', () => {
+  function mockPrivateScope(filePrivate = true) {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory').mockReturnValue(true);
+    return vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeFile').mockReturnValue(filePrivate);
+  }
+
+  function writeManifest(root: string, traexDevIno: string, helperDevIno?: string): void {
+    writeFileSync(join(root, 'manifest.json'), JSON.stringify({
+      version: 1,
+      verified: true,
+      comboKey: 'fixture',
+      traex: { sha256: 'main', size: 0, devIno: traexDevIno },
+      ...(helperDevIno ? { helper: { sha256: 'helper', size: 0, devIno: helperDevIno } } : {}),
+    }));
+  }
+
+  it('does not authorize a vanished directory from its current parent', () => {
+    mockPrivateScope();
+    const missing = join(temp(), 'missing');
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(missing)).toBeUndefined();
+    expect(p.listUserPids).not.toHaveBeenCalled();
+  });
+
+  it('retains external hardlink evidence only while the main target identity exists', () => {
+    mockPrivateScope();
+    const root = temp(), outside = temp();
+    const main = join(root, 'traex'), helper = join(root, 'traex-code-mode-host');
+    const alias = join(outside, 'alias');
+    writeFileSync(main, 'fixture');
+    writeFileSync(helper, 'helper');
+    linkSync(main, alias);
+    const st = statSync(alias, { bigint: true });
+    const p = provider();
+    p.listUserPids = () => [process.pid, 101];
+    p.readProcessPath = () => alias;
+    p.readExecutableVnode = () => ({
+      path: alias, dev: String(BigInt.asUintN(32, st.dev)), ino: String(st.ino),
+    });
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toEqual([101]);
+
+    unlinkSync(main);
+    // The helper remains present, so this specifically covers loss of the main
+    // target rather than only the both-targets-missing case.
+    expect(findProcessesRunningUnder(root)).toBeUndefined();
+  });
+
+  it('keeps a deleted helper lease unknown without manifest, then uses its persisted identity', async () => {
+    mockPrivateScope();
+    const root = temp(), outside = temp();
+    const main = join(root, 'traex'), helper = join(root, 'traex-code-mode-host');
+    const alias = join(outside, 'helper-alias');
+    writeFileSync(main, 'fixture');
+    writeFileSync(helper, 'helper');
+    linkSync(helper, alias);
+    const mainStat = statSync(main, { bigint: true }), helperStat = statSync(alias, { bigint: true });
+    const p = provider();
+    p.listUserPids = () => [process.pid, 101];
+    p.readProcessPath = () => alias;
+    p.readExecutableVnode = () => ({
+      path: alias, dev: String(BigInt.asUintN(32, helperStat.dev)), ino: String(helperStat.ino),
+    });
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toEqual([101]);
+    unlinkSync(helper);
+    expect(findProcessesRunningUnder(root)).toBeUndefined();
+
+    const domain = resolveTraexRuntimeDomain(temp());
+    expect(domain.kind).toBe('ready');
+    if (domain.kind !== 'ready') return;
+    expect((await acquireTraexRuntimeStart(domain.domain, {
+      occupantId: 'deleted-helper', comboKey: 'a', snapshotDir: root,
+      cliPid: 2_147_480_000, workerPid: process.pid, daemonPid: process.ppid,
+    })).decision).toBe('start');
+    expect(await releaseTraexRuntime(domain.domain, 'deleted-helper', { requireCliGone: true })).toBe(false);
+    expect(readTraexRuntimeOccupants(domain.domain)).toHaveLength(1);
+
+    writeManifest(root, `${mainStat.dev}:${mainStat.ino}`, `${helperStat.dev}:${helperStat.ino}`);
+    expect(findProcessesRunningUnder(root)).toEqual([101]);
+    expect(await releaseTraexRuntime(domain.domain, 'deleted-helper', { requireCliGone: true })).toBe(false);
+
+    p.listUserPids = () => [process.pid];
+    expect(findProcessesRunningUnder(root)).toEqual([]);
+    expect(await releaseTraexRuntime(domain.domain, 'deleted-helper', { requireCliGone: true })).toBe(true);
+    expect(readTraexRuntimeOccupants(domain.domain)).toHaveLength(0);
+  });
+
+  it('does not let an unproven manifest erase the historical helper requirement', () => {
+    const filePrivacy = mockPrivateScope();
+    filePrivacy.mockImplementation(path => !String(path).endsWith('manifest.json'));
+    const root = temp(), main = join(root, 'traex');
+    writeFileSync(main, 'fixture');
+    const st = statSync(main, { bigint: true });
+    writeManifest(root, `${st.dev}:${st.ino}`);
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toBeUndefined();
+    expect(filePrivacy).toHaveBeenCalledWith(realpathSync(join(root, 'manifest.json')));
+    expect(p.listUserPids).not.toHaveBeenCalled();
+  });
+
+  it('accepts a missing helper when a verified manifest explicitly has none', () => {
+    mockPrivateScope();
+    const root = temp(), main = join(root, 'traex');
+    writeFileSync(main, 'fixture');
+    const st = statSync(main, { bigint: true });
+    writeManifest(root, `${st.dev}:${st.ino}`);
+    const p = provider();
+    p.listUserPids = () => [process.pid];
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toEqual([]);
+  });
+
+  it('rejects target files outside the same private scope before scanning processes', () => {
+    const filePrivacy = mockPrivateScope(false);
+    const root = temp(), main = join(root, 'traex');
+    writeFileSync(main, 'fixture');
+    writeFileSync(join(root, 'traex-code-mode-host'), 'helper');
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toBeUndefined();
+    expect(filePrivacy).toHaveBeenCalledWith(realpathSync(main));
+    expect(p.listUserPids).not.toHaveBeenCalled();
+  });
+
+  it('keeps a non-snapshot helper absence unknown without layout evidence', () => {
+    mockPrivateScope();
+    const root = temp();
+    writeFileSync(join(root, 'traex'), 'fixture');
+    const p = provider();
+    p.listUserPids = () => [process.pid];
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnder(root)).toBeUndefined();
+  });
+});
+
 describe.skipIf(!actualDarwin)('Darwin cleanup scope and real native processes', () => {
   it('refuses writable sharing without rewriting permissions', () => {
     const dir = temp();
@@ -362,7 +505,7 @@ describe.skipIf(!actualDarwin)('Darwin cleanup scope and real native processes',
     const linked = join(outside, 'linked-root');
     symlinkSync(root, linked);
     expect(findProcessesRunningUnder(linked)).toEqual(expect.arrayContaining([a.pid, b.pid]));
-    expect(findProcessesRunningUnder(join(root, 'missing'))).toEqual([]);
+    expect(findProcessesRunningUnder(join(root, 'missing'))).toBeUndefined();
     const domain = resolveTraexRuntimeDomain(root);
     expect(domain.kind).toBe('ready');
     if (domain.kind !== 'ready') return;
