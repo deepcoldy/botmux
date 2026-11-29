@@ -17053,6 +17053,7 @@ async function cmdSend(
               ...replyCardPresentation(getBot(appId).config, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
               showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
               canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
+              preserveStoredAskFooter: true,
             }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
               phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink }),
             sendOverflow: async (fullText, uuid) => {

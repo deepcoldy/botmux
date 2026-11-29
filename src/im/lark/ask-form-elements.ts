@@ -28,13 +28,16 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   const en = locale === 'en';
   const descriptionCap = extras.descriptionCap ?? Infinity;
   const total = ask.questions.length;
+  const approvalDisclaimer = ask.answererOpenId ? ''
+    : en ? 'Answering does not grant business approval.' : '作答不代表具备业务批准权。';
   if (result) {
     const detail = result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
       : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
         : undefined;
     const body = buildAskSettledBody(ask, result, { locale, prompt: safe, descriptionCap, valueCap, detail, density: extras.density });
     return { descriptionsTruncated: body.descriptionsTruncated, elements: [...body.elements, askFooter(result.kind === 'answered'
-      ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale))] };
+      ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale),
+    result.kind === 'answered' ? [] : [approvalDisclaimer])] };
   }
   const density = extras.density ?? 'rows';
   let descriptionsTruncated = false;
@@ -66,6 +69,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     askFooter(deadlineLine(ask, locale), [
       en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
         : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。',
+      approvalDisclaimer,
       descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
     ]),
   ] };

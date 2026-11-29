@@ -24,6 +24,9 @@ export interface TurnReplyCardPresentation {
   canStop: boolean;
   workingDir?: string;
   showLiveUsage?: boolean;
+  /** An unconnected `botmux send` process may retain the last host-rendered Ask
+   *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
+  preserveStoredAskFooter?: boolean;
 }
 
 /** Extract tools without mixing provider-supplied reasoning into tool output. */
@@ -173,12 +176,31 @@ function processPreview(entries: ProcessEntry[], byteLimit: number, notice: stri
   return { content: content ? `${content}\n\n${notice}` : notice, shownTools: tools.filter(entry => rendered.has(entry)).length };
 }
 
+/** Reuse only the previous Ask footer, never its authorization or answer state. */
+function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string): Array<Record<string, any>> {
+  try {
+    const previous = JSON.parse(lastCard).body?.elements;
+    if (!Array.isArray(previous)) return elements;
+    const stored = new Map(previous.filter(element => element?.tag === 'markdown' && typeof element.element_id === 'string')
+      .map(element => [element.element_id, element]));
+    return elements.map(element => {
+      const id = element.element_id;
+      return typeof id === 'string' && id.startsWith('botmux_turn_control_ask_') && stored.has(id)
+        ? stored.get(id) : element;
+    });
+  } catch {
+    return elements;
+  }
+}
+
 export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: TurnReplyCardPresentation): string {
   const en = presentation.locale === 'en';
   const terminal = replyCardIsTerminal(record);
+  const storedFooterFor = new Set<string>();
   const displayAsks = (record.asks ?? []).map(entry => {
     if (entry.result && !entry.runtimeInvalidated) return entry;
     const live = getAskSnapshot(entry.ask.askId);
+    if (presentation.preserveStoredAskFooter && !live) storedFooterFor.add(entry.ask.askId);
     const { ownerAnswererOpenId: _owner, ...stored } = entry.ask;
     // A record is display history, not an authorization source. Match the
     // broker's exact card/session binding before using its current state.
@@ -367,8 +389,10 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   if (pendingAsks.length) {
     // Built last so it gets what the rest of the card leaves of Feishu's element limit
     // (two spare for the purpose marker carrier). It sits right under the status line.
-    const askElements = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
+    const renderedAsk = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
       ASK_CARD_ELEMENT_LIMIT - 2 - countCardElements(card));
+    const askElements = storedFooterFor.has(pendingAsks[0].ask.askId) && record.lastCard
+      ? restoreStoredAskFooter(renderedAsk, record.lastCard) : renderedAsk;
     card.body.elements.splice(card.body.elements[0]?.element_id === 'botmux_turn_status' ? 1 : 0, 0, ...askElements);
     const config = card.config as Record<string, any>;
     card.config = { ...config, style: { ...config.style, color: { ...config.style?.color, ...ASK_CARD_COLORS } } } as unknown as typeof card.config;
