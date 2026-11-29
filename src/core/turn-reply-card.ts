@@ -20,6 +20,7 @@ import { isLarkContentAuditError } from '../im/lark/content-audit.js';
 import { sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
 import { logger } from '../utils/logger.js';
 import { getAskSnapshot, invalidateReplyCardAsks } from './ask-broker.js';
+import { readExplicitAskCardResult } from './explicit-ask-continuation.js';
 import { getSession } from '../services/session-store.js';
 import { MessageWithdrawnError, uploadFile, replyMessage, sendMessage } from '../im/lark/client.js';
 import { observeAcknowledgedGroupPublication, patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -620,6 +621,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
   await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
     beforeEffect,
     getLiveAsk: getAskSnapshot,
+    getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),
     send: async () => { throw new Error('Recovery may only update an existing reply card'); },
     // The persisted pendingPatch was vetted before this restart.
     patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,

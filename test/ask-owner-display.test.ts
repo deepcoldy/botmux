@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   _getPending, _resetForTest, getAskSnapshot, invalidateAll, registerHostAsk, releaseExplicitAskHandoff,
-  restorePersistedAsks, setAskPersistStore, setAskOwnerResolver, setCanTalkChecker, setCardDispatcher, submitCustomReply,
+  restorePersistedAsks, setAskPersistStore, setAskOwnerResolver, setCanTalkChecker, setCardDispatcher, submitCustomReply, explicitAskSnapshot,
 } from '../src/core/ask-broker.js';
 import { createAskOwnerResolver } from '../src/core/ask-owner-answer.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
+import { createExplicitAskContinuation, readExplicitAskCardResult } from '../src/core/explicit-ask-continuation.js';
 import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { deadlineLine } from '../src/im/lark/ask-card-look.js';
@@ -44,7 +45,7 @@ function wireBroker() {
     session: () => ({ ...key, ...route, ownerOpenId: 'ou_owner' }),
     botOwner: () => undefined, canOperate: () => admin, isPeerBot: () => false,
   }));
-  setCardDispatcher({ async send(ask) { card = ask; return { messageId: 'om_ask' }; } });
+  setCardDispatcher({ async send(ask) { card = ask; return { messageId: 'om_reply' }; } });
   setAskPersistStore(createAskPersistStore(join(dir, 'ask-store')));
 }
 
@@ -53,7 +54,9 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'ask-owner-display-'));
   store = new TurnReplyCardStore(dir); admin = true;
   wireBroker();
-  io = { render: record => buildTurnReplyCard(record, presentation), getLiveAsk: getAskSnapshot, beforeEffect: () => {}, isWithdrawn: () => false,
+  io = { render: record => buildTurnReplyCard(record, presentation), getLiveAsk: getAskSnapshot,
+    getDurableAskResult: (ask, id) => readExplicitAskCardResult(join(dir, 'receipts'), ask, id),
+    beforeEffect: () => {}, isWithdrawn: () => false,
     send: async body => { remote = body; return 'om_reply'; }, patch: async (_id, body) => { remote = body; } };
   await store.prepare(key, { mode: 'unified', chatId: route.chatId, rootId: route.rootMessageId });
   await store.update(key, { kind: 'start' }, io);
@@ -84,7 +87,77 @@ async function recoverWithCurrentOrphans(target: TurnReplyCardStore) {
   await target.update(key, { kind: 'recover', orphanAskIds }, io);
 }
 
+async function answerAndReleaseBeforeRecovery() {
+  const continuation = createExplicitAskContinuation({ dir: join(dir, 'receipts'), appId: key.larkAppId,
+    register: registerHostAsk, releaseHandoff: releaseExplicitAskHandoff, snapshot: explicitAskSnapshot,
+    canResume: () => true, dispatch: async () => true, onError: error => { throw error; } });
+  const answer = continuation.wait({ ...askInput, requestId: 'ask' });
+  expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'receipt owns the accepted answer' })).toBe('accepted');
+  await expect(answer).resolves.toMatchObject({ kind: 'answered', by: 'ou_collaborator' });
+  await expect(waiting).resolves.toMatchObject({ kind: 'answered' });
+  expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
+  _resetForTest(); wireBroker();
+  expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(0);
+}
+
 describe('owner presentation in persisted reply cards', () => {
+  it('recovers a receipted answer when the continuation released the handoff before the first recovery', async () => {
+    await answerAndReleaseBeforeRecovery();
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    expect(store.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'answered', by: 'ou_collaborator',
+      comment: 'receipt owns the accepted answer' });
+    expect(remote).toContain('receipt owns the accepted answer');
+    expect(store.read(key)?.asks?.[0]?.ask).not.toHaveProperty('ownerAnswererOpenId');
+    rmSync(join(dir, 'receipts'), { recursive: true });
+    _resetForTest(); wireBroker();
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    expect(store.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'answered', by: 'ou_collaborator' });
+    expect(remote).toContain('receipt owns the accepted answer');
+  });
+
+  it.each(['nonce', 'ask', 'app', 'session', 'chat', 'root', 'questions', 'message'] as const)
+  ('does not adopt an unrelated durable receipt: %s', async mismatch => {
+    await answerAndReleaseBeforeRecovery();
+    const other = { ...card };
+    if (mismatch === 'nonce') other.nonce = 'other';
+    if (mismatch === 'ask') other.askId = 'other';
+    if (mismatch === 'app') other.larkAppId = 'other';
+    if (mismatch === 'session') other.sessionId = 'other';
+    if (mismatch === 'chat') other.chatId = 'other';
+    if (mismatch === 'root') other.rootMessageId = 'other';
+    if (mismatch === 'questions') other.questions = [{ ...card.questions[0]!, prompt: 'Another question' }];
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), other, mismatch === 'message' ? 'other' : 'om_reply'))
+      .toBeUndefined();
+  });
+
+  it('reads a pre-nonce receipt only for its exact delivered message', async () => {
+    await answerAndReleaseBeforeRecovery();
+    const file = join(dir, 'receipts', readdirSync(join(dir, 'receipts'))[0]!);
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    delete receipt.card.nonce;
+    writeFileSync(file, JSON.stringify(receipt));
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), card, 'om_reply')).toMatchObject({ kind: 'answered' });
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), card, 'other')).toBeUndefined();
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), card)).toBeUndefined();
+  });
+
+  it('keeps a pending display retryable when its receipt cannot be read', async () => {
+    await answerAndReleaseBeforeRecovery();
+    const file = join(dir, 'receipts', readdirSync(join(dir, 'receipts'))[0]!);
+    writeFileSync(file, '{');
+    await expect(recoverWithCurrentOrphans(new TurnReplyCardStore(dir))).rejects.toThrow();
+    expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
+  });
+
+  it('recovers an intact matching receipt despite an unrelated corrupt file', async () => {
+    mkdirSync(join(dir, 'receipts'));
+    writeFileSync(join(dir, 'receipts', `${'0'.repeat(64)}.json`), '{');
+    await answerAndReleaseBeforeRecovery();
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    expect(store.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'answered', by: 'ou_collaborator' });
+    expect(remote).toContain('receipt owns the accepted answer');
+  });
+
   it('strips runtime owner hints on disk and on reading an older record without changing the live snapshot', () => {
     const file = join(store.directory, `${store.id(key)}.json`);
     const disk = JSON.parse(readFileSync(file, 'utf8'));
