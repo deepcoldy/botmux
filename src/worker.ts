@@ -645,6 +645,7 @@ import type {
 } from './types.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
+import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -28665,6 +28666,24 @@ async function handleTrustedCodexAppMarker(
   }
 
   if (kind === 'cot') {
+    if (lastInitConfig?.cliId === 'atomcode') {
+      const marker = normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
+      if (!marker) {
+        log(`${cliName()} dropped untrusted or malformed cot control marker`);
+        return true;
+      }
+      if (!currentBotmuxTurnId) return true;
+      if (marker.turnId !== undefined && marker.turnId !== currentBotmuxTurnId) return true;
+      if (marker.dispatchAttempt !== undefined && marker.dispatchAttempt !== currentBotmuxDispatchAttempt) return true;
+      // Drop late CoT frames after a turn already settled (e.g. preemption cancel grace)
+      // so a legacy CoT bubble cannot reopen with no second turn_terminal to close it.
+      if (typeof emittedTurnTerminals !== 'undefined' && typeof sessionId === 'string' && sessionId
+        && emittedTurnTerminals.statusOf(sessionId, currentBotmuxTurnId, currentBotmuxDispatchAttempt) !== undefined) {
+        return true;
+      }
+      observeCotEntries(marker.entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
+      return true;
+    }
     // Keep runtime gating in the pure normalizer: dsh-tui also has cliId 'dsh'.
     const entries = normalizeDshCotMarker(lastInitConfig?.cliId, lastInitConfig?.dshRuntime, payload);
     if (entries) {
@@ -29203,6 +29222,15 @@ async function handleTrustedCodexAppMarker(
         return false;
       }
       if (finalContent && !suppressDelivery && outcome.status !== 'cancelled') {
+      // Drain AtomCode's throttled CoT buffer before final_output so short turns still
+      // land completed tool results and reasoning on the reply card before it settles.
+      if (lastInitConfig?.cliId === 'atomcode'
+        && typeof flushThinkingUpdate === 'function'
+        && typeof thinkingTurn !== 'undefined'
+        && thinkingTurn?.turnId === turnId
+        && thinkingTurn.dispatchAttempt === dispatchAttempt) {
+        flushThinkingUpdate(true);
+      }
       send({
         type: 'final_output',
         content: deliverableContent,
