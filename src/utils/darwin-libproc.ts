@@ -91,8 +91,8 @@ export function parseDarwinProcessBsdInfo(pid: number, buf: Uint8Array): DarwinP
   const status = view.getUint32(4, true);
   const ppid = view.getUint32(16, true);
   const uid = view.getUint32(20, true);
-  const comm = decodeCString(buf, 48, 17);
-  const name = decodeCString(buf, 64, 33);
+  const comm = decodeCString(buf, 48, 16);
+  const name = decodeCString(buf, 64, 32);
   const startTvsec = view.getBigUint64(120, true);
   const startTvusec = view.getBigUint64(128, true);
   return { pid, ppid, uid, status, comm, name, startTvsec, startTvusec };
@@ -436,8 +436,8 @@ const readBsd = (pid) => {
     status: dv.getUint32(4, true),
     ppid: dv.getUint32(16, true),
     uid: dv.getUint32(20, true),
-    comm: cstr(bsdBuf, 48, 17),
-    name: cstr(bsdBuf, 64, 33),
+    comm: cstr(bsdBuf, 48, 16),
+    name: cstr(bsdBuf, 64, 32),
     startTvsec: dv.getBigUint64(120, true).toString(),
     startTvusec: dv.getBigUint64(128, true).toString(),
   };

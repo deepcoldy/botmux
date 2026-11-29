@@ -45,11 +45,11 @@ function setPlatformForTest(platform: NodeJS.Platform): void {
   });
 }
 
-function encodeCString(target: Uint8Array, offset: number, maxLen: number, text: string): void {
+function encodeFixedCString(target: Uint8Array, offset: number, fieldBytes: number, text: string): void {
   const bytes = new TextEncoder().encode(text);
-  const copyLen = Math.min(bytes.length, maxLen - 1);
+  const copyLen = Math.min(bytes.length, fieldBytes);
   target.set(bytes.subarray(0, copyLen), offset);
-  target[offset + copyLen] = 0;
+  if (copyLen < fieldBytes) target[offset + copyLen] = 0;
 }
 
 function buildBsdInfoBuffer(input: {
@@ -66,8 +66,8 @@ function buildBsdInfoBuffer(input: {
   view.setUint32(4, input.status ?? 2, true);
   view.setUint32(16, input.ppid, true);
   view.setUint32(20, input.uid ?? 501, true);
-  encodeCString(buf, 48, 17, input.comm);
-  encodeCString(buf, 64, 33, input.name ?? input.comm);
+  encodeFixedCString(buf, 48, 16, input.comm);
+  encodeFixedCString(buf, 64, 32, input.name ?? input.comm);
   view.setBigUint64(120, input.startTvsec, true);
   view.setBigUint64(128, input.startTvusec, true);
   return buf;
