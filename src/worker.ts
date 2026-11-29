@@ -147,6 +147,7 @@ import { pluginsHome } from './core/plugins/paths.js';
 import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmission, interpretAbortOutcome, classifyRestartTeardown, type RestartTeardownOutcome } from './adapters/backend/destroy-result.js';
 import { isRemoteBackendType, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
+import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
 import {
   decodeTerminalWriteFrameSource,
   terminalWriteFrame,
@@ -8015,6 +8016,56 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
  * busy (notably Codex /btw). Only the short keystroke sequence is serialized.
  * Commands received while /rename owns the TUI are deferred by the IPC handler
  * and come through this same function after the prompt returns. */
+const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
+
+function armLocalPassthroughTurn(
+  msg: Extract<DaemonToWorker, { type: 'raw_input' }>,
+  writeGeneration: number,
+  targetBackend: SessionBackend,
+): void {
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  if (writeGeneration !== currentGeneration) return;
+  if (typeof backend !== 'undefined' && backend !== targetBackend) return;
+  const isRemote = typeof effectiveBackendType === 'string' && isRemoteBackendType(effectiveBackendType);
+  const runnerFramed = typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true;
+  if (!isLocalPassthroughTurnEligible({
+    content: msg.content,
+    turnId: msg.turnId,
+    followUpContent: msg.followUpContent,
+    followUpTurnId: msg.followUpTurnId,
+    isRemoteBackend: isRemote,
+    runnerFramedInput: runnerFramed,
+  })) {
+    return;
+  }
+  const command = msg.content.trim().split(/\s+/)[0]!.toLowerCase();
+  localPassthroughTurnTracker.arm({
+    turnId: msg.turnId!,
+    cliSpawnGeneration: writeGeneration,
+    command,
+  });
+}
+
+function settlePendingLocalPassthroughTurns(): void {
+  if (typeof localPassthroughTurnTracker === 'undefined' || localPassthroughTurnTracker.peek().length === 0) return;
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  const hasActiveModelTurn = (typeof spawnArgvInitialPromptBusy === 'boolean' && spawnArgvInitialPromptBusy)
+    || (typeof hasStructuredLifecycleBlock === 'function' && hasStructuredLifecycleBlock())
+    || (typeof bridgeHeadTurnAwaitingTerminal === 'function' && bridgeHeadTurnAwaitingTerminal({ startedOnly: true }))
+    || (typeof codexBridgeQueue !== 'undefined'
+      && typeof codexBridgeQueue?.peek === 'function'
+      && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined));
+  const ready = localPassthroughTurnTracker.takeReadyToSettle({
+    cliSpawnGeneration: currentGeneration,
+    hasActiveModelTurn,
+    alreadySettled: (turnId, dispatchAttempt) =>
+      typeof turnTerminalEmitted === 'function' && turnTerminalEmitted(turnId, dispatchAttempt),
+  });
+  for (const entry of ready) {
+    emitTurnTerminal(entry.turnId, 'completed', undefined, entry.dispatchAttempt, 'nothing_to_send');
+  }
+}
+
 async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' }>, requeueAtHead = false): Promise<void> {
   if (sessionInputBlocksDeliveryNow()) {
     if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
@@ -8047,6 +8098,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     }
     let sent = false;
     let recoveryFailureReason: string | undefined;
+    const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
     try {
       await sendRawCommandLineWithRecoveryFence(targetBackend, msg.content, () => {
         // A passthrough (/compact, /model, ...) lands as a REAL mojo turn, so the
@@ -8189,6 +8241,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       onAccepted: () => {
         revokePromptReadiness();
         idleDetector?.reset({ inputCycle: true });
+        if (typeof armLocalPassthroughTurn === 'function') {
+          armLocalPassthroughTurn(msg, writeGeneration, targetBackend);
+        }
         log(`Passthrough slash command: ${msg.content}`);
       },
       // Non-adopt follows the normal busy queue. Adopt keeps the complete
@@ -31137,6 +31192,9 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   judgeClaudeBridgeTurn();
   bridgeQueue.cliQueueDrained();
   settleSessionRenameOnPrompt();
+  if (typeof settlePendingLocalPassthroughTurns === 'function') {
+    settlePendingLocalPassthroughTurns();
+  }
   const beforeSyncTurnId = currentBotmuxTurnId;
   const beforeSyncDispatchAttempt = currentBotmuxDispatchAttempt;
   const syncedFromDisk = syncQueuedTurnsFromMarkerDisk();
@@ -44707,6 +44765,7 @@ async function spawnCliBody(
     if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
     if (typeof disarmClaudeOpenTurnWatchdog === 'function') disarmClaudeOpenTurnWatchdog();
     if (typeof clearSubmittedClaudeTurnIf === 'function') clearSubmittedClaudeTurnIf(undefined);
+    if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
     bridgeQueue?.clearRecentUnobservedTurn?.();
     // Hybrid RPC mode: the `codex --remote` viewer just died — tear down the
     // paired app-server so it can't outlive the pane. A fresh spawn re-engages
@@ -45358,6 +45417,7 @@ function killCli(opts: {
   resetCodexModelMigrationState();
   disarmSwitchConfirm();
   disarmBtwCapture();
+  if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
   appRunnerControlDecoder.reset();
 }
 
@@ -49272,6 +49332,7 @@ function emitTurnTerminal(
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
+  if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);
   cancelSubmitFailureChainForTerminal(
     submitFailureChains,
     { turnId, dispatchAttempt },

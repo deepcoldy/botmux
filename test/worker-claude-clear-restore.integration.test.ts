@@ -45,7 +45,15 @@ describe.skipIf(!runnable)('Claude transcript rotation across a daemon restart',
     const first = h.startWorker();
     await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
     await backgroundTurn(h, first, 'R1 before the clear');
-    await passthrough(h, first, '/clear');
+    const clearTurnId = await passthrough(h, first, '/clear');
+    expect(first.messages.filter(m => m.type === 'turn_terminal' && m.turnId === clearTurnId)).toEqual([
+      expect.objectContaining({
+        type: 'turn_terminal',
+        turnId: clearTurnId,
+        status: 'completed',
+        outputDisposition: 'nothing_to_send',
+      }),
+    ]);
     await backgroundTurn(h, first, 'R2 after the clear');
     expect(readFileSync(h.transcript(h.clearSid), 'utf8')).toContain('R2 after the clear');
 
@@ -60,7 +68,8 @@ describe.skipIf(!runnable)('Claude transcript rotation across a daemon restart',
     const first = h.startWorker();
     await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
     await backgroundTurn(h, first, 'R1 before the compact');
-    await passthrough(h, first, '/compact');
+    const compactTurnId = await passthrough(h, first, '/compact');
+    expect(first.messages.filter(m => m.type === 'turn_terminal' && m.turnId === compactTurnId)).toEqual([]);
     expect(readFileSync(h.transcript(h.sessionId), 'utf8')).toContain('compact_boundary');
 
     const restored = await restart(h, first);
