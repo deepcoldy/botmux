@@ -183,6 +183,7 @@ import {
   readProcessStartIdentity,
   type SettledAbsorbedTurn,
 } from './core/session-marker.js';
+import { readAttestedProcessStartIdentity } from './utils/process-identity.js';
 import { hostAuthorityPaths } from './services/project-authority-paths.js';
 import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity, type CodexAppEngineIdentity } from './services/codex-app-engine-identity.js';
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
@@ -50473,7 +50474,7 @@ function publishLocalProcessAttestation(
     expectedCliProcStart?: string;
   } = {},
 ): boolean {
-  const cliProcStart = cliPid ? readProcessStartIdentity(cliPid) : undefined;
+  const cliProcStart = cliPid ? readAttestedProcessStartIdentity(cliPid) : undefined;
   // A caller that already proved a leaf must never have that proof replaced by
   // whatever process happens to occupy the numeric PID when publication runs.
   // This guard must stay ahead of DSH capture, identity freeze and retry
@@ -50507,7 +50508,7 @@ function publishLocalProcessAttestation(
       ? codexAppRunnerProcessIdentity.engineProcStart
       : dshIdentity && enginePid === dshIdentity.enginePid
         ? dshIdentity.engineProcStart
-        : enginePid ? readProcessStartIdentity(enginePid) : undefined;
+        : enginePid ? readAttestedProcessStartIdentity(enginePid) : undefined;
   // Actual running image of the TRAE leaf, read from the kernel. The initial
   // attestation names the bwrap/forge launcher, which is not traex and must not
   // be recorded; the leaf re-attestation (applyRealPid) fills this in.

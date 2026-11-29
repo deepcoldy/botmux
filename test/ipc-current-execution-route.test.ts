@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
@@ -31,9 +31,9 @@ function session(): any {
     reportedIdentityModel: { model: 'proven', sandboxEngaged: false, loopbackShared: true,
       workerPid: process.pid, workerGeneration: 7, reportedAt: 1 },
     localProcessAttestation: { backendType: 'pty', workerGeneration: 7,
-      cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
+      cliPid: process.pid, cliProcStart: readAttestedProcessStartIdentity(process.pid) },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'trigger-current', dispatchAttempt: 3,
-      preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
+      preexistingProcessIdentities: [`${process.pid}:${readAttestedProcessStartIdentity(process.pid)}`] } };
 }
 
 async function startProvenPlatformTurn() {

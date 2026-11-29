@@ -44,7 +44,7 @@ import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/anti
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
-import { readProcessStartIdentity } from '../../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../../src/services/antigravity-quota-state.js';
 import {
@@ -559,6 +559,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'inspectAntigravityConversationIdByPid') return inspectAntigravityConversationIdByPid;
     if (key === 'findAttestedAntigravityConversationId') return findAttestedAntigravityConversationId;
     if (key === 'readProcessStartIdentity') return readProcessStartIdentity;
+    if (key === 'readAttestedProcessStartIdentity') {
+      return (scope.readProcessStartIdentity as ((pid: number) => string | undefined) | undefined)
+        ?? readAttestedProcessStartIdentity;
+    }
     if (key === 'parseAbsorbedHostBinding') return parseAbsorbedHostBinding;
     if (key === 'parseSettledAbsorbedTurns') return parseSettledAbsorbedTurns;
     if (key === 'advanceAncestorSessionTurn') return advanceAncestorSessionTurn;

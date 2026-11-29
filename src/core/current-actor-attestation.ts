@@ -65,7 +65,8 @@ export function snapshotProcessIdentities(
   const identities: string[] = [];
   for (const pid of lineage) {
     const raw = readProcStart(pid, procRoot);
-    if (raw) identities.push(`${pid}:${raw}`);
+    if (!raw) return undefined;
+    identities.push(`${pid}:${raw}`);
   }
   return identities.length > 0 ? identities.sort() : undefined;
 }
@@ -279,10 +280,11 @@ function scanDarwinSocketPeer(
             }
             const holders = [...job.target.holdersByPid.values()];
             const [holder] = holders;
-            // Fail closed on multiple holders, unreadable birth identity, or a
-            // kernel-shared fileglob (`fg_count > 1`) whose extra reference is
-            // not accounted for by duplicate fds inside this same process.
-            if (holders.length !== 1 || !holder?.procStart || (holder.shared && holder.fdCount < 2)) {
+            // Fail closed on multiple holders, unreadable birth identity,
+            // duplicate fds, or any kernel-shared fileglob (`fg_count > 1`,
+            // `PROC_FP_SHARED`), since XNU hides exact `fg_count` and cross-UID
+            // holders return `EPERM`.
+            if (holders.length !== 1 || !holder?.procStart || holder.shared || holder.fdCount !== 1) {
               job.resolve({ ok: false, reason: 'peer_unresolved' });
               continue;
             }

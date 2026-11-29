@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
@@ -691,7 +691,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
   let unrelatedProcess: ChildProcess | undefined;
 
   function hostSession(): any {
-    const start = readProcessStartIdentity(process.pid);
+    const start = readAttestedProcessStartIdentity(process.pid);
     return {
       session: { sessionId: 'host-session', status: 'active', backendType: 'pty' },
       larkAppId: 'cli_test', chatId: 'oc_test', chatType: 'p2p',
@@ -775,7 +775,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
 
   it('authorizes an RPC client through the independently attested engine root', async () => {
     const enginePid = process.ppid;
-    const engineProcStart = readProcessStartIdentity(enginePid);
+    const engineProcStart = readAttestedProcessStartIdentity(enginePid);
     delete session.localProcessAttestation.cliPid;
     delete session.localProcessAttestation.cliProcStart;
     session.localProcessAttestation.enginePid = enginePid;
@@ -791,7 +791,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     unrelatedProcess = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
     const enginePid = unrelatedProcess.pid;
     expect(enginePid).toBeTypeOf('number');
-    const engineProcStart = readProcessStartIdentity(enginePid!);
+    const engineProcStart = readAttestedProcessStartIdentity(enginePid!);
     delete session.localProcessAttestation.cliPid;
     delete session.localProcessAttestation.cliProcStart;
     session.localProcessAttestation.enginePid = enginePid;

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,6 +14,8 @@ import {
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import {
   __setDarwinLibprocProviderForTest,
+  __setForceNodeBunBridgeForTest,
+  DARWIN_MAX_FD_BUFFER_BYTES,
   DARWIN_PROC_BSDINFO_SIZE,
   DARWIN_PROC_FDINFO_SIZE,
   DARWIN_PROC_FP_SHARED,
@@ -23,16 +25,22 @@ import {
   DARWIN_SZOMB,
   DARWIN_TCPS_ESTABLISHED,
   darwinReadProcessStartIdentity,
+  darwinRunPeerSocketScanPass,
+  formatDarwinProcessStartIdentity,
   parseDarwinProcArgs2,
   parseDarwinProcessBsdInfo,
   parseDarwinSocketFdInfo,
   parseDarwinSocketFdList,
+  readDarwinFdBufferWithCap,
   type DarwinLibprocProvider,
+  type DarwinPeerScanBatchTarget,
   type DarwinProcArgs,
   type DarwinProcessBsdInfo,
   type DarwinSocketFdEntry,
 } from '../src/utils/darwin-libproc.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
+import { spawnTsEval } from './helpers/ts-runner.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
 
@@ -108,9 +116,13 @@ function buildProcArgs2Buffer(input: {
   apple?: string[];
 }): Uint8Array {
   const enc = new TextEncoder();
+  const execBytes = enc.encode(input.execPath);
+  const execWithNul = execBytes.length + 1;
+  const alignedExecBytes = (execWithNul + 7) & ~7;
+  const paddingNulls = input.paddingNulls ?? (alignedExecBytes - execWithNul);
   const chunks: number[] = [0, 0, 0, 0];
-  chunks.push(...enc.encode(input.execPath), 0);
-  for (let i = 0; i < (input.paddingNulls ?? 3); i++) chunks.push(0);
+  chunks.push(...execBytes, 0);
+  for (let i = 0; i < paddingNulls; i++) chunks.push(0);
   for (const arg of input.argv) chunks.push(...enc.encode(arg), 0);
   for (const entry of input.env) chunks.push(...enc.encode(entry), 0);
   // NUL separator before XNU's internal apple[] vector.
@@ -126,28 +138,31 @@ interface SyntheticProc {
   exePath?: string;
   args?: DarwinProcArgs;
   sockets?: Map<number, DarwinSocketFdEntry>;
+  fdOverflow?: boolean;
 }
 
 function createSyntheticDarwinProvider(
   procs: Map<number, SyntheticProc>,
-  hooks: { onFormatStart?: (info: DarwinProcessBsdInfo) => string | undefined } = {},
+  hooks: {
+    onReadBsd?: (pid: number, base: DarwinProcessBsdInfo | undefined) => DarwinProcessBsdInfo | undefined;
+  } = {},
 ): DarwinLibprocProvider {
   return {
     listAllPids: () => [...procs.keys()],
-    readProcessBsdInfo: (pid) => procs.get(pid)?.bsd,
+    readProcessBsdInfo: (pid) => {
+      const base = procs.get(pid)?.bsd;
+      return hooks.onReadBsd ? hooks.onReadBsd(pid, base) : base;
+    },
     listProcessSocketFds: (pid) => {
       const entry = procs.get(pid);
-      if (!entry?.sockets) return entry ? [] : undefined;
+      if (!entry) return undefined;
+      if (entry.fdOverflow) return 'overflow';
+      if (!entry.sockets) return [];
       return [...entry.sockets.keys()];
     },
     readProcessSocketFdInfo: (pid, fd) => procs.get(pid)?.sockets?.get(fd),
     readProcessPath: (pid) => procs.get(pid)?.exePath,
     readProcessArgsAndEnv: (pid) => procs.get(pid)?.args,
-    formatProcessStart: (info) => (
-      hooks.onFormatStart
-        ? hooks.onFormatStart(info)
-        : `birth-${info.startTvsec}-${info.startTvusec}`
-    ),
   };
 }
 
@@ -163,6 +178,7 @@ function makeProc(
     argv?: string[];
     env?: Record<string, string>;
     sockets?: DarwinSocketFdEntry[];
+    fdOverflow?: boolean;
   } = {},
 ): SyntheticProc {
   const comm = options.comm ?? `proc-${pid}`;
@@ -185,11 +201,13 @@ function makeProc(
       env: options.env ?? {},
     },
     sockets: new Map((options.sockets ?? []).map(sock => [sock.fd, sock])),
+    fdOverflow: options.fdOverflow,
   };
 }
 
 afterEach(() => {
   __setDarwinLibprocProviderForTest(null);
+  __setForceNodeBunBridgeForTest(false);
   Object.defineProperty(process, 'platform', originalPlatformDescriptor);
 });
 
@@ -260,70 +278,220 @@ describe('darwin libproc XNU binary buffer parsers', () => {
     expect(parseDarwinSocketFdInfo(7, raw.subarray(0, DARWIN_SOCKET_FDINFO_SIZE - 1))).toBeUndefined();
   });
 
-  it('parses KERN_PROCARGS2 argv (including empty args) and stops env before XNU apple[] trailer', () => {
-    const raw = buildProcArgs2Buffer({
-      execPath: '/opt/homebrew/bin/botmux',
-      paddingNulls: 5,
-      argv: ['botmux', '', 'actor', '--json'],
-      env: [
-        'BOTMUX=1',
-        'BOTMUX_SESSION_ID=sess-darwin',
-        'COMPLEX_VAL=a=b=c',
-      ],
-      apple: [
-        'executable_path=/opt/homebrew/bin/botmux',
-        'security_config=0x0',
-      ],
-    });
-    expect(parseDarwinProcArgs2(raw)).toEqual({
-      execPath: '/opt/homebrew/bin/botmux',
-      argv: ['botmux', '', 'actor', '--json'],
-      env: {
-        BOTMUX: '1',
-        BOTMUX_SESSION_ID: 'sess-darwin',
-        COMPLEX_VAL: 'a=b=c',
+  it('parses KERN_PROCARGS2 argv (including empty argv[0] across all LP64 pointer alignments) and stops before apple[]', () => {
+    for (let len = 1; len <= 16; len++) {
+      const execPath = `/${'x'.repeat(len)}`;
+      const raw = buildProcArgs2Buffer({
+        execPath,
+        argv: ['', 'actor', '', '--json'],
+        env: [
+          'BOTMUX=1',
+          'BOTMUX_SESSION_ID=sess-darwin',
+          'COMPLEX_VAL=a=b=c',
+        ],
+        apple: [
+          `executable_path=${execPath}`,
+          'security_config=0x0',
+        ],
+      });
+      expect(parseDarwinProcArgs2(raw)).toEqual({
+        execPath,
+        argv: ['', 'actor', '', '--json'],
+        env: {
+          BOTMUX: '1',
+          BOTMUX_SESSION_ID: 'sess-darwin',
+          COMPLEX_VAL: 'a=b=c',
+        },
+      });
+    }
+  });
+
+  it('signals overflow instead of returning a truncated FD prefix when PROC_PIDLISTFDS fills maxBytes', () => {
+    const seenCaps: number[] = [];
+    const overflow = readDarwinFdBufferWithCap(
+      1_500,
+      (buf) => {
+        seenCaps.push(buf.byteLength);
+        return buf.byteLength;
       },
-    });
+      2_048,
+    );
+    expect(overflow).toEqual({ status: 'overflow' });
+    expect(seenCaps).toEqual([1_760, 2_048]);
+
+    // Exact 8 MiB boundary (`got === cap === DARWIN_MAX_FD_BUFFER_BYTES`) must fail closed.
+    const exactMax = readDarwinFdBufferWithCap(
+      DARWIN_MAX_FD_BUFFER_BYTES,
+      buf => buf.byteLength,
+      DARWIN_MAX_FD_BUFFER_BYTES,
+    );
+    expect(exactMax).toEqual({ status: 'overflow' });
   });
 });
 
 describe('darwin libproc daemon peer & lineage attestation', () => {
-  it('snapshots live session descendants while excluding zombies and caching microsecond birth tokens', () => {
+  it('snapshots live session descendants with microsecond BSD birth tokens and fails closed on any unreadable lineage PID', async () => {
     setPlatformForTest('darwin');
     const procs = new Map<number, SyntheticProc>([
+      [90, makeProc(90, 1, { tvsec: 900n, tvusec: 1n })],
       [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
       [101, makeProc(101, 100, { tvsec: 1001n, tvusec: 20n })],
       [102, makeProc(102, 101, { status: DARWIN_SZOMB, tvsec: 1002n, tvusec: 30n })],
       [200, makeProc(200, 1, { tvsec: 2000n, tvusec: 40n })],
     ]);
-    let formatCalls = 0;
+    let failStartReadFor101 = false;
+    let bsdReadsFor101 = 0;
     __setDarwinLibprocProviderForTest(createSyntheticDarwinProvider(procs, {
-      onFormatStart: (info) => {
-        formatCalls++;
-        return `lstart-${info.pid}-${info.startTvusec}`;
+      onReadBsd: (pid, base) => {
+        if (pid === 101 && failStartReadFor101) {
+          bsdReadsFor101++;
+          // First read is `darwinListLiveProcessParents` (sees 101 alive); second read
+          // is `readProcStart(101)` inside `snapshotProcessIdentities` (fails).
+          if (bsdReadsFor101 >= 2) return undefined;
+        }
+        return base;
       },
     }));
 
     expect(snapshotProcessIdentities(100)).toEqual([
-      '100:lstart-100-10',
-      '101:lstart-101-20',
+      '100:1000.000010',
+      '101:1001.000020',
     ]);
-    expect(formatCalls).toBe(2);
 
-    // Second lookup hits the (pid, tvsec, tvusec) cache without spawning ps again.
-    expect(darwinReadProcessStartIdentity(101)).toBe('lstart-101-20');
-    expect(formatCalls).toBe(2);
-
-    // Same-second PID reuse with a different microsecond birth bypasses the stale cache entry.
+    // Same-second PID reuse with a different microsecond tuple produces a distinct token.
     procs.set(101, makeProc(101, 100, { tvsec: 1001n, tvusec: 999n }));
-    expect(darwinReadProcessStartIdentity(101)).toBe('lstart-101-999');
-    expect(formatCalls).toBe(3);
+    expect(darwinReadProcessStartIdentity(101)).toBe('1001.000999');
+
+    // If any lineage descendant's birth cannot be read during snapshot, the entire
+    // snapshot must return `undefined` rather than silently omitting the pre-existing ancestor.
+    failStartReadFor101 = true;
+    bsdReadsFor101 = 0;
+    const brokenSnapshot = snapshotProcessIdentities(100);
+    expect(brokenSnapshot).toBeUndefined();
+
+    // Even after 101 spawns a new tool 104 and becomes readable again, an incomplete
+    // snapshot never authorizes attestation.
+    failStartReadFor101 = false;
+    procs.set(104, makeProc(104, 101, { tvsec: 1005n, tvusec: 50n }));
+    const ds: any = {
+      session: { sessionId: 's-partial-snap', status: 'active' },
+      worker: { pid: 90, killed: false },
+      chatId: 'oc_darwin',
+      larkAppId: 'cli_darwin',
+      workerGeneration: 1,
+      localProcessAttestation: {
+        backendType: 'pty',
+        credentialIsolated: false,
+        cliPid: 100,
+        cliProcStart: darwinReadProcessStartIdentity(100),
+        workerGeneration: 1,
+      },
+      managedTurnOrigin: {
+        capability: 'aa'.repeat(32),
+        turnId: 'om_turn',
+        callerOpenId: 'ou_actor',
+        preexistingProcessIdentities: brokenSnapshot,
+      },
+      initConfig: { apiOnly: false },
+    };
+    await expect(resolveDaemonCurrentActor({
+      sessionId: 's-partial-snap',
+      peer: { pid: 104, procStart: darwinReadProcessStartIdentity(104)! },
+      findSession: () => ds,
+      resolveIdentity: async () => ({ openId: 'ou_actor', type: 'user', email: 'u@example.com' }),
+    })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
   });
 
-  it('resolves unique loopback TCP peer, accepts intra-process dup(), and rejects shared/ambiguous sockets', async () => {
+  it('rejects same-second CLI root or peer PID replacement across worker publication and daemon attestation', async () => {
     setPlatformForTest('darwin');
     const procs = new Map<number, SyntheticProc>([
-      // Single process holding client port 51001 -> 7956.
+      [90, makeProc(90, 1, { tvsec: 1_764_380_000n, tvusec: 100n })],
+      [100, makeProc(100, 1, { tvsec: 1_764_380_010n, tvusec: 111_111n })],
+    ]);
+    __setDarwinLibprocProviderForTest(createSyntheticDarwinProvider(procs));
+
+    // Capture initial attestation through the real worker `publishLocalProcessAttestation`.
+    const sentMessages: any[] = [];
+    const workerScope: Record<string, any> = {
+      codexRpcEngine: undefined,
+      codexAppEngineIdentity: undefined,
+      codexAppRunnerProcessIdentity: undefined,
+      dshProcessAttestation: undefined,
+      lastInitConfig: { cliId: 'claude-code' },
+      cliSpawnGeneration: 1,
+      effectiveBackendType: 'pty',
+      currentCliCredentialIsolated: false,
+      currentBotmuxTurnId: undefined,
+      send: (msg: any) => { sentMessages.push(msg); },
+    };
+    const publish = loadWorkerFunction<(pid: number) => boolean>('publishLocalProcessAttestation', workerScope);
+    expect(publish(100)).toBe(true);
+    expect(sentMessages[0]).toMatchObject({
+      type: 'local_process_attestation',
+      cliPid: 100,
+      cliProcStart: '1764380010.111111',
+    });
+
+    const preexisting = snapshotProcessIdentities(100)!;
+    procs.set(104, makeProc(104, 100, { tvsec: 1_764_380_011n, tvusec: 222_222n }));
+    const initialPeer = { pid: 104, procStart: readAttestedProcessStartIdentity(104)! };
+
+    const ds: any = {
+      session: { sessionId: 's-usec', status: 'active' },
+      worker: { pid: 90, killed: false },
+      chatId: 'oc_usec',
+      larkAppId: 'cli_usec',
+      workerGeneration: 1,
+      localProcessAttestation: {
+        ...sentMessages[0],
+        workerGeneration: 1,
+      },
+      managedTurnOrigin: {
+        capability: 'bb'.repeat(32),
+        turnId: 'om_usec_turn',
+        callerOpenId: 'ou_usec_actor',
+        preexistingProcessIdentities: preexisting,
+      },
+      initConfig: { apiOnly: false },
+    };
+    const resolveIdentity = vi.fn(async () => ({
+      openId: 'ou_usec_actor',
+      type: 'user' as const,
+      email: 'usec@example.com',
+    }));
+
+    await expect(resolveDaemonCurrentActor({
+      sessionId: 's-usec',
+      peer: initialPeer,
+      findSession: () => ds,
+      resolveIdentity,
+    })).resolves.toMatchObject({ ok: true });
+
+    // Replace CLI root PID 100 within the SAME `startTvsec` (only `startTvusec` changes):
+    // daemon re-verification against worker's frozen `cliProcStart` must reject.
+    procs.set(100, makeProc(100, 1, { tvsec: 1_764_380_010n, tvusec: 999_999n }));
+    await expect(resolveDaemonCurrentActor({
+      sessionId: 's-usec',
+      peer: initialPeer,
+      findSession: () => ds,
+      resolveIdentity,
+    })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
+
+    // Restore root 100, then replace peer PID 104 within the SAME `startTvsec`: must also reject.
+    procs.set(100, makeProc(100, 1, { tvsec: 1_764_380_010n, tvusec: 111_111n }));
+    procs.set(104, makeProc(104, 100, { tvsec: 1_764_380_011n, tvusec: 888_888n }));
+    await expect(resolveDaemonCurrentActor({
+      sessionId: 's-usec',
+      peer: initialPeer,
+      findSession: () => ds,
+      resolveIdentity,
+    })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
+  });
+
+  it('resolves unique non-shared loopback TCP peer and rejects all shared fileglobs (including intra-process dup + invisible cross-UID holder)', async () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      // Unique non-shared socket (`fg_count === 1`, `PROC_FP_SHARED === 0`) on 51001 -> 7956.
       [301, makeProc(301, 100, {
         sockets: [{
           fd: 4,
@@ -337,7 +505,8 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
           tcpState: DARWIN_TCPS_ESTABLISHED,
         }],
       })],
-      // Single process holding dup()ed fds (fd 5 & fd 6) to the same PCB on 51002 -> 7956.
+      // PID 302 holds two dup()ed fds (fd 5 & fd 6) to 0xabc2n while cross-UID PID 666
+      // also holds 0xabc2n (`fg_count === 3`) and fails `PROC_PIDLISTFDS` with EPERM (`sockets: undefined`).
       [302, makeProc(302, 100, {
         sockets: [
           {
@@ -350,14 +519,15 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
           },
         ],
       })],
-      // Cross-UID / SCM_RIGHTS shared fileglob: PROC_FP_SHARED set, but only 1 fd in this PID.
+      [666, { bsd: makeProc(666, 1).bsd }],
+      // Single visible fd with `PROC_FP_SHARED` set.
       [303, makeProc(303, 100, {
         sockets: [{
           fd: 7, shared: true, inode: 3n, pcb: 0xabc3n, family: 2,
           kind: DARWIN_SOCKINFO_TCP, localPort: 51_003, remotePort: 7_956, tcpState: DARWIN_TCPS_ESTABLISHED,
         }],
       })],
-      // Inherited fd held by two processes (304 and 305) simultaneously.
+      // Inherited fd held by two visible processes (304 and 305) simultaneously.
       [304, makeProc(304, 100, {
         sockets: [{
           fd: 8, shared: true, inode: 4n, pcb: 0xabc4n, family: 2,
@@ -379,17 +549,14 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
       localPort: 7_956,
     })).resolves.toEqual({
       ok: true,
-      peer: { pid: 301, procStart: 'birth-1700000301-123456' },
+      peer: { pid: 301, procStart: formatDarwinProcessStartIdentity(procs.get(301)!.bsd) },
     });
 
     await expect(resolveLoopbackPeerProcesses({
       remoteAddress: '127.0.0.1',
       remotePort: 51_002,
       localPort: 7_956,
-    })).resolves.toEqual({
-      ok: true,
-      peer: { pid: 302, procStart: 'birth-1700000302-123456' },
-    });
+    })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
 
     await expect(resolveLoopbackPeerProcesses({
       remoteAddress: '127.0.0.1',
@@ -400,6 +567,69 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
     await expect(resolveLoopbackPeerProcesses({
       remoteAddress: '127.0.0.1',
       remotePort: 51_004,
+      localPort: 7_956,
+    })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
+  });
+
+  it('enforces total budgetMs across birth-identity lookup and fails closed when any PID hits the FD buffer cap', async () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [301, makeProc(301, 100, {
+        sockets: [{
+          fd: 4,
+          shared: false,
+          inode: 1n,
+          pcb: 0xabc1n,
+          family: 2,
+          kind: DARWIN_SOCKINFO_TCP,
+          localPort: 52_001,
+          remotePort: 7_956,
+          tcpState: DARWIN_TCPS_ESTABLISHED,
+        }],
+      })],
+    ]);
+
+    let nowMs = 1_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      __setDarwinLibprocProviderForTest(createSyntheticDarwinProvider(procs, {
+        onReadBsd: (_pid, base) => {
+          // Simulate a 60ms delay during holder birth-identity resolution under budgetMs: 5.
+          nowMs += 60;
+          return base;
+        },
+      }));
+
+      const target: DarwinPeerScanBatchTarget = {
+        clientPort: 52_001,
+        serverPort: 7_956,
+        pcbs: new Set(),
+        holdersByPid: new Map(),
+      };
+      const outcome = await darwinRunPeerSocketScanPass([target], {
+        sliceMs: 2,
+        budgetMs: 5,
+        yieldToEventLoop: async () => {},
+      });
+      expect(outcome).toBe('budget_exceeded');
+
+      await expect(resolveLoopbackPeerProcesses({
+        remoteAddress: '127.0.0.1',
+        remotePort: 52_001,
+        localPort: 7_956,
+        scanTuning: { sliceMs: 2, budgetMs: 5 },
+      })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+
+    // If another PID hits the 8 MiB FD buffer cap, the scan must fail closed (`scan_failed`)
+    // rather than skipping that PID and falsely treating 301 as the unique holder.
+    procs.set(399, makeProc(399, 100, { fdOverflow: true }));
+    __setDarwinLibprocProviderForTest(createSyntheticDarwinProvider(procs));
+    await expect(resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1',
+      remotePort: 52_001,
       localPort: 7_956,
     })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
   });
@@ -531,6 +761,7 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
   let server: Server | null = null;
 
   afterEach(async () => {
+    __setForceNodeBunBridgeForTest(false);
     for (const child of children.splice(0)) {
       try { child.kill('SIGKILL'); } catch { /* exited */ }
     }
@@ -541,10 +772,17 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
     }
   });
 
-  it('maps a live loopback TCP client socket to its real child PID and attests turn lineage end-to-end', async () => {
+  it.each([
+    ['default runtime provider', false],
+    ['Node->Bun subprocess bridge', true],
+  ])('maps a live loopback TCP client socket to its real child PID and attests turn lineage end-to-end (%s)', async (_label, forceBridge) => {
+    __setForceNodeBunBridgeForTest(forceBridge);
+
+    const selfStart = readAttestedProcessStartIdentity(process.pid);
+    expect(selfStart).toMatch(/^\d+\.\d{6,}$/);
     const preexisting = snapshotProcessIdentities(process.pid);
     expect(preexisting).toBeDefined();
-    expect(preexisting).toContain(`${process.pid}:${readProcessStartIdentity(process.pid)}`);
+    expect(preexisting).toContain(`${process.pid}:${selfStart}`);
 
     let acceptedSocket: { remoteAddress?: string; remotePort?: number; localPort?: number } | undefined;
     let notifyAccepted!: () => void;
@@ -561,18 +799,14 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
     const listenPort = (server.address() as { port: number }).port;
 
-    const child = spawn(
-      process.execPath,
-      [
-        '-e',
-        `
-          const net = require('node:net');
-          const sock = net.connect(${listenPort}, '127.0.0.1', () => {
-            process.stdout.write('connected\\n');
-          });
-          setInterval(() => {}, 1000);
-        `,
-      ],
+    const child = spawnTsEval(
+      `
+        import net from 'node:net';
+        const sock = net.connect(${listenPort}, '127.0.0.1', () => {
+          process.stdout.write('connected\\n');
+        });
+        setInterval(() => { void sock; }, 1000);
+      `,
       {
         stdio: ['ignore', 'pipe', 'ignore'],
         env: {
@@ -589,6 +823,15 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
     await accepted;
     expect(acceptedSocket?.remotePort).toBeGreaterThan(0);
 
+    if (forceBridge) {
+      await expect(resolveLoopbackPeerProcesses({
+        remoteAddress: acceptedSocket!.remoteAddress,
+        remotePort: acceptedSocket!.remotePort,
+        localPort: acceptedSocket!.localPort,
+        scanTuning: { sliceMs: 1, budgetMs: 1 },
+      })).resolves.toEqual({ ok: false, reason: 'peer_unresolved' });
+    }
+
     const peerResult = await resolveLoopbackPeerProcesses({
       remoteAddress: acceptedSocket!.remoteAddress,
       remotePort: acceptedSocket!.remotePort,
@@ -598,7 +841,7 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
       ok: true,
       peer: {
         pid: child.pid!,
-        procStart: readProcessStartIdentity(child.pid!)!,
+        procStart: readAttestedProcessStartIdentity(child.pid!)!,
       },
     });
     if (!peerResult.ok) return;
@@ -619,7 +862,7 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
         backendType: 'pty',
         credentialIsolated: false,
         cliPid: process.pid,
-        cliProcStart: readProcessStartIdentity(process.pid),
+        cliProcStart: selfStart,
         workerGeneration: 1,
       },
       managedTurnOrigin: {
