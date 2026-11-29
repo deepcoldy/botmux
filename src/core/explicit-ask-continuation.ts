@@ -6,6 +6,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { askKeyFor } from './ask-persist-store.js';
 import {
   nativeGatewayExecutionEndedResult,
+  isAskResult,
   type AskResult,
   type CreateAskInput,
   type PendingAsk,
@@ -96,6 +97,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
     if (receipt.card.nonce !== undefined ? receipt.card.nonce !== ask.nonce
       : !messageId || receipt.card.cardMessageId !== messageId) continue;
     if (messageId && receipt.card.cardMessageId && receipt.card.cardMessageId !== messageId) continue;
+    if (!isAskResult(receipt.result, ask.questions.length)) throw new Error('Invalid explicit Ask result');
     return receipt.result;
   }
   // Unrelated corrupt files must not hide an intact exact match. If no match

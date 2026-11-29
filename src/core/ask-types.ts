@@ -148,6 +148,41 @@ export type AskResult =
       timedOut: false;
     };
 
+const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
+]);
+function askNullableStringArray(value: unknown, questionCount?: number): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
+    && (questionCount === undefined || value.length === questionCount));
+}
+
+/** Validate persisted/displayed terminal results before treating them as authoritative. */
+export function isAskResult(value: unknown, questionCount?: number): value is AskResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  if (result.kind === 'answered') {
+    return Array.isArray(result.answers)
+      && result.answers.every(answers => Array.isArray(answers) && answers.every(key => typeof key === 'string'))
+      && (questionCount === undefined || result.answers.length === questionCount)
+      && askNullableStringArray(result.inputs, questionCount)
+      && askNullableStringArray(result.customAnswers, questionCount)
+      && askNullableStringArray(result.notes, questionCount)
+      && typeof result.by === 'string' && (typeof result.comment === 'string' || result.comment === null)
+      && result.timedOut === false
+      && (result.locale === undefined || result.locale === 'zh' || result.locale === 'en');
+  }
+  if (result.kind === 'timedOut') {
+    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true;
+  }
+  if (result.kind === 'invalidated') {
+    return typeof result.reason === 'string'
+      && result.selected === null && result.by === null && result.comment === null && result.timedOut === false
+      && (result.failureCode === undefined || ASK_FAILURE_CODES.has(result.failureCode as string))
+      && (result.cliOutcome === undefined || isCliPermissionOutcome(result.cliOutcome));
+  }
+  return false;
+}
+
 /** JSON envelope emitted by `botmux ask buttons --json`.
  *
  *  v0.1.8 新增 `answers: string[][] | null`（多问多选完整答案），
