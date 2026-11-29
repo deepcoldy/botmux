@@ -161,20 +161,19 @@ describe('custom command independent adversarial sequences', () => {
   });
 
   it('a published real intent plus a torn result retains the dispatch fence through deletion and a fresh request', async () => {
-    vi.useFakeTimers();
     const s = await fixture();
     s.setGlobal('machine');
-    s.onRun(async () => { await delay(50); s.failResult(); });
-    const pending = s.execute('half-written');
-    await vi.advanceTimersByTimeAsync(50);
-    expect(await pending).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '', effectiveIdentity: { kind: 'machine' } });
+    // Engine-neutral ordering: fail the result fsync as soon as the run starts,
+    // before its promise can resolve and the result audit appends.
+    s.onRun(() => { s.failResult(); });
+    const first = await s.execute('half-written');
+    expect(first).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '', effectiveIdentity: { kind: 'machine' } });
     const files = s.auditFiles();
     expect(files.filter(file => file.name.endsWith('.json')).map(file => file.record.phase)).toEqual(['intent']);
     expect(files.some(file => file.name.endsWith('.pending') && file.record.phase === 'result')).toBe(true);
     s.recoverAudit();
     s.onRun(undefined);
     unlinkSync(s.policyFile);
-    await vi.advanceTimersByTimeAsync(1000);
     expect(await s.execute('half-written')).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '', effectiveIdentity: { kind: 'machine' } });
     expect(s.runs).toHaveLength(1);
     // Recovery permits genuinely new work, while the old request stays fenced.
@@ -184,23 +183,30 @@ describe('custom command independent adversarial sequences', () => {
 
   it('timeout, periodic deny/re-enable and two queued requests retain ownership until an uncooperative child settles', async () => {
     vi.useFakeTimers();
-    const s = await fixture(), entered = gate();
+    const s = await fixture(), entered = gate(), childGate = gate();
     s.setGlobal('machine');
     let runCount = 0;
-    s.onRun(async () => { if (++runCount === 1) { entered.release(); await delay(300); } });
+    // The uncooperative child ignores its abort signal and settles only when the
+    // gate opens; fake time drives the operation timeout and Date.now stamps.
+    s.onRun(async () => { if (++runCount === 1) { entered.release(); await childGate.promise; } });
     const first = s.execute('long-child', 50);
     await entered.promise;
     const queued = s.execute('queued-before-edit');
-    let ticks = 0;
-    const interval = setInterval(() => { if (++ticks === 1) s.setGlobal('deny'); else { s.setGlobal('machine'); clearInterval(interval); } }, 100);
     await vi.advanceTimersByTimeAsync(50);
     expect(await first).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '' });
     expect(s.runs[0]!.signal.aborted).toBe(true);
-    await vi.advanceTimersByTimeAsync(170);
+    // Explicit policy flips replace the interval; the frozen queued authority
+    // rejects even though the restored content is identical (ABA guard).
+    s.setGlobal('deny');
+    await vi.advanceTimersByTimeAsync(100);
+    s.setGlobal('machine');
+    await vi.advanceTimersByTimeAsync(100);
     const afterRestore = s.execute('queued-after-edit');
-    await vi.advanceTimersByTimeAsync(79);
+    await vi.advanceTimersByTimeAsync(50);
+    // The write slot stays owned by the aborted first child until its run settles;
+    // nothing else can have dispatched in the meantime.
     expect(s.runs).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
+    childGate.release();
     expect(await queued).toMatchObject({ outcome: 'rejected', errorCode: 'policy_changed' });
     expect(await afterRestore).toMatchObject({ outcome: 'completed', effectiveIdentity: { kind: 'machine' } });
     expect(s.runs.map(run => run.at)).toEqual([0, 300]);

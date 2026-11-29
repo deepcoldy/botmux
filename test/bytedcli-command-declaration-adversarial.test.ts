@@ -138,17 +138,16 @@ describe('manual command classification independent adversarial sequences', () =
   });
 
   it('a partial persistent write result remains unknown after its declaration becomes read', async () => {
-    vi.useFakeTimers();
     const s = await fixture(); s.setGlobal('write');
-    s.onRun(async () => { await delay(50); s.failResult(); });
-    const pending = s.execute('torn-classification');
-    await vi.advanceTimersByTimeAsync(50);
-    expect(await pending).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '' });
+    // Engine-neutral ordering: fail the result fsync as soon as the run starts,
+    // before its promise can resolve and the result audit appends.
+    s.onRun(() => { s.failResult(); });
+    const first = await s.execute('torn-classification');
+    expect(first).toMatchObject({ outcome: 'write_outcome_unknown', stdoutBase64: '' });
     const files = s.auditFiles();
     expect(files.filter(f => f.name.endsWith('.json')).map(f => f.record.phase)).toEqual(['intent']);
     expect(files.some(f => f.name.endsWith('.pending') && f.record.phase === 'result')).toBe(true);
     s.recoverAudit(); s.onRun(undefined); s.setGlobal('read');
-    await vi.advanceTimersByTimeAsync(100);
     expect(await s.execute('torn-classification')).toMatchObject({ outcome: 'write_outcome_unknown', operationEffect: 'write', stdoutBase64: '',
       commandDeclarations: [expect.objectContaining({ effect: 'write' })] });
     expect(s.runs).toHaveLength(1);
@@ -156,13 +155,16 @@ describe('manual command classification independent adversarial sequences', () =
 
   it('periodic read-to-write classification changes cannot overlap two dispatches with the same ID', async () => {
     vi.useFakeTimers();
-    const s = await fixture(), entered = gate(); s.setBot('read');
-    s.onRun(async () => { if (s.runs.length === 1) { entered.release(); await delay(300); } });
+    const s = await fixture(), entered = gate(), childGate = gate(); s.setBot('read');
+    // The uncooperative child settles only when the gate opens; fake time keeps
+    // the Date.now stamps deterministic without chaining timer promises.
+    s.onRun(async () => { if (s.runs.length === 1) { entered.release(); await childGate.promise; } });
     const pending = s.execute('overlapping-classification'); await entered.promise;
-    const tick = setInterval(() => { s.setBot('write'); clearInterval(tick); }, 100);
     await vi.advanceTimersByTimeAsync(100);
+    s.setBot('write');
     const repeated = await s.execute('overlapping-classification');
     await vi.advanceTimersByTimeAsync(200);
+    childGate.release();
     await pending;
     expect(s.runs.map(r => r.at)).toEqual([0]);
     expect(repeated).toMatchObject({ errorCode: 'policy_changed', stdoutBase64: '' });
