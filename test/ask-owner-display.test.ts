@@ -177,6 +177,17 @@ describe('owner presentation in persisted reply cards', () => {
     expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
   });
 
+  it.each([null, false, 0, ''])('rejects a falsy malformed result without orphaning: %j', async value => {
+    await answerAndReleaseBeforeRecovery();
+    const file = join(dir, 'receipts', readdirSync(join(dir, 'receipts'))[0]!);
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    receipt.result = value;
+    writeFileSync(file, JSON.stringify(receipt));
+    expect(() => readExplicitAskCardResult(join(dir, 'receipts'), card, 'om_reply')).toThrow();
+    await expect(recoverWithCurrentOrphans(new TurnReplyCardStore(dir))).rejects.toThrow();
+    expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
+  });
+
   it('recovers an intact matching receipt despite an unrelated corrupt file', async () => {
     mkdirSync(join(dir, 'receipts'));
     writeFileSync(join(dir, 'receipts', `${'0'.repeat(64)}.json`), '{');
@@ -242,6 +253,29 @@ describe('owner presentation in persisted reply cards', () => {
     const fallback = buildTurnReplyCard(record, presentation);
     const { ownerAnswererOpenId: _owner, ...withoutOwner } = card;
     expect(hasFooter(fallback, withoutOwner)).toBe(true);
+  });
+
+  it('does not reuse the previous Ask footer when a short process advances to another question', async () => {
+    const first = card;
+    expect(submitCustomReply({ askId: first.askId, by: 'ou_collaborator', text: 'first answered' })).toBe('accepted');
+    const firstResult = await waiting;
+    void registerHostAsk({ ...askInput, requestId: 'next', answererOpenId: 'ou_other_admin' });
+    await vi.advanceTimersByTimeAsync(0);
+    const second = card;
+    expect(second.askId).not.toBe(first.askId);
+    const record = store.read(key)!;
+    record.asks![0]!.result = firstResult;
+    record.asks![0]!.ask.settled = true;
+    record.asks!.push({ ask: second });
+    record.activity?.push({ kind: 'ask', id: second.askId });
+    _resetForTest();
+    const { ownerAnswererOpenId: _owner, ...secondWithoutOwner } = second;
+    const expected = deadlineLine(secondWithoutOwner, 'zh');
+    const normal = buildTurnReplyCard(record, presentation);
+    expect(markdown(JSON.parse(normal)).some(content => content.startsWith(expected))).toBe(true);
+    const shortProcess = buildTurnReplyCard(record, { ...presentation, preserveStoredAskFooter: true });
+    expect(markdown(JSON.parse(shortProcess)).some(content => content.startsWith(expected))).toBe(true);
+    expect(hasFooter(shortProcess, first)).toBe(false);
   });
 
   it('preserves the last host-rendered owner footer for an unconnected short-process publisher', () => {

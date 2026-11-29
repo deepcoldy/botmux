@@ -93,7 +93,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
       continue;
     }
-    if (receipt.version !== 1 || !receipt.result || receipt.card?.askId !== ask.askId || !receipt.input
+    if (receipt.version !== 1 || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
       || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
       || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
       || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
