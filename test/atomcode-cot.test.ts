@@ -340,6 +340,21 @@ describe('AtomcodeCotCollector', () => {
       { kind: 'tool_call', id: 'tc_empty', name: 'bash', args: '' },
     ]);
 
+    // Whitespace-only messages do not defer live thoughts, but meaningful whitespace
+    // still joins an existing same-message text segment.
+    const whitespace = new AtomcodeCotCollector();
+    expect(whitespace.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm0', content: { type: 'text', text: ' \n\t' } })).toEqual([]);
+    expect(whitespace.observe({ sessionUpdate: 'agent_thought_chunk', messageId: 't0', content: { type: 'text', text: '实时思考。' } })).toEqual([
+      { kind: 'thinking', text: '实时思考。' },
+    ]);
+    whitespace.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '前半句' } });
+    whitespace.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: ' ' } });
+    whitespace.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '后半句' } });
+    expect(whitespace.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_whitespace', title: 'bash', status: 'in_progress' })).toEqual([
+      { kind: 'text', text: '前半句 后半句' },
+      { kind: 'tool_call', id: 'tc_whitespace', name: 'bash', args: '' },
+    ]);
+
     // ID-less thought delta retains tail messageId so a later different messageId stays separate;
     // a 32 KB unpunctuated pending thought splits into <=2 segments without evicting interim text.
     const pendingLarge = new AtomcodeCotCollector();
@@ -353,6 +368,21 @@ describe('AtomcodeCotCollector', () => {
     expect(drainedLarge[1]).toEqual({ kind: 'thinking', text: 'T1_AT1_B' });
     expect(drainedLarge[2]).toEqual({ kind: 'thinking', text: 'a'.repeat(16_000) });
     expect(drainedLarge[3]).toEqual({ kind: 'thinking', text: 'a'.repeat(16_000) });
+  });
+
+  it('keeps long messageId identity stable without merging distinct same-prefix IDs', () => {
+    const collector = new AtomcodeCotCollector();
+    const prefix = 'm'.repeat(20_000);
+    const idA = `${prefix}A`;
+    const idB = `${prefix}B`;
+    collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: idA, content: { type: 'text', text: '第一段' } });
+    collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: idA, content: { type: 'text', text: '续写' } });
+    collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: idB, content: { type: 'text', text: '第二段' } });
+    expect(collector.observe({ sessionUpdate: 'tool_call', toolCallId: 'long_message_ids', title: 'bash', status: 'in_progress' })).toEqual([
+      { kind: 'text', text: '第一段续写' },
+      { kind: 'text', text: '第二段' },
+      { kind: 'tool_call', id: 'long_message_ids', name: 'bash', args: '' },
+    ]);
   });
 
   it('splits large thinking chunks on natural boundaries before capping in O(N) without packetization drift', () => {
@@ -453,6 +483,36 @@ describe('AtomcodeCotCollector', () => {
     expect(normalizeAtomcodeCotMarker('atomcode', { entries: all })?.entries).toEqual(all);
   });
 
+  it('disambiguates different raw tool IDs when either occupies the other normalized ID', () => {
+    const longId = `${'A'.repeat(512)}X`;
+    const normalizedId = new AtomcodeCotCollector().observe({
+      sessionUpdate: 'tool_call', toolCallId: longId, title: 'bash', status: 'in_progress',
+    })[0];
+    expect(normalizedId?.kind).toBe('tool_call');
+    if (normalizedId?.kind !== 'tool_call') return;
+
+    for (const [rawA, rawB] of [[longId, normalizedId.id], [normalizedId.id, longId]]) {
+      const collector = new AtomcodeCotCollector();
+      const callA = collector.observe({ sessionUpdate: 'tool_call', toolCallId: rawA, title: 'bash', status: 'in_progress' });
+      const callB = collector.observe({ sessionUpdate: 'tool_call', toolCallId: rawB, title: 'read_file', status: 'in_progress' });
+      expect(callA[0]?.kind).toBe('tool_call');
+      expect(callB[0]?.kind).toBe('tool_call');
+      if (callA[0]?.kind !== 'tool_call' || callB[0]?.kind !== 'tool_call') continue;
+      expect(callA[0].id).not.toBe(callB[0].id);
+
+      const resultB = collector.observe({
+        sessionUpdate: 'tool_call_update', toolCallId: rawB, status: 'completed', content: [{ type: 'text', text: 'result-B' }],
+      });
+      const resultA = collector.observe({
+        sessionUpdate: 'tool_call_update', toolCallId: rawA, status: 'completed', content: [{ type: 'text', text: 'result-A' }],
+      });
+      expect(resultB).toEqual([{ kind: 'tool_result', id: callB[0].id, result: 'result-B' }]);
+      expect(resultA).toEqual([{ kind: 'tool_result', id: callA[0].id, result: 'result-A' }]);
+      const entries = [...callA, ...callB, ...resultB, ...resultA];
+      expect(normalizeAtomcodeCotMarker('atomcode', { entries })?.entries).toEqual(entries);
+    }
+  });
+
   it('never releases buffered assistant text on a duplicate start or terminal frame of an already-active tool', () => {
     // A tool starts, then an assistant message arrives while the tool is active.
     // Neither a repeated in_progress frame nor a terminal tool_call frame for that
@@ -476,17 +536,48 @@ describe('AtomcodeCotCollector', () => {
     expect(collector.flush()).toEqual([]);
   });
 
-  it('caps pre-tool buffered segments at 64, evicting the oldest while preserving wire order', () => {
+  it('emits pending thinking and plan before terminal results while retaining text for a new tool or flush', () => {
+    for (const sessionUpdate of ['tool_call', 'tool_call_update'] as const) {
+      const collector = new AtomcodeCotCollector();
+      collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' });
+      collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '候选答复' } });
+      collector.observe({ sessionUpdate: 'agent_thought_chunk', messageId: 'thought1', content: { type: 'text', text: '检查工具输出' } });
+      collector.observe({ sessionUpdate: 'plan', entries: [{ content: '核对结果', status: 'in_progress' }] });
+      expect(collector.observe({
+        sessionUpdate, toolCallId: 't1', title: 'bash', status: 'completed', content: [{ type: 'text', text: 'done' }],
+      })).toEqual([
+        { kind: 'thinking', text: '检查工具输出' },
+        { kind: 'thinking', text: '计划进度：\n- [~] 核对结果' },
+        { kind: 'tool_result', id: 't1', result: 'done' },
+      ]);
+      expect(collector.flush()).toEqual([]);
+    }
+
     const collector = new AtomcodeCotCollector();
-    // 70 distinct messageIds produce 70 text segments; the bound keeps only the newest 64.
-    for (let i = 0; i < 70; i++) {
+    collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' });
+    collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '继续检查另一项' } });
+    collector.observe({ sessionUpdate: 'agent_thought_chunk', messageId: 'thought1', content: { type: 'text', text: '第一个工具已结束' } });
+    collector.observe({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' });
+    expect(collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't2', title: 'read_file', status: 'in_progress' })).toEqual([
+      { kind: 'text', text: '继续检查另一项' },
+      { kind: 'tool_call', id: 't2', name: 'read_file', args: '' },
+    ]);
+  });
+
+  it('bounds pre-tool buffering by evicting the oldest segments and preserving a contiguous latest suffix', () => {
+    const collector = new AtomcodeCotCollector();
+    const total = 70;
+    for (let i = 0; i < total; i++) {
       collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: `m${i}`, content: { type: 'text', text: `旁白${i}` } });
     }
     const drained = collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' });
-    expect(drained).toHaveLength(65);
-    expect(drained[0]).toEqual({ kind: 'text', text: '旁白6' });
-    expect(drained[63]).toEqual({ kind: 'text', text: '旁白69' });
-    expect(drained[64]).toEqual({ kind: 'tool_call', id: 't1', name: 'bash', args: '' });
+    const texts = drained.filter(entry => entry.kind === 'text');
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.length).toBeLessThan(total);
+    expect(texts.map(entry => entry.text)).toEqual(
+      Array.from({ length: texts.length }, (_, index) => `旁白${total - texts.length + index}`),
+    );
+    expect(drained.at(-1)).toEqual({ kind: 'tool_call', id: 't1', name: 'bash', args: '' });
   });
 
   it('formats plan updates as deduplicated checklist thinking entries and ignores unrelated updates', () => {

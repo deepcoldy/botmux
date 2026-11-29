@@ -9,6 +9,7 @@ import {
 const MAX_TEXT_CHARS = 16_000;
 const MAX_TOOL_ID_CHARS = 512;
 const TOOL_ID_HASH_HEX_LEN = 16;
+const MAX_MESSAGE_ID_CHARS = 128;
 const MAX_TOOL_ARGS_CHARS = 600;
 const MAX_TOOL_RESULT_CHARS = 800;
 const MAX_TOOL_NAME_CHARS = 120;
@@ -73,17 +74,26 @@ function appendBounded(current: string, delta: string, max: number): string {
   return `${current}${delta.slice(0, safeSliceEnd(delta, remaining))}`;
 }
 
-/** Normalize a tool call id to a bounded non-empty string consistently across
- *  `tool_call` and `tool_call_update`. Over-limit IDs embed a deterministic
- *  SHA-256 suffix of the full raw ID so IDs sharing a 512-char prefix cannot collide. */
-function normalizeToolId(raw: unknown): string | undefined {
-  if (!nonEmptyString(raw)) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed.length <= MAX_TOOL_ID_CHARS) return trimmed;
-  const digest = createHash('sha256').update(trimmed, 'utf8').digest('hex').slice(0, TOOL_ID_HASH_HEX_LEN);
-  const suffix = `~${digest}`;
-  const prefixEnd = safeSliceEnd(trimmed, MAX_TOOL_ID_CHARS - suffix.length);
-  return `${trimmed.slice(0, prefixEnd)}${suffix}`;
+function sha256(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function hashedToolId(rawId: string, digest: string): string {
+  const suffix = `~${digest.slice(0, TOOL_ID_HASH_HEX_LEN)}`;
+  const prefixEnd = safeSliceEnd(rawId, MAX_TOOL_ID_CHARS - suffix.length);
+  return `${rawId.slice(0, prefixEnd)}${suffix}`;
+}
+
+/** Initial display ID for a raw tool ID. Collision ownership is resolved by the collector. */
+function normalizeToolId(rawId: string, rawKey: string): string {
+  return rawId.length <= MAX_TOOL_ID_CHARS ? rawId : hashedToolId(rawId, rawKey);
+}
+
+/** Bounded identity key used only for messageId equality. Prefixes keep raw and hashed
+ *  namespaces disjoint, while avoiding another unbounded retained string per segment. */
+function messageIdentityKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  return raw.length <= MAX_MESSAGE_ID_CHARS ? `r:${raw}` : `h:${sha256(raw)}`;
 }
 
 /** Find a clean streaming split boundary within `<= MAX_TEXT_CHARS` (newline,
@@ -153,19 +163,24 @@ function formatPlanText(entries: unknown): string | undefined {
 
 /** Per-turn collector converting AtomCode ACP v1 `session/update` notifications
  *  into BotMux cosmetic `CotEntry` batches. Buffers streaming thought deltas to
- *  sentence/paragraph boundaries, holds assistant text (and any subsequent
- *  thought segments) in wire order until a valid `tool_call` proves interim
- *  narration (never leaking the final reply into CoT), and tracks open tool IDs
- *  so duplicate starts are ignored and open calls settle on flush. */
+ *  sentence/paragraph boundaries, holds assistant text until a new `tool_call`
+ *  proves interim narration, and keeps subsequent thought/plan segments ordered
+ *  across tool, terminal-result, and flush drains without leaking the final reply.
+ *  Open tool IDs settle on flush. */
 export class AtomcodeCotCollector {
   private thoughtBuf = '';
   private thoughtMessageId?: string;
   /** Ordered segments buffered once an unconfirmed assistant message arrives:
-   *  preserved in exact wire order across messageIds and interleaved thoughts,
-   *  emitted wholesale on a valid `tool_call`, or filtered to `thinking` only on `flush()`. */
+   *  preserved across messageIds, emitted wholesale on a new `tool_call`, drained
+   *  thinking-only before terminal results (text stays pending), or filtered to
+   *  `thinking` only on `flush()`. */
   private pendingBeforeTool: PendingSegment[] = [];
   private readonly activeToolIds = new Set<string>();
   private readonly completedToolIds = new Set<string>();
+  /** Raw SHA-256 ↔ display ID ownership keeps normalized/raw ID aliases distinct
+   *  without retaining arbitrarily long raw tool IDs for the rest of the turn. */
+  private readonly toolIdByRawHash = new Map<string, string>();
+  private readonly toolIdOwnerById = new Map<string, string>();
   /** Latest ACP replacement values for active calls; terminal frames inherit only omitted fields. */
   private readonly toolOutputUpdates = new Map<string, { content?: unknown; rawOutput?: unknown }>();
   private lastPlanText?: string;
@@ -179,7 +194,7 @@ export class AtomcodeCotCollector {
         || update.content.text.length === 0) {
         return [];
       }
-      const id = typeof update.messageId === 'string' ? update.messageId : undefined;
+      const id = messageIdentityKey(update.messageId);
       // Once an unconfirmed assistant message is buffered, hold trailing thought
       // chunks behind it so wire order (`text` -> `thinking`) is preserved if a
       // tool call follows, while flush() still emits only the `thinking` parts.
@@ -214,15 +229,24 @@ export class AtomcodeCotCollector {
       }
       const entries: CotEntry[] = [];
       this.drainThought(entries);
-      const id = typeof update.messageId === 'string' ? update.messageId : undefined;
-      this.appendPendingMessage(id, update.content.text);
+      const delta = update.content.text;
+      const id = messageIdentityKey(update.messageId);
+      if (!delta.trim()) {
+        const tail = this.pendingBeforeTool.at(-1);
+        const continuesText = tail && !tail.sealed && tail.kind === 'text'
+          && (!id || !tail.messageId || tail.messageId === id);
+        // Whitespace cannot become visible final-reply text on its own. Preserve it
+        // only when it joins an existing text segment; do not defer subsequent thoughts.
+        if (!continuesText) return entries;
+      }
+      this.appendPendingMessage(id, delta);
       return entries;
     }
 
     if (kind === 'tool_call') {
       // Validate toolCallId before draining buffered assistant text so malformed
       // tool_call frames cannot prematurely emit the final reply into CoT.
-      const id = normalizeToolId(update.toolCallId);
+      const id = this.resolveToolId(update.toolCallId);
       if (!id) return [];
       const terminalStatus = update.status === 'completed' || update.status === 'failed';
       // Duplicate starts and duplicate terminal frames are not a new model round:
@@ -266,13 +290,16 @@ export class AtomcodeCotCollector {
         const result = text
           ? truncate(text, MAX_TOOL_RESULT_CHARS)
           : update.status === 'failed' ? 'failed' : '';
+        // Thinking/plan arrived before this terminal frame and can be released without
+        // exposing assistant text; keep text pending for a future new tool or flush().
+        this.drainPendingThinking(entries);
         entries.push({ kind: 'tool_result', id, result });
       }
       return entries;
     }
 
     if (kind === 'tool_call_update') {
-      const id = normalizeToolId(update.toolCallId);
+      const id = this.resolveToolId(update.toolCallId);
       const terminalStatus = update.status === 'completed' || update.status === 'failed';
       // Match duplicate terminal tool_call handling: no buffered text is released.
       if (id && terminalStatus && !this.activeToolIds.has(id) && this.completedToolIds.has(id)) return [];
@@ -292,6 +319,8 @@ export class AtomcodeCotCollector {
       const result = text
         ? truncate(text, MAX_TOOL_RESULT_CHARS)
         : update.status === 'failed' ? 'failed' : '';
+      // Keep terminal updates in the same thinking/plan → result order as tool_call.
+      this.drainPendingThinking(entries);
       entries.push({ kind: 'tool_result', id, result });
       return entries;
     }
@@ -331,9 +360,32 @@ export class AtomcodeCotCollector {
     this.thoughtMessageId = undefined;
     this.activeToolIds.clear();
     this.completedToolIds.clear();
+    this.toolIdByRawHash.clear();
+    this.toolIdOwnerById.clear();
     this.toolOutputUpdates.clear();
     this.lastPlanText = undefined;
     return entries;
+  }
+
+  private resolveToolId(raw: unknown): string | undefined {
+    if (!nonEmptyString(raw)) return undefined;
+    const rawId = raw.trim();
+    const rawKey = sha256(rawId);
+    const existing = this.toolIdByRawHash.get(rawKey);
+    if (existing) return existing;
+
+    let candidate = normalizeToolId(rawId, rawKey);
+    for (let attempt = 0; ; attempt++) {
+      const owner = this.toolIdOwnerById.get(candidate);
+      if (owner === undefined || owner === rawKey) {
+        this.toolIdByRawHash.set(rawKey, candidate);
+        this.toolIdOwnerById.set(candidate, rawKey);
+        return candidate;
+      }
+      // A normalized ID may itself be another valid raw ID. Allocate a bounded,
+      // deterministic alternate instead of deduplicating two different raw IDs.
+      candidate = hashedToolId(rawId, sha256(`botmux:atomcode-tool-id:${rawKey}:${attempt}`));
+    }
   }
 
   private pushPendingSegment(segment: PendingSegment): void {
@@ -394,13 +446,30 @@ export class AtomcodeCotCollector {
     this.pendingBeforeTool = [];
     for (const seg of segments) {
       if (seg.kind === 'text' && !includeText) continue;
-      const text = seg.text.trim();
-      if (!text) continue;
-      out.push({
-        kind: seg.kind,
-        text: seg.truncated && !text.endsWith('…') ? `${text}…` : truncate(text, MAX_TEXT_CHARS),
-      });
+      this.emitPendingSegment(out, seg);
     }
+  }
+
+  private drainPendingThinking(out: CotEntry[]): void {
+    if (this.pendingBeforeTool.length === 0) return;
+    const segments = this.pendingBeforeTool;
+    this.pendingBeforeTool = [];
+    for (const seg of segments) {
+      if (seg.kind === 'text') {
+        this.pendingBeforeTool.push(seg);
+      } else {
+        this.emitPendingSegment(out, seg);
+      }
+    }
+  }
+
+  private emitPendingSegment(out: CotEntry[], seg: PendingSegment): void {
+    const text = seg.text.trim();
+    if (!text) return;
+    out.push({
+      kind: seg.kind,
+      text: seg.truncated && !text.endsWith('…') ? `${text}…` : truncate(text, MAX_TEXT_CHARS),
+    });
   }
 
   private rememberToolOutputUpdate(id: string, update: Record<string, unknown>): void {
