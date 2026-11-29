@@ -3,6 +3,9 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { submitTuiTextInput } from '../src/utils/tui-input-delivery.js';
+import { WebTerminalInputWireState } from '../src/core/web-terminal-input-controller.js';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
 type Admission = 'allow' | 'retain' | 'reject';
 
@@ -1561,6 +1564,192 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
     expect(h.scope.heldScheduledWrite?.item).toBe(runA);
     expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+});
+
+describe('STOP after a tmux-attach Web terminal submitted while the scheduled write was held', () => {
+  /** The REAL makeWebTerminalInputController built the way the tmux/zellij
+   *  attach routes build it (countHuman=false), with the routes' own write
+   *  callback: write to the attach PTY once it exists, otherwise queue through
+   *  the real queueWebTerminalAttachInput. Only the PTY itself is stubbed. Such
+   *  a submit does not advance webTerminalSubmitGeneration. */
+  function attachController(scope: Record<string, any>, attached = true, ptyThrows = false) {
+    const ws: any = { readyState: 1, once: vi.fn(), close: vi.fn() };
+    const wire = new WebTerminalInputWireState();
+    const ptyWrites: string[] = [];
+    const cp: any = { write: (data: string) => {
+      if (ptyThrows) throw new Error('attach pty write failed');
+      ptyWrites.push(data);
+    } };
+    Object.assign(scope, {
+      WebSocket: { OPEN: 1 },
+      authedClients: new Set([ws]),
+      workerSessionEventScope: undefined,
+      cliLifetimeNonce: 'lifetime',
+      codexCliEffortOperation: undefined,
+      nativeSessionForkPending: () => false,
+      webTerminalInputTargetCurrent: () => true,
+      webTerminalInputWireState: () => wire,
+      cancelDeploymentForTerminalInput: async () => true,
+      noteTerminalEffortInput: vi.fn(),
+      revokeDeferredClaudePtyAuthority: vi.fn(),
+      supersedeBackgroundAuthorityHold: vi.fn(),
+      auditTerminalInput: vi.fn(),
+      recheckAfterWebInput: vi.fn(),
+    });
+    const queueInput = loadWorkerFunction<(...args: any[]) => false | 'queued'>('queueWebTerminalAttachInput', scope);
+    const replay = loadWorkerFunction<(...args: any[]) => void>('replayWebTerminalAttachInput', scope);
+    const discard = loadWorkerFunction<(queue: unknown[]) => void>('discardWebTerminalAttachInputs', scope);
+    const pendingInput: unknown[] = [];
+    let live = attached;
+    const controller = loadWorkerFunction<(...args: any[]) => { accept(data: string): Promise<string> }>(
+      'makeWebTerminalInputController', scope,
+    )(ws, undefined, (target: unknown, data: string, owner: symbol, submits: boolean) => {
+      if (live) { cp.write(data); return true; }
+      return queueInput(ws, pendingInput, target, data, owner, submits);
+    });
+    return {
+      controller, ptyWrites,
+      startAttach: () => { live = true; replay(ws, pendingInput, cp); },
+      closeBeforeAttach: () => discard(pendingInput),
+    };
+  }
+
+  function heldRun() {
+    const harness = scheduledHarness(['allow', 'retain'], true);
+    Object.assign(harness.h.scope, { cliInterruptGeneration: 0, webTerminalSubmitGeneration: 0, rawInputWriteGeneration: 0 });
+    return harness;
+  }
+
+  it('an attach submit takes the CLI: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    const { controller, ptyWrites } = attachController(h.scope);
+    expect(await controller.accept('hello\r')).toBe('forwarded');
+    expect(ptyWrites.join('')).toBe('hello\r');
+    // The attach route does not count the submit as a human Web submit.
+    expect(h.scope.webTerminalSubmitGeneration).toBe(0);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('an attach submit also invalidates a held write an injection has suspended', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+    const token = loadWorkerFunction<() => number | undefined>('suspendHeldForLiteralWrite', h.scope)();
+    expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA);
+
+    const { controller } = attachController(h.scope);
+    expect(await controller.accept('hello\r')).toBe('forwarded');
+    // The injection later proves its own write untouched; nothing is left to restore.
+    loadWorkerFunction<(token: number | undefined) => void>('restoreSuspendedHeldWrite', h.scope)(token);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a submit queued before the attach PTY exists takes the CLI when it is replayed', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+
+    const { controller, ptyWrites, startAttach } = attachController(h.scope, false);
+    expect(await controller.accept('hello\r')).toBe('forwarded');
+    expect(ptyWrites).toEqual([]);
+    // Queued, not yet written: A is still the CLI's writer.
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    startAttach();
+    expect(ptyWrites.join('')).toBe('hello\r');
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a submit discarded before the attach PTY exists never reached the CLI: STOP still retires the held write', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+
+    const { controller, ptyWrites, closeBeforeAttach } = attachController(h.scope, false);
+    expect(await controller.accept('hello\r')).toBe('forwarded');
+    closeBeforeAttach();
+    expect(ptyWrites).toEqual([]);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a direct attach write that throws may have reached the CLI: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    const { controller } = attachController(h.scope, true, true);
+    expect(await controller.accept('hello\r')).toBe('failed');
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  // 源码结构护栏(K4)：两条 attach 路由的写回调内联在 startWebServer 闭包里、没有可导出的行为
+  // seam，而上面的用例只能复制该回调，钉不住真实路由。这里机器校验 tmux/zellij 两条路由都把
+  // 控制器第 4 参 maySubmit 原样传给 queueWebTerminalAttachInput 的第 6 参，守住排队记录的
+  // submits 接线，replay 才能在真实写出处失效 held 定时写入。
+  it('every attach route passes the controller\'s maySubmit through to its pre-attach queue', () => {
+    // The tests above copy the routes' write callback; this pins the real
+    // routes in src/worker.ts to the same pass-through.
+    const source = ts.createSourceFile('worker.ts', readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8'),
+      ts.ScriptTarget.Latest, true);
+    const routes: Array<{ line: number; passesSubmits: boolean }> = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+        && node.expression.text === 'makeWebTerminalInputController') {
+        const callback = node.arguments[2];
+        let queueCall: ts.CallExpression | undefined;
+        const findQueue = (child: ts.Node): void => {
+          if (ts.isCallExpression(child) && ts.isIdentifier(child.expression)
+            && child.expression.text === 'queueWebTerminalAttachInput') queueCall = child;
+          else ts.forEachChild(child, findQueue);
+        };
+        if (callback) findQueue(callback);
+        if (callback && queueCall && ts.isArrowFunction(callback)) {
+          const submits = callback.parameters[3]?.name;
+          const passed = queueCall.arguments[5];
+          routes.push({
+            line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+            passesSubmits: !!submits && ts.isIdentifier(submits) && !!passed && ts.isIdentifier(passed)
+              && passed.text === submits.text,
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    // tmux attach and zellij attach.
+    expect(routes.length).toBeGreaterThanOrEqual(2);
+    for (const route of routes) expect(route, `attach route at src/worker.ts:${route.line}`).toMatchObject({ passesSubmits: true });
+  });
+
+  it('attach keystrokes that do not submit leave the held write STOP-owned', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+
+    const { controller, ptyWrites } = attachController(h.scope);
+    expect(await controller.accept('hel')).toBe('forwarded');
+    expect(ptyWrites.join('')).toBe('hel');
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
 
     await stopCli(h.scope);
     expect(h.scope.pendingMessages).toEqual([]);
