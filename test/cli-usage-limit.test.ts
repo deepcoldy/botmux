@@ -176,6 +176,50 @@ describe('detectCliUsageLimit', () => {
     }
   });
 
+  it('does not flag an error label that is not the first token of its line', () => {
+    // The `error:` / retry label must sit at the logical line start. Otherwise
+    // an identifier containing the token, or a string literal, anchors a match
+    // against an envelope-shaped object on the same line. Verified on both the
+    // pure classifier and the parked-screen path (working + output quiescent).
+    const now = new Date(2026, 4, 19, 17, 30);
+    const texts = [
+      'const error: StatusMap = {429: {code: 429}};',
+      'const parseError: StatusMap = {429: {code: 429}};',
+      'console.log("error:", {429: {code: 429}});',
+      // A different first token on the line is not the provider's Error label.
+      'HTTPError: 429: {"code":"429","message":"Too many requests"}',
+      // Line-start object property: the brace right after the label separates it
+      // from the provider's `Error: <status>: {envelope}` shape.
+      '  error: {429: {code: 429}}',
+      // The label on a previous line must not pair with an envelope below it.
+      'Error: something else happened\n429: {"code":"429"}',
+    ];
+    for (const text of texts) {
+      expect(detectCliUsageLimit(text, now).limited, `pure: ${text}`).toBe(false);
+      expect(detectScreenUsageLimit(text, 'idle', now).limited, `idle: ${text}`).toBe(false);
+      expect(
+        detectScreenUsageLimit(text, 'working', now, { outputActive: false }).limited,
+        `parked: ${text}`,
+      ).toBe(false);
+    }
+  });
+
+  it('does not flag a 429 that is only a suffix of a longer number or identifier', () => {
+    // The outer status 429 keeps its word boundary. `1429:` / `x429:` must not
+    // match even after a valid Error/Retry label — a regression that appeared
+    // when the boundary was dropped while adding the label anchor.
+    const now = new Date(2026, 4, 19, 17, 30);
+    const texts = [
+      'Error: 1429: {"code":"429","message":"not HTTP 429"}',
+      'Error: x429: {"code":429}',
+      'Retry failed after 3 attempts: 1429: {"code":"429"}',
+      'Retry failed after 3 attempts: x429: {"code":"429"}',
+    ];
+    for (const text of texts) {
+      expect(detectCliUsageLimit(text, now).limited, `should not flag: ${text}`).toBe(false);
+    }
+  });
+
   it('detects the envelope on either the Error line or the retry-exhaustion line alone', () => {
     const now = new Date(2026, 4, 19, 17, 30, 12);
     // Each prefix must anchor a match by itself: Pi prints the envelope twice,
