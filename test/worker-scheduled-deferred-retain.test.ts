@@ -1691,4 +1691,29 @@ describe('STOP after a finished scheduled turn left its capture identity behind'
     expect(h.scope.pendingMessages).toEqual([runA]);
     expect(rejections(runA.turnId)).toBe(0);
   });
+
+  it('a held slot from a replaced CLI does not make a finished scheduled identity residual', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    const authority = useRealTurnAuthority(h.scope);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    // The CLI was replaced; scheduled turn T ran and finished on it, and a
+    // later run of T's task waits in the queue.
+    h.scope.cliSpawnGeneration += 1;
+    h.scope.setCaptureIdentity(turnT, undefined);
+    expect(authority.snapshot()).toBeUndefined();
+    const turnT2 = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000fe';
+    const runT2 = {
+      content: 'run T2', turnId: turnT2, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t2', turnId: turnT2, trigger: 'scheduler' },
+    };
+    h.scope.pendingMessages.push(runT2);
+
+    await stopCli(h.scope);
+    // The stale hold is no writer: STOP keeps its existing target, T's backlog.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(turnT2)).toBe(1);
+  });
 });
