@@ -371,6 +371,27 @@ describe('embedded Node bridge strict parents enumeration', () => {
     expect(JSON.parse(result.logs[0])).toEqual([[100, 1], [300, 100]]);
   });
 
+  it('fails closed after bounded re-enumeration when the session lineage never stabilizes', () => {
+    const pidPasses = Array.from({ length: 16 }, (_, round) => [
+      ...Array.from({ length: round + 2 }, (_, index) => 100 + index),
+      900,
+    ]);
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: pidPasses[0],
+      pidPasses,
+      rootPids: [100],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 900) return { got: 0, errno: DARWIN_ESRCH };
+        return { ppid: 100, status: 2 };
+      },
+    });
+    expect(result.thrown).toEqual({ exitCode: 0 });
+    expect(result.logs).toEqual(['null']);
+    expect(result.enumerationCount).toBe(16);
+  });
+
   it('fails closed when an orphan keeps reporting a dead parent or fails re-read with EPERM', () => {
     const stuck = executeEmbeddedBridgeParents({
       strict: true,

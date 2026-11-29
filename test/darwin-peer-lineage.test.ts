@@ -26,6 +26,7 @@ import {
   DARWIN_SOCKINFO_TCP,
   DARWIN_SZOMB,
   DARWIN_TCPS_ESTABLISHED,
+  darwinListLiveProcessParents,
   darwinReadProcessStartIdentity,
   darwinRunPeerSocketScanPass,
   formatDarwinProcessStartIdentity,
@@ -558,6 +559,52 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
     // pass proves the enlarged session lineage has stabilized.
     expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '300:3000.000030']);
     expect(enumerations).toBe(3);
+  });
+
+  it('fails closed after bounded re-enumeration when every pass observes an exit and a new session child', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>(Array.from({ length: 20 }, (_, index) => {
+      const pid = 100 + index;
+      return [pid, makeProc(pid, pid === 100 ? 1 : 100, {
+        tvsec: BigInt(1000 + index), tvusec: 10n,
+      })] as const;
+    }));
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => {
+        const round = enumerations++;
+        return [...Array.from({ length: round + 2 }, (_, index) => 100 + index), 900];
+      },
+      readProcessParentInfo: (pid) => pid === 900 ? 'gone' : procs.get(pid)?.bsd,
+    });
+
+    expect(darwinListLiveProcessParents({ strict: true, roots: [100] })).toBeUndefined();
+    expect(enumerations).toBe(16);
+  });
+
+  it('fails closed when the session root disappears during a later re-enumeration pass', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+    ]);
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => {
+        enumerations++;
+        return [100, 900];
+      },
+      readProcessParentInfo: (pid) => {
+        if (pid === 900 || enumerations > 1) return 'gone';
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    expect(darwinListLiveProcessParents({ strict: true, roots: [100] })).toBeUndefined();
+    expect(enumerations).toBe(2);
   });
 
   it('rescans cleanly when a short-lived darwin descendant exits between parent enumeration and birth read', () => {
