@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 const repo=process.env.FINAL_FIX_SOURCE ?? fileURLToPath(new URL('../..',import.meta.url));
 const mode=process.argv[2] ?? 'installation-dependency';
 const root=fs.realpathSync(fs.mkdtempSync(join(tmpdir(),'bmx-final-integrity-')));
-const {resolveNodeExecutable}=await import(repo+'/test/helpers/ts-runner.ts');
-const node=fs.realpathSync(resolveNodeExecutable()!);
+const {copyTrustedNodeExecutable}=await import(repo+'/test/helpers/ts-runner.ts');
+const node=copyTrustedNodeExecutable(root);
 const log=(value:unknown)=>console.log(JSON.stringify(value));
 try {
   const {bytedcliTrustedHostLayout}=await import(repo+'/src/core/bytedcli-host-layout.ts');

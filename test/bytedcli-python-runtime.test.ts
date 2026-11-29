@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { discoverBytedcliPythonRuntime } from '../src/core/bytedcli-python-runtime.js';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
+import { copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 describe.skipIf(process.platform !== 'linux')('MindAI distro Python isolation', () => {
@@ -18,7 +19,7 @@ describe.skipIf(process.platform !== 'linux')('MindAI distro Python isolation', 
     const script = join(install, 'cli.cjs'), secret = join(root, 'private.png'); writeFileSync(secret, 'host-private');
     const source = `import importlib.util,json,os,pathlib,ssl,sys\np=pathlib.Path(sys.argv[1]);secret=pathlib.Path(${JSON.stringify(secret)})\nhome=pathlib.Path(os.environ["HOME"]);module=home/"fixturemod.py";module.write_text("answer=42")\nspec=importlib.util.spec_from_file_location("fixturemod",module);loaded=importlib.util.module_from_spec(spec);spec.loader.exec_module(loaded)\nprint(json.dumps(dict(bytecode=(home/"__pycache__").exists(),selected=sys.stdin.read()=='fixture-machine-jwt',image=p.read_bytes().hex(),suffix=p.suffix,host=secret.exists(),noUserSite=os.environ.get('PYTHONNOUSERSITE'))))`;
     writeFileSync(script, `const fs=require('node:fs'),cp=require('node:child_process'),a=process.argv.slice(2);const jwt=fs.readFileSync(a[a.indexOf('--bytecloud-user-jwt-file')+1],'utf8');const p=cp.spawnSync(process.env.BYTEDCLI_MINDAI_PYTHON,['-c',${JSON.stringify(source)},a[a.indexOf('--attachment')+1]],{env:process.env,input:jwt,encoding:'utf8'});process.stdout.write(p.stdout||'');process.stderr.write(p.stderr||'');process.exit(p.status??1);`);
-    const node = realpathSync(process.versions.bun ? '/usr/bin/node' : process.execPath);
+    const node = copyTrustedNodeExecutable(root);
     const operation = parseBytedcliOperation(['--json','mindai','chart','update','--task-id','task-1','--prompt','draw','--attachment','input0-png'], {files:[{id:'input0-png',dataBase64:'AP8='}]});
     const botPolicy = parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:operation.cliVersion,catalogVersion:operation.catalogVersion,rules:{[operation.id]:'machine'}});
     const authority = {daemonBootId:'boot',botAppId:'app',sessionId:'session',turnId:'turn',workerGeneration:1,dispatchAttempt:1,policyFingerprint:'p',executionIdentity:'machine' as const,operationPolicy:Object.freeze({globalRevision:'test',botPolicy}),recheck:async()=>undefined};

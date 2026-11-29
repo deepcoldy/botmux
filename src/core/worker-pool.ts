@@ -2,6 +2,7 @@ import { canonicalPathNearest } from './cli-identity.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
+import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from './bytedcli-worker-retirement.js';
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
 import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
@@ -308,7 +309,8 @@ import { getSessionUsageSnapshot } from './cost-calculator.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
+import { absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -1686,6 +1688,12 @@ export interface WorkerPoolCallbacks {
    * marked closed. Its in-memory queued work must be retired before any same-key
    * replacement can become ready. Notifications remain the callback's job. */
   onSessionRetired?: (ds: DaemonSession) => void;
+  /** A strict replacement must finish retiring this exact old broker generation
+   * before its deferred successor may spawn. */
+  onWorkerGenerationRetired?: (
+    session: Session,
+    context: { workerGeneration: number },
+  ) => void | Promise<void>;
   /** Runs only after closeSession has durably closed the row and the exact
    * worker-exit fence has proved that generation can no longer write. Narrow
    * XPI shared-cwd coordinator migration is performed here, never by a hot
@@ -3922,6 +3930,8 @@ export function buildOrdinaryRecoveryNoticeCard(
     } : {}),
     errorCodes: [record.causeErrorCode, record.errorCode].filter((code): code is string => !!code),
     ...(record.task ? { task: record.task } : {}),
+    ...(record.unprocessedQueuedCount && record.unprocessedQueuedCount > 0
+      ? { unprocessedQueuedCount: record.unprocessedQueuedCount } : {}),
     failedAt: new Date(record.createdAt),
     ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
     retry: retried
@@ -8415,6 +8425,7 @@ export function releaseDeferredUnifiedReplyCard(
 ): Promise<boolean> {
   const turnId = takeReadyUnifiedReply(ds);
   if (!turnId || replyCardModeFor(ds, turnId) === 'legacy') return Promise.resolve(false);
+  ds.replyCardRunningTurnId = turnId;
   return trackStartingCardPublication(ds, postUnifiedReplyPlaceholder(ds, sessionReply, turnId, 'start'));
 }
 
@@ -16624,6 +16635,7 @@ type TransferInputGate = {
   /** Preserve the caller's test/production fork seam for delayed recovery. */
   forkWorkerImpl?: typeof forkWorker;
   flushing: boolean;
+  replacementPending?: boolean;
   settledCallbacks: Set<() => void>;
 };
 
@@ -17490,11 +17502,39 @@ function forkTransferReplacement(
   ds: DaemonSession,
   forkWorkerImpl: typeof forkWorker,
 ): void {
+  const gate = transferInputGates.get(ds);
+  const retirementAware = (() => {
+    try { return requireCallbacks().onWorkerGenerationRetired !== undefined; } catch { return false; }
+  })();
+  if (!retirementAware) {
+    transferReplacementForkBypass.add(ds);
+    try { forkWorkerImpl(ds, '', true); } finally { transferReplacementForkBypass.delete(ds); }
+    return;
+  }
+  let deferred = false;
   transferReplacementForkBypass.add(ds);
   try {
-    forkWorkerImpl(ds, '', true);
+    forkWorkerImpl(ds, '', true, {
+      onAdmission: admission => {
+        if (admission === 'deferred') {
+          deferred = true;
+          if (gate) gate.replacementPending = true;
+          return;
+        }
+        transferReplacementForkBypass.delete(ds);
+        if (gate) gate.replacementPending = false;
+        if (admission === 'accepted' && gate && transferInputGates.get(ds) === gate) {
+          queueMicrotask(() => {
+            if (transferInputGates.get(ds) === gate) releaseTransferInputGate(ds, gate, forkWorkerImpl);
+          });
+        } else if (gate) gate.needsWorker = true;
+      },
+    });
   } finally {
-    transferReplacementForkBypass.delete(ds);
+    if (!deferred) {
+      transferReplacementForkBypass.delete(ds);
+      if (gate) gate.replacementPending = false;
+    }
   }
 }
 
@@ -18023,7 +18063,7 @@ function releaseTransferInputGate(
   gate.released = true;
   gate.forkWorkerImpl = forkWorkerImpl;
   const flush = (): void => {
-    if (transferInputGates.get(ds) !== gate) return;
+    if (transferInputGates.get(ds) !== gate || gate.replacementPending) return;
     if (gate.flushing) return;
     gate.flushing = true;
     try {
@@ -21351,6 +21391,9 @@ export type ForkWorkerOptions = {
    * its backend exits before publishing the rebuilt backend state. */
   onRemoteBackendStartupExit?: () => boolean | Promise<boolean>;
   deferDuringDeviceIsolation?: boolean;
+  /** Internal: a strict replacement already reserved this successor generation
+   * before retiring the old broker generation. Never set from callers. */
+  bytedcliPreparedWorkerGeneration?: number;
   /**
    * Restore re-attach to a backing session probed alive: its CLI is already
    * running and will not be respawned, so a deleted working directory does not
@@ -21791,6 +21834,11 @@ export function forkWorker(
     opts.onAdmission?.('rejected');
     return false;
   }
+  if (opts.bytedcliPreparedWorkerGeneration !== undefined
+    && opts.bytedcliPreparedWorkerGeneration !== ds.workerGeneration) {
+    opts.onAdmission?.('rejected');
+    return true;
+  }
   // Preserve the original first external fork boundary before asynchronous DNS
   // freezing. Device activation must be able to defer a spawn without reading
   // live Bot/plugin configuration or starting any resolver work. The prepared
@@ -21803,7 +21851,7 @@ export function forkWorker(
   }
   if (deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
     if (findActiveBySessionId(ds.session.sessionId) === ds) {
-      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience });
+      forkWorker(ds, promptInput, resumeOrTurnId, opts);
     }
   })) {
     logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
@@ -21812,6 +21860,42 @@ export function forkWorker(
   }
 
   const bot = getBot(ds.larkAppId);
+  const previousGeneration = ds.workerGeneration;
+  const strictReplacement = ds.session.bytecloudBrokerStrict === true || ds.initConfig?.bytedcliContainment !== undefined;
+  if (opts.bytedcliPreparedWorkerGeneration === undefined && strictReplacement && previousGeneration) {
+    if (bytedcliWorkerRetirementPending(ds.session.sessionId)) {
+      logger.info(`[${tag(ds)}] worker spawn refused while an earlier broker retirement is pending`);
+      opts.onAdmission?.('rejected');
+      return true;
+    }
+    const onWorkerGenerationRetired = requireCallbacks().onWorkerGenerationRetired;
+    if (onWorkerGenerationRetired) {
+      const preparedWorkerGeneration = reserveWorkerGeneration(ds);
+      if (deferBytedcliWorkerRetirement({
+        sessionId: ds.session.sessionId,
+        workerGeneration: previousGeneration,
+        strict: true,
+        retire: () => onWorkerGenerationRetired(ds.session, { workerGeneration: previousGeneration }),
+        continue: () => {
+          if (findActiveBySessionId(ds.session.sessionId) === ds) {
+            forkWorker(ds, promptInput, resumeOrTurnId, { ...opts, bytedcliPreparedWorkerGeneration: preparedWorkerGeneration });
+          } else {
+            opts.onAdmission?.('rejected');
+          }
+        },
+        fail: error => {
+          const reason = `ByteCloud broker generation retirement failed: ${error instanceof Error ? error.message : String(error)}`;
+          logger.error(`[${tag(ds)}] ${reason}`);
+          const { turnId, dispatchAttempt } = protectedHttpEgressForkTurn(resumeOrTurnId);
+          publishWorkerStartupDiagnostic(ds, sessionCliDisplayName(ds, bot.config), reason, turnId, dispatchAttempt, opts);
+          opts.onAdmission?.('rejected');
+        },
+      })) {
+        opts.onAdmission?.('deferred');
+        return true;
+      }
+    }
+  }
   if (ds.session.bytecloudBrokerStrict || bytecloudExportBlocked(config.session.dataDir, ds.session.sessionId, bot.config.triggerUserAuth)) {
     persistBytedcliStrictSession(config.session.dataDir, ds.session.sessionId);
     markBytedcliStrictSession(ds);
@@ -22259,7 +22343,7 @@ function forkWorkerPrepared(
     if (findActiveBySessionId(ds.session.sessionId) === ds) {
       // Deliberately do not replay opts.deploymentContinuation: a deferred
       // device-isolation spawn cannot carry an earlier claim into a new owner.
-      forkWorker(ds, promptInput, resumeOrTurnId, { memoryNoticeAudience: opts.memoryNoticeAudience });
+      forkWorker(ds, promptInput, resumeOrTurnId, opts);
     }
   })) {
     logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
@@ -22966,7 +23050,8 @@ function forkWorkerPrepared(
   // Reserve and durably publish the replacement lifetime before killing an
   // existing worker. A failed reservation leaves the old worker untouched;
   // a successful reservation immediately invalidates any late old-worker ACK.
-  const workerGeneration = reserveWorkerGeneration(ds);
+  // Strict retirement already reserved this generation before its async cleanup.
+  const workerGeneration = opts.bytedcliPreparedWorkerGeneration ?? reserveWorkerGeneration(ds);
   const bytedcliLayout = ds.session.bytecloudBrokerStrict ? freezeBytedcliHostLayout() : undefined;
   const bytedcliContainment = bytedcliLayout ? {
     workerGeneration,
@@ -26499,6 +26584,17 @@ function setupWorkerHandlers(
         }
         // Native proof upgrades the phase, but a submitted turn is still owned
         // work until its terminal: reclaim must wait for that boundary too.
+        if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
+          const hasCrossChat = !!(ds.session.turnReplyContexts?.[msg.turnId]?.crossChatOrigin
+            || ds.session.replyTargets?.[msg.turnId]?.crossChatOrigin);
+          const sameDest = ds.scope === 'thread'
+            || sameChatReplyDestination(ds, msg.absorbedIntoTurnId, msg.turnId);
+          const samePriv = !privateReplyEnabled(ds.session)
+            || samePrivateReplySender(ds, msg.absorbedIntoTurnId, msg.turnId);
+          if (!hasCrossChat && sameDest && samePriv) {
+            recordTurnAbsorption(ds, msg.turnId, msg.absorbedIntoTurnId, msg.absorbedIntoDispatchAttempt);
+          }
+        }
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
         // A native submission proof for a scheduled turn is the acceptance fact
         // that lets the scheduler settle the parked run exactly once.
@@ -26755,12 +26851,13 @@ function setupWorkerHandlers(
           logger[unboundInputCommitLogLevel(msg.turnId, frozenReplyContextForTurn(ds, msg.turnId))](`[${t}] Ignored unbound input commit turn=${msg.turnId.slice(0, 16)}`);
         }
         if (!managedAuxUiSuppressed(msg.turnId)) {
-          ds.replyCardRunningTurnId = msg.turnId;
           if (replyCardModeFor(ds, msg.turnId) !== 'legacy' && unifiedReplyTurnNotCapturing(ds, msg.turnId)) {
             // Queue ownership is not terminal ownership. In particular, do not
-            // let the start event bypass the deferred admission placeholder.
+            // let the start event bypass the deferred admission placeholder or
+            // steal replyCardRunningTurnId from the currently running card.
             rememberDeferredUnifiedReply(ds, msg.turnId);
           } else {
+            ds.replyCardRunningTurnId = msg.turnId;
             void updateTurnReplyCard(ds, msg.turnId, { kind: 'start' },
               (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }),
               { dispatchAttempt: msg.dispatchAttempt, owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card start: ${error.message}`));
@@ -30854,16 +30951,107 @@ function setupWorkerHandlers(
           break;
         }
         if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+        const isPrivateReplySession = privateReplyEnabled(ds.session);
+        const turnHasCrossChatOrigin = (turnId: string): boolean =>
+          !!(ds.session.turnReplyContexts?.[turnId]?.crossChatOrigin
+            || ds.session.replyTargets?.[turnId]?.crossChatOrigin);
+        const hostSettledMemberInLedger = (
+          hostTurnId: string,
+          hostDispatchAttempt: number | undefined,
+          memberTurnId: string,
+        ): boolean => {
+          try {
+            const record = new TurnSendLedger(config.session.dataDir).read({
+              larkAppId: ds.larkAppId,
+              sessionId: msg.sessionId,
+              turnId: hostTurnId,
+              ...(hostDispatchAttempt !== undefined ? { dispatchAttempt: hostDispatchAttempt } : {}),
+            });
+            return !!record?.final
+              && record.dispatchAttempt === hostDispatchAttempt
+              && record.final.settledAbsorbedTurnIds?.includes(memberTurnId) === true;
+          } catch {
+            return false;
+          }
+        };
+        const confirmedHostMembers = new Set<string>();
+        if (msg.absorbedTurnIds?.length) {
+          for (const memberId of msg.absorbedTurnIds) {
+            if (!memberId || memberId === msg.turnId || turnHasCrossChatOrigin(memberId)) continue;
+            const settledByLedger = hostSettledMemberInLedger(msg.turnId, msg.dispatchAttempt, memberId);
+            const sameDest = ds.scope === 'thread' || settledByLedger
+              || sameChatReplyDestination(ds, msg.turnId, memberId);
+            const samePriv = !isPrivateReplySession || settledByLedger
+              || samePrivateReplySender(ds, msg.turnId, memberId);
+            if (sameDest && samePriv) {
+              confirmedHostMembers.add(memberId);
+              recordTurnAbsorption(ds, memberId, msg.turnId, msg.dispatchAttempt);
+            }
+          }
+        }
+        // Detach any mid-turn absorbed member that was omitted or rejected at
+        // host settlement (TOCTOU, #3880 gate refusal, or own reply) BEFORE
+        // host's next-step/recap handlers consult sameMergedTurnGroup.
+        for (const priorMemberId of absorbedMembersOfHost(ds, msg.turnId)) {
+          if (!confirmedHostMembers.has(priorMemberId)) {
+            clearTurnAbsorption(ds, priorMemberId);
+          }
+        }
+        const absorbedHost = msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId && msg.absorbedCoverage
+          ? { hostTurnId: msg.absorbedIntoTurnId, hostDispatchAttempt: msg.absorbedIntoDispatchAttempt }
+          : undefined;
+        let cachedAbsorbedSettledInHostLedger = false;
+        const absorbedSettledInHostLedger = (): boolean => {
+          if (!absorbedHost) return false;
+          if (cachedAbsorbedSettledInHostLedger) return true;
+          if (hostSettledMemberInLedger(
+            absorbedHost.hostTurnId,
+            absorbedHost.hostDispatchAttempt,
+            msg.turnId,
+          )) {
+            cachedAbsorbedSettledInHostLedger = true;
+            return true;
+          }
+          return false;
+        };
+        const absorbedCrossChatOrigin = absorbedHost ? turnHasCrossChatOrigin(msg.turnId) : false;
+        const absorbedSameDestination = (): boolean => !!absorbedHost
+          && (ds.scope === 'thread'
+            || absorbedSettledInHostLedger()
+            || sameChatReplyDestination(ds, absorbedHost.hostTurnId, msg.turnId));
+        const absorbedSamePrivateRecipient = (): boolean => !!absorbedHost
+          && (!isPrivateReplySession
+            || absorbedSettledInHostLedger()
+            || samePrivateReplySender(ds, absorbedHost.hostTurnId, msg.turnId));
+        const absorbedLinkEligible = (): boolean => !!absorbedHost
+          && absorbedSameDestination()
+          && absorbedSamePrivateRecipient()
+          && !absorbedCrossChatOrigin
+          && (msg.absorbedCoverage !== 'pre_send_unmarked' || ds.scope === 'thread');
+        if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
+          if (absorbedLinkEligible()) {
+            recordTurnAbsorption(ds, msg.turnId, msg.absorbedIntoTurnId, msg.absorbedIntoDispatchAttempt);
+          } else {
+            clearTurnAbsorption(ds, msg.turnId);
+          }
+        }
         // The「本轮回顾」panel goes on the turn's last card once it settles —
         // and only if the CLI recaps the turn (core/turn-recap-state.ts).
         const recapWanted = msg.status === 'completed' && turnRecapIo.enabled(ds);
         const frozenSink = journal?.sink(msg.sessionId, msg.turnId);
         const requiresReply = frozenSink?.kind === 'im' && frozenSink.answerRequired === true;
-        const answered = () => requiresReply
+        const ownAnswered = () => requiresReply
           ? !!new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
             larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
           })?.messageId
           : isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(msg.turnId));
+        const answered = () => {
+          if (ownAnswered()) return true;
+          if (!absorbedLinkEligible() || !absorbedHost) return false;
+          if (requiresReply) return absorbedSettledInHostLedger();
+          return isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(absorbedHost.hostTurnId))
+            || absorbedSettledInHostLedger();
+        };
         const emptyRequiredReply = requiresReply && msg.status === 'completed'
           && (msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer');
         // The exact turn is over. This is the only boundary that releases the
@@ -31068,20 +31256,122 @@ function setupWorkerHandlers(
         // post-terminal summon would create a bubble nobody ever finishes).
         let terminalCardSettlement: Promise<unknown> | undefined;
         let terminalReplyCardSend: Parameters<typeof settleTurnReplyCardTerminal>[2] | undefined;
-        if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+        let hostUnshownAbsorbedCount: number | undefined;
+        const foldedAbsorbedMembersForRecovery = new Set<string>();
+        const terminalAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const terminalLegacyReplyCard = replyCardModeFor(ds, msg.turnId) === 'legacy';
+        let recoveryFoldedIntoHost = absorbedLinkEligible();
+        if ((msg.status === 'failed' || msg.status === 'ambiguous')
+          && (terminalAuxUiSuppressed || terminalLegacyReplyCard)) {
+          // No independent unified card can carry these members' failures; the
+          // host recovery notice remains their single aggregate owner.
+          for (const memberId of confirmedHostMembers) foldedAbsorbedMembersForRecovery.add(memberId);
+        }
+        if (!terminalAuxUiSuppressed && !terminalLegacyReplyCard) {
           if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
           terminalReplyCardSend = (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite });
           const replyCardSend = terminalReplyCardSend;
-          const waitingForReply = requiresReply && msg.status === 'completed' && !answered() && !emptyRequiredReply;
-          const cardTerminal = cardTerminalForRequiredReply(msg, requiresReply, answered);
-          const settleCard = waitingForReply
-            ? retireReplyCardDisplay(ds, { ...msg, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
-              replyCardSend, ownsLifecycleMutation)
-            : settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsLifecycleMutation);
+          const replyCardStore = new TurnReplyCardStore(config.session.dataDir);
+          let ownReplyRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+          let ownReplyRecordReadFailed = false;
+          try {
+            ownReplyRecord = replyCardStore.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+          } catch { ownReplyRecordReadFailed = true; /* normal publisher remains the display fallback */ }
+          if ((msg.status === 'failed' || msg.status === 'ambiguous') && confirmedHostMembers.size > 0) {
+            let unshownCount = 0;
+            for (const memberId of confirmedHostMembers) {
+              let memberRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+              let memberRecordReadFailed = false;
+              try {
+                memberRecord = replyCardStore.read(replyCardKey(ds, memberId));
+              } catch { memberRecordReadFailed = true; }
+              if (memberRecordReadFailed) {
+                // Keep the user-facing count conservative, but an unreadable
+                // record is not proof that a future late terminal may be
+                // silently completed across owner promotion / restart.
+                unshownCount++;
+                continue;
+              }
+              const memberAlreadyVisible = !!memberRecord?.messageId
+                || !!memberRecord?.pendingCreate
+                || !!memberRecord?.finalCard
+                || memberRecord?.externalFinal === true;
+              if (!memberAlreadyVisible) {
+                unshownCount++;
+                foldedAbsorbedMembersForRecovery.add(memberId);
+              }
+            }
+            hostUnshownAbsorbedCount = unshownCount;
+          }
+          const hasOwnUnifiedFinal = !!ownReplyRecord?.finalCard
+            || ownReplyRecord?.externalFinal === true
+            || ownAnswered();
+          const memberHasVisibleCard = !!ownReplyRecord?.messageId || !!ownReplyRecord?.pendingCreate;
+          const requiresReplyUnansweredNow = requiresReply && msg.status === 'completed' && !answered();
+          const foldAbsorbedReplyCard = shouldFoldAbsorbedTurnReplyCard({
+            turnId: msg.turnId,
+            absorbedIntoTurnId: absorbedHost?.hostTurnId,
+            absorbedCoverage: msg.absorbedCoverage,
+            status: msg.status,
+            memberHasVisibleCard,
+            scope: ds.scope,
+            privateReply: isPrivateReplySession,
+            samePrivateReplyRecipient: absorbedSamePrivateRecipient(),
+            memberHasCrossChatOrigin: absorbedCrossChatOrigin,
+            hasOwnFinal: hasOwnUnifiedFinal,
+            requiresReplyUnanswered: requiresReplyUnansweredNow,
+            sameDestination: absorbedSameDestination(),
+          });
+          // An unreadable own record cannot authorise silent recovery folding;
+          // retain the independent recovery path while the publisher reports
+          // the display failure through its normal recovery protocol.
+          recoveryFoldedIntoHost = !ownReplyRecordReadFailed && foldAbsorbedReplyCard;
+          const supersededFinalAllowed = msg.supersededFinalDelivered === true
+            && msg.status === 'completed'
+            && !requiresReplyUnansweredNow
+            && !ownReplyRecord?.finalCard;
+          const retireUnshownSupersededFinal = !foldAbsorbedReplyCard
+            && supersededFinalAllowed
+            && !ownReplyRecord?.messageId
+            && !ownReplyRecord?.pendingCreate;
+          const markVisibleSupersededExternalFinal = !foldAbsorbedReplyCard
+            && !retireUnshownSupersededFinal
+            && supersededFinalAllowed;
+          const waitingForReply = !foldAbsorbedReplyCard && !retireUnshownSupersededFinal
+            && requiresReply && msg.status === 'completed' && !answered() && !emptyRequiredReply;
+          const baseCardTerminal = cardTerminalForRequiredReply(msg, requiresReply, answered);
+          const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
+            ? { ...baseCardTerminal, unprocessedQueuedCount: hostUnshownAbsorbedCount }
+            : baseCardTerminal;
+          if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
+            forgetDeferredUnifiedReply(ds, msg.turnId);
+          }
+          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal)
+            ? retireReplyCardDisplay(ds, {
+                turnId: msg.turnId,
+                dispatchAttempt: msg.dispatchAttempt,
+                silent: true,
+                ...(foldAbsorbedReplyCard && cardTerminal.status !== 'completed'
+                  ? {
+                      phase: cardTerminal.status,
+                      durationMs: cardTerminal.durationMs,
+                      completedAtMs: cardTerminal.completedAtMs,
+                    }
+                  : {}),
+              }, replyCardSend, ownsLifecycleMutation)
+            : waitingForReply
+              ? retireReplyCardDisplay(ds, { ...msg, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
+                replyCardSend, ownsLifecycleMutation)
+              : markVisibleSupersededExternalFinal
+                ? replyCardStore.noteExternalFinal(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId)
+                  .catch(() => false)
+                  .then(() => settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsLifecycleMutation))
+                : settleTurnReplyCardTerminal(ds, cardTerminal, replyCardSend, ownsLifecycleMutation);
           terminalCardSettlement = settleCard;
           void settleCard
             .then(async () => {
-              if (cardTerminal.status !== 'completed' || waitingForReply) return;
+              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal
+                || cardTerminal.status !== 'completed' || waitingForReply) return;
               if (nextStepIo.enabled(ds) && isCodexFamilyCliId(terminalCliId)) {
                 await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
                 if (!ownsLifecycleMutation()) return;
@@ -31184,8 +31474,25 @@ function setupWorkerHandlers(
         // footer receipt, then the 下一步 row and 本轮回顾 panel. Counting the
         // claim here kept every Claude reply card bare. A readonly task
         // continuation does continue a completed turn, so it still owns it.
+        const recoveryUnprocessedQueuedCount = (msg.status === 'failed' || msg.status === 'ambiguous')
+          && confirmedHostMembers.size > 0
+          ? (hostUnshownAbsorbedCount ?? confirmedHostMembers.size)
+          : 0;
+        const recoveryAbsorbedHostId = absorbedLinkEligible() && absorbedHost ? absorbedHost.hostTurnId : undefined;
+        const recoveryAbsorbedIndependent = !!recoveryAbsorbedHostId && !recoveryFoldedIntoHost;
+        const foldedAbsorbedTurnIds = [...foldedAbsorbedMembersForRecovery];
+        const ordinaryRecoveryTerminal = recoveryAbsorbedHostId || recoveryUnprocessedQueuedCount > 0
+          || foldedAbsorbedTurnIds.length > 0
+          ? {
+              ...msg,
+              ...(recoveryAbsorbedHostId ? { absorbedIntoHostTurnId: recoveryAbsorbedHostId } : {}),
+              ...(recoveryAbsorbedIndependent ? { absorbedRecoveryIndependent: true } : {}),
+              ...(recoveryUnprocessedQueuedCount > 0 ? { unprocessedQueuedCount: recoveryUnprocessedQueuedCount } : {}),
+              ...(foldedAbsorbedTurnIds.length > 0 ? { foldedAbsorbedTurnIds } : {}),
+            }
+          : msg;
         const recoveryOwnsTerminal = (!ordinaryHttpTerminal && msg.status !== 'completed'
-          && ordinaryTurnRecoveryHandlesTerminal(ds.session, msg))
+          && ordinaryTurnRecoveryHandlesTerminal(ds.session, ordinaryRecoveryTerminal))
           || readonlyContinuationOwnsTerminal;
         let recoveryHandled = false;
         // `turn.finished` means this durable callback accepted the worker
@@ -31232,7 +31539,7 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewCompleted(msg.turnId);
         }
         try {
-          if (!ordinaryHttpTerminal) handleOrdinaryTurnRecoveryTerminal(ds.session, msg);
+          if (!ordinaryHttpTerminal) handleOrdinaryTurnRecoveryTerminal(ds.session, ordinaryRecoveryTerminal);
           recoveryHandled = recoveryOwnsTerminal;
         } catch (err) {
           // Recovery projection is durable fail-closed state, but a temporary
@@ -31678,6 +31985,7 @@ function setupWorkerHandlers(
             recoveryHandled,
             onClassified: outcome => { delivered = outcome === 'delivered'; },
             isFinalDelivered: answered,
+            ...(absorbedLinkEligible() && absorbedHost ? { fallbackTurnId: absorbedHost.hostTurnId } : {}),
           }).then(async () => {
             if (!usesOutcomeBasedTurnReactions(ds)) return;
             // The persistent delivery owner may still be reconciling a provider
@@ -31794,8 +32102,21 @@ function setupWorkerHandlers(
         if (replyCardRowsWanted && replyCardRoute !== 'receipt' && replyCardRoute !== 'transcript_rows' && replyCardRoute !== 'unified') {
           logger.info(`[${t}] Reply card rows skipped for ${msg.turnId.substring(0, 16)}: ${replyCardRoute}`);
         }
+        const foldAbsorbedLegacyReceipt = shouldFoldAbsorbedTurnReplyCard({
+          turnId: msg.turnId,
+          absorbedIntoTurnId: absorbedHost?.hostTurnId,
+          absorbedCoverage: msg.absorbedCoverage,
+          scope: ds.scope,
+          privateReply: isPrivateReplySession,
+          samePrivateReplyRecipient: absorbedSamePrivateRecipient(),
+          memberHasCrossChatOrigin: absorbedCrossChatOrigin,
+          hasOwnFinal: !!visibleCarrier || ownAnswered(),
+          requiresReplyUnanswered: requiresReply && msg.status === 'completed' && !answered(),
+          sameDestination: absorbedSameDestination(),
+        });
         const shouldPostTerminalReceipt = terminalReceiptKind !== undefined
-          && terminalReceiptRouteEligible;
+          && terminalReceiptRouteEligible
+          && !foldAbsorbedLegacyReceipt;
         // Interim-only turns get no synchronous footer decision. Wait for the
         // turn's final-output drain and re-read the carrier: a fallback final
         // landing in that window is the authoritative completion card and must
@@ -31878,7 +32199,7 @@ function setupWorkerHandlers(
           // would advertise 「已处理 · 判定无需回复」 over a turn that is still
           // working — and beginNewTurn has already passed, so nothing clears it.
           // Unknown lineage (HTTP/async-only sessions) stays trusted.
-          if (!ds.currentTurnId || ds.currentTurnId === msg.turnId) {
+          if (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)) {
             ds.silentIdleTurnId = msg.turnId;
             if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
           }
@@ -31918,7 +32239,7 @@ function setupWorkerHandlers(
                 // during the backoff or the reads. A write that already landed is
                 // caught by the readback (any receipt counts as applied) and the
                 // stable uuid.
-                const superseded = () => !!ds.currentTurnId && ds.currentTurnId !== msg.turnId;
+                const superseded = () => !!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId);
                 try {
                   const patched = await patchTurnTerminalCarrier(ds, carrier.messageId, kind, superseded,
                     () => { footerWriteAttempted = true; });
@@ -31965,7 +32286,7 @@ function setupWorkerHandlers(
             // also accepted: scheduleActiveRuntimePatch records a pending
             // refresh that the POST completion immediately reconciles.
             if (!carrier
-              && (!ds.currentTurnId || ds.currentTurnId === msg.turnId)
+              && (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))
               && !!ds.streamCardId) {
               if (kind === 'silent') {
                 ds.silentIdleTurnId = msg.turnId;
@@ -31982,7 +32303,7 @@ function setupWorkerHandlers(
             // after type-ahead because it is bound to the old turn itself;
             // a new bottom-of-thread strip would incorrectly claim that the
             // newer turn is awaiting input.
-            if (ds.currentTurnId && ds.currentTurnId !== msg.turnId) {
+            if (ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)) {
               logger.debug(
                 `[${t}] Skipped stale terminal receipt for ${msg.turnId.substring(0, 8)}`,
               );
@@ -31996,7 +32317,7 @@ function setupWorkerHandlers(
               const delayMs = TERMINAL_RECEIPT_RETRY_BACKOFF_MS[attempt];
               if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
               if (!ownsLifecycleMutation()
-                || (ds.currentTurnId && ds.currentTurnId !== msg.turnId)) {
+                || (ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
                 logger.debug(
                   `[${t}] Skipped stale terminal receipt for ${msg.turnId.substring(0, 8)}`,
                 );
@@ -33127,6 +33448,49 @@ function setupWorkerHandlers(
         // turn_terminal type narrowing on the mutable `msg` binding.
         const historicalSessionId = msg.sessionId;
         const historicalDispatchAttempt = msg.dispatchAttempt;
+        const historicalPrivateReply = privateReplyEnabled(ds.session);
+        const historicalTurnHasCrossChatOrigin = (id: string): boolean =>
+          !!(ds.session.turnReplyContexts?.[id]?.crossChatOrigin
+            || ds.session.replyTargets?.[id]?.crossChatOrigin);
+        const historicalHostSettledMember = (
+          hostTurnId: string,
+          hostDispatchAttempt: number | undefined,
+          memberTurnId: string,
+        ): boolean => {
+          try {
+            const record = new TurnSendLedger(config.session.dataDir).read({
+              larkAppId: ds.larkAppId,
+              sessionId: historicalSessionId,
+              turnId: hostTurnId,
+              ...(hostDispatchAttempt !== undefined ? { dispatchAttempt: hostDispatchAttempt } : {}),
+            });
+            return !!record?.final
+              && record.dispatchAttempt === hostDispatchAttempt
+              && record.final.settledAbsorbedTurnIds?.includes(memberTurnId) === true;
+          } catch {
+            return false;
+          }
+        };
+        const historicalConfirmedMembers = new Set<string>();
+        if (msg.absorbedTurnIds?.length) {
+          for (const memberId of msg.absorbedTurnIds) {
+            if (!memberId || memberId === turnId || historicalTurnHasCrossChatOrigin(memberId)) continue;
+            const settledByLedger = historicalHostSettledMember(turnId, historicalDispatchAttempt, memberId);
+            const sameDest = ds.scope === 'thread' || settledByLedger
+              || sameChatReplyDestination(ds, turnId, memberId);
+            const samePriv = !historicalPrivateReply || settledByLedger
+              || samePrivateReplySender(ds, turnId, memberId);
+            if (sameDest && samePriv) {
+              historicalConfirmedMembers.add(memberId);
+              recordTurnAbsorption(ds, memberId, turnId, historicalDispatchAttempt);
+            }
+          }
+        }
+        for (const priorMemberId of absorbedMembersOfHost(ds, turnId)) {
+          if (!historicalConfirmedMembers.has(priorMemberId)) {
+            clearTurnAbsorption(ds, priorMemberId);
+          }
+        }
         // Legacy cards early-return inside settleTurnReplyCardTerminal. Resolve
         // the mode first so a legacy replay does no pointless sink/ledger reads
         // (and cannot emit ledger warnings). A mode probe failure must not block
@@ -33138,15 +33502,115 @@ function setupWorkerHandlers(
         } catch (error) {
           logger.warn(`[${t}] historical reply-card terminal: mode probe failed: ${error instanceof Error ? error.message : String(error)}`);
         }
-        const historicalCardTerminal = historicalLegacy
-          ? msg
-          : cardTerminalForHistoricalReply(msg, readHistoricalSink(journal, historicalSessionId, turnId), () =>
-            new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
-              larkAppId: ds.larkAppId, sessionId: historicalSessionId, turnId, dispatchAttempt: historicalDispatchAttempt,
-            })?.messageId);
-        await settleTurnReplyCardTerminal(ds, historicalCardTerminal,
-          (body, type, uuid, beforeWrite) => scopedReply(body, type, turnId, { uuid, beforeWrite }), ownsDisplay)
-          .catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
+        const historicalReplyStore = new TurnReplyCardStore(config.session.dataDir);
+        let historicalOwnRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+        if (!historicalLegacy) {
+          try {
+            historicalOwnRecord = historicalReplyStore.read(replyCardKey(ds, turnId, historicalDispatchAttempt));
+          } catch { /* unreadable record falls through to normal publisher */ }
+        }
+        const historicalSink = historicalLegacy ? undefined : readHistoricalSink(journal, historicalSessionId, turnId);
+        const historicalRequiresReply = historicalSink?.kind === 'im' && historicalSink.answerRequired === true;
+        const readHistoricalOwnFinalId = () => new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+          larkAppId: ds.larkAppId, sessionId: historicalSessionId, turnId, dispatchAttempt: historicalDispatchAttempt,
+        })?.messageId;
+        const historicalAbsorbedHost = msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== turnId && msg.absorbedCoverage
+          ? { hostTurnId: msg.absorbedIntoTurnId, hostDispatchAttempt: msg.absorbedIntoDispatchAttempt }
+          : undefined;
+        const historicalSettledByHost = historicalAbsorbedHost
+          ? historicalHostSettledMember(historicalAbsorbedHost.hostTurnId, historicalAbsorbedHost.hostDispatchAttempt, turnId)
+          : false;
+        const historicalSameDest = historicalAbsorbedHost
+          ? (ds.scope === 'thread'
+            || historicalSettledByHost
+            || sameChatReplyDestination(ds, historicalAbsorbedHost.hostTurnId, turnId))
+          : false;
+        const historicalSamePriv = historicalAbsorbedHost
+          ? (!historicalPrivateReply
+            || historicalSettledByHost
+            || samePrivateReplySender(ds, historicalAbsorbedHost.hostTurnId, turnId))
+          : false;
+        let historicalOwnLedgerFinal = false;
+        if (!historicalLegacy && (historicalAbsorbedHost || msg.supersededFinalDelivered === true)) {
+          try { historicalOwnLedgerFinal = !!readHistoricalOwnFinalId(); } catch { /* fail closed below */ }
+        }
+        const historicalRequiresReplyUnanswered = historicalRequiresReply
+          && msg.status === 'completed'
+          && !historicalOwnLedgerFinal
+          && !historicalSettledByHost;
+        let historicalHostUnshownCount = 0;
+        if (!historicalLegacy && (msg.status === 'failed' || msg.status === 'ambiguous') && historicalConfirmedMembers.size > 0) {
+          for (const memberId of historicalConfirmedMembers) {
+            let memberRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+            try {
+              memberRecord = historicalReplyStore.read(replyCardKey(ds, memberId));
+            } catch { /* unreadable record treated as unshown */ }
+            const memberAlreadyVisible = !!memberRecord?.messageId
+              || !!memberRecord?.pendingCreate
+              || !!memberRecord?.finalCard
+              || memberRecord?.externalFinal === true;
+            if (!memberAlreadyVisible) historicalHostUnshownCount++;
+          }
+        }
+        const historicalMemberHasVisibleCard = !!historicalOwnRecord?.messageId || !!historicalOwnRecord?.pendingCreate;
+        const historicalFoldAbsorbed = !historicalLegacy && shouldFoldAbsorbedTurnReplyCard({
+          turnId,
+          absorbedIntoTurnId: historicalAbsorbedHost?.hostTurnId,
+          absorbedCoverage: msg.absorbedCoverage,
+          status: msg.status,
+          memberHasVisibleCard: historicalMemberHasVisibleCard,
+          scope: ds.scope,
+          privateReply: historicalPrivateReply,
+          samePrivateReplyRecipient: historicalSamePriv,
+          memberHasCrossChatOrigin: historicalAbsorbedHost ? historicalTurnHasCrossChatOrigin(turnId) : false,
+          hasOwnFinal: !!historicalOwnRecord?.finalCard || historicalOwnRecord?.externalFinal === true || historicalOwnLedgerFinal,
+          requiresReplyUnanswered: historicalRequiresReplyUnanswered,
+          sameDestination: historicalSameDest,
+        });
+        const historicalSupersededAllowed = !historicalLegacy
+          && !historicalFoldAbsorbed
+          && msg.supersededFinalDelivered === true
+          && msg.status === 'completed'
+          && !(historicalRequiresReply && !historicalOwnLedgerFinal)
+          && !historicalOwnRecord?.finalCard;
+        const historicalRetireUnshownSuperseded = historicalSupersededAllowed
+          && !historicalOwnRecord?.messageId
+          && !historicalOwnRecord?.pendingCreate;
+        const historicalMarkVisibleSuperseded = historicalSupersededAllowed
+          && !historicalRetireUnshownSuperseded;
+        const historicalReplySend: Parameters<typeof settleTurnReplyCardTerminal>[2] =
+          (body, type, uuid, beforeWrite) => scopedReply(body, type, turnId, { uuid, beforeWrite });
+        if (historicalFoldAbsorbed || historicalRetireUnshownSuperseded) {
+          await retireReplyCardDisplay(ds, {
+            turnId,
+            dispatchAttempt: historicalDispatchAttempt,
+            silent: true,
+            ...(historicalFoldAbsorbed && msg.status !== 'completed'
+              ? {
+                  phase: msg.status,
+                  durationMs: msg.durationMs,
+                  completedAtMs: msg.completedAtMs,
+                }
+              : {}),
+          }, historicalReplySend, ownsDisplay)
+            .catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
+        } else {
+          if (historicalMarkVisibleSuperseded) {
+            await historicalReplyStore.noteExternalFinal(
+              replyCardKey(ds, turnId, historicalDispatchAttempt),
+              ds.chatId,
+            ).catch(() => false);
+          }
+          const baseHistoricalCardTerminal = historicalLegacy
+            ? msg
+            : cardTerminalForHistoricalReply(msg, historicalSink, () =>
+              readHistoricalOwnFinalId() ?? (historicalSettledByHost ? 'host-settled' : undefined));
+          const historicalCardTerminal = historicalHostUnshownCount > 0
+            ? { ...baseHistoricalCardTerminal, unprocessedQueuedCount: historicalHostUnshownCount }
+            : baseHistoricalCardTerminal;
+          await settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay)
+            .catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
+        }
       }
     }
     let physicalExitClaimOwner: string | undefined;
@@ -34892,7 +35356,7 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
-      const canSendReplyFile = effectiveCliId === 'minimax' && !managedReceiver && !imOrigin
+      const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
       const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
@@ -35026,9 +35490,9 @@ function deliverFinalOutput(
           && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
           && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
       });
-      if (effectiveCliId === 'minimax' && msg.turnFailed
+      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && msg.turnFailed
           && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')) {
-        // MiniMax uses the legacy reply-card path. Keep the machine-readable
+        // MiniMax/AtomCode use the legacy reply-card path. Keep the machine-readable
         // reason visible on that actual carrier, even when the native message
         // is generic; the ordered terminal independently owns settlement.
         // This bounded, allowlisted code row fits within fitBuiltCard's

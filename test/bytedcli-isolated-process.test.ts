@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
@@ -10,17 +10,35 @@ import { runBytedcliExecClient } from '../src/cli/bytedcli-exec.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
-import { isolateBytedcliInvocation } from '../src/core/bytedcli-isolated-process.js';
+import { bytedcliBindMetadataTrusted, bytedcliHostNetworkBindOwnership, isolateBytedcliInvocation } from '../src/core/bytedcli-isolated-process.js';
 import * as systemBwrap from '../src/core/system-bwrap.js';
 import { discoverBytedcliDbRuntime } from '../src/core/bytedcli-broker-process.js';
+import { copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+describe('read-only bind ownership', () => {
+  const file = (uid: number, mode = 0o100644) => ({ uid, mode, isFile: () => true, isDirectory: () => false });
+  it('accepts a non-writable resolver-service file as data, never as system code', () => {
+    expect(bytedcliBindMetadataTrusted(file(989), 'host-data')).toBe(true);
+    expect(bytedcliBindMetadataTrusted(file(989), 'system-code')).toBe(false);
+    expect(bytedcliBindMetadataTrusted(file(0), 'system-code')).toBe(true);
+    expect(bytedcliBindMetadataTrusted(file(989), bytedcliHostNetworkBindOwnership('/etc/resolv.conf'))).toBe(true);
+  });
+  it.each(['/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/pki/tls/certs'])('keeps %s root-owned', path => {
+    expect(bytedcliBindMetadataTrusted(file(989), bytedcliHostNetworkBindOwnership(path))).toBe(false);
+  });
+  it('still rejects group/other-writable data and non-file mounts', () => {
+    expect(bytedcliBindMetadataTrusted(file(989, 0o100664), 'host-data')).toBe(false);
+    expect(bytedcliBindMetadataTrusted({ ...file(0), isFile: () => false }, 'host-data')).toBe(false);
+  });
+});
 
 describe.skipIf(process.platform !== 'linux')('real Linux business isolation', () => {
   it.each([false, true])('passes selected lease and SQL to a frozen DB fixture (hardlinked=%s), rejects tamper before another lease', async hardlinked => {
     const root=mkdtempSync(join(tmpdir(),'bytedcli-db-isolation-'));roots.push(root);
     const install=join(root,'install');mkdirSync(install);const native=join(install,'cli.cjs'),db=join(root,'db-cli'),secret=join(root,'host-secret');
-    const node=realpathSync(process.versions.bun?'/usr/bin/node':process.execPath);writeFileSync(secret,'fixture-private');
+    const node=copyTrustedNodeExecutable(root);writeFileSync(secret,'fixture-private');
     writeFileSync(db,`#!${node}\nconst fs=require('node:fs');let visible=false,writable=false;try{fs.readFileSync(${JSON.stringify(secret)});visible=true}catch{}try{fs.writeFileSync(__filename,'tamper');writable=true}catch{}
 console.log(JSON.stringify({argv:process.argv.slice(2),selectedLease:process.env.BYTEDCLI_USER_CLOUD_JWT==='fixture-db-jwt',visible,writable,sourceVisible:fs.existsSync(${JSON.stringify(db)}),noUpdate:process.env.BYTEDCLI_DB_NO_AUTO_UPDATE}));`);chmodSync(db,0o700);
     writeFileSync(native,`const fs=require('node:fs'),cp=require('node:child_process'),args=process.argv.slice(2),i=args.indexOf('query');
@@ -62,7 +80,7 @@ hostWrite:writable(targets.secret),policyWrite:writable(targets.policy),installW
 hostProc:readable('/proc/'+targets.pid+'/cmdline'),procRoot:readable('/proc/1/root'+targets.secret),
 input:input&&input!=='--site'?fs.readFileSync(input).toString('base64'):null,homeWrite:writable(process.env.HOME+'/scratch')}));`);
     chmodSync(fixture, 0o600);
-    const node = realpathSync(process.versions.bun ? '/usr/bin/node' : process.execPath);
+    const node = copyTrustedNodeExecutable(root);
     const audit: any[] = []; const providers: string[] = [];
     const lease = (identity: 'machine' | 'actor') => { providers.push(identity); return { kind: identity, source: identity === 'machine' ? 'machine' as const : 'local' as const,
       region: 'cn' as const, jwt: 'fixture-lease-only', expiresAt: Date.now() + 60_000, accountFingerprint: 'sha256:fixture', stillCurrent: async () => undefined }; };

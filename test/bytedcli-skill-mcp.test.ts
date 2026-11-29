@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { discoverSkillMcpRuntime, createSkillMcpRunner } from '../src/core/bytedcli-skill-mcp.js';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots:string[]=[];afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 it('fixed MCP fake runs under native isolation through actual executor with selected lease only',async()=>{
  const root=mkdtempSync(join(tmpdir(),'skill-mcp-'));roots.push(root);
@@ -12,7 +13,7 @@ it('fixed MCP fake runs under native isolation through actual executor with sele
  writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'@byted/mcp-proxy',version:'1.3.21',type:'module',bin:{'mcp-proxy':'dist/index.js'}}));
  writeFileSync(entry,`import{createInterface}from'node:readline';import{existsSync}from'node:fs';const r=createInterface({input:process.stdin});r.on('line',line=>{const q=JSON.parse(line);if(!q.id)return;const result=q.id===1?{protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'fake',version:'1'}}:{content:[{type:'text',text:JSON.stringify({tool:q.params.name,args:q.params.arguments,credential:process.env.USER_JWT_TOKEN,psm:process.env.MCP_SERVER_PSM,region:process.env.MCP_GATEWAY_REGION,hostVisible:existsSync(${JSON.stringify(join(root,'secret'))})})}]};console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result}));});`);
  writeFileSync(join(root,'secret'),'host fake secret');
- const runtime=discoverSkillMcpRuntime(pkg,process.execPath);expect(runtime).toBeDefined();
+ const runtime=discoverSkillMcpRuntime(pkg,copyTrustedNodeExecutable(root));expect(runtime).toBeDefined();
  const lease:any={jwt:'fake-selected-lease',kind:'actor',region:'cn',source:'local',expiresAt:Date.now()+120000,accountFingerprint:'sha256:actor',stillCurrent:async()=>undefined};
  const executor=new BytedcliExecutor({privateRoot:join(root,'private'),trustedCli:async()=>{throw new Error('native CLI not used');},leases:{actor:async()=>lease,machine:async()=>lease},audit:{append:async()=>{}},hostApi:createSkillMcpRunner(runtime,{})});
  try {

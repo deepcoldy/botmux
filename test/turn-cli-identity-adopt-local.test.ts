@@ -23,8 +23,17 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async () => (mintImpl ? mintImpl() : minted)),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local', completeToken: 'tok' })),
+  bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
-vi.mock('../src/services/cli-auth-epoch.js', () => ({ readCliAuthEpoch: () => authEpoch }));
+vi.mock('../src/services/cli-auth-epoch.js', () => ({
+  readCliAuthEpoch: () => authEpoch,
+  bumpCliAuthEpoch: () => ++authEpoch,
+  cliAuthEpochAllows: () => true,
+  stampCliAuthEpoch: () => undefined,
+}));
 vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
   trackBytedcliIdentityRenewal: (...args: unknown[]) => trackRenewal(...args),
 }));

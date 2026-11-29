@@ -1,14 +1,16 @@
 import {afterEach,expect,it,vi} from 'vitest';
-import {chmodSync,closeSync,existsSync,fsyncSync,linkSync,lstatSync,mkdtempSync,mkdirSync,openSync,readFileSync,symlinkSync,rmSync,writeFileSync,writeSync} from 'node:fs';
+import {chmodSync,closeSync,existsSync,fsyncSync,linkSync,lstatSync,mkdtempSync,mkdirSync,openSync,readFileSync,realpathSync,symlinkSync,rmSync,writeFileSync,writeSync} from 'node:fs';
 import {bytedcliMinimalEnv} from '../src/core/bytedcli-broker-process.js';
 import {snapshotBytedcliDbCodeCopy,snapshotBytedcliTrustedFiles} from '../src/core/bytedcli-runtime-integrity.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
+import {copyTrustedNodeExecutable} from './helpers/ts-runner.js';
 import {bytedcliTrustedHostLayout} from '../src/core/bytedcli-broker.js';
 import {createBytedcliHostOperationPolicyReader} from '../src/core/bytedcli-host-operation-policy.js';
 import {parseBytedcliBrokerConfig} from '../src/global-config.js';
 const roots:string[]=[];
+const trustedPath=(root:string,...directories:string[])=>[...directories,dirname(copyTrustedNodeExecutable(root))].join(':');
 afterEach(()=>{vi.unstubAllEnvs();for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
 it('uses a configured dedicated CLI without admitting unrelated global hardlinks',()=>{
  const root=mkdtempSync(join(tmpdir(),'broker-dedicated-'));roots.push(root);vi.stubEnv('HOME',root);
@@ -17,7 +19,7 @@ it('uses a configured dedicated CLI without admitting unrelated global hardlinks
  const entry=join(dedicated,'bytedcli.js');writeFileSync(entry,'reviewed code');
  writeFileSync(join(global,'bytedcli.js'),'global code');symlinkSync(join(global,'bytedcli.js'),join(bin,'bytedcli'));
  const unrelated=join(root,'global/node_modules/other-tool');mkdirSync(unrelated);writeFileSync(join(unrelated,'tool.exe'),'other tool');linkSync(join(unrelated,'tool.exe'),join(root,'external-alias'));
- vi.stubEnv('PATH',bin);
+ vi.stubEnv('PATH',trustedPath(root,bin));
  expect(bytedcliTrustedHostLayout().runtimeStillCurrent()).toBe(false);
  const config=parseBytedcliBrokerConfig({cliEntrypoint:entry});
  const layout=bytedcliTrustedHostLayout(config);
@@ -26,7 +28,7 @@ it('uses a configured dedicated CLI without admitting unrelated global hardlinks
  writeFileSync(entry,'changed reviewed code');expect(layout.runtimeStillCurrent()).toBe(false);
 });
 it.each(['missing','hardlink','search-root-created','alias-replaced'])('never falls back after configured CLI %s',mode=>{
- const root=mkdtempSync(join(tmpdir(),'broker-dedicated-invalid-'));roots.push(root);vi.stubEnv('HOME',root);vi.stubEnv('PATH',root);
+ const root=mkdtempSync(join(tmpdir(),'broker-dedicated-invalid-'));roots.push(root);vi.stubEnv('HOME',root);vi.stubEnv('PATH',trustedPath(root,root));
  const dist=join(root,'install/node_modules/@bytedance-dev/bytedcli/dist');mkdirSync(dist,{recursive:true});
  const entry=join(dist,'bytedcli.js'),alias=join(root,'cli-alias');writeFileSync(entry,'reviewed');symlinkSync(entry,alias);
  if(mode==='missing')rmSync(entry);
@@ -72,6 +74,19 @@ it.each(['target-write','alias-replace'])('invalidates frozen certificate author
  if(mode==='target-write')writeFileSync(target,'replacement');
  else {rmSync(alias);const second=join(root,'second');writeFileSync(second,'second');symlinkSync(second,alias);}
  expect(layout.runtimeStillCurrent()).toBe(false);
+});
+it('omits absent executable mount leaves without weakening absent-root invalidation',()=>{
+ const root=mkdtempSync(join(tmpdir(),'broker-absent-mounts-'));roots.push(root);vi.stubEnv('HOME',root);vi.stubEnv('PATH',trustedPath(root,root));
+ const dist=join(root,'install/node_modules/@bytedance-dev/bytedcli/dist');mkdirSync(dist,{recursive:true});
+ const entry=join(dist,'bytedcli.js');writeFileSync(entry,'reviewed');
+ const layout=bytedcliTrustedHostLayout(parseBytedcliBrokerConfig({cliEntrypoint:entry}));
+ expect(layout.executableReadOnlyRoots.length).toBeGreaterThan(0);
+ expect(layout.executableReadOnlyRoots.every(path=>existsSync(path))).toBe(true);
+ expect(layout.executableReadOnlyRoots).not.toContain(realpathSync(root));
+ const missingDb=join(root,'.local/share/bytedcli/dependency/db/node_modules/@bytedance-dev/db-cli/bin/db-cli-linux-amd64');
+ expect(existsSync(missingDb)).toBe(false);expect(layout.executableReadOnlyRoots).not.toContain(missingDb);
+ const absentSearchRoot=join(dist,'node_modules');expect(layout.executableReadOnlyRoots).not.toContain(absentSearchRoot);
+ expect(layout.runtimeStillCurrent()).toBe(true);mkdirSync(absentSearchRoot);expect(layout.runtimeStillCurrent()).toBe(false);
 });
 it('protects canonical future/profile paths reached through a lexical alias',()=>{
  const root=mkdtempSync(join(tmpdir(),'broker-layout-'));roots.push(root);const actual=join(root,'actual'),alias=join(root,'alias');mkdirSync(actual);symlinkSync(actual,alias);
