@@ -286,6 +286,19 @@ describe('owner presentation in persisted reply cards', () => {
     expect(hasFooter(shortProcess, card)).toBe(true);
   });
 
+  it('preserves a legacy numeric footer id when the record contains only the same Ask', () => {
+    _resetForTest();
+    const record = store.read(key)!;
+    const previous = JSON.parse(record.lastCard!);
+    const footer = previous.body.elements.find((element: any) => element.tag === 'markdown'
+      && typeof element.element_id === 'string' && element.element_id.startsWith('botmux_turn_control_ask_'));
+    expect(footer).toBeDefined();
+    footer.element_id = 'botmux_turn_control_ask_4';
+    record.lastCard = JSON.stringify(previous);
+    const upgraded = buildTurnReplyCard(record, { ...presentation, preserveStoredAskFooter: true });
+    expect(hasFooter(upgraded, card)).toBe(true);
+  });
+
   it('refreshes owner policy when a recovery PATCH failed before permissions changed', async () => {
     const originalFooter = deadlineLine(card, 'zh');
     const patch = io.patch;
