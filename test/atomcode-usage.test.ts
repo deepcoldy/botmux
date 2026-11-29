@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
@@ -21,7 +21,16 @@ import {
 } from '../src/services/transcript-resolver.js';
 import { modelTokenDeltas, normalizeModelTokenUsage } from '../src/services/model-token-usage.js';
 import { resolvePricingConfig } from '../src/services/model-pricing.js';
-import { recordSessionUsage } from '../src/services/usage-ledger.js';
+import {
+  __resetUsageLedgerMemoryForTest,
+  anchorSessionUsage,
+  anchorUsageForDaemonSession,
+  recordSessionUsage,
+  recordUsageForDaemonSession,
+} from '../src/services/usage-ledger.js';
+import { createSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
+import { buildContextUsage } from '../src/core/session-context-usage.js';
+import { config } from '../src/config.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { cardUsageFooterSegment } from '../src/im/lark/md-card.js';
 
@@ -176,7 +185,7 @@ describe('AtomCode native session usage and context accounting', () => {
     });
     expect(snapshot.turnTokens).toEqual({ in: 22586, out: 48 });
     expect(getSessionTokenUsage(query())).toEqual(snapshot.tokens);
-    expect(getSessionUsageWithContext(query())).toEqual({ snapshot });
+    expect(getSessionUsageWithContext(query()).snapshot).toEqual(snapshot);
 
     registerAtomcodeBot('ac-bot');
     const { getDaemonStreamingCardUsageSnapshot } = await import('../src/core/worker-pool.js');
@@ -219,6 +228,30 @@ describe('AtomCode native session usage and context accounting', () => {
     // Footer variant renders context-only cleanly.
     expect(cardUsageFooterSegment(cardUsage, 'zh', 'footer')).toContain('22.6K/512K (4%)');
     expect(cardUsageFooterSegment(cardUsage, 'zh', 'footer')).not.toContain('↑68K');
+  });
+
+  it('emits mtime-backed observation for the Dashboard context projection', () => {
+    const indexPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 1000, model_usage: [{ provider_id: 'p', model_id: 'm', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    });
+
+    const result = getSessionUsageWithContext(query());
+    expect(result.contextObservation).toEqual({
+      measuredAtMs: Math.round(statSync(indexPath).mtimeMs),
+      compactions: null,
+      source: 'atomcode-index',
+    });
+    expect(buildContextUsage(result)).toEqual({
+      usedTokens: 100,
+      windowTokens: 1000,
+      compactions: null,
+      measuredAt: Math.round(statSync(indexPath).mtimeMs),
+      source: 'atomcode-index',
+    });
   });
 
   it('preserves monotonic cumulative totals across compaction/detached usage, merges providers by model_id, and records clean ledger deltas', () => {
@@ -461,6 +494,49 @@ describe('AtomCode native session usage and context accounting', () => {
     expect(readAtomcodeUsage(join(root, 'sessions', 'aaaaaaaaaaaaaaaa', `${NATIVE_ID}.index`), WIRE_ID, true)).toBeNull();
   });
 
+  it('honors persisted /cli launch facts instead of reapplying the bot ATOMCODE_HOME', () => {
+    const ambientPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 500, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'ambient', tokens: { input: 500, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    const customHome = join(root, 'custom-cli-home');
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 900, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'custom', tokens: { input: 900, output: 90, cached_input: 0 } }] },
+      ],
+    }, { home: customHome, bucket: 'dddddddddddddddd' });
+    registerAtomcodeBot('cli-selected-bot', { env: { ATOMCODE_HOME: customHome } });
+
+    const previousDataDir = config.session.dataDir;
+    config.session.dataDir = join(root, 'session-store');
+    initSessionStore('cli-selected-bot', { owner: true });
+    try {
+      const session = createSession('oc_atomcode_cli', 'om_atomcode_cli', 'AtomCode /cli', 'group', 'thread');
+      Object.assign(session, {
+        larkAppId: 'cli-selected-bot',
+        cliId: 'atomcode',
+        cliSessionId: WIRE_ID,
+        workingDir: '/tmp/atomcode-proj',
+        cliLaunchSnapshot: { version: 1, state: 'resolved', entryId: 'atomcode', cliId: 'atomcode' },
+      });
+      updateSession(session);
+      const q = query({ sessionId: session.sessionId, larkAppId: 'cli-selected-bot' });
+
+      expect(resolveSessionTranscriptPath(q)).toEqual({ path: ambientPath, kind: 'atomcode' });
+      expect(getSessionUsageSnapshot(q).tokens).toMatchObject({ inputTokens: 500, model: 'ambient' });
+    } finally {
+      initSessionStore('atomcode-usage-cleanup');
+      config.session.dataDir = previousDataDir;
+    }
+  });
+
   it('enforces 4 MiB ceiling, v<=1 schema bound, strict null/negative rejection, FIFO non-blocking guard, and post-cache parent-symlink refresh', () => {
     const limit = 4 * 1024 * 1024;
     const baseObj = {
@@ -624,6 +700,123 @@ describe('AtomCode native session usage and context accounting', () => {
     });
     vi.advanceTimersByTime(1_001);
     expect(readAtomcodeUsage(indexPath, WIRE_ID, false)?.tokens?.in).toBe(600);
+  });
+
+  it('re-runs duplicate bucket disambiguation on fresh reads while the cached file remains valid', () => {
+    const oldPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/unrelated-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 1000, model_usage: [{ provider_id: 'p', model_id: 'old', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'aaaaaaaaaaaaaaaa' });
+    expect(resolveSessionTranscriptPath(query())).toEqual({ path: oldPath, kind: 'atomcode' });
+    const oldCheckpoint = getSessionTokenUsage(query(), true)?.nativeCheckpoint;
+    expect(oldCheckpoint).toEqual(expect.any(String));
+
+    const newPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 900, ctx_window: 1000, model_usage: [{ provider_id: 'p', model_id: 'new', tokens: { input: 900, output: 90, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'bbbbbbbbbbbbbbbb' });
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(newPath, future, future);
+
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, '/tmp/atomcode-proj')).toBe(newPath);
+    expect(resolveSessionTranscriptPath(query())).toEqual({ path: newPath, kind: 'atomcode' });
+    expect(getSessionTokenUsage(query(), true)?.nativeCheckpoint).not.toBe(oldCheckpoint);
+    expect(getSessionUsageSnapshot(query()).tokens).toMatchObject({ inputTokens: 900, model: 'new' });
+  });
+
+  it('does not rebill a higher duplicate when lower/higher bucket mtimes alternate', () => {
+    const sessionId = 'atomcode-duplicate-ledger';
+    const ledgerDir = join(root, 'duplicate-ledger');
+    const usageData = (input: number) => ({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm', tokens: { input, output: 0, cached_input: 0 } }] },
+      ],
+    });
+    const a = writeIndex(usageData(100), { bucket: 'aaaaaaaaaaaaaaaa' });
+    utimesSync(a, new Date(200_000), new Date(200_000));
+    const q = query({ sessionId });
+    anchorSessionUsage({
+      sessionId, cliId: 'atomcode', cliSessionId: WIRE_ID,
+      usage: getSessionTokenUsage(q)!, ledgerDir, now: new Date(1_000_000),
+    });
+    const ds = {
+      session: { sessionId, cliId: 'atomcode', cliSessionId: WIRE_ID, workingDir: '/tmp/atomcode-proj' },
+      workingDir: '/tmp/atomcode-proj',
+    } as any;
+
+    const b = writeIndex(usageData(300), { bucket: 'bbbbbbbbbbbbbbbb' });
+    utimesSync(b, new Date(300_000), new Date(300_000));
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) }))
+      .toMatchObject({ inputTokens: 200 });
+
+    utimesSync(a, new Date(400_000), new Date(400_000));
+    expect(getSessionTokenUsage(q)?.inputTokens).toBe(300);
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) })).toBeNull();
+
+    utimesSync(b, new Date(500_000), new Date(500_000));
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) })).toBeNull();
+  });
+
+  it('retains the persisted ledger high-water across AtomCode bucket checkpoint regressions', () => {
+    const sessionId = 'atomcode-ledger-checkpoint-high-water';
+    const ledgerDir = join(root, 'checkpoint-ledger');
+    const usage = (inputTokens: number, nativeCheckpoint: string) => ({
+      inputTokens, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+      in: inputTokens, out: 0, model: 'm', turns: 1, nativeCheckpoint,
+    });
+    const base = { sessionId, cliId: 'atomcode' as const, cliSessionId: WIRE_ID, ledgerDir };
+    anchorSessionUsage({ ...base, usage: usage(100, 'bucket-a'), now: new Date(1_000_000) });
+
+    expect(recordSessionUsage({ ...base, usage: usage(300, 'bucket-b'), now: new Date(1_001_000) }))
+      .toMatchObject({ inputTokens: 200 });
+    // Rebuild the baseline from persistent state rather than relying on the
+    // in-memory high-water installed by the previous call.
+    __resetUsageLedgerMemoryForTest();
+    expect(recordSessionUsage({ ...base, usage: usage(100, 'bucket-a'), now: new Date(1_002_000) })).toBeNull();
+    expect(recordSessionUsage({ ...base, usage: usage(300, 'bucket-b'), now: new Date(1_003_000) })).toBeNull();
+  });
+
+  it('treats a changed AtomCode native session id as a new ledger generation', () => {
+    const sessionId = 'atomcode-native-new-generation';
+    const ledgerDir = join(root, 'new-generation-ledger');
+    const ds = {
+      session: {
+        sessionId, cliId: 'atomcode', cliSessionId: 'acp-old-native', workingDir: '/tmp/atomcode-proj',
+      },
+      workingDir: '/tmp/atomcode-proj',
+    } as any;
+    const writeNative = (nativeId: string, input: number) => writeIndex({
+      v: 1,
+      id: nativeId,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 100000, model_usage: [{ provider_id: 'p', model_id: 'm', tokens: { input, output: 0, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'same-bucket', fileId: nativeId });
+
+    writeNative('old-native', 1000);
+    anchorUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_000_000) });
+    ds.session.cliSessionId = 'acp-new-native';
+
+    writeNative('new-native', 10);
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_001_000) })).toBeNull();
+    writeNative('new-native', 20);
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_002_000) }))
+      .toMatchObject({ inputTokens: 10 });
+    writeNative('new-native', 1100);
+    expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date(1_003_000) }))
+      .toMatchObject({ inputTokens: 1080 });
   });
 
   it('clamps context occupancy at 100% when native used_tokens exceeds the window (e.g. mid-session model switch)', () => {

@@ -22,7 +22,8 @@ import { minimaxDataDirForBot } from './minimax-paths.js';
 import { atomcodeDataDir } from './atomcode-models.js';
 import { findAtomcodeSessionIndexPath, normalizeAtomcodeNativeSessionId } from './atomcode-usage.js';
 import { getBot } from '../bot-registry.js';
-import { botOneShotEnv } from '../core/session-env-resolve.js';
+import { botOneShotEnv, resolveSessionEnv } from '../core/session-env-resolve.js';
+import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 
 /** Kimi path hits are re-validated after this long (see the `kimi` case). */
 const KIMI_PATH_HIT_TTL_MS = 30_000;
@@ -34,11 +35,27 @@ export function kimiEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
   try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
 }
 
-/** The env a bot's AtomCode runs with (a bot may relocate ATOMCODE_HOME in its
- *  bots.json `env`), matching the worker's spawn-time environment overlay. */
-function atomcodeEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
+/** The env a session's AtomCode launch uses to choose `--data-dir`. A `/cli`
+ *  selection (or native instance binding) skips the bot's env.set, while removals
+ *  still apply. With no persisted launch facts, retain the bot-level one-shot
+ *  fallback used by model probes and orphaned/legacy session lookups. */
+function atomcodeEnvForSession(sessionId: string, larkAppId?: string): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
-  try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
+  try {
+    const bot = getBot(larkAppId).config;
+    let session;
+    try { session = getSession(sessionId); } catch { return botOneShotEnv(process.env, bot); }
+    if (!session) return botOneShotEnv(process.env, bot);
+    const resolved = resolveSessionEnv({
+      bot,
+      backendType: session.backendType ?? bot.backendType ?? 'pty',
+      skipBotSet: !!(session.cliLaunchSnapshot || session.cliInstanceBinding),
+    });
+    return {
+      ...buildSessionChildEnv(process.env, bot.envPolicy, resolved.envUnset),
+      ...botInjectedEnv(resolved.env, bot.envPolicy),
+    };
+  } catch { return process.env; }
 }
 
 export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode';
@@ -479,7 +496,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     case 'atomcode': {
       const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
       if (!nativeId) return null;
-      const dataDir = v(atomcodeDataDir(atomcodeEnvForBot(q.larkAppId)));
+      const dataDir = v(atomcodeDataDir(atomcodeEnvForSession(q.sessionId, q.larkAppId)));
       const sessionsRoot = join(dataDir, 'sessions');
       const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
       const key = `atomcode:${dataDir}:${nativeId}:${scratchCwd ?? ''}`;
@@ -487,7 +504,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // Validate every component below `sessions/` with lstat so a post-cache
       // symlink swap on `sessions/` or `<bucket>/` refreshes instead of pinning.
       const validMtime = (candidate: string | null) => noFollowRegularFileMtime(sessionsRoot, candidate);
-      let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: q.fresh });
+      let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: q.fresh, refreshHit: q.fresh });
       if (path && validMtime(path) === null) {
         path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
       }

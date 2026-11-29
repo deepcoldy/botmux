@@ -72,8 +72,8 @@ export interface ObserveProbe {
  *  - `usedTokens`: prompt size of the LATEST request (not a cumulative total).
  *  - `windowTokens`: the CLI's own reported window; null when unknown.
  *  - `compactions`: how many times the context was compacted; null = unknown.
- *  - `measuredAt`: epoch ms of the transcript entry `usedTokens` came from.
- *  - `source`: 'claude-transcript' | 'codex-rollout'. */
+ *  - `measuredAt`: epoch ms of the native measurement (or file-mtime bound).
+ *  - `source`: 'claude-transcript' | 'codex-rollout' | 'atomcode-index'. */
 export interface ObserveContext {
   usedTokens: number;
   windowTokens: number | null;

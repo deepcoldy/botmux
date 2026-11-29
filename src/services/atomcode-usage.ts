@@ -105,6 +105,49 @@ function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+type AtomcodeUsageVector = readonly [number, number, number, number];
+
+interface AtomcodeDuplicateCandidate {
+  path: string;
+  cwdMatch: boolean;
+  mtimeMs: number;
+  usage: AtomcodeUsageVector | null;
+}
+
+function atomcodeUsageVector(usage: SessionTokenUsage | null | undefined): AtomcodeUsageVector | null {
+  return usage
+    ? [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheCreateTokens]
+    : null;
+}
+
+/** Prefer the cumulative high-water inside the same cwd-match class. AtomCode's
+ *  detached usage makes these buckets monotonic, so a lower stale copy must not
+ *  retake selection merely because its mtime changed (which would make the
+ *  ledger interpret a bucket switch as a reset and bill the higher copy again). */
+function preferAtomcodeDuplicate(
+  candidate: AtomcodeDuplicateCandidate,
+  best: AtomcodeDuplicateCandidate,
+): boolean {
+  if (candidate.cwdMatch !== best.cwdMatch) return candidate.cwdMatch;
+  if (candidate.usage && best.usage) {
+    let higher = false;
+    let lower = false;
+    for (let i = 0; i < candidate.usage.length; i++) {
+      if (candidate.usage[i]! > best.usage[i]!) higher = true;
+      else if (candidate.usage[i]! < best.usage[i]!) lower = true;
+    }
+    if (higher !== lower) return higher;
+    // Divergent copies with incomparable buckets are ambiguous. A stable path
+    // tie-break avoids mtime-driven resets/rebilling; equal vectors may safely
+    // follow mtime below because they cannot produce a negative ledger delta.
+    if (higher && lower) return candidate.path < best.path;
+  } else if (candidate.usage || best.usage) {
+    return candidate.usage !== null;
+  }
+  return candidate.mtimeMs > best.mtimeMs
+    || (candidate.mtimeMs === best.mtimeMs && candidate.path < best.path);
+}
+
 /** Locate the exact `<ATOMCODE_HOME>/sessions/<bucket>/<nativeId>.index` file
  *  for an AtomCode session without reimplementing Rust's `DefaultHasher` bucket
  *  hash or following symlinks inside `sessions/`. Never substitutes another
@@ -146,14 +189,14 @@ export function findAtomcodeSessionIndexPath(
   if (candidates.length === 1) return candidates[0]!.path;
 
   // Disambiguate rare duplicate bucket copies by exact JSON id + working_dir,
-  // then newest mtime.
+  // then monotonic cumulative high-water and newest mtime.
   const targetCwds = new Set<string>();
   if (cwd?.trim()) {
     targetCwds.add(normalizePath(cwd.trim()));
     try { targetCwds.add(normalizePath(realpathSync(cwd.trim()))); } catch { /* unresolvable cwd */ }
   }
 
-  let best: { path: string; cwdMatch: boolean; mtimeMs: number } | null = null;
+  let best: AtomcodeDuplicateCandidate | null = null;
   for (const candidate of candidates) {
     const parsed = parseJsonObject(readRegularFileBounded(candidate.path, MAX_ATOMCODE_INDEX_BYTES));
     if (!parsed || parsed.id !== nativeId) continue;
@@ -165,11 +208,13 @@ export function findAtomcodeSessionIndexPath(
     if (!cwdMatch && wd !== '') {
       try { cwdMatch = targetCwds.has(normalizePath(realpathSync(wd))); } catch { /* unresolvable working_dir */ }
     }
-    if (!best
-      || (cwdMatch && !best.cwdMatch)
-      || (cwdMatch === best.cwdMatch && candidate.mtimeMs > best.mtimeMs)) {
-      best = { path: candidate.path, cwdMatch, mtimeMs: candidate.mtimeMs };
-    }
+    const next: AtomcodeDuplicateCandidate = {
+      path: candidate.path,
+      cwdMatch,
+      mtimeMs: candidate.mtimeMs,
+      usage: atomcodeUsageVector(readAtomcodeUsage(candidate.path, nativeId, true)?.tokens),
+    };
+    if (!best || preferAtomcodeDuplicate(next, best)) best = next;
   }
   return best?.path ?? null;
 }
