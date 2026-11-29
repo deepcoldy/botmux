@@ -253,7 +253,9 @@ describe('production broker and card callback', () => {
     expect(JSON.stringify(card)).toContain('"tag":"checker"'); expect(JSON.stringify(card)).toContain('"tag":"input"');
     expect(JSON.stringify(card)).not.toContain('select_static');
     expect(JSON.stringify(card)).not.toContain('ask_toggle');
-    expect(buildTurnReplyAskElements({ ask: sent } as any, 'zh')).toEqual(card.body.elements);
+    const inline = buildTurnReplyAskElements({ ask: sent } as any, 'zh');
+    // Inline footer IDs bind display history; form fields and callbacks match.
+    expect(inline.map(({ element_id: _id, ...element }) => element)).toEqual(card.body.elements);
     submitAskForm({ ...args(), values }); const answer = await result;
     expect(turnReplyAskSummary({ ask: sent, result: answer } as any, 'zh')).toContain('0.5');
   });

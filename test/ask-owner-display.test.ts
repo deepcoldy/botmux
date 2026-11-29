@@ -286,6 +286,26 @@ describe('owner presentation in persisted reply cards', () => {
     expect(hasFooter(shortProcess, card)).toBe(true);
   });
 
+  it.each(['text', 'number'] as const)('preserves the host footer for a real %s input form in a short process', async type => {
+    const previous = card;
+    expect(submitCustomReply({ askId: previous.askId, by: 'ou_collaborator', text: 'first answered' })).toBe('accepted');
+    const result = await waiting;
+    await store.update(key, { kind: 'ask', entry: { ask: previous, result } }, io);
+    void registerHostAsk({ ...askInput, requestId: 'form', answererOpenId: 'ou_form_collaborator', questions: [
+      { prompt: 'Input form question', input: { type }, multiSelect: false, options: [] },
+    ] });
+    await vi.advanceTimersByTimeAsync(0);
+    const form = card;
+    await store.update(key, { kind: 'ask', entry: { ask: form } }, io);
+    expect(hasFooter(remote, form)).toBe(true);
+    _resetForTest();
+    const record = store.read(key)!;
+    expect(hasFooter(buildTurnReplyCard(record, presentation), form)).toBe(false);
+    const shortProcess = buildTurnReplyCard(record, { ...presentation, preserveStoredAskFooter: true });
+    expect(hasFooter(shortProcess, form)).toBe(true);
+    expect(hasFooter(shortProcess, previous)).toBe(false);
+  });
+
   it('preserves a legacy numeric footer id when the record contains only the same Ask', () => {
     _resetForTest();
     const record = store.read(key)!;
