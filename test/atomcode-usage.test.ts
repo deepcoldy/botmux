@@ -625,4 +625,45 @@ describe('AtomCode native session usage and context accounting', () => {
     vi.advanceTimersByTime(1_001);
     expect(readAtomcodeUsage(indexPath, WIRE_ID, false)?.tokens?.in).toBe(600);
   });
+
+  it('clamps context occupancy at 100% when native used_tokens exceeds the window (e.g. mid-session model switch)', () => {
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      turn_stats: [
+        { turn_id: 1, used_tokens: 240000, ctx_window: 200000, model_usage: [{ provider_id: 'p', model_id: 'm', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    expect(getSessionUsageSnapshot(query()).context).toEqual({
+      usedTokens: 240000,
+      windowTokens: 200000,
+      percentUsed: 100,
+    });
+  });
+
+  it('prefers the v1 bucket copy when a duplicate bucket holds a newer future-schema v2 index', () => {
+    const v1Path = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 500, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 500, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: BUCKET });
+    const v2Path = writeIndex({
+      v: 2,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 999, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm2', tokens: { input: 999, output: 99, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'cccccccccccccccc' });
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(v2Path, future, future);
+
+    // The newer v2 copy must never win disambiguation: the finder skips it and the reader fails closed on it anyway.
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, '/tmp/atomcode-proj')).toBe(v1Path);
+    expect(readAtomcodeUsage(v2Path, WIRE_ID, true)).toBeNull();
+    expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(500);
+  });
 });
