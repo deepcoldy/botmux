@@ -68,8 +68,13 @@ export function tokenizeBytedcliContent(
     // Self-contained --flag=value never exposes a separate value token.
     if (token.includes('=')) continue;
     const next = canonicalArgv[index + 1];
+    // A value flag owns the following token. Negative numeric values start with
+    // '-' but are values, not options, so they must be consumed here too;
+    // otherwise an interleaved `--count -1 inspect` is misread as ambiguous.
+    if (next !== undefined && (arity.valueFlags?.has(token))) {
+      index++; continue;
+    }
     if (next !== undefined && !next.startsWith('-')) {
-      if (arity.valueFlags?.has(token)) { index++; continue; }
       // A known switch leaves the bare token as a positional word.
       if (arity.switchFlags?.has(token)) continue;
       // Unknown flag while the path prefix may still be forming: record the

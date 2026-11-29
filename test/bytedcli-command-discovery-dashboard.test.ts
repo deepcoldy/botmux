@@ -158,3 +158,29 @@ it.each([
     expect(p.saves[0]).not.toMatchObject({effect: 'read'});
   } finally {await p.close();}
 });
+
+it('resets read even when the path change happens while the parameter draft is invalid', async () => {
+  const p = await form(async () => discovered);
+  try {
+    await p.typePath('new-service inspect');
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-0-name').props.onChange({currentTarget: {value: '--id'}}));
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    // Add a second row with the same name: duplicate flags make the declaration
+    // unparseable, so the outer draft momentarily carries no valid declaration.
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-1-name').props.onChange({currentTarget: {value: '--id'}}));
+    expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+    // Change path while the draft is invalid. The latched substantial binding
+    // still forces a reset: the editor remounts without the carried schema.
+    await p.typePath('other-service mutate');
+    expect(p.renderer.root.findAllByProps({'data-action': 'bytedcli-parameter-flag-0-name'})).toHaveLength(0);
+    expect(p.control('bytedcli-rule-effect').props.value).toBe('unknown');
+    // The new-path draft saves as an explicit unknown floor, never the old read.
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    expect(p.saves[0]).toMatchObject({path: ['other-service', 'mutate'], effect: 'unknown'});
+    expect(p.saves[0]).not.toMatchObject({effect: 'read'});
+  } finally {await p.close();}
+});

@@ -47,6 +47,19 @@ describe('manually registered command declarations', () => {
     expect(parse(['-2','--count','3.0'],[row]).effect).toBe('write');
     expect(parse(['2','--count','2.0'],[row]).effect).toBe('read');
   });
+  it('accepts a spaced negative numeric value interleaved between path words',()=>{
+    const row={path:['new-service','inspect'],rule:'actor',
+      parameters:{flags:[{name:'--count',type:'integer',min:-5,max:5}],positionals:[]},effect:'read'};
+    const rowPolicy=parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',
+      cliVersion:'0.199.0', catalogVersion:'2026-11-27.2', rules:{}, customCommands:[row]})!;
+    const parseRow=(argv:string[])=>parseBytedcliOperation(argv,undefined,rowPolicy.customCommands);
+    // all three spellings must classify identically
+    expect(parseRow(['new-service','inspect','--count','-1']).effect).toBe('read');
+    expect(parseRow(['new-service','--count=-1','inspect']).effect).toBe('read');
+    expect(parseRow(['new-service','--count','-1','inspect']).effect).toBe('read');
+    // an out-of-range negative is still rejected even when interleaved
+    expect(()=>parseRow(['new-service','--count','-6','inspect'])).toThrow();
+  });
   it('enforces all matching layers and keeps conservative effects', () => {
     const read = {...declaration, effect:'read'};
     expect(() => parse(['thing','--id','3'], [read, {...declaration, effect:'write', path:['new-service']}])).toThrow();

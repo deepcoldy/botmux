@@ -37,6 +37,11 @@ export function BytedcliCommandRuleEditor(props: {
   // survives an empty/invalid intermediate draft where the rendered path is
   // momentarily undefined; without it a reset cannot see the path actually moved.
   const lastValidPathKey = useRef<string | undefined>(undefined);
+  // Whether THIS open form session has ever carried a substantial declaration.
+  // Latching (not derived from the current draft) so an invalid intermediate
+  // declaration — e.g. a duplicated flag that makes the editor emit undefined —
+  // cannot make a path change forget that read/parameters were already chosen.
+  const substantialBoundRef = useRef(false);
   const commands = props.botPolicy?.customCommands ?? [];
   const locked = props.disabled || !props.supported || saving;
   // A declaration is "substantial" once it carries a closed schema or a
@@ -45,6 +50,10 @@ export function BytedcliCommandRuleEditor(props: {
   const isSubstantialDeclaration = (value: BytedcliDeclarationFields | undefined): boolean =>
     !!value && (value.effect !== undefined && value.effect !== 'unknown'
       || !!value.parameters && (value.parameters.flags.length > 0 || value.parameters.positionals.length > 0));
+  // Latch whenever the live draft becomes substantial for the open session.
+  useEffect(() => {
+    if (open && isSubstantialDeclaration(declaration)) substantialBoundRef.current = true;
+  }, [open, declaration]);
   let path: readonly string[] | undefined, validation: 'invalid' | 'registered' | 'duplicate' | undefined;
   if (draft.trim()) {
     try {
@@ -102,6 +111,7 @@ export function BytedcliCommandRuleEditor(props: {
     setOpen(false); setDraft(''); setPreviousPath(undefined); setRule('actor'); setFailed(false);
     setDeclaration({});setInitialCommand(undefined);
     lastValidPathKey.current = undefined;
+    substantialBoundRef.current = false;
   }
   function edit(path?: readonly string[]): void {
     if (locked || open) return;
@@ -111,6 +121,8 @@ export function BytedcliCommandRuleEditor(props: {
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
     lastValidPathKey.current = path?.join(' ');
+    substantialBoundRef.current = isSubstantialDeclaration(
+      {...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
     setFailed(false); setOpen(true);
   }
   /** Single interception point for every path edit, regardless of whether the
@@ -130,10 +142,14 @@ export function BytedcliCommandRuleEditor(props: {
     } catch { /* invalid draft keeps the input; save stays disabled via validation */ }
     const nextPathKey = nextPath?.join(' ');
     const previousPathKey = lastValidPathKey.current;
-    if (nextPathKey && previousPathKey && nextPathKey !== previousPathKey && isSubstantialDeclaration(declaration)) {
+    // Use the latched bound flag rather than the current draft's parseability:
+    // an invalid parameter draft temporarily emits no declaration, but the
+    // session still holds the read/schema chosen earlier and must not keep it.
+    if (nextPathKey && previousPathKey && nextPathKey !== previousPathKey && substantialBoundRef.current) {
       setDeclaration({ effect: 'unknown' });
       setInitialCommand(undefined);
       setDeclarationRevision(value => value + 1);
+      substantialBoundRef.current = false;
     }
     if (nextPathKey) lastValidPathKey.current = nextPathKey;
     setDraft(nextDraft);
