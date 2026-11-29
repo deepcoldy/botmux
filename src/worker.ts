@@ -190,6 +190,7 @@ import {
   readProcessStartIdentity,
   type SettledAbsorbedTurn,
 } from './core/session-marker.js';
+import { readAttestedProcessStartIdentity } from './utils/process-identity.js';
 import { hostAuthorityPaths } from './services/project-authority-paths.js';
 import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity, type CodexAppEngineIdentity } from './services/codex-app-engine-identity.js';
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
@@ -12691,6 +12692,7 @@ let activeTransientRateLimit: { scope: string; state: CliUsageLimitState } | und
 let lastUsageLimitCaptureTurn: { turnId: string; dispatchAttempt?: number } | undefined;
 let bytedcliColdSandboxGeneration: number | undefined;
 let localAttestedCliProcess: { cliPid: number; cliProcStart: string; cliSpawnGeneration: number } | undefined;
+let localAttestedEngineProcess: { enginePid: number; engineProcStart: string; live: boolean } | undefined;
 let rawInputWriteGeneration = 0;
 let lastWrittenCliInputWebSubmitGen = 0;
 let lastWrittenCliInputRawGen = 0;
@@ -37454,6 +37456,7 @@ async function spawnCliBody(
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
   localAttestedCliProcess = undefined;
+  localAttestedEngineProcess = undefined;
   lastWrittenAntigravityTranscriptAnchor = undefined;
   cancelAntigravityFoldedReconcilePending();
   doubaoRestoredRuntimeIdentity = undefined;
@@ -45693,6 +45696,7 @@ function killCli(opts: {
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
   localAttestedCliProcess = undefined;
+  localAttestedEngineProcess = undefined;
   lastWrittenAntigravityTranscriptAnchor = undefined;
   cancelAntigravityFoldedReconcilePending();
   // Invalidate an in-flight async spawn before any other teardown hook runs. The
@@ -50993,7 +50997,13 @@ function publishLocalProcessAttestation(
     expectedCliProcStart?: string;
   } = {},
 ): boolean {
-  const cliProcStart = cliPid ? readProcessStartIdentity(cliPid) : undefined;
+  const previousCliAttestation = localAttestedCliProcess;
+  const cliProcStart = cliPid ? readAttestedProcessStartIdentity(cliPid) : undefined;
+  // Within one attested lifecycle, a changed live birth is a replacement, not
+  // a new proof to publish over the original one. Require a fresh generation.
+  if (process.platform === 'darwin' && cliPid && previousCliAttestation?.cliPid === cliPid
+    && previousCliAttestation.cliSpawnGeneration === cliSpawnGeneration
+    && previousCliAttestation.cliProcStart !== cliProcStart) return false;
   // A caller that already proved a leaf must never have that proof replaced by
   // whatever process happens to occupy the numeric PID when publication runs.
   // This guard must stay ahead of DSH capture, identity freeze and retry
@@ -51027,7 +51037,21 @@ function publishLocalProcessAttestation(
       ? codexAppRunnerProcessIdentity.engineProcStart
       : dshIdentity && enginePid === dshIdentity.enginePid
         ? dshIdentity.engineProcStart
-        : enginePid ? readProcessStartIdentity(enginePid) : undefined;
+        : enginePid ? readAttestedProcessStartIdentity(enginePid) : undefined;
+  const engineHasFrozenProof = !!(
+    (codexAppEngineIdentity && enginePid === codexAppEngineIdentity.pid)
+    || (codexAppRunnerProcessIdentity && enginePid === codexAppRunnerProcessIdentity.enginePid)
+    || (dshIdentity && enginePid === dshIdentity.enginePid)
+  );
+  const previousEngineAttestation = localAttestedEngineProcess;
+  if (process.platform === 'darwin' && enginePid && !engineHasFrozenProof
+    && previousEngineAttestation?.live && previousEngineAttestation.enginePid === enginePid
+    && previousEngineAttestation.engineProcStart !== engineProcStart) return false;
+  if (enginePid && engineProcStart) {
+    localAttestedEngineProcess = { enginePid, engineProcStart, live: !engineHasFrozenProof };
+  } else if (!enginePid) {
+    localAttestedEngineProcess = undefined;
+  }
   // Actual running image of the TRAE leaf, read from the kernel. The initial
   // attestation names the bwrap/forge launcher, which is not traex and must not
   // be recorded; the leaf re-attestation (applyRealPid) fills this in.

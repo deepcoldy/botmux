@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+import { darwinReadProcessStartIdentity } from './darwin-libproc.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
 
@@ -114,6 +115,21 @@ export function readProcessStartIdentity(pid: number): string | undefined {
     }
   }
   return readPosixProcessStartIdentity(pid);
+}
+
+/**
+ * High-resolution in-memory process-birth identity used by live worker <-> daemon
+ * process attestation (`localProcessAttestation`, turn lineage, peer socket owner).
+ *
+ * Uses kernel microsecond `(pbi_start_tvsec, pbi_start_tvusec)` on Darwin while
+ * keeping persisted lock/fleet `readProcessStartIdentity` formats unchanged.
+ */
+export function readAttestedProcessStartIdentity(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (process.platform === 'darwin') {
+    return darwinReadProcessStartIdentity(pid);
+  }
+  return readProcessStartIdentity(pid);
 }
 
 function readPosixProcessStartIdentity(pid: number, timeZone?: 'UTC0'): string | undefined {

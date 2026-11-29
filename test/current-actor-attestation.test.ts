@@ -8,6 +8,7 @@ import {
   attestCurrentTurnLoopbackPeer,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
+  snapshotProcessIdentities,
 } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import { __resetLoopbackPeersCacheForTest } from '../src/utils/loopback-peers.js';
@@ -724,6 +725,20 @@ describe('daemon current actor attestation', () => {
       sessionId: 's1', peer: { pid: 100, procStart: '1000' },
       findSession: () => ds, resolveIdentity, procRoot,
     })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
+  });
+
+  it('invalidates a procfs snapshot when parent enumeration fails instead of returning a partial tree', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-proc-'));
+    writeProc(procRoot, 100, 1, '1000');
+    writeProc(procRoot, 103, 100, '1300');
+    writeFileSync(join(procRoot, '103', 'stat'), 'not a proc stat\n');
+
+    expect(snapshotProcessIdentities(100, procRoot)).toBeUndefined();
+
+    // A later complete rescan is safe: the old process is back in the
+    // pre-existing set rather than having disappeared from a partial snapshot.
+    writeProc(procRoot, 103, 100, '1300');
+    expect(snapshotProcessIdentities(100, procRoot)).toEqual(['100:1000', '103:1300']);
   });
 
   it('rejects an adopt session that never published its CLI pid', async () => {

@@ -2,7 +2,7 @@ import { createProtectedLoopbackProxyAttestation, PROTECTED_LOOPBACK_ATTESTATION
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
@@ -32,9 +32,9 @@ function session(): any {
     reportedIdentityModel: { model: 'proven', sandboxEngaged: false, loopbackShared: true,
       workerPid: process.pid, workerGeneration: 7, reportedAt: 1 },
     localProcessAttestation: { backendType: 'pty', workerGeneration: 7,
-      cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
+      cliPid: process.pid, cliProcStart: readAttestedProcessStartIdentity(process.pid) },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'trigger-current', dispatchAttempt: 3,
-      preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
+      preexistingProcessIdentities: [`${process.pid}:${readAttestedProcessStartIdentity(process.pid)}`] } };
 }
 
 async function startProvenPlatformTurn() {
@@ -1412,7 +1412,7 @@ it.skipIf(process.platform !== 'linux')('proves execution through a signed relay
  vi.spyOn(await import('../src/bot-registry.js'),'getBot').mockReturnValue({config:{larkAppId:'cli_execution',backendType:'pty'}} as any);
  ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true});
  const value={sessionId:'s-execution'};const raw=JSON.stringify(value);
- const signed=(pid=process.pid)=>createProtectedLoopbackProxyAttestation('ab'.repeat(32),{sessionId:'s-execution',serviceId:'current-execution',workerGeneration:7,turnId:'trigger-current',dispatchAttempt:3,peer:{pid,procStart:readProcessStartIdentity(process.pid)!},method:'POST',path:'/api/current-execution',headers:{'content-type':'application/json'},body:Buffer.from(raw)});
+ const signed=(pid=process.pid)=>createProtectedLoopbackProxyAttestation('ab'.repeat(32),{sessionId:'s-execution',serviceId:'current-execution',workerGeneration:7,turnId:'trigger-current',dispatchAttempt:3,peer:{pid,procStart:readAttestedProcessStartIdentity(process.pid)!},method:'POST',path:'/api/current-execution',headers:{'content-type':'application/json'},body:Buffer.from(raw)});
  const call=(token:string)=>fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution`,{method:'POST',headers:{'content-type':'application/json',[PROTECTED_LOOPBACK_ATTESTATION_HEADER]:token},body:raw});
  expect((await (await call(signed())).json()).status).toBe('verified');
  expect((await (await call(signed(999999))).json()).status).toBe('blocked');
