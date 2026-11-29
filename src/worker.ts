@@ -15255,10 +15255,19 @@ function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMess
 }
 
 function discardScheduledBacklogForStop(): void {
-  const activeTask = currentBotmuxTurnId ? parseScheduledTurnId(currentBotmuxTurnId) : null;
   const writing = cliSubmissionInFlight;
   const writingTask = writing?.scheduledWritePending
     ? automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item) : undefined;
+  // A finished turn's capture identity stays until the next write. While a
+  // scheduled writer is in flight, or a held (or suspended) write is still
+  // current under that very identity, and no turn holds the active-turn
+  // authority, the identity is that finished turn's residual, not STOP's
+  // target; a turn still holding authority keeps it.
+  const heldCandidate = heldScheduledWrite ?? suspendedHeldWrite?.held;
+  const residualIdentity = (writingTask !== undefined
+    || (!!heldCandidate && heldScheduledWriteIsCurrent(heldCandidate, writing)))
+    && typeof activeTurnAuthority?.snapshot === 'function' && !activeTurnAuthority.snapshot();
+  const activeTask = currentBotmuxTurnId && !residualIdentity ? parseScheduledTurnId(currentBotmuxTurnId) : null;
   // A write this CLI held back into the queue is still that writer between
   // edges, unless another input has since taken (or is taking) the CLI.
   const held = activeTask || writingTask ? undefined : heldScheduledWrite;

@@ -1567,3 +1567,128 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     expect(rejections(runA.turnId)).toBe(1);
   });
 });
+
+describe('STOP after a finished scheduled turn left its capture identity behind', () => {
+  const turnT = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000ff';
+
+  /** Scheduled run T (another task) is written through the real flushPending
+   *  and finishes: prompt_ready releases its turn authority, but the capture
+   *  identity stays on T until the next write. A's admissions then answer
+   *  `answersForA` in order. */
+  async function afterFinishedScheduledTurn(deferred: boolean, answersForA: Array<Admission | (() => Promise<Admission>)>) {
+    const harness = scheduledHarness([], deferred);
+    const { h, item: runA } = harness;
+    h.scope.cliInterruptGeneration = 0;
+    const authority = useRealTurnAuthority(h.scope);
+    const runT = {
+      content: 'run T', turnId: turnT, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t', turnId: turnT, trigger: 'scheduler' },
+    };
+    h.scope.requestScheduledInputAdmission = vi.fn(async (item: unknown) => {
+      if (item !== runA) return 'allow';
+      const answer = answersForA.shift() ?? 'allow';
+      return typeof answer === 'function' ? answer() : answer;
+    });
+    h.scope.pendingMessages.splice(0, Infinity, runT);
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+    // prompt_ready released T's authority; its capture identity remains.
+    authority.clear();
+    // A later run of T's task waiting in the queue is not STOP's target.
+    const turnT2 = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000fe';
+    const runT2 = {
+      content: 'run T2', turnId: turnT2, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t2', turnId: turnT2, trigger: 'scheduler' },
+    };
+    return { ...harness, authority, runT2 };
+  }
+
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s: STOP while A\'s first write awaits its write-edge admission cancels A, not the finished turn', async (_mode, deferred) => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(deferred, ['allow', edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+    expect(h.scope.cliSubmissionInFlight?.item).toBe(runA);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+
+    await stopCli(h.scope);
+    edge.settle('allow');
+    await flushA;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('non-deferred: STOP while a held write\'s retry awaits its write-edge admission cancels it, not the finished turn', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2, fireRetry } = await afterFinishedScheduledTurn(false, ['allow', 'retain', 'allow', edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    const retry = fireRetry();
+    await edge.asked;
+    // The retry dequeued A: it is the in-flight writer, no longer queued.
+    expect(h.scope.cliSubmissionInFlight?.item).toBe(runA);
+    expect(h.scope.pendingMessages).not.toContain(runA);
+
+    await stopCli(h.scope);
+    edge.settle('allow');
+    await retry;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  /** ...and A is then held back into the queue at its write edge. */
+  async function heldAfterFinishedScheduledTurn(deferred = true) {
+    const harness = await afterFinishedScheduledTurn(deferred, ['allow', 'retain']);
+    const { h, item: runA } = harness;
+    h.scope.pendingMessages.push(runA);
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+    return harness;
+  }
+
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s: STOP retires the held write, not the finished turn named by the residual identity', async (_mode, deferred) => {
+    const { h, item: runA, rejections, runT2 } = await heldAfterFinishedScheduledTurn(deferred);
+    h.scope.pendingMessages.push(runT2);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+    expect(rejections(turnT)).toBe(0);
+  });
+
+  it('a STOP latched on the suspended held write is not diverted by the residual identity', async () => {
+    const { h, item: runA, rejections } = await heldAfterFinishedScheduledTurn();
+    const token = loadWorkerFunction<() => number | undefined>('suspendHeldForLiteralWrite', h.scope)();
+    await stopCli(h.scope);
+    expect(h.scope.suspendedHeldWrite?.stopRequested).toBe(true);
+    // The injection settles untouched: the latched STOP retires A exactly once.
+    loadWorkerFunction<(token: number | undefined) => void>('restoreSuspendedHeldWrite', h.scope)(token);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a scheduled turn that still holds the active-turn authority stays STOP\'s target', async () => {
+    const { h, item: runA, rejections, authority } = await heldAfterFinishedScheduledTurn();
+    // T is live again (for example, a background wake) under the same identity.
+    expect(authority.reserve({ turnId: turnT })).toBe(true);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+});
