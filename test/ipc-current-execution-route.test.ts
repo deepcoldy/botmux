@@ -1412,7 +1412,7 @@ it.skipIf(process.platform !== 'linux')('proves execution through a signed relay
  vi.spyOn(await import('../src/bot-registry.js'),'getBot').mockReturnValue({config:{larkAppId:'cli_execution',backendType:'pty'}} as any);
  ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true});
  const value={sessionId:'s-execution'};const raw=JSON.stringify(value);
- const signed=(pid=process.pid)=>createProtectedLoopbackProxyAttestation('ab'.repeat(32),{sessionId:'s-execution',serviceId:'current-execution',workerGeneration:7,turnId:'trigger-current',dispatchAttempt:3,peer:{pid,procStart:readProcessStartIdentity(process.pid)!},method:'POST',path:'/api/current-execution',headers:{'content-type':'application/json'},body:Buffer.from(raw)});
+ const signed=(pid=process.pid)=>createProtectedLoopbackProxyAttestation('ab'.repeat(32),{sessionId:'s-execution',serviceId:'current-execution',workerGeneration:7,turnId:'trigger-current',dispatchAttempt:3,peer:{pid,procStart:readAttestedProcessStartIdentity(process.pid)!},method:'POST',path:'/api/current-execution',headers:{'content-type':'application/json'},body:Buffer.from(raw)});
  const call=(token:string)=>fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution`,{method:'POST',headers:{'content-type':'application/json',[PROTECTED_LOOPBACK_ATTESTATION_HEADER]:token},body:raw});
  expect((await (await call(signed())).json()).status).toBe('verified');
  expect((await (await call(signed(999999))).json()).status).toBe('blocked');
