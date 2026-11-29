@@ -15287,9 +15287,11 @@ function discardScheduledBacklogForStop(): void {
   // current under that very identity, and no turn holds the active-turn
   // authority, the identity is that finished turn's residual, not STOP's
   // target; a turn still holding authority keeps it.
+  // Only a hold STOP could itself retire (an automatic or recovery run) counts.
   const heldCandidate = heldScheduledWrite ?? suspendedHeldWrite?.held;
-  const residualIdentity = (writingTask !== undefined
-    || (!!heldCandidate && heldScheduledWriteIsCurrent(heldCandidate, writing)))
+  const heldCandidateTask = heldCandidate && heldScheduledWriteIsCurrent(heldCandidate, writing)
+    ? automaticScheduledInputTask(heldCandidate.item) ?? scheduledRecoveryInputTask(heldCandidate.item) : undefined;
+  const residualIdentity = (writingTask !== undefined || heldCandidateTask !== undefined)
     && typeof activeTurnAuthority?.snapshot === 'function' && !activeTurnAuthority.snapshot();
   const activeTask = currentBotmuxTurnId && !residualIdentity ? parseScheduledTurnId(currentBotmuxTurnId) : null;
   // A write this CLI held back into the queue is still that writer between

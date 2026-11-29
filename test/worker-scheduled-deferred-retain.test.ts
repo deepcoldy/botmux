@@ -1692,6 +1692,20 @@ describe('STOP after a finished scheduled turn left its capture identity behind'
     expect(rejections(runA.turnId)).toBe(0);
   });
 
+  it('a held dashboard manual run STOP cannot retire does not make the finished identity residual', async () => {
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, ['allow', 'retain']);
+    runA.scheduledRun = { ...runA.scheduledRun, trigger: 'dashboard' };
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    // STOP keeps its existing target, T's automatic backlog; the manual run stays.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(1);
+  });
+
   it('a held slot from a replaced CLI does not make a finished scheduled identity residual', async () => {
     const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
     h.scope.cliInterruptGeneration = 0;
