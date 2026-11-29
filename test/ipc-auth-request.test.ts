@@ -1338,7 +1338,7 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expectNoDeviceLogin();
     });
 
-    it('a platform without the endpoint (404): the plain credentials page is DMed with the Meego link, as before', async () => {
+    it('a platform without the endpoint (404): ByteCloud DMs its credentials page without requesting Meego', async () => {
       botWith();
       publish('platform_not_authorized');
       platformRequest.mockResolvedValue({ ok: false, reason: 'not_deployed' });
@@ -1348,7 +1348,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
       expect(dm).toHaveBeenCalledTimes(1);
       expect(dm.mock.calls[0][2]).toContain(PAGE);
-      expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
+      expect(dm.mock.calls[0][2]).not.toContain(MEEGO_URL);
+      expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
       expectNoDeviceLogin();
       expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'pending' });
       expect(dm).toHaveBeenCalledTimes(1);
@@ -1516,7 +1517,7 @@ esac
       .toContain('[reason=provider_unavailable]');
   });
 
-  it('an attended ByteCloud refusal also carries the Meego link when that login is missing too: one DM', async () => {
+  it('an attended ByteCloud refusal sends its own link without requesting the enabled Meego capability', async () => {
     vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'needs-login' });
     vi.spyOn(bytedcliAuth, 'startBytedcliLogin')
       .mockResolvedValue({ state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' } });
@@ -1525,7 +1526,8 @@ esac
     expect(body).toMatchObject({ ok: true, status: 'delivered' });
     expect(dm).toHaveBeenCalledTimes(1);
     expect(dm.mock.calls[0][2]).toContain('https://cloud.example/device?code=B1');
-    expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
+    expect(dm.mock.calls[0][2]).not.toContain(MEEGO_URL);
+    expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
   });
 
   describe('unattended turns', () => {
@@ -1567,7 +1569,7 @@ esac
       expect(dm).toHaveBeenCalledTimes(1);
     });
 
-    it('--unattended on a bound host: the platform card is requested and botmux DMs only the Meego link', async () => {
+    it('--unattended on a bound host: ByteCloud requests its platform card and Meego waits until called', async () => {
       __resetPlatformAuthorizationRequestForTest();
       __setPlatformCredentialDepsForTest({
         readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }) as any,
@@ -1584,14 +1586,21 @@ esac
         expect(body).toMatchObject({ ok: true, status: 'delivered' });
         expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'] });
+        expect(dm).not.toHaveBeenCalled();
+        expect(meegoAuth.requestMeegoLogin).not.toHaveBeenCalled();
+        // The same lapse is not requested again.
+        await ask({ unattended: true, provider: 'bytedcli' });
+        expect(platformRequest).toHaveBeenCalledTimes(1);
+        expect(dm).not.toHaveBeenCalled();
+        // A subsequent real Meego request still privately delivers its own link.
+        expect(await (await ask({ unattended: true, provider: 'meego' })).json())
+          .toMatchObject({ ok: true, status: 'delivered' });
+        expect(meegoAuth.requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined);
+        expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(dm).toHaveBeenCalledTimes(1);
         expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
         expect(dm.mock.calls[0][2]).not.toContain('platform.example.test');
         expect(dm.mock.calls[0][2]).not.toContain('https://cloud.example/device');
-        // The same lapse is not requested again.
-        await ask({ unattended: true, provider: 'bytedcli' });
-        expect(platformRequest).toHaveBeenCalledTimes(1);
-        expect(dm).toHaveBeenCalledTimes(1);
       } finally {
         __setPlatformCredentialDepsForTest(null);
       }
