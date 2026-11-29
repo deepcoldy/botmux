@@ -43,6 +43,7 @@ import {
   type TraexRuntimeOccupant,
 } from '../src/services/traex-runtime-registry.js';
 import { readProcessStartIdentity, findProcessesRunningUnder } from '../src/utils/process-identity.js';
+import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
 import {
@@ -831,6 +832,10 @@ describe('runtime registry lifecycle regressions', () => {
 
   it('uses the POSIX process-group probe on non-Linux platforms instead of permanent unknown', async () => {
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // This case simulates Darwin on a Linux host; the private-directory probe
+    // shells out to macOS-only `ls -e`. It tests process-group liveness, not
+    // directory privacy, so let domain resolution through.
+    const privacy = vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory').mockReturnValue(true);
     try {
       const domain = testDomain(traeHome());
       await acquireTraexRuntimeStart(domain, {
@@ -847,6 +852,7 @@ describe('runtime registry lifecycle regressions', () => {
       expect(occupantLiveness(readTraexRuntimeOccupants(domain)!.find(entry => entry.occupantId === 'dead-group')!)).toBe('dead');
     } finally {
       platform.mockRestore();
+      privacy.mockRestore();
     }
   });
 
@@ -901,6 +907,9 @@ time.sleep(60)
 
   it.skipIf(process.platform !== 'linux')('uses zombie state for a leaf on non-Linux POSIX instead of trusting its birth timestamp', async () => {
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // Simulates Darwin on a Linux host; the macOS-only `ls -e` privacy probe is
+    // irrelevant to this zombie-state case.
+    const privacy = vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory').mockReturnValue(true);
     const python = String.raw`
 import ctypes, os, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -946,6 +955,7 @@ time.sleep(60)
       helper.kill('SIGKILL');
       await once(helper, 'exit').catch(() => undefined);
       platform.mockRestore();
+      privacy.mockRestore();
     }
   });
 
