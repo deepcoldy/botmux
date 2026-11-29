@@ -19,6 +19,8 @@ import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
 import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
+import { atomcodeDataDir } from './atomcode-models.js';
+import { findAtomcodeSessionIndexPath, normalizeAtomcodeNativeSessionId } from './atomcode-usage.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
 
@@ -32,7 +34,14 @@ export function kimiEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
   try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
 }
 
-export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax';
+/** The env a bot's AtomCode runs with (a bot may relocate ATOMCODE_HOME in its
+ *  bots.json `env`), matching the worker's spawn-time environment overlay. */
+function atomcodeEnvForBot(larkAppId?: string): NodeJS.ProcessEnv {
+  if (!larkAppId) return process.env;
+  try { return botOneShotEnv(process.env, getBot(larkAppId).config); } catch { return process.env; }
+}
+
+export type TranscriptKind = 'claude' | 'codex' | 'coco' | 'cursor' | 'traex' | 'pi' | 'grok' | 'kimi' | 'antigravity' | 'minimax' | 'atomcode';
 
 export interface TranscriptPathQuery {
   cliId?: CliId | 'unknown';
@@ -419,7 +428,7 @@ function codexRolloutInHome(
  *  surface usage, so UI should hide usage-display options for it rather than
  *  offer a control that is always empty. */
 const USAGE_RESOLVABLE_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax',
+  'claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax', 'atomcode',
   // ZCode reports usage from its own ledger (services/zcode-usage.ts), not a transcript.
   'zcode',
 ]);
@@ -466,6 +475,23 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     case 'minimax': {
       const path = join(v(minimaxDataDirForBot(q.larkAppId)), 'v2', 'sqlite', 'runtime-state.sqlite');
       return existsSync(path) ? { path, kind: 'minimax' } : null;
+    }
+    case 'atomcode': {
+      const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
+      if (!nativeId) return null;
+      const dataDir = v(atomcodeDataDir(atomcodeEnvForBot(q.larkAppId)));
+      const sessionsRoot = join(dataDir, 'sessions');
+      const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
+      const key = `atomcode:${dataDir}:${nativeId}:${scratchCwd ?? ''}`;
+      const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, scratchCwd);
+      // Validate every component below `sessions/` with lstat so a post-cache
+      // symlink swap on `sessions/` or `<bucket>/` refreshes instead of pinning.
+      const validMtime = (candidate: string | null) => noFollowRegularFileMtime(sessionsRoot, candidate);
+      let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: q.fresh });
+      if (path && validMtime(path) === null) {
+        path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+      }
+      return validMtime(path) === null ? null : { path: path!, kind: 'atomcode' };
     }
     case 'claude-code': {
       // A session launched on a config profile (`cliConfigDir`, frozen on the

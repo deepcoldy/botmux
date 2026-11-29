@@ -28,6 +28,7 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
+import { readAtomcodeUsage } from '../services/atomcode-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -1688,7 +1689,7 @@ export function getSessionUsageRecovery(
 }
 
 export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoint = false): SessionTokenUsage | null {
-  if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
+  if (q.cliId === 'minimax' || q.cliId === 'cursor' || q.cliId === 'atomcode') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   const checkpoint = includeCheckpoint ? read?.agg.latestCodexUsageSource?.checkpoint : undefined;
   return read?.result && checkpoint ? { ...read.result, nativeCheckpoint: checkpoint } : read?.result ?? null;
@@ -1730,6 +1731,15 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
     return { ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
   }
+  if (q.cliId === 'atomcode') {
+    const resolved = resolveSessionTranscriptPath(q);
+    const snapshot = resolved && q.cliSessionId
+      ? readAtomcodeUsage(resolved.path, q.cliSessionId, q.fresh)
+      : null;
+    const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+    return { ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
+  }
   return usageSnapshotFromRead(q, readSessionUsage(q));
 }
 
@@ -1741,7 +1751,7 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   contextObservation?: SessionContextObservation;
 } {
-  if (q.cliId === 'cursor' || q.cliId === 'minimax') return { snapshot: getSessionUsageSnapshot(q) };
+  if (q.cliId === 'cursor' || q.cliId === 'minimax' || q.cliId === 'atomcode') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
   return {
