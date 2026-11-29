@@ -1,6 +1,6 @@
 import { type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -194,6 +194,71 @@ setInterval(() => {}, 1000);
     },
     60_000,
   );
+
+  it('refuses a native replacement instead of execing it with the earlier script exemption', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-traex-launcher-reverse-'));
+    tempDirs.add(root);
+    const dataDir = join(root, 'session');
+    const bin = join(root, 'bin');
+    const traeHome = join(root, '.trae');
+    const snapshotsRoot = join(root, 'snapshots');
+    mkdirSync(dataDir);
+    mkdirSync(bin);
+    const old = await acquireTraexRuntimeOccupancy({
+      traeHome, releaseDir: bin, workerPid: process.pid, daemonPid: process.ppid,
+      existingRuntime: true,
+    });
+    expect(old.kind).toBe('granted');
+    if (old.kind !== 'granted') return;
+    runtimeLeases.push(old.lease);
+    const before = readTraexRuntimeOccupants(old.lease.domain);
+
+    const entry = join(bin, 'traex');
+    writeFileSync(entry, '#!/bin/sh\nexec node "$(dirname "$0")/entry.cjs" "$@"\n', { mode: 0o755 });
+    writeFakeCli(join(bin, 'entry.cjs'), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('traex 0.214.1'); process.exit(0); }
+process.stdout.write('MUST_NOT_START\\n');
+setInterval(() => {}, 1000);
+`);
+    const sessionId = `launcher-reverse-${randomUUID()}`;
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env, HOME: root, TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId, BOTMUX_TRAEX_SNAPSHOT_DIR: snapshotsRoot,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    let replaced = false;
+    const replaceAtOpaqueClassification = (chunk: unknown) => {
+      const text = String(chunk);
+      logs.push(text);
+      if (!replaced && text.includes('opaque wrapper/forge/script launch excluded')) {
+        replaced = true;
+        // Any native executable proves the point: the final launch fence must
+        // classify it as native, not inherit the earlier shebang verdict.
+        copyFileSync(process.execPath, entry);
+        chmodSync(entry, 0o755);
+      }
+    };
+    child.stdout?.on('data', replaceAtOpaqueClassification);
+    child.stderr?.on('data', replaceAtOpaqueClassification);
+    child.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir: dataDir, cliId: 'traex', cliPathOverride: entry, backendType: 'pty',
+      prompt: '', larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+    } satisfies DaemonToWorker);
+    await waitFor(() => logs.join('').includes('launch-entry-changed'), logs, 25_000);
+    expect(replaced).toBe(true);
+    expect(messages.some(m => m.type === 'ready')).toBe(false);
+    expect(logs.join('')).not.toContain('MUST_NOT_START');
+    expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+    expect(existsSync(snapshotsRoot)).toBe(false);
+  }, 60_000);
 });
 
 describe('worker init fixture cleanup', () => {

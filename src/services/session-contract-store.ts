@@ -220,6 +220,16 @@ export class SessionContractStore {
       .map(row => JSON.parse(row.value) as RuntimeContract).filter(runtime => samePhysicalRuntimeIdentity(runtime.identity, source.identity)
         && (source.identity!.proof !== 'opaque' || runtime.worker.workerId === source.worker.workerId));
   }
+  hasPendingRuntimeStart(ref: ContractSessionRef, afterEpoch?: number): boolean {
+    const worker = this.read(ref)?.worker;
+    if (!worker) return false;
+    const rows = this.db.prepare("SELECT e.value FROM runtime_bindings b JOIN entities e ON e.session_key=b.session_key AND e.id=b.runtime_id AND e.kind='runtime' WHERE b.session_key=? AND b.worker_id=? AND b.generation=? AND e.phase='starting'")
+      .all(sessionKey(ref), worker.workerId, worker.generation) as Array<{ value: string }>;
+    return rows.some(row => {
+      const runtime = JSON.parse(row.value) as RuntimeContract;
+      return afterEpoch === undefined || runtime.ref.epoch > afterEpoch;
+    });
+  }
   hasPendingRuntimeReplacement(ref: ContractSessionRef, origin: RuntimeRef): boolean {
     const worker = this.read(ref)?.worker;
     if (!worker) return false;

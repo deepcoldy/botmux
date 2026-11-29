@@ -57,6 +57,7 @@ import {
   acquireTraexRuntimePeerLease,
   acquireTraexRuntimeOccupancy,
   applyTraexRuntimeOwnershipEnv,
+  assertTraexOpaqueLaunchEntry,
   captureTraexRunningContentIdentity,
   computeTraexInstallSignature,
   precheckTraexRuntime,
@@ -158,6 +159,22 @@ describe('shared runtime gate launch eligibility', () => {
     expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(false);
     writeFileSync(entry, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
     expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(true);
+  });
+
+  it('rejects a native replacement at the final opaque-launch boundary', () => {
+    const dir = tempDir('botmux-traex-final-entry-');
+    const entry = join(dir, 'traex');
+    writeFileSync(entry, '#!/bin/sh\nexec ./real-cli "$@"\n');
+    expect(() => assertTraexOpaqueLaunchEntry(entry)).not.toThrow();
+    writeFileSync(entry, Buffer.from('\x7fELF'));
+    expect(() => assertTraexOpaqueLaunchEntry(entry)).toThrow(/launch-entry-changed/);
+    writeFileSync(entry, '#!/bin/sh\n');
+    const alias = join(dir, 'alias');
+    symlinkSync(entry, alias);
+    expect(() => assertTraexOpaqueLaunchEntry(alias)).not.toThrow();
+    unlinkSync(alias);
+    writeFileSync(alias, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+    expect(() => assertTraexOpaqueLaunchEntry(alias)).toThrow(/launch-entry-changed/);
   });
 
   it('refuses the stale native attempt when its entry becomes a script during the wait', async () => {

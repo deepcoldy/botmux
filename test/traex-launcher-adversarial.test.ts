@@ -487,6 +487,16 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
 });
 
 describe('TraeX lease lifecycle', () => {
+  it('does not resolve a standalone executable for an explicitly wrapped adoption', async () => {
+    const resolveEntry = vi.fn(() => { throw new Error('wrapper exclusion must precede executable resolution'); });
+    const register = loadWorkerFunction<(cfg: any) => Promise<unknown>>('registerAdoptedTraexRuntime', {
+      traexLaunchUsesSharedRuntimeGate,
+      resolveCommandEntry: resolveEntry,
+    });
+    await expect(register({ adoptMode: true, cliId: 'traex', wrapperCli: 'gateway traex' })).resolves.toBeUndefined();
+    expect(resolveEntry).not.toHaveBeenCalled();
+  });
+
   it('does not register opaque adopted launchers as unknown native occupants', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'traex-adopt-launcher-'));
     try {

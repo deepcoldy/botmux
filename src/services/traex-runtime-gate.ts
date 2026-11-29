@@ -89,6 +89,18 @@ export function traexLaunchUsesSharedRuntimeGate(launch: {
   }
 }
 
+/** Revalidate an entry that was positively classified as an opaque script at
+ * the start of this launch. Native/unreadable replacements must begin a fresh
+ * attempt through the full gate instead of inheriting the script exemption. */
+export function assertTraexOpaqueLaunchEntry(executablePath: string): void {
+  if (traexLaunchUsesSharedRuntimeGate({}, executablePath)) {
+    throw new Error(
+      'TRAE runtime gate refused the start (launch-entry-changed): '
+      + 'the opaque script entry became native or unprovable; retry startup through the shared runtime gate',
+    );
+  }
+}
+
 export interface TraexRuntimeGateInput {
   /** Defaults to the worker's own TRAE_HOME. */
   traeHome?: string;

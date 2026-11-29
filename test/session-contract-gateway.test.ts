@@ -47,21 +47,29 @@ function fixture(nativeSessionId = 'native1') {
   const context = (sequence: number, scope: any = { runtime }) => ({ version: 2 as const, session: ref, producer: worker, eventId: `${worker.workerId}:${sequence}`, sequence, scope });
   return { data, appId, ref, store, ds, controller, worker, runtime, context };
 }
-function nativeSessionHandler(s: ReturnType<typeof fixture>, cliId = 'codex-app') {
+function nativeSessionHandler(s: ReturnType<typeof fixture>, cliId = 'codex-app', interactiveTraexWait = false) {
   const worker: any = { send: vi.fn() }; s.ds.worker = worker;
   const persisted: unknown[] = [];
   const env: any = { sessionController: s.controller, contractWorker: s.worker, ds: s.ds, worker, sameWorker,
     workerGeneration: 1, noteTypeAheadPromptTurn, dropTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
     logger: { debug: vi.fn(), warn: vi.fn() }, t: 'test', botCfg: {}, sessionCliId: () => cliId,
-    isLocalCliOpenReady: () => false, managedAuxUiSuppressed: () => true,
+    isLocalCliOpenReady: () => false, managedAuxUiSuppressed: () => !interactiveTraexWait,
     syncAntigravityGroupTitle: vi.fn(),
     isSharedAdoptSession: () => false, recordOwnershipForDaemonSession: vi.fn(),
     noteProjectAssociationChanged: vi.fn(),
     sessionStore: { updateSession: (session: unknown) => persisted.push(structuredClone(session)) },
   };
+  const replies = vi.fn(async () => undefined);
+  if (interactiveTraexWait) Object.assign(env, {
+    ownsLifecycleMutation: () => true,
+    cb: { sessionReply: replies },
+    sessionAnchorId: () => 'om_root',
+    tr: (_key: string, params: { detail: string }) => `waiting: ${params.detail}`,
+    localeForBot: () => 'zh',
+  });
   env.handleLegacyWorkerMessage = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleLegacyWorkerMessage', env);
   const handle = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', env);
-  return { handle, persisted };
+  return { handle, persisted, env, replies };
 }
 /** The worker's real send chain (identity publication, native ID observation,
  * metadata) for a CLI whose wired PID is `backend.cliPid`. */
@@ -221,6 +229,139 @@ describe('contract gateway and real worker boundaries', () => {
       expect(s.controller.ingest(message, s.worker)).toMatchObject({
         kind: scenario === 'orphan-reservation' ? 'worker' : 'reject',
       });
+    },
+  );
+
+  it('admits a queued wait belonging to the current restart operation', () => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_restart_wait');
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    scope.noteAdmission({ ref: execution, phase: 'queued' });
+    const operation = s.controller.beginControl('restart').operation;
+    s.controller.controlStarted(operation.operationId);
+    const pending = scope.beginRuntime(operation.operationId);
+    s.controller.reserveBinding(pending.bindingId, s.worker);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+    const message = scope.run(pending, () => metadata({
+      type: 'traex_runtime_deferred', turnId: execution.turnId, detail: 'restart waiting', blockers: [],
+    }));
+    expect(message.sessionContract.scope.operationId).toBe(operation.operationId);
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'worker' });
+    s.controller.controlResult(operation.operationId, 'confirmed');
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'reject', reason: 'runtime_wait_no_longer_pending' });
+  });
+
+  it('admits an empty-prompt pre-binding RPC wait only before a current successor exists', () => {
+    const s = fixture();
+    // A restored worker inherits the predecessor's runtime record, not a live
+    // runtime of its own. That is the provable cold-start boundary.
+    const producer = s.controller.bindWorker(2).worker;
+    const scope = new WorkerSessionEventScope(s.ref, producer);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', {
+      workerSessionEventScope: scope, activeRestartAttemptId: undefined,
+    });
+    const message = metadata({ type: 'traex_runtime_deferred', preBinding: true, detail: 'empty RPC resume waiting', blockers: [] });
+    expect(message.sessionContract.scope).toEqual({});
+    expect(message.sessionContract.bindingId).toBeUndefined();
+    const first = s.controller.ingest(message, producer);
+    expect(first).toMatchObject({ kind: 'worker' });
+    if (first.kind !== 'worker') throw new Error(`unexpected cold RPC admission: ${first.kind}`);
+    const successor = scope.beginRuntime();
+    s.controller.reserveBinding(successor.bindingId, producer);
+    expect(s.controller.revalidateTraexRuntimeDeferred(
+      message, first.context, producer, message.sessionContract,
+    )).toMatchObject({ kind: 'reject', reason: 'runtime_wait_binding_obsolete' });
+  });
+
+  it('uses the current restart operation as a pre-binding RPC wait episode', () => {
+    const s = fixture();
+    const operation = s.controller.beginControl('restart').operation;
+    s.controller.controlStarted(operation.operationId);
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', {
+      workerSessionEventScope: scope, activeRestartAttemptId: operation.operationId,
+    });
+    const message = metadata({ type: 'traex_runtime_deferred', preBinding: true, detail: 'RPC restart waiting', blockers: [] });
+    expect(message.sessionContract.bindingId).toBeUndefined();
+    expect(message.sessionContract.scope.operationId).toBe(operation.operationId);
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'worker' });
+    s.controller.controlResult(operation.operationId, 'confirmed');
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'reject', reason: 'runtime_wait_no_longer_pending' });
+  });
+
+  it.each([false, true])('fences a pre-binding wait across reserved/bound successors (restart operation: %s)', async withOperation => {
+    for (const transition of ['none', 'reserved', 'bound'] as const) {
+      const s = fixture();
+      const execution = s.controller.admitInput(`om_prebinding_${withOperation}_${transition}`);
+      const operation = withOperation ? s.controller.beginControl('restart').operation : undefined;
+      if (operation) s.controller.controlStarted(operation.operationId);
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      scope.noteAdmission({ ref: execution, phase: 'queued' });
+      const previous = scope.beginRuntime();
+      scope.assign(previous.bindingId, s.runtime);
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', {
+        workerSessionEventScope: scope, activeRestartAttemptId: operation?.operationId,
+      });
+      const message = scope.run(previous, () => metadata({
+        type: 'traex_runtime_deferred', preBinding: true, turnId: execution.turnId,
+        detail: `stale RPC blocker ${withOperation}_${transition}`, blockers: [],
+      }));
+      expect(message.sessionContract.runtimeWaitOrigin).toEqual({ runtime: s.runtime });
+      const handler = nativeSessionHandler(s, 'traex', true);
+      let release!: () => void;
+      const flushGate = new Promise<void>(resolve => { release = resolve; });
+      const flush = vi.spyOn(s.controller, 'flushPrimary').mockImplementation(() => flushGate);
+      const handling = handler.handle(message);
+      await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+      if (transition !== 'none') {
+        const successor = scope.beginRuntime(operation?.operationId);
+        s.controller.reserveBinding(successor.bindingId, s.worker);
+        if (transition === 'bound') {
+          s.controller.bindRuntime(successor.bindingId, s.worker, {
+            backend: 'pty', physicalId: `successor-${withOperation}-${transition}`, proof: 'process_start',
+          }, operation?.operationId);
+        }
+      }
+      release();
+      await handling;
+      expect(handler.replies).toHaveBeenCalledTimes(transition === 'none' ? 1 : 0);
+      flush.mockRestore();
+    }
+  });
+
+  it.each(['none', 'cancelled', 'replacement-reserved', 'aborted'] as const)(
+    'rechecks a runtime wait after the primary flush before posting it (%s)',
+    async transition => {
+      const s = fixture();
+      const execution = s.controller.admitInput(`om_flush_${transition}`);
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      scope.noteAdmission({ ref: execution, phase: 'queued' });
+      const pending = scope.beginRuntime();
+      s.controller.reserveBinding(pending.bindingId, s.worker);
+      const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+      const message = scope.run(pending, () => metadata({
+        type: 'traex_runtime_deferred', turnId: execution.turnId, detail: `waiting ${transition}`, blockers: [],
+      }));
+      const handler = nativeSessionHandler(s, 'traex', true);
+      let release!: () => void;
+      const flushGate = new Promise<void>(resolve => { release = resolve; });
+      const flush = vi.spyOn(s.controller, 'flushPrimary').mockImplementation(() => flushGate);
+      const handling = handler.handle(message);
+      await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+      if (transition === 'cancelled') {
+        const operation = s.controller.beginControl('cancel', undefined, execution).operation;
+        s.controller.controlStarted(operation.operationId);
+        s.controller.controlResult(operation.operationId, 'confirmed');
+      } else if (transition === 'replacement-reserved') {
+        const replacement = scope.beginRuntime();
+        s.controller.reserveBinding(replacement.bindingId, s.worker);
+      } else if (transition === 'aborted') {
+        s.controller.abandonBinding(pending.bindingId, s.worker, 'abort-during-flush');
+      }
+      release();
+      await handling;
+      expect(handler.replies).toHaveBeenCalledTimes(transition === 'none' ? 1 : 0);
+      flush.mockRestore();
     },
   );
 

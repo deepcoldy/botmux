@@ -3092,6 +3092,9 @@ export type WorkerToDaemonBase =
    *  daemon may surface it), never an input receipt. */
   | {
       type: 'traex_runtime_deferred';
+      /** RPC engages before spawnCli creates a pending runtime binding. Its
+       *  wait must not borrow the previous runtime's binding as episode proof. */
+      preBinding?: true;
       blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
       detail: string;
       /** Turn this spawn is holding. Lets the daemon correct a scheduled run

@@ -11,7 +11,7 @@ import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
-import { applyTraexRuntimeOwnershipEnv, traexLaunchUsesSharedRuntimeGate } from '../src/services/traex-runtime-gate.js';
+import { applyTraexRuntimeOwnershipEnv, assertTraexOpaqueLaunchEntry, traexLaunchUsesSharedRuntimeGate } from '../src/services/traex-runtime-gate.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -339,6 +339,7 @@ function engageHarness(opts: {
     }
     async start() {
       await opts.startGates?.[this.index];
+      this.opts.beforeSpawn?.();
       this.opts.onAppServerSpawn?.(this.appServerPid);
     }
     async startThread() { this.activeThreadId = 'thread-fresh'; return 'thread-fresh'; }
@@ -368,6 +369,7 @@ function engageHarness(opts: {
     codexRpcEligible: () => true, sandboxEnabled: () => false,
     stopCodexRpcEngine: vi.fn(),
     traexLaunchUsesSharedRuntimeGate: () => true,
+    assertTraexOpaqueLaunchEntry,
     resolveCommandEntry: (path: string) => path,
     resolveCommandReal: (path: string) => path,
     releaseDirForExecutable: (path: string) => `${path}/..`,
@@ -479,6 +481,32 @@ describe('actual worker TraeX RPC engagement', () => {
       expect(h.base.acquireTraexRuntimeLease).not.toHaveBeenCalled();
       expect(h.engines[0].opts.cliBin).toBe(entry);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a native replacement at the RPC app-server launch boundary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'traex-rpc-launcher-change-'));
+    let release!: () => void;
+    const startGate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const entry = join(dir, 'traex');
+      writeFileSync(entry, '#!/bin/sh\nexec ./native-cli "$@"\n');
+      const h = engageHarness({ resume: true, receipt: acceptedOld, startGates: [startGate] });
+      h.base.createCliAdapterSync = () => ({ resolvedBin: entry });
+      h.base.traexLaunchUsesSharedRuntimeGate = traexLaunchUsesSharedRuntimeGate;
+      h.base.applyTraexRuntimeOwnershipEnv = applyTraexRuntimeOwnershipEnv;
+      h.cfg.cliPathOverride = entry;
+      const outcome = h.engageRaw();
+      await vi.waitFor(() => expect(h.engines).toHaveLength(1));
+      writeFileSync(entry, Buffer.from('\x7fELF'));
+      release();
+      await expect(outcome).resolves.toBe('not-engaged');
+      expect(h.base.log.mock.calls.flat().join('\n')).toContain('launch-entry-changed');
+      expect(h.base.acquireTraexRuntimeLease).not.toHaveBeenCalled();
+      expect(h.base.codexRpcEngine).toBeUndefined();
+    } finally {
+      release();
       rmSync(dir, { recursive: true, force: true });
     }
   });
