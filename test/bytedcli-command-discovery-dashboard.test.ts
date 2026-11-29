@@ -86,3 +86,21 @@ it('cancels a pending import without letting its late result populate a newly op
     expect(p.saves).toEqual([]);
   } finally {await p.close();}
 });
+
+it('persists an explicit unknown effect when switching read back to unknown, so a global read cannot win', async () => {
+  const p = await form(async () => discovered);
+  try {
+    // A read/write classification requires a closed parameter schema.
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-0-name').props.onChange({currentTarget: {value: '--id'}}));
+    await act(async () => p.control('bytedcli-parameter-flag-0-type').props.onChange({currentTarget: {value: 'integer'}}));
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    expect(p.control('bytedcli-rule-save').props.disabled).toBe(false);
+    // Switching back to unknown must keep an explicit unknown floor, not omit effect.
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'unknown'}}));
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    expect(p.saves[0]).toMatchObject({path: ['new-service', 'inspect'], effect: 'unknown'});
+  } finally {await p.close();}
+});

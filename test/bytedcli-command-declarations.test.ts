@@ -77,4 +77,38 @@ describe('manually registered command declarations', () => {
     const huge={...declaration,parameters:{flags:[{name:'--name',type:'string',choices:Array.from({length:16},(_,i)=>String(i)+'中'.repeat(1000))}],positionals:[]},effect:'read'};
     expect(()=>policy([huge])).toThrow();
   });
+  it('keeps distinct large decimal integers apart in numeric conditions instead of folding them to read',()=>{
+    // default write; only the exact rule value reads. A double cannot distinguish
+    // 2^53 from 2^53+1, so the lossy literals must compare as exact strings.
+    const row={path:['new-service','apply'],rule:'actor',
+      parameters:{flags:[{name:'--n',type:'number'}],positionals:[]},
+      effect:{default:'write',rules:[{flag:'--n',equals:'9007199254740992',effect:'read'}]}};
+    const base=['new-service','apply'];
+    expect(parse(['--n','9007199254740992'],[row]).effect).toBe('read');
+    expect(parse(['--n','9007199254740993'],[row]).effect).toBe('write');
+    expect(parse(['--n','9007199254740994'],[row]).effect).toBe('write');
+    // decimal equivalence for exactly representable values is preserved
+    const eq={...row,effect:{default:'write',rules:[{flag:'--n',equals:'3',effect:'read'}]}};
+    expect(parse(['--n','3'],[eq]).effect).toBe('read');
+    expect(parse(['--n','3.0'],[eq]).effect).toBe('read');
+    expect(parse(['--n','4'],[eq]).effect).toBe('write');
+  });
+  it('rejects enum choices that the fallback parser can never accept as argv values',()=>{
+    expect(()=>policy([{path:['new-service','apply'],rule:'actor',
+      parameters:{flags:[{name:'--mode',type:'string',choices:['login','safe']}],positionals:[]}}])).toThrow();
+    expect(()=>policy([{path:['new-service','apply'],rule:'actor',
+      parameters:{flags:[{name:'--mode',type:'string',choices:['+x']}],positionals:[]}}])).toThrow();
+    const ok=policy([{path:['new-service','apply'],rule:'actor',
+      parameters:{flags:[{name:'--mode',type:'string',choices:['fast','safe']}],positionals:[]}}]);
+    expect(ok.customCommands).toHaveLength(1);
+  });
+  it('stages a custom --attachment snapshot through the closed fallback path',()=>{
+    const files=[{id:'input0-png',dataBase64:Buffer.from('image-bytes').toString('base64')}];
+    for(const argv of [['new-service','apply','--attachment','input0-png'],['new-service','apply','--attachment=input0-png']]){
+      const op=parseBytedcliOperation(argv,{files});
+      expect(op.stagedInputs).toEqual([expect.objectContaining({flag:'--attachment',id:'input0-png'})]);
+    }
+    // an unstaged snapshot is still refused rather than silently dropped
+    expect(()=>parseBytedcliOperation(['new-service','apply'],{files})).toThrow();
+  });
 });

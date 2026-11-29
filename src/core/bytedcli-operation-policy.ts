@@ -282,12 +282,14 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
       const staged: BytedcliStagedInput[] = [];
       for (let index = 0; index < canonical.length; index++) {
         const flag = canonical[index]!;
-        if (flag !== '--file' && flag !== '--body-file') continue;
+        // --attachment uses the same immutable snapshot staging as the other
+        // file inputs; the executor derives its extension from this wire id.
+        if (flag !== '--file' && flag !== '--body-file' && flag !== '--attachment') continue;
         const id = canonical[++index];
         const dataBase64 = id === '-' ? snapshots.stdinBase64 : snapshots.files?.find(file => file.id === id)?.dataBase64;
         if (!id || dataBase64 === undefined) deny();
         decodeBytedcliBase64(dataBase64, BYTEDCLI_EXEC_LIMITS.inputBytes);
-        staged.push({ id: id === '-' ? 'stdin' : id, flag, argvIndex: index, dataBase64, encoding: 'binary' });
+        staged.push({ id: id === '-' ? 'stdin' : id, flag: flag as BytedcliStagedInput['flag'], argvIndex: index, dataBase64, encoding: 'binary' });
       }
       if (snapshots.stdinBase64 !== undefined && !canonical.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
       return result(bytedcliFallbackOperationId(canonical), evaluateBytedcliCommandDeclarations(canonical,declarations), canonical, {}, staged, 'isolated-native');

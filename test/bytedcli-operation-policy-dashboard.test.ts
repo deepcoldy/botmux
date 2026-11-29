@@ -112,7 +112,7 @@ it('creates an undeclared command even with a fully configured catalog and prese
   expect(p.control('bytedcli-rule-preview').props['data-identity']).toBe('machine');
   await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
   expect(p.requests).toHaveLength(1);
-  expect(parseTriggerUserAuthConfig(p.requests[0])).toEqual({...initial,bytedcliOperationPolicy:{...config(allRules),customCommands:[{path:['new-service','inspect'],rule:'machine'}]}});
+  expect(parseTriggerUserAuthConfig(p.requests[0])).toEqual({...initial,bytedcliOperationPolicy:{...config(allRules),customCommands:[{path:['new-service','inspect'],rule:'machine',effect:'unknown'}]}});
   expect(p.renderer.root.findAllByProps({'data-action':'bytedcli-rule-form'})).toHaveLength(0);
   expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('machine');
   expect(p.control('bytedcli-custom-row-new-service inspect').type).toBe('tr');
@@ -198,10 +198,13 @@ it('edits custom paths and deletes Bot rules while showing inherited global rest
  const p=await panel(initial,status);try{
   expect(p.control('bytedcli-custom-row-new-service inspect').props['data-identity']).toBe('actor');
   await act(async()=>p.control('bytedcli-custom-edit-new-service inspect').props.onClick());
-  expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+  expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');
+  // Opening a legacy identity-only row normalizes it to an explicit unknown
+  // floor, so the form already represents a valid change (save is enabled).
+  expect(p.control('bytedcli-rule-save').props.disabled).toBe(false);
   await act(async()=>p.control('bytedcli-rule-command').props.onChange({currentTarget:{value:'new-service future'}}));
   await act(async()=>p.control('bytedcli-rule-form').props.onSubmit({preventDefault(){}}));
-  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual([{path:['new-service','future'],rule:'machine'}]);
+  expect(p.requests.at(-1).bytedcliOperationPolicy.customCommands).toEqual([{path:['new-service','future'],rule:'machine',effect:'unknown'}]);
   expect(p.control('bytedcli-custom-row-new-service future').props['data-identity']).toBe('actor');
   await act(async()=>p.control('bytedcli-custom-delete-new-service future').props.onClick());
   expect(p.requests.at(-1).bytedcliOperationPolicy).toEqual(config(full.bytedcliOperationPolicy!.rules));

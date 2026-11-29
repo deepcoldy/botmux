@@ -1,5 +1,5 @@
 import { bytedcliCustomCommandMatches, bytedcliPolicyArray, parseBytedcliCommandPath,
-  isBytedcliForbiddenParameterFlag } from './bytedcli-command-path.js';
+  isBytedcliForbiddenParameterFlag, isBytedcliControlWord } from './bytedcli-command-path.js';
 
 export interface BytedcliCommandParameter {
   readonly name: string;
@@ -53,7 +53,12 @@ function parameter(raw: unknown, flag: boolean): BytedcliCommandParameter {
   const spec = {...row} as unknown as BytedcliCommandParameter;
   if (Object.hasOwn(row, 'choices')) {
     const choices = bytedcliPolicyArray(row.choices, 64);
+    // A choice is an argv VALUE, never a command word, but the closed fallback
+    // parser still rejects control words as bare tokens. Refusing them at save
+    // time prevents a declaration that can never execute (e.g. choices with
+    // "login"); '+' prefixes share the same fallback rejection.
     if (!choices.length || new Set(choices).size !== choices.length || choices.some(value => !bounded(value)
+      || isBytedcliControlWord(value) || value.startsWith('+')
       || !bytedcliParameterAccepts({...spec, choices: undefined}, value))) invalid();
     return Object.freeze({...spec, choices: Object.freeze([...choices]) as readonly string[]});
   }
@@ -123,6 +128,20 @@ function argumentsOf(command: BytedcliCustomCommandRule, argv: readonly string[]
   });
   return values;
 }
+const integerLiteral = /^-?(?:0|[1-9]\d*)$/;
+const canonicalZero = /^-?0+(?:\.0+)?$/;
+/** Numeric condition match without double-precision folding. Distinct decimal
+ * literals that collapse to one double (integers past 2^53, decimals that
+ * underflow to zero) must compare as exact strings, while 3 and 3.0 stay equal. */
+export function bytedcliNumericConditionMatches(spec: BytedcliCommandParameter, value: string, equals: string): boolean {
+  if (spec.type !== 'integer' && spec.type !== 'number') return value === equals;
+  const numericValue = Number(value), numericEquals = Number(equals);
+  if (numericValue !== numericEquals) return false;
+  const lossy = (literal: string, numeric: number): boolean =>
+    (integerLiteral.test(literal) && !Number.isSafeInteger(numeric))
+    || (numeric === 0 && !canonicalZero.test(literal));
+  return lossy(value, numericValue) || lossy(equals, numericEquals) ? value === equals : true;
+}
 /** All matching schemas constrain the invocation. Identity-only legacy rows are
  * neutral for classification; an explicit unknown/write declaration is a floor. */
 export function evaluateBytedcliCommandDeclarations(argv: readonly string[], commands: readonly BytedcliCustomCommandRule[]): 'read'|'write'|'unknown' {
@@ -142,7 +161,7 @@ export function evaluateBytedcliCommandDeclarations(argv: readonly string[], com
       const matches = effect.rules.filter(rule => {
         const spec=command.parameters!.flags.find(p=>p.name===rule.flag)!;
         const value=values.get(rule.flag)??(spec.type==='boolean'?'false':undefined);
-        return value!==undefined && (spec.type==='integer'||spec.type==='number'?Number(value)===Number(rule.equals):value===rule.equals);
+        return value!==undefined && bytedcliNumericConditionMatches(spec,value,rule.equals);
       });
       effects.push(matches.length ? matches.some(rule => rule.effect === 'write') ? 'write' : 'read' : effect.default);
     }

@@ -26,7 +26,10 @@ export function BytedcliCommandDeclarationEditor(props:{initial?:BytedcliCustomC
   try {
     const parsed=parseBytedcliCommandDeclaration({path:['manual-command'],rule:'actor',
       ...(enabled?{parameters:{flags:flags.map(parameterValue),positionals:positionals.map(parameterValue)}}:{}),
-      ...(mode==='unknown'?(initialEffect==='unknown'?{effect:'unknown'}:{}):{effect:mode==='conditional'?{default:defaultEffect,rules:conditions}:mode})});
+      // Selecting "unknown" must always persist an explicit unknown floor, even
+      // when editing a row that previously carried read/write: an omitted effect
+      // is identity-only and would silently inherit a global read layer.
+      ...(mode==='unknown'?{effect:'unknown' as const}:{effect:mode==='conditional'?{default:defaultEffect,rules:conditions}:mode})});
     fields={...(parsed.parameters?{parameters:parsed.parameters}:{}),...(parsed.effect!==undefined?{effect:parsed.effect}:{})};
   } catch {valid=false;}
   const signature=JSON.stringify(fields??null);

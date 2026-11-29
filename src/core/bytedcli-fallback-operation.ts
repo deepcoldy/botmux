@@ -25,7 +25,7 @@ export function parseBytedcliFallbackArgv(argv: readonly string[]): string[] {
       const value = equal < 0 ? argv[++index] : arg.slice(equal + 1);
       if (site || value !== 'cn') throw new Error('unsupported_operation'); site = true; continue;
     }
-    if (equal >= 0 && (flag === '--file' || flag === '--body-file')) result.push(flag, arg.slice(equal + 1));
+    if (equal >= 0 && (flag === '--file' || flag === '--body-file' || flag === '--attachment')) result.push(flag, arg.slice(equal + 1));
     else result.push(arg);
   }
   if (!result.length || !/^[a-z][a-z0-9-]*$/.test(result[0]!) || result[0] === 'config') throw new Error('unsupported_operation');
