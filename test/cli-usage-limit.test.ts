@@ -105,6 +105,31 @@ describe('detectCliUsageLimit', () => {
     expect(result.retryReady).toBe(false);
   });
 
+  it('detects the provider 429 JSON envelope Pi prints (MiMo v2.6 Flash)', () => {
+    // Real screen from a MiMo v2.6 Flash session over Pi, 2026-11-29:
+    //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
+    //   Retry failed after 3 attempts: 429: {"code":"429",...}
+    // None of the earlier patterns matched it — there is no `status:` word, it
+    // is not the full "429 Too Many Requests" phrase, and Pi says "Retry failed
+    // after N attempts" rather than "exceeded retry limit" — so the turn failed
+    // silently, never entered the hard-429 cooldown, and the conversation
+    // stopped accepting work.
+    const now = new Date(2026, 4, 19, 17, 30, 12);
+    const result = detectCliUsageLimit(
+      'Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}\n'
+        + 'Retry failed after 3 attempts: 429: {"code":"429","message":"Too many requests","type":"limitation"}',
+      now,
+    );
+
+    expect(result.limited).toBe(true);
+    if (!result.limited) return;
+    expect(result.kind).toBe('rate');
+    expect(result.retryLabel).toBe('5-10 min');
+    expect(result.retryReady).toBe(false);
+    const bucketStart = Math.floor(now.getTime() / HARD_RATE_LIMIT_COOLDOWN_MS) * HARD_RATE_LIMIT_COOLDOWN_MS;
+    expect(result.retryAtMs).toBe(bucketStart + 2 * HARD_RATE_LIMIT_COOLDOWN_MS);
+  });
+
   it('keeps hard 429 fallback state key stable across screen ticks in the same bucket', () => {
     const text = 'exceeded retry limit, last status: 429 Too Many Requests, request id: req_stable';
     const a = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30, 0));
@@ -124,6 +149,20 @@ describe('detectCliUsageLimit', () => {
       'GET /api/users 429 in 12ms',
       'listening on port 4290',
       'req_id 429 completed',
+    ]) {
+      const result = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30));
+      expect(result.limited, `should not flag: ${text}`).toBe(false);
+    }
+  });
+
+  it('does not flag a 429 mapping key or bare status number as an error envelope', () => {
+    // The envelope pattern must require the provider's `code` field, otherwise
+    // ordinary code/output would trip it: a dict keyed by status, a branch on
+    // the status, a log summary.
+    for (const text of [
+      'if (res.status === 429) { return retry(); }',
+      'const byStatus = {429: {count: 12}, 500: {count: 3}}',
+      'status 429: grouped by route',
     ]) {
       const result = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30));
       expect(result.limited, `should not flag: ${text}`).toBe(false);
