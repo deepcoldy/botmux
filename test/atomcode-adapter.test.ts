@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -177,5 +178,20 @@ model = "m-smart"
       replyTurnId: 't-1',
       replyDispatchAttempt: 2,
     });
+  });
+
+  it('probes the native atomcode binary via versionCommand instead of process.execPath', () => {
+    const dir = makeTempDir();
+    const fakeBin = join(dir, 'fake-atomcode');
+    const linkBin = join(dir, 'atomcode-link');
+    writeFileSync(fakeBin, '#!/bin/sh\necho "atomcode 5.2.9 (test-build)"\n', { mode: 0o700 });
+    symlinkSync(fakeBin, linkBin);
+
+    const adapter = createAtomcodeAdapter(linkBin);
+    expect(adapter.resolvedBin).toBe(process.execPath);
+    const cmd = adapter.versionCommand?.();
+    expect(cmd).toEqual({ bin: realpathSync(fakeBin), args: ['--version'] });
+    const raw = execFileSync(cmd!.bin, cmd!.args, { encoding: 'utf8', timeout: 5_000 }).trim();
+    expect(raw.replace(/^[^0-9]*/, '')).toBe('5.2.9 (test-build)');
   });
 });

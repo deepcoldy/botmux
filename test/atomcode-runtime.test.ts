@@ -1,0 +1,203 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DaemonSession } from '../src/core/types.js';
+import { applyNativeReasoningObservation } from '../src/core/native-reasoning-observation.js';
+import { withCardRuntimeIdentity } from '../src/core/card-runtime-identity.js';
+import { buildReplyCardFooter, cardUsageRuntimeSegment } from '../src/im/lark/md-card.js';
+import type { NativeReasoningObservation } from '../src/services/native-reasoning-observation.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+
+const NOW = 1_799_000_000_000;
+const SID = 'acp-11111111-2222-4333-8444-555555555555';
+const worker = {} as NonNullable<DaemonSession['worker']>;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+function makeDaemonSession(overrides: Partial<DaemonSession> = {}): DaemonSession {
+  return {
+    worker,
+    workerGeneration: 4,
+    session: {
+      sessionId: 'botmux-atomcode-sid',
+      cliSessionId: SID,
+      cliId: 'atomcode',
+      reasoningEffort: 'high',
+      workerGeneration: 4,
+    },
+    ...overrides,
+  } as DaemonSession;
+}
+
+function wireDaemon(state: DaemonSession) {
+  const patched: ReturnType<typeof withCardRuntimeIdentity>[] = [];
+  const handle = loadWorkerPoolMessageHandlers(['native_reasoning', 'active_runtime', 'local_process_attestation'], {
+    ds: state,
+    worker,
+    workerGeneration: 4,
+    effectiveCliId: 'atomcode',
+    applyNativeReasoningObservation,
+    scheduleActiveRuntimePatch: () => patched.push(
+      withCardRuntimeIdentity(state, { context: null, tokens: null }, 'atomcode'),
+    ),
+    logger: { warn: vi.fn() },
+    t: 'atomcode',
+  });
+  return { patched, handle };
+}
+
+describe('AtomCode runtime and reasoning_observed wiring', () => {
+  it('validates worker ACP runtime and reasoning_observed markers strictly for the active atomcode session', async () => {
+    const activeRuntimes: unknown[] = [];
+    const reasoningObservations: unknown[] = [];
+    const scope = {
+      lastInitConfig: { cliId: 'atomcode', cliSessionId: SID } as Record<string, unknown>,
+      cliAdapter: { runnerFramedInput: true },
+      publishActiveRuntime: (runtime: unknown) => activeRuntimes.push(runtime),
+      publishNativeReasoningObservation: (obs: unknown) => reasoningObservations.push(obs),
+      rejectCodexAppControlMarker: vi.fn(),
+    };
+    const handle = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker',
+      scope,
+    );
+
+    // Valid runtime + reasoning_observed markers pass through.
+    expect(await handle('runtime', { threadId: SID, model: 'AtomGit-glm5.3-flash', reasoningEffort: 'high' })).toBe(true);
+    expect(await handle('runtime', { threadId: SID, model: 'AtomGit-qwen3.8-27b' })).toBe(true);
+    expect(await handle('reasoning_observed', { nativeSessionId: SID, reasoningEffort: 'high' })).toBe(true);
+    expect(await handle('reasoning_observed', { nativeSessionId: SID, reasoningEffort: null })).toBe(true);
+    expect(activeRuntimes).toEqual([
+      { model: 'AtomGit-glm5.3-flash', reasoningEffort: 'high' },
+      { model: 'AtomGit-qwen3.8-27b' },
+    ]);
+    expect(reasoningObservations).toEqual([
+      { cliId: 'atomcode', nativeSessionId: SID, reasoningEffort: 'high', source: 'acp-config' },
+      { cliId: 'atomcode', nativeSessionId: SID, reasoningEffort: null, source: 'acp-config' },
+    ]);
+
+    // Foreign session, oversized model, non-canonical effort ('off'), and non-framed adapters fail closed.
+    expect(await handle('runtime', { threadId: 'acp-foreign', model: 'foreign' })).toBe(false);
+    expect(await handle('runtime', { threadId: SID, model: 'm'.repeat(257) })).toBe(false);
+    expect(await handle('runtime', { threadId: SID, model: 'AtomGit-glm5.3-flash', reasoningEffort: 'off' })).toBe(false);
+    expect(await handle('reasoning_observed', { nativeSessionId: 'acp-foreign', reasoningEffort: 'high' })).toBe(false);
+    expect(await handle('reasoning_observed', { nativeSessionId: SID, reasoningEffort: 'off' })).toBe(false);
+
+    scope.lastInitConfig = { cliId: 'atomcode' };
+    expect(await handle('runtime', { threadId: '', model: 'no-session' })).toBe(false);
+    expect(await handle('reasoning_observed', { nativeSessionId: '', reasoningEffort: 'high' })).toBe(false);
+
+    scope.lastInitConfig = { cliId: 'atomcode', cliSessionId: SID };
+    scope.cliAdapter.runnerFramedInput = false;
+    expect(await handle('runtime', { threadId: SID, model: 'untrusted' })).toBe(false);
+    expect(await handle('reasoning_observed', { nativeSessionId: SID, reasoningEffort: 'high' })).toBe(false);
+    expect(activeRuntimes).toHaveLength(2);
+    expect(reasoningObservations).toHaveLength(2);
+  });
+
+  it('projects ACP runtime model and effort onto Feishu cards and never leaks launch or stale snapshot effort', () => {
+    const state = makeDaemonSession();
+    const { patched, handle } = wireDaemon(state);
+
+    // AtomCode is ACP-only (strict effort): before ACP reports, do not fabricate effort from saved launch config.
+    const preHandshake = withCardRuntimeIdentity(
+      state,
+      { context: null, tokens: null, reasoningEffort: 'stale-snapshot-effort' },
+      'atomcode',
+    );
+    expect(preHandshake.reasoningEffort).toBeUndefined();
+    expect(preHandshake.reasoningEffortSource).toBeUndefined();
+
+    // ACP handshake publishes active model + selected effort.
+    handle({ type: 'active_runtime', model: 'AtomGit-glm5.3-flash', reasoningEffort: 'max' });
+    handle({
+      type: 'native_reasoning',
+      cliId: 'atomcode',
+      nativeSessionId: SID,
+      reasoningEffort: 'max',
+      source: 'acp-config',
+      model: 'must-not-override-model',
+    });
+    const observedCard = patched.at(-1)!;
+    expect(observedCard).toMatchObject({
+      model: 'AtomGit-glm5.3-flash',
+      reasoningEffort: 'max',
+      reasoningEffortSource: 'selected',
+    });
+    expect(cardUsageRuntimeSegment(observedCard, 'zh')).toBe('**AtomGit-glm5.3-flash**\u00a0max（已选）');
+    expect(buildReplyCardFooter({ usage: observedCard })?.content).toContain('AtomGit-glm5.3-flash');
+
+    // Switching ACP reasoning_effort to 'off' clears activeReasoningEffort and emits reasoningEffort=null,
+    // suppressing both the saved launch fallback 'high' and any stale snapshot reasoningEffort.
+    handle({ type: 'active_runtime', model: 'AtomGit-qwen3.8-27b', reasoningEffort: null });
+    handle({
+      type: 'native_reasoning',
+      cliId: 'atomcode',
+      nativeSessionId: SID,
+      reasoningEffort: null,
+      source: 'acp-config',
+    });
+    const clearedCard = withCardRuntimeIdentity(
+      state,
+      { context: null, tokens: null, reasoningEffort: 'stale-snapshot-effort' },
+      'atomcode',
+    );
+    expect(clearedCard.model).toBe('AtomGit-qwen3.8-27b');
+    expect(clearedCard.reasoningEffort).toBeUndefined();
+    expect(cardUsageRuntimeSegment(clearedCard, 'zh')).toBe('**AtomGit-qwen3.8-27b**');
+  });
+
+  it('rejects non-acp-config sources, foreign sessions, and clears both active and observed effort on generation advance', () => {
+    const state = makeDaemonSession({
+      activeModel: 'AtomGit-glm5.3-flash',
+      activeReasoningEffort: 'max',
+      localProcessAttestation: { cliSpawnGeneration: 1 } as DaemonSession['localProcessAttestation'],
+    });
+    const source = { worker, workerGeneration: 4, cliId: 'atomcode' };
+    const base: NativeReasoningObservation = {
+      cliId: 'atomcode',
+      nativeSessionId: SID,
+      reasoningEffort: 'high',
+      source: 'acp-config',
+      cliSpawnGeneration: 1,
+    };
+
+    expect(applyNativeReasoningObservation(state, { ...base, source: 'native-settings' }, source)).toBe(false);
+    expect(applyNativeReasoningObservation(state, { ...base, source: 'native-summary' }, source)).toBe(false);
+    expect(applyNativeReasoningObservation(state, { ...base, nativeSessionId: 'acp-foreign' }, source)).toBe(false);
+    expect(applyNativeReasoningObservation(state, base, { ...source, workerGeneration: 3 })).toBe(false);
+    expect(state.nativeReasoningObservation).toBeUndefined();
+
+    expect(applyNativeReasoningObservation(state, base, source)).toBe(true);
+    expect(withCardRuntimeIdentity(state, { context: null, tokens: null }, 'atomcode').reasoningEffort).toBe('high');
+
+    // Advancing cliSpawnGeneration retires BOTH nativeReasoningObservation and Gen-1 activeReasoningEffort,
+    // and never resurrects the saved launch default onto the card.
+    const { handle, patched } = wireDaemon(state);
+    handle({ type: 'local_process_attestation', cliSpawnGeneration: 2 });
+    expect(state.nativeReasoningObservation).toBeUndefined();
+    expect(state.activeReasoningEffort).toBeUndefined();
+    expect(withCardRuntimeIdentity(state, { context: null, tokens: null }, 'atomcode').reasoningEffort).toBeUndefined();
+    expect(patched.at(-1)?.reasoningEffort).toBeUndefined();
+    expect(applyNativeReasoningObservation(state, base, source)).toBe(false);
+
+    // Even when only activeReasoningEffort was populated (without nativeReasoningObservation),
+    // a fresh spawn generation still clears it and schedules a card refresh.
+    const activeOnlyState = makeDaemonSession({
+      activeModel: 'AtomGit-glm5.3-flash',
+      activeReasoningEffort: 'max',
+      localProcessAttestation: { cliSpawnGeneration: 1 } as DaemonSession['localProcessAttestation'],
+    });
+    const activeOnlyWire = wireDaemon(activeOnlyState);
+    activeOnlyWire.handle({ type: 'local_process_attestation', cliSpawnGeneration: 2 });
+    expect(activeOnlyState.activeReasoningEffort).toBeUndefined();
+    expect(activeOnlyWire.patched).toHaveLength(1);
+    expect(activeOnlyWire.patched[0]?.reasoningEffort).toBeUndefined();
+  });
+});
