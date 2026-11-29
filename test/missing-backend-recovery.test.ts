@@ -111,6 +111,36 @@ describe('missing backend recovery', () => {
     f.controller.request(); await vi.advanceTimersByTimeAsync(10);
     expect(f.unavailable).toHaveBeenCalledTimes(1);
   });
+
+  it('still reports failure after the recovery synchronously enters its own restart epoch', async () => {
+    // restartCliProcess increments cliRestartEpoch synchronously before its
+    // first await. The episode must adopt that epoch as its own witness,
+    // otherwise the post-await current() check clears the episode and a failed
+    // recovery produces no user-visible feedback at all.
+    const f = fixture(); let finish!: (result: MissingBackendRecoveryResult) => void;
+    f.recover.mockImplementation(() => {
+      f.state.restartEpoch++;
+      return new Promise<MissingBackendRecoveryResult>(resolve => { finish = resolve; });
+    });
+    f.controller.request(); await vi.advanceTimersByTimeAsync(10);
+    expect(f.state.restartEpoch).toBe(1);
+    finish('unavailable'); await Promise.resolve(); await Promise.resolve();
+    expect(f.unavailable).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the deadline bound effective across the recovery own restart epoch', async () => {
+    // A hung in-flight restart must still trip the bounded failure notice;
+    // without the epoch witness the episode clears itself and the bound never
+    // fires, stranding the queue in silence until a manual restart.
+    const f = fixture();
+    f.recover.mockImplementation(() => {
+      f.state.restartEpoch++;
+      return new Promise<MissingBackendRecoveryResult>(() => {});
+    });
+    f.controller.request(); await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.unavailable).toHaveBeenCalledTimes(1);
+  });
 });
 
 function workerScope(cliId = 'traex') {
@@ -152,7 +182,8 @@ describe('worker missing-backend recovery integration', () => {
     expect(await f.recover(1)).toBe('unavailable');
   });
 
-  it.each(['adopt', 'remote', 'unconfirmed-write', 'started-turn', 'durable', 'workflow', 'queued-activation', 'sandbox', 'credential-view'])('does not replay a %s-owned execution', async kind => {
+  it.each(['adopt', 'remote', 'unconfirmed-write', 'started-turn', 'durable', 'workflow', 'queued-activation', 'sandbox', 'credential-view',
+    'app-server', 'codex-app', 'rpc-engine', 'durable-turn', 'submission-in-flight', 'flushing', 'custom-target'])('does not replay a %s-owned execution', async kind => {
     const f = workerScope();
     if (kind === 'adopt') f.scope.lastInitConfig.adoptMode = true;
     if (kind === 'remote') f.scope.effectiveBackendType = 'remote-runner';
@@ -167,6 +198,15 @@ describe('worker missing-backend recovery integration', () => {
     if (kind === 'queued-activation') f.scope.queuedActivationReceipts.size = () => 1;
     if (kind === 'sandbox') f.scope.sandboxEnabled = () => true;
     if (kind === 'credential-view') f.scope.currentCliCredentialIsolated = true;
+    if (kind === 'app-server') f.scope.lastInitConfig.existingAppServerEndpoint = 'http://127.0.0.1:9/app';
+    if (kind === 'codex-app') f.scope.isCodexAppCliId = () => true;
+    if (kind === 'rpc-engine') f.scope.codexRpcEngine = {};
+    if (kind === 'durable-turn') f.scope.durableTurnInFlight = true;
+    if (kind === 'submission-in-flight') f.scope.cliSubmissionInFlight = {};
+    if (kind === 'flushing') f.scope.isFlushing = true;
+    if (kind === 'custom-target') {
+      f.scope.lastInitConfig.persistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-other-session' };
+    }
     expect(await f.recover(1)).toBe('unavailable');
     expect(f.scope.probePersistentBackendTarget).not.toHaveBeenCalled();
     expect(f.restartCliProcess).not.toHaveBeenCalled();
