@@ -16646,11 +16646,12 @@ async function cmdSend(
     //    this CLI never mints signing authority.
     // The binding is signed per root, so a root that verifies IS this topic: look
     // it up with the root the message actually lands on, never the session's.
-    const dispatchDispatcherAppId = sendTarget.mode === 'thread'
+    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
+    const dispatchDispatcherAppId = dispatchTopicRoot
       && !sendInto && !sendTopLevel && !overrideChatId
-      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: sendTarget.rootMessageId, selfAppId: appId })
+      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
-    if (dispatchDispatcherAppId) {
+    if (dispatchDispatcherAppId && dispatchTopicRoot) {
       const addressedMentions = withoutDispatchDispatcherAddressing({
         dispatcherAppId: dispatchDispatcherAppId,
         entries: botEntries, crossRef, selfAppId: appId,
@@ -16661,7 +16662,7 @@ async function cmdSend(
       // （那份快照读在图片上传等等待之前）
       if (addressedMentions.length !== mentions.length && !dispatcherHasLiveSessionInTopic({
         dispatcherAppId: dispatchDispatcherAppId,
-        dispatchRoot: sendTarget.rootMessageId,
+        dispatchRoot: dispatchTopicRoot,
         sessions: loadSessions().values(),
       })) {
         mentions = mentions.filter(mention => addressedMentions.includes(mention.open_id));
