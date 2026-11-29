@@ -33,6 +33,10 @@ export function BytedcliCommandRuleEditor(props: {
   const [discoveryError, setDiscoveryError] = useState<string>(), [declarationRevision, setDeclarationRevision] = useState(0);
   const discoveryController = useRef<AbortController | undefined>(undefined);
   const submitting = useRef(false), restoreFocus = useRef(false), addButton = useRef<HTMLButtonElement>(null);
+  // Last command path that parsed successfully. A ref (not derived state) so it
+  // survives an empty/invalid intermediate draft where the rendered path is
+  // momentarily undefined; without it a reset cannot see the path actually moved.
+  const lastValidPathKey = useRef<string | undefined>(undefined);
   const commands = props.botPolicy?.customCommands ?? [];
   const locked = props.disabled || !props.supported || saving;
   // A declaration is "substantial" once it carries a closed schema or a
@@ -97,6 +101,7 @@ export function BytedcliCommandRuleEditor(props: {
     restoreFocus.current = true;
     setOpen(false); setDraft(''); setPreviousPath(undefined); setRule('actor'); setFailed(false);
     setDeclaration({});setInitialCommand(undefined);
+    lastValidPathKey.current = undefined;
   }
   function edit(path?: readonly string[]): void {
     if (locked || open) return;
@@ -105,12 +110,16 @@ export function BytedcliCommandRuleEditor(props: {
       ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '));
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
+    lastValidPathKey.current = path?.join(' ');
     setFailed(false); setOpen(true);
   }
   /** Single interception point for every path edit, regardless of whether the
-   * declaration came from discovery, an existing command, or a hand-built draft:
-   * moving a substantial (non-unknown/closed-schema) declaration onto different
-   * path words resets it to an explicit unknown floor and remounts the editor. */
+   * declaration came from discovery, an existing command, or a hand-built draft.
+   * Comparison uses the last successfully parsed path (a ref), so an
+   * empty/invalid intermediate draft that momentarily yields no path cannot
+   * erase the fact that the eventual valid path is different. Moving a
+   * substantial declaration onto different path words resets it to an explicit
+   * unknown floor and remounts the editor. */
   function onPathChange(nextDraft: string): void {
     cancelDiscovery();
     let nextPath: readonly string[] | undefined;
@@ -119,13 +128,14 @@ export function BytedcliCommandRuleEditor(props: {
       if (words[0] === 'bytedcli') words.shift();
       if (words.length) nextPath = parseBytedcliCustomCommandPath(words);
     } catch { /* invalid draft keeps the input; save stays disabled via validation */ }
-    const previousPathKey = path?.join(' ');
     const nextPathKey = nextPath?.join(' ');
-    if (previousPathKey && nextPathKey && previousPathKey !== nextPathKey && isSubstantialDeclaration(declaration)) {
+    const previousPathKey = lastValidPathKey.current;
+    if (nextPathKey && previousPathKey && nextPathKey !== previousPathKey && isSubstantialDeclaration(declaration)) {
       setDeclaration({ effect: 'unknown' });
       setInitialCommand(undefined);
       setDeclarationRevision(value => value + 1);
     }
+    if (nextPathKey) lastValidPathKey.current = nextPathKey;
     setDraft(nextDraft);
   }
   async function persist(previous: readonly string[] | undefined, next: BytedcliCustomCommandRule | undefined): Promise<void> {

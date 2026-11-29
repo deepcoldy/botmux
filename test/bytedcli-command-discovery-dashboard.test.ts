@@ -138,3 +138,23 @@ it('resets a manually chosen read classification when a brand-new draft path is 
     expect(p.saves[0]).not.toMatchObject({effect: 'read'});
   } finally {await p.close();}
 });
+
+it.each([
+  ['an empty intermediate draft', (c: (s: string) => Promise<void>) => c('')],
+  ['an invalid intermediate draft', (c: (s: string) => Promise<void>) => c('new-service *')],
+])('still resets read when the path change passes through %s', async (_label, viaIntermediate) => {
+  const p = await form(async () => discovered);
+  try {
+    await p.typePath('new-service inspect');
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    // Pass through an unparseable/empty draft, which momentarily loses `path`.
+    await viaIntermediate(p.typePath);
+    // Then land on a different valid command path.
+    await p.typePath('other-service mutate');
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    expect(p.saves[0]).toMatchObject({path: ['other-service', 'mutate'], effect: 'unknown'});
+    expect(p.saves[0]).not.toMatchObject({effect: 'read'});
+  } finally {await p.close();}
+});
