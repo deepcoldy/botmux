@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { submitTuiTextInput } from '../src/utils/tui-input-delivery.js';
 
 type Admission = 'allow' | 'retain' | 'reject';
 
@@ -569,5 +570,1000 @@ describe('deferred scheduled input interrupted during the adapter precheck', () 
     expect(preparedFor(h.scope, 'human-turn')).toEqual(PREPARED_ONCE);
     expect(authority.snapshot()).toMatchObject({ turnId: 'human-turn', started: true });
     expect(h.scope.pendingMessages).toEqual([]);
+  });
+});
+
+describe('STOP after a held scheduled write armed its retry, before the retry fires', () => {
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s write-edge retain: STOP retires it once and the retry writes nothing', async (_mode, deferred) => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], deferred);
+    // STOP's ctrlc bumps the interrupt generation; give it a number to bump.
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+
+    await fireRetry();
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(2);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+  });
+
+  it('precheck interrupt retain: STOP retires it once, unprepared, and the retry writes nothing', async () => {
+    const harness = scheduledHarness(['allow', 'allow', 'allow', 'allow'], true);
+    const { h, item: runA, rejections, fireRetry } = harness;
+    h.scope.cliInterruptGeneration = 0;
+    h.scope.holdNativeInputForHardBlock = vi.fn();
+    const authority = useRealTurnAuthority(h.scope);
+    const { parked, release } = parkPrecheck(h.scope);
+    const flushA = h.flush();
+    await parked;
+    await interruptCli(h.scope);
+    release();
+    await flushA;
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+
+    await fireRetry();
+    await h.flush();
+    // Only the vetoed precheck ever reached the adapter.
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
+    expect(authority.snapshot()).toBeUndefined();
+    expect(h.scope.cliGenerationTurnWrites).toBe(0);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+  });
+
+  it('a retry that passes the head gate but is blocked before writing stays STOP-owned', async () => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // Another turn takes the CLI while the retry's head gate awaits admission:
+    // the gate admits it, consumes the retry slot, then is blocked.
+    let blocked = false;
+    h.scope.activeTurnBlocks = () => blocked;
+    const admit = h.scope.requestScheduledInputAdmission.getMockImplementation()!;
+    h.scope.requestScheduledInputAdmission.mockImplementationOnce(async (...args: any[]) => {
+      blocked = true;
+      return admit(...args);
+    });
+    await fireRetry();
+    expect(h.scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(3);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+
+    blocked = false;
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a write whose edge settles only after its CLI was replaced is not STOP-owned by the replacement CLI', async () => {
+    const edgeA = deferredAdmission();
+    const { h, item: runA, rejections } = scheduledHarness(['allow', edgeA.answer, 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    h.scope.holdNativeInputForHardBlock = vi.fn();
+    useRealTurnAuthority(h.scope);
+    h.scope.cliLifetimeNonce = 'old-runtime';
+    h.scope.backend.kill = vi.fn();
+    const flushA = h.flush();
+    await edgeA.asked;
+    // The old CLI is rebuilt, queue preserved, while its write edge awaits.
+    killCliPreservingQueue(h.scope);
+    Object.assign(h.scope, {
+      backend: {}, cliLifetimeNonce: 'replacement-runtime', isPromptReady: true, idleDetector: liveIdleDetector,
+    });
+    edgeA.settle('allow');
+    await flushA;
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+
+    // STOP on the replacement CLI, before it ever began writing A: A stays.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a write held on a CLI that was since replaced is not STOP-owned by the replacement CLI', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    useRealTurnAuthority(h.scope);
+    h.scope.cliLifetimeNonce = 'old-runtime';
+    h.scope.backend.kill = vi.fn();
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    killCliPreservingQueue(h.scope);
+    Object.assign(h.scope, {
+      backend: {}, cliLifetimeNonce: 'replacement-runtime', isPromptReady: true, idleDetector: liveIdleDetector,
+    });
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it.each([
+    ['a human turn', 'human-turn'],
+    ['an input without a turn id', undefined],
+  ] as const)('STOP after %s jumped ahead of the held write and took the CLI leaves the held write queued', async (_label, humanTurnId) => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    useRealTurnAuthority(h.scope);
+    // The real shared write record every writer (queue, TraeX native answer) calls.
+    h.scope.writtenInputs = { noteWritten: vi.fn() };
+    h.scope.noteCliInputWritten = vi.fn(loadWorkerFunction('noteCliInputWritten', h.scope));
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The human input overtakes A (as promotePendingHumanInterruption would)
+    // and is written; A waits behind it without ever reaching the writer.
+    h.scope.pendingMessages.unshift({ content: 'human', ...(humanTurnId ? { turnId: humanTurnId } : {}) });
+    h.scope.pendingInputAllowsTypeAhead = () => false;
+    await h.flush();
+    const written = h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message);
+    expect(written).toEqual(['human']);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.currentBotmuxTurnId).toBe(humanTurnId);
+
+    // This STOP is the human's: A was not its writer.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('STOP after another turn became current leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    useRealTurnAuthority(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // A turn handed to the CLI outside this queue's writer slot.
+    h.scope.setCaptureIdentity('human-turn', undefined);
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it.each([
+    ['a Web terminal submit', 'webTerminalSubmitGeneration'],
+    ['a raw passthrough write', 'rawInputWriteGeneration'],
+  ] as const)('STOP after %s took the CLI leaves the held write queued', async (_label, generation) => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    Object.assign(h.scope, { cliInterruptGeneration: 0, webTerminalSubmitGeneration: 0, rawInputWriteGeneration: 0 });
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // noteWebTerminalInput / the raw command-line writer advance these when
+    // operator bytes reach the CLI outside the queue.
+    h.scope[generation] += 1;
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('STOP while another input is mid-write leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.pendingMessages.unshift({ content: 'human' });
+    const { parked, release } = parkPrecheck(h.scope);
+    const flushHuman = h.flush();
+    await parked;
+    expect(h.scope.cliSubmissionInFlight?.item?.content).toBe('human');
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toContain(runA);
+    expect(rejections(runA.turnId)).toBe(0);
+    release();
+    await flushHuman;
+  });
+
+  it('a retried write refused before it reached the CLI stays STOP-owned', async () => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], false);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The retry is admitted, but the prior turn's absorbed final is still
+    // unresolved: preparation refuses the write and keeps A at the head.
+    Object.assign(h.scope, {
+      currentTurnHasFinalEvidence: () => true,
+      advanceQueuedTypeAheadTurnAfterFinal: vi.fn(),
+      queuedTypeAheadTurns: [{ turnId: 'absorbed', inputConsumed: true }],
+    });
+    await fireRetry();
+    expect(h.scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(4);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('STOP emptying the queue while a retry awaits the post-terminal prompt fence ends that flush cleanly', async () => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // TraeX/ZCode await their post-terminal surface before each queued write.
+    h.scope.cliAdapter.postTerminalPromptFence = true;
+    // The first await is flushPending's entry fence; STOP lands in the
+    // per-item fence inside the drain loop.
+    let fenceChecks = 0;
+    h.scope.postTerminalInputIsBlocked = vi.fn(async () => {
+      if (++fenceChecks === 2) await stopCli(h.scope);
+      return false;
+    });
+    await fireRetry();
+    expect(fenceChecks).toBe(2);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.isFlushing).toBe(false);
+  });
+
+  it('STOP emptying the queue while a retry settles the input box ends that flush without an undefined-head crash', async () => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    // The first flush takes the standard write-edge retain path and records the
+    // held writer before the input-box gate is ever armed.
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // The retry now reaches the opening-composer gate for the first time. STOP
+    // retires the held head while settleInputBox is awaiting, then it resolves
+    // as not-refused so the drain would otherwise continue into an empty queue.
+    h.scope.cliAdapter.inputBoxReady = () => true;
+    h.scope.backend.captureInputState = () => ({});
+    h.scope.inputBoxJudgeable = () => true;
+    h.scope.openingInputBoxSettled = false;
+    h.scope.cliAdapter.settleInputBox = vi.fn(async () => {
+      await stopCli(h.scope);
+      expect(h.scope.pendingMessages).toEqual([]);
+      return false;
+    });
+
+    // Before the guard this rejects with:
+    // TypeError: Cannot read properties of undefined (reading 'turnId')
+    await fireRetry();
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.isFlushing).toBe(false);
+  });
+
+  it('STOP emptying the queue while a retry awaits auto-model admission ends that flush without an undefined-head crash', async () => {
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['allow', 'retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    // Standard retain on the first flush; the auto-model gate is only armed for
+    // the retry, mirroring a session that becomes auto-model eligible later.
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.traexAutoModelRuntimeEligible = () => true;
+    h.scope.admitTraexAutoModelPendingInput = vi.fn(async () => {
+      await stopCli(h.scope);
+      expect(h.scope.pendingMessages).toEqual([]);
+      return true; // admitted: the drain would otherwise dereference pendingMessages[0]!
+    });
+
+    // Before the guard this rejects with:
+    // TypeError: Cannot read properties of undefined (reading 'traexAutoModelContinuation')
+    await fireRetry();
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.isFlushing).toBe(false);
+  });
+
+  it('a head-gate retain never became the writer: STOP leaves it queued and the retry writes it once', async () => {
+    // The pre-dequeue gate retains; STOP with no scheduled turn or writer has
+    // no target, exactly as it would have had it arrived during that gate.
+    const { h, item: runA, rejections, fireRetry } = scheduledHarness(['retain', 'allow', 'allow'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    await fireRetry();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+});
+
+describe('STOP after another input channel took the CLI while the scheduled write was held', () => {
+  /** Wire the REAL flushPendingInjections against a stubbed physical command
+   *  writer; the stub still runs the before-write callback exactly at the write
+   *  edge, where the held slot must be invalidated. */
+  function armInjectionFlush(scope: Record<string, any>) {
+    const rawWrites: string[] = [];
+    Object.assign(scope, {
+      injectionFlushing: false,
+      commandLineWritesPending: 0,
+      bareShellLaunchBlocked: false,
+      canStartInjectionFlush: () => true,
+      awaitPtyQuiescence: vi.fn(async () => {}),
+      fingerprintPromptText: (cmd: string) => cmd,
+    });
+    scope.idleDetector.reset = vi.fn();
+    scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); rawWrites.push(cmd); });
+    return rawWrites;
+  }
+
+  it('a non-keepalive slash injection after the hold takes the CLI: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    const rawWrites = armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    expect(rawWrites).toEqual(['/compact']);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a keepalive injection is bot-generated and does not take the CLI: STOP still retires the held write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    const rawWrites = armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false, kind: 'keepalive' });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    expect(rawWrites).toEqual(['/compact']);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('an Antigravity /btw side question after the hold opens its own conversation: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const rawWrites: string[] = [];
+    Object.assign(h.scope, {
+      lastInitConfig: { cliId: 'antigravity' },
+      cliLifetimeNonce: 'life-1',
+      inputDeliveryObservedCliSessionId: 'native-1',
+      effectiveBackendType: 'pty',
+      isRemoteBackendType: () => false,
+      nativeSessionForkPending: () => false,
+      antigravitySideQuestionPending: false,
+      rawInputRestartGate: false,
+      startupCommandsInProgress: false,
+      startupCommandAckHold: false,
+      hasRunStartupCommands: true,
+      firstWriteLivenessConfirmed: true,
+      hasPendingInputForFlush: () => h.scope.pendingMessages.length > 0,
+      AntigravitySessionLog: class { read() { return { currentId: 'native-1', sideQuestion: undefined }; } },
+      btwOverlayScreen: () => ({}),
+      heldStuckPage: () => false,
+      hasAntigravitySideQuestionComposer: () => true,
+      firstWriteMayProceed: () => true,
+      // Expire the answer poll immediately: this case only asserts the write edge.
+      BTW_ANSWER_WINDOW_MS: -1,
+      readAntigravitySideAnswer: () => undefined,
+      delay: vi.fn(async () => {}),
+    });
+    h.scope.cliAdapter.runnerFramedInput = false;
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); rawWrites.push(cmd); });
+
+    await loadWorkerFunction<(msg: unknown) => Promise<void>>('handleAntigravitySideQuestion', h.scope)({
+      type: 'antigravity_btw', messageId: 'm1', question: 'side question?', nativeSessionId: 'native-1',
+    });
+    expect(rawWrites).toEqual(['/btw side question?']);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  /** A framed runner (minimax/atomcode/antigravity-acp) settles a raw line via
+   *  writeInput. Route the REAL sendRawCommandLine through the recovery fence so
+   *  its submitted:false branch throws and the injection catch runs. */
+  function armFramedInjection(scope: Record<string, any>, disposition: string) {
+    armInjectionFlush(scope);
+    scope.sendRawCommandLine = loadWorkerFunction('sendRawCommandLine', scope);
+    scope.cliAdapter.runnerFramedInput = true;
+    scope.cliAdapter.writeInput = vi.fn(async () => ({
+      submitted: false, submissionDisposition: disposition, failureReason: 'probe-frame-refusal',
+    }));
+    scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await scope.sendRawCommandLine(backend, cmd); });
+  }
+
+  /** Wire the REAL handleTuiTextInput against a stubbed adapter write; the
+   *  physical submit result is the only controlled variable. */
+  function armTuiTextInput(scope: Record<string, any>, result: unknown) {
+    scope.nativeSessionForkPending = () => false;
+    scope.codexCliEffortOperation = undefined;
+    scope.tuiPromptBlocking = false;
+    scope.KEY_TO_ANSI = {};
+    scope.submitTuiTextInput = submitTuiTextInput;
+    scope.strictInputHandle = (be: unknown) => be;
+    scope.readinessTrackedInput = (be: unknown) => be;
+    scope.revokePromptReadiness = vi.fn();
+    scope.logError = vi.fn();
+    scope.idleDetector.reset = vi.fn();
+    scope.cliAdapter.writeInput = vi.fn(async () => result);
+    return loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>('handleTuiTextInput', scope);
+  }
+
+  it('a framed untouched injection proves no byte was written: STOP still retires the held write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    const scheduledWrite = h.scope.cliAdapter.writeInput;
+
+    armFramedInjection(h.scope, 'untouched');
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    h.scope.cliAdapter.writeInput = scheduledWrite;
+
+    // The injection provably never reached the CLI, so the held scheduled write
+    // must keep its STOP ownership.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+    await h.flush();
+    expect(scheduledWrite).not.toHaveBeenCalled();
+  });
+
+  it('a framed dirty_unknown injection may have buffered bytes: held stays invalidated, STOP leaves the write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    armFramedInjection(h.scope, 'dirty_unknown');
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('STOP arriving while a framed injection is in flight retires the held write once it settles untouched', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.sendRawCommandLine = loadWorkerFunction('sendRawCommandLine', h.scope);
+    h.scope.cliAdapter.runnerFramedInput = true;
+    let releaseWrite!: () => void;
+    const writeInFlight = new Promise<void>(resolve => { releaseWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await writeInFlight;
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'probe-frame-refusal' };
+    });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await h.scope.sendRawCommandLine(backend, cmd); });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    // The write edge has suspended the held write and the framed write is pending.
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1));
+
+    // STOP lands while the injection write is still in flight: it latches the
+    // intent but cannot retire the (suspended) held write yet.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    // The untouched settlement proves nothing was written: the latched STOP now
+    // retires the held write exactly once.
+    releaseWrite();
+    await flushInjections;
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+  });
+
+  it('a STOP targeting another scheduled turn must not drift onto the suspended held write when the injection settles untouched', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.sendRawCommandLine = loadWorkerFunction('sendRawCommandLine', h.scope);
+    h.scope.cliAdapter.runnerFramedInput = true;
+    let releaseWrite!: () => void;
+    const writeInFlight = new Promise<void>(resolve => { releaseWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await writeInFlight;
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'probe-frame-refusal' };
+    });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await h.scope.sendRawCommandLine(backend, cmd); });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1));
+    // A is suspended for the duration of the in-flight injection.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA);
+
+    // A different scheduled TURN B (different task id) owns the capture identity
+    // when STOP arrives. B is this STOP's target; the suspended A is not (and B
+    // is not queued here).
+    const turnB = 'schedule:b1b2c3d4:12345678-1234-1234-1234-00000000000b';
+    h.scope.currentBotmuxTurnId = turnB;
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    // B's turn ends and clears its identity before the injection settles.
+    h.scope.currentBotmuxTurnId = undefined;
+    releaseWrite();
+    await flushInjections;
+
+    // The untouched injection restores A's STOP ownership, but this STOP was
+    // never A's: A stays queued and is never rejected.
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a latched STOP settles the exact suspended item and never drifts to a turn that became current during the write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    h.scope.sendRawCommandLine = loadWorkerFunction('sendRawCommandLine', h.scope);
+    h.scope.cliAdapter.runnerFramedInput = true;
+    let releaseWrite!: () => void;
+    const writeInFlight = new Promise<void>(resolve => { releaseWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await writeInFlight;
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'probe-frame-refusal' };
+    });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      backend: unknown, cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await h.scope.sendRawCommandLine(backend, cmd); });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1));
+
+    // With no other scheduled turn, STOP latches the suspended A as its target.
+    await stopCli(h.scope);
+    expect(h.scope.suspendedHeldWrite?.stopRequested).toBe(true);
+
+    // Before the injection settles, a different scheduled turn C becomes current
+    // and queues its own item. A's captured identity no longer matches.
+    const turnC = 'schedule:c1c2c3d4:12345678-1234-1234-1234-00000000000c';
+    const runC = { content: 'run C', turnId: turnC, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'c1c2c3d4', runId: 'run-c', turnId: turnC, trigger: 'scheduler' } };
+    h.scope.pendingMessages.push(runC);
+    h.scope.currentBotmuxTurnId = turnC;
+
+    releaseWrite();
+    await flushInjections;
+
+    // Exact-item settlement re-validates and finds A no longer current: neither
+    // A nor the unrelated current turn C is retired by the latched STOP.
+    expect(h.scope.pendingMessages).toEqual(expect.arrayContaining([runA, runC]));
+    expect(h.scope.pendingMessages).toHaveLength(2);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(turnC)).toBe(0);
+  });
+
+  it('a successful TUI text input takes the CLI: STOP leaves the held scheduled write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const handleTuiTextInput = armTuiTextInput(h.scope, { submitted: true });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(true);
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    // The successful TUI submit displaced and then discarded the held writer.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a TUI text input refused before any byte restores STOP ownership of the held write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false, submissionDisposition: 'untouched', failureReason: 'pre-write refused',
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    // Proven unwritten: the held writer is restored and STOP owns it again.
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.scheduledAdmissionRetry).toBeUndefined();
+  });
+
+  it('an Antigravity unconfirmed TUI result (no disposition, proveConsumed) stays invalidated: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The real Antigravity unconfirmed shape (antigravity.ts): no
+    // submissionDisposition, but it may already have produced USER_INPUT.
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false,
+      recheck: () => false,
+      proveConsumed: () => ({}),
+      settleConsumed: () => {},
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    // Ambiguous, not a proven zero-byte refusal: the held writer stays gone.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a flushed_invalid TUI frame is a proven zero-byte refusal and restores STOP ownership', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false, submissionDisposition: 'flushed_invalid', failureReason: 'invalid frame',
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a TUI submission settling while an injection still owns the suspended slot cannot restore or clear it', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // The injection suspends A at its write edge, then its physical write stays
+    // in flight (the deferred fence does not settle yet).
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); await injectionInFlight; });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // A concurrent TUI submission starts after the injection already owns the
+    // slot: it gets no token. Its untouched settlement must not touch the slot.
+    const handleTuiTextInput = armTuiTextInput(h.scope, {
+      submitted: false, submissionDisposition: 'untouched', failureReason: 'pre-write refused',
+    });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(false);
+    // The injection still owns the suspended A; the foreign TUI did not restore it.
+    expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The injection then succeeds: only its own token clears the slot.
+    releaseInjection();
+    await flushInjections;
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The injection really landed, so STOP must not retire the held write.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a successful token-less TUI submission invalidates the slot so a later untouched injection cannot restore the held write', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // Injection suspends A (takes the token), then its physical write stays in
+    // flight. Releasing it throws a proven-unwritten error so the injection's
+    // own settlement tries to restore its token.
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => {
+      beforeWrite?.();
+      await injectionInFlight;
+      throw new h.scope.SubmissionWriteError('framed untouched', undefined, false);
+    });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+
+    // A concurrent TUI submit succeeds while the injection still owns the slot.
+    // It gets no token, but a REAL successful operator input must invalidate the
+    // held ownership regardless of token ownership.
+    const handleTuiTextInput = armTuiTextInput(h.scope, { submitted: true });
+    const ok = await handleTuiTextInput([], 'hello');
+    expect(ok).toBe(true);
+
+    // The injection then settles as proven-unwritten and tries to restore A.
+    releaseInjection();
+    await flushInjections;
+    // The successful TUI already invalidated the slot: A is not restored.
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    // STOP must keep A: the TUI success, not the held write, owns the CLI now.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a successful token-less TUI submission after the injection restored A still invalidates the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    // Both writes park on their own deferred edges. The injection suspends A
+    // first; the TUI's suspend finds the slot occupied and gets no token.
+    let releaseInjection!: () => void;
+    const injectionInFlight = new Promise<void>(resolve => { releaseInjection = resolve; });
+    let releaseTui!: () => void;
+    const tuiInFlight = new Promise<void>(resolve => { releaseTui = resolve; });
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => {
+      beforeWrite?.();
+      await injectionInFlight;
+      throw new h.scope.SubmissionWriteError('framed untouched', undefined, false);
+    });
+
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    const flushInjections = loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+
+    // TUI write parks AFTER its (token-less) suspend, before returning success.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await tuiInFlight;
+      return { submitted: true };
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'hello');
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1));
+
+    // Injection settles untouched first: its token restores A to the held slot.
+    releaseInjection();
+    await vi.waitFor(() => expect(h.scope.heldScheduledWrite?.item).toBe(runA));
+
+    // TUI then succeeds with no token: it must still clear the restored held writer.
+    releaseTui();
+    const ok = await tuiDone;
+    expect(ok).toBe(true);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a successful token-less non-keepalive injection invalidates the slot a TUI submission still owns', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    // 1. The TUI submission suspends A first and takes the token, then parks in
+    // its physical writeInput before returning.
+    armTuiTextInput(h.scope, { submitted: true });
+    let releaseTui!: () => void;
+    const tuiInFlight = new Promise<void>(resolve => { releaseTui = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      await tuiInFlight;
+      // It later settles as a proven zero-byte refusal.
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'pre-write refused' };
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'hello');
+    await vi.waitFor(() => expect(h.scope.suspendedHeldWrite?.held.item).toBe(runA));
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // 2. A non-keepalive injection reaches its write edge second: its suspend
+    // finds the slot occupied, so it gets no token — but the physical command
+    // really lands successfully.
+    // Stop the injection's finally from re-entering flushPending (which would
+    // re-drive runA and set cliSubmissionInFlight); this case asserts slot
+    // ownership only and never uses the retry timer.
+    h.scope.flushPending = vi.fn();
+    let injectionBeforeWriteRan = false;
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
+      _backend: unknown, _cmd: string, beforeWrite?: () => void,
+    ) => { beforeWrite?.(); injectionBeforeWriteRan = true; });
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+    expect(injectionBeforeWriteRan).toBe(true);
+    // Bug: the token-less successful injection skipped invalidation, so the TUI
+    // still owns a suspended slot (it must have been invalidated instead).
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // 3. The TUI then settles untouched. With correct invalidation there is no
+    // slot left for its token to restore.
+    releaseTui();
+    const ok = await tuiDone;
+    expect(ok).toBe(false);
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    // The successful /compact owns the CLI: STOP must keep the held write.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('an injection that fails before reaching its write edge does not invalidate the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    armInjectionFlush(h.scope);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // The transport fails before the before-write callback ever runs, so the
+    // injection neither suspends nor writes anything (literalWriteStarted false).
+    h.scope.sendRawCommandLineWithRecoveryFence = vi.fn(async () => {
+      throw new Error('transport down before write');
+    });
+    h.scope.pendingInjections.push({ command: '/compact', barrier: false });
+    await loadWorkerFunction<() => Promise<void>>('flushPendingInjections', h.scope)();
+
+    // The held writer is untouched: an early failure that never reached the write
+    // edge must not invalidate STOP ownership (and never suspended the slot).
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a TUI submission whose navigation is rejected before writeInput never touches the held writer', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // Real submitTuiTextInput: the first navigation key is rejected, so it
+    // returns false before writeInput is ever invoked.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.backend.sendSpecialKeys = vi.fn(() => false);
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const ok = await handleTuiTextInput(['Down'], 'hello');
+    expect(ok).toBe(false);
+    // The write edge was never reached: no adapter write, no suspend, and the
+    // held writer must survive untouched.
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    // STOP still owns the held write: retire it once.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a TUI submission whose transaction throws before writeInput leaves the held writer untouched', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    // The submission transaction fails before the submit callback (and thus
+    // writeInput) ever runs: nothing reaches the CLI.
+    armTuiTextInput(h.scope, { submitted: true });
+    h.scope.runAmbiguousSubmissionTransaction = vi.fn(async () => {
+      throw new Error('journal unavailable before submit');
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const ok = await handleTuiTextInput(['Down'], 'hello');
+    expect(ok).toBe(false);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
   });
 });
