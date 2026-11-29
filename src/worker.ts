@@ -46282,7 +46282,7 @@ function webTerminalInputWireDirty(): boolean {
   return !!target && backend === target.backend && cliLifetimeNonce === target.lifetime
     && cliSpawnGeneration === target.generation;
 }
-type WebAttachInput = { ws: WebSocket; target: WebTerminalInputTarget; data: string; owner?: symbol; wire: WebTerminalInputWireState };
+type WebAttachInput = { ws: WebSocket; target: WebTerminalInputTarget; data: string; owner?: symbol; wire: WebTerminalInputWireState; submits?: boolean };
 const webTerminalAttachInputs = new Set<WebAttachInput[]>();
 function webTerminalInputTargetCurrent(ws: WebSocket, target: WebTerminalInputTarget): boolean {
   return !closeRequested && !webTerminalInputWireDirty()
@@ -46321,13 +46321,13 @@ function discardWebTerminalAttachInputs(queue: WebAttachInput[]): void {
   webTerminalAttachInputs.delete(queue);
 }
 function queueWebTerminalAttachInput(ws: WebSocket, queue: WebAttachInput[],
-  target: WebTerminalInputTarget, data: string, owner?: symbol): false | 'queued' {
+  target: WebTerminalInputTarget, data: string, owner?: symbol, submits = false): false | 'queued' {
   const bytes = queue.reduce((sum, input) => sum + Buffer.byteLength(input.data, 'utf8'), 0);
   if (queue.length >= 128 || bytes + Buffer.byteLength(data, 'utf8') > 256 * 1024) {
     discardWebTerminalAttachInputs(queue);
     ws.close(1009, 'terminal input backlog exceeded'); return false;
   }
-  queue.push({ ws, target, data, owner, wire: webTerminalInputWireState(target) }); webTerminalAttachInputs.add(queue); return 'queued';
+  queue.push({ ws, target, data, owner, wire: webTerminalInputWireState(target), submits }); webTerminalAttachInputs.add(queue); return 'queued';
 }
 function markWebTerminalInputWireUncertain(ws: WebSocket, target: WebTerminalInputTarget): void {
   if (backend !== target.backend || cliLifetimeNonce !== target.lifetime
@@ -46351,6 +46351,8 @@ function replayWebTerminalAttachInput(ws: WebSocket, queue: WebAttachInput[], cp
     }
     const write = () => {
       if (!webTerminalInputTargetCurrent(ws, input.target)) return;
+      // This replayed submit is reaching the CLI now (see makeWebTerminalInputController).
+      if (input.submits) invalidateHeldForLiteralWrite();
       try {
         cp.write(input.data);
         wire.written(input.data, input.owner ?? Symbol('attach-writer'));
@@ -46371,7 +46373,7 @@ function replayWebTerminalAttachInput(ws: WebSocket, queue: WebAttachInput[], cp
   if (latest) recheckAfterWebInput(latest.target, ws);
 }
 function makeWebTerminalInputController(ws: WebSocket, auditUser: string | undefined,
-  write: (target: WebTerminalInputTarget, data: string, owner: symbol) => void | boolean | 'queued', countHuman = false
+  write: (target: WebTerminalInputTarget, data: string, owner: symbol, submits: boolean) => void | boolean | 'queued', countHuman = false
 ): WebTerminalInputController<WebTerminalInputTarget> {
   const input = new WebTerminalInputController<WebTerminalInputTarget>({
     capture: () => {
@@ -46385,7 +46387,19 @@ function makeWebTerminalInputController(ws: WebSocket, auditUser: string | undef
     runInTarget: (target, run) => target.scope && target.binding ? target.scope.run(target.binding, run) : run(),
     beforeUserInput: () => cancelDeploymentForTerminalInput(),
     cancelEffort: async () => { if (codexCliEffortOperation) await cancelCodexCliEffort(); },
-    write,
+    // A submit that reached (or may have reached) the CLI takes it away from a
+    // held scheduled write. Attach routes (countHuman=false) never advance
+    // webTerminalSubmitGeneration, so invalidate the held slots at the write
+    // itself; input queued before the attach PTY exists does so on replay.
+    write: (target, data, owner, maySubmit = false) => {
+      let written: ReturnType<typeof write>;
+      try { written = write(target, data, owner, maySubmit); } catch (err) {
+        if (maySubmit) invalidateHeldForLiteralWrite();
+        throw err;
+      }
+      if (maySubmit && written !== false && written !== 'queued') invalidateHeldForLiteralWrite();
+      return written;
+    },
     audit: (_target, classified) => auditTerminalInput(auditUser, classified.data),
     onUserInput: (_target, data, submits) => {
       noteTerminalEffortInput(ws, data);
@@ -46674,9 +46688,9 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
               : undefined);
         let cp: pty.IPty | null = null;
         const pendingInput: WebAttachInput[] = [];
-        const inputController = makeWebTerminalInputController(ws, auditUser, (target, data, owner) => {
+        const inputController = makeWebTerminalInputController(ws, auditUser, (target, data, owner, submits) => {
           if (cp) { cp.write(data); return true; }
-          return queueWebTerminalAttachInput(ws, pendingInput, target, data, owner);
+          return queueWebTerminalAttachInput(ws, pendingInput, target, data, owner, submits);
         });
         ws.once('close', () => { discardWebTerminalAttachInputs(pendingInput); });
 
@@ -46781,9 +46795,9 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         const cfgPath = ensureZellijAttachConfig();
         let cp: pty.IPty | null = null;
         const pendingInput: WebAttachInput[] = [];
-        const inputController = makeWebTerminalInputController(ws, auditUser, (target, data, owner) => {
+        const inputController = makeWebTerminalInputController(ws, auditUser, (target, data, owner, submits) => {
           if (cp) { cp.write(data); return true; }
-          return queueWebTerminalAttachInput(ws, pendingInput, target, data, owner);
+          return queueWebTerminalAttachInput(ws, pendingInput, target, data, owner, submits);
         });
         ws.once('close', () => { discardWebTerminalAttachInputs(pendingInput); });
         // While this attach client is live, silence the ObserveBackend's
