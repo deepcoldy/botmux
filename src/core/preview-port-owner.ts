@@ -287,10 +287,10 @@ function readLinuxTaskChildren(procRoot: string, pid: number): ProcfsTaskChildre
       raw = readProcfsText(join(procRoot, String(pid), 'task', tid, 'children'));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
-      // CONFIG_PROC_CHILDREN may be unavailable; keep the previous best-effort
-      // behavior for that capability gap. Real permission/I/O errors are different:
-      // a partial rescue is not evidence that the lineage is complete.
-      if (code === 'ENOENT' || code === 'ESRCH') continue;
+      // A missing per-thread file may mean the thread exited or that the kernel
+      // lacks CONFIG_PROC_CHILDREN. Neither proves the rescue is complete: strict
+      // attestation must retry/fail rather than accept a partial or all-missing scan.
+      if (code === 'ENOENT' || code === 'ESRCH') return { status: 'gone' };
       return { status: 'error' };
     }
     const trimmed = raw.trim();
@@ -404,8 +404,9 @@ function collectProcfsSessionLineage(
   // Close the subreaper fork-then-exit window: if any process vanished during the
   // full-host scan, also check `/proc/<pid>/task/*/children` on the collected lineage
   // so a descendant forked after `readdir('/proc')` and reparented onto an in-session
-  // subreaper is still captured. Unavailable on kernels without CONFIG_PROC_CHILDREN
-  // or synthetic procRoot fixtures without `task/`.
+  // subreaper is still captured. Synthetic fixtures may omit `task/`; on real
+  // procfs, an unavailable or disappearing children file aborts the strict pass
+  // because the collector cannot distinguish missing kernel support from lost coverage.
   if (strict && gonePids.size > 0) {
     const checkQueue = [...lineage];
     let discovered = 0;

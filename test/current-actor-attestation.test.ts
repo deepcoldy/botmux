@@ -884,11 +884,13 @@ describe('daemon current actor attestation', () => {
 
   it('fails closed when supplemental task-children discovery is interrupted by another exit or a read error', () => {
     const errnoError = (code: string) => Object.assign(new Error(code), { code });
-    const run = (failure: 'child-gone' | 'children-eacces') => {
+    const run = (failure: 'child-gone' | 'children-eacces' | 'children-partial-gone' | 'children-all-gone') => {
       __setProcfsLineageReaderForTest({
         readdirSync: (path) => {
           if (path === '/fake-proc') return ['100', '200'];
-          if (path === '/fake-proc/100/task') return ['100'];
+          if (path === '/fake-proc/100/task') {
+            return failure === 'children-partial-gone' || failure === 'children-all-gone' ? ['100', '101'] : ['100'];
+          }
           throw errnoError('ENOENT');
         },
         readFileSync: (path) => {
@@ -896,8 +898,10 @@ describe('daemon current actor attestation', () => {
           if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
           if (path === '/fake-proc/100/task/100/children') {
             if (failure === 'children-eacces') throw errnoError('EACCES');
-            return '300\n';
+            if (failure === 'children-all-gone') throw errnoError('ENOENT');
+            return failure === 'children-partial-gone' ? '' : '300\n';
           }
+          if (path === '/fake-proc/100/task/101/children') throw errnoError('ENOENT');
           if (path === '/fake-proc/300/stat') throw errnoError('ENOENT');
           throw errnoError('ENOENT');
         },
@@ -911,6 +915,12 @@ describe('daemon current actor attestation', () => {
     expect(run('child-gone')).toBeUndefined();
     // A partial supplemental scan is not proof that no adopted descendants exist.
     expect(run('children-eacces')).toBeUndefined();
+    // One successful thread read proves CONFIG_PROC_CHILDREN is available. A later
+    // per-thread ENOENT is therefore an unstable scan, not a capability fallback.
+    expect(run('children-partial-gone')).toBeUndefined();
+    // All-missing is equally unable to prove completeness: it may mean an
+    // unsupported kernel, or that every raced thread disappeared before reading.
+    expect(run('children-all-gone')).toBeUndefined();
   });
 
   it.skipIf(process.platform !== 'linux')(
