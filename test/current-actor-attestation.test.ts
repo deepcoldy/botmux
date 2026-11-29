@@ -884,13 +884,11 @@ describe('daemon current actor attestation', () => {
 
   it('fails closed when supplemental task-children discovery is interrupted by another exit or a read error', () => {
     const errnoError = (code: string) => Object.assign(new Error(code), { code });
-    const run = (failure: 'child-gone' | 'children-eacces' | 'children-partial-gone' | 'children-all-gone') => {
+    const run = (failure: 'child-gone' | 'children-eacces' | 'children-esrch' | 'children-enoent') => {
       __setProcfsLineageReaderForTest({
         readdirSync: (path) => {
           if (path === '/fake-proc') return ['100', '200'];
-          if (path === '/fake-proc/100/task') {
-            return failure === 'children-partial-gone' || failure === 'children-all-gone' ? ['100', '101'] : ['100'];
-          }
+          if (path === '/fake-proc/100/task') return ['100'];
           throw errnoError('ENOENT');
         },
         readFileSync: (path) => {
@@ -898,10 +896,10 @@ describe('daemon current actor attestation', () => {
           if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
           if (path === '/fake-proc/100/task/100/children') {
             if (failure === 'children-eacces') throw errnoError('EACCES');
-            if (failure === 'children-all-gone') throw errnoError('ENOENT');
-            return failure === 'children-partial-gone' ? '' : '300\n';
+            if (failure === 'children-enoent') throw errnoError('ENOENT');
+            if (failure === 'children-esrch') throw errnoError('ESRCH');
+            return '300\n';
           }
-          if (path === '/fake-proc/100/task/101/children') throw errnoError('ENOENT');
           if (path === '/fake-proc/300/stat') throw errnoError('ENOENT');
           throw errnoError('ENOENT');
         },
@@ -915,31 +913,58 @@ describe('daemon current actor attestation', () => {
     expect(run('child-gone')).toBeUndefined();
     // A partial supplemental scan is not proof that no adopted descendants exist.
     expect(run('children-eacces')).toBeUndefined();
-    // One successful thread read proves CONFIG_PROC_CHILDREN is available. A later
-    // per-thread ENOENT is therefore an unstable scan, not a capability fallback.
-    expect(run('children-partial-gone')).toBeUndefined();
-    // All-missing is equally unable to prove completeness: it may mean an
-    // unsupported kernel, or that every raced thread disappeared before reading.
-    expect(run('children-all-gone')).toBeUndefined();
+    // The group leader's children file is the sole supplemental source. Both exit
+    // errnos remain fail-closed while the node itself is still alive and readable.
+    expect(run('children-esrch')).toBeUndefined();
+    expect(run('children-enoent')).toBeUndefined();
   });
 
   it.skipIf(process.platform !== 'linux')(
-    'fails closed when a real procfs lineage node loses its task directory during supplemental discovery',
+    'reparents children when a lineage node dies before supplemental discovery and fails on node-stat reread errors',
     () => {
       const errnoError = (code: string) => Object.assign(new Error(code), { code });
-      __setProcfsLineageReaderForTest({
-        readdirSync: (path) => {
-          if (path === '/proc') return ['100', '200'];
-          if (path === '/proc/100/task') throw errnoError('ENOENT');
-          throw errnoError('ENOENT');
-        },
-        readFileSync: (path) => {
-          if (path === '/proc/100/stat') return procStat(100, 1, '1000');
-          if (path === '/proc/200/stat') throw errnoError('ENOENT');
-          throw errnoError('ENOENT');
-        },
-      });
-      expect(snapshotProcessIdentities(100)).toBeUndefined();
+      const run = (afterDeath: 'gone' | 'error') => {
+        let nodeStatReads = 0;
+        let childStatReads = 0;
+        __setProcfsLineageReaderForTest({
+          readdirSync: (path) => {
+            if (path === '/proc') {
+              nodeStatReads = 0;
+              childStatReads = 0;
+              return ['100', '150', '300', '900'];
+            }
+            if (path === '/proc/100/task') return ['100'];
+            if (path === '/proc/300/task') return ['300'];
+            if (path === '/proc/150/task') throw errnoError('ENOENT');
+            throw errnoError('ENOENT');
+          },
+          readFileSync: (path) => {
+            if (path === '/proc/100/stat') return procStat(100, 1, '1000');
+            if (path === '/proc/150/stat') {
+              nodeStatReads++;
+              if (nodeStatReads === 1) return procStat(150, 100, '1500');
+              if (afterDeath === 'error') throw errnoError('EACCES');
+              throw errnoError('ENOENT');
+            }
+            if (path === '/proc/300/stat') {
+              childStatReads++;
+              return childStatReads === 1 ? procStat(300, 150, '3000') : procStat(300, 100, '3000');
+            }
+            if (path === '/proc/900/stat') throw errnoError('ENOENT');
+            if (path === '/proc/100/task/100/children') return '';
+            if (path === '/proc/300/task/300/children') return '';
+            if (path === '/proc/150/task/150/children') throw errnoError('ENOENT');
+            throw errnoError('ENOENT');
+          },
+        });
+        return snapshotProcessIdentities(100);
+      };
+
+      // 150 was alive in the main scan but exits before its supplemental read. Its
+      // child 300 is adopted by root 100 and must remain in the pre-existing set.
+      expect(run('gone')).toEqual(['100:1000', '300:3000']);
+      // Failure to establish whether 150 died is not permission to accept a partial tree.
+      expect(run('error')).toBeUndefined();
     },
   );
 

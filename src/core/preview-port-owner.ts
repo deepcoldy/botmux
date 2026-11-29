@@ -190,6 +190,7 @@ function findListenInode(
 interface ProcStat {
   ppid: number;
   startTime: string;
+  state: string;
 }
 
 export interface ProcfsLineageReader {
@@ -251,7 +252,7 @@ function readProcStatDetailed(procRoot: string, pid: number): ProcStatReadResult
   const startTime = fields[PROC_STAT_STARTTIME_INDEX];
   if (!Number.isSafeInteger(ppid) || ppid < 0) return { status: 'error' };
   if (typeof startTime !== 'string' || !/^\d+$/.test(startTime)) return { status: 'error' };
-  return { status: 'ok', stat: { ppid, startTime } };
+  return { status: 'ok', stat: { ppid, startTime, state: fields[0] ?? '' } };
 }
 
 function readProcStat(procRoot: string, pid: number): ProcStat | undefined {
@@ -266,35 +267,34 @@ type ProcfsTaskChildrenReadResult =
   | { status: 'error' };
 
 function readLinuxTaskChildren(procRoot: string, pid: number): ProcfsTaskChildrenReadResult {
-  let tids: string[];
+  let raw: string;
   try {
-    tids = readProcfsDir(join(procRoot, String(pid), 'task'));
+    // Linux attaches task_struct->children to the thread-group leader. Reading
+    // every sibling TID only adds empty files and exit-race noise.
+    raw = readProcfsText(join(procRoot, String(pid), 'task', String(pid), 'children'));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT' || code === 'ESRCH') {
-      // Every real procfs process has task/. Its disappearance means this lineage
-      // node exited mid-rescue and the whole pass must be retried. Synthetic proc
-      // fixtures omit task/ entirely and retain the older best-effort behavior.
-      return { status: procRoot === DEFAULT_PROC_ROOT ? 'gone' : 'unsupported' };
+      if (procRoot !== DEFAULT_PROC_ROOT) {
+        // Synthetic fixtures often omit task/ altogether. Preserve that explicit
+        // fixture fallback without treating a real procfs coverage gap as complete.
+        let tids: string[];
+        try {
+          tids = readProcfsDir(join(procRoot, String(pid), 'task'));
+        } catch (dirError) {
+          const dirCode = (dirError as NodeJS.ErrnoException | null)?.code;
+          if (dirCode === 'ENOENT' || dirCode === 'ESRCH') return { status: 'unsupported' };
+          return { status: 'error' };
+        }
+        if (!tids.some(tid => /^\d+$/.test(tid))) return { status: 'unsupported' };
+      }
+      return { status: 'gone' };
     }
     return { status: 'error' };
   }
   const out: number[] = [];
-  for (const tid of tids) {
-    if (!/^\d+$/.test(tid)) continue;
-    let raw: string;
-    try {
-      raw = readProcfsText(join(procRoot, String(pid), 'task', tid, 'children'));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      // A missing per-thread file may mean the thread exited or that the kernel
-      // lacks CONFIG_PROC_CHILDREN. Neither proves the rescue is complete: strict
-      // attestation must retry/fail rather than accept a partial or all-missing scan.
-      if (code === 'ENOENT' || code === 'ESRCH') return { status: 'gone' };
-      return { status: 'error' };
-    }
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
+  const trimmed = raw.trim();
+  if (trimmed) {
     for (const token of trimmed.split(/\s+/)) {
       if (!/^\d+$/.test(token)) continue;
       const childPid = Number(token);
@@ -346,98 +346,131 @@ function collectProcfsSessionLineage(
     gonePids.add(pid);
   }
 
+  let reparentRounds = 0;
+  let reparentRechecks = 0;
+  const repairGoneParents = (deadParents: Iterable<number>): boolean => {
+    let pendingGone = [...new Set(deadParents)].filter(pid => children.has(pid));
+    while (pendingGone.length > 0) {
+      if (++reparentRounds > MAX_REPARENT_ROUNDS) return false;
+      const nextGone = new Set<number>();
+      for (const deadParent of pendingGone) {
+        const orphans = children.get(deadParent);
+        if (!orphans) continue;
+        children.delete(deadParent);
+        for (const orphan of orphans) {
+          if (++reparentRechecks > MAX_REPARENT_RECHECKS) return false;
+          const read = readProcStatDetailed(procRoot, orphan);
+          if (read.status === 'error') return false;
+          if (read.status === 'gone') {
+            if (seedSet.has(orphan)) return false;
+            startTimes.delete(orphan);
+            gonePids.add(orphan);
+            if (children.has(orphan)) nextGone.add(orphan);
+            continue;
+          }
+          const newPpid = read.stat.ppid;
+          if (newPpid > 1 && !startTimes.has(newPpid) && !gonePids.has(newPpid)) return false;
+          startTimes.set(orphan, read.stat.startTime);
+          addChild(children, newPpid, orphan);
+          if (gonePids.has(newPpid)) nextGone.add(newPpid);
+        }
+      }
+      pendingGone = [...nextGone];
+    }
+    return true;
+  };
+
   if (strict) {
     for (const seed of seeds) {
       if (!startTimes.has(seed)) return undefined;
     }
-    // If a parent exited (ENOENT/ESRCH) after we read its child's stat, the child has
-    // already been reparented (either to init or to an in-session subreaper). Re-read
-    // only those affected children so a subreaper-adopted descendant is never dropped
-    // while unrelated host exits never invalidate the snapshot.
-    if (gonePids.size > 0) {
-      let pendingGone = [...gonePids].filter(pid => children.has(pid));
-      let rounds = 0;
-      let rechecks = 0;
-      while (pendingGone.length > 0) {
-        if (++rounds > MAX_REPARENT_ROUNDS) return undefined;
-        const nextGone = new Set<number>();
-        for (const deadParent of pendingGone) {
-          const orphans = children.get(deadParent);
-          if (!orphans) continue;
-          children.delete(deadParent);
-          for (const orphan of orphans) {
-            if (++rechecks > MAX_REPARENT_RECHECKS) return undefined;
-            const read = readProcStatDetailed(procRoot, orphan);
-            if (read.status === 'error') return undefined;
-            if (read.status === 'gone') {
-              if (seedSet.has(orphan)) return undefined;
-              startTimes.delete(orphan);
-              gonePids.add(orphan);
-              if (children.has(orphan)) nextGone.add(orphan);
-              continue;
-            }
-            const newPpid = read.stat.ppid;
-            if (newPpid > 1 && !startTimes.has(newPpid) && !gonePids.has(newPpid)) {
-              return undefined;
-            }
-            startTimes.set(orphan, read.stat.startTime);
-            addChild(children, newPpid, orphan);
-            if (gonePids.has(newPpid)) nextGone.add(newPpid);
-          }
-        }
-        pendingGone = [...nextGone];
+    // If a parent exited after its child's stat was read, re-read only affected
+    // orphans. The same bounded repair is reused when a lineage node dies during
+    // supplemental children discovery below.
+    if (gonePids.size > 0 && !repairGoneParents(gonePids)) return undefined;
+  }
+
+  const buildLineage = (strictIdentity: boolean): Set<number> => {
+    const result = new Set<number>();
+    const queue = [...seeds];
+    while (queue.length > 0) {
+      const pid = queue.pop()!;
+      if (result.has(pid)) continue;
+      if (strictIdentity && (!startTimes.has(pid) || gonePids.has(pid))) continue;
+      result.add(pid);
+      for (const child of children.get(pid) ?? []) {
+        if (!result.has(child)) queue.push(child);
       }
     }
-  }
+    return result;
+  };
+  const lineage = buildLineage(strict);
 
-  const lineage = new Set<number>();
-  const queue = [...seeds];
-  while (queue.length > 0) {
-    const pid = queue.pop()!;
-    if (lineage.has(pid)) continue;
-    lineage.add(pid);
-    for (const child of children.get(pid) ?? []) {
-      if (!lineage.has(child)) queue.push(child);
-    }
-  }
-
-  // Close the subreaper fork-then-exit window: if any process vanished during the
-  // full-host scan, also check `/proc/<pid>/task/*/children` on the collected lineage
-  // so a descendant forked after `readdir('/proc')` and reparented onto an in-session
-  // subreaper is still captured. Synthetic fixtures may omit `task/`; on real
-  // procfs, an unavailable or disappearing children file aborts the strict pass
-  // because the collector cannot distinguish missing kernel support from lost coverage.
+  // Close the subreaper fork-then-exit window using only the thread-group
+  // leader's children file. If a known lineage node itself disappears, repair
+  // its recorded children through the bounded reparent pass and restart rescue
+  // over the rebuilt lineage instead of invalidating the whole host scan.
   if (strict && gonePids.size > 0) {
-    const checkQueue = [...lineage];
     let discovered = 0;
-    while (checkQueue.length > 0) {
-      const pid = checkQueue.pop()!;
-      const directChildrenRead = readLinuxTaskChildren(procRoot, pid);
-      if (directChildrenRead.status === 'gone' || directChildrenRead.status === 'error') return undefined;
-      if (directChildrenRead.status === 'unsupported') continue;
-      for (const childPid of directChildrenRead.children) {
-        if (lineage.has(childPid)) continue;
-        if (++discovered > MAX_TASK_CHILDREN_DISCOVERIES) return undefined;
-        const read = readProcStatDetailed(procRoot, childPid);
-        if (read.status !== 'ok') return undefined;
-        startTimes.set(childPid, read.stat.startTime);
-        const absorbQueue = [childPid];
-        while (absorbQueue.length > 0) {
-          const current = absorbQueue.pop()!;
-          if (lineage.has(current)) continue;
-          if (!startTimes.has(current)) {
-            const curRead = readProcStatDetailed(procRoot, current);
-            if (curRead.status !== 'ok') return undefined;
-            startTimes.set(current, curRead.stat.startTime);
+    let stable = false;
+    for (let rescueRound = 0; rescueRound < MAX_REPARENT_ROUNDS; rescueRound++) {
+      const checkQueue = [...lineage];
+      let restart = false;
+      while (checkQueue.length > 0) {
+        const pid = checkQueue.pop()!;
+        if (!lineage.has(pid)) continue;
+        const directChildrenRead = readLinuxTaskChildren(procRoot, pid);
+        if (directChildrenRead.status === 'error') return undefined;
+        if (directChildrenRead.status === 'unsupported') continue;
+        if (directChildrenRead.status === 'gone') {
+          const nodeRead = readProcStatDetailed(procRoot, pid);
+          if (nodeRead.status === 'error') return undefined;
+          if (nodeRead.status === 'ok') {
+            const originalStart = startTimes.get(pid);
+            if (!originalStart || nodeRead.stat.startTime !== originalStart) return undefined;
+            // Same-birth live process with an unreadable leader children file:
+            // this may be missing kernel support, not proof of completeness.
+            if (nodeRead.stat.state !== 'Z' && nodeRead.stat.state !== 'X') return undefined;
           }
-          lineage.add(current);
-          checkQueue.push(current);
-          for (const desc of children.get(current) ?? []) {
-            if (!lineage.has(desc)) absorbQueue.push(desc);
+          if (seedSet.has(pid)) return undefined;
+          startTimes.delete(pid);
+          gonePids.add(pid);
+          if (!repairGoneParents([pid])) return undefined;
+          const rebuilt = buildLineage(true);
+          lineage.clear();
+          for (const member of rebuilt) lineage.add(member);
+          restart = true;
+          break;
+        }
+        for (const childPid of directChildrenRead.children) {
+          if (lineage.has(childPid)) continue;
+          if (++discovered > MAX_TASK_CHILDREN_DISCOVERIES) return undefined;
+          const read = readProcStatDetailed(procRoot, childPid);
+          if (read.status !== 'ok') return undefined;
+          startTimes.set(childPid, read.stat.startTime);
+          const absorbQueue = [childPid];
+          while (absorbQueue.length > 0) {
+            const current = absorbQueue.pop()!;
+            if (lineage.has(current)) continue;
+            if (!startTimes.has(current)) {
+              const curRead = readProcStatDetailed(procRoot, current);
+              if (curRead.status !== 'ok') return undefined;
+              startTimes.set(current, curRead.stat.startTime);
+            }
+            lineage.add(current);
+            checkQueue.push(current);
+            for (const desc of children.get(current) ?? []) {
+              if (!lineage.has(desc)) absorbQueue.push(desc);
+            }
           }
         }
       }
+      if (!restart) {
+        stable = true;
+        break;
+      }
     }
+    if (!stable) return undefined;
   }
 
   return { lineage, startTimes };
