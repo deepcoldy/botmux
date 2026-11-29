@@ -67,15 +67,16 @@ export class LocalPassthroughTurnTracker {
   private pending: PendingLocalPassthroughTurn[] = [];
 
   /** Arm only AFTER the literal PTY write succeeds (`onAccepted`). Failed or
-   *  refused writes must never arm an entry. */
-  arm(entry: PendingLocalPassthroughTurn): void {
+   *  refused writes must never arm an entry. Returns entries displaced by the
+   *  defensive bound so the worker can terminally settle them as ambiguous;
+   *  accepted turns must never disappear silently from the lifecycle. */
+  arm(entry: PendingLocalPassthroughTurn): PendingLocalPassthroughTurn[] {
     this.pending = this.pending.filter(item =>
       item.cliSpawnGeneration === entry.cliSpawnGeneration
       && !(item.turnId === entry.turnId && item.dispatchAttempt === entry.dispatchAttempt));
     this.pending.push(entry);
-    if (this.pending.length > MAX_PENDING_LOCAL_PASSTHROUGHS) {
-      this.pending.splice(0, this.pending.length - MAX_PENDING_LOCAL_PASSTHROUGHS);
-    }
+    if (this.pending.length <= MAX_PENDING_LOCAL_PASSTHROUGHS) return [];
+    return this.pending.splice(0, this.pending.length - MAX_PENDING_LOCAL_PASSTHROUGHS);
   }
 
   /** Discard all pending entries (CLI exit, restart, backend teardown). */

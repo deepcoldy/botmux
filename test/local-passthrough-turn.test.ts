@@ -224,12 +224,16 @@ function createWorkerHarness(opts: {
 
   scope.emitTurnTerminal = loadWorkerFunction('emitTurnTerminal', scope);
   const deliverRawInput = loadWorkerFunction<(msg: any) => Promise<void>>('deliverRawInput', scope);
+  const armLocalPassthroughTurn = loadWorkerFunction<
+    (msg: any, generation: number, targetBackend: unknown, preStart?: unknown) => void
+  >('armLocalPassthroughTurn', scope);
   const markPromptReady = loadWorkerFunction<() => void>('markPromptReady', scope);
 
   return {
     scope,
     sent,
     deliverRawInput,
+    armLocalPassthroughTurn,
     markPromptReady,
     tracker: localPassthroughTurnTracker,
     terminals: () => sent.filter((m): m is Extract<WorkerToDaemon, { type: 'turn_terminal' }> => m.type === 'turn_terminal'),
@@ -320,6 +324,23 @@ describe('LocalPassthroughTurnTracker state invariants', () => {
       alreadySettled: () => false,
     })).toEqual([]);
     expect(tracker.peek()).toEqual([]);
+  });
+  it('returns capacity-evicted accepted turns so they cannot disappear without a terminal', () => {
+    const tracker = new LocalPassthroughTurnTracker();
+    const evicted = [];
+    for (let i = 1; i <= 17; i++) {
+      evicted.push(...tracker.arm({ turnId: `om_local_${i}`, cliSpawnGeneration: 1, command: '/cost' }));
+    }
+
+    expect(evicted.map(entry => entry.turnId)).toEqual(['om_local_1']);
+    expect(tracker.peek().map(entry => entry.turnId)).toEqual(
+      Array.from({ length: 16 }, (_, index) => `om_local_${index + 2}`),
+    );
+    expect(tracker.takeReadyToSettle({
+      cliSpawnGeneration: 1,
+      hasActiveModelTurn: false,
+      alreadySettled: () => false,
+    })).toHaveLength(16);
   });
 });
 
@@ -478,22 +499,58 @@ describe('worker deliverRawInput → markPromptReady local passthrough settlemen
     ]);
   });
 
-  it('settles back-to-back local commands cleanly in order on prompt_ready, and clear() drops them on CLI exit', async () => {
+  it('serializes back-to-back local commands so one ready edge settles only the command that ran', async () => {
     const h = createWorkerHarness({ cliId: 'claude-code' });
-    await h.deliverRawInput({ type: 'raw_input', content: '/model sonnet', turnId: 'om_local_1' });
-    await h.deliverRawInput({ type: 'raw_input', content: '/clear', turnId: 'om_local_2' });
+    const first = { type: 'raw_input', content: '/model', turnId: 'om_local_1' };
+    const second = { type: 'raw_input', content: '/clear', turnId: 'om_local_2' };
+    await h.deliverRawInput(first);
+    await h.deliverRawInput(second);
 
+    expect(h.scope.sendRawCommandLineWithRecoveryFence).toHaveBeenCalledTimes(1);
+    expect(h.scope.freshnessInputQueue.enqueueRaw).toHaveBeenCalledWith(second);
+    expect(h.tracker.peek().map(entry => entry.turnId)).toEqual(['om_local_1']);
+
+    h.markPromptReady();
+    expect(h.terminals().map(m => m.turnId)).toEqual(['om_local_1']);
+
+    // The production flush dequeues the held raw only after the first terminal.
+    await h.deliverRawInput(second);
+    expect(h.scope.sendRawCommandLineWithRecoveryFence).toHaveBeenCalledTimes(2);
+    expect(h.tracker.peek().map(entry => entry.turnId)).toEqual(['om_local_2']);
     h.markPromptReady();
     expect(h.terminals().map(m => ({ turnId: m.turnId, status: m.status, outputDisposition: m.outputDisposition }))).toEqual([
       { turnId: 'om_local_1', status: 'completed', outputDisposition: 'nothing_to_send' },
       { turnId: 'om_local_2', status: 'completed', outputDisposition: 'nothing_to_send' },
     ]);
+  });
 
-    // After CLI exit/teardown clears the tracker, a later ready edge does not settle the dropped command.
+  it('clear() drops pending entries without allowing a later ready to settle them', async () => {
+    const h = createWorkerHarness({ cliId: 'claude-code' });
     await h.deliverRawInput({ type: 'raw_input', content: '/cost', turnId: 'om_before_exit' });
     h.tracker.clear();
     h.markPromptReady();
-    expect(h.terminals()).toHaveLength(2);
+    expect(h.terminals()).toEqual([]);
+  });
+
+  it('emits ambiguous for a capacity-evicted accepted turn instead of silently losing it', () => {
+    const h = createWorkerHarness({ cliId: 'claude-code' });
+    for (let i = 1; i <= 17; i++) {
+      h.armLocalPassthroughTurn(
+        { type: 'raw_input', content: '/cost', turnId: `om_overflow_${i}` },
+        1,
+        h.scope.backend,
+      );
+    }
+
+    expect(h.terminals()).toEqual([
+      expect.objectContaining({
+        turnId: 'om_overflow_1',
+        status: 'ambiguous',
+        errorCode: 'local_passthrough_tracking_overflow',
+      }),
+    ]);
+    expect(h.tracker.peek()).toHaveLength(16);
+    expect(h.tracker.peek().some(entry => entry.turnId === 'om_overflow_1')).toBe(false);
   });
 
   it('never settles a prior generation local command after a CLI respawn', async () => {
