@@ -115,7 +115,7 @@ describe('owner presentation in persisted reply cards', () => {
     expect(remote).toContain('receipt owns the accepted answer');
   });
 
-  it.each(['nonce', 'ask', 'app', 'session', 'chat', 'root', 'questions', 'message'] as const)
+  it.each(['nonce', 'ask', 'app', 'session', 'chat', 'root', 'questions', 'message', 'origin', 'gateway', 'delivery'] as const)
   ('does not adopt an unrelated durable receipt: %s', async mismatch => {
     await answerAndReleaseBeforeRecovery();
     const other = { ...card };
@@ -126,6 +126,10 @@ describe('owner presentation in persisted reply cards', () => {
     if (mismatch === 'chat') other.chatId = 'other';
     if (mismatch === 'root') other.rootMessageId = 'other';
     if (mismatch === 'questions') other.questions = [{ ...card.questions[0]!, prompt: 'Another question' }];
+    if (mismatch === 'origin') other.originKind = 'explicit';
+    if (mismatch === 'gateway') other.nativeGatewayOrigin = { turnId: 'turn', workerGeneration: 1 };
+    if (mismatch === 'delivery') other.deliveryTarget = { kind: 'document-author', openId: 'ou_author',
+      turnId: 'turn', fileToken: 'file', commentId: 'comment' };
     expect(readExplicitAskCardResult(join(dir, 'receipts'), other, mismatch === 'message' ? 'other' : 'om_reply'))
       .toBeUndefined();
   });
@@ -136,9 +140,22 @@ describe('owner presentation in persisted reply cards', () => {
     const receipt = JSON.parse(readFileSync(file, 'utf8'));
     delete receipt.card.nonce;
     writeFileSync(file, JSON.stringify(receipt));
-    expect(readExplicitAskCardResult(join(dir, 'receipts'), card, 'om_reply')).toMatchObject({ kind: 'answered' });
-    expect(readExplicitAskCardResult(join(dir, 'receipts'), card, 'other')).toBeUndefined();
-    expect(readExplicitAskCardResult(join(dir, 'receipts'), card)).toBeUndefined();
+    const legacy = { ...card, requestId: undefined };
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), legacy, 'om_reply')).toMatchObject({ kind: 'answered' });
+    expect(readExplicitAskCardResult(join(dir, 'receipts'), legacy, 'other')).toBeUndefined();
+    expect(() => readExplicitAskCardResult(join(dir, 'receipts'), legacy)).toThrow(/binding/);
+  });
+
+  it('keeps a legacy receipt with insufficient card metadata retryable instead of orphaning it', async () => {
+    await answerAndReleaseBeforeRecovery();
+    const file = join(dir, 'receipts', readdirSync(join(dir, 'receipts'))[0]!);
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    delete receipt.card.nonce;
+    delete receipt.card.cardMessageId;
+    writeFileSync(file, JSON.stringify(receipt));
+    expect(() => readExplicitAskCardResult(join(dir, 'receipts'), card, 'om_reply')).toThrow(/binding/);
+    await expect(recoverWithCurrentOrphans(new TurnReplyCardStore(dir))).rejects.toThrow(/binding/);
+    expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
   });
 
   it('keeps a pending display retryable when its receipt cannot be read', async () => {
@@ -169,10 +186,35 @@ describe('owner presentation in persisted reply cards', () => {
     expect(remote).toContain('receipt owns the accepted answer');
   });
 
+  it('settles an orphan even when an unrelated receipt file is corrupt', async () => {
+    await answerAndReleaseBeforeRecovery();
+    rmSync(join(dir, 'receipts'), { recursive: true, force: true });
+    mkdirSync(join(dir, 'receipts'));
+    writeFileSync(join(dir, 'receipts', `${'0'.repeat(64)}.json`), '{');
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    expect(store.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'invalidated' });
+  });
+
+  it('replays a failed same-content forced PATCH after an earlier recovery', async () => {
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    let patchCount = 0;
+    const patch = io.patch;
+    io.forcePatch = true;
+    io.patch = async () => { throw new Error('forced PATCH failed'); };
+    await expect(store.update(key, { kind: 'ask', entry: { ask: card } }, io)).rejects.toThrow('forced PATCH failed');
+    expect(store.read(key)?.pendingPatch?.content).toBe(store.read(key)?.lastCard);
+    io.forcePatch = false;
+    io.patch = async (...args) => { patchCount++; return patch(...args); };
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    expect(patchCount).toBe(1);
+    expect(store.read(key)?.pendingPatch).toBeUndefined();
+  });
+
   it('strips runtime owner hints on disk and on reading an older record without changing the live snapshot', () => {
     const file = join(store.directory, `${store.id(key)}.json`);
     const disk = JSON.parse(readFileSync(file, 'utf8'));
     expect(disk.asks[0].ask).not.toHaveProperty('ownerAnswererOpenId');
+    expect(disk.asks[0].ask.requestId).toBe('ask');
     expect(card.ownerAnswererOpenId).toBe('ou_owner');
     expect(hasFooter(remote, card)).toBe(true);
     disk.asks[0].ask.ownerAnswererOpenId = 'ou_stale';

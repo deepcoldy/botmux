@@ -71,9 +71,16 @@ function explicitReceiptKey(input: Pick<CreateAskInput, 'larkAppId' | 'sessionId
 export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageId?: string): AskResult | undefined {
   if (ask.originKind !== 'host_explicit' || ask.nativeGatewayOrigin || ask.deliveryTarget) return undefined;
   let files: string[];
-  try { files = readdirSync(dir); }
+  try {
+    // New display history carries the invocation id, so unrelated receipts never
+    // participate in this recovery. Legacy records retain the conservative scan.
+    files = ask.requestId ? [`${explicitReceiptKey({
+      larkAppId: ask.larkAppId, sessionId: ask.sessionId, requestId: ask.requestId,
+    })}.json`] : readdirSync(dir);
+  }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
   let readError: unknown;
+  let ambiguousReceipt = false;
   for (const file of files) {
     if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
     let receipt: ExplicitAskReceipt;
@@ -94,8 +101,14 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
       || JSON.stringify(orderedJson(receipt.input.questions)) !== JSON.stringify(orderedJson(ask.questions))) continue;
     // New receipts bind the nonce. Older receipts must prove the same delivered
     // message as well as the globally unique askId and frozen invocation route.
+    if (receipt.card.nonce === undefined && (!messageId || !receipt.card.cardMessageId)) {
+      // Identity matches, but delivered-card evidence is insufficient. Never let
+      // the caller misread this as an absent receipt and orphan a valid answer.
+      ambiguousReceipt = true;
+      continue;
+    }
     if (receipt.card.nonce !== undefined ? receipt.card.nonce !== ask.nonce
-      : !messageId || receipt.card.cardMessageId !== messageId) continue;
+      : receipt.card.cardMessageId !== messageId) continue;
     if (messageId && receipt.card.cardMessageId && receipt.card.cardMessageId !== messageId) continue;
     if (!isAskResult(receipt.result, ask.questions.length)) throw new Error('Invalid explicit Ask result');
     return receipt.result;
@@ -103,6 +116,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
   // Unrelated corrupt files must not hide an intact exact match. If no match
   // was found, keep recovery retryable rather than inventing an orphan result.
   if (readError) throw readError;
+  if (ambiguousReceipt) throw new Error('Explicit Ask receipt lacks delivered-card binding');
   return undefined;
 }
 
