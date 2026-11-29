@@ -7,7 +7,7 @@ import {
   restorePersistedAsks, setAskOwnerResolver, setAskPersistStore, setCanTalkChecker,
   setCardDispatcher, submitAsk, submitCustomReply, tryResolveAsk,
 } from '../src/core/ask-broker.js';
-import { createAskOwnerResolver } from '../src/core/ask-owner-answer.js';
+import { createAskOwnerResolver, hasBotOriginEvidence } from '../src/core/ask-owner-answer.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
 import { parseAskBody } from '../src/core/ask-api.js';
 import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
@@ -22,7 +22,7 @@ const base: CreateAskInput = {
   questions: [{ prompt: 'Which review thread?', options: [], multiSelect: false, input: { type: 'text' } }],
 };
 let card: PendingAsk;
-let session: { larkAppId: string; chatId: string; rootMessageId: string | null; ownerOpenId?: string } | undefined;
+let session: { larkAppId: string; chatId: string; rootMessageId: string | null; ownerOpenId?: string; botOrigin?: boolean } | undefined;
 let admins: Set<string>;
 let talkers: Set<string>;
 let tempDir: string | undefined;
@@ -83,11 +83,31 @@ describe('ordinary delegated Ask owner answers', () => {
 
   it.each(['thread', 'chat'] as const)('allows the app permission owner to answer an ownerless bot task in %s scope', async scope => {
     delete session!.ownerOpenId;
+    session!.botOrigin = true;
     if (scope === 'chat') session!.rootMessageId = null;
     const waiting = registerHostAsk({ ...base, rootMessageId: session!.rootMessageId });
     expect(card.ownerAnswererOpenId).toBe('ou_owner');
     expect(submitCustomReply({ askId: card.askId, by: 'ou_owner', text: 'details' })).toBe('accepted');
     await expect(waiting).resolves.toMatchObject({ by: 'ou_owner' });
+  });
+
+  it('does not fall back to the app owner for an ownerless session without bot-origin evidence', async () => {
+    delete session!.ownerOpenId;
+    const waiting = registerHostAsk(base);
+    expect(card.ownerAnswererOpenId).toBeUndefined();
+    expect(submitCustomReply({ askId: card.askId, by: 'ou_owner', text: 'not this task owner' })).toBe('unauthorized');
+    expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'details' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ by: 'ou_collaborator' });
+  });
+
+  it('recognizes only host-certified bot-origin evidence', () => {
+    expect(hasBotOriginEvidence({ botOrigin: true }, () => false)).toBe(true);
+    expect(hasBotOriginEvidence({ creatorOpenId: 'ou_bot' }, id => id === 'ou_bot')).toBe(true);
+    expect(hasBotOriginEvidence({ scheduledRun: {} }, () => false)).toBe(true);
+    expect(hasBotOriginEvidence({ deferredScheduleRun: {} }, () => false)).toBe(true);
+    expect(hasBotOriginEvidence({ messageListenerRun: {} }, () => false)).toBe(true);
+    expect(hasBotOriginEvidence({ creatorOpenId: 'ou_human' }, () => false)).toBe(false);
+    expect(hasBotOriginEvidence({}, () => false)).toBe(false);
   });
 
   it.each(['revoked-admin', 'revoked-talk', 'closed', 'other-app', 'other-chat', 'other-root', 'bot-owner', 'changed-owner'] as const)

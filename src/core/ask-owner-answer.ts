@@ -9,10 +9,24 @@ export function allowsTaskOwnerAnswer(ask: AskOwnerBinding): boolean {
     && (ask.originKind === 'explicit' || ask.originKind === 'host_explicit');
 }
 
+/** Only host-certified creation evidence enables the ownerless bot-task fallback. */
+export function hasBotOriginEvidence(session: {
+  botOrigin?: true;
+  creatorOpenId?: string;
+  scheduledRun?: unknown;
+  deferredScheduleRun?: unknown;
+  messageListenerRun?: unknown;
+}, isPeerBot: (creatorOpenId: string) => boolean): boolean {
+  return session.botOrigin === true
+    || (session.creatorOpenId !== undefined && isPeerBot(session.creatorOpenId))
+    || session.scheduledRun !== undefined || session.deferredScheduleRun !== undefined
+    || session.messageListenerRun !== undefined;
+}
+
 /** Resolve from the live host session, never the request body or another app's owner. */
 export function createAskOwnerResolver(deps: {
   session: (sessionId: string) => {
-    larkAppId: string; chatId: string; rootMessageId: string | null; ownerOpenId?: string;
+    larkAppId: string; chatId: string; rootMessageId: string | null; ownerOpenId?: string; botOrigin?: boolean;
   } | undefined;
   /** Current permission owner of this app, used only for ownerless bot tasks. */
   botOwner: (appId: string) => string | undefined;
@@ -24,7 +38,7 @@ export function createAskOwnerResolver(deps: {
     const session = deps.session(ask.sessionId);
     if (!session || session.larkAppId !== ask.larkAppId || session.chatId !== ask.chatId
       || session.rootMessageId !== ask.rootMessageId) return undefined;
-    const owner = session.ownerOpenId ?? deps.botOwner(ask.larkAppId);
+    const owner = session.ownerOpenId ?? (session.botOrigin === true ? deps.botOwner(ask.larkAppId) : undefined);
     return owner && !deps.isPeerBot(ask.larkAppId, owner)
       && deps.canOperate(ask.larkAppId, ask.chatId, owner) ? owner : undefined;
   };

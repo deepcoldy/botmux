@@ -149,6 +149,17 @@ describe('owner presentation in persisted reply cards', () => {
     expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
   });
 
+  it('rejects a structurally malformed matching result without persisting it', async () => {
+    await answerAndReleaseBeforeRecovery();
+    const file = join(dir, 'receipts', readdirSync(join(dir, 'receipts'))[0]!);
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    receipt.result = { kind: 'answered' };
+    writeFileSync(file, JSON.stringify(receipt));
+    expect(() => readExplicitAskCardResult(join(dir, 'receipts'), card, 'om_reply')).toThrow();
+    await expect(recoverWithCurrentOrphans(new TurnReplyCardStore(dir))).rejects.toThrow();
+    expect(store.read(key)?.asks?.[0]?.result).toBeUndefined();
+  });
+
   it('recovers an intact matching receipt despite an unrelated corrupt file', async () => {
     mkdirSync(join(dir, 'receipts'));
     writeFileSync(join(dir, 'receipts', `${'0'.repeat(64)}.json`), '{');
