@@ -1,5 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { CURRENT_ACTOR_SCHEMA, normalizeActorEmail, type CurrentActorDocument } from '../cli/current-actor.js';
@@ -8,6 +7,15 @@ import { collectSessionLineagePids } from './preview-port-owner.js';
 import { larkTransportEnabled, type DaemonSession } from './types.js';
 import type { CliExecutionMode } from './cli-execution-mode.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import {
+  darwinReadLiveProcessBsdInfo,
+  darwinReadProcessArgsAndEnv,
+  darwinReadProcessPath,
+  darwinReadProcessStartIdentity,
+  darwinRunPeerSocketScanPass,
+  type DarwinPeerScanBatchTarget,
+  type DarwinPeerScanOutcome,
+} from '../utils/darwin-libproc.js';
 import {
   PROC_STAT_STARTTIME_INDEX,
   procStatFieldsAfterComm,
@@ -27,20 +35,21 @@ export type LoopbackPeerResolution =
   | { ok: true; peer: ProcessIdentity }
   | { ok: false; reason: 'platform_unsupported' | 'not_loopback' | 'socket_unavailable' | 'peer_unresolved' };
 
+function usesDarwinLibproc(procRoot: string): boolean {
+  return procRoot === '/proc' && process.platform === 'darwin';
+}
+
+function supportsKernelProcessInspection(procRoot: string): boolean {
+  return procRoot !== '/proc' || process.platform === 'linux' || process.platform === 'darwin';
+}
+
 function readProcStart(pid: number, procRoot: string): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessStartIdentity(pid);
+  }
   try {
     return procStatStartTimeDigits(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-  } catch { /* use the hardened ps fallback below when procfs is unavailable */ }
-  if (procRoot !== '/proc') return undefined;
-  const ps = ['/usr/bin/ps', '/bin/ps'].find(existsSync);
-  if (!ps) return undefined;
-  try {
-    const started = execFileSync(ps, ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
-      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
-    }).trim();
-    return started || undefined;
   } catch {
     return undefined;
   }
@@ -50,7 +59,7 @@ export function snapshotProcessIdentities(
   cliPid: number,
   procRoot = '/proc',
 ): string[] | undefined {
-  if (procRoot === '/proc' && process.platform !== 'linux') return undefined;
+  if (!supportsKernelProcessInspection(procRoot)) return undefined;
   const lineage = collectSessionLineagePids(procRoot, [cliPid]);
   if (!lineage || lineage.size === 0) return undefined;
   const identities: string[] = [];
@@ -211,6 +220,83 @@ function scanSocketHolders(procRoot: string, inode: string, tuning: PeerScanTuni
   return done;
 }
 
+interface DarwinQueuedPeerScanJob {
+  target: DarwinPeerScanBatchTarget;
+  resolve: (result: LoopbackPeerResolution) => void;
+}
+
+const darwinPeerScanQueue: { jobs: DarwinQueuedPeerScanJob[]; running: boolean } = {
+  jobs: [],
+  running: false,
+};
+
+function scanDarwinSocketPeer(
+  clientPort: number,
+  serverPort: number,
+  tuning: PeerScanTuning,
+): Promise<LoopbackPeerResolution> {
+  const done = new Promise<LoopbackPeerResolution>((resolve) => {
+    darwinPeerScanQueue.jobs.push({
+      target: {
+        clientPort,
+        serverPort,
+        pcbs: new Set<bigint>(),
+        holdersByPid: new Map(),
+      },
+      resolve,
+    });
+  });
+  if (!darwinPeerScanQueue.running) {
+    darwinPeerScanQueue.running = true;
+    void (async () => {
+      try {
+        while (darwinPeerScanQueue.jobs.length > 0) {
+          const jobs = darwinPeerScanQueue.jobs.splice(0);
+          let outcome: DarwinPeerScanOutcome = 'scan_failed';
+          try {
+            outcome = await darwinRunPeerSocketScanPass(
+              jobs.map(job => job.target),
+              {
+                sliceMs: tuning.sliceMs ?? PEER_SCAN_SLICE_MS,
+                budgetMs: tuning.budgetMs ?? PEER_SCAN_BUDGET_MS,
+                onYield: tuning.onYield,
+                yieldToEventLoop,
+              },
+            );
+          } catch {
+            outcome = 'scan_failed';
+          }
+          if (outcome !== 'completed') {
+            const budget = tuning.budgetMs ?? PEER_SCAN_BUDGET_MS;
+            logger.warn(outcome === 'budget_exceeded'
+              ? `[current-actor] socket owner scan exceeded ${budget}ms; refusing ${jobs.length} request(s)`
+              : `[current-actor] socket owner scan failed while reading darwin libproc; refusing ${jobs.length} request(s)`);
+          }
+          for (const job of jobs) {
+            if (outcome !== 'completed' || job.target.pcbs.size !== 1) {
+              job.resolve({ ok: false, reason: 'peer_unresolved' });
+              continue;
+            }
+            const holders = [...job.target.holdersByPid.values()];
+            const [holder] = holders;
+            // Fail closed on multiple holders, unreadable birth identity, or a
+            // kernel-shared fileglob (`fg_count > 1`) whose extra reference is
+            // not accounted for by duplicate fds inside this same process.
+            if (holders.length !== 1 || !holder?.procStart || (holder.shared && holder.fdCount < 2)) {
+              job.resolve({ ok: false, reason: 'peer_unresolved' });
+              continue;
+            }
+            job.resolve({ ok: true, peer: { pid: holder.pid, procStart: holder.procStart } });
+          }
+        }
+      } finally {
+        darwinPeerScanQueue.running = false;
+      }
+    })();
+  }
+  return done;
+}
+
 /** Resolve the process that owns the client half of one live loopback TCP request. */
 export async function resolveLoopbackPeerProcesses(input: {
   remoteAddress?: string;
@@ -224,17 +310,20 @@ export async function resolveLoopbackPeerProcesses(input: {
   // First ring: the peer address must be local (default loopback set, plus
   // BOTMUX_LOOPBACK_PEERS for hosts whose kernel reports a same-machine peer
   // as a LAN IP). This is NOT the trust boundary by itself: a remote peer can
-  // never produce a client-side row in THIS host's /proc/net/tcp, so the
-  // socket-inode → fd → process lineage resolution below still pins the peer
-  // to a local process. Relaxing the address ring only stops a local peer with
-  // a non-standard reported address from failing before that resolution.
+  // never produce a client-side row in THIS host's /proc/net/tcp or libproc
+  // socket table, so the socket → fd → process lineage resolution below still
+  // pins the peer to a local process. Relaxing the address ring only stops a
+  // local peer with a non-standard reported address from failing before that.
   if (!isLoopbackPeer(input.remoteAddress)) return { ok: false, reason: 'not_loopback' };
-  if (procRoot === '/proc' && process.platform !== 'linux') {
+  if (!supportsKernelProcessInspection(procRoot)) {
     return { ok: false, reason: 'platform_unsupported' };
   }
   if (!Number.isSafeInteger(input.remotePort) || !input.remotePort
     || !Number.isSafeInteger(input.localPort) || !input.localPort) {
     return { ok: false, reason: 'socket_unavailable' };
+  }
+  if (usesDarwinLibproc(procRoot)) {
+    return scanDarwinSocketPeer(input.remotePort, input.localPort, input.scanTuning ?? {});
   }
   const inodes = peerSocketInodes(procRoot, input.remotePort, input.localPort);
   if (!inodes || inodes.size !== 1) return { ok: false, reason: 'peer_unresolved' };
@@ -247,6 +336,32 @@ export async function resolveLoopbackPeerProcesses(input: {
   return { ok: true, peer: { pid: holder.pid, procStart: holder.procStart } };
 }
 
+function readProcessExePath(pid: number, procRoot: string): string | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessPath(pid);
+  }
+  try {
+    return readlinkSync(join(procRoot, String(pid), 'exe'));
+  } catch {
+    return undefined;
+  }
+}
+
+function readProcessArgv(pid: number, procRoot: string, strictTrailingNull: boolean): string[] | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessArgsAndEnv(pid)?.argv;
+  }
+  try {
+    const cmdline = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
+    if (strictTrailingNull) {
+      return cmdline.endsWith('\0') ? cmdline.slice(0, -1).split('\0') : [];
+    }
+    return cmdline.split('\0');
+  } catch {
+    return undefined;
+  }
+}
+
 /** Codex keeps its native tool dispatcher alive across turns. It is part of
  * the attested engine, not an old user command. Never recognize it from argv
  * alone: require a direct attested Codex parent and the release sibling exe. */
@@ -254,17 +369,13 @@ function isNativeCodexToolHost(
   pid: number, parent: number, procRoot: string, trustedRootPids: ReadonlySet<number>, codexCli: boolean,
 ): boolean {
   if (!trustedRootPids.has(parent) && !(codexCli && isNativeCodexProcess(parent, procRoot, trustedRootPids))) return false;
-  try {
-    const parentExe = readlinkSync(join(procRoot, String(parent), 'exe'));
-    const hostExe = readlinkSync(join(procRoot, String(pid), 'exe'));
-    const cmdline = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
-    const argv = cmdline.endsWith('\0') ? cmdline.slice(0, -1).split('\0') : [];
-    return basename(parentExe) === 'codex'
-      && hostExe === join(dirname(parentExe), 'codex-code-mode-host')
-      && argv.length === 1 && argv[0].length > 0;
-  } catch {
-    return false;
-  }
+  const parentExe = readProcessExePath(parent, procRoot);
+  const hostExe = readProcessExePath(pid, procRoot);
+  const argv = readProcessArgv(pid, procRoot, true);
+  if (!parentExe || !hostExe || !argv) return false;
+  return basename(parentExe) === 'codex'
+    && hostExe === join(dirname(parentExe), 'codex-code-mode-host')
+    && argv.length === 1 && argv[0].length > 0;
 }
 
 /** In a Codex session whose CLI root is a launcher above the native Codex
@@ -277,17 +388,25 @@ function isNativeCodexToolHost(
 function isNativeCodexProcess(
   pid: number, procRoot: string, trustedRootPids: ReadonlySet<number>,
 ): boolean {
-  try {
-    const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-    const argv = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8').split('\0');
-    const parent = Number(fields?.[1]);
-    return !!fields && trustedRootPids.has(parent)
-      && argv[1] !== 'app-server'
-      && basename(readlinkSync(join(procRoot, String(parent), 'exe'))) !== 'codex'
-      && basename(readlinkSync(join(procRoot, String(pid), 'exe'))) === 'codex';
-  } catch {
-    return false;
+  let parent: number | undefined;
+  if (usesDarwinLibproc(procRoot)) {
+    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
+  } else {
+    try {
+      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
+      parent = fields ? Number(fields[1]) : undefined;
+    } catch {
+      return false;
+    }
   }
+  if (parent === undefined || !trustedRootPids.has(parent)) return false;
+  const argv = readProcessArgv(pid, procRoot, false);
+  const parentExe = readProcessExePath(parent, procRoot);
+  const selfExe = readProcessExePath(pid, procRoot);
+  return !!argv && argv.length > 0
+    && argv[1] !== 'app-server'
+    && !!parentExe && basename(parentExe) !== 'codex'
+    && !!selfExe && basename(selfExe) === 'codex';
 }
 
 function peerBelongsToCurrentTurn(input: {
@@ -300,33 +419,50 @@ function peerBelongsToCurrentTurn(input: {
   onRefusal?: (reason: string) => void;
 }): boolean {
   const stop = (reason: string) => { input.onRefusal?.(`lineage walk stopped: ${reason}`); return false; };
-  if (input.procRoot === '/proc' && process.platform !== 'linux') return stop('platform unsupported');
+  if (!supportsKernelProcessInspection(input.procRoot)) return stop('platform unsupported');
+  const darwinMode = usesDarwinLibproc(input.procRoot);
   let pid = input.peer.pid;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (input.trustedRootPids.has(pid)) return true;
-    try {
-      const stat = readFileSync(join(input.procRoot, String(pid), 'stat'), 'utf8');
-      const comm = () => JSON.stringify(stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')));
-      const fields = procStatFieldsAfterComm(stat);
-      if (!fields) return stop(`pid ${pid} has an unparseable stat`);
-      const parent = Number(fields[1]);
-      const started = fields[PROC_STAT_STARTTIME_INDEX];
-      if (!Number.isSafeInteger(parent) || !/^\d+$/.test(started ?? '')) return stop(`pid ${pid} comm ${comm()} has an invalid parent or start time`);
-      if (input.preexistingProcessIdentities.has(`${pid}:${started}`)) {
-        // Only traverse the native dispatcher or the native Codex binary as an
-        // ancestor of a new tool. Neither can itself claim this turn, nor can
-        // old tool descendants.
-        if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
-        if (!isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
-          && !(input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids))) {
-          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
-        }
-        if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
+    let parent: number;
+    let started: string | undefined;
+    let comm: () => string;
+    if (darwinMode) {
+      const bsd = darwinReadLiveProcessBsdInfo(pid);
+      if (!bsd) return stop(`pid ${pid} is unreadable`);
+      comm = () => JSON.stringify(bsd.comm);
+      parent = bsd.ppid;
+      started = darwinReadProcessStartIdentity(pid);
+      if (!Number.isSafeInteger(parent) || parent < 0 || !started) {
+        return stop(`pid ${pid} comm ${comm()} has an invalid parent or start time`);
       }
-      pid = parent;
-    } catch {
-      return stop(`pid ${pid} is unreadable`);
+    } else {
+      try {
+        const stat = readFileSync(join(input.procRoot, String(pid), 'stat'), 'utf8');
+        comm = () => JSON.stringify(stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')));
+        const fields = procStatFieldsAfterComm(stat);
+        if (!fields) return stop(`pid ${pid} has an unparseable stat`);
+        parent = Number(fields[1]);
+        started = fields[PROC_STAT_STARTTIME_INDEX];
+        if (!Number.isSafeInteger(parent) || !/^\d+$/.test(started ?? '')) {
+          return stop(`pid ${pid} comm ${comm()} has an invalid parent or start time`);
+        }
+      } catch {
+        return stop(`pid ${pid} is unreadable`);
+      }
     }
+    if (input.preexistingProcessIdentities.has(`${pid}:${started}`)) {
+      // Only traverse the native dispatcher or the native Codex binary as an
+      // ancestor of a new tool. Neither can itself claim this turn, nor can
+      // old tool descendants.
+      if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
+      if (!isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
+        && !(input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids))) {
+        return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+      }
+      if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
+    }
+    pid = parent;
   }
   return stop(`no trusted root reached, ended at pid ${pid}`);
 }

@@ -39,6 +39,7 @@
 
 import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { darwinListLiveProcessParents } from '../utils/darwin-libproc.js';
 import { PROC_STAT_STARTTIME_INDEX, procStatFieldsAfterComm } from '../utils/proc-stat.js';
 
 export const DEFAULT_PROC_ROOT = '/proc';
@@ -239,15 +240,25 @@ function listProcPids(procRoot: string): number[] | undefined {
 export function collectSessionLineagePids(procRoot: string, roots: number[]): Set<number> | undefined {
   const seeds = roots.filter(pid => Number.isSafeInteger(pid) && pid > 1);
   if (seeds.length === 0) return new Set();
-  const pids = listProcPids(procRoot);
-  if (!pids) return undefined;
   const children = new Map<number, number[]>();
-  for (const pid of pids) {
-    const stat = readProcStat(procRoot, pid);
-    if (!stat) continue;
-    const siblings = children.get(stat.ppid);
-    if (siblings) siblings.push(pid);
-    else children.set(stat.ppid, [pid]);
+  if (procRoot === DEFAULT_PROC_ROOT && process.platform === 'darwin') {
+    const entries = darwinListLiveProcessParents();
+    if (!entries) return undefined;
+    for (const { pid, ppid } of entries) {
+      const siblings = children.get(ppid);
+      if (siblings) siblings.push(pid);
+      else children.set(ppid, [pid]);
+    }
+  } else {
+    const pids = listProcPids(procRoot);
+    if (!pids) return undefined;
+    for (const pid of pids) {
+      const stat = readProcStat(procRoot, pid);
+      if (!stat) continue;
+      const siblings = children.get(stat.ppid);
+      if (siblings) siblings.push(pid);
+      else children.set(stat.ppid, [pid]);
+    }
   }
   const lineage = new Set<number>();
   const queue = [...seeds];
