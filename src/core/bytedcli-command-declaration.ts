@@ -128,19 +128,28 @@ function argumentsOf(command: BytedcliCustomCommandRule, argv: readonly string[]
   });
   return values;
 }
-const integerLiteral = /^-?(?:0|[1-9]\d*)$/;
-const canonicalZero = /^-?0+(?:\.0+)?$/;
-/** Numeric condition match without double-precision folding. Distinct decimal
- * literals that collapse to one double (integers past 2^53, decimals that
- * underflow to zero) must compare as exact strings, while 3 and 3.0 stay equal. */
+/** Canonical lossless form of a decimal literal accepted by
+ * bytedcliParameterAccepts (optional sign, no leading zeros, optional
+ * fractional digits). Strips trailing fractional zeros and normalizes -0, so
+ * equivalent spellings (3 / 3.0, 1.10 / 1.1) compare equal while distinct
+ * literals that would collapse to one IEEE-754 double never do. Comparison is
+ * string-only on purpose: Number() cannot distinguish 2^53+1 from 2^53, nor
+ * high-precision decimals such as 1.00000000000000001 / ...02. */
+function canonicalDecimal(literal: string): string {
+  const negative = literal.startsWith('-');
+  const unsigned = negative ? literal.slice(1) : literal;
+  const dot = unsigned.indexOf('.');
+  const intPart = dot < 0 ? unsigned : unsigned.slice(0, dot);
+  const fracPart = (dot < 0 ? '' : unsigned.slice(dot + 1)).replace(/0+$/, '');
+  const body = fracPart ? `${intPart}.${fracPart}` : intPart;
+  return intPart === '0' && !fracPart ? '0' : negative ? `-${body}` : body;
+}
+/** Numeric condition match without any double-precision folding. Both operands
+ * are already-validated decimal literals, so canonical string equality is exact
+ * for arbitrary magnitude and precision. */
 export function bytedcliNumericConditionMatches(spec: BytedcliCommandParameter, value: string, equals: string): boolean {
   if (spec.type !== 'integer' && spec.type !== 'number') return value === equals;
-  const numericValue = Number(value), numericEquals = Number(equals);
-  if (numericValue !== numericEquals) return false;
-  const lossy = (literal: string, numeric: number): boolean =>
-    (integerLiteral.test(literal) && !Number.isSafeInteger(numeric))
-    || (numeric === 0 && !canonicalZero.test(literal));
-  return lossy(value, numericValue) || lossy(equals, numericEquals) ? value === equals : true;
+  return canonicalDecimal(value) === canonicalDecimal(equals);
 }
 /** All matching schemas constrain the invocation. Identity-only legacy rows are
  * neutral for classification; an explicit unknown/write declaration is a floor. */

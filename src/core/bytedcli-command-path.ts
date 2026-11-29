@@ -25,9 +25,18 @@ export function parseBytedcliCommandPath(raw: unknown): readonly string[] {
 }
 
 /** Consumes fallback's canonical argv, not a caller-supplied operation label.
- * Root flags have already been normalized by the closed fallback parser. */
+ * Root flags have already been normalized by the closed fallback parser. The
+ * path is matched against the POSITIONAL words only, in order: comparing fixed
+ * argv indices would let an option interleaved between path words (e.g.
+ * `svc --yes run`) shift the words and silently skip a deny/identity rule. */
 export function bytedcliCustomCommandMatches(path: readonly string[], canonicalArgv: readonly string[]): boolean {
   const offset = canonicalArgv[0] === '--json' ? 1 : 0;
-  return canonicalArgv[offset] === '--site' && canonicalArgv[offset + 1] === 'cn'
-    && path.every((word, index) => canonicalArgv[offset + 2 + index] === word);
+  if (canonicalArgv[offset] !== '--site' || canonicalArgv[offset + 1] !== 'cn') return false;
+  const positionals: string[] = [];
+  for (let index = offset + 2; index < canonicalArgv.length; index++) {
+    const token = canonicalArgv[index]!;
+    if (token.startsWith('-')) continue;
+    positionals.push(token);
+  }
+  return path.every((word, index) => positionals[index] === word);
 }

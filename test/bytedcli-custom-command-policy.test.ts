@@ -51,6 +51,23 @@ describe('custom business command policy', () => {
     const op = parseBytedcliOperation(['new-service','config','get','--id','123']);
     expect(resolveBytedcliOperationRule(op.id, policy, undefined, op.argv)).toMatchObject({identity:'machine',effect:'unknown'});
   });
+  it('applies a deny rule even when an option is interleaved between the path words', () => {
+    const policy = parseBytedcliOperationPolicy(raw([command('deny', ['new-service','inspect'])]));
+    // Fixed-index matching would shift the second path word past the option and
+    // skip the deny; positional-word matching must catch every ordering.
+    for (const argv of [
+      ['new-service', 'inspect', '--yes'],
+      ['new-service', '--yes', 'inspect'],
+      ['new-service', '--yes', 'inspect', 'extra'],
+      ['--json', 'new-service', '--yes', 'inspect'],
+    ]) {
+      const op = parseBytedcliOperation(argv);
+      expect(resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toMatchObject({ enabled: false });
+    }
+    // an option-only command with no matching path words stays at the actor default
+    const other = parseBytedcliOperation(['other-service', '--yes', 'inspect']);
+    expect(resolveBytedcliOperationRule(other.id, undefined, policy, other.argv)).toMatchObject({ enabled: true, identity: 'actor' });
+  });
   it('refuses new definitions on historical catalogs and keeps built-in policies independent', () => {
     expect(() => parseBytedcliOperationPolicy({...raw([command('machine')]), catalogVersion: '2026-11-27.1'})).toThrow();
     const policy = parseBytedcliOperationPolicy(raw([command('deny')], {'codebase.mr.list': 'machine'}));

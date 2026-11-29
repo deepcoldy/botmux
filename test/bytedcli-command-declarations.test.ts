@@ -77,21 +77,37 @@ describe('manually registered command declarations', () => {
     const huge={...declaration,parameters:{flags:[{name:'--name',type:'string',choices:Array.from({length:16},(_,i)=>String(i)+'中'.repeat(1000))}],positionals:[]},effect:'read'};
     expect(()=>policy([huge])).toThrow();
   });
-  it('keeps distinct large decimal integers apart in numeric conditions instead of folding them to read',()=>{
-    // default write; only the exact rule value reads. A double cannot distinguish
-    // 2^53 from 2^53+1, so the lossy literals must compare as exact strings.
-    const row={path:['new-service','apply'],rule:'actor',
+  it('keeps distinct decimal literals apart in numeric conditions without double-precision folding',()=>{
+    // default write; only the exact rule value reads. Comparison is lossless
+    // canonical string equality, so distinct values that collapse to one double
+    // never read, while equivalent spellings of one value still match.
+    const withRule=(equals:string)=>({path:['new-service','apply'],rule:'actor',
       parameters:{flags:[{name:'--n',type:'number'}],positionals:[]},
-      effect:{default:'write',rules:[{flag:'--n',equals:'9007199254740992',effect:'read'}]}};
-    const base=['new-service','apply'];
-    expect(parse(['--n','9007199254740992'],[row]).effect).toBe('read');
-    expect(parse(['--n','9007199254740993'],[row]).effect).toBe('write');
-    expect(parse(['--n','9007199254740994'],[row]).effect).toBe('write');
-    // decimal equivalence for exactly representable values is preserved
-    const eq={...row,effect:{default:'write',rules:[{flag:'--n',equals:'3',effect:'read'}]}};
-    expect(parse(['--n','3'],[eq]).effect).toBe('read');
-    expect(parse(['--n','3.0'],[eq]).effect).toBe('read');
-    expect(parse(['--n','4'],[eq]).effect).toBe('write');
+      effect:{default:'write',rules:[{flag:'--n',equals,effect:'read'}]}});
+    const effect=(equals:string,value:string)=>parse(['--n',value],[withRule(equals)]).effect;
+    // --- distinct values must NOT match (would otherwise skip write semantics)
+    // bare integers past 2^53
+    expect(effect('9007199254740992','9007199254740992')).toBe('read');
+    expect(effect('9007199254740992','9007199254740993')).toBe('write');
+    expect(effect('9007199254740992','9007199254740994')).toBe('write');
+    // the same boundary written WITH a decimal point must still stay distinct
+    expect(effect('9007199254740992.0','9007199254740992.0')).toBe('read');
+    expect(effect('9007199254740992.0','9007199254740993.0')).toBe('write');
+    // high-precision decimals that round to the same double
+    expect(effect('1.00000000000000001','1.00000000000000001')).toBe('read');
+    expect(effect('1.00000000000000001','1.00000000000000002')).toBe('write');
+    expect(effect('1.00000000000000001','1.00000000000000003')).toBe('write');
+    // --- equivalent spellings of the SAME value must still match
+    expect(effect('3','3.0')).toBe('read');
+    expect(effect('3.0','3')).toBe('read');
+    expect(effect('1.10','1.1')).toBe('read');
+    expect(effect('100','100.00')).toBe('read');
+    expect(effect('-0','0')).toBe('read');
+    expect(effect('0.0','-0.0')).toBe('read');
+    // a genuinely different small value still falls through to default write
+    expect(effect('3','4')).toBe('write');
+    expect(effect('1.5','1.50')).toBe('read');
+    expect(effect('1.5','1.6')).toBe('write');
   });
   it('rejects enum choices that the fallback parser can never accept as argv values',()=>{
     expect(()=>policy([{path:['new-service','apply'],rule:'actor',
