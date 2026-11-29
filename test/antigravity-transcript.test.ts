@@ -972,6 +972,49 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
       .toEqual(['部署完成。']);
   });
 
+  it('keeps the launching tool batch across an unrelated completion so a late sibling RUNNING still rejects its adjacent DONE', () => {
+    const taskX = `${convId}/task-batch-x`;
+    const taskY = `${convId}/task-batch-y`;
+    const taskZ = `${convId}/task-earlier-z`;
+    // Physical write order is out of step order: an unrelated task-Z completion
+    // and task-Y's RUNNING land between task-X's RUNNING and the batch's last
+    // sibling DONE slot.
+    writeFileSync(path, [
+      line(userRecord('并行批处理中夹杂旧任务完成通知')),
+      line(plannerStep({
+        step: 81,
+        toolCalls: [
+          { name: 'update_steps', args: {} },
+          { name: 'run_command', args: { CommandLine: 'cmd-x' } },
+          { name: 'run_command', args: { CommandLine: 'cmd-y' } },
+        ],
+      })),
+      line(taskRunning(82, taskX, 'cmd-x')),
+      line(taskDoneMsg(85, taskZ)),
+      line(taskRunning(83, taskY, 'cmd-y')),
+      line({ step_index: 84, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'sibling result' }),
+      line(plannerStep({ step: 86, content: '仍在等待两个后台任务。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.pendingTaskIds).toEqual([taskX, taskY]);
+    // The step-84 DONE is task-Y's sibling slot, never its command result.
+    expect(drained.state.pendingTaskResultIds ?? []).toEqual([]);
+    expect(drained.state.hasPendingTaskResult).toBeFalsy();
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+
+    // Both real completions still settle the wait normally.
+    appendFileSync(path, [
+      line(taskDoneMsg(87, taskX)),
+      line(taskDoneMsg(88, taskY)),
+      line(plannerStep({ step: 89, content: '两个后台任务均已完成。' })),
+    ].join(''));
+    const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(finalDrain.events.map(event => event.text)).toEqual(['两个后台任务均已完成。']);
+  });
+
   it.each([
     { name: 'different descriptions', ordinaryCommand: 'npm test', daemonCommand: 'pnpm dev' },
     { name: 'identical descriptions', ordinaryCommand: 'npm test', daemonCommand: 'npm test' },
