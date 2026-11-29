@@ -306,4 +306,29 @@ describe('atomcode-runner', () => {
       dispatchAttempt: 1,
     });
   });
+
+  it('never flushes trailing cot after a Ctrl+C cancellation, so no settling frames follow an aborted turn', async () => {
+    const r = startRunner();
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    r.send('hang-with-cot', 'turn-hang-cot', 1);
+    // The unclosed tool call must reach the collector before cancellation (positive control).
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'cot'
+      && m.payload.entries?.some((e: Record<string, unknown>) => e.kind === 'tool_call' && e.id === 'tc-hang')));
+
+    r.h.child.stdin.write('\x03');
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final'
+      && m.payload.turnId === 'turn-hang-cot' && m.payload.errorCode === 'cancelled'));
+
+    const cotEntries = markers(r.h.stdout)
+      .filter(m => m.kind === 'cot' && m.payload.turnId === 'turn-hang-cot')
+      .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
+    // Progress already shown before cancellation stays; neither the flush-only
+    // settling result for the open tool nor the buffered, boundary-less trailing
+    // thought may be emitted for the aborted turn.
+    expect(cotEntries.some(e => e.kind === 'tool_call' && e.id === 'tc-hang')).toBe(true);
+    expect(cotEntries.some(e => e.kind === 'thinking' && e.text === '挂起前的思考')).toBe(true);
+    expect(cotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
+    expect(cotEntries.some(e => e.kind === 'thinking' && e.text === '未到边界的尾部思考')).toBe(false);
+  });
 });

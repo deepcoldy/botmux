@@ -175,6 +175,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     promptId = id;
     promptText = params.prompt[0].text;
     if (promptText === 'hang') continue;
+    if (promptText === 'hang-with-cot') {
+      // Emit an unclosed tool call plus a boundary-less thought stuck in the
+      // buffer, then hang until the runner cancels: a cancelled turn must not
+      // flush a settling tool_result nor drain the trailing thought buffer.
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm-hang', content: { type: 'text', text: '挂起前的思考' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'tc-hang', title: 'bash', status: 'in_progress', rawInput: { command: 'sleep 999' } });
+      update({ sessionUpdate: 'agent_thought_chunk', messageId: 'm-hang-2', content: { type: 'text', text: '未到边界的尾部思考' } });
+      continue;
+    }
     if (promptText === 'stream-then-slow-cancel') {
       update({ sessionUpdate: 'agent_message_chunk', messageId: 'm-stream', content: { type: 'text', text: 'chunk1' } });
       setTimeout(() => {
