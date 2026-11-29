@@ -453,6 +453,42 @@ describe('AtomcodeCotCollector', () => {
     expect(normalizeAtomcodeCotMarker('atomcode', { entries: all })?.entries).toEqual(all);
   });
 
+  it('never releases buffered assistant text on a duplicate start or terminal frame of an already-active tool', () => {
+    // A tool starts, then an assistant message arrives while the tool is active.
+    // Neither a repeated in_progress frame nor a terminal tool_call frame for that
+    // same active id proves the message is interim narration — only a genuinely new
+    // tool id does. Buffered text must survive both and be dropped only by flush().
+    const collector = new AtomcodeCotCollector();
+    expect(collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' })).toEqual([
+      { kind: 'tool_call', id: 't1', name: 'bash', args: '' },
+    ]);
+    collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '工具期间到达的最终答复' } });
+
+    // Duplicate in_progress start of the active id is ignored and releases nothing.
+    expect(collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' })).toEqual([]);
+
+    // A terminal tool_call frame settles the tool but still must not drain buffered text.
+    expect(collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'completed' })).toEqual([
+      { kind: 'tool_result', id: 't1', result: '' },
+    ]);
+
+    // flush() discards the buffered assistant message: no kind:text entry ever leaks into CoT.
+    expect(collector.flush()).toEqual([]);
+  });
+
+  it('caps pre-tool buffered segments at 64, evicting the oldest while preserving wire order', () => {
+    const collector = new AtomcodeCotCollector();
+    // 70 distinct messageIds produce 70 text segments; the bound keeps only the newest 64.
+    for (let i = 0; i < 70; i++) {
+      collector.observe({ sessionUpdate: 'agent_message_chunk', messageId: `m${i}`, content: { type: 'text', text: `旁白${i}` } });
+    }
+    const drained = collector.observe({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'bash', status: 'in_progress' });
+    expect(drained).toHaveLength(65);
+    expect(drained[0]).toEqual({ kind: 'text', text: '旁白6' });
+    expect(drained[63]).toEqual({ kind: 'text', text: '旁白69' });
+    expect(drained[64]).toEqual({ kind: 'tool_call', id: 't1', name: 'bash', args: '' });
+  });
+
   it('formats plan updates as deduplicated checklist thinking entries and ignores unrelated updates', () => {
     const collector = new AtomcodeCotCollector();
     const planUpdate = {
