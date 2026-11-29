@@ -336,17 +336,24 @@ export class TurnReplyCardStore {
       }
       if (event.kind === 'display_retired' && event.silent) {
         const retiredPhase = event.phase ?? 'completed';
-        // A genuinely unshown display needs no provider write. This fast path
-        // deliberately shares update()'s lock and beforeEffect/owns barrier:
-        // an uncertain first POST, any final payload or an existing terminal
-        // outcome must instead use the full publication/recovery protocol below.
-        if ((!replyCardIsTerminal(record) || (record.displayRetired && record.phase === retiredPhase))
+        // A genuinely unshown display needs no provider write, including when
+        // an earlier ambiguous retirement is later resolved to a confirmed
+        // terminal. The worker deliberately permits ambiguous → completed /
+        // failed / cancelled; a phase mismatch must not push this record through
+        // the terminal publication path and create the blank card we just hid.
+        // Contradictory confirmed phases still keep the first terminal facts.
+        const mayApplyPhase = !replyCardIsTerminal(record)
+          || record.phase === retiredPhase
+          || record.phase === 'ambiguous';
+        if ((!replyCardIsTerminal(record) || record.displayRetired)
           && !record.messageId && !record.pendingCreate && !record.finalCard) {
           record.displayRetired = true;
-          record.phase = retiredPhase;
-          if (event.durationMs !== undefined) record.durationMs = event.durationMs;
-          if (event.completedAtMs !== undefined) record.completedAtMs = event.completedAtMs;
-          if (retiredPhase !== 'completed') delete record.silentTurn;
+          if (mayApplyPhase) {
+            record.phase = retiredPhase;
+            if (event.durationMs !== undefined) record.durationMs = event.durationMs;
+            if (event.completedAtMs !== undefined) record.completedAtMs = event.completedAtMs;
+            if (retiredPhase !== 'completed') delete record.silentTurn;
+          }
           delete record.pendingPatch;
           delete record.publishPending;
           delete record.forceRepublish;

@@ -50,6 +50,7 @@ import {
   disposeOrdinaryTurnRecovery,
   handleOrdinaryTurnRecoveryTerminal,
   ordinaryTurnRecoveryHandlesTerminal,
+  OrdinaryTurnRecoveryCoordinator,
   type OrdinaryTurnRecoveryState,
 } from '../src/services/ordinary-turn-recovery.js';
 import {
@@ -180,6 +181,33 @@ describe('Issue #3925: pure absorption, card rendering, store, and recovery rule
       hostAndMemberFailed: true,
     })).toBe('host_execution');
 
+    // Durable proof that the earlier final already answered this member is
+    // stronger than the host's later failure.
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_m2',
+      turnMarkTimeMs: t0 + 10_000,
+      hostTurnId: 'om_m1',
+      hasOwnFinal: false,
+      hostHasExplicitFinal: true,
+      settledByHostFinal: true,
+      ledgerKind: 'ledger',
+      hostFinalSentAtMs: t0 + 5_000,
+      hostAndMemberFailed: true,
+    })).toBe('settled');
+
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_m2', hostTurnId: 'om_m1', hasOwnFinal: true, ownFinalDelivered: true,
+      hostHasExplicitFinal: false, settledByHostFinal: false,
+    })).toBe('settled');
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_m2', hostTurnId: 'om_m1', hasOwnFinal: true,
+      hostHasExplicitFinal: false, settledByHostFinal: false,
+    })).toBeUndefined();
+    expect(resolveAbsorbedTurnCoverage({
+      turnId: 'om_m2', hostTurnId: 'om_m1', hasOwnFinal: true, ownFinalDelivered: true,
+      hostHasExplicitFinal: false, settledByHostFinal: false, crossPrincipalMismatch: true,
+    })).toBeUndefined();
+
     // Completed host still fails closed on TOCTOU (#3959).
     expect(resolveAbsorbedTurnCoverage({
       turnId: 'om_m2',
@@ -307,6 +335,37 @@ describe('Issue #3925: pure absorption, card rendering, store, and recovery rule
     expect(patchedBody).toContain('本轮没有提供最终答复');
   });
 
+  it('keeps phase-changing silent retirement replays at zero POST while allowing only ambiguity resolution', async () => {
+    const store = new TurnReplyCardStore(dir);
+    const send = vi.fn(async () => 'om_should_not_exist');
+    const patch = vi.fn(async () => {});
+    const io = {
+      render: (r: TurnReplyCardRecord) => buildTurnReplyCard(r, { showProcess: true, showToolResults: false, canStop: false, locale: 'zh' }),
+      send,
+      patch,
+      beforeEffect: () => {},
+      isWithdrawn: () => false,
+    };
+    const cases = [
+      { first: 'ambiguous', second: 'failed', expected: 'failed' },
+      { first: 'ambiguous', second: 'completed', expected: 'completed' },
+      { first: 'failed', second: 'ambiguous', expected: 'failed' },
+      { first: 'failed', second: 'completed', expected: 'failed' },
+    ] as const;
+    for (const [index, testCase] of cases.entries()) {
+      const key = { larkAppId: 'app_1', sessionId: 'sid_1', turnId: `om_phase_${index}` };
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_1', rootId: 'om_m1' });
+      await store.update(key, { kind: 'display_retired', silent: true, phase: testCase.first }, io);
+      await store.update(key, {
+        kind: 'display_retired', silent: true, phase: testCase.second, durationMs: 100 + index, completedAtMs: 2_000 + index,
+      }, io);
+      expect(store.read(key)).toMatchObject({ phase: testCase.expected, displayRetired: true });
+      expect(store.read(key)?.messageId).toBeUndefined();
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
   it('buildRecoveryFailedCard renders affected queued count only when > 0', () => {
     const baseOpts: RecoveryFailedCardOpts = {
       rootId: 'om_m1',
@@ -432,6 +491,109 @@ describe('Issue #3925: pure absorption, card rendering, store, and recovery rule
     } finally {
       disposeOrdinaryTurnRecovery(session);
     }
+  });
+  it('preserves the running host when an independently visible absorbed member fails first', () => {
+    const warned: OrdinaryTurnRecoveryState[] = [];
+    const session: { sessionId: string; ordinaryTurnRecovery?: OrdinaryTurnRecoveryState } = { sessionId: 'sid_rec_visible_first' };
+    attachOrdinaryTurnRecovery(session, {
+      continuationsEnabled: () => false,
+      ownsQueuedFailure: terminal => terminal.status === 'failed',
+      schedule: () => 0 as any,
+      cancel: () => {},
+      persist: () => {},
+      mintContinuationTurnId: id => `bmx-recovery-${id}`,
+      enqueue: () => true,
+      warn: state => { warned.push(structuredClone(state)); },
+    });
+    try {
+      beginOrdinaryTurnRecovery(session, 'om_m1', { input: { cliInput: 'M1' } });
+      beginOrdinaryTurnRecovery(session, 'om_m2', { input: { cliInput: 'M2' } });
+      const terminal = {
+        turnId: 'om_m2', status: 'failed' as const, errorCode: 'provider_server_error', retryable: true,
+        absorbedIntoHostTurnId: 'om_m1', absorbedRecoveryIndependent: true,
+      };
+      expect(ordinaryTurnRecoveryHandlesTerminal(session, terminal)).toBe(true);
+      handleOrdinaryTurnRecoveryTerminal(session, terminal);
+      expect(session.ordinaryTurnRecovery).toMatchObject({
+        logicalTurnId: 'om_m1', currentTurnId: 'om_m1', status: 'running',
+      });
+      expect(session.ordinaryTurnRecovery?.queuedLogicalTurnIds).toBeUndefined();
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toMatchObject({
+        logicalTurnId: 'om_m2', lastErrorCode: 'recovery_queued_unrecovered',
+        retryInputs: { om_m2: { cliInput: 'M2' } },
+      });
+
+      handleOrdinaryTurnRecoveryTerminal(session, {
+        turnId: 'om_m1', status: 'failed', errorCode: 'provider_server_error', retryable: true,
+      });
+      expect(warned).toHaveLength(2);
+      expect(warned[1]).toMatchObject({ logicalTurnId: 'om_m1', retryInputs: { om_m1: { cliInput: 'M1' } } });
+    } finally {
+      disposeOrdinaryTurnRecovery(session);
+    }
+  });
+
+  it('keeps late folded terminals closed after continuation completion and restore without blocking independent successors', () => {
+    let now = 1_000;
+    let id = 0;
+    let persisted: OrdinaryTurnRecoveryState | undefined;
+    const scheduled: Array<{ at: number; run: () => void }> = [];
+    const enqueued: Array<{ logicalTurnId: string; turnId: string }> = [];
+    const warned: OrdinaryTurnRecoveryState[] = [];
+    const makeCoordinator = () => new OrdinaryTurnRecoveryCoordinator<() => void>({
+      schedule: (delayMs, run) => { scheduled.push({ at: now + delayMs, run }); return run; },
+      cancel: () => {},
+      persist: state => { persisted = structuredClone(state); },
+      enqueue: dispatch => { enqueued.push({ logicalTurnId: dispatch.logicalTurnId, turnId: dispatch.turnId }); return true; },
+      warn: state => { warned.push(structuredClone(state)); },
+      now: () => now,
+      randomId: () => `r${++id}`,
+      backoffMs: [1_000, 1_000],
+    });
+    const coordinator = makeCoordinator();
+    coordinator.begin('om_m1');
+    coordinator.begin('om_m2');
+    coordinator.begin('om_m3');
+    coordinator.onTerminal(persisted!, {
+      turnId: 'om_m1', status: 'failed', errorCode: 'provider_server_error', retryable: true,
+      unprocessedQueuedCount: 1, foldedAbsorbedTurnIds: ['om_m2'],
+    });
+    expect(persisted).toMatchObject({
+      status: 'backoff', foldedAbsorbedTurnHosts: { om_m2: 'om_m1' },
+      queuedLogicalTurnIds: ['om_m2', 'om_m3'],
+    });
+
+    now = scheduled[0]!.at;
+    scheduled[0]!.run();
+    expect(enqueued).toEqual([{ logicalTurnId: 'om_m1', turnId: 'bmx-recovery-r1' }]);
+    expect(persisted).toMatchObject({ currentTurnId: 'bmx-recovery-r1', status: 'running' });
+
+    // A restart after the continuation was delivered must retain the folded
+    // provenance just like the live coordinator.
+    const restored = makeCoordinator();
+    restored.restore(persisted!);
+    restored.onTerminal(persisted!, { turnId: 'bmx-recovery-r1', status: 'completed' });
+    expect(persisted).toMatchObject({ logicalTurnId: 'om_m2', currentTurnId: 'om_m2', status: 'running' });
+
+    restored.onTerminal(persisted!, {
+      turnId: 'om_m2', status: 'failed', errorCode: 'provider_server_error', retryable: true,
+      absorbedIntoHostTurnId: 'om_m1',
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(scheduled).toHaveLength(1);
+    expect(warned).toHaveLength(0);
+    expect(persisted).toMatchObject({ logicalTurnId: 'om_m3', currentTurnId: 'om_m3', status: 'running' });
+    expect(persisted?.foldedAbsorbedTurnHosts).toBeUndefined();
+
+    // The independent successor was not swallowed by the folded member's close.
+    restored.onTerminal(persisted!, {
+      turnId: 'om_m3', status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    expect(scheduled).toHaveLength(2);
+    now = scheduled[1]!.at;
+    scheduled[1]!.run();
+    expect(enqueued[1]).toMatchObject({ logicalTurnId: 'om_m3', turnId: 'bmx-recovery-r2' });
   });
 });
 
@@ -642,6 +804,170 @@ describe('Issue #3925: worker emitReadyTurns & handleClaudeStopFailure propagati
     const drained = queue.drainEmittable({ terminalBoundary: true });
     expect(drained.every(turn => turn.terminalOutcome?.status === 'failed')).toBe(true);
   });
+  it('keeps durable host-final settlement above a later host failure during emitReadyTurns', async () => {
+    const t0 = Date.UTC(2026, 10, 28, 8, 46, 11);
+    const jsonlPath = join(dir, 'claude-3925-settled.jsonl');
+    const events: Record<string, unknown>[] = [
+      { type: 'user', uuid: 'u_m1', timestamp: new Date(t0).toISOString(), message: { role: 'user', content: 'M1' } },
+      { type: 'attachment', uuid: 'q_m2', parentUuid: 'u_m1', timestamp: new Date(t0 + 2_000).toISOString(), renderedRole: 'system', attachment: { type: 'queued_command', prompt: 'M2' } },
+      { type: 'attachment', uuid: 'q_m3', parentUuid: 'q_m2', timestamp: new Date(t0 + 3_000).toISOString(), renderedRole: 'system', attachment: { type: 'queued_command', prompt: 'M3' } },
+      { type: 'attachment', uuid: 'q_m4', parentUuid: 'q_m3', timestamp: new Date(t0 + 4_000).toISOString(), renderedRole: 'system', attachment: { type: 'queued_command', prompt: 'M4' } },
+      { type: 'assistant', uuid: 'a_err', parentUuid: 'q_m4', timestamp: new Date(t0 + 10_000).toISOString(), isApiErrorMessage: true, error: 'server_error', message: { role: 'assistant', content: [{ type: 'text', text: 'API Error: 500 server_error' }] } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'd_m1', parentUuid: 'a_err', timestamp: new Date(t0 + 10_010).toISOString(), durationMs: 10_000 },
+    ];
+    writeFileSync(jsonlPath, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const queue = new BridgeTurnQueue();
+    queue.mark('om_m1', makeFingerprint('M1'), t0, normaliseForFingerprint('M1'));
+    queue.mark('om_m2', makeFingerprint('M2'), t0 + 2_000, normaliseForFingerprint('M2'));
+    queue.mark('om_m3', makeFingerprint('M3'), t0 + 3_000, normaliseForFingerprint('M3'));
+    queue.mark('om_m4', makeFingerprint('M4'), t0 + 4_000, normaliseForFingerprint('M4'));
+    queue.ingest(drainTranscript(jsonlPath, 0).events, jsonlPath);
+    await new TurnSendLedger(dir).execute(
+      { larkAppId: 'app_3925', sessionId: 'sid_3925', turnId: 'om_m1' },
+      'final', 'host final', async () => 'om_final_m1',
+      { sentAtMs: t0 + 5_000, resolveSettledAbsorbedTurnIds: () => ['om_m2'] },
+    );
+    await new TurnSendLedger(dir).execute(
+      { larkAppId: 'app_3925', sessionId: 'sid_3925', turnId: 'om_m4' },
+      'final', 'member final', async () => 'om_final_m4',
+    );
+
+    const emitted: Array<Record<string, unknown>> = [];
+    const scope: Record<string, unknown> = {
+      sessionId: 'sid_3925',
+      lastInitConfig: { larkAppId: 'app_3925', chatId: 'oc_3925', rootMessageId: 'om_m1', adoptMode: false },
+      bridgeQueue: queue, bridgeJsonlPath: jsonlPath,
+      readSendMarkers: () => [], replyDeliveryMode: () => 'send', zeroPromptTerminalSync: () => false,
+      foldBackgroundUpdatesEnabled: () => false, foldReplyEnabled: () => false,
+      isSuppressedNonTerminalMonitorWake: () => false, isClaudeMemoryToolUse: () => false,
+      hasTrailingBridgeSentinelLine: () => false, rememberTurnLinkRefMode: () => {},
+      clearSubmittedClaudeTurnIf: () => {}, journalBridgeTurnClear: () => {},
+      universalOutputHandoff: false, finalHandoffAdmissionEnabled: false, workerFinalOutputHandoff: undefined,
+      handoffTurnIds: new Set<string>(), bridgeFingerprintScanLastMs: new Map(), noteHostFinalCarried: () => {},
+      drainTranscript, joinAssistantText, trailingAssistantText, bridgeGateInputForTurn, bridgePostText,
+      isBridgeNothingToSendFinal, isFinalBridgeSendMarker, shouldSuppressBridgeEmit,
+      attributableExplicitReplyMarkersForTurnWindow: () => [], notifyExplicitRepliesObserved: () => {},
+      send: () => {}, log: () => {}, usageLimitTracker: { noteTurnCompleted: () => {} },
+      activeTurnAuthority: new ActiveTurnAuthority(), crossPrincipalIsolationOn: () => false,
+      queuedTypeAheadTurns: [], settledAbsorbedTurnsByKey: new Map(),
+      settledAbsorbedKey: (turnId: string, attempt?: number) => `${turnId}\0${attempt ?? ''}`,
+      absorbedMarkerWrittenAtMsByKey: new Map(),
+      emitTurnTerminal: (
+        turnId: string, status: string, errorCode?: string, _dispatchAttempt?: number,
+        outputDisposition?: string, retryable?: boolean, _completedAtMs?: number, _errorDetail?: string,
+        _continuationFailure?: unknown, _providerTiming?: unknown, _composerRefusal?: unknown,
+        mergedTurnMeta?: Record<string, unknown>,
+      ) => {
+        emitted.push({ turnId, status, errorCode, outputDisposition, retryable, ...(mergedTurnMeta ?? {}) });
+      },
+    };
+    loadWorkerFunction('emitReadyTurns', scope)({ explicitTerminalOnly: true });
+
+    expect(emitted).toHaveLength(4);
+    expect(emitted[0]).toMatchObject({ turnId: 'om_m1', status: 'failed', absorbedTurnIds: ['om_m3'] });
+    expect(emitted.find(e => e.turnId === 'om_m2')).toMatchObject({
+      status: 'completed', outputDisposition: 'explicit_final_delivered', absorbedCoverage: 'settled',
+    });
+    expect(emitted.find(e => e.turnId === 'om_m2')?.errorCode).toBeUndefined();
+    expect(emitted.find(e => e.turnId === 'om_m3')).toMatchObject({
+      status: 'failed', errorCode: 'provider_server_error', absorbedCoverage: 'host_execution',
+    });
+    expect(emitted.find(e => e.turnId === 'om_m4')).toMatchObject({
+      status: 'completed', outputDisposition: 'explicit_final_delivered', absorbedCoverage: 'settled',
+      supersededFinalDelivered: true,
+    });
+    expect(emitted.find(e => e.turnId === 'om_m4')?.errorCode).toBeUndefined();
+  });
+
+  it('StopFailure respects pending handoff, host-settled and own-final evidence before failing absorbed members', async () => {
+    const t0 = Date.UTC(2026, 10, 28, 8, 46, 11);
+    const queue = new BridgeTurnQueue();
+    const prompts = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6'];
+    for (const [index, prompt] of prompts.entries()) {
+      queue.mark(`om_m${index + 1}`, makeFingerprint(prompt), t0 + index * 1_000, normaliseForFingerprint(prompt));
+    }
+    queue.ingest([
+      { type: 'user', uuid: 'u_m1', timestamp: new Date(t0).toISOString(), message: { role: 'user', content: 'M1' } },
+      ...prompts.slice(1).map((prompt, index) => ({
+        type: 'attachment', uuid: `q_m${index + 2}`, parentUuid: index === 0 ? 'u_m1' : `q_m${index + 1}`,
+        timestamp: new Date(t0 + (index + 1) * 1_000).toISOString(), renderedRole: 'system',
+        attachment: { type: 'queued_command', prompt },
+      })),
+    ], '/tmp/old-transcript.jsonl');
+    const absorbedReply = queue.peek()[0]?.absorbedTurns?.find(turn => turn.turnId === 'om_m6');
+    if (!absorbedReply) throw new Error('missing M6 absorption fixture');
+    absorbedReply.absorbedReplySent = true;
+    await new TurnSendLedger(dir).execute(
+      { larkAppId: 'app_3925', sessionId: 'sid_3925', turnId: 'om_m1' },
+      'final', 'host final', async () => 'om_final_m1',
+      { sentAtMs: t0 + 8_000, resolveSettledAbsorbedTurnIds: () => ['om_m3'] },
+    );
+    await new TurnSendLedger(dir).execute(
+      { larkAppId: 'app_3925', sessionId: 'sid_3925', turnId: 'om_m5' },
+      'final', 'member final', async () => 'om_final_m5',
+    );
+
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId: 'om_m1' });
+    const scheduled: Array<() => void> = [];
+    const emitted: Array<Record<string, unknown>> = [];
+    const statuses = new Map<string, string>();
+    const scope: Record<string, unknown> = {
+      sessionId: 'sid_3925', cliAdapter: { claudeDataDir: '/tmp/claude' }, cliName: () => 'Claude',
+      lastInitConfig: { adoptMode: false, cliSessionId: 'cli-sid-1', larkAppId: 'app_3925' },
+      lastSpawnEffectiveCliSessionId: 'cli-sid-1', bridgeKnownSessionIds: new Set(['cli-sid-1']),
+      bridgeCliPid: 4242, bridgeJsonlPath: '/tmp/old-transcript.jsonl', bridgeIngest: () => {}, bridgeQueue: queue,
+      currentBotmuxTurnId: 'om_m1', currentBotmuxDispatchAttempt: undefined, isPromptReady: true,
+      retiredTurnIds: new Set(),
+      queuedTypeAheadTurns: prompts.slice(1).map((_, index) => ({
+        turnId: `om_m${index + 2}`, inputConsumed: true, absorbedIntoTurnId: 'om_m1',
+      })),
+      activeTurnAuthority: authority, crossPrincipalIsolationOn: () => false,
+      workerFinalOutputHandoff: { hasTurn: (turnId: string) => turnId === 'om_m2' },
+      lastTurnFailureSurfacedAtMs: undefined,
+      claudeStopFailureEvidence: new ClaudeStopFailureTranscriptEvidence(),
+      claudeStopFailureNoticedTurns: new Set(), CLAUDE_STOP_FAILURE_NOTICED_TURNS_MAX: 64,
+      emittedTurnTerminals: { statusOf: (_sid: string, tid: string) => statuses.get(tid) },
+      handleClaudeStopFailureReport,
+      setTimeout: (fn: () => void) => { scheduled.push(fn); return { unref() {} }; },
+      send: () => {}, log: () => {}, t: (key: string) => key,
+      emitTurnTerminal: (
+        turnId: string, status: string, errorCode?: string, _dispatchAttempt?: number,
+        outputDisposition?: string, retryable?: boolean, _completedAtMs?: number, _errorDetail?: string,
+        _continuationFailure?: unknown, _providerTiming?: unknown, _composerRefusal?: unknown,
+        mergedTurnMeta?: Record<string, unknown>,
+      ) => {
+        statuses.set(turnId, status);
+        emitted.push({ turnId, status, errorCode, outputDisposition, retryable, ...(mergedTurnMeta ?? {}) });
+      },
+    };
+    loadWorkerFunction('handleClaudeStopFailure', scope)({
+      type: 'claude_stop_failure', turnId: 'om_m1',
+      report: { error: 'server_error', claudePid: 4242, cliSessionId: 'cli-sid-1', transcriptPath: '/tmp/rotated-transcript.jsonl' },
+    });
+    expect(scheduled).toHaveLength(1);
+    scheduled[0]!();
+
+    expect(emitted.find(e => e.turnId === 'om_m2')).toBeUndefined();
+    expect(emitted[0]).toMatchObject({ turnId: 'om_m1', status: 'failed', absorbedTurnIds: ['om_m4'] });
+    expect(emitted.find(e => e.turnId === 'om_m3')).toMatchObject({
+      status: 'completed', outputDisposition: 'explicit_final_delivered', absorbedCoverage: 'settled',
+    });
+    expect(emitted.find(e => e.turnId === 'om_m4')).toMatchObject({
+      status: 'failed', errorCode: 'provider_server_error', absorbedCoverage: 'host_execution',
+    });
+    expect(emitted.find(e => e.turnId === 'om_m5')).toMatchObject({
+      status: 'completed', outputDisposition: 'explicit_final_delivered',
+      absorbedCoverage: 'settled', absorbedIntoTurnId: 'om_m1', supersededFinalDelivered: true,
+    });
+    expect(emitted.find(e => e.turnId === 'om_m6')).toBeUndefined();
+
+    const drained = queue.drainEmittable({ terminalBoundary: true });
+    expect(drained.find(turn => turn.turnId === 'om_m3')?.terminalOutcome?.status).toBe('completed');
+    expect(drained.find(turn => turn.turnId === 'om_m4')?.terminalOutcome?.status).toBe('failed');
+    expect(drained.find(turn => turn.turnId === 'om_m5')?.terminalOutcome?.status).toBe('completed');
+    expect(drained.find(turn => turn.turnId === 'om_m6')?.terminalOutcome?.status).toBe('completed');
+  });
 });
 
 describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlement', () => {
@@ -719,6 +1045,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
     legacyMode?: boolean;
     withRecovery?: boolean;
     recoveryEnabled?: boolean;
+    answerRequired?: boolean;
   } = {}) {
     if (opts.legacyMode) {
       vi.mocked(getBot).mockReturnValue({
@@ -836,7 +1163,9 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
       unboundInputCommitLogLevel: () => 'debug',
       frozenReplyContextForTurn: () => undefined,
       sessionStore: { updateSession: vi.fn() },
-      journal: undefined,
+      journal: opts.answerRequired
+        ? { sink: () => ({ kind: 'im', answerRequired: true }) }
+        : undefined,
       settleAcceptedInputTurn: vi.fn(),
       closeStartingCardHealth: vi.fn(),
       settleTurnTerminalHealth: vi.fn(),
@@ -1015,12 +1344,94 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
     });
   }
 
+  it('settles own ledger finals through the external-final display protocol without blank completed cards', async () => {
+    const ds = makeSession({ currentTurnId: 'om_m2' });
+    const store = new TurnReplyCardStore(dir);
+    const ledger = new TurnSendLedger(dir);
+    const h = buildDaemonHarness(ds, { answerRequired: true });
+    for (const turnId of ['om_m2', 'om_m3']) {
+      replyCardModeFor(ds, turnId);
+      await ledger.execute(
+        { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId },
+        'final', `final ${turnId}`, async () => `om_final_${turnId}`,
+      );
+    }
+    await updateTurnReplyCard(ds, 'om_m3', { kind: 'start' }, async () => 'om_card_m3_existing');
+    patchedByMessageId.length = 0;
+    h.postedByTurn.length = 0;
+
+    for (const turnId of ['om_m2', 'om_m3']) {
+      await h.handle({
+        type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+        status: 'completed', outputDisposition: 'explicit_final_delivered',
+        absorbedIntoTurnId: 'om_m1', absorbedCoverage: 'settled', supersededFinalDelivered: true,
+      });
+    }
+    await settle();
+
+    expect(h.postedByTurn).toEqual([]);
+    expect(store.read(replyCardKey(ds, 'om_m2'))).toMatchObject({
+      phase: 'completed', displayRetired: true,
+    });
+    expect(store.read(replyCardKey(ds, 'om_m2'))?.messageId).toBeUndefined();
+    expect(store.read(replyCardKey(ds, 'om_m3'))).toMatchObject({
+      phase: 'completed', externalFinal: true, messageId: 'om_card_m3_existing',
+    });
+    expect(patchedByMessageId.some(p => p.messageId === 'om_card_m3_existing')).toBe(true);
+  });
+
+  it('does not persist unreadable member cards as folded provenance and keeps independent recovery', async () => {
+    const ds = makeSession({ currentTurnId: 'om_m1' });
+    const store = new TurnReplyCardStore(dir);
+    const h = buildDaemonHarness(ds, { withRecovery: true, recoveryEnabled: false });
+    try {
+      beginOrdinaryTurnRecovery(ds.session as any, 'om_m1', { input: { cliInput: 'M1' } });
+      replyCardModeFor(ds, 'om_m1');
+      await handleCommit(h.handle, 'om_m1');
+      await settle();
+      for (const turnId of ['om_m2', 'om_m3']) {
+        beginOrdinaryTurnRecovery(ds.session as any, turnId, { input: { cliInput: turnId } });
+        replyCardModeFor(ds, turnId);
+      }
+      const m2Key = replyCardKey(ds, 'om_m2');
+      writeFileSync(join(dir, 'turn-reply-cards', `${store.id(m2Key)}.json`), '{broken');
+
+      await h.handle({
+        type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_m1',
+        status: 'failed', errorCode: 'provider_server_error', retryable: true,
+        absorbedTurnIds: ['om_m2', 'om_m3'],
+      });
+      expect((ds.session as any).ordinaryTurnRecovery).toMatchObject({
+        logicalTurnId: 'om_m1', queuedLogicalTurnIds: ['om_m2', 'om_m3'],
+        foldedAbsorbedTurnHosts: { om_m3: 'om_m1' },
+      });
+
+      for (const turnId of ['om_m2', 'om_m3']) {
+        await h.handle({
+          type: 'turn_terminal', sessionId: ds.session.sessionId, turnId,
+          status: 'failed', errorCode: 'provider_server_error', retryable: true,
+          absorbedIntoTurnId: 'om_m1', absorbedCoverage: 'host_execution',
+        });
+      }
+      await settle();
+      expect(h.recoveryWarnings).toHaveLength(2);
+      expect(h.recoveryWarnings.find(w => w.logicalTurnId === 'om_m1')).toMatchObject({ unprocessedQueuedCount: 2 });
+      expect(h.recoveryWarnings.find(w => w.logicalTurnId === 'om_m2')).toMatchObject({
+        lastErrorCode: 'recovery_queued_unrecovered',
+        retryInputs: { om_m2: { cliInput: 'om_m2' } },
+      });
+      expect(h.recoveryWarnings.some(w => w.logicalTurnId === 'om_m3')).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('updates an already-posted independent card for a queued turn in place to failed (no zombie working / no false green) and does not double-count it on host M1', async () => {
     const ds = makeSession({ currentTurnId: 'om_m1' });
     const store = new TurnReplyCardStore(dir);
     const h = buildDaemonHarness(ds, { withRecovery: true, recoveryEnabled: false });
     try {
-      beginOrdinaryTurnRecovery(ds.session as any, 'om_m1');
+      beginOrdinaryTurnRecovery(ds.session as any, 'om_m1', { input: { cliInput: 'M1' } });
       replyCardModeFor(ds, 'om_m1');
       await handleCommit(h.handle, 'om_m1');
       await settle();
@@ -1028,7 +1439,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
 
       // M2 somehow already created its own visible card (working); M3 & M4 have no card.
       for (const qid of ['om_m2', 'om_m3', 'om_m4']) {
-        beginOrdinaryTurnRecovery(ds.session as any, qid);
+        beginOrdinaryTurnRecovery(ds.session as any, qid, { input: { cliInput: qid } });
         replyCardModeFor(ds, qid);
       }
       await updateTurnReplyCard(ds, 'om_m2', { kind: 'start' }, async () => 'om_card_m2_existing');
@@ -1037,7 +1448,27 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
       h.postedByTurn.length = 0;
       patchedByMessageId.length = 0;
 
-      // Host M1 fails with [M2, M3, M4] absorbed.
+      // The independently visible M2 terminates BEFORE the host. It must keep
+      // its own recovery notice without adopting or clobbering M1's live slot.
+      await h.handle({
+        type: 'turn_terminal',
+        sessionId: ds.session.sessionId,
+        turnId: 'om_m2',
+        status: 'failed',
+        errorCode: 'provider_server_error',
+        retryable: true,
+        absorbedIntoTurnId: 'om_m1',
+        absorbedCoverage: 'host_execution',
+      });
+      expect((ds.session as any).ordinaryTurnRecovery).toMatchObject({
+        logicalTurnId: 'om_m1', currentTurnId: 'om_m1', status: 'running',
+        queuedLogicalTurnIds: ['om_m3', 'om_m4'],
+      });
+      expect(h.recoveryWarnings).toHaveLength(1);
+      expect(h.recoveryWarnings[0]).toMatchObject({ logicalTurnId: 'om_m2' });
+
+      // Host M1 then fails with all three absorbed members. Its durable folded
+      // provenance excludes independently visible M2 and retains only M3/M4.
       await h.handle({
         type: 'turn_terminal',
         sessionId: ds.session.sessionId,
@@ -1047,7 +1478,12 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
         retryable: true,
         absorbedTurnIds: ['om_m2', 'om_m3', 'om_m4'],
       });
-      for (const qid of ['om_m2', 'om_m3', 'om_m4']) {
+      expect((ds.session as any).ordinaryTurnRecovery).toMatchObject({
+        logicalTurnId: 'om_m1',
+        queuedLogicalTurnIds: ['om_m3', 'om_m4'],
+        foldedAbsorbedTurnHosts: { om_m3: 'om_m1', om_m4: 'om_m1' },
+      });
+      for (const qid of ['om_m3', 'om_m4']) {
         await h.handle({
           type: 'turn_terminal',
           sessionId: ds.session.sessionId,
@@ -1085,8 +1521,13 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
         expect(store.read(replyCardKey(ds, qid))).toMatchObject({ phase: 'failed', displayRetired: true });
         expect(store.read(replyCardKey(ds, qid))?.messageId).toBeUndefined();
       }
-      expect(h.recoveryWarnings).toHaveLength(1);
-      expect(h.recoveryWarnings[0]).toMatchObject({ logicalTurnId: 'om_m1', unprocessedQueuedCount: 2 });
+      expect(h.recoveryWarnings).toHaveLength(2);
+      expect(h.recoveryWarnings.find(w => w.logicalTurnId === 'om_m1')).toMatchObject({ unprocessedQueuedCount: 2 });
+      expect(h.recoveryWarnings.find(w => w.logicalTurnId === 'om_m2')).toMatchObject({
+        lastErrorCode: 'recovery_queued_unrecovered',
+        retryInputs: { om_m2: { cliInput: 'om_m2' } },
+      });
+      expect(h.recoveryWarnings.some(w => w.logicalTurnId === 'om_m3' || w.logicalTurnId === 'om_m4')).toBe(false);
     } finally {
       h.cleanup();
     }

@@ -75,6 +75,10 @@ export interface AbsorbedTurnCoverageInput {
   hostIsLocal?: boolean;
   /** This absorbed turn delivered its own explicit final or final_output. */
   hasOwnFinal: boolean;
+  /** Durable per-turn ledger proof that the member's own final was delivered.
+   * Unlike a transient marker, this permits a completed terminal and the
+   * external-final display protocol after a later host failure. */
+  ownFinalDelivered?: boolean;
   /** Host turn delivered (or has ledger evidence of) an explicit `botmux send --response-kind final`. */
   hostHasExplicitFinal: boolean;
   /** Host's explicit final durably settled this turn (#3880 settledAbsorbedTurnIds / legacy marker). */
@@ -107,15 +111,23 @@ export function resolveAbsorbedTurnCoverage(
   input: AbsorbedTurnCoverageInput,
 ): AbsorbedTurnCoverage | undefined {
   if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
-  if (input.hasOwnFinal) return undefined;
+  if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
   // Non-Lark / local / scheduled hosts have no unified Lark reply card and may
   // suppress output/failure terminals; never fold a real Lark turn into them.
   if (input.hostIsLocal === true || !input.hostTurnId.startsWith('om_')) return undefined;
   if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
   if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
-  if (!input.hostHasExplicitFinal || input.hostAndMemberFailed === true) return 'host_execution';
+  // Positive own-final delivery settles the member, not the host's remaining
+  // work. Keep all host/attempt/XPI guards above: this is not permission to
+  // merge an otherwise ineligible destination.
+  if (input.ownFinalDelivered === true) return 'settled';
+  if (!input.hostHasExplicitFinal) return 'host_execution';
+  // A durable host final that explicitly settled this member is stronger than
+  // a later host failure: the member's answer already went out. Failure folding
+  // only covers members that were NOT settled by that earlier final.
   if (input.settledByHostFinal) return 'settled';
+  if (input.hostAndMemberFailed === true) return 'host_execution';
   if (input.ledgerKind === 'unknown') return undefined;
   if (input.hostFinalSettlementIneligible) return undefined;
   if (input.hostFinalDeliveryKind !== undefined && input.hostFinalDeliveryKind !== 'current_session_send') {

@@ -31138,27 +31138,49 @@ function setupWorkerHandlers(
         let terminalCardSettlement: Promise<unknown> | undefined;
         let terminalReplyCardSend: Parameters<typeof settleTurnReplyCardTerminal>[2] | undefined;
         let hostUnshownAbsorbedCount: number | undefined;
-        if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+        const foldedAbsorbedMembersForRecovery = new Set<string>();
+        const terminalAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const terminalLegacyReplyCard = replyCardModeFor(ds, msg.turnId) === 'legacy';
+        let recoveryFoldedIntoHost = absorbedLinkEligible();
+        if ((msg.status === 'failed' || msg.status === 'ambiguous')
+          && (terminalAuxUiSuppressed || terminalLegacyReplyCard)) {
+          // No independent unified card can carry these members' failures; the
+          // host recovery notice remains their single aggregate owner.
+          for (const memberId of confirmedHostMembers) foldedAbsorbedMembersForRecovery.add(memberId);
+        }
+        if (!terminalAuxUiSuppressed && !terminalLegacyReplyCard) {
           if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
           terminalReplyCardSend = (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite });
           const replyCardSend = terminalReplyCardSend;
           const replyCardStore = new TurnReplyCardStore(config.session.dataDir);
           let ownReplyRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+          let ownReplyRecordReadFailed = false;
           try {
             ownReplyRecord = replyCardStore.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
-          } catch { /* unreadable record falls through to normal publisher */ }
+          } catch { ownReplyRecordReadFailed = true; /* normal publisher remains the display fallback */ }
           if ((msg.status === 'failed' || msg.status === 'ambiguous') && confirmedHostMembers.size > 0) {
             let unshownCount = 0;
             for (const memberId of confirmedHostMembers) {
               let memberRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
+              let memberRecordReadFailed = false;
               try {
                 memberRecord = replyCardStore.read(replyCardKey(ds, memberId));
-              } catch { /* unreadable record treated as unshown */ }
+              } catch { memberRecordReadFailed = true; }
+              if (memberRecordReadFailed) {
+                // Keep the user-facing count conservative, but an unreadable
+                // record is not proof that a future late terminal may be
+                // silently completed across owner promotion / restart.
+                unshownCount++;
+                continue;
+              }
               const memberAlreadyVisible = !!memberRecord?.messageId
                 || !!memberRecord?.pendingCreate
                 || !!memberRecord?.finalCard
                 || memberRecord?.externalFinal === true;
-              if (!memberAlreadyVisible) unshownCount++;
+              if (!memberAlreadyVisible) {
+                unshownCount++;
+                foldedAbsorbedMembersForRecovery.add(memberId);
+              }
             }
             hostUnshownAbsorbedCount = unshownCount;
           }
@@ -31181,6 +31203,10 @@ function setupWorkerHandlers(
             requiresReplyUnanswered: requiresReplyUnansweredNow,
             sameDestination: absorbedSameDestination(),
           });
+          // An unreadable own record cannot authorise silent recovery folding;
+          // retain the independent recovery path while the publisher reports
+          // the display failure through its normal recovery protocol.
+          recoveryFoldedIntoHost = !ownReplyRecordReadFailed && foldAbsorbedReplyCard;
           const supersededFinalAllowed = msg.supersededFinalDelivered === true
             && msg.status === 'completed'
             && !requiresReplyUnansweredNow
@@ -31334,11 +31360,16 @@ function setupWorkerHandlers(
           ? (hostUnshownAbsorbedCount ?? confirmedHostMembers.size)
           : 0;
         const recoveryAbsorbedHostId = absorbedLinkEligible() && absorbedHost ? absorbedHost.hostTurnId : undefined;
+        const recoveryAbsorbedIndependent = !!recoveryAbsorbedHostId && !recoveryFoldedIntoHost;
+        const foldedAbsorbedTurnIds = [...foldedAbsorbedMembersForRecovery];
         const ordinaryRecoveryTerminal = recoveryAbsorbedHostId || recoveryUnprocessedQueuedCount > 0
+          || foldedAbsorbedTurnIds.length > 0
           ? {
               ...msg,
               ...(recoveryAbsorbedHostId ? { absorbedIntoHostTurnId: recoveryAbsorbedHostId } : {}),
+              ...(recoveryAbsorbedIndependent ? { absorbedRecoveryIndependent: true } : {}),
               ...(recoveryUnprocessedQueuedCount > 0 ? { unprocessedQueuedCount: recoveryUnprocessedQueuedCount } : {}),
+              ...(foldedAbsorbedTurnIds.length > 0 ? { foldedAbsorbedTurnIds } : {}),
             }
           : msg;
         const recoveryOwnsTerminal = (!ordinaryHttpTerminal && msg.status !== 'completed'

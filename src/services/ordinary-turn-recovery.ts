@@ -203,6 +203,13 @@ export interface OrdinaryTurnRecoveryState {
    *  while the owner is still `running` means the owner's terminal was lost and
    *  the successor is adopted on the spot. Absent when empty. */
   queuedLogicalTurnIds?: string[];
+  /** Daemon-confirmed folded members of a failed host, keyed by queued logical
+   * turn and valued by that host. Unlike the terminal's transient absorption
+   * link, this survives host continuation and owner promotion: a late terminal
+   * for the promoted member still belongs to the old host, not a fresh recovery.
+   * Only members actually eligible for silent folding enter this map; visible or
+   * independently answered members keep their own recovery entitlement. */
+  foldedAbsorbedTurnHosts?: Record<string, string>;
   /** Logical turns (owner or queued successor) whose fire was a silent
    *  scheduled run. Frozen at admission from the daemon's runtime silent
    *  registry and persisted here, because that registry does not survive a
@@ -288,6 +295,39 @@ function withQueuedLogicalTurnIds(
   return queued.length > 0 ? { ...rest, queuedLogicalTurnIds: [...queued] } : rest;
 }
 
+/** Register only daemon-confirmed folded members that are still queued under
+ * this exact host. Registration rides the host terminal's existing durable
+ * transition, so a failed write cannot start a continuation with forgotten
+ * provenance. */
+function withFoldedAbsorbedTurnHosts(
+  state: OrdinaryTurnRecoveryState,
+  terminal: OrdinaryTurnRecoveryTerminal,
+): OrdinaryTurnRecoveryState {
+  if (state.status !== 'running'
+    || terminal.turnId !== state.currentTurnId || !terminal.foldedAbsorbedTurnIds?.length) return state;
+  const queued = new Set(state.queuedLogicalTurnIds ?? []);
+  const additions = terminal.foldedAbsorbedTurnIds.filter((id, index, all) =>
+    id && id !== terminal.turnId && queued.has(id) && all.indexOf(id) === index
+    && state.foldedAbsorbedTurnHosts?.[id] !== terminal.turnId);
+  if (additions.length === 0) return state;
+  return {
+    ...state,
+    foldedAbsorbedTurnHosts: {
+      ...(state.foldedAbsorbedTurnHosts ?? {}),
+      ...Object.fromEntries(additions.map(id => [id, terminal.turnId])),
+    },
+  };
+}
+
+function pruneFoldedAbsorbedTurnHosts(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
+  const { foldedAbsorbedTurnHosts, ...rest } = state;
+  if (!foldedAbsorbedTurnHosts) return rest;
+  if (state.status === 'completed' || state.status === 'cancelled') return rest;
+  const live = new Set([state.logicalTurnId, ...(state.queuedLogicalTurnIds ?? [])]);
+  const kept = Object.fromEntries(Object.entries(foldedAbsorbedTurnHosts).filter(([id]) => live.has(id)));
+  return Object.keys(kept).length > 0 ? { ...rest, foldedAbsorbedTurnHosts: kept } : rest;
+}
+
 export interface OrdinaryTurnRecoveryTerminal {
   turnId: string;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
@@ -303,6 +343,15 @@ export interface OrdinaryTurnRecoveryTerminal {
    *  pruning this turn must not raise a separate `recovery_queued_unrecovered`
    *  card or adopt/clobber the owner. */
   absorbedIntoHostTurnId?: string;
+  /** The member ran inside the host but deliberately keeps an independent
+   * visible/recovery path (for example an already-visible failed card). It must
+   * be pruned without adopting/clobbering the still-running host, while retaining
+   * its own queued failure notice and retry input. */
+  absorbedRecoveryIndependent?: boolean;
+  /** On a failed/ambiguous host terminal: queued members that the daemon proved
+   * are unshown and eligible for silent folding. Used to persist their host
+   * provenance across a continuation and subsequent owner promotion. */
+  foldedAbsorbedTurnIds?: string[];
   /** Number of unshown/folded absorbed follow-up turns that failed alongside
    *  this host turn. Carried onto the host's recovery notice when > 0. */
   unprocessedQueuedCount?: number;
@@ -573,6 +622,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     current: OrdinaryTurnRecoveryState,
     terminal: OrdinaryTurnRecoveryTerminal,
   ): OrdinaryTurnRecoveryState {
+    const withFoldedProvenance = withFoldedAbsorbedTurnHosts(current, terminal);
+    const foldedProvenanceAdded = withFoldedProvenance !== current;
+    current = withFoldedProvenance;
     if (terminal.turnId !== current.currentTurnId) {
       const queued = current.queuedLogicalTurnIds ?? [];
       if (!queued.includes(terminal.turnId)) return current;
@@ -581,17 +633,18 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // turn failed (or completed) with that owner rather than running on its
       // own. Prune it silently so it neither clobbers an awaiting host nor
       // spams a duplicate `recovery_queued_unrecovered` failure card.
-      const foldedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
+      const absorbedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
         && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
           || terminal.absorbedIntoHostTurnId === current.currentTurnId);
-      if (foldedIntoCurrentOwner) {
+      if (absorbedIntoCurrentOwner && !terminal.absorbedRecoveryIndependent) {
         return this.commit(remaining);
       }
-      // The owner's own recovery is in flight (backoff timer, dispatching, or
-      // an already-delivered continuation that is still running) or the owner
-      // already settled: the successor ran on its own and is simply forgotten
-      // here — the delivered continuation keeps the slot.
-      if (!ownerAwaitingOwnTerminal(current)) {
+      // An independently visible/answered absorbed member still proves this was
+      // not the host's lost terminal. Keep the host owner, but unlike a folded
+      // member preserve the member's own queued failure notice and retry input.
+      // The same warning path serves successors that finish while a host
+      // continuation/backoff already owns the slot.
+      if (absorbedIntoCurrentOwner || !ownerAwaitingOwnTerminal(current)) {
         // Raise the successor's own notice BEFORE pruning it (and its frozen
         // input) from the slot: the notice write lands first, so a crash in
         // between can only leave a harmless stale queue entry, never a lost
@@ -631,6 +684,15 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       return this.onTerminal(adopted, terminal);
     }
     if (current.status !== 'running') return current;
+    const foldedHost = current.foldedAbsorbedTurnHosts?.[terminal.turnId];
+    if ((terminal.status === 'failed' || terminal.status === 'ambiguous')
+      && foldedHost !== undefined && terminal.absorbedIntoHostTurnId === foldedHost) {
+      // The old host's continuation already completed and promoted this member.
+      // Its late host-propagated failure is still folded evidence, not a fresh
+      // execution failure: close only the recovery slot (or hand it to the next
+      // independent queued turn) instead of opening another continuation.
+      terminal = { ...terminal, status: 'completed' };
+    }
     if (terminal.status === 'completed') {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
       if (next === undefined) {
@@ -647,6 +709,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         status: 'running',
         ...(current.silentLogicalTurnIds ? { silentLogicalTurnIds: current.silentLogicalTurnIds } : {}),
         ...(current.retryInputs ? { retryInputs: current.retryInputs } : {}),
+        ...(current.foldedAbsorbedTurnHosts ? { foldedAbsorbedTurnHosts: current.foldedAbsorbedTurnHosts } : {}),
       }, rest));
     }
     if (this.deps.recoverableErrorCodes
@@ -654,7 +717,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         || !this.deps.recoverableErrorCodes.includes(terminal.errorCode ?? ''))) {
       return this.commit({ ...current, status: 'cancelled', nextAttemptAt: undefined });
     }
-    if (terminal.errorCode === 'provider_rate_limited') return current;
+    if (terminal.errorCode === 'provider_rate_limited') {
+      return foldedProvenanceAdded ? this.commit(current) : current;
+    }
     const unprocessedQueuedCount = typeof terminal.unprocessedQueuedCount === 'number'
       && Number.isInteger(terminal.unprocessedQueuedCount)
       && terminal.unprocessedQueuedCount > 0
@@ -1035,7 +1100,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
 
   private commit(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
     const prior = this.state;
-    const next = pruneRetryInputs(pruneSilentLogicalTurnIds({ ...state }));
+    const next = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
     this.state = next;
     try {
       this.deps.persist(next);
@@ -1047,7 +1112,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   private retain(state: OrdinaryTurnRecoveryState): void {
-    this.state = pruneRetryInputs(pruneSilentLogicalTurnIds({ ...state }));
+    this.state = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
     this.deps.retain?.(this.state);
   }
 
