@@ -40685,6 +40685,7 @@ async function spawnCliBody(
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
     env: perBotInjectEnv,
+    envUnset: cfg.envUnset,
     extraArgs: cliExtraArgs,
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
