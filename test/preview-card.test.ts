@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { addPreviewImages, buildPreviewCard, derivePreviewCardPostUuid, parsePreviewActions, parsePreviewCardArgs } from '../src/features/preview-card/card.js';
 import { notifySessionClose, runPreviewHook } from '../src/features/preview-card/lifecycle-hook.js';
-import { previewCardPath, readPreviewCard, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
+import { createPreviewCardUpsert, previewCardPath, readPreviewCard, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'preview-card-')); });
@@ -70,8 +70,9 @@ describe('preview card', () => {
   it('derives a replacement uuid that escapes the Feishu uuid dedupe window', async () => {
     const path = previewCardPath(dir, 'app', 'session', 'uuid-window');
     const firstUuid = derivePreviewCardPostUuid(path);
-    // Pure-function invariants: stable first post, distinct replacement, same
-    // dead id retries to the same uuid, different dead ids diverge.
+    // First-post uuid is byte-stable against the original on-disk identity
+    // (backward compatibility: existing stores keep their first-post uuid).
+    expect(firstUuid).toBe(basename(path).slice(0, 32));
     expect(derivePreviewCardPostUuid(path)).toBe(firstUuid);
     const replaceA = derivePreviewCardPostUuid(path, 'om_dead_a');
     expect(replaceA).not.toBe(firstUuid);
@@ -104,6 +105,77 @@ describe('preview card', () => {
     // invariant above (same dead id -> same uuid) combined with provider-side
     // uuid dedupe: a re-post that never reached the atomic store write returns
     // the already-created om_2 instead of opening a third card.
+  });
+
+  it('owns the uuid decision in the upsert factory so a post sees first vs replacement uuids', async () => {
+    const path = previewCardPath(dir, 'app', 'session', 'factory');
+    const postedUuids: string[] = [];
+    const post = vi.fn(async (uuid: string) => { postedUuids.push(uuid); return `om_${postedUuids.length}`; });
+    const callbacks = createPreviewCardUpsert(path, {
+      post,
+      patch: vi.fn(),
+      isTerminalPatchError: error => error instanceof Error,
+    });
+    // First post: undefined replaced id -> first-post uuid.
+    expect(await callbacks.create()).toBe('om_1');
+    // Replacement post: dead id threaded into a distinct derived uuid.
+    expect(await callbacks.create('om_1')).toBe('om_2');
+    expect(postedUuids[0]).toBe(basename(path).slice(0, 32));
+    expect(postedUuids[1]).toBe(derivePreviewCardPostUuid(path, 'om_1'));
+    expect(postedUuids[1]).not.toBe(postedUuids[0]);
+  });
+
+  it('drives the full withdrawn-recreate sequence through the factory without duplicate cards', async () => {
+    const path = previewCardPath(dir, 'app', 'session', 'full-sequence');
+    class Withdrawn extends Error { constructor(id: string) { super(`withdrawn ${id}`); this.name = 'MessageWithdrawnError'; } }
+    // Feishu server-side uuid dedupe: a repeated uuid returns the original id.
+    const byUuid = new Map<string, string>();
+    let seq = 0;
+    const seenUuids: string[] = [];
+    const post = vi.fn(async (uuid: string) => {
+      seenUuids.push(uuid);
+      let id = byUuid.get(uuid);
+      if (!id) { id = `om_${++seq}`; byUuid.set(uuid, id); }
+      return id;
+    });
+    let withdrawn = false;
+    const patch = vi.fn(async (id: string) => { if (withdrawn) throw new Withdrawn(id); });
+    const callbacks = createPreviewCardUpsert(path, {
+      post,
+      patch,
+      isTerminalPatchError: error => error instanceof Withdrawn,
+    });
+    const run = () => upsertPreviewCard(path, actions, callbacks.create, callbacks.patch, callbacks.options);
+
+    // First post allocates om_1 with uuid A.
+    expect(await run()).toBe('om_1');
+    const uuidA = seenUuids[0];
+    expect(uuidA).toBe(basename(path).slice(0, 32));
+
+    // Withdraw om_1 -> recreate om_2 with a distinct uuid B.
+    withdrawn = true;
+    expect(await run()).toBe('om_2');
+    const uuidB = seenUuids.at(-1)!;
+    expect(uuidB).not.toBe(uuidA);
+    expect(readPreviewCard(path)?.messageId).toBe('om_2');
+
+    // Crash after om_2 was created but before its store write landed: roll the
+    // store back to om_1. The same dead id derives the same uuid B, so provider
+    // dedupe hands back om_2 instead of opening a third card.
+    writeFileSync(path, JSON.stringify({ messageId: 'om_1', actions }), { mode: 0o600 });
+    expect(await run()).toBe('om_2');
+    expect(seq).toBe(2);
+    expect(readPreviewCard(path)?.messageId).toBe('om_2');
+
+    // Withdraw om_2 as well -> forks to uuid C and creates om_3.
+    expect(await run()).toBe('om_3');
+    const uuidC = seenUuids.at(-1)!;
+    expect(new Set([uuidA, uuidB, uuidC]).size).toBe(3);
+    expect(uuidC).not.toBe(uuidA);
+    expect(uuidC).not.toBe(uuidB);
+    expect(readPreviewCard(path)?.messageId).toBe('om_3');
+    // Exactly three real provider cards across the whole sequence.
+    expect(seq).toBe(3);
   });
 
   it('renders Markdown, ordered images in a panel and a declarative callback', () => {

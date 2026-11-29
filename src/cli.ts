@@ -51,8 +51,8 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { addPreviewImages, buildPreviewCard, derivePreviewCardPostUuid, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
-import { previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
+import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
+import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
@@ -16526,12 +16526,13 @@ async function cmdSend(
         providerUuid => {
           if (preview) {
             const path = previewCardPath(dataDir, appId, sid, preview.key);
-            return upsertPreviewCard(path, preview.actions,
-              replacedMessageId => dispatchPrimaryUnlocked(primaryContent, msgType, false,
-                derivePreviewCardPostUuid(path, replacedMessageId)),
-              id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }),
-              { isTerminalPatchError: error => error instanceof MessageWithdrawnError
-                  || error instanceof MessageUpdateExpiredError });
+            const callbacks = createPreviewCardUpsert(path, {
+              post: postUuid => dispatchPrimaryUnlocked(primaryContent, msgType, false, postUuid),
+              patch: id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }),
+              isTerminalPatchError: error => error instanceof MessageWithdrawnError
+                || error instanceof MessageUpdateExpiredError,
+            });
+            return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
           return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
         },
