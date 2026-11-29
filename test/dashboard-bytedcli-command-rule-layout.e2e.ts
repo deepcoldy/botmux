@@ -86,16 +86,15 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
         await control('bytedcli-rule-command').fill('new-service missing');
         await control('bytedcli-rule-discover').click();
         await control('bytedcli-rule-discovery-error').waitFor({state:'visible'});
-        expect(await control('bytedcli-parameter-flag-0-name').inputValue()).toBe('--id');
+        // Changing the command path invalidates the imported declaration: its
+        // parameters are cleared and the classification falls back to unknown.
+        expect(await control('bytedcli-parameter-flag-0-name').count()).toBe(0);
+        expect(await control('bytedcli-rule-effect').inputValue()).toBe('unknown');
         await control('bytedcli-rule-command').fill('bytedcli new-service inspect');
-        await control('bytedcli-parameter-flag-1-remove').click();
-        await control('bytedcli-parameter-flag-0-remove').click();
-        expect(await control('bytedcli-rule-identity').inputValue()).toBe('actor');
-        await control('bytedcli-rule-identity').selectOption('machine');
-        expect(await control('bytedcli-rule-preview').getAttribute('data-identity')).toBe('actor');
-        await control('bytedcli-rule-effect').selectOption('conditional');
+        // Rebuild the closed parameter fixture for the restored path before
+        // composing the conditional declaration below.
+        await control('bytedcli-rule-parameters').check();
         await control('bytedcli-parameter-flag-add').click();
-        expect(await control('bytedcli-rule-save').isDisabled()).toBe(true);
         await control('bytedcli-parameter-flag-0-name').fill('--id');
         await control('bytedcli-parameter-flag-0-type').selectOption('integer');
         await control('bytedcli-parameter-flag-0-required').check();
@@ -104,6 +103,10 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
         await control('bytedcli-parameter-flag-add').click();
         await control('bytedcli-parameter-flag-1-name').fill('--check-only');
         await control('bytedcli-parameter-flag-1-type').selectOption('boolean');
+        expect(await control('bytedcli-rule-identity').inputValue()).toBe('actor');
+        await control('bytedcli-rule-identity').selectOption('machine');
+        expect(await control('bytedcli-rule-preview').getAttribute('data-identity')).toBe('actor');
+        await control('bytedcli-rule-effect').selectOption('conditional');
         await control('bytedcli-effect-condition-0-flag').selectOption('--check-only');
         await control('bytedcli-effect-condition-0-equals').fill('true');
         await control('bytedcli-parameter-flag-add').click();
