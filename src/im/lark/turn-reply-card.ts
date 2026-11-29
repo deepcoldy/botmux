@@ -177,7 +177,7 @@ function processPreview(entries: ProcessEntry[], byteLimit: number, notice: stri
 }
 
 /** Reuse only the previous Ask footer, never its authorization or answer state. */
-function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string): Array<Record<string, any>> {
+function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string, singleAskRecord: boolean): Array<Record<string, any>> {
   try {
     const previous = JSON.parse(lastCard).body?.elements;
     if (!Array.isArray(previous)) return elements;
@@ -185,8 +185,13 @@ function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: 
       .map(element => [element.element_id, element]));
     return elements.map(element => {
       const id = element.element_id;
-      return typeof id === 'string' && id.startsWith('botmux_turn_control_ask_') && stored.has(id)
-        ? stored.get(id) : element;
+      if (typeof id !== 'string' || !id.startsWith('botmux_turn_control_ask_')) return element;
+      if (stored.has(id)) return stored.get(id);
+      // Pre-hash cards used only the numeric suffix. A single-Ask record proves
+      // there is no other question whose footer could be inherited here.
+      const legacyId = singleAskRecord
+        ? id.match(/^(botmux_turn_control_ask_)[0-9a-f]{16}_(\d+)$/)?.slice(1).join('') : undefined;
+      return legacyId && stored.has(legacyId) ? stored.get(legacyId) : element;
     });
   } catch {
     return elements;
@@ -392,7 +397,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const renderedAsk = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
       ASK_CARD_ELEMENT_LIMIT - 2 - countCardElements(card));
     const askElements = storedFooterFor.has(pendingAsks[0].ask.askId) && record.lastCard
-      ? restoreStoredAskFooter(renderedAsk, record.lastCard) : renderedAsk;
+      ? restoreStoredAskFooter(renderedAsk, record.lastCard, record.asks?.length === 1) : renderedAsk;
     card.body.elements.splice(card.body.elements[0]?.element_id === 'botmux_turn_status' ? 1 : 0, 0, ...askElements);
     const config = card.config as Record<string, any>;
     card.config = { ...config, style: { ...config.style, color: { ...config.style?.color, ...ASK_CARD_COLORS } } } as unknown as typeof card.config;
