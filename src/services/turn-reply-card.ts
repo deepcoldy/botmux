@@ -172,6 +172,8 @@ export interface TurnReplyCardTransport {
   render(record: TurnReplyCardRecord): string;
   /** Daemon recovery reads the current broker snapshot while holding the store write lock. */
   getLiveAsk?(askId: string): PendingAsk | undefined;
+  /** Exact display-only result from the durable receipt after handoff release. */
+  getDurableAskResult?(ask: PendingAsk, messageId?: string): AskResult | undefined;
   send(content: string, uuid: string): Promise<string>;
   patch(messageId: string, content: string): Promise<void>;
   beforeEffect(): void | Promise<void>;
@@ -358,6 +360,15 @@ export class TurnReplyCardStore {
             if (entry.result && !entry.runtimeInvalidated) continue;
             const live = io.getLiveAsk(entry.ask.askId);
             if (!live || !replyCardAskSnapshotMatches(record, entry.ask, live)) {
+              const result = entry.ask.larkAppId === record.larkAppId && entry.ask.sessionId === record.sessionId
+                && entry.ask.chatId === record.chatId ? io.getDurableAskResult?.(entry.ask, record.messageId) : undefined;
+              if (result) {
+                entry.ask = { ...entry.ask, settled: true, result };
+                entry.result = result;
+                delete entry.runtimeInvalidated;
+                reconciledAsk = true;
+                continue;
+              }
               orphanAskIds.push(entry.ask.askId);
               continue;
             }

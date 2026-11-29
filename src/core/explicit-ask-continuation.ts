@@ -8,6 +8,7 @@ import {
   nativeGatewayExecutionEndedResult,
   type AskResult,
   type CreateAskInput,
+  type PendingAsk,
 } from './ask-types.js';
 
 export interface ExplicitAskReceipt {
@@ -20,7 +21,7 @@ export interface ExplicitAskReceipt {
   /** Daemon-observed origin, never supplied as authority by the caller. */
   origin?: { turnId: string; dispatchAttempt?: number; workerGeneration?: number };
   retirement?: { operationId: string; reason: string; requestedAt: number };
-  card?: { askId: string; cardMessageId?: string; cardDeliveredAt?: number };
+  card?: { askId: string; nonce?: string; cardMessageId?: string; cardDeliveredAt?: number };
 }
 
 export interface ExplicitAskControl {
@@ -58,6 +59,49 @@ function sameExplicitInvocation(left: CreateAskInput, right: CreateAskInput): bo
   // and must then get its own receipt's result, not an identity conflict.
   if ((leftOrigin === undefined) !== (rightOrigin === undefined)) return false;
   return JSON.stringify(orderedJson(leftIdentity)) === JSON.stringify(orderedJson(rightIdentity));
+}
+
+function explicitReceiptKey(input: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>): string {
+  return createHash('sha256').update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
+}
+
+/** Display recovery only: a receipt owns the outcome after the broker handoff
+ * was released. It never grants answer authority or creates another Ask. */
+export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageId?: string): AskResult | undefined {
+  if (ask.originKind !== 'host_explicit' || ask.nativeGatewayOrigin || ask.deliveryTarget) return undefined;
+  let files: string[];
+  try { files = readdirSync(dir); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  let readError: unknown;
+  for (const file of files) {
+    if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+    let receipt: ExplicitAskReceipt;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid explicit Ask receipt');
+      receipt = parsed as ExplicitAskReceipt;
+    }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
+      continue;
+    }
+    if (receipt.version !== 1 || !receipt.result || receipt.card?.askId !== ask.askId || !receipt.input
+      || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
+      || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
+      || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
+      || receipt.input.chatId !== ask.chatId || receipt.input.rootMessageId !== ask.rootMessageId
+      || JSON.stringify(orderedJson(receipt.input.questions)) !== JSON.stringify(orderedJson(ask.questions))) continue;
+    // New receipts bind the nonce. Older receipts must prove the same delivered
+    // message as well as the globally unique askId and frozen invocation route.
+    if (receipt.card.nonce !== undefined ? receipt.card.nonce !== ask.nonce
+      : !messageId || receipt.card.cardMessageId !== messageId) continue;
+    if (messageId && receipt.card.cardMessageId && receipt.card.cardMessageId !== messageId) continue;
+    return receipt.result;
+  }
+  // Unrelated corrupt files must not hide an intact exact match. If no match
+  // was found, keep recovery retryable rather than inventing an orphan result.
+  if (readError) throw readError;
+  return undefined;
 }
 
 /** A receipt of a native gateway ask (native gateway core). That ask lived only as
@@ -110,6 +154,7 @@ export function createExplicitAskContinuation(deps: {
   hydrateCardRoot?: (input: CreateAskInput, cardRootMessageId: string) => void;
   snapshot?: (input: CreateAskInput) => {
     askId: string;
+    nonce?: string;
     cardMessageId?: string;
     cardDeliveredAt?: number;
     result?: AskResult;
@@ -127,11 +172,10 @@ export function createExplicitAskContinuation(deps: {
    * identity; freeze it into the receipt before that handoff is released. */
   const withCard = (receipt: ExplicitAskReceipt): ExplicitAskReceipt => {
     const snapshot = deps.snapshot?.(receipt.input);
-    return snapshot ? { ...receipt, card: { askId: snapshot.askId, cardMessageId: snapshot.cardMessageId,
+    return snapshot ? { ...receipt, card: { askId: snapshot.askId, nonce: snapshot.nonce, cardMessageId: snapshot.cardMessageId,
       cardDeliveredAt: snapshot.cardDeliveredAt } } : receipt;
   };
-  const keyFor = (input: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>) => createHash('sha256')
-    .update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
+  const keyFor = explicitReceiptKey;
   const pathFor = (key: string) => join(deps.dir, `${key}.json`);
   const read = (key: string): ExplicitAskReceipt | undefined => {
     let receipt: ExplicitAskReceipt | undefined;
