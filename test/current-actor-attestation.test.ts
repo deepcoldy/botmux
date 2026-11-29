@@ -913,10 +913,72 @@ describe('daemon current actor attestation', () => {
     expect(run('child-gone')).toBeUndefined();
     // A partial supplemental scan is not proof that no adopted descendants exist.
     expect(run('children-eacces')).toBeUndefined();
-    // The group leader's children file is the sole supplemental source. Both exit
-    // errnos remain fail-closed while the node itself is still alive and readable.
+    // Every enumerated TID's children file is required coverage. Both exit
+    // errnos remain fail-closed while the process stays alive and unreadable.
     expect(run('children-esrch')).toBeUndefined();
     expect(run('children-enoent')).toBeUndefined();
+  });
+
+  it('collects supplemental children reported by a non-leader thread', () => {
+    const errnoError = (code: string) => Object.assign(new Error(code), { code });
+    __setProcfsLineageReaderForTest({
+      readdirSync: (path) => {
+        if (path === '/fake-proc') return ['100', '200'];
+        if (path === '/fake-proc/100/task') return ['100', '101'];
+        if (path === '/fake-proc/300/task') return ['300'];
+        throw errnoError('ENOENT');
+      },
+      readFileSync: (path) => {
+        if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+        if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
+        if (path === '/fake-proc/300/stat') return procStat(300, 100, '3000');
+        if (path === '/fake-proc/100/task/100/children') return '';
+        if (path === '/fake-proc/100/task/101/children') return '300\n';
+        if (path === '/fake-proc/300/task/300/children') return '';
+        throw errnoError('ENOENT');
+      },
+    });
+
+    expect(snapshotProcessIdentities(100, '/fake-proc')).toEqual(['100:1000', '300:3000']);
+  });
+
+  it('rejects root and descendant birth-identity changes during orphan reparent rereads', () => {
+    const errnoError = (code: string) => Object.assign(new Error(code), { code });
+    const run = (target: 'root' | 'descendant', changed: boolean) => {
+      let targetReads = 0;
+      __setProcfsLineageReaderForTest({
+        readdirSync: (path) => {
+          if (path === '/fake-proc') {
+            targetReads = 0;
+            return target === 'root' ? ['100', '900'] : ['100', '300', '900'];
+          }
+          return [];
+        },
+        readFileSync: (path) => {
+          if (path === '/fake-proc/100/stat') {
+            if (target === 'root') {
+              targetReads++;
+              if (targetReads === 1) return procStat(100, 900, '1000');
+              return procStat(100, 1, changed ? '9999' : '1000');
+            }
+            return procStat(100, 1, '1000');
+          }
+          if (path === '/fake-proc/300/stat') {
+            targetReads++;
+            if (targetReads === 1) return procStat(300, 900, '3000');
+            return procStat(300, 100, changed ? '9999' : '3000');
+          }
+          if (path === '/fake-proc/900/stat') throw errnoError('ENOENT');
+          throw errnoError('ENOENT');
+        },
+      });
+      return snapshotProcessIdentities(100, '/fake-proc');
+    };
+
+    expect(run('root', false)).toEqual(['100:1000']);
+    expect(run('descendant', false)).toEqual(['100:1000', '300:3000']);
+    expect(run('root', true)).toBeUndefined();
+    expect(run('descendant', true)).toBeUndefined();
   });
 
   it.skipIf(process.platform !== 'linux')(

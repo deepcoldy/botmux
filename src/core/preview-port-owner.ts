@@ -267,34 +267,36 @@ type ProcfsTaskChildrenReadResult =
   | { status: 'error' };
 
 function readLinuxTaskChildren(procRoot: string, pid: number): ProcfsTaskChildrenReadResult {
-  let raw: string;
+  let tids: string[];
   try {
-    // Linux attaches task_struct->children to the thread-group leader. Reading
-    // every sibling TID only adds empty files and exit-race noise.
-    raw = readProcfsText(join(procRoot, String(pid), 'task', String(pid), 'children'));
+    tids = readProcfsDir(join(procRoot, String(pid), 'task'));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT' || code === 'ESRCH') {
-      if (procRoot !== DEFAULT_PROC_ROOT) {
-        // Synthetic fixtures often omit task/ altogether. Preserve that explicit
-        // fixture fallback without treating a real procfs coverage gap as complete.
-        let tids: string[];
-        try {
-          tids = readProcfsDir(join(procRoot, String(pid), 'task'));
-        } catch (dirError) {
-          const dirCode = (dirError as NodeJS.ErrnoException | null)?.code;
-          if (dirCode === 'ENOENT' || dirCode === 'ESRCH') return { status: 'unsupported' };
-          return { status: 'error' };
-        }
-        if (!tids.some(tid => /^\d+$/.test(tid))) return { status: 'unsupported' };
-      }
-      return { status: 'gone' };
+      // Synthetic fixtures may omit task/ entirely. On real procfs this node
+      // needs a stat recheck to distinguish normal exit from a transient gap.
+      return { status: procRoot === DEFAULT_PROC_ROOT ? 'gone' : 'unsupported' };
     }
     return { status: 'error' };
   }
+  const numericTids = tids.filter(tid => /^\d+$/.test(tid));
+  if (numericTids.length === 0) {
+    return { status: procRoot === DEFAULT_PROC_ROOT ? 'gone' : 'unsupported' };
+  }
   const out: number[] = [];
-  const trimmed = raw.trim();
-  if (trimmed) {
+  // Children are attached to the task that actually forked them, which may be a
+  // non-leader pthread. Every enumerated TID therefore contributes to coverage.
+  for (const tid of numericTids) {
+    let raw: string;
+    try {
+      raw = readProcfsText(join(procRoot, String(pid), 'task', tid, 'children'));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ESRCH') return { status: 'gone' };
+      return { status: 'error' };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
     for (const token of trimmed.split(/\s+/)) {
       if (!/^\d+$/.test(token)) continue;
       const childPid = Number(token);
@@ -369,6 +371,8 @@ function collectProcfsSessionLineage(
             continue;
           }
           const newPpid = read.stat.ppid;
+          const previousStart = startTimes.get(orphan);
+          if (previousStart && read.stat.startTime !== previousStart) return false;
           if (newPpid > 1 && !startTimes.has(newPpid) && !gonePids.has(newPpid)) return false;
           startTimes.set(orphan, read.stat.startTime);
           addChild(children, newPpid, orphan);
@@ -406,15 +410,17 @@ function collectProcfsSessionLineage(
   };
   const lineage = buildLineage(strict);
 
-  // Close the subreaper fork-then-exit window using only the thread-group
-  // leader's children file. If a known lineage node itself disappears, repair
-  // its recorded children through the bounded reparent pass and restart rescue
-  // over the rebuilt lineage instead of invalidating the whole host scan.
+  // Close the subreaper fork-then-exit window using every enumerated TID's
+  // children file: a non-leader pthread owns the children it forked. If a known
+  // lineage node itself disappears, repair its recorded children through the
+  // bounded reparent pass and restart rescue over the rebuilt lineage instead
+  // of invalidating the whole host scan.
   if (strict && gonePids.size > 0) {
     let discovered = 0;
     let stable = false;
     for (let rescueRound = 0; rescueRound < MAX_REPARENT_ROUNDS; rescueRound++) {
       const checkQueue = [...lineage];
+      const transientRetries = new Map<number, number>();
       let restart = false;
       while (checkQueue.length > 0) {
         const pid = checkQueue.pop()!;
@@ -428,9 +434,16 @@ function collectProcfsSessionLineage(
           if (nodeRead.status === 'ok') {
             const originalStart = startTimes.get(pid);
             if (!originalStart || nodeRead.stat.startTime !== originalStart) return undefined;
-            // Same-birth live process with an unreadable leader children file:
-            // this may be missing kernel support, not proof of completeness.
-            if (nodeRead.stat.state !== 'Z' && nodeRead.stat.state !== 'X') return undefined;
+            // A same-birth live process may have lost a sibling TID between
+            // readdir and children read. Re-enumerate this node with a hard cap;
+            // persistent gaps (including missing kernel support) still fail.
+            if (nodeRead.stat.state !== 'Z' && nodeRead.stat.state !== 'X') {
+              const attempts = (transientRetries.get(pid) ?? 0) + 1;
+              if (attempts >= MAX_REPARENT_ROUNDS) return undefined;
+              transientRetries.set(pid, attempts);
+              checkQueue.push(pid);
+              continue;
+            }
           }
           if (seedSet.has(pid)) return undefined;
           startTimes.delete(pid);
