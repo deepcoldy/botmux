@@ -9,7 +9,7 @@ import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_ERROR_CODES, 
   type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity } from '../cli/bytedcli-exec-protocol.js';
 import { parseBytedcliOperation, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
-import {collectBytedcliFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
+import {bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
 import type { DaemonSession } from './types.js';
 import type { BytedcliAuthorityResult, BytedcliAuthorityRequestContext } from './bytedcli-broker-authority.js';
@@ -162,7 +162,7 @@ export class BytedcliBroker {
       if(!result.ok)return answer(res,403,failed(result.errorCode));
       if (/^unknown\.[a-f0-9]{64}$/.test(operation.id)) {
         const allCustom = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]];
-        const matches = allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,collectBytedcliFlagArity(allCustom)));
+        const matches = allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
         if (matches.length) commandDeclarations = Object.freeze(matches);
         operation=applyBytedcliOperationDeclarations(operation,matches);
         operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);

@@ -37,9 +37,12 @@ export function bytedcliParameterAccepts(spec: BytedcliCommandParameter, value: 
   if (spec.type === 'boolean') return value === 'true' || value === 'false';
   if (spec.type === 'string') return true;
   if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) return false;
-  const number = Number(value);
-  return Number.isFinite(number) && (spec.type !== 'integer' || /^-?(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(number))
-    && (spec.min === undefined || number >= spec.min) && (spec.max === undefined || number <= spec.max);
+  if (spec.type === 'integer' && (!/^-?(?:0|[1-9]\d*)$/.test(value) || !Number.isSafeInteger(Number(value)))) return false;
+  // Range checks use exact decimal ordering, not Number() comparisons: doubles
+  // would accept a value just past a 2^53 max or a high-precision min/max.
+  if (spec.min !== undefined && compareBytedcliDecimal(value, String(spec.min)) < 0) return false;
+  if (spec.max !== undefined && compareBytedcliDecimal(value, String(spec.max)) > 0) return false;
+  return true;
 }
 function parameter(raw: unknown, flag: boolean): BytedcliCommandParameter {
   const row = record(raw, ['name', 'type', 'required', 'choices', 'min', 'max']);
@@ -102,21 +105,14 @@ export function parseBytedcliCommandDeclaration(raw: unknown): BytedcliCustomCom
   return Object.freeze({path, rule:row.rule as BytedcliCustomCommandRule['rule'],
     ...(parameters ? {parameters} : {}), ...(effect !== undefined ? {effect} : {})});
 }
-/** Flag arity declared by a closed schema, shared with the path tokenizer so
- * matching and argument parsing resolve interleaved options identically. */
-function flagArity(command: BytedcliCustomCommandRule): BytedcliFlagArity {
+/** Flag arity declared by ONE command's closed schema, shared with the path
+ * tokenizer so matching and argument parsing resolve interleaved options
+ * identically. Arity is deliberately per-command: a flag's value/switch nature
+ * belongs to the command that declares it, so an unrelated command's value
+ * flag must never change how this command's switch is tokenized. */
+export function bytedcliCommandFlagArity(command: BytedcliCustomCommandRule): BytedcliFlagArity {
   const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
   for (const spec of command.parameters?.flags ?? []) {
-    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
-  }
-  return { valueFlags, switchFlags };
-}
-/** Pooled arity across every command a caller may match against, so downstream
- * filters (broker/executor) resolve interleaved options with the same flag
- * knowledge the authority used instead of re-guessing with an empty schema. */
-export function collectBytedcliFlagArity(commands: readonly BytedcliCustomCommandRule[]): BytedcliFlagArity {
-  const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
-  for (const command of commands) for (const spec of command.parameters?.flags ?? []) {
     (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
   }
   return { valueFlags, switchFlags };
@@ -172,6 +168,35 @@ function canonicalDecimal(literal: string): string {
   const body = fracPart ? `${intPart}.${fracPart}` : intPart;
   return intPart === '0' && !fracPart ? '0' : negative ? `-${body}` : body;
 }
+const decimalToken = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+/** Parse a decimal literal (plain, or the scientific form a JS number bound may
+ * stringify to) into a signed coefficient plus a base-10 exponent. */
+function parseDecimal(literal: string): { negative: boolean; coeff: bigint; exp: number } {
+  const match = decimalToken.exec(literal);
+  if (!match) throw new Error('invalid_decimal_literal');
+  const negative = match[1] === '-';
+  const frac = match[3] ?? '';
+  const exponent = match[4] === undefined ? 0 : Number(match[4]);
+  let coeff = BigInt(`${match[2]}${frac}`);
+  let exp = exponent - frac.length;
+  while (exp < 0 && coeff % 10n === 0n) { coeff /= 10n; exp += 1; }
+  return { negative: coeff === 0n ? false : negative, coeff, exp };
+}
+/** Exact decimal ordering without IEEE-754 folding: -1 if a<b, 0 if equal, 1 if
+ * a>b. Works for arbitrary magnitude/precision; a bound number is passed via
+ * String(bound), whose shortest round-trip text is the policy author's intent. */
+export function compareBytedcliDecimal(a: string, b: string): -1 | 0 | 1 {
+  const x = parseDecimal(a), y = parseDecimal(b);
+  if (x.negative !== y.negative) return x.negative ? -1 : 1;
+  let { coeff: cx, exp: ex } = x, { coeff: cy, exp: ey } = y;
+  // Align both to the smaller (more negative) exponent by scaling the term
+  // whose exponent is larger, never the other way around.
+  if (ex > ey) cx *= 10n ** BigInt(ex - ey);
+  else if (ey > ex) cy *= 10n ** BigInt(ey - ex);
+  if (cx === cy) return 0;
+  const cmp = cx < cy ? -1 : 1;
+  return x.negative ? (cmp * -1) as -1 | 1 : cmp;
+}
 /** Numeric condition match without any double-precision folding. Both operands
  * are already-validated decimal literals, so canonical string equality is exact
  * for arbitrary magnitude and precision. */
@@ -185,7 +210,7 @@ export function evaluateBytedcliCommandDeclarations(argv: readonly string[], com
   const effects: ('read'|'write'|'unknown')[] = [];
   const arities=new Map<string,string>();
   for (const command of commands) {
-    const arity = flagArity(command);
+    const arity = bytedcliCommandFlagArity(command);
     const classification = bytedcliClassifyCommandPath(command.path, argv, arity);
     if (classification === 'none') continue;
     // A closed-schema command that still cannot resolve a token is an illegal
@@ -216,7 +241,7 @@ export function evaluateBytedcliCommandDeclarations(argv: readonly string[], com
 export function normalizeBytedcliDeclaredBooleanFlags(argv: readonly string[], commands: readonly BytedcliCustomCommandRule[]): string[] {
   const switches=new Set();
   for (const c of commands) {
-    const classification = bytedcliClassifyCommandPath(c.path, argv, flagArity(c));
+    const classification = bytedcliClassifyCommandPath(c.path, argv, bytedcliCommandFlagArity(c));
     if (classification === 'ambiguous') invalid();
     if (classification !== 'match') continue;
     for (const p of c.parameters?.flags ?? []) if (p.type === 'boolean') switches.add(p.name);

@@ -97,6 +97,33 @@ describe('custom business command policy', () => {
       expect(resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toMatchObject({ enabled: true });
     }
   });
+  it('keeps flag arity scoped to each command so an unrelated value flag cannot lift a deny', () => {
+    // A (deny) declares --execute as a boolean switch; unrelated B declares the
+    // same flag name as a string value. Pooling arity would let B consume
+    // "inspect" as A's flag value and silently no-match A's deny.
+    const denySwitch = parseBytedcliCommandDeclaration({ path: ['new-service','inspect'], rule: 'deny',
+      parameters: { flags: [{ name: '--execute', type: 'boolean' }], positionals: [] } });
+    const otherValue = parseBytedcliCommandDeclaration({ path: ['other-service','inspect'], rule: 'machine',
+      parameters: { flags: [{ name: '--execute', type: 'string' }], positionals: [] } });
+    const argv = ['new-service', '--execute', 'inspect'];
+    const alone = parseBytedcliOperationPolicy(raw([denySwitch]));
+    const polluted = parseBytedcliOperationPolicy(raw([denySwitch, otherValue]));
+    for (const policy of [alone, polluted]) {
+      const op = parseBytedcliOperation(argv, undefined, policy.customCommands);
+      // Deny must hold identically whether or not the unrelated command exists.
+      expect(resolveBytedcliOperationRule(op.id, undefined, policy, op.argv)).toMatchObject({ enabled: false });
+    }
+    // And the unrelated command still resolves when its full path is present
+    // with the value supplied in self-contained equals form.
+    const otherArgv = ['other-service', 'inspect', '--execute=on'];
+    const otherOp = parseBytedcliOperation(otherArgv, undefined, polluted.customCommands);
+    expect(resolveBytedcliOperationRule(otherOp.id, undefined, polluted, otherOp.argv)).toMatchObject({ enabled: true, identity: 'machine' });
+    // A spaced value flag that eats its last path word leaves B unmatchable and
+    // falls back to the actor default rather than mis-granting machine.
+    const eatenArgv = ['other-service', '--execute', 'inspect'];
+    const eatenOp = parseBytedcliOperation(eatenArgv, undefined, polluted.customCommands);
+    expect(resolveBytedcliOperationRule(eatenOp.id, undefined, polluted, eatenOp.argv)).toMatchObject({ enabled: true, identity: 'actor' });
+  });
   it('refuses new definitions on historical catalogs and keeps built-in policies independent', () => {
     expect(() => parseBytedcliOperationPolicy({...raw([command('machine')]), catalogVersion: '2026-11-27.1'})).toThrow();
     const policy = parseBytedcliOperationPolicy(raw([command('deny')], {'codebase.mr.list': 'machine'}));

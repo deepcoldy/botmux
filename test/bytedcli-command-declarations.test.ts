@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { bytedcliParameterAccepts, compareBytedcliDecimal } from '../src/core/bytedcli-command-declaration.js';
 
 export const declaration = {
   path: ['new-service', 'apply'], rule: 'machine',
@@ -126,5 +127,28 @@ describe('manually registered command declarations', () => {
     }
     // an unstaged snapshot is still refused rather than silently dropped
     expect(()=>parseBytedcliOperation(['new-service','apply'],{files})).toThrow();
+  });
+  it('enforces min/max with lossless decimal ordering instead of double folding',()=>{
+    // Values a double would round onto the bound must be rejected at the boundary.
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',max:9007199254740992},'9007199254740992')).toBe(true);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',max:9007199254740992},'9007199254740993')).toBe(false);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',max:0.1},'0.1')).toBe(true);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',max:0.1},'0.10000000000000001')).toBe(false);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',min:0.1},'0.1')).toBe(true);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',min:0.1},'0.099999999999999999')).toBe(false);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',min:-0.5,max:0.5},'-0.5')).toBe(true);
+    expect(bytedcliParameterAccepts({name:'--n',type:'number',min:-0.5,max:0.5},'-0.50000000000000001')).toBe(false);
+    // ordinary in/out of range still behaves
+    expect(bytedcliParameterAccepts({name:'--n',type:'integer',min:1,max:10},'5')).toBe(true);
+    expect(bytedcliParameterAccepts({name:'--n',type:'integer',min:1,max:10},'11')).toBe(false);
+  });
+  it('orders arbitrary decimals exactly including signs, scientific bounds and big integers',()=>{
+    const cases:[string,string,-1|0|1][]=[
+      ['0.1','0.10000000000000001',-1],['0.1','0.099999999999999999',1],
+      ['9007199254740992','9007199254740993',-1],['-5','-4',-1],['-0','0',0],
+      ['100','1e2',0],['0.001','1e-3',0],['1.5','1.50',0],['-1.5','-1.49',-1],
+      ['99999999999999999999999999','100000000000000000000000000',-1],
+    ];
+    for(const [a,b,expected] of cases) expect(compareBytedcliDecimal(a,b)).toBe(expected);
   });
 });

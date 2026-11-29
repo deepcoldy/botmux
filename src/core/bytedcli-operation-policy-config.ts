@@ -2,7 +2,7 @@ import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_CATALOG,
 } from './bytedcli-operation-catalog.js';
 import { bytedcliClassifyCommandPath, bytedcliPolicyArray, parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
-import { parseBytedcliCommandDeclaration, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
+import { parseBytedcliCommandDeclaration, bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 export type { BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
 export const BYTEDCLI_OPERATION_POLICY_SCHEMA = 'botmux.bytedcli-operation-policy.v2' as const;
@@ -150,13 +150,11 @@ export function resolveBytedcliCustomCommandRule(
   canonicalArgv: readonly string[], globalPolicy?: BytedcliOperationPolicy, botPolicy?: BytedcliOperationPolicy,
 ): { readonly effect: 'unknown'; readonly enabled: boolean; readonly identity: 'machine' | 'actor' } {
   const rows = [...globalPolicy?.customCommands ?? [], ...botPolicy?.customCommands ?? []];
-  const valueFlags = new Set<string>(); const switchFlags = new Set<string>();
-  for (const row of rows) for (const spec of row.parameters?.flags ?? []) {
-    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
-  }
   const rules: BytedcliOperationRule[] = [];
   for (const row of rows) {
-    const classification = bytedcliClassifyCommandPath(row.path, canonicalArgv, { valueFlags, switchFlags });
+    // Per-command arity: an unrelated command's value flag must not consume this
+    // command's path word and silence its deny/identity rule.
+    const classification = bytedcliClassifyCommandPath(row.path, canonicalArgv, bytedcliCommandFlagArity(row));
     if (classification === 'ambiguous') throw new BytedcliAmbiguousCommandPathError();
     if (classification === 'match') rules.push(row.rule);
   }
