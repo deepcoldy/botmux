@@ -148,6 +148,41 @@ export type AskResult =
       timedOut: false;
     };
 
+const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
+]);
+function askNullableStringArray(value: unknown, questionCount?: number): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
+    && (questionCount === undefined || value.length === questionCount));
+}
+
+/** Validate persisted/displayed terminal results before treating them as authoritative. */
+export function isAskResult(value: unknown, questionCount?: number): value is AskResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  if (result.kind === 'answered') {
+    return Array.isArray(result.answers)
+      && result.answers.every(answers => Array.isArray(answers) && answers.every(key => typeof key === 'string'))
+      && (questionCount === undefined || result.answers.length === questionCount)
+      && askNullableStringArray(result.inputs, questionCount)
+      && askNullableStringArray(result.customAnswers, questionCount)
+      && askNullableStringArray(result.notes, questionCount)
+      && typeof result.by === 'string' && (typeof result.comment === 'string' || result.comment === null)
+      && result.timedOut === false
+      && (result.locale === undefined || result.locale === 'zh' || result.locale === 'en');
+  }
+  if (result.kind === 'timedOut') {
+    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true;
+  }
+  if (result.kind === 'invalidated') {
+    return typeof result.reason === 'string'
+      && result.selected === null && result.by === null && result.comment === null && result.timedOut === false
+      && (result.failureCode === undefined || ASK_FAILURE_CODES.has(result.failureCode as string))
+      && (result.cliOutcome === undefined || isCliPermissionOutcome(result.cliOutcome));
+  }
+  return false;
+}
+
 /** JSON envelope emitted by `botmux ask buttons --json`.
  *
  *  v0.1.8 新增 `answers: string[][] | null`（多问多选完整答案），
@@ -230,8 +265,8 @@ export interface CreateAskInput {
   /** 发起 ask 的会话类型。仅用于点击鉴权时把 chatType 喂给 canTalk（p2pOpen 腿）；
    *  缺省时该腿 fail-closed，鉴权退回原语义。 */
   chatType?: 'group' | 'p2p';
-  /** Optional exact responder lock for host-owned approval asks. Ordinary
-   * agent asks omit it and retain the existing canTalk-any-member policy. */
+  /** Exact responder for system approvals. Explicit agent asks additionally
+   * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
@@ -261,10 +296,17 @@ export interface PendingAsk {
   rootMessageId: string | null;
   cardRootMessageId?: string;
   sessionId: string;
+  /** Stable invocation identity for display-history receipt lookup. Not a bearer
+   *  secret or answer authority; older stored cards may omit it. */
+  requestId?: string;
   /** 发起 ask 的会话类型（见 CreateAskInput.chatType）。 */
   chatType?: 'group' | 'p2p';
-  /** When present, only this app-scoped open_id may settle the ask. */
+  /** Exact responder for system approvals; ordinary explicit asks also admit
+   * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Runtime-only presentation of the host-verified task owner. Never accepted
+   * from IPC or persisted as authority; the broker resolves it on every answer. */
+  ownerAnswererOpenId?: string;
   /** 显式 ask 要 @ 的人类 open_id（见 CreateAskInput.mentionedOpenId）。 */
   mentionedOpenId?: string;
   /** 问题列表，替代旧的 `options` + `prompt`。 */
