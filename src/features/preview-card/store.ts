@@ -1,0 +1,42 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { withFileLock } from '../../utils/file-lock.js';
+import { parsePreviewActions, type PreviewAction } from './card.js';
+
+export function previewCardPath(dir: string, app: string, session: string, key: string) {
+  const digest = createHash('sha256').update(JSON.stringify([app, session, key])).digest('hex');
+  return join(dir, 'preview-cards', digest + '.json');
+}
+
+export function readPreviewCard(path: string) {
+  let raw: string;
+  try { raw = readFileSync(path, 'utf8'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  const entry = JSON.parse(raw);
+  if (typeof entry?.messageId !== 'string' || !entry.messageId) throw new Error('Invalid preview card message ID');
+  return { messageId: entry.messageId as string, actions: parsePreviewActions(entry.actions) };
+}
+
+export async function upsertPreviewCard(path: string, actions: PreviewAction[], create: () => Promise<string>,
+  patch: (messageId: string) => Promise<void>) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withFileLock(path, async () => {
+    const entry = readPreviewCard(path);
+    if (entry) await patch(entry.messageId);
+    const messageId = entry?.messageId ?? await create();
+    if (!messageId) throw new Error('Lark returned no message ID');
+    atomicWriteFileSync(path, JSON.stringify({ messageId, actions }), { mode: 0o600, durable: true });
+    return messageId;
+  }, { maxWaitMs: 45_000 });
+}
+
+export function resolvePreviewAction(path: string, messageId: string, value: Record<string, unknown>) {
+  const fields = ['action', 'session_id', 'card_key', 'key', 'kind', 'target', '__bm_cb'];
+  if (Object.keys(value).some(field => !fields.includes(field))) return;
+  const entry = readPreviewCard(path);
+  if (entry?.messageId === messageId) {
+    return entry.actions.find(a => a.id === value.key && a.action === value.kind && a.target === value.target);
+  }
+}
