@@ -480,8 +480,12 @@ export async function materializeTraexSnapshot(input: {
    *  window between the first live-writer scan and quarantine. */
   __testOnly_beforeQuarantine?: () => Promise<void> | void;
 }): Promise<TraexSnapshot> {
-  const root = input.snapshotsRoot ?? defaultTraexSnapshotRoot();
-  await fsp.mkdir(root, { recursive: true });
+  const configuredRoot = input.snapshotsRoot ?? defaultTraexSnapshotRoot();
+  await fsp.mkdir(configuredRoot, { recursive: true });
+  // Sandboxes mount the physical exec directory, without necessarily exposing
+  // host aliases such as /home/u -> /data00/home/u. The CLI and its lazily
+  // spawned code-mode host must both use paths visible inside that mount.
+  const root = await fsp.realpath(configuredRoot);
 
   for (let attempt = 1; attempt <= MAX_MATERIALIZE_ATTEMPTS; attempt += 1) {
     const identity = await captureTraexReleaseIdentity(input.releaseDir, input.executablePath);
