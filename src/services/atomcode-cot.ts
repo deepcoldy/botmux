@@ -91,7 +91,7 @@ function normalizeToolId(rawId: string, rawKey: string): string {
 
 /** Bounded identity key used only for messageId equality. Prefixes keep raw and hashed
  *  namespaces disjoint, while avoiding another unbounded retained string per segment. */
-function messageIdentityKey(raw: unknown): string | undefined {
+export function messageIdentityKey(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
   return raw.length <= MAX_MESSAGE_ID_CHARS ? `r:${raw}` : `h:${sha256(raw)}`;
 }

@@ -13,6 +13,7 @@ import { normalizeDshCotMarker } from '../src/services/dsh-cot.js';
 import {
   AtomcodeCotCollector,
   batchAtomcodeCotEntries,
+  messageIdentityKey,
   normalizeAtomcodeCotMarker,
 } from '../src/services/atomcode-cot.js';
 import { COT_SUBJECT_MAX_CHARS } from '../src/services/cot-subject.js';
@@ -383,6 +384,35 @@ describe('AtomcodeCotCollector', () => {
       { kind: 'text', text: '第二段' },
       { kind: 'tool_call', id: 'long_message_ids', name: 'bash', args: '' },
     ]);
+  });
+
+  it('bounds retained messageId keys regardless of input length and keeps identity namespaces disjoint', () => {
+    expect(messageIdentityKey(undefined)).toBeUndefined();
+    expect(messageIdentityKey(42)).toBeUndefined();
+    expect(messageIdentityKey('')).toBeUndefined();
+
+    // Short ids are retained verbatim under a raw namespace.
+    expect(messageIdentityKey('m-1')).toBe('r:m-1');
+
+    // A short id whose text looks like a hashed key still gets the raw prefix, so it
+    // can never collide with a real hashed key of some oversized id.
+    const looksHashed = `h:${'a'.repeat(64)}`;
+    expect(messageIdentityKey(looksHashed)).toBe(`r:${looksHashed}`);
+
+    // Oversized ids collapse to a fixed-length hashed key that does not grow with input.
+    const hugeA = `${'m'.repeat(100_000)}A`;
+    const hugeB = `${'m'.repeat(100_000)}B`;
+    const keyA = messageIdentityKey(hugeA);
+    const keyB = messageIdentityKey(hugeB);
+    expect(keyA?.startsWith('h:')).toBe(true);
+    expect(keyB?.startsWith('h:')).toBe(true);
+    expect(keyA).toHaveLength(66);
+    expect(keyB).toHaveLength(66);
+    expect(keyA!.length).toBeLessThan(hugeA.length);
+    expect(keyA).not.toBe(keyB);
+    // Equality basis is stable across repeated calls and independent of segment text.
+    expect(messageIdentityKey(hugeA)).toBe(keyA);
+    expect(messageIdentityKey(`${'m'.repeat(200_000)}A`)).not.toBe(keyA);
   });
 
   it('splits large thinking chunks on natural boundaries before capping in O(N) without packetization drift', () => {
