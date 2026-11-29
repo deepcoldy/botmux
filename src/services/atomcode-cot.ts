@@ -146,6 +146,8 @@ export class AtomcodeCotCollector {
   private messageId?: string;
   private readonly activeToolIds = new Set<string>();
   private readonly completedToolIds = new Set<string>();
+  /** Latest ACP replacement values for active calls; terminal frames inherit only omitted fields. */
+  private readonly toolOutputUpdates = new Map<string, { content?: unknown; rawOutput?: unknown }>();
   private lastPlanText?: string;
 
   observe(update: unknown): CotEntry[] {
@@ -209,11 +211,16 @@ export class AtomcodeCotCollector {
       // tool_call frames cannot prematurely emit the final reply into CoT.
       const id = normalizeToolId(update.toolCallId);
       if (!id) return [];
+      const terminalStatus = update.status === 'completed' || update.status === 'failed';
+      // Duplicate starts and duplicate terminal frames are not a new model round:
+      // ignore them without draining either buffer. A non-terminal frame after
+      // completion is deliberate sequential id reuse and must remain admissible.
+      if ((this.activeToolIds.has(id) && !terminalStatus)
+        || (this.completedToolIds.has(id) && terminalStatus)) return [];
       const entries: CotEntry[] = [];
       this.drainThought(entries);
-      // A valid tool call proves buffered assistant text is interim narration, not the final answer.
+      // A new tool call proves buffered assistant text is interim narration, not the final answer.
       this.drainInterimMessage(entries);
-      const terminalStatus = update.status === 'completed' || update.status === 'failed';
       if (!this.activeToolIds.has(id)) {
         const name = truncate(nonEmptyString(update.title) ? update.title.trim() : 'tool', MAX_TOOL_NAME_CHARS);
         const rawInput = update.rawInput;
@@ -233,6 +240,7 @@ export class AtomcodeCotCollector {
           ...(subject ? { subject } : {}),
         });
         this.completedToolIds.delete(id);
+        this.toolOutputUpdates.delete(id);
         if (!terminalStatus) {
           this.activeToolIds.add(id);
         }
@@ -240,7 +248,8 @@ export class AtomcodeCotCollector {
       if (terminalStatus) {
         this.activeToolIds.delete(id);
         this.completedToolIds.add(id);
-        const text = extractToolResultText(update.content, update.rawOutput);
+        const output = this.takeToolOutput(id, update);
+        const text = extractToolResultText(output.content, output.rawOutput);
         const result = text
           ? truncate(text, MAX_TOOL_RESULT_CHARS)
           : update.status === 'failed' ? 'failed' : '';
@@ -250,15 +259,23 @@ export class AtomcodeCotCollector {
     }
 
     if (kind === 'tool_call_update') {
+      const id = normalizeToolId(update.toolCallId);
+      const terminalStatus = update.status === 'completed' || update.status === 'failed';
+      // Match duplicate terminal tool_call handling: no buffered text is released.
+      if (id && terminalStatus && !this.activeToolIds.has(id) && this.completedToolIds.has(id)) return [];
       const entries: CotEntry[] = [];
       this.drainThought(entries);
-      if (update.status !== 'completed' && update.status !== 'failed') return entries;
-      const id = normalizeToolId(update.toolCallId);
       if (!id) return entries;
-      const wasActive = this.activeToolIds.delete(id);
-      if (!wasActive && this.completedToolIds.has(id)) return entries;
+      if (!terminalStatus) {
+        // title/rawInput may also change, but emitted CoT calls are append-only;
+        // retain their initial display metadata and cache only terminal-output inputs.
+        if (this.activeToolIds.has(id)) this.rememberToolOutputUpdate(id, update);
+        return entries;
+      }
+      this.activeToolIds.delete(id);
       this.completedToolIds.add(id);
-      const text = extractToolResultText(update.content, update.rawOutput);
+      const output = this.takeToolOutput(id, update);
+      const text = extractToolResultText(output.content, output.rawOutput);
       const result = text
         ? truncate(text, MAX_TOOL_RESULT_CHARS)
         : update.status === 'failed' ? 'failed' : '';
@@ -294,8 +311,26 @@ export class AtomcodeCotCollector {
     this.messageId = undefined;
     this.activeToolIds.clear();
     this.completedToolIds.clear();
+    this.toolOutputUpdates.clear();
     this.lastPlanText = undefined;
     return entries;
+  }
+
+  private rememberToolOutputUpdate(id: string, update: Record<string, unknown>): void {
+    const cached = this.toolOutputUpdates.get(id) ?? {};
+    // ACP content replaces the collection rather than appending; explicit null/[] clears it.
+    if (Object.hasOwn(update, 'content')) cached.content = update.content;
+    if (Object.hasOwn(update, 'rawOutput')) cached.rawOutput = update.rawOutput;
+    this.toolOutputUpdates.set(id, cached);
+  }
+
+  private takeToolOutput(id: string, update: Record<string, unknown>): { content: unknown; rawOutput: unknown } {
+    const cached = this.toolOutputUpdates.get(id);
+    this.toolOutputUpdates.delete(id);
+    return {
+      content: Object.hasOwn(update, 'content') ? update.content : cached?.content,
+      rawOutput: Object.hasOwn(update, 'rawOutput') ? update.rawOutput : cached?.rawOutput,
+    };
   }
 
   private drainThought(out: CotEntry[]): void {

@@ -157,6 +157,109 @@ describe('AtomcodeCotCollector', () => {
     expect(collector.flush()).toEqual([{ kind: 'tool_result', id: 'unclosed_1', result: '' }]);
   });
 
+  it('uses the latest cached tool output only for omitted terminal fields, including terminal tool_call frames', () => {
+    const collector = new AtomcodeCotCollector();
+    const start = (id: string) => collector.observe({
+      sessionUpdate: 'tool_call', toolCallId: id, title: 'bash', status: 'in_progress',
+    });
+    const update = (id: string, value: Record<string, unknown>) => collector.observe({
+      sessionUpdate: 'tool_call_update', toolCallId: id, ...value,
+    });
+
+    start('cached_content');
+    // ACP content is replacement state, not a sequence of deltas to concatenate.
+    update('cached_content', {
+      status: 'in_progress', content: [{ type: 'text', text: 'stale' }],
+    });
+    update('cached_content', {
+      status: 'in_progress', content: [{ type: 'text', text: 'latest-output' }],
+    });
+    expect(update('cached_content', { status: 'completed' })).toEqual([
+      { kind: 'tool_result', id: 'cached_content', result: 'latest-output' },
+    ]);
+
+    // Sequential reuse remains valid; a terminal frame's own content wins over cache.
+    start('cached_content');
+    update('cached_content', {
+      status: 'in_progress', content: [{ type: 'text', text: 'stale-again' }],
+    });
+    expect(update('cached_content', {
+      status: 'completed', content: [{ type: 'text', text: 'terminal-output' }],
+    })).toEqual([
+      { kind: 'tool_result', id: 'cached_content', result: 'terminal-output' },
+    ]);
+
+    // An explicit empty replacement must not resurrect cached content.
+    start('cached_content');
+    update('cached_content', {
+      status: 'in_progress', content: [{ type: 'text', text: 'must-be-cleared' }],
+    });
+    expect(update('cached_content', { status: 'completed', content: [] })).toEqual([
+      { kind: 'tool_result', id: 'cached_content', result: '' },
+    ]);
+
+    // rawOutput uses the same fallback, and an active call may settle via tool_call.
+    start('cached_raw_output');
+    update('cached_raw_output', {
+      status: 'in_progress', rawOutput: { stdout: 'cached-raw-output' },
+    });
+    expect(collector.observe({
+      sessionUpdate: 'tool_call', toolCallId: 'cached_raw_output', title: 'bash', status: 'completed',
+    })).toEqual([
+      { kind: 'tool_result', id: 'cached_raw_output', result: '{"stdout":"cached-raw-output"}' },
+    ]);
+  });
+
+  it('ignores duplicate tool frames before draining final-reply or thought buffers', () => {
+    const duplicateStart = new AtomcodeCotCollector();
+    duplicateStart.observe({
+      sessionUpdate: 'tool_call', toolCallId: 'dup_start', title: 'bash', status: 'in_progress',
+    });
+    duplicateStart.observe({
+      sessionUpdate: 'agent_message_chunk', messageId: 'final-start',
+      content: { type: 'text', text: '最终答复不得进入 CoT' },
+    });
+    duplicateStart.observe({
+      sessionUpdate: 'agent_thought_chunk', messageId: 'thought-start',
+      content: { type: 'text', text: '保留中的思考' },
+    });
+    expect(duplicateStart.observe({
+      sessionUpdate: 'tool_call', toolCallId: 'dup_start', title: 'bash', status: 'in_progress',
+    })).toEqual([]);
+    // The duplicate emitted nothing and preserved the thought for the normal flush;
+    // the final assistant message is still discarded rather than released into CoT.
+    expect(duplicateStart.flush()).toEqual([
+      { kind: 'thinking', text: '保留中的思考' },
+      { kind: 'tool_result', id: 'dup_start', result: '' },
+    ]);
+
+    const duplicateTerminal = new AtomcodeCotCollector();
+    duplicateTerminal.observe({
+      sessionUpdate: 'tool_call', toolCallId: 'dup_terminal', title: 'bash', status: 'in_progress',
+    });
+    duplicateTerminal.observe({
+      sessionUpdate: 'tool_call_update', toolCallId: 'dup_terminal', status: 'completed',
+      content: [{ type: 'text', text: 'done' }],
+    });
+    duplicateTerminal.observe({
+      sessionUpdate: 'agent_message_chunk', messageId: 'final-terminal',
+      content: { type: 'text', text: '最终答复不得进入 CoT' },
+    });
+    duplicateTerminal.observe({
+      sessionUpdate: 'agent_thought_chunk', messageId: 'thought-terminal',
+      content: { type: 'text', text: '终态后的思考' },
+    });
+    expect(duplicateTerminal.observe({
+      sessionUpdate: 'tool_call', toolCallId: 'dup_terminal', title: 'bash', status: 'completed',
+    })).toEqual([]);
+    expect(duplicateTerminal.observe({
+      sessionUpdate: 'tool_call_update', toolCallId: 'dup_terminal', status: 'completed',
+    })).toEqual([]);
+    expect(duplicateTerminal.flush()).toEqual([
+      { kind: 'thinking', text: '终态后的思考' },
+    ]);
+  });
+
   it('bounds oversized toolCallIds consistently and drains large thinking chunks in a loop', () => {
     const collector = new AtomcodeCotCollector();
     const hugeId = 'id-'.repeat(300);
