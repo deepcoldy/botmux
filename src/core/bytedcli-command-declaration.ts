@@ -141,7 +141,15 @@ function argumentsOf(command: BytedcliCustomCommandRule, argv: readonly string[]
   if (positionalWords.length < command.path.length) invalid();
   const positionals = positionalWords.slice(command.path.length);
   if (positionals.length > command.parameters.positionals.length) invalid();
-  for (const spec of command.parameters.flags) if (spec.required && !values.has(spec.name)) invalid();
+  for (const spec of command.parameters.flags) {
+    if (!spec.required) continue;
+    const value = values.get(spec.name);
+    if (value === undefined) invalid();
+    // A required boolean means the switch must actually be present at dispatch.
+    // --flag=false is normalized away (no switch emitted), so it cannot satisfy
+    // the requirement the way an omitted flag cannot.
+    if (spec.type === 'boolean' && value !== 'true') invalid();
+  }
   command.parameters.positionals.forEach((spec, i) => {
     const value = positionals[i];
     // Preserve the closed grammar: a leading-dash numeric literal is only a

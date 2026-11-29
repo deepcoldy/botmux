@@ -104,3 +104,20 @@ it('persists an explicit unknown effect when switching read back to unknown, so 
     expect(p.saves[0]).toMatchObject({path: ['new-service', 'inspect'], effect: 'unknown'});
   } finally {await p.close();}
 });
+
+it('drops an imported read classification when the command path is changed afterward', async () => {
+  const p = await form(async () => discovered);
+  try {
+    await act(async () => {void p.control('bytedcli-rule-discover').props.onClick();});
+    expect(p.control('bytedcli-parameter-flag-0-name').props.value).toBe('--id');
+    // Promote the imported draft to an explicit read classification.
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    // Now point the same form at a different command path.
+    await p.typePath('other-service mutate');
+    // The carried read must not survive the path change: save an explicit unknown.
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    expect(p.saves[0]).toMatchObject({path: ['other-service', 'mutate'], effect: 'unknown'});
+    expect(p.saves[0]).not.toMatchObject({effect: 'read'});
+  } finally {await p.close();}
+});

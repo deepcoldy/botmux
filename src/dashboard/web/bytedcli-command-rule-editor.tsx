@@ -31,6 +31,10 @@ export function BytedcliCommandRuleEditor(props: {
   const [saving, setSaving] = useState(false), [failed, setFailed] = useState(false);
   const [discovering, setDiscovering] = useState(false), [discovery, setDiscovery] = useState<BytedcliCommandDiscovery>();
   const [discoveryError, setDiscoveryError] = useState<string>(), [declarationRevision, setDeclarationRevision] = useState(0);
+  // Path the current declaration draft is bound to. Parameters/classification
+  // imported or edited for one command path must not silently ride along when
+  // the user changes the path words.
+  const [boundPathKey, setBoundPathKey] = useState<string>();
   const discoveryController = useRef<AbortController | undefined>(undefined);
   const submitting = useRef(false), restoreFocus = useRef(false), addButton = useRef<HTMLButtonElement>(null);
   const commands = props.botPolicy?.customCommands ?? [];
@@ -45,6 +49,17 @@ export function BytedcliCommandRuleEditor(props: {
     } catch (error) { validation = (error as Error).message === 'registered_command' ? 'registered' : 'invalid'; }
   }
   const nextCommand=path&&declaration?{path,rule,...declaration}:undefined;
+  const pathKey = path?.join(' ');
+  // Changing the command path after import/edit invalidates the carried
+  // parameters and classification: reset to an explicit unknown floor and
+  // remount the declaration editor so the user must re-confirm for the new path.
+  useEffect(() => {
+    if (!open || boundPathKey === undefined || pathKey === undefined || pathKey === boundPathKey) return;
+    setDeclaration({ effect: 'unknown' });
+    setInitialCommand(undefined);
+    setDeclarationRevision(value => value + 1);
+    setBoundPathKey(pathKey);
+  }, [open, pathKey, boundPathKey]);
   const unchanged = commands.some(row => row.path.join(' ') === previousPath?.join(' ') && JSON.stringify(row)===JSON.stringify(nextCommand));
   const canSave = !locked && !discovering && !!nextCommand && !validation && !unchanged;
   const previewPolicy = path && props.globalPolicy ? {...(props.botPolicy ?? props.globalPolicy), customCommands: [
@@ -76,6 +91,7 @@ export function BytedcliCommandRuleEditor(props: {
       // Imported parameters replace only this draft; classification must be reviewed again.
       setInitialCommand({path, rule, parameters: result.parameters, effect: 'unknown'});
       setDeclaration({parameters: result.parameters, effect: 'unknown'}); setDeclarationRevision(value => value + 1);
+      setBoundPathKey(expectedPath);
       setDiscovery(result);
     } catch (error) {
       if (controller.signal.aborted || discoveryController.current !== controller) return;
@@ -90,7 +106,7 @@ export function BytedcliCommandRuleEditor(props: {
     cancelDiscovery();
     restoreFocus.current = true;
     setOpen(false); setDraft(''); setPreviousPath(undefined); setRule('actor'); setFailed(false);
-    setDeclaration({});setInitialCommand(undefined);
+    setDeclaration({});setInitialCommand(undefined); setBoundPathKey(undefined);
   }
   function edit(path?: readonly string[]): void {
     if (locked || open) return;
@@ -99,6 +115,7 @@ export function BytedcliCommandRuleEditor(props: {
       ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '));
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
+    setBoundPathKey(path?.join(' '));
     setFailed(false); setOpen(true);
   }
   async function persist(previous: readonly string[] | undefined, next: BytedcliCustomCommandRule | undefined): Promise<void> {

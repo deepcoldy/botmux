@@ -128,6 +128,21 @@ describe('manually registered command declarations', () => {
     // an unstaged snapshot is still refused rather than silently dropped
     expect(()=>parseBytedcliOperation(['new-service','apply'],{files})).toThrow();
   });
+  it('requires a boolean switch to be present, rejecting =false and omission alike',()=>{
+    const row={path:['new-service','apply'],rule:'actor',
+      parameters:{flags:[{name:'--confirm',type:'boolean',required:true}],positionals:[]}};
+    // bare switch or =true satisfy the requirement
+    expect(()=>parse(['--confirm'],[row]).effect).not.toThrow();
+    expect(parse(['--confirm=true'],[row]).effect).toBe('unknown');
+    // =false normalizes to no switch at dispatch, so it cannot satisfy required
+    expect(()=>parse(['--confirm=false'],[row])).toThrow();
+    // omission is still refused
+    expect(()=>parse([],[row])).toThrow();
+    // a non-required boolean still accepts explicit false
+    const optional={...row,parameters:{flags:[{name:'--dry',type:'boolean'}],positionals:[]}};
+    expect(()=>parse(['--dry=false'],[optional])).not.toThrow();
+    expect(()=>parse([],[optional])).not.toThrow();
+  });
   it('enforces min/max with lossless decimal ordering instead of double folding',()=>{
     // Values a double would round onto the bound must be rejected at the boundary.
     expect(bytedcliParameterAccepts({name:'--n',type:'number',max:9007199254740992},'9007199254740992')).toBe(true);
