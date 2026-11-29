@@ -64,6 +64,28 @@ describe('AtomCode CLI adapter', () => {
     expect(adapter.sandboxExtraExecPaths?.()).toHaveLength(1);
   });
 
+  it('applies envUnset to inherited ATOMCODE_HOME before the explicit env overlay', () => {
+    const dir = makeTempDir();
+    const ambient = join(dir, 'ambient-home');
+    const explicit = join(dir, 'explicit-home');
+    const home = join(dir, 'home');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('ATOMCODE_HOME', ambient);
+    const adapter = createAtomcodeAdapter('/bin/true');
+
+    const inheritedUnset = adapter.buildArgs({
+      sessionId: 'sess-unset', resume: false, envUnset: ['ATOMCODE_HOME'],
+    });
+    expect(inheritedUnset[inheritedUnset.indexOf('--data-dir') + 1])
+      .toBe(realpathSync(join(home, '.atomcode')));
+
+    const explicitWins = adapter.buildArgs({
+      sessionId: 'sess-explicit', resume: false,
+      env: { ATOMCODE_HOME: explicit }, envUnset: ['ATOMCODE_HOME'],
+    });
+    expect(explicitWins[explicitWins.indexOf('--data-dir') + 1]).toBe(realpathSync(explicit));
+  });
+
   it('canonicalizes symlinked ATOMCODE_HOME for bwrap sandbox compatibility', () => {
     const dir = makeTempDir();
     const realHome = join(dir, 'real-home');
@@ -109,6 +131,23 @@ describe('AtomCode CLI adapter', () => {
 
     vi.stubEnv('ATOMCODE_HOME', undefined);
     expect(adapter.buildResumeCommandEnv?.({ env: { SECRET_TOKEN: 'do-not-export' } })).toBeUndefined();
+  });
+
+  it('omits an ambient resume home removed by envUnset while explicit env still wins', () => {
+    vi.stubEnv('ATOMCODE_HOME', '/srv/ambient-atomcode');
+    const adapter = createAtomcodeAdapter('/bin/true');
+    expect(adapter.buildResumeCommandEnv?.({
+      env: {}, envUnset: ['ATOMCODE_HOME'],
+    })).toBeUndefined();
+    expect(adapter.buildResumeCommandEnvUnset?.({
+      env: {}, envUnset: ['ATOMCODE_HOME'],
+    })).toEqual(['ATOMCODE_HOME']);
+    expect(adapter.buildResumeCommandEnv?.({
+      env: { HOME: '/tmp/home', ATOMCODE_HOME: '~/custom' }, envUnset: ['ATOMCODE_HOME'],
+    })).toEqual({ ATOMCODE_HOME: '/tmp/home/custom' });
+    expect(adapter.buildResumeCommandEnvUnset?.({
+      env: { ATOMCODE_HOME: '~/custom' }, envUnset: ['ATOMCODE_HOME'],
+    })).toBeUndefined();
   });
 
   it('encodes ::botmux-atomcode: framed messages and detects models from config.toml', async () => {

@@ -73,6 +73,22 @@ const RATE_LIMIT_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
   /\bexceeded retry limit\b/i,
+  // Provider error ENVELOPE whose 429 is the status code, not a status word:
+  //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
+  //   Retry failed after 3 attempts: 429: {"code":"429", ...}
+  // (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows these lines
+  // verbatim). Three guards keep ordinary code/tool output from matching — this
+  // detector runs on every screen frame:
+  //  1. The `error:` / retry-exhaustion label is anchored to the logical line
+  //     start (lookbehind, optional indent), so an identifier or string merely
+  //     CONTAINING the token — `const error: …`, `parseError: …`,
+  //     `console.log("error:", …)` — cannot anchor a match. A line whose first
+  //     token is a different label (e.g. `HTTPError: …`) is likewise excluded.
+  //  2. The outer 429 keeps its `\b`, so `1429:` / `x429:` cannot match.
+  //  3. No `{` may appear between the label and the outer 429 (the envelope's
+  //     own brace is the first one), and the gap is one line / ≤40 chars, so a
+  //     line-start object property such as `error: {429: {code: 429}}` cannot.
+  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Hard rate-limit signatures that often omit a wall-clock retry time.
@@ -83,6 +99,7 @@ const HARD_RATE_LIMIT_WITHOUT_TIME_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
   /\bexceeded retry limit\b/i,
+  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Quantized cooldown for hard 429-style errors without a parseable clock time.

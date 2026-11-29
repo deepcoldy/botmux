@@ -98,9 +98,16 @@ export function buildClosedSessionCard(
           : frozenPath
           ? replaceResumeExecutable(raw, frozenPath)
           : raw;
-      return withResumeCommandEnv(decorated, adapter.buildResumeCommandEnv?.({
-        env: live?.initConfig?.env ?? botCfg.env,
-      }));
+      const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
+      const envOpts = {
+        env: live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env),
+        envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
+      };
+      return withResumeCommandEnv(
+        decorated,
+        adapter.buildResumeCommandEnv?.(envOpts),
+        adapter.buildResumeCommandEnvUnset?.(envOpts),
+      );
     } catch { return null; }
   })();
   return buildSessionClosedCard(

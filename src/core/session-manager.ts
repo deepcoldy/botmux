@@ -6172,6 +6172,9 @@ function scheduledTraexRuntimeBlocker(
       ? launchSnapshot.cliPathOverride
       : selected?.session.cliPathOverride ?? bot.config.cliPathOverride;
     const executablePath = resolveCommandReal(configuredPath?.trim() || 'traex');
+    // A script path is an opaque launcher just like wrapperCli. Do not hold a
+    // scheduled input on a gate its actual worker intentionally does not use.
+    if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode }, executablePath)) return undefined;
     // Pre-check the SAME cache domain the CLI child will write. Using the
     // daemon's ambient TRAE_HOME here would read a different domain whenever
     // the bot has its own env.TRAE_HOME / envUnset, and could report

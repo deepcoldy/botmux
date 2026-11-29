@@ -188,6 +188,9 @@ export interface CodexRpcEngineOpts {
   /** Override the per-request JSON-RPC timeout (default REQUEST_TIMEOUT_MS).
    *  Mainly for tests that assert the wedged-app-server recovery path. */
   requestTimeoutMs?: number;
+  /** Final synchronous launch fence, after all async preparation and immediately
+   *  before the real process spawn. A throw aborts startup without a child. */
+  beforeSpawn?: () => void;
   /** Called synchronously after the app-server child exists, before readiness
    *  or initialize. Lets the runtime record process ownership immediately. */
   onAppServerSpawn?: (pid: number) => void;
@@ -518,6 +521,7 @@ export class CodexRpcEngine {
     const configArgs = [...(this.opts.appServerConfig ?? [])]
       .flatMap(value => ['-c', value]);
     const globalArgs = this.opts.bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : [];
+    this.opts.beforeSpawn?.();
     this.child = this.dependencies.spawnProcess(this.opts.cliBin, [...globalArgs, 'app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
       cwd: this.opts.cwd,
       env: this.opts.env,

@@ -51,6 +51,18 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     await engine.stopAndWait();
   });
 
+  it('applies the final launch fence before creating the app-server child', async () => {
+    const spawnProcess = vi.fn();
+    const engine = makeEngine({
+      beforeSpawn: () => { throw new Error('launch-entry-changed'); },
+    }, {
+      validateServiceTier: async () => ({ ok: true }),
+      spawnProcess: spawnProcess as any,
+    });
+    await expect(engine.start()).rejects.toThrow('launch-entry-changed');
+    expect(spawnProcess).not.toHaveBeenCalled();
+  });
+
   it('does not spawn after stop wins a pre-spawn service-tier wait', async () => {
     let release!: (result: { ok: true }) => void;
     let entered!: () => void;

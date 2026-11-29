@@ -441,6 +441,10 @@ export interface CliAdapter {
      *  prompt files can inspect the effective environment without mutating
      *  the worker process.env. */
     env?: NodeJS.ProcessEnv;
+    /** Composed session removals applied to the inherited environment BEFORE
+     *  `env` is overlaid. Adapters that resolve a config/data home while building
+     *  argv must apply the same ordering as the eventual CLI child environment. */
+    envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
@@ -557,7 +561,17 @@ export interface CliAdapter {
    * (never credentials/tokens) and return only those needed for resume. */
   buildResumeCommandEnv?(opts: {
     env?: NodeJS.ProcessEnv;
+    /** Removals applied to inherited values before the explicit `env` overlay,
+     *  matching buildArgs and the native child environment. */
+    envUnset?: readonly string[];
   }): Readonly<Record<string, string>> | undefined;
+
+  /** Adapter-allowlisted variables that the copied/local resume shell must
+   *  actually unset, not merely leave without an assignment. */
+  buildResumeCommandEnvUnset?(opts: {
+    env?: NodeJS.ProcessEnv;
+    envUnset?: readonly string[];
+  }): readonly string[] | undefined;
 
   /** True when this adapter's `buildArgs` can only resume a PRECISE
    *  `resumeSessionId` — a resume without one silently starts a FRESH session
