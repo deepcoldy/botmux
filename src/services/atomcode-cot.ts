@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { CotEntry } from '../types.js';
 import {
   COT_SUBJECT_MAX_CHARS,
@@ -7,6 +8,7 @@ import {
 
 const MAX_TEXT_CHARS = 16_000;
 const MAX_TOOL_ID_CHARS = 512;
+const TOOL_ID_HASH_HEX_LEN = 16;
 const MAX_TOOL_ARGS_CHARS = 600;
 const MAX_TOOL_RESULT_CHARS = 800;
 const MAX_TOOL_NAME_CHARS = 120;
@@ -17,11 +19,22 @@ const MAX_PAYLOAD_BYTES = 256 * 1024;
 const BATCH_PAYLOAD_LIMIT_BYTES = MAX_PAYLOAD_BYTES - 512;
 const STREAM_CHUNK_TARGET_CHARS = 240;
 const MAX_PLAN_ITEMS = 20;
+// Cap buffered pre-tool segments so a pathological tool-less stream stays memory-bounded.
+const MAX_PENDING_BEFORE_TOOL = 64;
 
 export interface AtomcodeCotMarker {
   entries: CotEntry[];
   turnId?: string;
   dispatchAttempt?: number;
+}
+
+interface PendingSegment {
+  kind: 'text' | 'thinking';
+  messageId?: string;
+  text: string;
+  truncated: boolean;
+  /** Sealed segments (e.g. `plan` checklists) must not merge with later thought deltas. */
+  sealed?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -38,53 +51,59 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-/** Truncate without splitting a UTF-16 surrogate pair, appending an ellipsis when cut. */
-function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
+/** Return a UTF-16 surrogate-safe prefix end index `<= max`. */
+function safeSliceEnd(text: string, max: number): number {
+  if (text.length <= max) return text.length;
   let end = max;
   const last = text.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return `${text.slice(0, end)}…`;
+  return end;
+}
+
+/** Truncate without splitting a UTF-16 surrogate pair, appending an ellipsis when cut. */
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, safeSliceEnd(text, max))}…`;
 }
 
 function appendBounded(current: string, delta: string, max: number): string {
   if (!delta || current.length >= max) return current;
   const remaining = max - current.length;
   if (delta.length <= remaining) return current + delta;
-  let end = remaining;
-  const last = delta.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return `${current}${delta.slice(0, end)}`;
+  return `${current}${delta.slice(0, safeSliceEnd(delta, remaining))}`;
 }
 
 /** Normalize a tool call id to a bounded non-empty string consistently across
- *  `tool_call` and `tool_call_update` so pairing stays intact under the id cap. */
+ *  `tool_call` and `tool_call_update`. Over-limit IDs embed a deterministic
+ *  SHA-256 suffix of the full raw ID so IDs sharing a 512-char prefix cannot collide. */
 function normalizeToolId(raw: unknown): string | undefined {
   if (!nonEmptyString(raw)) return undefined;
   const trimmed = raw.trim();
   if (trimmed.length <= MAX_TOOL_ID_CHARS) return trimmed;
-  let end = MAX_TOOL_ID_CHARS;
-  const last = trimmed.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return trimmed.slice(0, end);
+  const digest = createHash('sha256').update(trimmed, 'utf8').digest('hex').slice(0, TOOL_ID_HASH_HEX_LEN);
+  const suffix = `~${digest}`;
+  const prefixEnd = safeSliceEnd(trimmed, MAX_TOOL_ID_CHARS - suffix.length);
+  return `${trimmed.slice(0, prefixEnd)}${suffix}`;
 }
 
-/** Find a clean streaming split boundary (newline, sentence punctuation, or target length)
- *  so token-by-token reasoning deltas coalesce into readable timeline nodes. */
+/** Find a clean streaming split boundary within `<= MAX_TEXT_CHARS` (newline,
+ *  sentence punctuation, or target length) so token-by-token reasoning deltas
+ *  coalesce into readable nodes without dropping content past 16k on large frames. */
 function readyTextBoundary(text: string): number {
-  const newline = text.lastIndexOf('\n');
+  const limit = safeSliceEnd(text, MAX_TEXT_CHARS);
+  const newline = text.lastIndexOf('\n', limit - 1);
   if (newline >= 0) return newline + 1;
-  for (let i = text.length - 1; i >= 0; i--) {
+  for (let i = limit - 1; i >= 0; i--) {
     if ('。！？!?'.includes(text[i])) return i + 1;
     if (text[i] === '.' && (i + 1 === text.length || /\s/.test(text[i + 1]))) return i + 1;
   }
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
-  let end = STREAM_CHUNK_TARGET_CHARS;
-  const space = text.lastIndexOf(' ', end);
-  if (space > end / 2) return space + 1;
-  const last = text.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return end;
+  // When an unpunctuated chunk already exceeds MAX_TEXT_CHARS, cut near `limit`
+  // instead of 240 chars so rescanning stays O(N) rather than O(N * 16k / 240).
+  const target = text.length > MAX_TEXT_CHARS ? limit : safeSliceEnd(text, STREAM_CHUNK_TARGET_CHARS);
+  const space = text.lastIndexOf(' ', target);
+  if (space > target / 2) return space + 1;
+  return target;
 }
 
 function safeJsonStringify(value: unknown): string {
@@ -134,16 +153,17 @@ function formatPlanText(entries: unknown): string | undefined {
 
 /** Per-turn collector converting AtomCode ACP v1 `session/update` notifications
  *  into BotMux cosmetic `CotEntry` batches. Buffers streaming thought deltas to
- *  sentence/paragraph boundaries, holds assistant text until a valid `tool_call`
- *  proves it is interim narration (never leaking the final reply into CoT), and
- *  tracks open tool IDs so duplicate starts are ignored and open calls settle on flush. */
+ *  sentence/paragraph boundaries, holds assistant text (and any subsequent
+ *  thought segments) in wire order until a valid `tool_call` proves interim
+ *  narration (never leaking the final reply into CoT), and tracks open tool IDs
+ *  so duplicate starts are ignored and open calls settle on flush. */
 export class AtomcodeCotCollector {
   private thoughtBuf = '';
-  private thoughtTruncated = false;
   private thoughtMessageId?: string;
-  private messageBuf = '';
-  private messageTruncated = false;
-  private messageId?: string;
+  /** Ordered segments buffered once an unconfirmed assistant message arrives:
+   *  preserved in exact wire order across messageIds and interleaved thoughts,
+   *  emitted wholesale on a valid `tool_call`, or filtered to `thinking` only on `flush()`. */
+  private pendingBeforeTool: PendingSegment[] = [];
   private readonly activeToolIds = new Set<string>();
   private readonly completedToolIds = new Set<string>();
   /** Latest ACP replacement values for active calls; terminal frames inherit only omitted fields. */
@@ -155,54 +175,47 @@ export class AtomcodeCotCollector {
     const kind = update.sessionUpdate;
 
     if (kind === 'agent_thought_chunk') {
-      if (!isRecord(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string') {
+      if (!isRecord(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string'
+        || update.content.text.length === 0) {
+        return [];
+      }
+      const id = typeof update.messageId === 'string' ? update.messageId : undefined;
+      // Once an unconfirmed assistant message is buffered, hold trailing thought
+      // chunks behind it so wire order (`text` -> `thinking`) is preserved if a
+      // tool call follows, while flush() still emits only the `thinking` parts.
+      if (this.pendingBeforeTool.length > 0) {
+        this.appendPendingThought(id, update.content.text);
         return [];
       }
       const entries: CotEntry[] = [];
-      const id = typeof update.messageId === 'string' ? update.messageId : undefined;
       if (id && this.thoughtMessageId && id !== this.thoughtMessageId) {
         this.drainThought(entries);
       }
       this.thoughtMessageId = id;
-      const beforeLen = this.thoughtBuf.length;
-      const next = appendBounded(this.thoughtBuf, update.content.text, MAX_TEXT_CHARS);
-      if (next.length - beforeLen < update.content.text.length) this.thoughtTruncated = true;
-      this.thoughtBuf = next;
-      // Drain all ready segments so a large single chunk does not stall behind the first boundary.
+      this.thoughtBuf += update.content.text;
+      // Split on natural boundaries BEFORE capping each emitted segment so large
+      // single chunks produce the same timeline as split streaming deltas.
       while (this.thoughtBuf.length > 0) {
         const boundary = readyTextBoundary(this.thoughtBuf);
         if (boundary <= 0) break;
         const rawChunk = this.thoughtBuf.slice(0, boundary).trim();
         this.thoughtBuf = this.thoughtBuf.slice(boundary);
-        const exhausted = this.thoughtBuf.length === 0;
-        const wasTruncated = exhausted && this.thoughtTruncated;
-        if (exhausted) this.thoughtTruncated = false;
         if (rawChunk) {
-          const text = wasTruncated && !rawChunk.endsWith('…')
-            ? `${rawChunk.length > MAX_TEXT_CHARS ? truncate(rawChunk, MAX_TEXT_CHARS) : `${rawChunk}…`}`
-            : truncate(rawChunk, MAX_TEXT_CHARS);
-          entries.push({ kind: 'thinking', text });
+          entries.push({ kind: 'thinking', text: truncate(rawChunk, MAX_TEXT_CHARS) });
         }
       }
       return entries;
     }
 
     if (kind === 'agent_message_chunk') {
-      if (!isRecord(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string') {
+      if (!isRecord(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string'
+        || update.content.text.length === 0) {
         return [];
       }
       const entries: CotEntry[] = [];
       this.drainThought(entries);
       const id = typeof update.messageId === 'string' ? update.messageId : undefined;
-      if (id && id !== this.messageId) {
-        this.messageBuf = '';
-        this.messageTruncated = false;
-      }
-      this.messageId = id;
-      const beforeLen = this.messageBuf.length;
-      const next = appendBounded(this.messageBuf, update.content.text, MAX_TEXT_CHARS);
-      if (next.length - beforeLen < update.content.text.length) this.messageTruncated = true;
-      this.messageBuf = next;
+      this.appendPendingMessage(id, update.content.text);
       return entries;
     }
 
@@ -219,9 +232,9 @@ export class AtomcodeCotCollector {
         || (this.completedToolIds.has(id) && terminalStatus)) return [];
       const entries: CotEntry[] = [];
       this.drainThought(entries);
-      // A new tool call proves buffered assistant text is interim narration, not the final answer.
-      this.drainInterimMessage(entries);
       if (!this.activeToolIds.has(id)) {
+        // Only a genuinely new tool call proves buffered assistant text is interim narration.
+        this.drainPendingBeforeTool(entries, true);
         const name = truncate(nonEmptyString(update.title) ? update.title.trim() : 'tool', MAX_TOOL_NAME_CHARS);
         const rawInput = update.rawInput;
         const rawArgs = typeof rawInput === 'string'
@@ -284,13 +297,22 @@ export class AtomcodeCotCollector {
     }
 
     if (kind === 'plan') {
+      const planText = formatPlanText(update.entries);
+      if (!planText || planText === this.lastPlanText) {
+        const entries: CotEntry[] = [];
+        this.drainThought(entries);
+        return entries;
+      }
+      this.lastPlanText = planText;
+      if (this.pendingBeforeTool.length > 0) {
+        // Keep plan updates behind buffered text/thinking so wire order stays intact
+        // both when a tool_call follows and when flush() emits only thinking entries.
+        this.pushPendingSegment({ kind: 'thinking', text: planText, truncated: false, sealed: true });
+        return [];
+      }
       const entries: CotEntry[] = [];
       this.drainThought(entries);
-      const planText = formatPlanText(update.entries);
-      if (planText && planText !== this.lastPlanText) {
-        this.lastPlanText = planText;
-        entries.push({ kind: 'thinking', text: planText });
-      }
+      entries.push({ kind: 'thinking', text: planText });
       return entries;
     }
 
@@ -302,18 +324,83 @@ export class AtomcodeCotCollector {
   flush(): CotEntry[] {
     const entries: CotEntry[] = [];
     this.drainThought(entries);
+    this.drainPendingBeforeTool(entries, false);
     for (const id of this.activeToolIds) {
       entries.push({ kind: 'tool_result', id, result: '' });
     }
     this.thoughtMessageId = undefined;
-    this.messageBuf = '';
-    this.messageTruncated = false;
-    this.messageId = undefined;
     this.activeToolIds.clear();
     this.completedToolIds.clear();
     this.toolOutputUpdates.clear();
     this.lastPlanText = undefined;
     return entries;
+  }
+
+  private pushPendingSegment(segment: PendingSegment): void {
+    if (this.pendingBeforeTool.length >= MAX_PENDING_BEFORE_TOOL) {
+      this.pendingBeforeTool.shift();
+    }
+    this.pendingBeforeTool.push(segment);
+  }
+
+  private appendPendingMessage(id: string | undefined, delta: string): void {
+    const tail = this.pendingBeforeTool.at(-1);
+    const sameSegment = tail && !tail.sealed && tail.kind === 'text' && (!id || !tail.messageId || tail.messageId === id);
+    if (sameSegment) {
+      if (id) tail.messageId = id;
+      const beforeLen = tail.text.length;
+      const next = appendBounded(tail.text, delta, MAX_TEXT_CHARS);
+      if (next.length - beforeLen < delta.length) tail.truncated = true;
+      tail.text = next;
+      return;
+    }
+    const text = appendBounded('', delta, MAX_TEXT_CHARS);
+    this.pushPendingSegment({
+      kind: 'text',
+      messageId: id,
+      text,
+      truncated: text.length < delta.length,
+    });
+  }
+
+  private appendPendingThought(id: string | undefined, delta: string): void {
+    const tail = this.pendingBeforeTool.at(-1);
+    const sameSegment = tail && !tail.sealed && tail.kind === 'thinking' && (!id || !tail.messageId || tail.messageId === id);
+    const effectiveId = id ?? (sameSegment ? tail.messageId : undefined);
+    let combined: string;
+    if (sameSegment) {
+      combined = tail.text + delta;
+      this.pendingBeforeTool.pop();
+    } else {
+      combined = delta;
+    }
+    // Split oversized chunks at natural boundaries first so even post-message
+    // thought segments stay packetization-independent and <= MAX_TEXT_CHARS.
+    while (combined.length > MAX_TEXT_CHARS) {
+      const boundary = readyTextBoundary(combined);
+      const cut = boundary > 0 ? boundary : safeSliceEnd(combined, MAX_TEXT_CHARS);
+      const part = combined.slice(0, cut);
+      combined = combined.slice(cut);
+      if (part.trim()) {
+        this.pushPendingSegment({ kind: 'thinking', messageId: effectiveId, text: part, truncated: false });
+      }
+    }
+    this.pushPendingSegment({ kind: 'thinking', messageId: effectiveId, text: combined, truncated: false });
+  }
+
+  private drainPendingBeforeTool(out: CotEntry[], includeText: boolean): void {
+    if (this.pendingBeforeTool.length === 0) return;
+    const segments = this.pendingBeforeTool;
+    this.pendingBeforeTool = [];
+    for (const seg of segments) {
+      if (seg.kind === 'text' && !includeText) continue;
+      const text = seg.text.trim();
+      if (!text) continue;
+      out.push({
+        kind: seg.kind,
+        text: seg.truncated && !text.endsWith('…') ? `${text}…` : truncate(text, MAX_TEXT_CHARS),
+      });
+    }
   }
 
   private rememberToolOutputUpdate(id: string, update: Record<string, unknown>): void {
@@ -335,25 +422,11 @@ export class AtomcodeCotCollector {
 
   private drainThought(out: CotEntry[]): void {
     const text = this.thoughtBuf.trim();
-    const truncated = this.thoughtTruncated;
     this.thoughtBuf = '';
-    this.thoughtTruncated = false;
     if (!text) return;
     out.push({
       kind: 'thinking',
-      text: truncated && !text.endsWith('…') ? `${text}…` : truncate(text, MAX_TEXT_CHARS),
-    });
-  }
-
-  private drainInterimMessage(out: CotEntry[]): void {
-    const text = this.messageBuf.trim();
-    const truncated = this.messageTruncated;
-    this.messageBuf = '';
-    this.messageTruncated = false;
-    if (!text) return;
-    out.push({
-      kind: 'text',
-      text: truncated && !text.endsWith('…') ? `${text}…` : truncate(text, MAX_TEXT_CHARS),
+      text: truncate(text, MAX_TEXT_CHARS),
     });
   }
 }
