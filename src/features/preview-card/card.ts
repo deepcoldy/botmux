@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const kinds = ['preview_rerun', 'preview_keep_lease', 'preview_release', 'preview_toggle_mock'] as const;
@@ -9,6 +11,27 @@ export interface PreviewAction {
 }
 
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/u;
+
+/**
+ * Feishu IM uuid for a preview-card POST (32 hex chars, inside the
+ * `[A-Za-z0-9_-]{1,50}` wire pattern).
+ *
+ * First post: derived only from the on-disk card path identity, so retries of
+ * the same `--key` stay idempotent. A re-creation after a terminal PATCH
+ * failure mixes in the dead message id. It MUST differ from the first post's
+ * uuid or Feishu's 1-hour server-side uuid dedupe returns the withdrawn
+ * message id instead of opening a new card (see the sendMessage uuid
+ * contract), yet it stays stable across retries of that same replacement so a
+ * re-post can never duplicate.
+ */
+export function derivePreviewCardPostUuid(cardPath: string, replacedMessageId?: string): string {
+  const cardIdentity = basename(cardPath).slice(0, 32);
+  if (!replacedMessageId) return cardIdentity;
+  return createHash('sha256')
+    .update(JSON.stringify(['botmux.preview-card.replace.v1', cardIdentity, replacedMessageId]))
+    .digest('hex')
+    .slice(0, 32);
+}
 
 export function parsePreviewActions(value: unknown): PreviewAction[] {
   if (!Array.isArray(value) || value.length > 20) throw new Error('Expected up to 20 preview actions');

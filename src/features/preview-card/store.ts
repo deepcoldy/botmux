@@ -29,12 +29,14 @@ export interface UpsertPreviewCardOptions {
   isTerminalPatchError?: (error: unknown) => boolean;
 }
 
-export async function upsertPreviewCard(path: string, actions: PreviewAction[], create: () => Promise<string>,
+export async function upsertPreviewCard(path: string, actions: PreviewAction[],
+  create: (replacedMessageId?: string) => Promise<string>,
   patch: (messageId: string) => Promise<void>, opts: UpsertPreviewCardOptions = {}) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return withFileLock(path, async () => {
     const entry = readPreviewCard(path);
     let messageId = entry?.messageId;
+    let replacedMessageId: string | undefined;
     if (entry && messageId) {
       try {
         await patch(messageId);
@@ -44,10 +46,11 @@ export async function upsertPreviewCard(path: string, actions: PreviewAction[], 
         // network) propagates so a retry hits the same stored message instead
         // of posting a duplicate.
         if (!opts.isTerminalPatchError?.(error)) throw error;
+        replacedMessageId = messageId;
         messageId = undefined;
       }
     }
-    if (!messageId) messageId = await create();
+    if (!messageId) messageId = await create(replacedMessageId);
     if (!messageId) throw new Error('Lark returned no message ID');
     atomicWriteFileSync(path, JSON.stringify({ messageId, actions }), { mode: 0o600, durable: true });
     return messageId;

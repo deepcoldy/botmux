@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addPreviewImages, buildPreviewCard, parsePreviewActions, parsePreviewCardArgs } from '../src/features/preview-card/card.js';
+import { addPreviewImages, buildPreviewCard, derivePreviewCardPostUuid, parsePreviewActions, parsePreviewCardArgs } from '../src/features/preview-card/card.js';
 import { notifySessionClose, runPreviewHook } from '../src/features/preview-card/lifecycle-hook.js';
 import { previewCardPath, readPreviewCard, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
 
@@ -38,6 +38,8 @@ describe('preview card', () => {
     const create = vi.fn(async () => 'om_first');
     await upsertPreviewCard(path, actions, create, vi.fn(async () => {}));
     expect(create).toHaveBeenCalledTimes(1);
+    // First post has no replaced id; its uuid derives from the card path only.
+    expect(create).toHaveBeenLastCalledWith(undefined);
 
     // Transient PATCH failure propagates, creates nothing, and the dead id is
     // not rewritten so a retry still targets the same stored message.
@@ -48,11 +50,14 @@ describe('preview card', () => {
     expect(readPreviewCard(path)?.messageId).toBe('om_first');
 
     // Terminal PATCH failure: a fresh card is posted and the store re-pointed.
+    // create receives the dead message id so the caller can derive a replacement
+    // uuid that escapes Feishu's 1-hour uuid dedupe window.
     create.mockImplementationOnce(async () => 'om_second');
     const terminalPatch = vi.fn(async () => { throw new TerminalPatchError(); });
     const recreated = await upsertPreviewCard(path, actions, create, terminalPatch, { isTerminalPatchError: isTerminal });
     expect(recreated).toBe('om_second');
     expect(terminalPatch).toHaveBeenCalledWith('om_first');
+    expect(create).toHaveBeenLastCalledWith('om_first');
     expect(readPreviewCard(path)?.messageId).toBe('om_second');
 
     // Later upserts PATCH the new card; the terminal path never fires again.
@@ -60,6 +65,45 @@ describe('preview card', () => {
     await upsertPreviewCard(path, actions, create, nextPatch, { isTerminalPatchError: isTerminal });
     expect(nextPatch).toHaveBeenCalledWith('om_second');
     expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('derives a replacement uuid that escapes the Feishu uuid dedupe window', async () => {
+    const path = previewCardPath(dir, 'app', 'session', 'uuid-window');
+    const firstUuid = derivePreviewCardPostUuid(path);
+    // Pure-function invariants: stable first post, distinct replacement, same
+    // dead id retries to the same uuid, different dead ids diverge.
+    expect(derivePreviewCardPostUuid(path)).toBe(firstUuid);
+    const replaceA = derivePreviewCardPostUuid(path, 'om_dead_a');
+    expect(replaceA).not.toBe(firstUuid);
+    expect(derivePreviewCardPostUuid(path, 'om_dead_a')).toBe(replaceA);
+    expect(derivePreviewCardPostUuid(path, 'om_dead_b')).not.toBe(replaceA);
+    for (const uuid of [firstUuid, replaceA]) expect(uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+
+    // End-to-end against a provider that reproduces Feishu uuid dedupe: a
+    // repeated uuid returns the original message id instead of creating a card.
+    class Withdrawn extends Error { constructor() { super('gone'); this.name = 'MessageWithdrawnError'; } }
+    const byUuid = new Map<string, string>();
+    let seq = 0;
+    const dedupePost = (uuid: string) => {
+      let id = byUuid.get(uuid);
+      if (!id) { id = `om_${++seq}`; byUuid.set(uuid, id); }
+      return id;
+    };
+    const create = vi.fn(async (replacedMessageId?: string) =>
+      dedupePost(derivePreviewCardPostUuid(path, replacedMessageId)));
+    const first = await upsertPreviewCard(path, actions, create, vi.fn(async () => {}));
+    expect(first).toBe('om_1');
+    const deadPatch = vi.fn(async () => { throw new Withdrawn(); });
+    const recreated = await upsertPreviewCard(path, actions, create, deadPatch,
+      { isTerminalPatchError: error => error instanceof Withdrawn });
+    // A fixed uuid would make the provider hand back the withdrawn om_1; the
+    // replacement uuid must allocate a real new card and the store re-points.
+    expect(recreated).toBe('om_2');
+    expect(readPreviewCard(path)?.messageId).toBe('om_2');
+    // Retry idempotency for the SAME dead id is guaranteed by the pure-function
+    // invariant above (same dead id -> same uuid) combined with provider-side
+    // uuid dedupe: a re-post that never reached the atomic store write returns
+    // the already-created om_2 instead of opening a third card.
   });
 
   it('renders Markdown, ordered images in a panel and a declarative callback', () => {
