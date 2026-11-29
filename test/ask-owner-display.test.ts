@@ -244,6 +244,14 @@ describe('owner presentation in persisted reply cards', () => {
     expect(hasFooter(fallback, withoutOwner)).toBe(true);
   });
 
+  it('preserves the last host-rendered owner footer for an unconnected short-process publisher', () => {
+    _resetForTest();
+    const record = store.read(key)!;
+    expect(hasFooter(buildTurnReplyCard(record, presentation), card)).toBe(false);
+    const shortProcess = buildTurnReplyCard(record, { ...presentation, preserveStoredAskFooter: true });
+    expect(hasFooter(shortProcess, card)).toBe(true);
+  });
+
   it('refreshes owner policy when a recovery PATCH failed before permissions changed', async () => {
     const originalFooter = deadlineLine(card, 'zh');
     const patch = io.patch;
