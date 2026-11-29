@@ -75,11 +75,15 @@ const RATE_LIMIT_PATTERNS = [
   /\bexceeded retry limit\b/i,
   // Provider error ENVELOPE whose 429 is the status code, not a status word:
   //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
-  // (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows this line
-  // verbatim, plus a "Retry failed after N attempts: ..." status line). The
-  // `code` field is required so a mapping/lookup the agent prints — e.g.
-  // `{429: {count: 12}}` — cannot match.
-  /\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
+  //   Retry failed after 3 attempts: 429: {"code":"429", ...}
+  // (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows these lines
+  // verbatim). The `code` field alone cannot separate a provider envelope from
+  // an ordinary status mapping the agent prints — e.g.
+  // `const byStatus = {429: {code: 429}};` — so the match also requires the
+  // line's error-context prefix (`error:` or the retry-exhaustion line), the
+  // same "anchor 429 to rate-limit context" rule as every pattern above. The
+  // gap stays on one line so a prefix and an unrelated object cannot pair up.
+  /(?:error:|retry failed after \d+ attempts:)[^\n]{0,40}?429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Hard rate-limit signatures that often omit a wall-clock retry time.
@@ -90,7 +94,7 @@ const HARD_RATE_LIMIT_WITHOUT_TIME_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
   /\bexceeded retry limit\b/i,
-  /\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
+  /(?:error:|retry failed after \d+ attempts:)[^\n]{0,40}?429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
 
 // Quantized cooldown for hard 429-style errors without a parseable clock time.

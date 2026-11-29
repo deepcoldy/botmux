@@ -156,17 +156,43 @@ describe('detectCliUsageLimit', () => {
   });
 
   it('does not flag a 429 mapping key or bare status number as an error envelope', () => {
-    // The envelope pattern must require the provider's `code` field, otherwise
-    // ordinary code/output would trip it: a dict keyed by status, a branch on
-    // the status, a log summary.
+    // The envelope pattern must require the provider's `code` field AND an
+    // error-context prefix on the same line, otherwise ordinary code/output
+    // trips it: a dict keyed by status, a branch on the status, a log summary,
+    // or a JS Error constructed around an envelope-shaped object.
     for (const text of [
       'if (res.status === 429) { return retry(); }',
       'const byStatus = {429: {count: 12}, 500: {count: 3}}',
       'status 429: grouped by route',
+      // The inner `code: 429` field alone is not enough — a real status map can
+      // carry it. Only the line's `error:` / retry-exhaustion prefix proves a
+      // provider envelope rather than agent-printed code or tool output.
+      'const byStatus = {429: {code: 429, message: "Too many requests"}};',
+      'console.log({429: {code: 429}});',
+      'throw new Error(`429: {code: 429}`);',
     ]) {
       const result = detectCliUsageLimit(text, new Date(2026, 4, 19, 17, 30));
       expect(result.limited, `should not flag: ${text}`).toBe(false);
     }
+  });
+
+  it('detects the envelope on either the Error line or the retry-exhaustion line alone', () => {
+    const now = new Date(2026, 4, 19, 17, 30, 12);
+    // Each prefix must anchor a match by itself: Pi prints the envelope twice,
+    // but a viewport may retain only one of the two lines.
+    const retryLine = 'Retry failed after 3 attempts: 429: {"code":"429","message":"Too many requests"}';
+    const retryResult = detectCliUsageLimit(retryLine, now);
+    expect(retryResult.limited).toBe(true);
+    if (retryResult.limited) {
+      expect(retryResult.kind).toBe('rate');
+      expect(retryResult.retryLabel).toBe('5-10 min');
+    }
+    // The prefix stays on the same line as `429: {`; whitespace inside the
+    // object (including a line break before `code`) still belongs to it.
+    const pretty = 'Error: 429: {\n  "code": "429",\n  "message": "Too many requests"\n}';
+    const prettyResult = detectCliUsageLimit(pretty, now);
+    expect(prettyResult.limited).toBe(true);
+    if (prettyResult.limited) expect(prettyResult.kind).toBe('rate');
   });
 
   it('does not flag documentation/code output that mentions "Too Many Requests"', () => {
