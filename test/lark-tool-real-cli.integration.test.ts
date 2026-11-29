@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,7 +29,10 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
   let machineMode: boolean;
   beforeEach(async () => {
     verifyCli();
-    root = mkdtempSync(join(tmpdir(), 'real-lark-contract-')); requests = [];
+    // Canonicalize the temp root: a symlinked TMPDIR (e.g. the managed session
+    // tmp dir) yields --tmpfs mount targets whose parents do not exist inside
+    // the bwrap namespace, failing before the CLI even starts.
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'real-lark-contract-'))); requests = [];
     credentialTypeOverride = undefined;
     machineMode = false;
     // Build the normal isolated binding without resolving the host's business wrapper.
