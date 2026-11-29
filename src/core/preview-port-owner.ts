@@ -259,12 +259,25 @@ function readProcStat(procRoot: string, pid: number): ProcStat | undefined {
   return read.status === 'ok' ? read.stat : undefined;
 }
 
-function readLinuxTaskChildren(procRoot: string, pid: number): number[] | undefined {
+type ProcfsTaskChildrenReadResult =
+  | { status: 'ok'; children: number[] }
+  | { status: 'unsupported' }
+  | { status: 'gone' }
+  | { status: 'error' };
+
+function readLinuxTaskChildren(procRoot: string, pid: number): ProcfsTaskChildrenReadResult {
   let tids: string[];
   try {
     tids = readProcfsDir(join(procRoot, String(pid), 'task'));
-  } catch {
-    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ESRCH') {
+      // Every real procfs process has task/. Its disappearance means this lineage
+      // node exited mid-rescue and the whole pass must be retried. Synthetic proc
+      // fixtures omit task/ entirely and retain the older best-effort behavior.
+      return { status: procRoot === DEFAULT_PROC_ROOT ? 'gone' : 'unsupported' };
+    }
+    return { status: 'error' };
   }
   const out: number[] = [];
   for (const tid of tids) {
@@ -272,8 +285,13 @@ function readLinuxTaskChildren(procRoot: string, pid: number): number[] | undefi
     let raw: string;
     try {
       raw = readProcfsText(join(procRoot, String(pid), 'task', tid, 'children'));
-    } catch {
-      continue;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      // CONFIG_PROC_CHILDREN may be unavailable; keep the previous best-effort
+      // behavior for that capability gap. Real permission/I/O errors are different:
+      // a partial rescue is not evidence that the lineage is complete.
+      if (code === 'ENOENT' || code === 'ESRCH') continue;
+      return { status: 'error' };
     }
     const trimmed = raw.trim();
     if (!trimmed) continue;
@@ -283,7 +301,7 @@ function readLinuxTaskChildren(procRoot: string, pid: number): number[] | undefi
       if (Number.isSafeInteger(childPid) && childPid > 1) out.push(childPid);
     }
   }
-  return out;
+  return { status: 'ok', children: out };
 }
 
 function listProcPids(procRoot: string): number[] | undefined {
@@ -393,14 +411,14 @@ function collectProcfsSessionLineage(
     let discovered = 0;
     while (checkQueue.length > 0) {
       const pid = checkQueue.pop()!;
-      const directChildren = readLinuxTaskChildren(procRoot, pid);
-      if (!directChildren) continue;
-      for (const childPid of directChildren) {
+      const directChildrenRead = readLinuxTaskChildren(procRoot, pid);
+      if (directChildrenRead.status === 'gone' || directChildrenRead.status === 'error') return undefined;
+      if (directChildrenRead.status === 'unsupported') continue;
+      for (const childPid of directChildrenRead.children) {
         if (lineage.has(childPid)) continue;
         if (++discovered > MAX_TASK_CHILDREN_DISCOVERIES) return undefined;
         const read = readProcStatDetailed(procRoot, childPid);
-        if (read.status === 'error') return undefined;
-        if (read.status === 'gone') continue;
+        if (read.status !== 'ok') return undefined;
         startTimes.set(childPid, read.stat.startTime);
         const absorbQueue = [childPid];
         while (absorbQueue.length > 0) {
@@ -408,8 +426,7 @@ function collectProcfsSessionLineage(
           if (lineage.has(current)) continue;
           if (!startTimes.has(current)) {
             const curRead = readProcStatDetailed(procRoot, current);
-            if (curRead.status === 'error') return undefined;
-            if (curRead.status === 'gone') continue;
+            if (curRead.status !== 'ok') return undefined;
             startTimes.set(current, curRead.stat.startTime);
           }
           lineage.add(current);
@@ -442,7 +459,7 @@ export function collectSessionLineagePids(
   const seeds = roots.filter(pid => Number.isSafeInteger(pid) && pid > 1);
   if (seeds.length === 0) return new Set();
   if (procRoot === DEFAULT_PROC_ROOT && process.platform === 'darwin') {
-    const entries = darwinListLiveProcessParents({ strict: options.strict === true });
+    const entries = darwinListLiveProcessParents({ strict: options.strict === true, roots: seeds });
     if (!entries) return undefined;
     const children = new Map<number, number[]>();
     const livePids = new Set<number>();

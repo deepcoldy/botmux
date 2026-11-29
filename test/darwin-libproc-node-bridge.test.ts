@@ -190,23 +190,32 @@ function executeEmbeddedBridgeAtFdLimit(options: {
 function executeEmbeddedBridgeParents(options: {
   strict: boolean;
   pids: number[];
+  pidPasses?: number[][];
+  rootPids?: number[];
   readParent: (pid: number, errnoView: Int32Array) => { ppid: number; status: number } | { got: number; errno?: number };
   exposeErrno?: boolean;
 }): {
   logs: string[];
   thrown: unknown;
+  enumerationCount: number;
 } {
-  const { strict, pids, readParent, exposeErrno = true } = options;
+  const { strict, pids, pidPasses, rootPids = [100], readParent, exposeErrno = true } = options;
   const logs: string[] = [];
   const errnoBuf = new ArrayBuffer(4);
   const errnoView = new Int32Array(errnoBuf);
+  let activePids = pids;
+  let enumerationCount = 0;
   const symbols = {
     __error: exposeErrno ? () => errnoBuf : undefined,
     proc_listpids: (_type: number, _typeinfo: number, buffer: Uint8Array | null, _size: number) => {
-      if (!buffer) return pids.length * 4;
+      if (!buffer) {
+        activePids = pidPasses?.[Math.min(enumerationCount, pidPasses.length - 1)] ?? pids;
+        enumerationCount++;
+        return activePids.length * 4;
+      }
       const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-      pids.forEach((pid, idx) => view.setInt32(idx * 4, pid, true));
-      return pids.length * 4;
+      activePids.forEach((pid, idx) => view.setInt32(idx * 4, pid, true));
+      return activePids.length * 4;
     },
     proc_pidinfo: (pid: number, flavor: number, _arg: bigint, buffer: Uint8Array | null, _size: number) => {
       if (flavor !== 13 || !buffer) return 0;
@@ -227,7 +236,7 @@ function executeEmbeddedBridgeParents(options: {
   const source = NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr, toArrayBuffer } from 'bun:ffi';", '');
   expect(source).not.toContain('import { dlopen');
   const fakeProcess = {
-    argv: ['node', 'parents', strict ? '1' : '0'],
+    argv: ['node', 'parents', strict ? '1' : '0', JSON.stringify(rootPids)],
     exit: (code: number) => { throw { exitCode: code }; },
   };
   let thrown: unknown;
@@ -243,7 +252,7 @@ function executeEmbeddedBridgeParents(options: {
   } catch (error) {
     thrown = error;
   }
-  return { logs, thrown };
+  return { logs, thrown, enumerationCount };
 }
 
 describe('embedded Node bridge maximum FD buffer boundary', () => {
@@ -340,7 +349,25 @@ describe('embedded Node bridge strict parents enumeration', () => {
       },
     });
     expect(result.thrown).toBeUndefined();
-    expect(readsOf300).toBe(2);
+    // Two reads repair the orphan in pass 1; pass 2 confirms the root lineage is stable.
+    expect(readsOf300).toBe(3);
+    expect(JSON.parse(result.logs[0])).toEqual([[100, 1], [300, 100]]);
+  });
+
+  it('re-enumerates after an exit until the session lineage stabilizes and discovers a newly adopted child', () => {
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 200],
+      pidPasses: [[100, 200], [100, 300], [100, 300]],
+      rootPids: [100],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 200) return { got: 0, errno: DARWIN_ESRCH };
+        return { ppid: 100, status: 2 };
+      },
+    });
+    expect(result.thrown).toBeUndefined();
+    expect(result.enumerationCount).toBe(3);
     expect(JSON.parse(result.logs[0])).toEqual([[100, 1], [300, 100]]);
   });
 

@@ -882,6 +882,57 @@ describe('daemon current actor attestation', () => {
     }
   });
 
+  it('fails closed when supplemental task-children discovery is interrupted by another exit or a read error', () => {
+    const errnoError = (code: string) => Object.assign(new Error(code), { code });
+    const run = (failure: 'child-gone' | 'children-eacces') => {
+      __setProcfsLineageReaderForTest({
+        readdirSync: (path) => {
+          if (path === '/fake-proc') return ['100', '200'];
+          if (path === '/fake-proc/100/task') return ['100'];
+          throw errnoError('ENOENT');
+        },
+        readFileSync: (path) => {
+          if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+          if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
+          if (path === '/fake-proc/100/task/100/children') {
+            if (failure === 'children-eacces') throw errnoError('EACCES');
+            return '300\n';
+          }
+          if (path === '/fake-proc/300/stat') throw errnoError('ENOENT');
+          throw errnoError('ENOENT');
+        },
+      });
+      return snapshotProcessIdentities(100, '/fake-proc');
+    };
+
+    // 300 was absent from readdir and discovered through root's children file. If it
+    // disappears before stat, its live descendants may only now be visible under an
+    // already-scanned ancestor; returning root-only would silently omit them.
+    expect(run('child-gone')).toBeUndefined();
+    // A partial supplemental scan is not proof that no adopted descendants exist.
+    expect(run('children-eacces')).toBeUndefined();
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'fails closed when a real procfs lineage node loses its task directory during supplemental discovery',
+    () => {
+      const errnoError = (code: string) => Object.assign(new Error(code), { code });
+      __setProcfsLineageReaderForTest({
+        readdirSync: (path) => {
+          if (path === '/proc') return ['100', '200'];
+          if (path === '/proc/100/task') throw errnoError('ENOENT');
+          throw errnoError('ENOENT');
+        },
+        readFileSync: (path) => {
+          if (path === '/proc/100/stat') return procStat(100, 1, '1000');
+          if (path === '/proc/200/stat') throw errnoError('ENOENT');
+          throw errnoError('ENOENT');
+        },
+      });
+      expect(snapshotProcessIdentities(100)).toBeUndefined();
+    },
+  );
+
   it.skipIf(process.platform !== 'linux')(
     'remains stable under concurrent short-lived process churn on real Linux /proc',
     async () => {

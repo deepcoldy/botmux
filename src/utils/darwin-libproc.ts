@@ -622,9 +622,10 @@ if (op === 'bsd') {
   console.log(JSON.stringify(Buffer.from(b.subarray(0, Number(sz[0]))).toString('base64')));
 } else if (op === 'parents') {
   const strict = process.argv[2] === '1';
-  const pids = listPids();
-  if (!pids) { console.log('null'); process.exit(0); }
+  const failParents = () => { console.log('null'); process.exit(0); };
   if (!strict) {
+    const pids = listPids();
+    if (!pids) failParents();
     const out = [];
     for (const pid of pids) {
       if (pid === process.pid) continue;
@@ -633,52 +634,96 @@ if (op === 'bsd') {
     }
     console.log(JSON.stringify(out));
   } else {
-    const parentsByPid = new Map();
-    const children = new Map();
-    const gonePids = new Set();
-    for (const pid of pids) {
-      if (pid === process.pid) continue;
-      const info = readParent(pid);
-      if (info.status === 'error') { console.log('null'); process.exit(0); }
-      if (info.status === 'gone' || info.procStatus === 5) {
-        gonePids.add(pid);
-        continue;
-      }
-      parentsByPid.set(pid, info.ppid);
-      addChild(children, info.ppid, pid);
-    }
-    if (gonePids.size > 0) {
-      let pendingGone = [...gonePids].filter(p => children.has(p));
-      let rounds = 0, rechecks = 0;
-      while (pendingGone.length > 0) {
-        if (++rounds > 16) { console.log('null'); process.exit(0); }
-        const nextGone = new Set();
-        for (const deadParent of pendingGone) {
-          const orphans = children.get(deadParent);
-          if (!orphans) continue;
-          children.delete(deadParent);
-          for (const orphan of orphans) {
-            if (++rechecks > 256) { console.log('null'); process.exit(0); }
-            const r = readParent(orphan);
-            if (r.status === 'error') { console.log('null'); process.exit(0); }
-            if (r.status === 'gone' || r.procStatus === 5) {
-              parentsByPid.delete(orphan);
-              gonePids.add(orphan);
-              if (children.has(orphan)) nextGone.add(orphan);
-              continue;
-            }
-            if (r.ppid > 1 && !parentsByPid.has(r.ppid) && !gonePids.has(r.ppid)) {
-              console.log('null'); process.exit(0);
-            }
-            parentsByPid.set(orphan, r.ppid);
-            addChild(children, r.ppid, orphan);
-            if (gonePids.has(r.ppid)) nextGone.add(r.ppid);
-          }
+    let roots;
+    try { roots = JSON.parse(process.argv[3] || '[]'); } catch { roots = []; }
+    if (!Array.isArray(roots) || roots.length === 0
+      || roots.some(pid => !Number.isSafeInteger(pid) || pid <= 1)) failParents();
+    const scanParentPass = (pids) => {
+      const parentsByPid = new Map();
+      const children = new Map();
+      const gonePids = new Set();
+      for (const pid of pids) {
+        if (pid === process.pid) continue;
+        const info = readParent(pid);
+        if (info.status === 'error') return null;
+        if (info.status === 'gone' || info.procStatus === 5) {
+          gonePids.add(pid);
+          continue;
         }
-        pendingGone = [...nextGone];
+        parentsByPid.set(pid, info.ppid);
+        addChild(children, info.ppid, pid);
+      }
+      if (gonePids.size > 0) {
+        let pendingGone = [...gonePids].filter(p => children.has(p));
+        let rounds = 0, rechecks = 0;
+        while (pendingGone.length > 0) {
+          if (++rounds > 16) return null;
+          const nextGone = new Set();
+          for (const deadParent of pendingGone) {
+            const orphans = children.get(deadParent);
+            if (!orphans) continue;
+            children.delete(deadParent);
+            for (const orphan of orphans) {
+              if (++rechecks > 256) return null;
+              const r = readParent(orphan);
+              if (r.status === 'error') return null;
+              if (r.status === 'gone' || r.procStatus === 5) {
+                parentsByPid.delete(orphan);
+                gonePids.add(orphan);
+                if (children.has(orphan)) nextGone.add(orphan);
+                continue;
+              }
+              if (r.ppid > 1 && !parentsByPid.has(r.ppid) && !gonePids.has(r.ppid)) return null;
+              parentsByPid.set(orphan, r.ppid);
+              addChild(children, r.ppid, orphan);
+              if (gonePids.has(r.ppid)) nextGone.add(r.ppid);
+            }
+          }
+          pendingGone = [...nextGone];
+        }
+      }
+      return { parentsByPid, gonePids };
+    };
+    const rootLineage = (parentsByPid) => {
+      for (const root of roots) {
+        if (!parentsByPid.has(root)) return null;
+      }
+      const children = new Map();
+      for (const [pid, ppid] of parentsByPid) addChild(children, ppid, pid);
+      const lineage = new Set();
+      const queue = [...roots];
+      while (queue.length > 0) {
+        const pid = queue.pop();
+        if (lineage.has(pid)) continue;
+        lineage.add(pid);
+        for (const child of children.get(pid) || []) {
+          if (!lineage.has(child)) queue.push(child);
+        }
+      }
+      return lineage;
+    };
+    let previousLineage = null;
+    let out = null;
+    for (let round = 0; round < 16; round++) {
+      const pids = listPids();
+      if (!pids) failParents();
+      const pass = scanParentPass(pids);
+      if (!pass) failParents();
+      const lineage = rootLineage(pass.parentsByPid);
+      if (!lineage) failParents();
+      if (previousLineage && previousLineage.size === lineage.size
+        && [...previousLineage].every(pid => lineage.has(pid))) {
+        out = [...pass.parentsByPid.entries()];
+        break;
+      }
+      previousLineage = lineage;
+      if (round === 0 && pass.gonePids.size === 0) {
+        out = [...pass.parentsByPid.entries()];
+        break;
       }
     }
-    console.log(JSON.stringify([...parentsByPid.entries()]));
+    if (!out) failParents();
+    console.log(JSON.stringify(out));
   }
 } else if (op === 'scan-peers') {
   const tuples = JSON.parse(process.argv[2]);
@@ -858,6 +903,14 @@ export function darwinReadProcessArgsAndEnv(pid: number): DarwinProcArgs | undef
 
 const MAX_DARWIN_REPARENT_ROUNDS = 16;
 const MAX_DARWIN_REPARENT_RECHECKS = 256;
+const MAX_DARWIN_ENUMERATION_ROUNDS = 16;
+
+type DarwinParentReader = (pid: number) => DarwinProcessParentInfo | 'gone' | undefined;
+
+interface DarwinStrictParentPass {
+  parentsByPid: Map<number, number>;
+  gonePids: Set<number>;
+}
 
 function addDarwinChild(children: Map<number, number[]>, ppid: number, pid: number): void {
   const siblings = children.get(ppid);
@@ -865,27 +918,114 @@ function addDarwinChild(children: Map<number, number[]>, ppid: number, pid: numb
   else children.set(ppid, [pid]);
 }
 
+function readDarwinStrictParentPass(
+  pids: number[],
+  readParent: DarwinParentReader,
+): DarwinStrictParentPass | undefined {
+  const parentsByPid = new Map<number, number>();
+  const children = new Map<number, number[]>();
+  const gonePids = new Set<number>();
+  for (const pid of pids) {
+    const info = readParent(pid);
+    if (info === undefined) return undefined;
+    if (info === 'gone' || info.status === DARWIN_SZOMB) {
+      gonePids.add(pid);
+      continue;
+    }
+    parentsByPid.set(pid, info.ppid);
+    addDarwinChild(children, info.ppid, pid);
+  }
+  if (gonePids.size > 0) {
+    let pendingGone = [...gonePids].filter(pid => children.has(pid));
+    let rounds = 0;
+    let rechecks = 0;
+    while (pendingGone.length > 0) {
+      if (++rounds > MAX_DARWIN_REPARENT_ROUNDS) return undefined;
+      const nextGone = new Set<number>();
+      for (const deadParent of pendingGone) {
+        const orphans = children.get(deadParent);
+        if (!orphans) continue;
+        children.delete(deadParent);
+        for (const orphan of orphans) {
+          if (++rechecks > MAX_DARWIN_REPARENT_RECHECKS) return undefined;
+          const info = readParent(orphan);
+          if (info === undefined) return undefined;
+          if (info === 'gone' || info.status === DARWIN_SZOMB) {
+            parentsByPid.delete(orphan);
+            gonePids.add(orphan);
+            if (children.has(orphan)) nextGone.add(orphan);
+            continue;
+          }
+          if (info.ppid > 1 && !parentsByPid.has(info.ppid) && !gonePids.has(info.ppid)) {
+            return undefined;
+          }
+          parentsByPid.set(orphan, info.ppid);
+          addDarwinChild(children, info.ppid, orphan);
+          if (gonePids.has(info.ppid)) nextGone.add(info.ppid);
+        }
+      }
+      pendingGone = [...nextGone];
+    }
+  }
+  return { parentsByPid, gonePids };
+}
+
+function darwinRootLineage(
+  roots: readonly number[],
+  parentsByPid: ReadonlyMap<number, number>,
+): Set<number> | undefined {
+  for (const root of roots) {
+    if (!parentsByPid.has(root)) return undefined;
+  }
+  const children = new Map<number, number[]>();
+  for (const [pid, ppid] of parentsByPid) addDarwinChild(children, ppid, pid);
+  const lineage = new Set<number>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const pid = queue.pop()!;
+    if (lineage.has(pid)) continue;
+    lineage.add(pid);
+    for (const child of children.get(pid) ?? []) {
+      if (!lineage.has(child)) queue.push(child);
+    }
+  }
+  return lineage;
+}
+
+function sameDarwinPidSet(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  return a.size === b.size && [...a].every(pid => b.has(pid));
+}
+
+function darwinParentEntries(parentsByPid: ReadonlyMap<number, number>): Array<{ pid: number; ppid: number }> {
+  return [...parentsByPid].map(([pid, ppid]) => ({ pid, ppid }));
+}
+
 /**
  * Read `(pid, ppid)` for every live non-zombie process on Darwin via
  * `proc_listpids(PROC_ALL_PIDS)` + `PROC_PIDT_SHORTBSDINFO` (cross-UID readable).
  * Strict mode fails closed on any non-ESRCH error (`EPERM`/`EACCES`/truncation/etc.),
  * treats confirmed process exits (`ESRCH`/`SZOMB`) as gone, and re-reads any live child
- * whose parent disappeared mid-scan so reparenting onto a subreaper cannot drop descendants.
+ * whose parent disappeared mid-scan. After an observed exit, strict mode re-enumerates
+ * until the root-reachable PID set is stable, so a post-enumeration child adopted by an
+ * in-session subreaper cannot be omitted merely because it was absent from the first list.
  */
 export function darwinListLiveProcessParents(
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; roots?: readonly number[] } = {},
 ): Array<{ pid: number; ppid: number }> | undefined {
   const strict = options.strict === true;
+  const roots = options.roots ?? [];
+  if (strict && (roots.length === 0
+    || roots.some(pid => !Number.isSafeInteger(pid) || pid <= 1))) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
-    const pids = provider.listAllPids();
-    if (!pids) return undefined;
-    const readParent = (pid: number): DarwinProcessParentInfo | 'gone' | undefined => (
+    const readParent: DarwinParentReader = (pid) => (
       provider.readProcessParentInfo
         ? provider.readProcessParentInfo(pid)
         : provider.readProcessBsdInfo(pid)
     );
     if (!strict) {
+      const pids = provider.listAllPids();
+      if (!pids) return undefined;
       const out: Array<{ pid: number; ppid: number }> = [];
       for (const pid of pids) {
         const info = readParent(pid);
@@ -894,56 +1034,24 @@ export function darwinListLiveProcessParents(
       }
       return out;
     }
-    const parentsByPid = new Map<number, number>();
-    const children = new Map<number, number[]>();
-    const gonePids = new Set<number>();
-    for (const pid of pids) {
-      const info = readParent(pid);
-      if (info === undefined) return undefined;
-      if (info === 'gone' || info.status === DARWIN_SZOMB) {
-        gonePids.add(pid);
-        continue;
-      }
-      parentsByPid.set(pid, info.ppid);
-      addDarwinChild(children, info.ppid, pid);
+    let previousLineage: Set<number> | undefined;
+    for (let round = 0; round < MAX_DARWIN_ENUMERATION_ROUNDS; round++) {
+      const pids = provider.listAllPids();
+      if (!pids) return undefined;
+      const pass = readDarwinStrictParentPass(pids, readParent);
+      if (!pass) return undefined;
+      const lineage = darwinRootLineage(roots, pass.parentsByPid);
+      if (!lineage) return undefined;
+      const out = darwinParentEntries(pass.parentsByPid);
+      if (previousLineage && sameDarwinPidSet(previousLineage, lineage)) return out;
+      previousLineage = lineage;
+      if (round === 0 && pass.gonePids.size === 0) return out;
     }
-    if (gonePids.size > 0) {
-      let pendingGone = [...gonePids].filter(pid => children.has(pid));
-      let rounds = 0;
-      let rechecks = 0;
-      while (pendingGone.length > 0) {
-        if (++rounds > MAX_DARWIN_REPARENT_ROUNDS) return undefined;
-        const nextGone = new Set<number>();
-        for (const deadParent of pendingGone) {
-          const orphans = children.get(deadParent);
-          if (!orphans) continue;
-          children.delete(deadParent);
-          for (const orphan of orphans) {
-            if (++rechecks > MAX_DARWIN_REPARENT_RECHECKS) return undefined;
-            const info = readParent(orphan);
-            if (info === undefined) return undefined;
-            if (info === 'gone' || info.status === DARWIN_SZOMB) {
-              parentsByPid.delete(orphan);
-              gonePids.add(orphan);
-              if (children.has(orphan)) nextGone.add(orphan);
-              continue;
-            }
-            if (info.ppid > 1 && !parentsByPid.has(info.ppid) && !gonePids.has(info.ppid)) {
-              return undefined;
-            }
-            parentsByPid.set(orphan, info.ppid);
-            addDarwinChild(children, info.ppid, orphan);
-            if (gonePids.has(info.ppid)) nextGone.add(info.ppid);
-          }
-        }
-        pendingGone = [...nextGone];
-      }
-    }
-    const out: Array<{ pid: number; ppid: number }> = [];
-    for (const [pid, ppid] of parentsByPid) out.push({ pid, ppid });
-    return out;
+    return undefined;
   }
-  const raw = runNodeBunBridgeSync(['parents', strict ? '1' : '0']) as Array<[number, number]> | null;
+  const raw = runNodeBunBridgeSync([
+    'parents', strict ? '1' : '0', ...(strict ? [JSON.stringify(roots)] : []),
+  ]) as Array<[number, number]> | null;
   if (!Array.isArray(raw)) return undefined;
   return raw.map(([pid, ppid]) => ({ pid, ppid }));
 }

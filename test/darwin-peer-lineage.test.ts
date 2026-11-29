@@ -535,6 +535,31 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
     }
   });
 
+  it('re-enumerates after an observed exit until the session lineage is stable and captures newly adopted descendants', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [300, makeProc(300, 100, { tvsec: 3000n, tvusec: 30n })],
+    ]);
+    const passes = [[100, 200], [100, 300], [100, 300]];
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => passes[Math.min(enumerations++, passes.length - 1)],
+      readProcessParentInfo: (pid) => {
+        if (pid === 200) return 'gone';
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    // 200 exits after the first listAllPids; its post-enumeration child 300 is
+    // adopted by subreaper 100 and appears only in the second enumeration. A third
+    // pass proves the enlarged session lineage has stabilized.
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '300:3000.000030']);
+    expect(enumerations).toBe(3);
+  });
+
   it('rescans cleanly when a short-lived darwin descendant exits between parent enumeration and birth read', () => {
     setPlatformForTest('darwin');
     const procs = new Map<number, SyntheticProc>([
@@ -558,7 +583,9 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
     });
 
     expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '101:1001.000020']);
-    expect(parentReads105).toBe(2);
+    // One read in the first snapshot attempt; the second attempt sees the exit and
+    // performs one more stable-lineage enumeration before returning.
+    expect(parentReads105).toBe(3);
   });
 
   it('rejects same-second CLI root or peer PID replacement across worker publication and daemon attestation', async () => {
