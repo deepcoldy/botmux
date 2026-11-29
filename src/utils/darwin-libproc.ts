@@ -23,6 +23,9 @@ export const DARWIN_PROC_PIDPATHINFO_MAXSIZE = 4096;
 export const DARWIN_CTL_KERN = 1;
 export const DARWIN_KERN_PROCARGS2 = 49;
 
+// A nonzero proc_pidinfo argument includes zombies, so strict parent enumeration
+// can distinguish SZOMB from an unreadable live process.
+const SHORTBSD_INCLUDE_ZOMBIES = 1n;
 const LIBSYSTEM_DYLIB_PATH = '/usr/lib/libSystem.B.dylib';
 export const DARWIN_MAX_PID_BUFFER_BYTES = 4 * 1024 * 1024;
 export const DARWIN_MAX_FD_BUFFER_BYTES = 8 * 1024 * 1024;
@@ -393,7 +396,7 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDT_SHORTBSDINFO,
-        0n,
+        SHORTBSD_INCLUDE_ZOMBIES,
         ffi.ptr(shortBsdScratch),
         DARWIN_PROC_BSDSHORTINFO_SIZE,
       );
@@ -552,7 +555,7 @@ const readBsd = (pid) => {
 const shortBsdBuf = new Uint8Array(64);
 const readParent = (pid) => {
   shortBsdBuf.fill(0);
-  if (lib.symbols.proc_pidinfo(pid, 13, 0n, ptr(shortBsdBuf), 64) !== 64) return null;
+  if (lib.symbols.proc_pidinfo(pid, 13, ${SHORTBSD_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64) !== 64) return null;
   const dv = new DataView(shortBsdBuf.buffer);
   return { pid, ppid: dv.getUint32(4, true), status: dv.getUint32(12, true) };
 };

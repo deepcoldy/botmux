@@ -1,4 +1,5 @@
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { createServer, type Server } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -829,6 +830,35 @@ describe.skipIf(process.platform !== 'darwin')('live darwin kernel libproc socke
       const closing = server;
       server = null;
       await new Promise<void>(resolve => closing.close(() => resolve()));
+    }
+  });
+
+  it('keeps the live parent in a strict snapshot while its exited child awaits reaping', async () => {
+    // Wait for kernel-confirmed zombie state, then hold the parent until both providers finish.
+    const parent = spawn('python3', ['-c', [
+      'import os, subprocess, sys, time',
+      'child = os.fork()',
+      'if child == 0: os._exit(0)',
+      'deadline = time.monotonic() + 2',
+      'while not subprocess.check_output(["ps", "-o", "stat=", "-p", str(child)]).strip().startswith(b"Z"):',
+      '    if time.monotonic() >= deadline: raise RuntimeError("child did not exit")',
+      'print("ready", flush=True)',
+      'sys.stdin.read()',
+      'os.waitpid(child, 0)',
+    ].join('\n')], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const closed = once(parent, 'close');
+    try {
+      const ready = await Promise.race([once(parent.stdout, 'data'), closed]);
+      expect(String(ready[0]).trim()).toBe('ready');
+      for (const forceBridge of [false, true]) {
+        __setForceNodeBunBridgeForTest(forceBridge);
+        const birth = readAttestedProcessStartIdentity(parent.pid!);
+        expect(birth).toBeDefined();
+        expect(snapshotProcessIdentities(parent.pid!)).toEqual([`${parent.pid}:${birth}`]);
+      }
+    } finally {
+      parent.stdin.end();
+      await closed;
     }
   });
 
