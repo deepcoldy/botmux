@@ -192,30 +192,104 @@ interface ProcStat {
   startTime: string;
 }
 
+export interface ProcfsLineageReader {
+  readdirSync(path: string): string[];
+  readFileSync(path: string, encoding: 'utf8'): string;
+}
+
+let procfsLineageReaderOverride: ProcfsLineageReader | null = null;
+
+/** @internal Deterministic procfs injection for concurrency/errno unit tests (Vitest + Bun). */
+export function __setProcfsLineageReaderForTest(reader: ProcfsLineageReader | null): void {
+  procfsLineageReaderOverride = reader;
+}
+
+function readProcfsText(path: string): string {
+  return procfsLineageReaderOverride
+    ? procfsLineageReaderOverride.readFileSync(path, 'utf8')
+    : readFileSync(path, 'utf8');
+}
+
+function readProcfsDir(path: string): string[] {
+  return procfsLineageReaderOverride
+    ? procfsLineageReaderOverride.readdirSync(path)
+    : readdirSync(path);
+}
+
+type ProcStatReadResult =
+  | { status: 'ok'; stat: ProcStat }
+  | { status: 'gone' }
+  | { status: 'error' };
+
+const MAX_REPARENT_ROUNDS = 16;
+const MAX_REPARENT_RECHECKS = 256;
+const MAX_TASK_CHILDREN_DISCOVERIES = 256;
+
+function addChild(children: Map<number, number[]>, ppid: number, pid: number): void {
+  const siblings = children.get(ppid);
+  if (siblings) siblings.push(pid);
+  else children.set(ppid, [pid]);
+}
+
 /**
- * 读 /proc/<pid>/stat 的 ppid 与 starttime。comm 字段可以含空格与右括号，所以按
+ * 读 /proc/<pid>/stat 的 ppid 与 starttime，并区分「进程已退出（ENOENT/ESRCH）」与
+ * 权限拒绝/格式损坏等必须 fail-closed 的错误。comm 字段可以含空格与右括号，所以按
  * **最后一个** `)` 切分——与 utils/process-identity.ts 同走 utils/proc-stat.ts。
  */
-function readProcStat(procRoot: string, pid: number): ProcStat | undefined {
+function readProcStatDetailed(procRoot: string, pid: number): ProcStatReadResult {
   let raw: string;
   try {
-    raw = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+    raw = readProcfsText(join(procRoot, String(pid), 'stat'));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ESRCH') return { status: 'gone' };
+    return { status: 'error' };
+  }
+  const fields = procStatFieldsAfterComm(raw);
+  if (!fields) return { status: 'error' };
+  const ppid = Number(fields[1]);
+  const startTime = fields[PROC_STAT_STARTTIME_INDEX];
+  if (!Number.isSafeInteger(ppid) || ppid < 0) return { status: 'error' };
+  if (typeof startTime !== 'string' || !/^\d+$/.test(startTime)) return { status: 'error' };
+  return { status: 'ok', stat: { ppid, startTime } };
+}
+
+function readProcStat(procRoot: string, pid: number): ProcStat | undefined {
+  const read = readProcStatDetailed(procRoot, pid);
+  return read.status === 'ok' ? read.stat : undefined;
+}
+
+function readLinuxTaskChildren(procRoot: string, pid: number): number[] | undefined {
+  let tids: string[];
+  try {
+    tids = readProcfsDir(join(procRoot, String(pid), 'task'));
   } catch {
     return undefined;
   }
-  const fields = procStatFieldsAfterComm(raw);
-  if (!fields) return undefined;
-  const ppid = Number(fields[1]);
-  const startTime = fields[PROC_STAT_STARTTIME_INDEX];
-  if (!Number.isSafeInteger(ppid) || ppid < 0) return undefined;
-  if (typeof startTime !== 'string' || !/^\d+$/.test(startTime)) return undefined;
-  return { ppid, startTime };
+  const out: number[] = [];
+  for (const tid of tids) {
+    if (!/^\d+$/.test(tid)) continue;
+    let raw: string;
+    try {
+      raw = readProcfsText(join(procRoot, String(pid), 'task', tid, 'children'));
+    } catch {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    for (const token of trimmed.split(/\s+/)) {
+      if (!/^\d+$/.test(token)) continue;
+      const childPid = Number(token);
+      if (Number.isSafeInteger(childPid) && childPid > 1) out.push(childPid);
+    }
+  }
+  return out;
 }
 
 function listProcPids(procRoot: string): number[] | undefined {
   let entries: string[];
   try {
-    entries = readdirSync(procRoot);
+    entries = readProcfsDir(procRoot);
   } catch {
     return undefined;
   }
@@ -226,6 +300,129 @@ function listProcPids(procRoot: string): number[] | undefined {
     if (Number.isSafeInteger(pid) && pid > 0) pids.push(pid);
   }
   return pids;
+}
+
+function collectProcfsSessionLineage(
+  procRoot: string,
+  seeds: number[],
+  strict: boolean,
+): { lineage: Set<number>; startTimes: Map<number, string> } | undefined {
+  const pids = listProcPids(procRoot);
+  if (!pids) return undefined;
+  const seedSet = new Set(seeds);
+  const children = new Map<number, number[]>();
+  const startTimes = new Map<number, string>();
+  const gonePids = new Set<number>();
+
+  for (const pid of pids) {
+    const read = readProcStatDetailed(procRoot, pid);
+    if (read.status === 'ok') {
+      startTimes.set(pid, read.stat.startTime);
+      addChild(children, read.stat.ppid, pid);
+      continue;
+    }
+    if (!strict) continue;
+    // Permission errors (EACCES/EPERM), malformed stat, or a disappeared root seed
+    // cannot prove the process is absent from this session lineage: fail closed.
+    if (read.status === 'error' || seedSet.has(pid)) return undefined;
+    gonePids.add(pid);
+  }
+
+  if (strict) {
+    for (const seed of seeds) {
+      if (!startTimes.has(seed)) return undefined;
+    }
+    // If a parent exited (ENOENT/ESRCH) after we read its child's stat, the child has
+    // already been reparented (either to init or to an in-session subreaper). Re-read
+    // only those affected children so a subreaper-adopted descendant is never dropped
+    // while unrelated host exits never invalidate the snapshot.
+    if (gonePids.size > 0) {
+      let pendingGone = [...gonePids].filter(pid => children.has(pid));
+      let rounds = 0;
+      let rechecks = 0;
+      while (pendingGone.length > 0) {
+        if (++rounds > MAX_REPARENT_ROUNDS) return undefined;
+        const nextGone = new Set<number>();
+        for (const deadParent of pendingGone) {
+          const orphans = children.get(deadParent);
+          if (!orphans) continue;
+          children.delete(deadParent);
+          for (const orphan of orphans) {
+            if (++rechecks > MAX_REPARENT_RECHECKS) return undefined;
+            const read = readProcStatDetailed(procRoot, orphan);
+            if (read.status === 'error') return undefined;
+            if (read.status === 'gone') {
+              if (seedSet.has(orphan)) return undefined;
+              startTimes.delete(orphan);
+              gonePids.add(orphan);
+              if (children.has(orphan)) nextGone.add(orphan);
+              continue;
+            }
+            const newPpid = read.stat.ppid;
+            if (newPpid > 1 && !startTimes.has(newPpid) && !gonePids.has(newPpid)) {
+              return undefined;
+            }
+            startTimes.set(orphan, read.stat.startTime);
+            addChild(children, newPpid, orphan);
+            if (gonePids.has(newPpid)) nextGone.add(newPpid);
+          }
+        }
+        pendingGone = [...nextGone];
+      }
+    }
+  }
+
+  const lineage = new Set<number>();
+  const queue = [...seeds];
+  while (queue.length > 0) {
+    const pid = queue.pop()!;
+    if (lineage.has(pid)) continue;
+    lineage.add(pid);
+    for (const child of children.get(pid) ?? []) {
+      if (!lineage.has(child)) queue.push(child);
+    }
+  }
+
+  // Close the subreaper fork-then-exit window: if any process vanished during the
+  // full-host scan, also check `/proc/<pid>/task/*/children` on the collected lineage
+  // so a descendant forked after `readdir('/proc')` and reparented onto an in-session
+  // subreaper is still captured. Unavailable on kernels without CONFIG_PROC_CHILDREN
+  // or synthetic procRoot fixtures without `task/`.
+  if (strict && gonePids.size > 0) {
+    const checkQueue = [...lineage];
+    let discovered = 0;
+    while (checkQueue.length > 0) {
+      const pid = checkQueue.pop()!;
+      const directChildren = readLinuxTaskChildren(procRoot, pid);
+      if (!directChildren) continue;
+      for (const childPid of directChildren) {
+        if (lineage.has(childPid)) continue;
+        if (++discovered > MAX_TASK_CHILDREN_DISCOVERIES) return undefined;
+        const read = readProcStatDetailed(procRoot, childPid);
+        if (read.status === 'error') return undefined;
+        if (read.status === 'gone') continue;
+        startTimes.set(childPid, read.stat.startTime);
+        const absorbQueue = [childPid];
+        while (absorbQueue.length > 0) {
+          const current = absorbQueue.pop()!;
+          if (lineage.has(current)) continue;
+          if (!startTimes.has(current)) {
+            const curRead = readProcStatDetailed(procRoot, current);
+            if (curRead.status === 'error') return undefined;
+            if (curRead.status === 'gone') continue;
+            startTimes.set(current, curRead.stat.startTime);
+          }
+          lineage.add(current);
+          checkQueue.push(current);
+          for (const desc of children.get(current) ?? []) {
+            if (!lineage.has(desc)) absorbQueue.push(desc);
+          }
+        }
+      }
+    }
+  }
+
+  return { lineage, startTimes };
 }
 
 /**
@@ -244,40 +441,59 @@ export function collectSessionLineagePids(
 ): Set<number> | undefined {
   const seeds = roots.filter(pid => Number.isSafeInteger(pid) && pid > 1);
   if (seeds.length === 0) return new Set();
-  const children = new Map<number, number[]>();
   if (procRoot === DEFAULT_PROC_ROOT && process.platform === 'darwin') {
     const entries = darwinListLiveProcessParents({ strict: options.strict === true });
     if (!entries) return undefined;
+    const children = new Map<number, number[]>();
+    const livePids = new Set<number>();
     for (const { pid, ppid } of entries) {
-      const siblings = children.get(ppid);
-      if (siblings) siblings.push(pid);
-      else children.set(ppid, [pid]);
+      livePids.add(pid);
+      addChild(children, ppid, pid);
     }
-  } else {
-    const pids = listProcPids(procRoot);
-    if (!pids) return undefined;
-    for (const pid of pids) {
-      const stat = readProcStat(procRoot, pid);
-      if (!stat) {
-        if (options.strict) return undefined;
-        continue;
+    if (options.strict) {
+      for (const seed of seeds) {
+        if (!livePids.has(seed)) return undefined;
       }
-      const siblings = children.get(stat.ppid);
-      if (siblings) siblings.push(pid);
-      else children.set(stat.ppid, [pid]);
     }
-  }
-  const lineage = new Set<number>();
-  const queue = [...seeds];
-  while (queue.length > 0) {
-    const pid = queue.pop()!;
-    if (lineage.has(pid)) continue;
-    lineage.add(pid);
-    for (const child of children.get(pid) ?? []) {
-      if (!lineage.has(child)) queue.push(child);
+    const lineage = new Set<number>();
+    const queue = [...seeds];
+    while (queue.length > 0) {
+      const pid = queue.pop()!;
+      if (lineage.has(pid)) continue;
+      lineage.add(pid);
+      for (const child of children.get(pid) ?? []) {
+        if (!lineage.has(child)) queue.push(child);
+      }
     }
+    return lineage;
   }
-  return lineage;
+  return collectProcfsSessionLineage(procRoot, seeds, options.strict === true)?.lineage;
+}
+
+/**
+ * Procfs-only lineage snapshot returning each lineage PID together with the `starttime`
+ * captured in the same `/proc/<pid>/stat` read, avoiding a second read race window on
+ * short-lived descendants.
+ */
+export function collectProcfsSessionLineageStartTimes(
+  procRoot: string,
+  roots: number[],
+  options: { strict?: boolean } = {},
+): Map<number, string> | undefined {
+  const seeds = roots.filter(pid => Number.isSafeInteger(pid) && pid > 1);
+  if (seeds.length === 0) return new Map();
+  const collected = collectProcfsSessionLineage(procRoot, seeds, options.strict === true);
+  if (!collected) return undefined;
+  const out = new Map<number, string>();
+  for (const pid of collected.lineage) {
+    const startTime = collected.startTimes.get(pid);
+    if (!startTime || pid <= 1) {
+      if (options.strict) return undefined;
+      continue;
+    }
+    out.set(pid, startTime);
+  }
+  return out;
 }
 
 /** 在候选 pid 集合里找出持有该 socket inode 的进程。 */

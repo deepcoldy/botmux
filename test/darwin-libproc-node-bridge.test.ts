@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   __setDarwinLibprocProviderForTest,
   __setForceNodeBunBridgeForTest,
+  DARWIN_ESRCH,
+  DARWIN_SZOMB,
   darwinReadLiveProcessBsdInfo,
   darwinRunPeerSocketScanPass,
   NODE_BUN_BRIDGE_SCRIPT,
@@ -163,17 +165,77 @@ function executeEmbeddedBridgeAtFdLimit(options: {
     proc_pidpath: () => 0,
     sysctl: () => -1,
   };
-  const source = NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr } from 'bun:ffi';", '');
-  expect(source).not.toContain("import { dlopen, ptr }");
+  const source = NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr, toArrayBuffer } from 'bun:ffi';", '');
+  expect(source).not.toContain('import { dlopen');
   const fakeProcess = {
     argv: ['node', 'scan-peers', JSON.stringify([{ clientPort: 51_001, serverPort: 7_956 }])],
     exit: (code: number) => { throw { exitCode: code }; },
   };
   let thrown: unknown;
   try {
-    new Function('dlopen', 'ptr', 'process', 'console', 'Buffer', source)(
+    new Function('dlopen', 'ptr', 'toArrayBuffer', 'process', 'console', 'Buffer', source)(
       () => ({ symbols }),
       (buffer: unknown) => buffer,
+      undefined,
+      fakeProcess,
+      { log: (line: unknown) => logs.push(String(line)) },
+      Buffer,
+    );
+  } catch (error) {
+    thrown = error;
+  }
+  return { logs, thrown };
+}
+
+function executeEmbeddedBridgeParents(options: {
+  strict: boolean;
+  pids: number[];
+  readParent: (pid: number, errnoView: Int32Array) => { ppid: number; status: number } | { got: number; errno?: number };
+  exposeErrno?: boolean;
+}): {
+  logs: string[];
+  thrown: unknown;
+} {
+  const { strict, pids, readParent, exposeErrno = true } = options;
+  const logs: string[] = [];
+  const errnoBuf = new ArrayBuffer(4);
+  const errnoView = new Int32Array(errnoBuf);
+  const symbols = {
+    __error: exposeErrno ? () => errnoBuf : undefined,
+    proc_listpids: (_type: number, _typeinfo: number, buffer: Uint8Array | null, _size: number) => {
+      if (!buffer) return pids.length * 4;
+      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      pids.forEach((pid, idx) => view.setInt32(idx * 4, pid, true));
+      return pids.length * 4;
+    },
+    proc_pidinfo: (pid: number, flavor: number, _arg: bigint, buffer: Uint8Array | null, _size: number) => {
+      if (flavor !== 13 || !buffer) return 0;
+      const res = readParent(pid, errnoView);
+      if ('got' in res) {
+        if (res.errno !== undefined) errnoView[0] = res.errno;
+        return res.got;
+      }
+      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      view.setUint32(4, res.ppid, true);
+      view.setUint32(12, res.status, true);
+      return 64;
+    },
+    proc_pidfdinfo: () => 0,
+    proc_pidpath: () => 0,
+    sysctl: () => -1,
+  };
+  const source = NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr, toArrayBuffer } from 'bun:ffi';", '');
+  expect(source).not.toContain('import { dlopen');
+  const fakeProcess = {
+    argv: ['node', 'parents', strict ? '1' : '0'],
+    exit: (code: number) => { throw { exitCode: code }; },
+  };
+  let thrown: unknown;
+  try {
+    new Function('dlopen', 'ptr', 'toArrayBuffer', 'process', 'console', 'Buffer', source)(
+      () => ({ symbols }),
+      (buffer: unknown) => buffer,
+      exposeErrno ? (ptrBuf: ArrayBuffer) => ptrBuf : undefined,
       fakeProcess,
       { log: (line: unknown) => logs.push(String(line)) },
       Buffer,
@@ -218,5 +280,95 @@ describe('embedded Node bridge maximum FD buffer boundary', () => {
     const result = executeEmbeddedBridgeAtFdLimit({ shortFinalRead: true, changeRecheck: true });
     expect(result.thrown).toEqual({ exitCode: 0 });
     expect(result.logs).toEqual(['null']);
+  });
+});
+
+describe('embedded Node bridge strict parents enumeration', () => {
+  it('ignores unrelated ESRCH and SZOMB exits while keeping live processes', () => {
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 101, 200, 201],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 101) return { ppid: 100, status: 2 };
+        if (pid === 200) return { got: 0, errno: DARWIN_ESRCH };
+        return { ppid: 1, status: DARWIN_SZOMB };
+      },
+    });
+    expect(result.thrown).toBeUndefined();
+    expect(JSON.parse(result.logs[0])).toEqual([[100, 1], [101, 100]]);
+  });
+
+  it.each([
+    ['EPERM (1)', { got: 0, errno: 1 }],
+    ['EACCES (13)', { got: 0, errno: 13 }],
+    ['zero errno', { got: 0, errno: 0 }],
+    ['short read', { got: 32, errno: DARWIN_ESRCH }],
+  ])('fails closed when strict parent enumeration hits %s', (_label, failure) => {
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 200],
+      readParent: (pid) => (pid === 100 ? { ppid: 1, status: 2 } : failure),
+    });
+    expect(result.thrown).toEqual({ exitCode: 0 });
+    expect(result.logs).toEqual(['null']);
+  });
+
+  it('fails closed when errno inspection is unavailable even if proc_pidinfo returns 0', () => {
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 200],
+      exposeErrno: false,
+      readParent: (pid) => (pid === 100 ? { ppid: 1, status: 2 } : { got: 0, errno: DARWIN_ESRCH }),
+    });
+    expect(result.thrown).toEqual({ exitCode: 0 });
+    expect(result.logs).toEqual(['null']);
+  });
+
+  it('re-reads children reparented onto a live subreaper when their parent exits mid-scan', () => {
+    let readsOf300 = 0;
+    const result = executeEmbeddedBridgeParents({
+      strict: true,
+      // 300 is scanned while parent 200 is still alive, then 200 exits with ESRCH
+      // and the kernel reparents 300 onto live subreaper 100.
+      pids: [100, 300, 200],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 200) return { got: 0, errno: DARWIN_ESRCH };
+        readsOf300++;
+        return readsOf300 === 1 ? { ppid: 200, status: 2 } : { ppid: 100, status: 2 };
+      },
+    });
+    expect(result.thrown).toBeUndefined();
+    expect(readsOf300).toBe(2);
+    expect(JSON.parse(result.logs[0])).toEqual([[100, 1], [300, 100]]);
+  });
+
+  it('fails closed when an orphan keeps reporting a dead parent or fails re-read with EPERM', () => {
+    const stuck = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 300, 200],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 200) return { got: 0, errno: DARWIN_ESRCH };
+        return { ppid: 200, status: 2 };
+      },
+    });
+    expect(stuck.thrown).toEqual({ exitCode: 0 });
+    expect(stuck.logs).toEqual(['null']);
+
+    let readsOf300 = 0;
+    const eperm = executeEmbeddedBridgeParents({
+      strict: true,
+      pids: [100, 300, 200],
+      readParent: (pid) => {
+        if (pid === 100) return { ppid: 1, status: 2 };
+        if (pid === 200) return { got: 0, errno: DARWIN_ESRCH };
+        readsOf300++;
+        return readsOf300 === 1 ? { ppid: 200, status: 2 } : { got: 0, errno: 1 };
+      },
+    });
+    expect(eperm.thrown).toEqual({ exitCode: 0 });
+    expect(eperm.logs).toEqual(['null']);
   });
 });

@@ -1,7 +1,8 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   attestCurrentExecutionLoopbackPeer,
@@ -11,6 +12,8 @@ import {
   snapshotProcessIdentities,
 } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
+import { __setProcfsLineageReaderForTest } from '../src/core/preview-port-owner.js';
+import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { __resetLoopbackPeersCacheForTest } from '../src/utils/loopback-peers.js';
 
 function procStat(pid: number, ppid: number, start: string): string {
@@ -64,6 +67,9 @@ function activeScheduledSession(): any {
 }
 
 describe('daemon current actor attestation', () => {
+  afterEach(() => {
+    __setProcfsLineageReaderForTest(null);
+  });
   it('derives the HTTP client pid from the live kernel socket tuple', async () => {
     const procRoot = mkdtempSync(join(tmpdir(), 'actor-peer-'));
     mkdirSync(join(procRoot, 'net'), { recursive: true });
@@ -740,6 +746,180 @@ describe('daemon current actor attestation', () => {
     writeProc(procRoot, 103, 100, '1300');
     expect(snapshotProcessIdentities(100, procRoot)).toEqual(['100:1000', '103:1300']);
   });
+
+  it('tolerates unrelated short-lived ENOENT/ESRCH exits while failing closed on EACCES, EPERM, EISDIR, and missing root', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-proc-enoent-'));
+    try {
+      writeProc(procRoot, 100, 1, '1000');
+      writeProc(procRoot, 101, 100, '1100');
+      // Unrelated PID directory whose stat already vanished (real ENOENT race between readdir and readFile).
+      mkdirSync(join(procRoot, '999'), { recursive: true });
+
+      expect(snapshotProcessIdentities(100, procRoot)).toEqual(['100:1000', '101:1100']);
+
+      // Non-ENOENT filesystem error (EISDIR on stat) must still fail closed.
+      mkdirSync(join(procRoot, '998', 'stat'), { recursive: true });
+      expect(snapshotProcessIdentities(100, procRoot)).toBeUndefined();
+      rmSync(join(procRoot, '998'), { recursive: true, force: true });
+
+      // Root PID itself missing stat (ENOENT) must fail closed.
+      rmSync(join(procRoot, '100', 'stat'));
+      expect(snapshotProcessIdentities(100, procRoot)).toBeUndefined();
+    } finally {
+      rmSync(procRoot, { recursive: true, force: true });
+    }
+
+    // Deterministic errno checks via procfs reader seam (works identically under root UID 0).
+    const errnoError = (code: string) => Object.assign(new Error(code), { code });
+    const runWithErrno = (targetPid: number, code: string) => {
+      __setProcfsLineageReaderForTest({
+        readdirSync: (path) => (path === '/fake-proc' ? ['100', '101', '999'] : []),
+        readFileSync: (path) => {
+          if (path === `/fake-proc/${targetPid}/stat`) throw errnoError(code);
+          if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+          if (path === '/fake-proc/101/stat') return procStat(101, 100, '1100');
+          if (path === '/fake-proc/999/stat') return procStat(999, 1, '9990');
+          throw errnoError('ENOENT');
+        },
+      });
+      return snapshotProcessIdentities(100, '/fake-proc');
+    };
+
+    expect(runWithErrno(999, 'ENOENT')).toEqual(['100:1000', '101:1100']);
+    expect(runWithErrno(999, 'ESRCH')).toEqual(['100:1000', '101:1100']);
+    expect(runWithErrno(999, 'EACCES')).toBeUndefined();
+    expect(runWithErrno(999, 'EPERM')).toBeUndefined();
+    expect(runWithErrno(100, 'ENOENT')).toBeUndefined();
+    expect(runWithErrno(100, 'ESRCH')).toBeUndefined();
+  });
+
+  it('tracks procfs orphans reparented to an in-session subreaper vs init, closes subreaper fork-exit races, and fails closed on inconsistent orphans', () => {
+    const errnoError = (code: string) => Object.assign(new Error(code), { code });
+
+    // 1. Subreaper reparent race: 300 is scanned while parent 200 is alive (ppid=200),
+    // then 200 exits (ENOENT) and kernel reparents 300 onto subreaper cliPid 100.
+    // Meanwhile unrelated 901 is scanned with ppid=900, 900 exits (ESRCH), 901 reparents to init (1).
+    let reads300 = 0;
+    let reads901 = 0;
+    __setProcfsLineageReaderForTest({
+      readdirSync: (path) => {
+        if (path === '/fake-proc') return ['100', '300', '200', '901', '900'];
+        throw errnoError('ENOENT');
+      },
+      readFileSync: (path) => {
+        if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+        if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
+        if (path === '/fake-proc/900/stat') throw errnoError('ESRCH');
+        if (path === '/fake-proc/300/stat') {
+          reads300++;
+          return reads300 === 1 ? procStat(300, 200, '3000') : procStat(300, 100, '3000');
+        }
+        if (path === '/fake-proc/901/stat') {
+          reads901++;
+          return reads901 === 1 ? procStat(901, 900, '9010') : procStat(901, 1, '9010');
+        }
+        throw errnoError('ENOENT');
+      },
+    });
+    expect(snapshotProcessIdentities(100, '/fake-proc')).toEqual(['100:1000', '300:3000']);
+    expect(reads300).toBe(2);
+    expect(reads901).toBe(2);
+
+    // 2. Post-readdir fork-then-exit adopted by in-session subreaper: 200 exits (ENOENT)
+    // after forking 300 (absent from initial readdir), and 300 is now visible under 100/task/*/children.
+    __setProcfsLineageReaderForTest({
+      readdirSync: (path) => {
+        if (path === '/fake-proc') return ['100', '200'];
+        if (path === '/fake-proc/100/task') return ['100'];
+        throw errnoError('ENOENT');
+      },
+      readFileSync: (path) => {
+        if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+        if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
+        if (path === '/fake-proc/100/task/100/children') return '300\n';
+        if (path === '/fake-proc/300/stat') return procStat(300, 100, '3000');
+        throw errnoError('ENOENT');
+      },
+    });
+    expect(snapshotProcessIdentities(100, '/fake-proc')).toEqual(['100:1000', '300:3000']);
+
+    // 3. Inconsistent orphan (real filesystem): 300 always claims dead parent 200 -> fail closed.
+    __setProcfsLineageReaderForTest(null);
+    const stuckRoot = mkdtempSync(join(tmpdir(), 'actor-proc-stuck-'));
+    try {
+      writeProc(stuckRoot, 100, 1, '1000');
+      mkdirSync(join(stuckRoot, '200'), { recursive: true });
+      writeProc(stuckRoot, 300, 200, '3000');
+      expect(snapshotProcessIdentities(100, stuckRoot)).toBeUndefined();
+    } finally {
+      rmSync(stuckRoot, { recursive: true, force: true });
+    }
+
+    // 4. Orphan re-read fails with EACCES or points to an unknown non-init parent -> fail closed.
+    for (const outcome of ['EACCES', 'unknown-ppid'] as const) {
+      let reads = 0;
+      __setProcfsLineageReaderForTest({
+        readdirSync: (path) => {
+          if (path === '/fake-proc') {
+            reads = 0;
+            return ['100', '300', '200'];
+          }
+          return [];
+        },
+        readFileSync: (path) => {
+          if (path === '/fake-proc/100/stat') return procStat(100, 1, '1000');
+          if (path === '/fake-proc/200/stat') throw errnoError('ENOENT');
+          if (path === '/fake-proc/300/stat') {
+            reads++;
+            if (reads === 1) return procStat(300, 200, '3000');
+            if (outcome === 'EACCES') throw errnoError('EACCES');
+            return procStat(300, 8888, '3000');
+          }
+          throw errnoError('ENOENT');
+        },
+      });
+      expect(snapshotProcessIdentities(100, '/fake-proc')).toBeUndefined();
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'remains stable under concurrent short-lived process churn on real Linux /proc',
+    async () => {
+      // Launch background churn workers that continuously fork and exit short-lived
+      // processes (both outside and inside the host process table) while we take
+      // repeated strict lineage snapshots of the current process.
+      const churn = Array.from({ length: 4 }, () => spawn(
+        '/bin/sh',
+        ['-c', 'while true; do /bin/true; done'],
+        { stdio: 'ignore', detached: true },
+      ));
+      try {
+        // Wait briefly so churn loops are actively spawning/exiting.
+        await new Promise(r => setTimeout(r, 100));
+        const selfStart = readProcessStartIdentity(process.pid);
+        expect(selfStart).toBeDefined();
+        const selfToken = `${process.pid}:${selfStart}`;
+        for (let i = 0; i < 30; i++) {
+          const snap = snapshotProcessIdentities(process.pid);
+          expect(snap).toBeDefined();
+          expect(snap).toContain(selfToken);
+          await new Promise(r => setTimeout(r, 10));
+        }
+      } finally {
+        for (const child of churn) {
+          if (child.pid) {
+            try { process.kill(-child.pid, 'SIGKILL'); } catch { /* exited */ }
+          }
+          try { child.kill('SIGKILL'); } catch { /* exited */ }
+        }
+        await Promise.all(churn.map(child => new Promise<void>(resolve => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          child.once('exit', () => resolve());
+        })));
+      }
+    },
+    15_000,
+  );
 
   it('rejects an adopt session that never published its CLI pid', async () => {
     const procRoot = mkdtempSync(join(tmpdir(), 'actor-proc-'));

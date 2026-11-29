@@ -14,6 +14,7 @@ export const DARWIN_PROC_FP_SHARED = 1;
 export const DARWIN_SOCKINFO_TCP = 2;
 export const DARWIN_TCPS_ESTABLISHED = 4;
 export const DARWIN_SZOMB = 5;
+export const DARWIN_ESRCH = 3;
 
 export const DARWIN_PROC_FDINFO_SIZE = 8;
 export const DARWIN_PROC_BSDINFO_SIZE = 136;
@@ -72,8 +73,12 @@ export interface DarwinProcArgs {
 export interface DarwinLibprocProvider {
   listAllPids(): number[] | undefined;
   readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined;
-  /** PROC_PIDT_SHORTBSDINFO is readable across UIDs and used for complete parent enumeration. */
-  readProcessParentInfo?(pid: number): DarwinProcessParentInfo | undefined;
+  /**
+   * PROC_PIDT_SHORTBSDINFO is readable across UIDs and used for complete parent enumeration.
+   * Returns `'gone'` only when the kernel confirms `ESRCH` (process exited and was reaped);
+   * returns `undefined` on any permission/truncation/unknown error so strict callers fail closed.
+   */
+  readProcessParentInfo?(pid: number): DarwinProcessParentInfo | 'gone' | undefined;
   listProcessSocketFds(pid: number): number[] | 'overflow' | undefined;
   readProcessSocketFdInfo(pid: number, fd: number): DarwinSocketFdEntry | undefined;
   readProcessPath(pid: number): string | undefined;
@@ -244,6 +249,8 @@ function isBunRuntime(): boolean {
 
 interface BunFfiSymbols {
   ptr: (buf: ArrayBufferView) => unknown;
+  toArrayBuffer?: (ptr: unknown, byteOffset: number, byteLength: number) => ArrayBuffer;
+  __error?: () => unknown;
   proc_listpids: (type: number, typeinfo: number, buffer: unknown, buffersize: number) => number;
   proc_pidinfo: (pid: number, flavor: number, arg: bigint, buffer: unknown, buffersize: number) => number;
   proc_pidfdinfo: (pid: number, fd: number, flavor: number, buffer: unknown, buffersize: number) => number;
@@ -317,20 +324,22 @@ function getBunFfiSymbols(): BunFfiSymbols | null {
   }
   try {
     const require = createRequire(import.meta.url);
-    const { dlopen, ptr } = require('bun:ffi') as {
+    const { dlopen, ptr, toArrayBuffer } = require('bun:ffi') as {
       dlopen: (path: string, defs: Record<string, { args: string[]; returns: string }>) => {
-        symbols: Omit<BunFfiSymbols, 'ptr'>;
+        symbols: Omit<BunFfiSymbols, 'ptr' | 'toArrayBuffer'>;
       };
       ptr: (buf: ArrayBufferView) => unknown;
+      toArrayBuffer?: (pointer: unknown, byteOffset: number, byteLength: number) => ArrayBuffer;
     };
     const lib = dlopen(LIBSYSTEM_DYLIB_PATH, {
+      __error: { args: [], returns: 'ptr' },
       proc_listpids: { args: ['u32', 'u32', 'ptr', 'i32'], returns: 'i32' },
       proc_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32'], returns: 'i32' },
       proc_pidfdinfo: { args: ['i32', 'i32', 'i32', 'ptr', 'i32'], returns: 'i32' },
       proc_pidpath: { args: ['i32', 'ptr', 'u32'], returns: 'i32' },
       sysctl: { args: ['ptr', 'u32', 'ptr', 'ptr', 'ptr', 'usize'], returns: 'i32' },
     });
-    cachedBunFfi = { ptr, ...lib.symbols };
+    cachedBunFfi = { ptr, toArrayBuffer, ...lib.symbols };
     return cachedBunFfi;
   } catch {
     cachedBunFfi = null;
@@ -345,6 +354,15 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
   const pathScratch = new Uint8Array(DARWIN_PROC_PIDPATHINFO_MAXSIZE);
   const mibScratch = new Int32Array(3);
   const sizeScratch = new BigUint64Array(1);
+  let errnoView: Int32Array | null = null;
+  try {
+    const errPtr = ffi.__error?.();
+    if (errPtr && ffi.toArrayBuffer) {
+      errnoView = new Int32Array(ffi.toArrayBuffer(errPtr, 0, 4));
+    }
+  } catch {
+    errnoView = null;
+  }
 
   return {
     listAllPids(): number[] | undefined {
@@ -390,9 +408,10 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       return parseDarwinProcessBsdInfo(pid, bsdScratch);
     },
 
-    readProcessParentInfo(pid: number): DarwinProcessParentInfo | undefined {
+    readProcessParentInfo(pid: number): DarwinProcessParentInfo | 'gone' | undefined {
       if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
       shortBsdScratch.fill(0);
+      if (errnoView) errnoView[0] = 0;
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDT_SHORTBSDINFO,
@@ -400,7 +419,10 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
         ffi.ptr(shortBsdScratch),
         DARWIN_PROC_BSDSHORTINFO_SIZE,
       );
-      if (got !== DARWIN_PROC_BSDSHORTINFO_SIZE) return undefined;
+      const err = got <= 0 && errnoView ? errnoView[0] : 0;
+      if (got !== DARWIN_PROC_BSDSHORTINFO_SIZE) {
+        return got <= 0 && err === DARWIN_ESRCH ? 'gone' : undefined;
+      }
       return parseDarwinProcessParentInfo(pid, shortBsdScratch);
     },
 
@@ -499,14 +521,24 @@ function resolveBunExecutableForNodeBridge(): string | null {
  */
 /** @internal Exported so tests can execute the embedded bridge with a mock libproc. */
 export const NODE_BUN_BRIDGE_SCRIPT = `
-import { dlopen, ptr } from 'bun:ffi';
+import { dlopen, ptr, toArrayBuffer } from 'bun:ffi';
 const lib = dlopen('/usr/lib/libSystem.B.dylib', {
+  __error: { args: [], returns: 'ptr' },
   proc_listpids: { args: ['u32', 'u32', 'ptr', 'i32'], returns: 'i32' },
   proc_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32'], returns: 'i32' },
   proc_pidfdinfo: { args: ['i32', 'i32', 'i32', 'ptr', 'i32'], returns: 'i32' },
   proc_pidpath: { args: ['i32', 'ptr', 'u32'], returns: 'i32' },
   sysctl: { args: ['ptr', 'u32', 'ptr', 'ptr', 'ptr', 'usize'], returns: 'i32' },
 });
+let errnoView = null;
+try {
+  const errPtr = typeof lib.symbols.__error === 'function' ? lib.symbols.__error() : null;
+  if (errPtr && typeof toArrayBuffer === 'function') {
+    errnoView = new Int32Array(toArrayBuffer(errPtr, 0, 4));
+  }
+} catch {
+  errnoView = null;
+}
 const dec = new TextDecoder();
 const cstr = (b, o, n) => {
   let e = o, lim = Math.min(b.length, o + n);
@@ -555,9 +587,16 @@ const readBsd = (pid) => {
 const shortBsdBuf = new Uint8Array(64);
 const readParent = (pid) => {
   shortBsdBuf.fill(0);
-  if (lib.symbols.proc_pidinfo(pid, 13, ${SHORTBSD_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64) !== 64) return null;
+  if (errnoView) errnoView[0] = 0;
+  const got = lib.symbols.proc_pidinfo(pid, 13, ${SHORTBSD_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64);
+  const err = got <= 0 && errnoView ? errnoView[0] : 0;
+  if (got !== 64) return got <= 0 && err === ${DARWIN_ESRCH} ? { status: 'gone' } : { status: 'error' };
   const dv = new DataView(shortBsdBuf.buffer);
-  return { pid, ppid: dv.getUint32(4, true), status: dv.getUint32(12, true) };
+  return { status: 'ok', pid, ppid: dv.getUint32(4, true), procStatus: dv.getUint32(12, true) };
+};
+const addChild = (map, ppid, pid) => {
+  const arr = map.get(ppid);
+  if (arr) arr.push(pid); else map.set(ppid, [pid]);
 };
 const op = process.argv[1];
 if (op === 'bsd') {
@@ -585,14 +624,62 @@ if (op === 'bsd') {
   const strict = process.argv[2] === '1';
   const pids = listPids();
   if (!pids) { console.log('null'); process.exit(0); }
-  const out = [];
-  for (const pid of pids) {
-    if (pid === process.pid) continue;
-    const info = readParent(pid);
-    if (!info && strict) { console.log('null'); process.exit(0); }
-    if (info && info.status !== 5) out.push([pid, info.ppid]);
+  if (!strict) {
+    const out = [];
+    for (const pid of pids) {
+      if (pid === process.pid) continue;
+      const info = readParent(pid);
+      if (info.status === 'ok' && info.procStatus !== 5) out.push([pid, info.ppid]);
+    }
+    console.log(JSON.stringify(out));
+  } else {
+    const parentsByPid = new Map();
+    const children = new Map();
+    const gonePids = new Set();
+    for (const pid of pids) {
+      if (pid === process.pid) continue;
+      const info = readParent(pid);
+      if (info.status === 'error') { console.log('null'); process.exit(0); }
+      if (info.status === 'gone' || info.procStatus === 5) {
+        gonePids.add(pid);
+        continue;
+      }
+      parentsByPid.set(pid, info.ppid);
+      addChild(children, info.ppid, pid);
+    }
+    if (gonePids.size > 0) {
+      let pendingGone = [...gonePids].filter(p => children.has(p));
+      let rounds = 0, rechecks = 0;
+      while (pendingGone.length > 0) {
+        if (++rounds > 16) { console.log('null'); process.exit(0); }
+        const nextGone = new Set();
+        for (const deadParent of pendingGone) {
+          const orphans = children.get(deadParent);
+          if (!orphans) continue;
+          children.delete(deadParent);
+          for (const orphan of orphans) {
+            if (++rechecks > 256) { console.log('null'); process.exit(0); }
+            const r = readParent(orphan);
+            if (r.status === 'error') { console.log('null'); process.exit(0); }
+            if (r.status === 'gone' || r.procStatus === 5) {
+              parentsByPid.delete(orphan);
+              gonePids.add(orphan);
+              if (children.has(orphan)) nextGone.add(orphan);
+              continue;
+            }
+            if (r.ppid > 1 && !parentsByPid.has(r.ppid) && !gonePids.has(r.ppid)) {
+              console.log('null'); process.exit(0);
+            }
+            parentsByPid.set(orphan, r.ppid);
+            addChild(children, r.ppid, orphan);
+            if (gonePids.has(r.ppid)) nextGone.add(r.ppid);
+          }
+        }
+        pendingGone = [...nextGone];
+      }
+    }
+    console.log(JSON.stringify([...parentsByPid.entries()]));
   }
-  console.log(JSON.stringify(out));
 } else if (op === 'scan-peers') {
   const tuples = JSON.parse(process.argv[2]);
   const pids = listPids();
@@ -769,33 +856,94 @@ export function darwinReadProcessArgsAndEnv(pid: number): DarwinProcArgs | undef
   return parseDarwinProcArgs2(Buffer.from(b64, 'base64'));
 }
 
+const MAX_DARWIN_REPARENT_ROUNDS = 16;
+const MAX_DARWIN_REPARENT_RECHECKS = 256;
+
+function addDarwinChild(children: Map<number, number[]>, ppid: number, pid: number): void {
+  const siblings = children.get(ppid);
+  if (siblings) siblings.push(pid);
+  else children.set(ppid, [pid]);
+}
+
 /**
  * Read `(pid, ppid)` for every live non-zombie process on Darwin via
  * `proc_listpids(PROC_ALL_PIDS)` + `PROC_PIDT_SHORTBSDINFO` (cross-UID readable).
- * Strict mode treats any enumeration failure as an incomplete snapshot.
+ * Strict mode fails closed on any non-ESRCH error (`EPERM`/`EACCES`/truncation/etc.),
+ * treats confirmed process exits (`ESRCH`/`SZOMB`) as gone, and re-reads any live child
+ * whose parent disappeared mid-scan so reparenting onto a subreaper cannot drop descendants.
  */
 export function darwinListLiveProcessParents(
   options: { strict?: boolean } = {},
 ): Array<{ pid: number; ppid: number }> | undefined {
+  const strict = options.strict === true;
   const provider = getInProcessDarwinProvider();
   if (provider) {
     const pids = provider.listAllPids();
     if (!pids) return undefined;
-    const out: Array<{ pid: number; ppid: number }> = [];
-    for (const pid of pids) {
-      const info = provider.readProcessParentInfo
+    const readParent = (pid: number): DarwinProcessParentInfo | 'gone' | undefined => (
+      provider.readProcessParentInfo
         ? provider.readProcessParentInfo(pid)
-        : provider.readProcessBsdInfo(pid);
-      if (!info) {
-        if (options.strict) return undefined;
+        : provider.readProcessBsdInfo(pid)
+    );
+    if (!strict) {
+      const out: Array<{ pid: number; ppid: number }> = [];
+      for (const pid of pids) {
+        const info = readParent(pid);
+        if (!info || info === 'gone' || info.status === DARWIN_SZOMB) continue;
+        out.push({ pid, ppid: info.ppid });
+      }
+      return out;
+    }
+    const parentsByPid = new Map<number, number>();
+    const children = new Map<number, number[]>();
+    const gonePids = new Set<number>();
+    for (const pid of pids) {
+      const info = readParent(pid);
+      if (info === undefined) return undefined;
+      if (info === 'gone' || info.status === DARWIN_SZOMB) {
+        gonePids.add(pid);
         continue;
       }
-      if (info.status === DARWIN_SZOMB) continue;
-      out.push({ pid, ppid: info.ppid });
+      parentsByPid.set(pid, info.ppid);
+      addDarwinChild(children, info.ppid, pid);
     }
+    if (gonePids.size > 0) {
+      let pendingGone = [...gonePids].filter(pid => children.has(pid));
+      let rounds = 0;
+      let rechecks = 0;
+      while (pendingGone.length > 0) {
+        if (++rounds > MAX_DARWIN_REPARENT_ROUNDS) return undefined;
+        const nextGone = new Set<number>();
+        for (const deadParent of pendingGone) {
+          const orphans = children.get(deadParent);
+          if (!orphans) continue;
+          children.delete(deadParent);
+          for (const orphan of orphans) {
+            if (++rechecks > MAX_DARWIN_REPARENT_RECHECKS) return undefined;
+            const info = readParent(orphan);
+            if (info === undefined) return undefined;
+            if (info === 'gone' || info.status === DARWIN_SZOMB) {
+              parentsByPid.delete(orphan);
+              gonePids.add(orphan);
+              if (children.has(orphan)) nextGone.add(orphan);
+              continue;
+            }
+            if (info.ppid > 1 && !parentsByPid.has(info.ppid) && !gonePids.has(info.ppid)) {
+              return undefined;
+            }
+            parentsByPid.set(orphan, info.ppid);
+            addDarwinChild(children, info.ppid, orphan);
+            if (gonePids.has(info.ppid)) nextGone.add(info.ppid);
+          }
+        }
+        pendingGone = [...nextGone];
+      }
+    }
+    const out: Array<{ pid: number; ppid: number }> = [];
+    for (const [pid, ppid] of parentsByPid) out.push({ pid, ppid });
     return out;
   }
-  const raw = runNodeBunBridgeSync(['parents', options.strict ? '1' : '0']) as Array<[number, number]> | null;
+  const raw = runNodeBunBridgeSync(['parents', strict ? '1' : '0']) as Array<[number, number]> | null;
   if (!Array.isArray(raw)) return undefined;
   return raw.map(([pid, ppid]) => ({ pid, ppid }));
 }
