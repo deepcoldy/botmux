@@ -1,0 +1,171 @@
+import { bytedcliCustomCommandMatches, bytedcliPolicyArray, parseBytedcliCommandPath,
+  isBytedcliForbiddenParameterFlag } from './bytedcli-command-path.js';
+
+export interface BytedcliCommandParameter {
+  readonly name: string;
+  readonly type: 'string' | 'integer' | 'number' | 'boolean';
+  readonly required?: boolean;
+  readonly choices?: readonly string[];
+  readonly min?: number;
+  readonly max?: number;
+}
+export type BytedcliDeclaredEffect = 'unknown' | 'read' | 'write' | {
+  readonly default: 'read' | 'write';
+  readonly rules: readonly {readonly flag: string; readonly equals: string; readonly effect: 'read' | 'write'}[];
+};
+export interface BytedcliCustomCommandRule {
+  readonly path: readonly string[];
+  readonly rule: 'machine' | 'actor' | 'deny';
+  readonly parameters?: {readonly flags: readonly BytedcliCommandParameter[]; readonly positionals: readonly BytedcliCommandParameter[]};
+  readonly effect?: BytedcliDeclaredEffect;
+}
+function invalid(): never { throw new Error('invalid_command_declaration'); }
+function record(raw: unknown, allowed: readonly string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(raw))) invalid();
+  for (const key of Reflect.ownKeys(raw)) {
+    const desc = Object.getOwnPropertyDescriptor(raw, key)!;
+    if (typeof key !== 'string' || !allowed.includes(key) || !desc.enumerable || !Object.hasOwn(desc, 'value')) invalid();
+  }
+  return raw as Record<string, unknown>;
+}
+const bounded = (raw: unknown): raw is string => typeof raw === 'string' && raw.length > 0 && raw.length <= 4096
+  && raw.trim() === raw && !/[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(raw);
+export function bytedcliParameterAccepts(spec: BytedcliCommandParameter, value: string): boolean {
+  if (!bounded(value) || spec.choices && !spec.choices.includes(value)) return false;
+  if (spec.type === 'boolean') return value === 'true' || value === 'false';
+  if (spec.type === 'string') return true;
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) return false;
+  const number = Number(value);
+  return Number.isFinite(number) && (spec.type !== 'integer' || /^-?(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(number))
+    && (spec.min === undefined || number >= spec.min) && (spec.max === undefined || number <= spec.max);
+}
+function parameter(raw: unknown, flag: boolean): BytedcliCommandParameter {
+  const row = record(raw, ['name', 'type', 'required', 'choices', 'min', 'max']);
+  if (typeof row.name !== 'string' || !(flag ? /^--[a-z][a-z0-9-]{0,63}$/ : /^[a-z][a-z0-9-]{0,63}$/).test(row.name)
+    || flag && (isBytedcliForbiddenParameterFlag(row.name) || ['--site', '--json', '--no-auto-upgrade'].includes(row.name))
+    || !['string', 'integer', 'number', ...(flag ? ['boolean'] : [])].includes(row.type as string)
+    || Object.hasOwn(row, 'required') && typeof row.required !== 'boolean') invalid();
+  if ((Object.hasOwn(row, 'min') || Object.hasOwn(row, 'max')) && !['integer','number'].includes(row.type as string)) invalid();
+  for (const key of ['min','max']) if (Object.hasOwn(row,key) && (typeof row[key] !== 'number' || !Number.isFinite(row[key])
+    || row.type === 'integer' && !Number.isSafeInteger(row[key]))) invalid();
+  if (typeof row.min === 'number' && typeof row.max === 'number' && row.min > row.max) invalid();
+  const spec = {...row} as unknown as BytedcliCommandParameter;
+  if (Object.hasOwn(row, 'choices')) {
+    const choices = bytedcliPolicyArray(row.choices, 64);
+    if (!choices.length || new Set(choices).size !== choices.length || choices.some(value => !bounded(value)
+      || !bytedcliParameterAccepts({...spec, choices: undefined}, value))) invalid();
+    return Object.freeze({...spec, choices: Object.freeze([...choices]) as readonly string[]});
+  }
+  return Object.freeze(spec);
+}
+export function parseBytedcliCommandDeclaration(raw: unknown): BytedcliCustomCommandRule {
+  const row = record(raw, ['path', 'rule', 'parameters', 'effect']);
+  if (!['machine', 'actor', 'deny'].includes(row.rule as string)) invalid();
+  const path = parseBytedcliCommandPath(row.path);
+  let parameters: BytedcliCustomCommandRule['parameters'];
+  if (Object.hasOwn(row, 'parameters')) {
+    const rec = record(row.parameters, ['flags', 'positionals']);
+    const flags = bytedcliPolicyArray(rec.flags, 64).map(raw => parameter(raw, true));
+    const positionals = bytedcliPolicyArray(rec.positionals, 16).map(raw => parameter(raw, false));
+    if (new Set([...flags,...positionals].map(p => p.name)).size !== flags.length + positionals.length
+      || positionals.some((p,i) => p.required && positionals.slice(0,i).some(prior => !prior.required))) invalid();
+    parameters = Object.freeze({flags:Object.freeze(flags), positionals:Object.freeze(positionals)});
+  }
+  let effect: BytedcliDeclaredEffect | undefined;
+  if (Object.hasOwn(row,'effect')) {
+    if (['unknown','read','write'].includes(row.effect as string)) effect = row.effect as BytedcliDeclaredEffect;
+    else {
+      const rec = record(row.effect, ['default','rules']);
+      if (!parameters || !['read','write'].includes(rec.default as string)) invalid();
+      const seen = new Set<string>();
+      const rules = bytedcliPolicyArray(rec.rules, 32).map(raw => {
+        const condition = record(raw, ['flag','equals','effect']);
+        const spec = parameters!.flags.find(p => p.name === condition.flag), key = JSON.stringify([condition.flag,condition.equals]);
+        if (!spec || typeof condition.equals !== 'string' || !bytedcliParameterAccepts(spec, condition.equals)
+          || !['read','write'].includes(condition.effect as string) || seen.has(key)) invalid();
+        seen.add(key);
+        return Object.freeze({flag:spec.name, equals:condition.equals, effect:condition.effect as 'read'|'write'});
+      });
+      if (!rules.length) invalid();
+      effect = Object.freeze({default:rec.default as 'read'|'write', rules:Object.freeze(rules)});
+    }
+    // A read declaration must never accept arbitrary, potentially mutating options/subcommands.
+    if (effect !== 'unknown' && !parameters) invalid();
+  }
+  return Object.freeze({path, rule:row.rule as BytedcliCustomCommandRule['rule'],
+    ...(parameters ? {parameters} : {}), ...(effect !== undefined ? {effect} : {})});
+}
+function argumentsOf(command: BytedcliCustomCommandRule, argv: readonly string[]): Map<string,string> {
+  const values = new Map<string,string>();
+  if (!command.parameters) return values;
+  const offset = argv[0] === '--json' ? 3 : 2;
+  const args = argv.slice(offset + command.path.length), positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!, equal = token.indexOf('='), name = equal < 0 ? token : token.slice(0,equal);
+    const positionalSpec=command.parameters.positionals[positional.length];
+    if (!token.startsWith('-') || /^-\d/.test(token) && positionalSpec && ['integer','number'].includes(positionalSpec.type)) {
+      positional.push(token); continue;
+    }
+    const spec = command.parameters.flags.find(p => p.name === name);
+    if (!spec || values.has(name)) invalid();
+    const value = equal >= 0 ? token.slice(equal + 1) : spec.type === 'boolean' ? 'true' : args[++i];
+    if (equal < 0 && value?.startsWith('-') && value!=='-' && !(['integer','number'].includes(spec.type) && /^-\d/.test(value))) invalid();
+    if (value === undefined || !bytedcliParameterAccepts(spec,value)) invalid();
+    values.set(name,value);
+  }
+  if (positional.length > command.parameters.positionals.length) invalid();
+  for (const spec of command.parameters.flags) if (spec.required && !values.has(spec.name)) invalid();
+  command.parameters.positionals.forEach((spec,i) => {
+    const value = positional[i];
+    if (value === undefined ? spec.required : !bytedcliParameterAccepts(spec,value)) invalid();
+    if (value !== undefined) values.set(spec.name,value);
+  });
+  return values;
+}
+/** All matching schemas constrain the invocation. Identity-only legacy rows are
+ * neutral for classification; an explicit unknown/write declaration is a floor. */
+export function evaluateBytedcliCommandDeclarations(argv: readonly string[], commands: readonly BytedcliCustomCommandRule[]): 'read'|'write'|'unknown' {
+  const effects: ('read'|'write'|'unknown')[] = [];
+  const arities=new Map<string,string>();
+  for (const command of commands) {
+    if (!bytedcliCustomCommandMatches(command.path,argv)) continue;
+    for(const spec of command.parameters?.flags??[]) {
+      const arity=spec.type==='boolean'?'switch':'value';
+      if(arities.has(spec.name)&&arities.get(spec.name)!==arity)invalid();
+      arities.set(spec.name,arity);
+    }
+    const values = argumentsOf(command,argv), effect = command.effect;
+    if (effect === undefined) continue;
+    if (typeof effect === 'string') effects.push(effect);
+    else {
+      const matches = effect.rules.filter(rule => {
+        const spec=command.parameters!.flags.find(p=>p.name===rule.flag)!;
+        const value=values.get(rule.flag)??(spec.type==='boolean'?'false':undefined);
+        return value!==undefined && (spec.type==='integer'||spec.type==='number'?Number(value)===Number(rule.equals):value===rule.equals);
+      });
+      effects.push(matches.length ? matches.some(rule => rule.effect === 'write') ? 'write' : 'read' : effect.default);
+    }
+  }
+  return effects.includes('unknown') || !effects.length ? 'unknown' : effects.includes('write') ? 'write' : 'read';
+}
+
+/** Boolean declarations describe switch presence. Commander switches do not
+ * consume a following boolean or accept =false; translate after staging bytes. */
+export function normalizeBytedcliDeclaredBooleanFlags(argv: readonly string[], commands: readonly BytedcliCustomCommandRule[]): string[] {
+  const switches=new Set(commands.filter(c=>bytedcliCustomCommandMatches(c.path,argv))
+    .flatMap(c=>c.parameters?.flags.filter(p=>p.type==='boolean').map(p=>p.name)??[]));
+  return argv.flatMap(arg=>{
+    const equal=arg.indexOf('='),name=equal<0?arg:arg.slice(0,equal);
+    if(!switches.has(name)||equal<0)return [arg];
+    return arg.slice(equal+1)==='true'?[name]:[];
+  });
+}
+
+/** Display a range for conditional declarations instead of guessing without argv. */
+export function bytedcliDeclaredEffectSummary(commands: readonly BytedcliCustomCommandRule[]): 'read'|'write'|'unknown'|'conditional' {
+  const effects = commands.map(c=>c.effect).filter(e=>e !== undefined);
+  if (!effects.length || effects.includes('unknown')) return 'unknown';
+  if (effects.includes('write')) return 'write';
+  return effects.some(e=>typeof e === 'object') ? 'conditional' : 'read';
+}

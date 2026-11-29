@@ -1,0 +1,88 @@
+import React from 'react';
+import TestRenderer, {act} from 'react-test-renderer';
+import { expect, it } from 'vitest';
+import { BytedcliCommandRuleEditor } from '../src/dashboard/web/bytedcli-command-rule-editor.js';
+import { BYTEDCLI_COMMAND_DISCOVERY_SCHEMA, type BytedcliCommandDiscovery } from '../src/core/bytedcli-command-discovery-protocol.js';
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+const discovered: BytedcliCommandDiscovery = {schema: BYTEDCLI_COMMAND_DISCOVERY_SCHEMA, cliVersion: '0.199.0',
+  path: ['new-service', 'inspect'], description: 'Inspect a resource', parameters: {flags: [{name: '--id', type: 'integer', required: true, min: 1}], positionals: []},
+  warnings: [{code: 'short_alias', parameter: '--id'}]};
+async function form(onDiscover: (path: readonly string[], signal: AbortSignal) => Promise<BytedcliCommandDiscovery>) {
+  const saves: any[] = [];
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {renderer = TestRenderer.create(React.createElement(BytedcliCommandRuleEditor, {
+    disabled: false, supported: true, declarationsSupported: true, discoverySupported: true, onDiscover,
+    onSave: async (_previous: any, command: any) => {saves.push(command); return true;}, children: () => null,
+  } as any));});
+  const control = (action: string) => renderer.root.findByProps({'data-action': action});
+  await act(async () => control('bytedcli-rule-add').props.onClick());
+  const typePath = async (value: string) => act(async () => control('bytedcli-rule-command').props.onChange({currentTarget: {value}}));
+  await typePath('new-service inspect');
+  return {renderer, control, saves, typePath, close: () => act(async () => renderer.unmount())};
+}
+it('imports into the editable draft, resets effect for review and saves through the existing declaration path', async () => {
+  const p = await form(async () => discovered);
+  try {
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    await act(async () => p.control('bytedcli-rule-discover').props.onClick());
+    expect(p.control('bytedcli-parameter-flag-0-name').props.value).toBe('--id');
+    expect(p.control('bytedcli-parameter-flag-0-required').props.checked).toBe(true);
+    expect(p.control('bytedcli-parameter-flag-0-min').props.value).toBe('1');
+    expect(p.control('bytedcli-rule-effect').props.value).toBe('unknown');
+    expect(p.control('bytedcli-rule-discovery-result').props.role).toBe('status');
+    expect(p.saves).toEqual([]);
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toEqual([{path: discovered.path, rule: 'actor', parameters: discovered.parameters, effect: 'read'}]);
+  } finally {await p.close();}
+});
+it('keeps manual draft parameters after failed native discovery', async () => {
+  const p = await form(async () => {throw Error('command_not_found');});
+  try {
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-parameter-flag-add').props.onClick());
+    await act(async () => p.control('bytedcli-parameter-flag-0-name').props.onChange({currentTarget: {value: '--manual'}}));
+    await act(async () => p.control('bytedcli-rule-discover').props.onClick());
+    expect(p.control('bytedcli-rule-discovery-error').props.role).toBe('alert');
+    expect(p.control('bytedcli-parameter-flag-0-name').props.value).toBe('--manual');
+    expect(p.control('bytedcli-rule-command').props.value).toBe('new-service inspect');
+    expect(p.saves).toEqual([]);
+  } finally {await p.close();}
+});
+it('preserves native enum values containing commas when the imported draft is saved', async () => {
+  const parameters = {flags: [{name:'--label', type:'string' as const, choices:['a,b', 'plain']}], positionals:[]};
+  const p = await form(async () => ({...discovered, parameters}));
+  try {
+    await act(async () => p.control('bytedcli-rule-discover').props.onClick());
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves[0].parameters).toEqual(parameters);
+  } finally {await p.close();}
+});
+it('aborts discovery when the path changes and ignores a late response for the previous path', async () => {
+  let finish!: (value: BytedcliCommandDiscovery) => void, signal!: AbortSignal;
+  const pending = new Promise<BytedcliCommandDiscovery>(resolve => {finish = resolve;});
+  const p = await form(async (_path, nextSignal) => {signal = nextSignal; return pending;});
+  try {
+    await act(async () => {void p.control('bytedcli-rule-discover').props.onClick();});
+    expect(p.control('bytedcli-rule-save').props.disabled).toBe(true);
+    await p.typePath('new-service future');
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish(discovered));
+    expect(p.renderer.root.findAllByProps({'data-action': 'bytedcli-rule-discovery-result'})).toHaveLength(0);
+    expect(p.renderer.root.findAllByProps({'data-action': 'bytedcli-parameter-flag-0-name'})).toHaveLength(0);
+    expect(p.control('bytedcli-rule-command').props.value).toBe('new-service future');
+  } finally {await p.close();}
+});
+it('cancels a pending import without letting its late result populate a newly opened form', async () => {
+  let finish!: (value: BytedcliCommandDiscovery) => void;
+  const p = await form(async () => new Promise(resolve => {finish = resolve;}));
+  try {
+    await act(async () => {void p.control('bytedcli-rule-discover').props.onClick();});
+    await act(async () => p.control('bytedcli-rule-cancel').props.onClick());
+    await act(async () => p.control('bytedcli-rule-add').props.onClick());
+    await act(async () => finish(discovered));
+    expect(p.control('bytedcli-rule-command').props.value).toBe('');
+    expect(p.control('bytedcli-rule-parameters').props.checked).toBe(false);
+    expect(p.saves).toEqual([]);
+  } finally {await p.close();}
+});

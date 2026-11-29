@@ -7,7 +7,9 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_ERROR_CODES, parseBytedcliExecRequest,
   type BytedcliExecErrorCode, type BytedcliExecResponse, type BytedcliEffectiveIdentity } from '../cli/bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
+import { parseBytedcliOperation, applyBytedcliOperationDeclarations, isBytedcliWriteLike, BytedcliOperationPolicyError } from './bytedcli-operation-policy.js';
+import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
+import type {BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
 import type { DaemonSession } from './types.js';
 import type { BytedcliAuthorityResult, BytedcliAuthorityRequestContext } from './bytedcli-broker-authority.js';
@@ -23,7 +25,11 @@ import type { ProcessIdentity } from './current-actor-attestation.js';
 import { createBytedcliHostOperationPolicyReader, type BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operation-policy.js';
 import { projectBytedcliOperationPolicyStatus } from './bytedcli-operation-policy-config.js';
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { discoverBytedcliCommand, BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
+import type { BytedcliCommandDiscovery } from './bytedcli-command-discovery-protocol.js';
+import { parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
 export interface BytedcliBrokerDependencies {
+  readonly discoverCommand?: (path: readonly string[], signal: AbortSignal) => Promise<BytedcliCommandDiscovery>;
   readonly findSession?: (id: string) => DaemonSession | undefined;
   readonly operationPolicy?: () => BytedcliHostOperationPolicySnapshot;
   readonly authority: (sessionId:string,peer:ProcessIdentity,operation:BytedcliOperation,context?:BytedcliAuthorityRequestContext) => Promise<BytedcliAuthorityResult>;
@@ -70,9 +76,34 @@ async function joinOwnedWork(work:readonly Promise<unknown>[]):Promise<void>{
 }
 export class BytedcliBroker {
   private preauth=0;private closed=false;
+  private discoveries=0;
   private readonly owners=new Set<BytedcliRequestOwner>();
   private readonly retiring=new Map<string,Promise<void>>();
   constructor(private readonly deps:BytedcliBrokerDependencies){}
+  get commandDiscoverySupported(): boolean {return !!this.deps.discoverCommand && !this.closed;}
+  async discoverCommand(rawPath: unknown, signal: AbortSignal): Promise<BytedcliCommandDiscovery> {
+    const path = parseBytedcliCustomCommandPath(rawPath);
+    if (!this.commandDiscoverySupported) throw new BytedcliCommandDiscoveryError('discovery_unavailable');
+    if (this.discoveries >= 2) throw new BytedcliCommandDiscoveryError('busy');
+    const owner: BytedcliRequestOwner = {controller: new AbortController(), work: Promise.resolve()};
+    const abort = () => owner.controller.abort();
+    signal.addEventListener('abort', abort, {once: true});
+    if (signal.aborted) abort();
+    let deadline = false;
+    const timer = setTimeout(() => {deadline = true; abort();}, 25_000);
+    this.discoveries++; this.owners.add(owner);
+    const work = Promise.resolve().then(() => this.deps.discoverCommand!(path, owner.controller.signal));
+    owner.work = work.then(() => {}, () => {});
+    try {
+      const result = await work;
+      if (owner.controller.signal.aborted || this.closed) throw new BytedcliCommandDiscoveryError(deadline ? 'timeout' : 'cancelled');
+      return result;
+    } catch (error) {
+      if (deadline) throw new BytedcliCommandDiscoveryError('timeout');
+      throw error;
+    }
+    finally {clearTimeout(timer); signal.removeEventListener('abort', abort); this.discoveries--; this.owners.delete(owner);}
+  }
   operationPolicyStatus(policy?: TriggerUserAuthConfig) {
     // Only selected strict ByteCloud mode previews host rules. Disabling keeps
     // a dormant admin preview without applying policy to legacy execution.
@@ -103,9 +134,10 @@ export class BytedcliBroker {
     let effectiveIdentity:BytedcliEffectiveIdentity={kind:'none'};
     let requestId='unparsed',operationId='unparsed';
     let operationEffect: BytedcliOperation['effect'] | undefined;
+    let commandDeclarations: readonly BytedcliCustomCommandRule[] | undefined;
     const unsafeWrite=()=>submitted&&write&&executorOutcome!=='rejected';
     const failed=(code:BytedcliExecErrorCode):BytedcliExecResponse=>{
-      const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{})};
+      const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{}),...(commandDeclarations?{commandDeclarations}:{})};
       return unsafeWrite()?{...rejected,effectiveIdentity,outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown'}:rejected;
     };
     const abort=()=>controller.abort();
@@ -118,7 +150,7 @@ export class BytedcliBroker {
       requestId=request.requestId;owner.sessionId=request.sessionId;
       owner.workerGeneration=this.deps.currentWorkerGeneration?.(request.sessionId);
       if(owner.workerGeneration!==undefined&&!this.freezeGeneration(owner,owner.workerGeneration))return answer(res,403,failed('execution_stale'));
-      const operation=parseBytedcliOperation(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
+      let operation=parseBytedcliOperation(request.argv,request.inputs);operationId=operation.id;write=isBytedcliWriteLike(operation.effect);
       operationEffect=operation.effect;
       const peer=await resolveProtectedExecutionPeer(req,rawBody,request.sessionId,'bytedcli-exec',this.deps.findSession ?? (() => undefined));
       if(controller.signal.aborted)return answer(res,408,failed(deadline?'timeout':'cancelled'));
@@ -128,6 +160,13 @@ export class BytedcliBroker {
       const result=await this.deps.authority(request.sessionId,peer.peer,operation,{signal:controller.signal,
         freezeGeneration:generation=>this.freezeGeneration(owner,generation)});
       if(!result.ok)return answer(res,403,failed(result.errorCode));
+      if (/^unknown\.[a-f0-9]{64}$/.test(operation.id)) {
+        const matches = [...result.authority.operationPolicy?.globalPolicy?.customCommands??[],...result.authority.operationPolicy?.botPolicy?.customCommands??[]]
+          .filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv));
+        if (matches.length) commandDeclarations = Object.freeze(matches);
+        operation=applyBytedcliOperationDeclarations(operation,matches);
+        operationEffect=operation.effect;write=isBytedcliWriteLike(operation.effect);
+      }
       if(!this.freezeGeneration(owner,result.authority.workerGeneration))return answer(res,403,failed('execution_stale'));
       const current=await result.authority.recheck();
       if(current)return answer(res,403,failed(current));
@@ -143,13 +182,18 @@ export class BytedcliBroker {
         : await this.deps.executor.execute(execution);
       executorOutcome=response.outcome;
       effectiveIdentity=response.effectiveIdentity;
+      if (response.operationEffect !== undefined && response.operationEffect !== operation.effect) {
+        operationEffect=response.operationEffect;
+        commandDeclarations=response.commandDeclarations;
+        write=isBytedcliWriteLike(response.operationEffect);
+      }
       // A refusal/unknown result releases no business data or authority. Do
       // not start another delegated verifier after its executor deadline;
       // successful results still require the frozen result-authority check.
       const refused = response.outcome === 'rejected' || response.outcome === 'write_outcome_unknown';
       const after=refused && result.authority.current ? result.authority.current() : await result.authority.recheck();
       if(after||controller.signal.aborted)return answer(res,403,failed(after??(deadline?'timeout':'cancelled')));
-      answer(res,200,{...response,operationEffect:operation.effect});
+      answer(res,200,{...response,operationEffect:operationEffect,commandDeclarations});
     }catch(error){
       const code:BytedcliExecErrorCode=error instanceof BytedcliOperationPolicyError?error.code
         :controller.signal.aborted?(deadline?'timeout':'cancelled')
@@ -208,7 +252,9 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
     executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.id === 'skill-api.oncall.knowledge.search' ? mcpApi(input) : httpApi(input),audit:new BytedcliBrokerAudit(layout.auditRoot),networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
     if(closed)await executor.close();return executor;
   })();
-  return new BytedcliBroker({findSession:host.findSession,operationPolicy,personalLeases:getLeases,currentWorkerGeneration:id=>host.findSession(id)?.workerGeneration,authority:(sessionId,peer,operation,context)=>resolveBytedcliAuthority({...host,operationPolicy,contains:ds=>{
+  return new BytedcliBroker({discoverCommand: (path, signal) => discoverBytedcliCommand(path, {
+    privateRoot: layout.privateRoot, trustedCli, networkEnv: layout.networkEnv,
+  }, signal),findSession:host.findSession,operationPolicy,personalLeases:getLeases,currentWorkerGeneration:id=>host.findSession(id)?.workerGeneration,authority:(sessionId,peer,operation,context)=>resolveBytedcliAuthority({...host,operationPolicy,contains:ds=>{
     if(bytecloudBrokerEnabled(host.policy(ds)))markBytedcliStrictSession(ds);
     if(layout.unavailableReason || !layout.runtimeStillCurrent()) return false;
     return bytedcliContainmentAvailable(ds,layout.protectedRoots);

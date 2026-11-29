@@ -683,6 +683,7 @@ import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsable
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
 import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation-presets.js';
+import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
@@ -14906,6 +14907,29 @@ function effectiveBotSandboxMode(cfg: BotConfig): SandboxMode {
 //   • `tools['user-token'].basis=expiry-check`：只看该人自己的 token 文件。
 // 已知过期时间才带 expiresAt / refreshExpiresAt。不回 token 内容，也不因为
 // 查询一个人而列出其他人。非法 open_id 直接 400，避免拼进文件路径。
+ipcRoute('POST', '/api/bot-bytedcli-command-discovery', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res, 1024);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'path')) {
+    return jsonRes(res, 400, {ok: false, error: 'invalid_custom_command'});
+  }
+  const controller = new AbortController(), abort = () => controller.abort();
+  req.once('aborted', abort);
+  const responseClosed = () => {if (!res.writableEnded) abort();};
+  res.once('close', responseClosed);
+  try {
+    const broker = requestBytedcliBrokers.get(req);
+    if (!broker?.commandDiscoverySupported) return jsonRes(res, 503, {ok: false, error: 'discovery_unavailable'});
+    const command = await broker.discoverCommand(body.path, controller.signal);
+    jsonRes(res, 200, {ok: true, command});
+  } catch (error) {
+    const code = error instanceof BytedcliCommandDiscoveryError ? error.code
+      : (error as Error)?.message === 'registered_command' ? 'registered_command'
+      : (error as Error)?.message === 'invalid_custom_command' ? 'invalid_custom_command' : 'discovery_unavailable';
+    jsonRes(res, code === 'busy' ? 429 : code === 'discovery_unavailable' ? 503 : 400, {ok: false, error: code});
+  } finally {req.off('aborted', abort); res.off('close', responseClosed);}
+}));
+
 ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req, res) => {
   try {
     const openIdRaw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('openId');
@@ -14941,6 +14965,7 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
       ok: true,
       policy,
       bytedcliOperationPolicy: requestBytedcliBrokers.get(req)?.operationPolicyStatus(cfg.triggerUserAuth),
+      bytedcliCommandDiscoverySupported: requestBytedcliBrokers.get(req)?.commandDiscoverySupported === true,
       bytedcliOperationPresets: readPluginBytedcliOperationPresets(currentBindings),
       authorizedCount,
       credentialSource: credentialSourceOf(policy),

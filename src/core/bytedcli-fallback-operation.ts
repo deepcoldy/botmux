@@ -1,14 +1,11 @@
 import { createHash } from 'node:crypto';
+import { isBytedcliControlWord, bytedcliForbiddenFlags as forbiddenFlags, bytedcliCredentialFlag as credentialFlag } from './bytedcli-custom-commands.js';
 
 /** Unknown IDs are deliberately not policy keys. Hash the complete canonical
  * argv so neither guessed effects nor an arbitrary human label grants access. */
 export function bytedcliFallbackOperationId(argv: readonly string[]): string {
   return `unknown.${createHash('sha256').update(JSON.stringify(argv)).digest('hex')}`;
 }
-const controlWords = new Set(['auth', 'profile', 'profiles', 'self', 'plugin', 'plugins', 'upgrade', 'update-cli',
-  'install', 'uninstall', 'completion', 'completions', 'mcp', 'skill', 'skills', 'credential', 'credentials', 'login', 'logout']);
-const forbiddenFlags = /^(?:--(?:as|profile|auth-site|bytecloud-user-jwt-file|jwt-file|token|ak|sk|vdc|network-profile|ai-auth-.+|socks5-proxy|http-proxy|http-header|http-debug|http-print|http-trace-file|http-body-limit|http-timeout-ms|http-retry-.+|jq|nomask|no-redact|debug|tls1\.2|color|no-color|version|all-help|help)|-d|-V|-h)$/;
-const credentialFlag = /^--(?:.*-)?(?:access-token|refresh-token|id-token|user-token|token-file|jwt|jwt-file|authorization|cookie|password|secret|client-secret|credential|credentials|identity|profile)(?:-.*)?$/;
 export function assertBytedcliNoIdentityOverrides(argv: readonly string[], reviewedFlags: readonly string[] = []): void {
   for (const arg of argv) {
     const flag = arg.split('=', 1)[0]!;
@@ -34,7 +31,7 @@ export function parseBytedcliFallbackArgv(argv: readonly string[]): string[] {
   if (!result.length || !/^[a-z][a-z0-9-]*$/.test(result[0]!) || result[0] === 'config') throw new Error('unsupported_operation');
   // Be conservative even when options intervene between nested commands.
   for (const word of result) {
-    if (controlWords.has(word) || word.startsWith('+')) throw new Error('unsupported_operation');
+    if (isBytedcliControlWord(word) || word.startsWith('+')) throw new Error('unsupported_operation');
   }
   return [...(json ? ['--json'] : []), '--site', 'cn', ...result];
 }

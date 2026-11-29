@@ -13,7 +13,7 @@ import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduled
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
 import {effectiveScheduleChatIds} from '../services/schedule-store.js';
@@ -27,6 +27,7 @@ import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
+  /** Return the registry's stable normalized object; configuration writes replace it. */
   readonly policy: (ds: DaemonSession) => TriggerUserAuthConfig | undefined;
   readonly contains: (ds: DaemonSession) => boolean;
   readonly canTalk: (ds: DaemonSession, openId?: string, memberUnionId?: string) => boolean;
@@ -80,12 +81,13 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     const botPolicy = parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy);
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
+    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
-      const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy);
+      const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
       executionIdentity = selected.identity;
     }
-  } catch { return fail('operation_policy_invalid'); }
+  } catch(error) { return fail(error instanceof BytedcliOperationPolicyError ? error.code : 'operation_policy_invalid'); }
   const fingerprint = bytedcliSafeFingerprint([policyKey, globalSnapshot.revision]);
   const needsActor = executionIdentity === 'actor' || operation.effect === 'auth';
   if (!deps.contains(ds)) return fail('broker_containment_unavailable');
@@ -131,7 +133,8 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     if (!currentTurnPeerAttestationStable(proof,input) || ds.worker !== worker
       || (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) !== identityTurn
       || stable(callerFor(ds,identityTurn)) !== callerKey) return 'execution_stale';
-    if (stable(deps.policy(ds)) !== policyKey || credentialSourceOf(deps.policy(ds),'bytecloud') !== source) return 'policy_changed';
+    if (deps.policy(ds) !== policy || stable(deps.policy(ds)) !== policyKey
+      || credentialSourceOf(deps.policy(ds),'bytecloud') !== source) return 'policy_changed';
     try {
       const current = deps.operationPolicy?.();
       if (current && (current.errorCode || current.revision !== globalSnapshot.revision)) return 'policy_changed';

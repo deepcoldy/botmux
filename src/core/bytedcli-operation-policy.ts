@@ -5,9 +5,11 @@ import {
 } from '../cli/bytedcli-exec-protocol.js';
 import { matchBytedcliBusinessCommand, matchBytedcliBusinessHelp } from './bytedcli-business-command-catalog.js';
 import { assertBytedcliNoIdentityOverrides, bytedcliFallbackOperationId, parseBytedcliFallbackArgv } from './bytedcli-fallback-operation.js';
+import { evaluateBytedcliCommandDeclarations, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
 import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_GRAMMAR,
+  BYTEDCLI_OPERATION_CATALOG,
   type BytedcliFlagValidator, type BytedcliGrammarFlag, type BytedcliGrammarEntry,
   type BytedcliOperationEffect, type BytedcliOperationRegion, type BytedcliOperationExecution,
 } from './bytedcli-operation-catalog.js';
@@ -50,6 +52,13 @@ export class BytedcliOperationPolicyError extends Error {
 function deny(): never { throw new BytedcliOperationPolicyError(); }
 export function assertBytedcliAuditedRelease(release: string): void {
   if (release !== BYTEDCLI_AUDITED_RELEASE) throw new BytedcliOperationPolicyError('unsupported_cli_version');
+}
+/** Reclassify only fallback descriptors, preserving their canonical ID and bytes. */
+export function applyBytedcliOperationDeclarations(operation: BytedcliOperation,
+  declarations: readonly BytedcliCustomCommandRule[] = []): BytedcliOperation {
+  if (!/^unknown\.[a-f0-9]{64}$/.test(operation.id)) return operation;
+  try { return Object.freeze({...operation,effect:evaluateBytedcliCommandDeclarations(operation.argv,declarations)}); }
+  catch { deny(); }
 }
 
 type Validator = (value: string) => boolean;
@@ -114,7 +123,7 @@ function parseTokens(argv: readonly string[], entry: Entry): Parsed {
   }
   return { words, values, flags };
 }
-function paths(entry: Entry): readonly (readonly string[])[] {
+function paths(entry: Pick<Entry,'path'|'aliases'>): readonly (readonly string[])[] {
   return [entry.path, ...entry.aliases];
 }
 // Root option arities from audited CLI 0.199.0 (including hidden options and
@@ -128,8 +137,8 @@ const nativeGlobalArities = new Map<string, 'flag' | 'value'>([
     '--http-print', '--http-trace-file', '--http-body-limit', '--http-timeout-ms', '--http-retry-count',
     '--http-retry-base-delay-ms', '--http-retry-max-delay-ms'].map(name => [name, 'value'] as const),
 ]);
-function hasRegisteredLegacyCommand(argv: readonly string[]): boolean {
-  return entries.some(entry => paths(entry).some(path => {
+function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonly Pick<Entry,'path'|'aliases'|'flags'>[] = entries): boolean {
+  return candidates.some(entry => paths(entry).filter(path=>path.length>0).some(path => {
     const flags = [...entry.flags, ...common]; // command-local arity wins
     const memo = new Map<string, boolean>();
     const visit = (index: number, matched: number, separator = false): boolean => {
@@ -213,7 +222,8 @@ function buildOperation(entry: Entry, parsed: Parsed, rest: string[], inputs: By
 /** Closed schema for the reviewed release. Snapshots are base64 wire bytes,
  * never host paths. Auth/help descriptors must use their host adapters rather
  * than generic business CLI execution. */
-export function parseBytedcliOperation(argv: readonly string[], inputs?: BytedcliExecInputs): BytedcliOperation {
+export function parseBytedcliOperation(argv: readonly string[], inputs?: BytedcliExecInputs,
+  declarations: readonly BytedcliCustomCommandRule[] = []): BytedcliOperation {
   const args = validateBytedcliArgv(argv);
   const snapshots = inputs === undefined ? {} : parseBytedcliExecInputs(inputs);
   const skillApi = matchSkillApi(args, snapshots);
@@ -241,12 +251,19 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
   try { help = parseTokens(args, { id: 'help', path: [], aliases: [], effect: 'help', flags: [] }); } catch { /* business path */ }
   if (!help || !BYTEDCLI_OPERATION_GRAMMAR.helpGroups.some(({ path }) => path.length === help.words.length && path.every((word, index) => help.words[index] === word))) {
     try {
-      const businessHelp = matchBytedcliBusinessHelp(args);
+      // Built-in tokenizers know their own boolean flags. A validated manual
+      // path has no catalog overlap and uses its declaration's arities instead.
+      let declaredCanonical: string[] | undefined;
+      try { const canonical = parseBytedcliFallbackArgv(args);
+        const catalogMatch = hasRegisteredLegacyCommand(args,BYTEDCLI_OPERATION_CATALOG.map(entry=>({...entry,flags:[]})));
+        if (!catalogMatch) declaredCanonical = canonical;
+      } catch { /* registered parsers still decide */ }
+      const businessHelp = declaredCanonical ? undefined : matchBytedcliBusinessHelp(args);
       if (businessHelp) {
         if (Object.keys(snapshots).length) deny();
         return result(`help.${businessHelp.join('.')}`, 'help', [...businessHelp, '--help'], {});
       }
-      const business = matchBytedcliBusinessCommand(args);
+      const business = declaredCanonical ? undefined : matchBytedcliBusinessCommand(args);
       if (business) {
         assertBytedcliNoIdentityOverrides(args, business.entry.requiredRuntime === 'python3' ? ['--http-timeout-ms'] : []);
         const staged: BytedcliStagedInput[] = [];
@@ -261,7 +278,7 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
         if (snapshots.stdinBase64 !== undefined && !business.argv.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
         return result(business.entry.id, business.entry.effect, business.argv, {}, staged, 'isolated-native', business.entry.requiredRuntime);
       }
-      const canonical = parseBytedcliFallbackArgv(args);
+      const canonical = declaredCanonical ?? parseBytedcliFallbackArgv(args);
       const staged: BytedcliStagedInput[] = [];
       for (let index = 0; index < canonical.length; index++) {
         const flag = canonical[index]!;
@@ -273,7 +290,7 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
         staged.push({ id: id === '-' ? 'stdin' : id, flag, argvIndex: index, dataBase64, encoding: 'binary' });
       }
       if (snapshots.stdinBase64 !== undefined && !canonical.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
-      return result(bytedcliFallbackOperationId(canonical), 'unknown', canonical, {}, staged, 'isolated-native');
+      return result(bytedcliFallbackOperationId(canonical), evaluateBytedcliCommandDeclarations(canonical,declarations), canonical, {}, staged, 'isolated-native');
     } catch { deny(); }
   }
   const parsed = help;
