@@ -2,20 +2,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { _getPending, _resetForTest, invalidateAll, registerHostAsk, setAskOwnerResolver,
-  setCanTalkChecker, setCardDispatcher } from '../src/core/ask-broker.js';
+import {
+  _getPending, _resetForTest, getAskSnapshot, invalidateAll, registerHostAsk, releaseExplicitAskHandoff,
+  restorePersistedAsks, setAskPersistStore, setAskOwnerResolver, setCanTalkChecker, setCardDispatcher, submitCustomReply,
+} from '../src/core/ask-broker.js';
 import { createAskOwnerResolver } from '../src/core/ask-owner-answer.js';
-import type { PendingAsk } from '../src/core/ask-types.js';
+import { createAskPersistStore } from '../src/core/ask-persist-store.js';
+import type { CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { deadlineLine } from '../src/im/lark/ask-card-look.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 
 const key = { larkAppId: 'app', sessionId: 'session', turnId: 'turn' };
 const route = { chatId: 'oc_chat', rootMessageId: 'om_root' };
+const askInput: CreateAskInput = {
+  larkAppId: key.larkAppId, sessionId: key.sessionId, ...route,
+  originKind: 'host_explicit', requestId: 'ask', timeoutMs: 60_000,
+  answererOpenId: 'ou_collaborator',
+  questions: [{ prompt: 'Which review thread?', inputMode: 'text', multiSelect: false, options: [] }],
+};
 const presentation = { showProcess: true, showToolResults: true, canStop: false };
 let dir: string;
 let store: TurnReplyCardStore;
 let card: PendingAsk;
+let waiting: ReturnType<typeof registerHostAsk>;
 let admin: boolean;
 let remote: string;
 let io: TurnReplyCardTransport;
@@ -28,22 +38,26 @@ const markdown = (node: unknown): string[] => {
 const hasFooter = (body: string, ask: PendingAsk) => markdown(JSON.parse(body))
   .some(content => content.split('\n')[0] === deadlineLine(ask, 'zh'));
 
-beforeEach(async () => {
-  vi.useFakeTimers(); _resetForTest();
-  dir = mkdtempSync(join(tmpdir(), 'ask-owner-display-'));
-  store = new TurnReplyCardStore(dir); admin = true;
+function wireBroker() {
   setCanTalkChecker(() => true);
   setAskOwnerResolver(createAskOwnerResolver({
     session: () => ({ ...key, ...route, ownerOpenId: 'ou_owner' }),
     botOwner: () => undefined, canOperate: () => admin, isPeerBot: () => false,
   }));
   setCardDispatcher({ async send(ask) { card = ask; return { messageId: 'om_ask' }; } });
-  io = { render: record => buildTurnReplyCard(record, presentation), beforeEffect: () => {}, isWithdrawn: () => false,
+  setAskPersistStore(createAskPersistStore(join(dir, 'ask-store')));
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers(); _resetForTest();
+  dir = mkdtempSync(join(tmpdir(), 'ask-owner-display-'));
+  store = new TurnReplyCardStore(dir); admin = true;
+  wireBroker();
+  io = { render: record => buildTurnReplyCard(record, presentation), getLiveAsk: getAskSnapshot, beforeEffect: () => {}, isWithdrawn: () => false,
     send: async body => { remote = body; return 'om_reply'; }, patch: async (_id, body) => { remote = body; } };
   await store.prepare(key, { mode: 'unified', chatId: route.chatId, rootId: route.rootMessageId });
   await store.update(key, { kind: 'start' }, io);
-  registerHostAsk({ ...key, ...route, originKind: 'host_explicit', requestId: 'ask', timeoutMs: 60_000,
-    answererOpenId: 'ou_collaborator', questions: [{ prompt: 'Which review thread?', inputMode: 'text', multiSelect: false, options: [] }] });
+  waiting = registerHostAsk(askInput);
   await vi.advanceTimersByTimeAsync(0);
   await store.update(key, { kind: 'ask', entry: { ask: card } }, io);
 });
@@ -51,6 +65,24 @@ afterEach(() => {
   invalidateAll('test cleanup'); _resetForTest(); vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
+
+async function answerAndRestore() {
+  expect(store.read(key)!.asks?.[0]?.result).toBeUndefined();
+  expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'answer before card write' })).toBe('accepted');
+  await expect(waiting).resolves.toMatchObject({ kind: 'answered', by: 'ou_collaborator' });
+  // The answer is durable, but the reply-card result write was lost in the crash.
+  expect(store.read(key)!.asks?.[0]?.result).toBeUndefined();
+  _resetForTest(); wireBroker();
+  expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(1);
+  expect(_getPending(card.askId)?.result).toMatchObject({ kind: 'answered', comment: 'answer before card write' });
+}
+
+async function recoverWithCurrentOrphans(target: TurnReplyCardStore) {
+  const record = target.read(key)!;
+  const orphanAskIds = (record.asks ?? []).filter(entry => !entry.result && !getAskSnapshot(entry.ask.askId))
+    .map(entry => entry.ask.askId);
+  await target.update(key, { kind: 'recover', orphanAskIds }, io);
+}
 
 describe('owner presentation in persisted reply cards', () => {
   it('strips runtime owner hints on disk and on reading an older record without changing the live snapshot', () => {
@@ -96,5 +128,96 @@ describe('owner presentation in persisted reply cards', () => {
     await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
     expect(hasFooter(remote, _getPending(card.askId)!)).toBe(true);
     expect(markdown(JSON.parse(remote)).some(content => content.startsWith(originalFooter))).toBe(false);
+  });
+
+  it('renders the accepted answer when the working card has not recorded settlement yet', async () => {
+    expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'answer before card write' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered' });
+    expect(store.read(key)!.asks?.[0]?.result).toBeUndefined();
+    const rendered = buildTurnReplyCard(store.read(key)!, presentation);
+    expect(rendered).toContain('Which review thread?');
+    expect(rendered).toContain('answer before card write');
+  });
+
+  it('persists the live answered result during the first recovery', async () => {
+    await answerAndRestore();
+    const restarted = new TurnReplyCardStore(dir);
+    await recoverWithCurrentOrphans(restarted);
+    const entry = restarted.read(key)?.asks?.[0];
+    expect(entry?.result).toMatchObject({ kind: 'answered', by: 'ou_collaborator', comment: 'answer before card write' });
+    expect(entry?.ask.settled).toBe(true);
+    expect(entry?.ask).not.toHaveProperty('ownerAnswererOpenId');
+    expect(remote).toContain('Which review thread?');
+    expect(remote).toContain('answer before card write');
+  });
+
+  it('keeps the accepted result after handoff release and a later recovery without a live broker entry', async () => {
+    await answerAndRestore();
+    await recoverWithCurrentOrphans(new TurnReplyCardStore(dir));
+    releaseExplicitAskHandoff(askInput);
+    _resetForTest(); wireBroker();
+    expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(0);
+    const restarted = new TurnReplyCardStore(dir);
+    await recoverWithCurrentOrphans(restarted);
+    expect(restarted.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'answered', comment: 'answer before card write' });
+    expect(remote).toContain('answer before card write');
+    expect(remote).not.toContain('Task no longer awaiting this answer');
+  });
+
+  it('lets a durable live answer replace a provisional runtime invalidation during recovery', async () => {
+    await store.update(key, { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds: [card.askId] }, io);
+    expect(store.read(key)?.asks?.[0]).toMatchObject({ result: { kind: 'invalidated' }, runtimeInvalidated: true });
+    expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'answer after runtime close' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered' });
+    _resetForTest(); wireBroker();
+    expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(1);
+    const restarted = new TurnReplyCardStore(dir);
+    await recoverWithCurrentOrphans(restarted);
+    const entry = restarted.read(key)?.asks?.[0];
+    expect(entry?.result).toMatchObject({ kind: 'answered', comment: 'answer after runtime close' });
+    expect(entry?.runtimeInvalidated).toBeUndefined();
+    expect(remote).toContain('answer after runtime close');
+  });
+
+  it('re-renders a live answer instead of replaying a stale pending PATCH body', async () => {
+    const patch = io.patch;
+    io.patch = async () => { throw new Error('stale PATCH retained'); };
+    await expect(store.update(key, { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds: [card.askId] }, io))
+      .rejects.toThrow('stale PATCH retained');
+    io.patch = patch;
+    expect(submitCustomReply({ askId: card.askId, by: 'ou_collaborator', text: 'answer supersedes stale patch' })).toBe('accepted');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered' });
+    _resetForTest(); wireBroker();
+    expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(1);
+    const restarted = new TurnReplyCardStore(dir);
+    await recoverWithCurrentOrphans(restarted);
+    expect(restarted.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'answered', comment: 'answer supersedes stale patch' });
+    expect(remote).toContain('answer supersedes stale patch');
+    expect(remote).not.toContain('Task no longer awaiting this answer');
+  });
+
+  it('recomputes orphans when the live entry disappears behind a stale caller selection', async () => {
+    await answerAndRestore();
+    io.getLiveAsk = () => {
+      releaseExplicitAskHandoff(askInput);
+      _resetForTest();
+      return undefined;
+    };
+    const restarted = new TurnReplyCardStore(dir);
+    await restarted.update(key, { kind: 'recover', orphanAskIds: [] }, io);
+    expect(restarted.read(key)?.asks?.[0]?.result).toMatchObject({ kind: 'invalidated' });
+  });
+
+  it('invalidates a permanently missing live Ask without reviving its owner hint', async () => {
+    _resetForTest();
+    rmSync(join(dir, 'ask-store'), { recursive: true, force: true });
+    wireBroker();
+    expect(restorePersistedAsks(Date.now(), key.larkAppId)).toBe(0);
+    const restarted = new TurnReplyCardStore(dir);
+    await recoverWithCurrentOrphans(restarted);
+    const entry = restarted.read(key)?.asks?.[0];
+    expect(entry?.result).toMatchObject({ kind: 'invalidated' });
+    expect(entry?.ask).not.toHaveProperty('ownerAnswererOpenId');
+    expect(remote).toContain('Which review thread?');
   });
 });
