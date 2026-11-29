@@ -695,11 +695,13 @@ export async function backgroundTurn(h: Harness, g: Generation, reply: string): 
   await g.waitFor(() => g.finals().some(text => text.includes(reply)), `the forwarded reply "${reply}"`);
 }
 
-export async function passthrough(h: Harness, g: Generation, command: string): Promise<void> {
-  g.child.send({ type: 'raw_input', content: command, turnId: `om_${randomUUID().slice(0, 8)}` } satisfies DaemonToWorker);
+export async function passthrough(h: Harness, g: Generation, command: string): Promise<string> {
+  const turnId = `om_${randomUUID().slice(0, 8)}`;
+  g.child.send({ type: 'raw_input', content: command, turnId } satisfies DaemonToWorker);
   await settled(h, g, 'command', command);
   // One bridge poll tick (1s) for the worker to observe the rotation.
   await new Promise(done => setTimeout(done, 1_500));
+  return turnId;
 }
 
 /** SIGKILL the worker (pane and CLI survive), then re-attach a new one. */

@@ -152,6 +152,8 @@ import { pluginsHome } from './core/plugins/paths.js';
 import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmission, interpretAbortOutcome, classifyRestartTeardown, type RestartTeardownOutcome } from './adapters/backend/destroy-result.js';
 import { isRemoteBackendType, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
+import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
+import { isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
   terminalWriteFrame,
@@ -8041,7 +8043,105 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
  * busy (notably Codex /btw). Only the short keystroke sequence is serialized.
  * Commands received while /rename owns the TUI are deferred by the IPC handler
  * and come through this same function after the prompt returns. */
+const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
+
+interface LocalPassthroughClaudePreStartEvidence {
+  readonly turnId: string;
+  readonly cliGeneration: number;
+  readonly bridgeTranscriptGeneration: number;
+  readonly writeAt: number;
+  readonly webAtWrite: number | undefined;
+  readonly interruptAtWrite: number | undefined;
+}
+
+/** Snapshot taken BEFORE a raw local command supersedes the current Claude
+ * authority. The deferred-ready lease itself is deliberately revoked by that
+ * intervention, so it cannot be the only memory of the unconfirmed model head. */
+let localPassthroughClaudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
+let localPassthroughClaudePreStartTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearLocalPassthroughClaudePreStart(): void {
+  if (localPassthroughClaudePreStartTimer) clearTimeout(localPassthroughClaudePreStartTimer);
+  localPassthroughClaudePreStartTimer = null;
+  localPassthroughClaudePreStart = undefined;
+}
+
+function armLocalPassthroughTurn(
+  msg: Extract<DaemonToWorker, { type: 'raw_input' }>,
+  writeGeneration: number,
+  targetBackend: SessionBackend,
+  claudePreStart?: LocalPassthroughClaudePreStartEvidence,
+): void {
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  if (writeGeneration !== currentGeneration) return;
+  if (typeof backend !== 'undefined' && backend !== targetBackend) return;
+  const isRemote = typeof effectiveBackendType === 'string' && isRemoteBackendType(effectiveBackendType);
+  const runnerFramed = typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true;
+  if (!isLocalPassthroughTurnEligible({
+    content: msg.content,
+    turnId: msg.turnId,
+    followUpContent: msg.followUpContent,
+    followUpTurnId: msg.followUpTurnId,
+    isRemoteBackend: isRemote,
+    runnerFramedInput: runnerFramed,
+  })) {
+    return;
+  }
+  const command = msg.content.trim().split(/\s+/)[0]!.toLowerCase();
+  clearLocalPassthroughClaudePreStart();
+  const evicted = localPassthroughTurnTracker.arm({
+    turnId: msg.turnId!,
+    cliSpawnGeneration: writeGeneration,
+    command,
+  });
+  localPassthroughClaudePreStart = claudePreStart;
+  if (claudePreStart && typeof armLocalPassthroughClaudePreStartTimer === 'function') {
+    armLocalPassthroughClaudePreStartTimer(claudePreStart, targetBackend);
+  }
+  for (const entry of evicted) {
+    // The bytes may have reached a native dialog or model turn. Never guess
+    // success merely because the defensive in-memory bound displaced the turn.
+    emitTurnTerminal(entry.turnId, 'ambiguous', 'local_passthrough_tracking_overflow', entry.dispatchAttempt);
+  }
+}
+
+function settlePendingLocalPassthroughTurns(): void {
+  if (typeof localPassthroughTurnTracker === 'undefined' || localPassthroughTurnTracker.peek().length === 0) {
+    clearLocalPassthroughClaudePreStart();
+    return;
+  }
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  const hasActiveModelTurn = (typeof localPassthroughClaudePreStartBlocksReady === 'function'
+      && localPassthroughClaudePreStartBlocksReady())
+    || (typeof spawnArgvInitialPromptBusy === 'boolean' && spawnArgvInitialPromptBusy)
+    || (typeof hasStructuredLifecycleBlock === 'function' && hasStructuredLifecycleBlock())
+    || (typeof bridgeHeadTurnAwaitingTerminal === 'function' && bridgeHeadTurnAwaitingTerminal({ startedOnly: true }))
+    || (typeof codexBridgeQueue !== 'undefined'
+      && typeof codexBridgeQueue?.peek === 'function'
+      && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined));
+  const ready = localPassthroughTurnTracker.takeReadyToSettle({
+    cliSpawnGeneration: currentGeneration,
+    hasActiveModelTurn,
+    alreadySettled: (turnId, dispatchAttempt) =>
+      typeof turnTerminalEmitted === 'function' && turnTerminalEmitted(turnId, dispatchAttempt),
+  });
+  if (localPassthroughTurnTracker.peek().length === 0) clearLocalPassthroughClaudePreStart();
+  for (const entry of ready) {
+    emitTurnTerminal(entry.turnId, 'completed', undefined, entry.dispatchAttempt, 'nothing_to_send');
+  }
+}
+
 async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' }>, requeueAtHead = false): Promise<void> {
+  // A literal write is only a keystroke boundary, not command execution. Keep
+  // later local commands queued until the previous one reaches its prompt-ready
+  // settlement; otherwise a bare /model or /effort picker can consume the next
+  // command and one ready edge would falsely complete both turns.
+  if (isLocalCliCommand(msg.content) && localPassthroughTurnTracker.peek().length > 0) {
+    if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
+    else freshnessInputQueue.enqueueRaw(msg);
+    log(`Deferred local passthrough until the previous local command settles: ${msg.content}`);
+    return;
+  }
   if (sessionInputBlocksDeliveryNow()) {
     if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
     else freshnessInputQueue.enqueueRaw(msg);
@@ -8073,12 +8173,17 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     }
     let sent = false;
     let recoveryFailureReason: string | undefined;
+    let claudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
+    const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
     try {
       await sendRawCommandLineWithRecoveryFence(targetBackend, msg.content, () => {
         // A passthrough (/compact, /model, ...) lands as a REAL mojo turn, so the
         // credential snapshot has to be applied here — at the write moment, which
         // is the same point flushPending applies it for a queued message. Without
         // this, a cleared or rotated JWT did not take effect on these turns.
+        if (typeof snapshotClaudePreStartForLocalPassthrough === 'function') {
+          claudePreStart = snapshotClaudePreStartForLocalPassthrough(msg);
+        }
         if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
         applyMojoLivePatch(msg.mojoLivePatch);
         rawInputWriteGeneration += 1;
@@ -8215,6 +8320,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       onAccepted: () => {
         revokePromptReadiness();
         idleDetector?.reset({ inputCycle: true });
+        if (typeof armLocalPassthroughTurn === 'function') {
+          armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
+        }
         log(`Passthrough slash command: ${msg.content}`);
       },
       // Non-adopt follows the normal busy queue. Adopt keeps the complete
@@ -17334,10 +17442,22 @@ function revokeDeferredClaudePtyAuthority(): void {
   releaseActiveTurnAuthority('claude_pty_start_superseded', { turnId: deferred.turn.turnId });
 }
 
-function deferClaudePtyReadyWhileStarting(): boolean {
+interface CurrentClaudePtyStartEvidence {
+  readonly head: BridgePendingTurn;
+  readonly key: { turnId: string; cliGeneration: number };
+  readonly writeAt: number;
+  readonly webAtWrite: number | undefined;
+  readonly interruptAtWrite: number | undefined;
+  readonly backend: SessionBackend;
+  readonly detector: IdleDetector;
+}
+
+/** The current authority's unconfirmed Claude PTY head. This is shared by the
+ * ordinary ready deferral and the raw-local snapshot taken before supersession. */
+function currentClaudePtyStartEvidence(): CurrentClaudePtyStartEvidence | undefined {
   if (lastInitConfig?.cliId !== 'claude-code' || lastInitConfig.adoptMode
     || (effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux')
-    || !backend || !idleDetector || !bridgeJsonlPath) return false;
+    || !backend || !idleDetector || !bridgeJsonlPath) return undefined;
   const head = bridgeQueue.peek()[0];
   const active = activeTurnAuthority.snapshot();
   if (!head || head.started || head.isLocal || head.restoredFromJournal || head.carriedAcrossGeneration
@@ -17345,19 +17465,119 @@ function deferClaudePtyReadyWhileStarting(): boolean {
     || active.caller?.senderType !== 'user' || !active.caller.requestUserOpenId
     || active.turnId !== head.turnId || active.dispatchAttempt !== undefined
     || currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== undefined
-    || turnTerminalEmitted(head.turnId) || hasSubmittedUnstartedClaudeHead(head)) return false;
+    || turnTerminalEmitted(head.turnId) || hasSubmittedUnstartedClaudeHead(head)) return undefined;
 
   const key = { turnId: head.turnId, cliGeneration: cliSpawnGeneration };
   const writeAt = inputDeliveryEvidence.writeStartedAtMs(key);
-  if (writeAt === undefined || writeAt <= lastClaudePtyLocalInputAtMs) return false;
+  if (writeAt === undefined || writeAt <= lastClaudePtyLocalInputAtMs) return undefined;
+  return {
+    head,
+    key,
+    writeAt,
+    webAtWrite: inputDeliveryEvidence.externalInputGenerationAtWrite(key),
+    interruptAtWrite: inputDeliveryEvidence.interruptGenerationAtWrite(key),
+    backend,
+    detector: idleDetector,
+  };
+}
+
+/** Capture before revokeDeferredClaudePtyAuthority()/setCaptureIdentity() makes
+ * every current-authority probe stop matching the previous model head. */
+function snapshotClaudePreStartForLocalPassthrough(
+  msg: Extract<DaemonToWorker, { type: 'raw_input' }>,
+): LocalPassthroughClaudePreStartEvidence | undefined {
+  if (!isLocalPassthroughTurnEligible({
+    content: msg.content,
+    turnId: msg.turnId,
+    followUpContent: msg.followUpContent,
+    followUpTurnId: msg.followUpTurnId,
+    isRemoteBackend: isRemoteBackendType(effectiveBackendType),
+    runnerFramedInput: cliAdapter?.runnerFramedInput === true,
+  })) return undefined;
+  const current = currentClaudePtyStartEvidence();
+  if (!current) return undefined;
+  const remainingMs = current.writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now();
+  if (remainingMs <= 0 || current.webAtWrite !== webTerminalInputGeneration
+    || current.interruptAtWrite !== cliInterruptGeneration) return undefined;
+  return {
+    turnId: current.key.turnId,
+    cliGeneration: current.key.cliGeneration,
+    bridgeTranscriptGeneration,
+    writeAt: current.writeAt,
+    webAtWrite: current.webAtWrite,
+    interruptAtWrite: current.interruptAtWrite,
+  };
+}
+
+/** A ready edge that was held by pre-start evidence still needs one bounded
+ * re-drive after the old deferred lease was revoked. The timer never emits a
+ * terminal itself: it re-drains native evidence and calls the same settlement
+ * gates, then releases a queued successor only if the pending turn settled. */
+function armLocalPassthroughClaudePreStartTimer(
+  evidence: LocalPassthroughClaudePreStartEvidence,
+  observedBackend: SessionBackend,
+): void {
+  if (localPassthroughClaudePreStartTimer) clearTimeout(localPassthroughClaudePreStartTimer);
+  const remainingMs = Math.max(0, evidence.writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now());
+  const timer = setTimeout(() => {
+    if (localPassthroughClaudePreStartTimer !== timer) return;
+    localPassthroughClaudePreStartTimer = null;
+    if (localPassthroughClaudePreStart !== evidence
+      || evidence.cliGeneration !== cliSpawnGeneration || backend !== observedBackend
+      || cliRestartInProgress || !isPromptReady) return;
+    // Human terminal input owns the next genuine ready edge; never settle from
+    // this old evidence's deadline after such an intervention.
+    if (evidence.webAtWrite !== webTerminalInputGeneration
+      || evidence.interruptAtWrite !== cliInterruptGeneration) return;
+    try { bridgeIngest(); } catch { /* best effort */ }
+    settlePendingLocalPassthroughTurns();
+    if (localPassthroughTurnTracker.peek().length === 0 && pendingRawInputs.length > 0) {
+      queueMicrotask(() => {
+        if (evidence.cliGeneration === cliSpawnGeneration && backend === observedBackend
+          && !cliRestartInProgress && isPromptReady && localPassthroughTurnTracker.peek().length === 0) {
+          void flushPending();
+        }
+      });
+    }
+  }, remainingMs);
+  timer.unref?.();
+  localPassthroughClaudePreStartTimer = timer;
+}
+
+/** Independent of whichever raw turn owns currentBotmuxTurnId now. Native start
+ * or submit evidence hands the head back to the normal structured probes; a
+ * removed/rotated head proves the local intervention superseded it. The same
+ * bounded start grace as the ordinary deferral prevents a permanent hold. */
+function localPassthroughClaudePreStartBlocksReady(): boolean {
+  const evidence = localPassthroughClaudePreStart;
+  if (!evidence) return false;
+  const release = (): false => {
+    if (localPassthroughClaudePreStart === evidence) clearLocalPassthroughClaudePreStart();
+    return false;
+  };
+  if (evidence.cliGeneration !== cliSpawnGeneration
+    || evidence.bridgeTranscriptGeneration !== bridgeTranscriptGeneration) return release();
+  if (evidence.webAtWrite !== webTerminalInputGeneration
+    || evidence.interruptAtWrite !== cliInterruptGeneration) return release();
+  try { bridgeIngest(); } catch { /* best effort */ }
+  const head = bridgeQueue.peek()[0];
+  if (!head || head.turnId !== evidence.turnId || head.dispatchAttempt !== undefined
+    || head.started || head.restoredFromJournal || head.carriedAcrossGeneration
+    || hasSubmittedUnstartedClaudeHead(head) || turnTerminalEmitted(head.turnId)) return release();
+  if (evidence.writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now() <= 0) return release();
+  return true;
+}
+
+function deferClaudePtyReadyWhileStarting(): boolean {
+  const current = currentClaudePtyStartEvidence();
+  if (!current) return false;
+  const { head, key, writeAt, webAtWrite, interruptAtWrite } = current;
   const remainingMs = writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now();
-  const webAtWrite = inputDeliveryEvidence.externalInputGenerationAtWrite(key);
-  const interruptAtWrite = inputDeliveryEvidence.interruptGenerationAtWrite(key);
   if (remainingMs <= 0 || webAtWrite !== webTerminalInputGeneration
     || interruptAtWrite !== cliInterruptGeneration) return false;
 
-  const detector = idleDetector;
-  const observedBackend = backend;
+  const detector = current.detector;
+  const observedBackend = current.backend;
   const outputGeneration = ptyOutputGeneration.snapshot();
   const rawAtIdle = rawInputWriteGeneration;
   if (deferredClaudePtyReady?.turn !== head) {
@@ -31186,6 +31406,9 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   judgeClaudeBridgeTurn();
   bridgeQueue.cliQueueDrained();
   settleSessionRenameOnPrompt();
+  if (typeof settlePendingLocalPassthroughTurns === 'function') {
+    settlePendingLocalPassthroughTurns();
+  }
   const beforeSyncTurnId = currentBotmuxTurnId;
   const beforeSyncDispatchAttempt = currentBotmuxDispatchAttempt;
   const syncedFromDisk = syncQueuedTurnsFromMarkerDisk();
@@ -44971,6 +45194,8 @@ async function spawnCliBody(
     if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
     if (typeof disarmClaudeOpenTurnWatchdog === 'function') disarmClaudeOpenTurnWatchdog();
     if (typeof clearSubmittedClaudeTurnIf === 'function') clearSubmittedClaudeTurnIf(undefined);
+    if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
+    if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
     bridgeQueue?.clearRecentUnobservedTurn?.();
     // Hybrid RPC mode: the `codex --remote` viewer just died — tear down the
     // paired app-server so it can't outlive the pane. A fresh spawn re-engages
@@ -45622,6 +45847,8 @@ function killCli(opts: {
   resetCodexModelMigrationState();
   disarmSwitchConfirm();
   disarmBtwCapture();
+  if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
+  if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
   appRunnerControlDecoder.reset();
 }
 
@@ -49536,6 +49763,7 @@ function emitTurnTerminal(
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
+  if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);
   cancelSubmitFailureChainForTerminal(
     submitFailureChains,
     { turnId, dispatchAttempt },

@@ -27914,6 +27914,7 @@ function deliverPassthroughToExistingSession(
       ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
       : 'thread';
     // Passthrough is a raw CLI command (no @-mentions) — window is the sender only.
+    const localCliCommand = isLocalCliCommand(cmd);
     const passthroughWindow = buildTurnParticipants(larkAppId, turn.senderOpenId, turn.senderIsBot, undefined);
     beginReplyTargetTurn(ds, turn.replyRootId, turnId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
@@ -27924,6 +27925,10 @@ function deliverPassthroughToExistingSession(
       inThread: turn.inThread,
       // A cascade's derived turnId is not a Lark message id; keep the exact inbound id.
       sourceMessageId: turn.messageId,
+      // Local-only CLI commands (/clear, /model, /cost, …) never send a model
+      // request or reply; never mark them answerRequired or durable IM replies
+      // will downgrade their completed(nothing_to_send) terminal to failed.
+      ...(localCliCommand ? { noAnswerRequired: true as const } : {}),
     });
     if (turn.senderOpenId && ds.session.lastCallerOpenId !== turn.senderOpenId) {
       ds.session.lastCallerOpenId = turn.senderOpenId;
@@ -27938,7 +27943,6 @@ function deliverPassthroughToExistingSession(
     // clearing the marker would lose the opening for the next real turn.
     // `/model` on an empty-started session therefore stays literal and the
     // FOLLOWING business message still opens as a new topic.
-    const localCliCommand = isLocalCliCommand(cmd);
     const retryInvalidation = invalidateIdleAutoCompactRetryForTurn(ds, turnId, { preserveRetry: localCliCommand });
     let accepted: boolean;
     try {
