@@ -425,6 +425,24 @@ describe('AtomCode native session usage and context accounting', () => {
     expect(legacy.turnTokens).toBeNull();
   });
 
+  it('returns null token usage (with or without checkpoint) until a turn carries model usage, so the ledger never records NaN fields', () => {
+    // Brand-new session before turn 1 completes.
+    writeIndex({ v: 1, id: NATIVE_ID, turn_count: 0, turn_stats: [] });
+    expect(getSessionTokenUsage(query(), false)).toBeNull();
+    expect(getSessionTokenUsage(query(), true)).toBeNull();
+
+    // Legacy unattributed turn: context exists but no model_usage — the checkpoint
+    // branch must fail closed too, instead of spreading an undefined tokens object.
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      turn_count: 1,
+      turn_stats: [{ turn_id: 1, total_tokens: 500, used_tokens: 400, ctx_window: 10000, model_usage: [] }],
+    });
+    expect(getSessionTokenUsage(query(), false)).toBeNull();
+    expect(getSessionTokenUsage(query(), true)).toBeNull();
+  });
+
   it('requires exact native id, disambiguates symlinked working_dir duplicates, skips harness dir, and honors per-bot ATOMCODE_HOME', () => {
     const realProj = join(root, 'real-proj');
     const symProj = join(root, 'sym-proj');
