@@ -1703,6 +1703,10 @@ describe('STOP after a tmux-attach Web terminal submitted while the scheduled wr
     expect(rejections(runA.turnId)).toBe(0);
   });
 
+  // 源码结构护栏(K4)：两条 attach 路由的写回调内联在 startWebServer 闭包里、没有可导出的行为
+  // seam，而上面的用例只能复制该回调，钉不住真实路由。这里机器校验 tmux/zellij 两条路由都把
+  // 控制器第 4 参 maySubmit 原样传给 queueWebTerminalAttachInput 的第 6 参，守住排队记录的
+  // submits 接线，replay 才能在真实写出处失效 held 定时写入。
   it('every attach route passes the controller\'s maySubmit through to its pre-attach queue', () => {
     // The tests above copy the routes' write callback; this pins the real
     // routes in src/worker.ts to the same pass-through.
