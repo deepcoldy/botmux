@@ -611,17 +611,15 @@ export async function settleTurnReplyCards(ds: DaemonSession): Promise<void> {
 }
 
 async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: import('../services/turn-reply-card.js').TurnReplyCardRecord, beforeMs?: number, workingDir?: string): Promise<void> {
-  // Resumable asks have already been restored by the broker at startup.
-  const orphanAskIds = (record.asks ?? []).filter(entry => !entry.result && !getAskSnapshot(entry.ask.askId))
-    .map(entry => entry.ask.askId);
   const beforeEffect = () => {
     if (getBot(record.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   // The record keeps the agent's raw text; a re-render is model output entering again.
   const localContext = localAddressContextForBot(record.larkAppId, workingDir);
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
-  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, orphanAskIds }, {
+  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
     beforeEffect,
+    getLiveAsk: getAskSnapshot,
     send: async () => { throw new Error('Recovery may only update an existing reply card'); },
     // The persisted pendingPatch was vetted before this restart.
     patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,
@@ -663,7 +661,8 @@ export async function sweepInterruptedReplyCards(larkAppId: string): Promise<voi
       if (key.larkAppId !== larkAppId) continue;
       const record = store.read(key);
       if (!record?.messageId || (record.updatedAtMs ?? record.createdAtMs) >= processStartedAtMs || record.withdrawn
-        || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending)) continue;
+        || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending
+          && !(record.asks ?? []).some(entry => entry.runtimeInvalidated))) continue;
       await settleDisconnectedReplyCard(store, record, processStartedAtMs, sessionWorkingDir(record.sessionId));
     } catch (error) {
       logger.warn(`[reply-card] recovery: ${error instanceof Error ? error.message : String(error)}`);

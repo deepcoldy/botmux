@@ -3,7 +3,8 @@ import type { CotEntry } from '../../types.js';
 import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
 import {
-  collapseThinkingActivity, replyCardIsTerminal, type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
+  collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
+  type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
 } from '../../services/turn-reply-card.js';
 import { buildTurnReplyAskElements, turnReplyAskSummary } from './turn-reply-ask-elements.js';
 import { ASK_CARD_COLORS, ASK_CARD_ELEMENT_LIMIT, countCardElements } from './ask-card-look.js';
@@ -175,15 +176,18 @@ function processPreview(entries: ProcessEntry[], byteLimit: number, notice: stri
 export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: TurnReplyCardPresentation): string {
   const en = presentation.locale === 'en';
   const terminal = replyCardIsTerminal(record);
-  const pendingAsks = (record.asks ?? []).filter(entry => !entry.result).map(entry => {
+  const displayAsks = (record.asks ?? []).map(entry => {
+    if (entry.result && !entry.runtimeInvalidated) return entry;
     const live = getAskSnapshot(entry.ask.askId);
     const { ownerAnswererOpenId: _owner, ...stored } = entry.ask;
     // A record is display history, not an authorization source. Match the
-    // broker's exact card/session binding before using its current owner hint.
-    const ask = live && live.nonce === stored.nonce && live.larkAppId === record.larkAppId
-      && live.sessionId === record.sessionId && live.chatId === record.chatId ? live : stored;
-    return { ...entry, ask };
-  }).filter(entry => !entry.ask.settled);
+    // broker's exact card/session binding before using its current state.
+    const ask = live && replyCardAskSnapshotMatches(record, stored, live) ? live : stored;
+    // A broker outcome can be durable before the reply-card result write lands.
+    // Use it for both pending-control filtering and the activity summary.
+    return { ...entry, ask, ...(ask.result ? { result: ask.result, runtimeInvalidated: undefined } : {}) };
+  });
+  const pendingAsks = displayAsks.filter(entry => !entry.result && !entry.ask.settled);
   // Native thinking carries the runtime status, so only its opt-in turns drop the in-card chrome.
   const simpleFinal = record.nativeCot === true && !!record.finalCard && record.phase === 'completed' && !pendingAsks.length;
   const compactRuntime = record.nativeCot === true && !terminal && !record.finalCard && !pendingAsks.length;
@@ -280,7 +284,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     if (item.kind === 'progress') {
       if (terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
     } else if (item.kind === 'ask') {
-      const entry = record.asks?.find(entry => entry.ask.askId === item.id);
+      const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
     } else if (presentation.showProcess && item.kind === 'thinking') {
       process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
