@@ -11,6 +11,27 @@ it('reloads final-output handoff and clears a removed switch on managed restart'
     .toMatchObject({ BOTMUX_FINAL_OUTPUT_HANDOFF: '' });
 });
 
+it('reloads preview-card hook paths from .env on a session-origin restart, including rollback', () => {
+  const inherited = {
+    BOTMUX_SESSION_ID: 'session-1',
+    BOTMUX_PREVIEW_ACTION_HOOK: '/opt/old/action-hook',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '/opt/old/close-hook',
+  };
+  expect(resolveDaemonEnv(inherited, [
+    'BOTMUX_PREVIEW_ACTION_HOOK=/opt/new/action-hook',
+    'BOTMUX_ON_SESSION_CLOSE_HOOK=/opt/new/close-hook',
+  ].join('\n'))).toMatchObject({
+    BOTMUX_PREVIEW_ACTION_HOOK: '/opt/new/action-hook',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '/opt/new/close-hook',
+  });
+  // Keys removed from the file must resolve back to unset instead of keeping
+  // the stale inherited executable path.
+  expect(resolveDaemonEnv(inherited, 'WEB_HOST=0.0.0.0')).toMatchObject({
+    BOTMUX_PREVIEW_ACTION_HOOK: '',
+    BOTMUX_ON_SESSION_CLOSE_HOOK: '',
+  });
+});
+
 it('reloads edited Oncall connection settings instead of inheriting an old session snapshot', () => {
   const resolved = resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', ONCALL_GROUP_ENDPOINT: 'https://old.example.test/chat/', ONCALL_EMAIL_DOMAIN: 'old.example.test' },
     'ONCALL_GROUP_ENDPOINT=https://new.example.test/chat/\nONCALL_EMAIL_DOMAIN=new.example.test');

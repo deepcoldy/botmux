@@ -15954,7 +15954,7 @@ async function cmdSend(
     mentions.push({ open_id: mentionReplySender, name: '' });
   }
 
-  const { sendMessage, replyMessage, urgentMessage, updateMessage, uploadImage: uploadLarkImage, uploadFile: uploadLarkFile, MessageWithdrawnError, getChatModeStrict, getMessageThreadId } = await import('./im/lark/client.js');
+  const { sendMessage, replyMessage, urgentMessage, updateMessage, uploadImage: uploadLarkImage, uploadFile: uploadLarkFile, MessageWithdrawnError, MessageUpdateExpiredError, getChatModeStrict, getMessageThreadId } = await import('./im/lark/client.js');
   // Uploads are observable too. A later authority refusal must not erase an
   // earlier upload attempt, including media sent before the primary message.
   const uploadImage: typeof uploadLarkImage = (...args) => {
@@ -16528,7 +16528,9 @@ async function cmdSend(
             const path = previewCardPath(dataDir, appId, sid, preview.key);
             return upsertPreviewCard(path, preview.actions,
               () => dispatchPrimaryUnlocked(primaryContent, msgType, false, basename(path).slice(0, 32)),
-              id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }));
+              id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }),
+              { isTerminalPatchError: error => error instanceof MessageWithdrawnError
+                  || error instanceof MessageUpdateExpiredError });
           }
           return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
         },

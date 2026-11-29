@@ -19,13 +19,35 @@ export function readPreviewCard(path: string) {
   return { messageId: entry.messageId as string, actions: parsePreviewActions(entry.actions) };
 }
 
+export interface UpsertPreviewCardOptions {
+  /**
+   * Classifies a PATCH failure that can never succeed on the stored message
+   * (the card was withdrawn/deleted, or it is past Lark's edit window). The
+   * upsert then posts a fresh card and rewrites the store; transient errors
+   * must return false so they propagate without spawning a duplicate message.
+   */
+  isTerminalPatchError?: (error: unknown) => boolean;
+}
+
 export async function upsertPreviewCard(path: string, actions: PreviewAction[], create: () => Promise<string>,
-  patch: (messageId: string) => Promise<void>) {
+  patch: (messageId: string) => Promise<void>, opts: UpsertPreviewCardOptions = {}) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return withFileLock(path, async () => {
     const entry = readPreviewCard(path);
-    if (entry) await patch(entry.messageId);
-    const messageId = entry?.messageId ?? await create();
+    let messageId = entry?.messageId;
+    if (entry && messageId) {
+      try {
+        await patch(messageId);
+      } catch (error) {
+        // A card that can never be PATCHed again must not pin the key forever:
+        // drop the dead id and re-create below. Anything else (rate limit,
+        // network) propagates so a retry hits the same stored message instead
+        // of posting a duplicate.
+        if (!opts.isTerminalPatchError?.(error)) throw error;
+        messageId = undefined;
+      }
+    }
+    if (!messageId) messageId = await create();
     if (!messageId) throw new Error('Lark returned no message ID');
     atomicWriteFileSync(path, JSON.stringify({ messageId, actions }), { mode: 0o600, durable: true });
     return messageId;

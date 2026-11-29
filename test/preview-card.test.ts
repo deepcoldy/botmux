@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addPreviewImages, buildPreviewCard, parsePreviewActions, parsePreviewCardArgs } from '../src/features/preview-card/card.js';
 import { notifySessionClose, runPreviewHook } from '../src/features/preview-card/lifecycle-hook.js';
-import { previewCardPath, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
+import { previewCardPath, readPreviewCard, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'preview-card-')); });
@@ -28,6 +28,38 @@ describe('preview card', () => {
     await upsertPreviewCard(path, [], create, patch);
     expect(resolvePreviewAction(path, 'om_card', value)).toBeUndefined();
     expect(previewCardPath(dir, 'app', 'other', 'preview:a/b')).not.toBe(path);
+  });
+
+  it('re-creates the card after a terminal PATCH failure and keeps transient failures pinned', async () => {
+    const path = previewCardPath(dir, 'app', 'session', 'recreate');
+    class TerminalPatchError extends Error { constructor() { super('gone'); this.name = 'MessageWithdrawnError'; } }
+    class TransientPatchError extends Error { constructor() { super('rate limited'); this.name = 'RateLimited'; } }
+    const isTerminal = (error: unknown) => error instanceof TerminalPatchError;
+    const create = vi.fn(async () => 'om_first');
+    await upsertPreviewCard(path, actions, create, vi.fn(async () => {}));
+    expect(create).toHaveBeenCalledTimes(1);
+
+    // Transient PATCH failure propagates, creates nothing, and the dead id is
+    // not rewritten so a retry still targets the same stored message.
+    const transientPatch = vi.fn(async () => { throw new TransientPatchError(); });
+    await expect(upsertPreviewCard(path, actions, create, transientPatch, { isTerminalPatchError: isTerminal }))
+      .rejects.toBeInstanceOf(TransientPatchError);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(readPreviewCard(path)?.messageId).toBe('om_first');
+
+    // Terminal PATCH failure: a fresh card is posted and the store re-pointed.
+    create.mockImplementationOnce(async () => 'om_second');
+    const terminalPatch = vi.fn(async () => { throw new TerminalPatchError(); });
+    const recreated = await upsertPreviewCard(path, actions, create, terminalPatch, { isTerminalPatchError: isTerminal });
+    expect(recreated).toBe('om_second');
+    expect(terminalPatch).toHaveBeenCalledWith('om_first');
+    expect(readPreviewCard(path)?.messageId).toBe('om_second');
+
+    // Later upserts PATCH the new card; the terminal path never fires again.
+    const nextPatch = vi.fn(async () => {});
+    await upsertPreviewCard(path, actions, create, nextPatch, { isTerminalPatchError: isTerminal });
+    expect(nextPatch).toHaveBeenCalledWith('om_second');
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it('renders Markdown, ordered images in a panel and a declarative callback', () => {
