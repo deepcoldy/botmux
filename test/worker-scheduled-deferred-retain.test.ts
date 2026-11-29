@@ -4,6 +4,8 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { submitTuiTextInput } from '../src/utils/tui-input-delivery.js';
 import { WebTerminalInputWireState } from '../src/core/web-terminal-input-controller.js';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
 type Admission = 'allow' | 'retain' | 'reject';
 
@@ -1575,11 +1577,14 @@ describe('STOP after a tmux-attach Web terminal submitted while the scheduled wr
    *  callback: write to the attach PTY once it exists, otherwise queue through
    *  the real queueWebTerminalAttachInput. Only the PTY itself is stubbed. Such
    *  a submit does not advance webTerminalSubmitGeneration. */
-  function attachController(scope: Record<string, any>, attached = true) {
+  function attachController(scope: Record<string, any>, attached = true, ptyThrows = false) {
     const ws: any = { readyState: 1, once: vi.fn(), close: vi.fn() };
     const wire = new WebTerminalInputWireState();
     const ptyWrites: string[] = [];
-    const cp: any = { write: (data: string) => { ptyWrites.push(data); } };
+    const cp: any = { write: (data: string) => {
+      if (ptyThrows) throw new Error('attach pty write failed');
+      ptyWrites.push(data);
+    } };
     Object.assign(scope, {
       WebSocket: { OPEN: 1 },
       authedClients: new Set([ws]),
@@ -1682,6 +1687,55 @@ describe('STOP after a tmux-attach Web terminal submitted while the scheduled wr
     await stopCli(h.scope);
     expect(h.scope.pendingMessages).toEqual([]);
     expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a direct attach write that throws may have reached the CLI: STOP leaves the held write queued', async () => {
+    const { h, item: runA, rejections } = heldRun();
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    const { controller } = attachController(h.scope, true, true);
+    expect(await controller.accept('hello\r')).toBe('failed');
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('every attach route passes the controller\'s maySubmit through to its pre-attach queue', () => {
+    // The tests above copy the routes' write callback; this pins the real
+    // routes in src/worker.ts to the same pass-through.
+    const source = ts.createSourceFile('worker.ts', readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8'),
+      ts.ScriptTarget.Latest, true);
+    const routes: Array<{ line: number; passesSubmits: boolean }> = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+        && node.expression.text === 'makeWebTerminalInputController') {
+        const callback = node.arguments[2];
+        let queueCall: ts.CallExpression | undefined;
+        const findQueue = (child: ts.Node): void => {
+          if (ts.isCallExpression(child) && ts.isIdentifier(child.expression)
+            && child.expression.text === 'queueWebTerminalAttachInput') queueCall = child;
+          else ts.forEachChild(child, findQueue);
+        };
+        if (callback) findQueue(callback);
+        if (callback && queueCall && ts.isArrowFunction(callback)) {
+          const submits = callback.parameters[3]?.name;
+          const passed = queueCall.arguments[5];
+          routes.push({
+            line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+            passesSubmits: !!submits && ts.isIdentifier(submits) && !!passed && ts.isIdentifier(passed)
+              && passed.text === submits.text,
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    // tmux attach and zellij attach.
+    expect(routes.length).toBeGreaterThanOrEqual(2);
+    for (const route of routes) expect(route, `attach route at src/worker.ts:${route.line}`).toMatchObject({ passesSubmits: true });
   });
 
   it('attach keystrokes that do not submit leave the held write STOP-owned', async () => {
