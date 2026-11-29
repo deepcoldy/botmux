@@ -18944,6 +18944,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
   };
   const absorbedCoverageByTurn = new Map<(typeof ready)[number], AbsorbedTurnCoverage>();
+  const ownFinalDeliveredTurns = new Set<(typeof ready)[number]>();
   if (typeof resolveAbsorbedTurnCoverage === 'function') {
     const activeSnap = typeof activeTurnAuthority !== 'undefined'
       ? activeTurnAuthority.snapshot()
@@ -18993,10 +18994,28 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           || !queuedRecord?.trustedCaller
           || typeof compatibleAuthorityPrincipal !== 'function'
           || !compatibleAuthorityPrincipal(hostCaller, queuedRecord.trustedCaller));
+      const ownFinalDelivered = ((): boolean => {
+        const dataDir = process.env.SESSION_DATA_DIR;
+        const larkAppId = lastInitConfig?.larkAppId;
+        if (!dataDir || !larkAppId) return false;
+        try {
+          return !!new TurnSendLedger(dataDir).readFinalForAttempt({
+            larkAppId, sessionId, turnId: candidate.turnId, dispatchAttempt: candidate.dispatchAttempt,
+          })?.messageId;
+        } catch {
+          return false;
+        }
+      })();
+      if (ownFinalDelivered) ownFinalDeliveredTurns.add(candidate);
       const hasOwnFinal = finalMarkerTurns.has(candidate)
         || emittedFinalOutputTurns.has(candidate)
         || handoffOfferedTurns.has(candidate)
-        || (adoptMode && candidate.absorbedReplySent === true);
+        || (adoptMode && candidate.absorbedReplySent === true)
+        || ownFinalDelivered;
+      const hostStatus = host?.terminalOutcome?.status;
+      const candidateStatus = candidate.terminalOutcome?.status;
+      const hostAndMemberFailed = (hostStatus === 'failed' || hostStatus === 'ambiguous')
+        && (candidateStatus === 'failed' || candidateStatus === 'ambiguous');
       const coverage = resolveAbsorbedTurnCoverage({
         turnId: candidate.turnId,
         turnDispatchAttempt: candidate.dispatchAttempt,
@@ -19005,6 +19024,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         hostDispatchAttempt: candidate.absorbedIntoDispatchAttempt,
         hostIsLocal: host?.isLocal === true,
         hasOwnFinal,
+        ownFinalDelivered,
         hostHasExplicitFinal,
         settledByHostFinal,
         ledgerKind: hostLedger.kind,
@@ -19018,6 +19038,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           ? absorbedMarkerWrittenAtMsByKey.get(settledKey)
           : undefined,
         crossPrincipalMismatch,
+        ...(hostAndMemberFailed ? { hostAndMemberFailed: true } : {}),
       });
       if (coverage) absorbedCoverageByTurn.set(candidate, coverage);
     }
@@ -19028,15 +19049,21 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const coveredMembers = turn.absorbedTurns
       ?.filter(member => {
         const cov = absorbedCoverageByTurn.get(member);
-        return cov !== undefined && !(cov === 'pre_send_unmarked' && workerIsChatScope);
+        const hostFailed = turn.terminalOutcome?.status === 'failed' || turn.terminalOutcome?.status === 'ambiguous';
+        // A member durably settled by the host's earlier final is already
+        // answered; do not include it in a later host failure's unprocessed set.
+        return cov !== undefined && !(hostFailed && cov === 'settled')
+          && !(cov === 'pre_send_unmarked' && workerIsChatScope);
       })
       .map(member => member.turnId)
       .filter(id => !!id && id !== turn.turnId);
     const hasAbsorbedHost = !!turn.absorbedIntoTurnId && turn.absorbedIntoTurnId !== turn.turnId;
     const coverage = absorbedCoverageByTurn.get(turn);
-    if (!coveredMembers?.length && !hasAbsorbedHost) return undefined;
+    const ownFinalDelivered = ownFinalDeliveredTurns.has(turn);
+    if (!coveredMembers?.length && !hasAbsorbedHost && !ownFinalDelivered) return undefined;
     return {
       ...(coveredMembers?.length ? { absorbedTurnIds: coveredMembers } : {}),
+      ...(ownFinalDelivered ? { supersededFinalDelivered: true as const } : {}),
       ...(hasAbsorbedHost ? {
         absorbedIntoTurnId: turn.absorbedIntoTurnId,
         ...(turn.absorbedIntoDispatchAttempt !== undefined
@@ -19151,47 +19178,42 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       continue;
     }
     if (outcome && outcome.status !== 'completed') {
-      const providerTiming = {
+      // Durable final settlement (from the host or this member itself) is
+      // positive delivery evidence. The queue may have copied a later host
+      // failure onto this member, but that failure belongs to the host alone;
+      // close the member as completed and keep error/retry metadata out of it.
+      const hasDeliveredFinal = absorbedCoverageByTurn.get(turn) === 'settled'
+        || ownFinalDeliveredTurns.has(turn);
+      const terminalStatus = hasDeliveredFinal ? 'completed' : outcome.status;
+      const terminalErrorCode = hasDeliveredFinal ? undefined : outcome.errorCode;
+      const providerTiming = hasDeliveredFinal ? {} : {
         ...(outcome.status === 'failed' && outcome.retryAtMs !== undefined ? { retryAtMs: outcome.retryAtMs } : {}),
         ...(turn.terminalProviderLastSuccessAtMs !== undefined
           ? { lastSuccessAtMs: turn.terminalProviderLastSuccessAtMs } : {}),
       };
       try {
         const mergedTurnMeta = mergedTurnMetaFor(turn);
-        if (mergedTurnMeta) {
-          emitTurnTerminal(
-            turn.turnId,
-            outcome.status,
-            outcome.errorCode,
-            turn.dispatchAttempt,
-            nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-            outcome.retryable,
-            undefined,
-            turn.terminalErrorDetail,
-            undefined,
-            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
-            undefined,
-            mergedTurnMeta,
-          );
-        } else {
-          emitTurnTerminal(
-            turn.turnId,
-            outcome.status,
-            outcome.errorCode,
-            turn.dispatchAttempt,
-            nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-            outcome.retryable,
-            undefined,
-            turn.terminalErrorDetail,
-            undefined,
-            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
-          );
-        }
+        emitTurnTerminal(
+          turn.turnId,
+          terminalStatus,
+          terminalErrorCode,
+          turn.dispatchAttempt,
+          hasDeliveredFinal
+            ? 'explicit_final_delivered'
+            : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          hasDeliveredFinal ? undefined : outcome.retryable,
+          undefined,
+          hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
+          undefined,
+          Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
+          undefined,
+          mergedTurnMeta,
+        );
       } catch (error) {
         // Only this bridge loop restores the queue, so only here is the claim
         // rolled back for a same-turn retry. Direct commit-unknown terminal
         // paths deliberately retain their claim for daemon reconciliation.
-        const contractOutcome = contractTerminalStatus(outcome.status, outcome.errorCode);
+        const contractOutcome = contractTerminalStatus(terminalStatus, terminalErrorCode);
         const dedupStatus = contractOutcome === 'reconciling' ? 'ambiguous'
           : contractOutcome === 'succeeded' ? 'completed' : contractOutcome;
         emittedTurnTerminals.release(sessionId!, turn.turnId, turn.dispatchAttempt, dedupStatus);
@@ -36298,7 +36320,174 @@ function handleClaudeStopFailure(
     },
     now: Date.now,
     emit: (turnId, status, errorCode, dispatchAttempt, retryable, errorDetail) => {
-      emitTurnTerminal(turnId, status, errorCode, dispatchAttempt, undefined, retryable, undefined, errorDetail);
+      const hostTurn = typeof bridgeQueue !== 'undefined' && typeof bridgeQueue.peek === 'function'
+        ? bridgeQueue.peek().find(t => t.turnId === turnId && t.dispatchAttempt === dispatchAttempt)
+        : undefined;
+      type MemberTerminal = {
+        turnId: string;
+        dispatchAttempt?: number;
+        disposition: 'failed' | 'settled' | 'own_final';
+      };
+      const memberTerminals: MemberTerminal[] = [];
+      if (typeof resolveAbsorbedTurnCoverage === 'function') {
+        const seen = new Set<string>();
+        const activeSnap = typeof activeTurnAuthority !== 'undefined'
+          ? activeTurnAuthority.snapshot()
+          : undefined;
+        const hostCaller = activeSnap
+          && activeSnap.turnId === turnId
+          && activeSnap.dispatchAttempt === dispatchAttempt
+          ? activeSnap.caller
+          : undefined;
+        const xpiOn = typeof crossPrincipalIsolationOn === 'function' && crossPrincipalIsolationOn();
+        const dataDir = process.env.SESSION_DATA_DIR;
+        const larkAppId = lastInitConfig?.larkAppId;
+        const ledger = dataDir && larkAppId ? new TurnSendLedger(dataDir) : undefined;
+        let hostSettledTurnIds = new Set<string>();
+        if (ledger) {
+          try {
+            const hostRecord = ledger.read({
+              larkAppId: larkAppId!, sessionId, turnId,
+              ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+            });
+            if (hostRecord && hostRecord.dispatchAttempt === dispatchAttempt && hostRecord.final) {
+              hostSettledTurnIds = new Set(hostRecord.final.settledAbsorbedTurnIds ?? []);
+            }
+          } catch { /* unreadable settlement evidence cannot settle a member */ }
+        }
+        const hasLedgerFinal = (memberTurnId: string, memberDispatchAttempt: number | undefined): boolean => {
+          if (!ledger) return false;
+          try {
+            return !!ledger.readFinalForAttempt({
+              larkAppId: larkAppId!, sessionId, turnId: memberTurnId, dispatchAttempt: memberDispatchAttempt,
+            })?.messageId;
+          } catch {
+            return false;
+          }
+        };
+        const consider = (memberTurnId: string, memberDispatchAttempt: number | undefined, hasOwnFinal: boolean): void => {
+          if (!memberTurnId || memberTurnId === turnId || seen.has(memberTurnId)) return;
+          if (emittedTurnTerminals.statusOf(sessionId, memberTurnId, memberDispatchAttempt) !== undefined) return;
+          // The bridge-queue entry carries stronger evidence than the looser
+          // queued-record fallback. Never let the latter reconsider a member
+          // that the former rejected for its own final.
+          seen.add(memberTurnId);
+          // Mid-turn absorption deliberately excludes durable retry attempts;
+          // preserve the original fallback's fail-closed behavior for them.
+          if (dispatchAttempt !== undefined || memberDispatchAttempt !== undefined) return;
+          if (hasOwnFinal) return;
+          // A pending final-output handoff still owns the member's terminal:
+          // emitting completed here could overtake the answer, and emitting
+          // failed would contradict it. Its accepted receipt closes the turn.
+          if (workerFinalOutputHandoff?.hasTurn(memberTurnId)) return;
+          if (hasLedgerFinal(memberTurnId, memberDispatchAttempt)) {
+            memberTerminals.push({
+              turnId: memberTurnId,
+              ...(memberDispatchAttempt !== undefined ? { dispatchAttempt: memberDispatchAttempt } : {}),
+              disposition: 'own_final',
+            });
+            return;
+          }
+          if (hostSettledTurnIds.has(memberTurnId)) {
+            memberTerminals.push({
+              turnId: memberTurnId,
+              ...(memberDispatchAttempt !== undefined ? { dispatchAttempt: memberDispatchAttempt } : {}),
+              disposition: 'settled',
+            });
+            return;
+          }
+          const queuedRecord = queuedTypeAheadTurns.find(q =>
+            q.turnId === memberTurnId && q.dispatchAttempt === memberDispatchAttempt);
+          const crossPrincipalMismatch = xpiOn
+            && (!hostCaller
+              || !queuedRecord?.trustedCaller
+              || typeof compatibleAuthorityPrincipal !== 'function'
+              || !compatibleAuthorityPrincipal(hostCaller, queuedRecord.trustedCaller));
+          const coverage = resolveAbsorbedTurnCoverage({
+            turnId: memberTurnId,
+            turnDispatchAttempt: memberDispatchAttempt,
+            hostTurnId: turnId,
+            hostDispatchAttempt: dispatchAttempt,
+            hostIsLocal: hostTurn?.isLocal === true,
+            hasOwnFinal: false,
+            hostHasExplicitFinal: false,
+            settledByHostFinal: false,
+            crossPrincipalMismatch,
+            hostAndMemberFailed: true,
+          });
+          if (!coverage) return;
+          memberTerminals.push({
+            turnId: memberTurnId,
+            ...(memberDispatchAttempt !== undefined ? { dispatchAttempt: memberDispatchAttempt } : {}),
+            disposition: 'failed',
+          });
+        };
+        for (const absorbed of hostTurn?.absorbedTurns ?? []) {
+          consider(absorbed.turnId, absorbed.dispatchAttempt, absorbed.absorbedReplySent === true);
+        }
+        for (const queued of queuedTypeAheadTurns) {
+          if (queued.inputConsumed === true
+            && queued.absorbedIntoTurnId === turnId
+            && queued.absorbedIntoDispatchAttempt === dispatchAttempt) {
+            consider(queued.turnId, queued.dispatchAttempt, false);
+          }
+        }
+      }
+      if (hostTurn) {
+        hostTurn.terminalOutcome = status === 'ambiguous'
+          ? { status: 'ambiguous', errorCode, retryable: false }
+          : { status: 'failed', errorCode, retryable };
+        hostTurn.terminalObserved = true;
+        if (errorDetail) hostTurn.terminalErrorDetail = errorDetail;
+      }
+      // Positive final evidence closes the queue's copied failure as completed;
+      // otherwise a later idle drain would synthesize the same contradiction.
+      for (const member of memberTerminals) {
+        if (member.disposition === 'failed') continue;
+        const queued = bridgeQueue.peek().find(t =>
+          t.turnId === member.turnId && t.dispatchAttempt === member.dispatchAttempt);
+        if (queued) {
+          queued.terminalOutcome = { status: 'completed' };
+          queued.terminalObserved = true;
+          delete queued.terminalErrorDetail;
+        }
+      }
+      const failedMembers = memberTerminals.filter(member => member.disposition === 'failed');
+      emitTurnTerminal(
+        turnId, status, errorCode, dispatchAttempt, undefined, retryable, undefined, errorDetail,
+        undefined, undefined, undefined,
+        failedMembers.length > 0
+          ? { absorbedTurnIds: failedMembers.map(member => member.turnId) }
+          : undefined,
+      );
+      for (const member of memberTerminals) {
+        if (member.disposition === 'failed') {
+          emitTurnTerminal(
+            member.turnId, status, errorCode, member.dispatchAttempt, undefined, retryable, undefined, errorDetail,
+            undefined, undefined, undefined,
+            {
+              absorbedIntoTurnId: turnId,
+              ...(dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: dispatchAttempt } : {}),
+              absorbedCoverage: 'host_execution',
+            },
+          );
+        } else {
+          // Both host-settled and own-final members carry the recovery-only
+          // ordering link. Their positive ledger final still prevents card
+          // folding when it is readable; completed absorption must not adopt or
+          // clobber the failed host's recovery owner if IPC handling reorders.
+          emitTurnTerminal(
+            member.turnId, 'completed', undefined, member.dispatchAttempt,
+            'explicit_final_delivered', undefined, undefined, undefined, undefined, undefined, undefined,
+            {
+              absorbedIntoTurnId: turnId,
+              ...(dispatchAttempt !== undefined ? { absorbedIntoDispatchAttempt: dispatchAttempt } : {}),
+              absorbedCoverage: 'settled',
+              ...(member.disposition === 'own_final' ? { supersededFinalDelivered: true as const } : {}),
+            },
+          );
+        }
+      }
     },
     notify: (errorCode, replyTurnId) => {
       send({

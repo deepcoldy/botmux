@@ -75,6 +75,10 @@ export interface AbsorbedTurnCoverageInput {
   hostIsLocal?: boolean;
   /** This absorbed turn delivered its own explicit final or final_output. */
   hasOwnFinal: boolean;
+  /** Durable per-turn ledger proof that the member's own final was delivered.
+   * Unlike a transient marker, this permits a completed terminal and the
+   * external-final display protocol after a later host failure. */
+  ownFinalDelivered?: boolean;
   /** Host turn delivered (or has ledger evidence of) an explicit `botmux send --response-kind final`. */
   hostHasExplicitFinal: boolean;
   /** Host's explicit final durably settled this turn (#3880 settledAbsorbedTurnIds / legacy marker). */
@@ -95,6 +99,10 @@ export interface AbsorbedTurnCoverageInput {
   absorbedMarkerWrittenAtMs?: number;
   /** Cross-principal isolation detected incompatible or unproven principals between host and member. */
   crossPrincipalMismatch?: boolean;
+  /** Both host and absorbed member ended in a failed/ambiguous terminal
+   *  propagated from the host's failure (e.g. StopFailure / API error). An
+   *  earlier explicit final on the host must not prevent failure-folding. */
+  hostAndMemberFailed?: boolean;
 }
 
 /** Worker-side deterministic classification of whether an absorbed turn was
@@ -103,15 +111,23 @@ export function resolveAbsorbedTurnCoverage(
   input: AbsorbedTurnCoverageInput,
 ): AbsorbedTurnCoverage | undefined {
   if (!input.hostTurnId || input.hostTurnId === input.turnId) return undefined;
-  if (input.hasOwnFinal) return undefined;
+  if (input.hasOwnFinal && input.ownFinalDelivered !== true) return undefined;
   // Non-Lark / local / scheduled hosts have no unified Lark reply card and may
   // suppress output/failure terminals; never fold a real Lark turn into them.
   if (input.hostIsLocal === true || !input.hostTurnId.startsWith('om_')) return undefined;
   if (input.turnDispatchAttempt !== undefined || input.hostDispatchAttempt !== undefined) return undefined;
   if (input.turnId.startsWith('schedule:') || input.turnId.startsWith('wf:')) return undefined;
   if (input.crossPrincipalMismatch) return undefined;
+  // Positive own-final delivery settles the member, not the host's remaining
+  // work. Keep all host/attempt/XPI guards above: this is not permission to
+  // merge an otherwise ineligible destination.
+  if (input.ownFinalDelivered === true) return 'settled';
   if (!input.hostHasExplicitFinal) return 'host_execution';
+  // A durable host final that explicitly settled this member is stronger than
+  // a later host failure: the member's answer already went out. Failure folding
+  // only covers members that were NOT settled by that earlier final.
   if (input.settledByHostFinal) return 'settled';
+  if (input.hostAndMemberFailed === true) return 'host_execution';
   if (input.ledgerKind === 'unknown') return undefined;
   if (input.hostFinalSettlementIneligible) return undefined;
   if (input.hostFinalDeliveryKind !== undefined && input.hostFinalDeliveryKind !== 'current_session_send') {
@@ -135,6 +151,10 @@ export interface DaemonAbsorbedFoldInput {
   turnId: string;
   absorbedIntoTurnId?: string;
   absorbedCoverage?: AbsorbedTurnCoverage;
+  /** Terminal status of this absorbed member turn (defaults to 'completed' when omitted). */
+  status?: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+  /** True when this member turn already has a visible reply card (created or POST in flight). */
+  memberHasVisibleCard?: boolean;
   /** Whether the daemon session's scope is `'thread'` or `'chat'`. */
   scope?: 'chat' | 'thread';
   /** Whether private-reply mode is active on this session. */
@@ -158,6 +178,12 @@ export interface DaemonAbsorbedFoldInput {
 export function shouldFoldAbsorbedTurnReplyCard(input: DaemonAbsorbedFoldInput): boolean {
   if (!input.absorbedIntoTurnId || input.absorbedIntoTurnId === input.turnId) return false;
   if (!input.absorbedCoverage) return false;
+  // A failed/non-completed absorbed member that already created its own visible
+  // card must update that existing card in place (never turn green or stay stuck
+  // working). Only unshown queued/absorbed failures fold into the host card.
+  if (input.status && input.status !== 'completed' && input.memberHasVisibleCard === true) {
+    return false;
+  }
   if (input.hasOwnFinal || input.requiresReplyUnanswered) return false;
   if (input.memberHasCrossChatOrigin) return false;
   if (input.privateReply && input.samePrivateReplyRecipient !== true) return false;

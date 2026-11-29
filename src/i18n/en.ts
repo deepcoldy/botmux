@@ -2053,6 +2053,7 @@ export const messages: Record<string, string> = {
   'card.recovery_failed.title': '⚠️ {cliName} could not finish this message (automatic recovery stopped)',
   'card.recovery_failed.field_cause': '**Cause**: {cause}',
   'card.recovery_failed.field_task': '**Message**: {task}',
+  'card.recovery_failed.field_queued_unprocessed': '**Affected queued messages**: {count} queued follow-up message(s) were also not processed; you can retry or resend them',
   'card.recovery_failed.field_when': '**Time**: {when}',
   'card.recovery_failed.field_recovery': '**Automatic recovery**: {outcome}',
   'card.recovery_failed.field_codes': '<font color=\'grey\'>Error codes: {codes}</font>',

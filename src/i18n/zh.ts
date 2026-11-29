@@ -2057,6 +2057,7 @@ export const messages: Record<string, string> = {
   'card.recovery_failed.title': '⚠️ {cliName} 没能完成这条消息（自动恢复已停止）',
   'card.recovery_failed.field_cause': '**原因**：{cause}',
   'card.recovery_failed.field_task': '**消息**：{task}',
+  'card.recovery_failed.field_queued_unprocessed': '**受影响的排队消息**：后续排队的 {count} 条消息也未处理，可重试或重发',
   'card.recovery_failed.field_when': '**时间**：{when}',
   'card.recovery_failed.field_recovery': '**自动恢复**：{outcome}',
   'card.recovery_failed.field_codes': '<font color=\'grey\'>错误码：{codes}</font>',
