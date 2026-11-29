@@ -31,14 +31,16 @@ export function BytedcliCommandRuleEditor(props: {
   const [saving, setSaving] = useState(false), [failed, setFailed] = useState(false);
   const [discovering, setDiscovering] = useState(false), [discovery, setDiscovery] = useState<BytedcliCommandDiscovery>();
   const [discoveryError, setDiscoveryError] = useState<string>(), [declarationRevision, setDeclarationRevision] = useState(0);
-  // Path the current declaration draft is bound to. Parameters/classification
-  // imported or edited for one command path must not silently ride along when
-  // the user changes the path words.
-  const [boundPathKey, setBoundPathKey] = useState<string>();
   const discoveryController = useRef<AbortController | undefined>(undefined);
   const submitting = useRef(false), restoreFocus = useRef(false), addButton = useRef<HTMLButtonElement>(null);
   const commands = props.botPolicy?.customCommands ?? [];
   const locked = props.disabled || !props.supported || saving;
+  // A declaration is "substantial" once it carries a closed schema or a
+  // classification other than the conservative unknown floor. Such a declaration
+  // belongs to the command path it was authored on and cannot ride a path edit.
+  const isSubstantialDeclaration = (value: BytedcliDeclarationFields | undefined): boolean =>
+    !!value && (value.effect !== undefined && value.effect !== 'unknown'
+      || !!value.parameters && (value.parameters.flags.length > 0 || value.parameters.positionals.length > 0));
   let path: readonly string[] | undefined, validation: 'invalid' | 'registered' | 'duplicate' | undefined;
   if (draft.trim()) {
     try {
@@ -49,17 +51,6 @@ export function BytedcliCommandRuleEditor(props: {
     } catch (error) { validation = (error as Error).message === 'registered_command' ? 'registered' : 'invalid'; }
   }
   const nextCommand=path&&declaration?{path,rule,...declaration}:undefined;
-  const pathKey = path?.join(' ');
-  // Changing the command path after import/edit invalidates the carried
-  // parameters and classification: reset to an explicit unknown floor and
-  // remount the declaration editor so the user must re-confirm for the new path.
-  useEffect(() => {
-    if (!open || boundPathKey === undefined || pathKey === undefined || pathKey === boundPathKey) return;
-    setDeclaration({ effect: 'unknown' });
-    setInitialCommand(undefined);
-    setDeclarationRevision(value => value + 1);
-    setBoundPathKey(pathKey);
-  }, [open, pathKey, boundPathKey]);
   const unchanged = commands.some(row => row.path.join(' ') === previousPath?.join(' ') && JSON.stringify(row)===JSON.stringify(nextCommand));
   const canSave = !locked && !discovering && !!nextCommand && !validation && !unchanged;
   const previewPolicy = path && props.globalPolicy ? {...(props.botPolicy ?? props.globalPolicy), customCommands: [
@@ -91,7 +82,6 @@ export function BytedcliCommandRuleEditor(props: {
       // Imported parameters replace only this draft; classification must be reviewed again.
       setInitialCommand({path, rule, parameters: result.parameters, effect: 'unknown'});
       setDeclaration({parameters: result.parameters, effect: 'unknown'}); setDeclarationRevision(value => value + 1);
-      setBoundPathKey(expectedPath);
       setDiscovery(result);
     } catch (error) {
       if (controller.signal.aborted || discoveryController.current !== controller) return;
@@ -106,7 +96,7 @@ export function BytedcliCommandRuleEditor(props: {
     cancelDiscovery();
     restoreFocus.current = true;
     setOpen(false); setDraft(''); setPreviousPath(undefined); setRule('actor'); setFailed(false);
-    setDeclaration({});setInitialCommand(undefined); setBoundPathKey(undefined);
+    setDeclaration({});setInitialCommand(undefined);
   }
   function edit(path?: readonly string[]): void {
     if (locked || open) return;
@@ -115,8 +105,28 @@ export function BytedcliCommandRuleEditor(props: {
       ??props.globalPolicy?.customCommands?.find(row=>row.path.join(' ')===path?.join(' '));
     setRule(command?.rule ?? 'actor');setInitialCommand(command);
     setDeclaration({...(command?.parameters?{parameters:command.parameters}:{}),...(command?.effect!==undefined?{effect:command.effect}:{})});
-    setBoundPathKey(path?.join(' '));
     setFailed(false); setOpen(true);
+  }
+  /** Single interception point for every path edit, regardless of whether the
+   * declaration came from discovery, an existing command, or a hand-built draft:
+   * moving a substantial (non-unknown/closed-schema) declaration onto different
+   * path words resets it to an explicit unknown floor and remounts the editor. */
+  function onPathChange(nextDraft: string): void {
+    cancelDiscovery();
+    let nextPath: readonly string[] | undefined;
+    try {
+      const words = nextDraft.trim().split(/\s+/);
+      if (words[0] === 'bytedcli') words.shift();
+      if (words.length) nextPath = parseBytedcliCustomCommandPath(words);
+    } catch { /* invalid draft keeps the input; save stays disabled via validation */ }
+    const previousPathKey = path?.join(' ');
+    const nextPathKey = nextPath?.join(' ');
+    if (previousPathKey && nextPathKey && previousPathKey !== nextPathKey && isSubstantialDeclaration(declaration)) {
+      setDeclaration({ effect: 'unknown' });
+      setInitialCommand(undefined);
+      setDeclarationRevision(value => value + 1);
+    }
+    setDraft(nextDraft);
   }
   async function persist(previous: readonly string[] | undefined, next: BytedcliCustomCommandRule | undefined): Promise<void> {
     if (locked || submitting.current) return;
@@ -143,7 +153,7 @@ export function BytedcliCommandRuleEditor(props: {
           <BotFieldTitle>{tr('botDefaults.bytedcliRulePath')}</BotFieldTitle>
           <input type="text" data-action="bytedcli-rule-command" autoFocus value={draft} disabled={locked} maxLength={512}
             aria-invalid={!!validation} aria-describedby={`${formId}-path-help`} placeholder={tr('botDefaults.bytedcliRulePathPlaceholder')}
-            onChange={event => {cancelDiscovery(); setDraft(event.currentTarget.value);}} />
+            onChange={event => onPathChange(event.currentTarget.value)} />
         </label>
         <label>
           <BotFieldTitle>{tr('botDefaults.bytedcliPolicyOverride')}</BotFieldTitle>

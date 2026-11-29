@@ -121,3 +121,20 @@ it('drops an imported read classification when the command path is changed after
     expect(p.saves[0]).not.toMatchObject({effect: 'read'});
   } finally {await p.close();}
 });
+
+it('resets a manually chosen read classification when a brand-new draft path is changed', async () => {
+  // No import: build the declaration by hand, then change the path words.
+  const p = await form(async () => discovered);
+  try {
+    await p.typePath('new-service inspect');
+    // A closed (here empty) schema enables read/write; pick read manually.
+    await act(async () => p.control('bytedcli-rule-parameters').props.onChange({currentTarget: {checked: true}}));
+    await act(async () => p.control('bytedcli-rule-effect').props.onChange({currentTarget: {value: 'read'}}));
+    // Change the path without ever running discovery.
+    await p.typePath('other-service mutate');
+    await act(async () => p.control('bytedcli-rule-form').props.onSubmit({preventDefault() {}}));
+    expect(p.saves).toHaveLength(1);
+    expect(p.saves[0]).toMatchObject({path: ['other-service', 'mutate'], effect: 'unknown'});
+    expect(p.saves[0]).not.toMatchObject({effect: 'read'});
+  } finally {await p.close();}
+});
