@@ -697,6 +697,7 @@ import {
   isNonInteractiveCodexArgv,
   isClaudeMetadataProbeArgv,
   cliIdForComm,
+  managedCodexLeafExecutable,
   isBareShellComm,
   bareShellLaunchKind,
   bareShellLaunchGuidance,
@@ -2721,7 +2722,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     : msg.type === 'restart_result' ? workerSessionEventScope.liveProcessOrigin() : undefined;
   // Runtime identity follows the physical observer's binding. A submitted
   // turn may still name the previous runtime after an in-process rebind.
-  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' ? workerSessionEventScope.capture()
+  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' || msg.type === 'turn_interrupt_result' ? workerSessionEventScope.capture()
     : workerSessionEventScope.origin('turnId' in msg ? msg.turnId : undefined, 'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined)) ?? operationOrigin;
   const context = workerSessionEventScope.envelope(captured);
   if (!context.scope.execution && 'turnId' in msg) {
@@ -9998,7 +9999,7 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   };
 }
 
-function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boolean {
+function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
   const policyCapability = sandboxPolicyCapability ?? randomBytes(32).toString('hex');
   const activeIdentity = { ...activeTurnAuthority.identity(), speakers: activeTurnAuthority.speakers() };
@@ -10103,7 +10104,7 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boo
         ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
         : undefined;
       publishedOriginContractScope = explicitOrigin && execution
-        ? { ...explicitOrigin, executionId: execution.executionId }
+        ? { ...explicitOrigin, executionId: execution.executionId, contractGranted: opts.contractGranted === true }
         : undefined;
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
@@ -10153,7 +10154,7 @@ function unlinkManagedOriginCapabilityFiles(): void {
   }
 }
 
-let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string }) | undefined;
+let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string; contractGranted?: boolean }) | undefined;
 let pendingManagedTurnOriginScope: CapturedSessionOrigin | undefined;
 
 function completeManagedTurnOriginRevocation(
@@ -44378,10 +44379,12 @@ async function spawnCliBody(
   lastSpawnCodexLauncherActive = codexLauncherActive;
   lastSpawnCodexLauncherPid = undefined;
   codexOwnershipAttestationPending = false;
-  // Only an explicitly configured Codex-compatible runtime narrows the comm
-  // match to a renamed binary; official/legacy shapes keep the static map.
-  const codexFilterExecutable = cfg.cliId === 'codex' && cfg.cliRuntime?.source === 'configured'
-    ? cfg.cliRuntime.executable
+  // Node launch scripts use the native Codex leaf in this spawn's tree;
+  // renamed configured binaries retain their exact leaf match.
+  const codexFilterExecutable = cfg.cliId === 'codex'
+    ? managedCodexLeafExecutable(cfg.cliRuntime && {
+        ...cfg.cliRuntime, executable: cliAdapter?.resolvedBin ?? cfg.cliRuntime.executable,
+      })
     : undefined;
   lastSpawnCodexExecutable = codexFilterExecutable;
   const startTraexLauncherPidResolve = (launcherPid: number): void => {
@@ -51275,6 +51278,11 @@ function publishLocalProcessAttestation(
     expectedCliProcStart?: string;
   } = {},
 ): boolean {
+  const scope = workerSessionEventScope;
+  const live = scope?.currentBinding(); const observer = scope?.contextBinding();
+  if (scope && live && observer && observer !== live && scope.bindingSharesCurrentProcess(observer.bindingId)) {
+    return scope.run(live, () => publishLocalProcessAttestation(cliPid, enginePid, opts));
+  }
   const previousCliAttestation = localAttestedCliProcess;
   const cliProcStart = cliPid ? readAttestedProcessStartIdentity(cliPid) : undefined;
   // Within one attested lifecycle, a changed live birth is a replacement, not
@@ -52626,6 +52634,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ? (msg.admissionStates ?? []).find(state => state.ref.executionId === resumedExecution.executionId)
           : undefined;
         const alreadyPublishedForExecution = !!resumedExecution
+          && publishedOriginContractScope?.contractGranted === true
           && publishedOriginContractScope?.bindingId === assignedBinding.bindingId
           && (publishedOriginContractScope.executionId ?? publishedOriginContractScope.execution?.executionId) === resumedExecution.executionId;
         const resumedTerminal = !!resumedState && ['succeeded', 'failed', 'cancelled'].includes(resumedState.phase);
@@ -52647,7 +52656,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const republishOrigin = !!resumedExecution && hasLiveTurnCapability && !alreadyPublishedForExecution;
         if (resumedExecution && !resumedTerminal && (replayExecutionStart || republishOrigin)) {
           scope.run(assignedBinding, () => {
-            if (republishOrigin) publishSandboxRelayCapability();
+            if (republishOrigin) publishSandboxRelayCapability({ contractGranted: true });
             if (replayExecutionStart && deferredStart) {
               pendingTurnExecutionStart = undefined;
               // Screen timers started during init have no captured binding. The

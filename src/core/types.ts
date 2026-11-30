@@ -175,6 +175,8 @@ export interface DaemonSession {
     enginePid?: number;
     engineProcStart?: string;
     workerGeneration?: number;
+    /** Last applied private IPC observation; deferred startup frames may replay later. */
+    ipcSequence?: number;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
