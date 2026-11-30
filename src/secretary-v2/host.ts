@@ -35,6 +35,7 @@ import {
   ensureNodeInStore,
   failNudgeSend,
   findActiveTaskInState,
+  releaseNudgeClaim,
   loadArchivedItems,
   loadSecretaryState,
   reopenTaskInStore,
@@ -58,6 +59,13 @@ import {
   type TaskLogBy,
   type TaskStatus,
 } from './types.js';
+import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR } from '../im/lark/lark-errors.js';
+
+/** 越过发送边界后仍不能断定「没发出去」的飞书错误码：已受理正在发送、服务端内部错误。 */
+const NUDGE_OUTCOME_UNKNOWN_LARK_CODES: ReadonlySet<number> = new Set([
+  LARK_CODE_MESSAGE_BEING_SENT,
+  LARK_CODE_MESSAGE_INTERNAL_ERROR,
+]);
 
 // ─── 宿主依赖与回合事实 ──────────────────────────────────────────────────────
 
@@ -1045,6 +1053,8 @@ export async function executeSecretaryV2Action(
       }
       const intent = claim.intent;
       const body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;
+      // 越过发送边界的标记：beforeWrite 全部通过后才置位；之前的任何异常都说明消息确定没发。
+      let crossed = false;
       let messageId: string;
       try {
         messageId = await deps.send({
@@ -1067,14 +1077,25 @@ export async function executeSecretaryV2Action(
             if (!live || live.status !== 'on' || live.revision !== run.token.bindingRevision) {
               throw new SecretaryV2Error('secretary_binding_revision_changed', 'binding changed before send');
             }
+            crossed = true;
           },
         });
       } catch (error) {
-        // 发送前就被拒（重验失败或飞书返回明确业务错误）才记失败；结果不明保持 sent_unknown。
-        const code = error instanceof SecretaryV2Error ? error.code : deps.larkErrorCode(error);
-        if (code !== undefined) {
+        if (!crossed) {
+          // 没越过发送边界，消息确定没发。出站前重验明确拒绝：记失败；
+          // 其余（发送函数在调用 beforeWrite 之前就失败、预检里的查询异常）撤销领取，同一 request-id 可重试。
+          if (error instanceof SecretaryV2Error) {
+            failNudgeSend(run.ctx, { requestKey: intent.requestKey, errorCode: error.code });
+            throw error;
+          }
+          releaseNudgeClaim(run.ctx, { requestKey: intent.requestKey });
+          err('nudge_send_failed', `nudge was not sent (failed before reaching Feishu: ${error instanceof Error ? error.message : String(error)}); retry with the same --request-id`);
+        }
+        // 已越线：只有飞书明确的业务拒绝才记失败；无码（网络/超时）或「正在发送」这类码结果不明，保持 sent_unknown。
+        const code = deps.larkErrorCode(error);
+        if (code !== undefined && !NUDGE_OUTCOME_UNKNOWN_LARK_CODES.has(code)) {
           failNudgeSend(run.ctx, { requestKey: intent.requestKey, errorCode: String(code) });
-          throw error instanceof SecretaryV2Error ? error : new SecretaryV2Error('nudge_send_failed', `feishu rejected nudge: ${String(code)}`);
+          err('nudge_send_failed', `feishu rejected nudge: ${String(code)}`);
         }
         err('delivery_unknown', `delivery result unknown for ${intent.requestKey} (uuid ${intent.uuid}); check the chat before retrying with a new --request-id`);
       }

@@ -358,13 +358,45 @@ describe('secretary v2 read and nudge', () => {
     bind(world);
     const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
     const ref = String(created.data?.ref);
-    world.sendImpl = async () => { throw Object.assign(new Error('bot not in chat'), { code: 230002 }); };
+    world.sendImpl = async input => { await input.beforeWrite(); throw Object.assign(new Error('bot not in chat'), { code: 230002 }); };
     const facts = ownerFacts(DM);
     expect(await codeOf(run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r3' }))).toBe('nudge_send_failed');
     world.sendImpl = undefined;
     const replay = await run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r3' });
     expect(replay.text).toContain('上次发送失败');
     expect(world.sends).toHaveLength(0);
+  });
+
+  it('lets the same request-id retry when the send failed before ever reaching the wire', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const ref = String(created.data?.ref);
+    const facts = ownerFacts(DM);
+    // 发送函数在调用 beforeWrite 之前就失败（取 token 失败等）：确定没出站。
+    world.sendImpl = async () => { throw new Error('tenant token fetch failed'); };
+    expect(await codeOf(run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r4' }))).toBe('nudge_send_failed');
+    world.sendImpl = async () => { throw Object.assign(new Error('topic lookup failed'), { code: 230002 }); };
+    expect(await codeOf(run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r4' }))).toBe('nudge_send_failed');
+    world.sendImpl = undefined;
+    expect((await run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r4' })).text).toContain('已推进');
+    expect(world.sends).toHaveLength(1);
+  });
+
+  it('keeps an accepted-then-"being sent" (230049) result unknown instead of failed', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const ref = String(created.data?.ref);
+    let attempts = 0;
+    world.sendImpl = async input => { await input.beforeWrite(); attempts += 1; throw Object.assign(new Error('message is being sent'), { code: 230049 }); };
+    const facts = ownerFacts(DM);
+    expect(await codeOf(run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r5' }))).toBe('delivery_unknown');
+    expect(await codeOf(run(world, facts, { action: 'nudge', ref, text: 'ping', requestId: 'r5' }))).toBe('delivery_unknown');
+    expect(attempts).toBe(1);
+    const state = loadSecretaryState({ dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION });
+    expect(Object.values(state.nudgeOutcomes).some(o => o.outcome === 'failed')).toBe(false);
+    expect(state.pendingNudges.map(p => p.state)).toEqual(['sent_unknown']);
   });
 });
 

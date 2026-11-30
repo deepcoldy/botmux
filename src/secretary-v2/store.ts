@@ -1594,6 +1594,26 @@ export function confirmNudgeSent(
 }
 
 /**
+ * 撤销一次确定没有越过发送边界的领取（`sent_unknown` -> `not_attempted`）：
+ * 出站前（`beforeWrite` 放行之前）就失败时消息确定没发，同一 request-id 重试必须还能接管发送，
+ * 而不是永久卡在 `sent_unknown`。只有内核外的宿主能证明「没越线」，由它调用。
+ */
+export function releaseNudgeClaim(
+  ctx: StoreContext,
+  input: { requestKey: string },
+): void {
+  const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
+  withDirLock(boardDir, () => {
+    const state = loadAndRecoverStateUnlocked(ctx, boardDir);
+    if (state.nudgeOutcomes[input.requestKey]) return;
+    const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
+    if (!pending || pending.state !== 'sent_unknown') return;
+    pending.state = 'not_attempted';
+    commitStateUnlocked(boardDir, state, ctx.faults);
+  });
+}
+
+/**
  * Record definitive pre-send / Feishu-rejected failure into durable `nudgeOutcomes`
  * (keeping `requestFingerprint` for future conflict rejection, writing NO task log).
  */
