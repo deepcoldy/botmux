@@ -403,10 +403,10 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
         chdir: home,
       });
       expect(compiled.maskMounts.some(m => m.path === `${home}/.local/share/bytedcli/data` && m.kind === 'dir')).toBe(true);
+      // Native-Meego carves require a mountable tmpfs parent (sealed read-only
+      // after the child binds), rather than a single empty-dir ro-bind.
       const maskIdx = compiled.args.findIndex((arg, idx) =>
-        arg === '--ro-bind'
-        && compiled.args[idx + 1] === '/tmp/empty'
-        && compiled.args[idx + 2] === `${home}/.local/share/bytedcli/data`);
+        arg === '--tmpfs' && compiled.args[idx + 1] === `${home}/.local/share/bytedcli/data`);
       expect(maskIdx).toBeGreaterThan(-1);
     }
   });
