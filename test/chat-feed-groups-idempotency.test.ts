@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: { larkAppSecret: 'test-only' } }) }));
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canOperate: () => true }));
 vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: async () => 'test-only-token' }));
-vi.mock('../src/im/lark/lark-hosts.js', () => ({ normalizeBrand: () => 'feishu', larkHosts: () => ({ openApi: 'https://example.test' }) }));
+vi.mock('../src/im/lark/lark-hosts.js', () => ({ normalizeBrand: () => 'feishu' }));
+vi.mock('../src/im/lark/open-api-origin.js', () => ({ larkOpenApiOrigin: () => 'https://example.test' }));
 import { setChatFeedGroup } from '../src/services/chat-feed-groups.js';
 
 const chatId = 'oc_current';

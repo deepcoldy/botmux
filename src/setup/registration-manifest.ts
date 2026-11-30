@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AppAddons } from '@larksuiteoapi/node-sdk';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
@@ -80,7 +80,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T | undef
 async function registrationToken(identity: RegistrationIdentity): Promise<string | undefined> {
   const { appId, appSecret, brand } = identity;
   const body = await requestJson<{ code?: number; tenant_access_token?: string }>(
-    `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`,
+    `${larkOpenApiOrigin(brand)}/open-apis/auth/v3/tenant_access_token/internal`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -92,7 +92,7 @@ async function registrationToken(identity: RegistrationIdentity): Promise<string
 
 async function readGrants(brand: RegistrationIdentity['brand'], token: string, wanted: ScopeBuckets) {
   const result = await requestJson<{ code?: number; data?: { scopes?: ScopeGrant[] } }>(
-    `${larkHosts(brand).openApi}/open-apis/application/v6/scopes`,
+    `${larkOpenApiOrigin(brand)}/open-apis/application/v6/scopes`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (result?.code === 0 && Array.isArray(result.data?.scopes)) {
@@ -188,7 +188,7 @@ export async function completeRegisteredApp(
     ? '注册后只查到极少数清单权限，当前租户可能未开启 addons 灰度。'
     : warning ?? `已回读确认 ${readback?.grantedCount} 项权限`);
 
-  const origin = larkHosts(brand).openApi;
+  const origin = larkOpenApiOrigin(brand);
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   let app = token ? await readAppInfo(origin, appId, headers) : undefined;
   const redirectUrls = collectBotmuxRedirectUrls();

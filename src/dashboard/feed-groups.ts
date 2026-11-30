@@ -1,5 +1,6 @@
 import type { BotConfig } from '../bot-registry.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import { resolveOwnerUserToken } from '../utils/user-token.js';
 import { getOwnerOpenId } from '../bot-registry.js';
 
@@ -43,7 +44,7 @@ async function userApi(
   const ownerOpenId = getOwnerOpenId(bot.larkAppId) ?? bot.ownerOpenId;
   const token = await resolveOwnerUserToken(bot.larkAppId, bot.larkAppSecret, brand, ownerOpenId);
   if (!token) throw new FeedGroupApiError('尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。', 'user_login_required', 401);
-  const response = await fetchImpl(`${larkHosts(brand).openApi}${path}`, {
+  const response = await fetchImpl(`${larkOpenApiOrigin(brand)}${path}`, {
     ...init,
     headers: {
       authorization: `Bearer ${token}`,

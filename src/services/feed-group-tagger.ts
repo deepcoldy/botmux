@@ -38,7 +38,8 @@ import { join, dirname } from 'node:path';
 import { getBot, getBotClient, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
@@ -318,7 +319,7 @@ async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: st
   if (nudgeThrottled(larkAppId)) return;
   try {
     const cfg = getBot(larkAppId).config;
-    const host = larkHosts(normalizeBrand(cfg.brand)).openApi;
+    const host = larkOpenApiOrigin(normalizeBrand(cfg.brand));
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
       larkAppId,
@@ -704,7 +705,7 @@ async function ensureFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGroup | n
 async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: string, name: string): Promise<void> {
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkOpenApiOrigin(brand);
 
   // Owner 个人功能：飞书「消息分组」是 owner 自己的收件箱侧边栏，bot 没有收件箱，
   // 所以这里始终用 owner 本人的 token，跟本轮消息是谁发的无关。
@@ -759,7 +760,7 @@ export async function addCreatedChatToFeedGroup(larkAppId: string, chatId: strin
   if (!openId || !name.trim() || [...name.trim()].length > 60) throw new Error('Invalid tag user or name');
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkOpenApiOrigin(brand);
   const signal = AbortSignal.timeout(10_000);
   const token = await resolveUserToken(larkAppId, cfg.larkAppSecret, brand, openId, signal);
   signal.throwIfAborted();
@@ -870,7 +871,7 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     await pendingTags.get(JSON.stringify([larkAppId, chatId, owner]));
     const cfg = state.config;
     const brand = normalizeBrand(cfg.brand);
-    const host = larkHosts(brand).openApi;
+    const host = larkOpenApiOrigin(brand);
     const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner);
     if (!token) {
       void maybeNudgeOwnerForAuth(larkAppId, owner, 'no_token');

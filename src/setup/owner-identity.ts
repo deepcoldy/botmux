@@ -13,7 +13,8 @@
  * on these helpers. A format-only sister path can otherwise reintroduce the
  * same lockout while every existing onboarding regression test remains green.
  */
-import { type Brand, sdkDomain } from '../im/lark/lark-hosts.js';
+import { type Brand } from '../im/lark/lark-hosts.js';
+import { sdkDomain } from '../im/lark/open-api-origin.js';
 import {
   LARK_CODE_CONTACT_INVALID_PARAM,
   LARK_CODE_CONTACT_NO_SUCH_USER,

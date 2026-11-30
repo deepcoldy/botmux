@@ -19,6 +19,7 @@
  */
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin, sdkDomain } from '../im/lark/open-api-origin.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
 // Brand 的单一事实源在 im/lark/lark-hosts.ts；这里 re-export 保持既有导入路径可用。
@@ -217,7 +218,7 @@ export async function validateCredentials(
   opts: { budgetMs?: number; signal?: AbortSignal } = {},
 ): Promise<CredentialValidation> {
   const budgetMs = opts.budgetMs ?? 10_000;
-  const url = `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`;
+  const url = `${larkOpenApiOrigin(brand)}/open-apis/auth/v3/tenant_access_token/internal`;
 
   // 自家 AbortController 控制总超时; 同时把上层传进来的 signal 也接上.
   const ac = new AbortController();
@@ -286,7 +287,7 @@ export async function readCriticalScopesFromApplicationInfo(
   brand: Brand = 'feishu',
   opts: { budgetMs?: number } = {},
 ): Promise<CriticalScopeReadbackResult> {
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkOpenApiOrigin(brand);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.budgetMs ?? 10_000);
   try {
@@ -389,7 +390,7 @@ export async function checkRequiredScopes(
   appSecret: string,
   brand: Brand = 'feishu',
 ): Promise<ScopeCheckResult> {
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   let resp: any;
@@ -471,7 +472,7 @@ export async function applyScopesUnverified(
 ): Promise<ApplyScopesResult> {
   const brand = opts.brand ?? 'feishu';
   const budgetMs = opts.budgetMs ?? 15_000;
-  const domain = brand === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+  const domain = sdkDomain(brand);
   const client = new Lark.Client({ appId, appSecret, domain, loggerLevel: Lark.LoggerLevel.error });
 
   const timeout = new Promise<ApplyScopesResult>((resolve) => {

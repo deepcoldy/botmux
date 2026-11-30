@@ -20,6 +20,7 @@ import type { ProjectScanOptions } from './services/project-scanner.js';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isLocale, type Locale } from './i18n/types.js';
+import { normalizeOpenApiOriginOverride } from './im/lark/lark-hosts.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
@@ -420,6 +421,15 @@ export interface GlobalConfig {
    *  do NOT run on the user's own machine. Missing → the legacy
    *  `http://127.0.0.1:9768/callback` paste-back flow. */
   oauthRedirectBase?: string;
+  /** Machine-wide https origin that replaces `https://open.feishu.cn` for
+   *  server-side OpenAPI calls of every `feishu`-brand bot on this host
+   *  (tenant token, messages, SDK clients, long-connection endpoint discovery).
+   *  For enterprises that only allow OpenAPI traffic through an intranet
+   *  gateway. Developer-console links, OAuth authorize pages and Lark-brand
+   *  bots keep their public hosts. Missing or invalid → public default.
+   *  Takes effect for new requests within the read-cache TTL; SDK clients and
+   *  long connections pick it up on daemon restart. See im/lark/open-api-origin.ts. */
+  feishuOpenApiOrigin?: string;
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
@@ -1095,6 +1105,7 @@ export function globalConfigPath(): string {
 }
 
 let warnedOnce = false;
+let warnedInvalidFeishuOpenApiOrigin = false;
 
 /** Load `~/.botmux/config.json`. Returns `{}` when the file is missing or
  *  unreadable. The raw JSON is also returned (untyped) so writers can
@@ -1189,6 +1200,18 @@ export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
   // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
   if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
     out.oauthRedirectBase = raw.oauthRedirectBase.trim();
+  }
+  if (raw.feishuOpenApiOrigin !== undefined) {
+    const feishuOpenApiOrigin = normalizeOpenApiOriginOverride(raw.feishuOpenApiOrigin);
+    if (feishuOpenApiOrigin) out.feishuOpenApiOrigin = feishuOpenApiOrigin;
+    else if (!warnedInvalidFeishuOpenApiOrigin) {
+      warnedInvalidFeishuOpenApiOrigin = true;
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[botmux] Ignoring feishuOpenApiOrigin in ${path}: expected a bare https origin `
+        + '(e.g. https://gateway.example.com); using the public Feishu OpenAPI host.',
+      );
+    }
   }
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;

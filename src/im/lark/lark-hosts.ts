@@ -15,9 +15,12 @@ export type Brand = 'feishu' | 'lark';
 
 export interface LarkHosts {
   /**
-   * open-apis 基址 + 开放平台控制台 (`/app/...` 深链)。也是传给 SDK
-   * `Lark.Client({ domain })` / `Lark.WSClient({ domain })` 的值
-   * （见 {@link sdkDomain}）。
+   * 开放平台的**公网** origin：控制台 (`/app/...` 深链) 与默认的 open-apis 基址。
+   *
+   * 服务端发起的 OpenAPI 调用（取 token、发消息、SDK `domain`、长连接）不要直接用它，
+   * 改用 `open-api-origin.ts` 的 `larkOpenApiOrigin()` / `sdkDomain()`：
+   * 那里会叠加机器级 `feishuOpenApiOrigin` 覆盖（企业内网网关）。控制台链接是给
+   * 浏览器打开的，始终走这里的公网 origin。
    */
   openApi: string;
   /** OAuth authorize host (`accounts.*`)——`/login` 用户授权码流程用。 */
@@ -53,13 +56,40 @@ export function larkHosts(brand: Brand = 'feishu'): LarkHosts {
 }
 
 /**
- * 传给 `new Lark.Client({ domain })` / `new Lark.WSClient({ domain })` 的 domain。
+ * 校验机器级 `feishuOpenApiOrigin` 配置值（企业内网 OpenAPI 网关）。
  *
- * SDK 的 `formatDomain` 对已知枚举返回固定 URL，对未知字符串走
- * `default: return domain`——所以直接给 openApi URL 字符串与给
- * `Domain.Lark` 枚举完全等价，且本模块无需依赖 SDK（也让单测无需 mock SDK）。
+ * 只接受纯 https origin：取 token 时 app secret 会发到这个地址，所以拒绝明文
+ * http、带账号密码、带路径/查询/片段的写法。不合法一律返回 `undefined`，调用方
+ * 回落到公网默认值，行为与未配置时一致。
  */
-export function sdkDomain(brand: Brand = 'feishu'): string {
+export function normalizeOpenApiOriginOverride(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:') return undefined;
+  if (url.username || url.password || url.search || url.hash) return undefined;
+  if (url.pathname !== '/') return undefined;
+  return url.origin;
+}
+
+/**
+ * 服务端 OpenAPI 调用实际使用的 origin（纯函数，配置由调用方传入）。
+ *
+ * 覆盖只作用于 `feishu`：企业内网网关替代的是 open.feishu.cn；Lark 国际版
+ * 应用始终走 open.larksuite.com。SDK 的 `formatDomain` 对未知字符串原样返回，
+ * 所以这个 origin 可以直接作为 `Lark.Client({ domain })` 的值。
+ */
+export function resolveOpenApiOrigin(brand: Brand = 'feishu', feishuOverride?: unknown): string {
+  if (brand === 'feishu') {
+    const override = normalizeOpenApiOriginOverride(feishuOverride);
+    if (override) return override;
+  }
   return larkHosts(brand).openApi;
 }
 

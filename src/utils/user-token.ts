@@ -28,6 +28,7 @@ import { randomBytes } from 'node:crypto';
 import { logger } from './logger.js';
 import { withFileLockSync } from './file-lock.js';
 import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
@@ -520,7 +521,7 @@ async function refreshToken(
 ): Promise<TokenStore | null> {
   const authEpoch = isUsableOpenId(token.openId) ? readUserTokenEpoch(appId, token.openId) : undefined;
   try {
-    const res = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v2/oauth/token`, {
+    const res = await fetch(`${larkOpenApiOrigin(brand)}/open-apis/authen/v2/oauth/token`, {
       method: 'POST',
       ...(signal ? { signal } : {}),
       headers: { 'Content-Type': 'application/json' },
@@ -809,7 +810,7 @@ export async function requestUserAuthorization(
     nextPollAt = Date.now() + intervalMs;
     const signal = AbortSignal.timeout(Math.max(1, Math.min(8_000, expiresAt - Date.now())));
     try {
-      const tokenResponse = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v2/oauth/token`, {
+      const tokenResponse = await fetch(`${larkOpenApiOrigin(brand)}/open-apis/authen/v2/oauth/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -1095,7 +1096,7 @@ async function fetchAuthorizedUser(
   signal?: AbortSignal,
 ): Promise<AuthorizedUser> {
   try {
-    const res = await fetch(`${larkHosts(brand).openApi}/open-apis/authen/v1/user_info`, {
+    const res = await fetch(`${larkOpenApiOrigin(brand)}/open-apis/authen/v1/user_info`, {
       headers: { Authorization: `Bearer ${accessToken}` },
       ...(signal ? { signal } : {}),
     });
@@ -1194,7 +1195,7 @@ export async function handleCallbackUrlDetailed(url: string): Promise<{ message:
 
   // Exchange code for token
   try {
-    const res = await fetch(`${larkHosts(pending.brand).openApi}/open-apis/authen/v2/oauth/token`, {
+    const res = await fetch(`${larkOpenApiOrigin(pending.brand)}/open-apis/authen/v2/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

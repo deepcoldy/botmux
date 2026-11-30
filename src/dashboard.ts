@@ -440,7 +440,8 @@ import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAE
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
-import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
+import { normalizeBrand } from './im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from './im/lark/open-api-origin.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
@@ -1766,7 +1767,7 @@ async function fetchGrantedScopesForBot(bot: { larkAppId: string; larkAppSecret:
     return { ok: false, error: 'api_only_bot_has_no_feishu_credentials' };
   }
   const brand = bot.brand === 'lark' ? 'lark' : 'feishu';
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkOpenApiOrigin(brand);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
   try {

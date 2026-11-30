@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Brand } from '../im/lark/lark-hosts.js';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import {
   controlAuditRecord,
   type ControlAuditAction,
@@ -310,7 +310,7 @@ export function createFeishuH5CodeExchanger(
 ): FeishuH5CodeExchanger {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EXCHANGE_TIMEOUT_MS;
-  const base = larkHosts(config.brand).openApi;
+  const base = larkOpenApiOrigin(config.brand);
   return {
     async exchange(code: string, outerSignal?: AbortSignal): Promise<{ openId: string; unionId?: string }> {
       if (!config.appId || !config.appSecret) throw new Error('auth_not_configured');

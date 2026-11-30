@@ -29,6 +29,7 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
 | Download new versions through a proxy | System & Maintenance → Auto Maintenance → GitHub download proxy | `httpProxy` | Not set |
 | Skip pasting the callback URL after `/login` | General → Access → OAuth callback base URL | `oauthRedirectBase` | Not set |
+| Send Feishu OpenAPI calls through a company gateway | [Config file only](#feishu-open-api-origin) | `feishuOpenApiOrigin` | Not set (direct to `open.feishu.cn`) |
 
 ## Auto update and auto restart
 
@@ -191,6 +192,23 @@ When on:
 | Remote terminal access (`remoteAccess`) | General → Access | Off by default. Shown only when this machine is bound to the [central platform](/en/platform). When on, session terminals, card terminal buttons, and webhook URLs use platform links; off uses local links |
 
 For the web terminal itself, see [Web Terminal](/en/web-terminal).
+
+### Feishu OpenAPI through a company gateway {#feishu-open-api-origin}
+
+Some companies only allow self-built apps to call the OpenAPI through an intranet gateway. When a host outside the company network calls `open.feishu.cn` directly, the bot still receives messages, but fetching `tenant_access_token` returns HTTP 403 with `Risk control blocked` in the `x-lsc-decision` response header, so replies, cards and scheduled tasks all fail to send.
+
+Set the gateway your company provides in `~/.botmux/config.json` (the Dashboard has no field for it):
+
+```json
+{ "feishuOpenApiOrigin": "https://openapi-gateway.example.com" }
+```
+
+Then run `botmux restart`.
+
+- Enter scheme + host (a port is fine). It must be `https://` and must not include a path. An invalid value is ignored with a log warning, and botmux keeps using `open.feishu.cn`.
+- It applies to the server-side calls of every Feishu (`feishu`) bot on this host: tenant tokens, messages and cards, uploads and downloads, and long-connection endpoint discovery.
+- Open Platform console links and the `/login` authorization page stay on the public hosts, because they open in a browser. Lark (international) bots are not affected.
+- The host must be able to reach the gateway (for example, on the company network). If `HTTPS_PROXY` is set, add the gateway host to `NO_PROXY`.
 
 ## How built-in skills reach the CLI
 

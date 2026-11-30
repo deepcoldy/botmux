@@ -4,7 +4,8 @@ import { platformAuthorizeUrl } from '../core/platform-credential-source.js';
 import { askPlatformToAuthorize } from '../core/platform-authorization-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../core/refusal-reasons.js';
 import { larkGet } from '../im/lark/lark-get.js';
-import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { chatAppLink, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
@@ -149,7 +150,7 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
       return result.credential;
     },
     listChats: (token, signal) => {
-      const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;
+      const host = larkOpenApiOrigin(normalizeBrand(getBot(appId).config.brand));
       return listOwnerFollowChatItems(cursor => {
         const params = new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) });
         return userApi(host, token, `/open-apis/im/v1/chats?${params}`, signal);
@@ -170,7 +171,7 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
       }
     },
     invite: async (chatId, token, signal) => {
-      const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;
+      const host = larkOpenApiOrigin(normalizeBrand(getBot(appId).config.brand));
       const json = await userApi(host, token,
         `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?member_id_type=app_id&succeed_type=2`,
         signal, { id_list: [appId] });

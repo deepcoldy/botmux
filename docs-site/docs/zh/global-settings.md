@@ -29,6 +29,7 @@
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
 | 下载新版走代理 | 系统与维护 → 自动维护 → GitHub 下载代理 | `httpProxy` | 不设 |
 | `/login` 授权后不用手动粘贴链接 | 通用设置 → 访问权限 → OAuth 回调基址 | `oauthRedirectBase` | 不设 |
+| 公司要求飞书 OpenAPI 走内网网关 | [仅配置文件](#feishu-open-api-origin) | `feishuOpenApiOrigin` | 不设（直连 `open.feishu.cn`） |
 
 ## 自动更新与自动重启
 
@@ -191,6 +192,23 @@ Claude Code 的回合遇到模型服务临时出错（5xx、连接中途断开�
 | 远程访问终端（`remoteAccess`） | 通用设置 → 访问权限 | 默认关。这台机器绑定了[中心平台](/platform)时才显示。打开后，会话终端、卡片上的终端按钮和 webhook 地址都换成平台链接，关掉就用本机链接 |
 
 网页终端本身的说明见 [Web 终端](/web-terminal)。
+
+### 飞书 OpenAPI 走企业网关 {#feishu-open-api-origin}
+
+有的企业只放行经内网网关发出的自建应用 OpenAPI 调用。从企业外的公网 IP 直连 `open.feishu.cn` 时，机器人还能收到消息，但取 `tenant_access_token` 会返回 HTTP 403，响应头 `x-lsc-decision` 里是 `Risk control blocked`，所以回复、卡片和定时任务全部发不出去。
+
+这时在 `~/.botmux/config.json` 里填上企业提供的网关地址（Dashboard 里没有这一项）：
+
+```json
+{ "feishuOpenApiOrigin": "https://openapi-gateway.example.com" }
+```
+
+然后执行 `botmux restart`。
+
+- 只填协议 + 主机（可带端口），必须是 `https://`，不能带路径。填错会被忽略，继续用 `open.feishu.cn`，日志里有一条提示。
+- 改走网关的是这台机器上所有飞书（`feishu`）机器人的服务端调用：取 token、发消息和卡片、上传下载、长连接的地址发现。
+- 开放平台控制台链接、`/login` 的授权页还是公网地址，因为它们是在浏览器里打开的。国际版 Lark 机器人不受影响。
+- 机器要能访问这个网关（比如连着公司内网）。如果设置了 `HTTPS_PROXY`，记得把网关主机加进 `NO_PROXY`。
 
 ## 内置 Skill 怎么交给 CLI
 

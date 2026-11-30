@@ -1,7 +1,8 @@
 /** Replace one operator's manageable personal feed-group associations for one chat. */
 import { getBot } from '../bot-registry.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkOpenApiOrigin } from '../im/lark/open-api-origin.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
 
@@ -107,7 +108,7 @@ export async function setChatFeedGroup(appId: string, chatId: string, actorOpenI
       if (!token) return { ok: false as const, error: 'user_login_required' };
       await replaceChatFeedGroups({
         async request(path, body) {
-          const response = await fetch(`${larkHosts(brand).openApi}${path}`, {
+          const response = await fetch(`${larkOpenApiOrigin(brand)}${path}`, {
             method: body === undefined ? 'GET' : 'POST', signal,
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),

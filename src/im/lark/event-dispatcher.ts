@@ -63,7 +63,8 @@ import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, per
 import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
 import { tryRegisterApp } from '../../setup/register-app.js';
 import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
-import { type Brand, larkHosts, normalizeBrand } from './lark-hosts.js';
+import { type Brand, normalizeBrand } from './lark-hosts.js';
+import { larkOpenApiOrigin } from './open-api-origin.js';
 import { isGrantTargetOnly, tryHandleGrantCommand } from './grant-command.js';
 import { applyDelegatedGrants } from './delegated-grant.js';
 import { tryHandleInviteCommand } from './invite-command.js';
@@ -220,7 +221,7 @@ const BOT_PROFILE_FETCH_TIMEOUT_MS = 20_000;
  */
 export async function fetchBotProfileFromLark(larkAppId: string): Promise<FetchedBotProfile> {
   const bot = getBot(larkAppId);
-  const openApi = larkHosts(normalizeBrand(bot.config.brand)).openApi;
+  const openApi = larkOpenApiOrigin(normalizeBrand(bot.config.brand));
 
   // Bounded: a stalled connection must fail (old name kept, next period
   // retries) instead of wedging the refresher / the open_id gate forever.
@@ -787,7 +788,7 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
 async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boolean): Promise<void> {
   const bot = getBot(larkAppId);
   const brand = normalizeBrand(bot.config.brand);
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkOpenApiOrigin(brand);
   try {
     const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
@@ -1135,7 +1136,7 @@ async function readVcDeferredGrantState(
   const hasDeferredVc = [...(deferred?.tenant ?? []), ...(deferred?.user ?? [])].some(name => vcNames.has(name));
   if (!hasDeferredVc) return { required: false };
   try {
-    const openApi = larkHosts(brand).openApi;
+    const openApi = larkOpenApiOrigin(brand);
     const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
       signal: AbortSignal.timeout(10_000),

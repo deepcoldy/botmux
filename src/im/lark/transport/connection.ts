@@ -1,7 +1,8 @@
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { describeLarkWsProxy, describeWsRuntime, larkWsAgentFor, resolveLarkWsProxy } from '../ws-proxy-agent.js';
 import { logger } from '../../../utils/logger.js';
-import { type Brand, sdkDomain } from '../lark-hosts.js';
+import { type Brand } from '../lark-hosts.js';
+import { sdkDomain } from '../open-api-origin.js';
 import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
 import { createResilientWsClient } from './resilient-ws-client.js';
 

@@ -5,7 +5,15 @@
  * Run:  pnpm vitest run test/lark-hosts.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { appCenterAppLink, larkHosts, normalizeBrand, sdkDomain, chatAppLink, threadAppLink } from '../src/im/lark/lark-hosts.js';
+import {
+  appCenterAppLink,
+  chatAppLink,
+  larkHosts,
+  normalizeBrand,
+  normalizeOpenApiOriginOverride,
+  resolveOpenApiOrigin,
+  threadAppLink,
+} from '../src/im/lark/lark-hosts.js';
 
 describe('lark-hosts', () => {
   describe('normalizeBrand', () => {
@@ -42,13 +50,43 @@ describe('lark-hosts', () => {
     });
   });
 
-  describe('sdkDomain', () => {
-    it('returns the openApi base per brand (equivalent to SDK Domain enum)', () => {
-      expect(sdkDomain('feishu')).toBe('https://open.feishu.cn');
-      expect(sdkDomain('lark')).toBe('https://open.larksuite.com');
+  describe('normalizeOpenApiOriginOverride', () => {
+    it('accepts a bare https origin and drops a trailing slash', () => {
+      expect(normalizeOpenApiOriginOverride('https://openapi-gateway.example.com')).toBe('https://openapi-gateway.example.com');
+      expect(normalizeOpenApiOriginOverride(' https://openapi-gateway.example.com/ ')).toBe('https://openapi-gateway.example.com');
+      expect(normalizeOpenApiOriginOverride('https://openapi-gateway.example.com:8443')).toBe('https://openapi-gateway.example.com:8443');
     });
-    it('defaults to feishu', () => {
-      expect(sdkDomain()).toBe('https://open.feishu.cn');
+    it.each([
+      ['plain http would send the app secret in clear text', 'http://openapi-gateway.example.com'],
+      ['embedded credentials', 'https://user:pass@openapi-gateway.example.com'],
+      ['a path (callers append /open-apis/... themselves)', 'https://openapi-gateway.example.com/open-apis'],
+      ['a query string', 'https://openapi-gateway.example.com/?x=1'],
+      ['a fragment', 'https://openapi-gateway.example.com/#x'],
+      ['a bare host without scheme', 'openapi-gateway.example.com'],
+      ['an empty string', '   '],
+    ])('rejects %s', (_why, raw) => {
+      expect(normalizeOpenApiOriginOverride(raw)).toBeUndefined();
+    });
+    it('rejects non-string values', () => {
+      expect(normalizeOpenApiOriginOverride(undefined)).toBeUndefined();
+      expect(normalizeOpenApiOriginOverride(null)).toBeUndefined();
+      expect(normalizeOpenApiOriginOverride(42)).toBeUndefined();
+      expect(normalizeOpenApiOriginOverride({ origin: 'https://openapi-gateway.example.com' })).toBeUndefined();
+    });
+  });
+
+  describe('resolveOpenApiOrigin', () => {
+    it('uses the public host per brand when no override is configured', () => {
+      expect(resolveOpenApiOrigin('feishu')).toBe('https://open.feishu.cn');
+      expect(resolveOpenApiOrigin('lark')).toBe('https://open.larksuite.com');
+      expect(resolveOpenApiOrigin()).toBe('https://open.feishu.cn');
+    });
+    it('applies the override to feishu only', () => {
+      expect(resolveOpenApiOrigin('feishu', 'https://openapi-gateway.example.com/')).toBe('https://openapi-gateway.example.com');
+      expect(resolveOpenApiOrigin('lark', 'https://openapi-gateway.example.com')).toBe('https://open.larksuite.com');
+    });
+    it('falls back to the public host when the override is invalid', () => {
+      expect(resolveOpenApiOrigin('feishu', 'http://openapi-gateway.example.com')).toBe('https://open.feishu.cn');
     });
   });
 

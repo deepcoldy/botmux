@@ -6,7 +6,8 @@ import { oncallUsername, type OncallGroupTarget } from '../../services/oncall-gr
 import type { CardActionData } from './card-handler.js';
 import { resolveSender } from './identity-cache.js';
 import { larkGet } from './lark-get.js';
-import { normalizeBrand, sdkDomain } from './lark-hosts.js';
+import { normalizeBrand } from './lark-hosts.js';
+import { sdkDomain } from './open-api-origin.js';
 
 let shared: { settings: OncallIdentityApp; client: Client; tenantKey?: string } | undefined;
 

@@ -5,7 +5,8 @@
  */
 import { Client, LoggerLevel } from '@larksuiteoapi/node-sdk';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { type Brand, sdkDomain } from '../im/lark/lark-hosts.js';
+import { type Brand } from '../im/lark/lark-hosts.js';
+import { sdkDomain } from '../im/lark/open-api-origin.js';
 import {
   createLarkUploadHttpPool,
   isLarkTransportError,

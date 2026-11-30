@@ -18,7 +18,8 @@ import { getBotClient, getBot } from '../../bot-registry.js';
 import { resolveUserToken } from '../../utils/user-token.js';
 import { logger } from '../../utils/logger.js';
 import { UserTokenMissingError, assertLarkTransport } from './client.js';
-import { type Brand, larkHosts, normalizeBrand } from './lark-hosts.js';
+import { type Brand, normalizeBrand } from './lark-hosts.js';
+import { larkOpenApiOrigin } from './open-api-origin.js';
 import { LARK_CODE_USER_SCOPE_MISSING, structuredLarkCode } from './lark-errors.js';
 import { getDocSubscription, type CommentTriggerMode } from '../../services/doc-subs-store.js';
 import { compareReplyIds } from '../../core/doc-comment-poller.js';
@@ -668,7 +669,7 @@ class DocProviderRejectedError extends Error {
 export const __testOnly_driveApiCall = driveApiCall;
 
 async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCallOpts): Promise<any> {
-  const url = `${larkHosts(brand).openApi}${opts.path}${buildQuery(opts.params)}`;
+  const url = `${larkOpenApiOrigin(brand)}${opts.path}${buildQuery(opts.params)}`;
   const res = await fetch(url, {
     method: opts.method,
     headers: {
