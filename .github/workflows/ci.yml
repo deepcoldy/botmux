@@ -56,7 +56,39 @@ jobs:
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-binary-trigger.mjs
+        run: |
+          set -e
+          fallback() {
+            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          # A base that predates docs-only fast-paths has no docs_only output.
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
+            echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
+          fi
+          if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
 
       # Even pure documentation PRs must pass the public domain leak check
       # (audit-public-domains.mjs scans README*.md, docs/, and docs-site/ using
@@ -150,7 +182,39 @@ jobs:
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-binary-trigger.mjs
+        run: |
+          set -e
+          fallback() {
+            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          # A base that predates docs-only fast-paths has no docs_only output.
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
+            echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
+          fi
+          if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard != 1
@@ -269,7 +333,39 @@ jobs:
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-binary-trigger.mjs
+        run: |
+          set -e
+          fallback() {
+            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          # A base that predates docs-only fast-paths has no docs_only output.
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
+            echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
+          fi
+          if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only == 'true'
@@ -353,7 +449,39 @@ jobs:
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-binary-trigger.mjs
+        run: |
+          set -e
+          fallback() {
+            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+          }
+          # Never let the PR version of the classifier approve its own changes.
+          # A pull_request checkout must be GitHub's verified two-parent merge;
+          # HEAD^1 is then the trusted base revision. Any other shape runs full CI.
+          if [ "${GITHUB_EVENT_NAME}" = 'pull_request' ]; then
+            head="$(git rev-parse HEAD)"
+            parent2="$(git rev-parse --verify --quiet 'HEAD^2^{commit}' || true)"
+            parent3="$(git rev-parse --verify --quiet 'HEAD^3^{commit}' || true)"
+            if [ -z "${PR_HEAD_SHA:-}" ] || [ "$head" = "$PR_HEAD_SHA" ] || [ "$parent2" != "$PR_HEAD_SHA" ] || [ -n "$parent3" ]; then
+              echo "::warning::Cannot verify the PR merge parents; failing safe to full CI and all binary jobs"
+              fallback
+              exit 0
+            fi
+          fi
+          if ! git show 'HEAD^1:scripts/ci-binary-trigger.mjs' > "$RUNNER_TEMP/ci-binary-trigger-base.mjs"; then
+            echo "::warning::Cannot read the base CI classifier; failing safe to full CI and all binary jobs"
+            fallback
+            exit 0
+          fi
+          node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
+          # A base that predates docs-only fast-paths has no docs_only output.
+          # Missing outputs always mean full CI, never an implicit fast-path.
+          if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
+            echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
+          fi
+          if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
       - name: Docs-only fast-path summary
         if: steps.pr-gate.outputs.docs_only == 'true'
         run: echo "[docs-only] Bun shards skipped full suite; no timing artifacts to merge."

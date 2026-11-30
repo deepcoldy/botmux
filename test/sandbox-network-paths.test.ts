@@ -20,6 +20,14 @@ const AUDITED_NON_NETWORK_LAZY_IMPORTS = new Set([
   'src/adapters/backend/sandbox.ts->src/services/remote-runner-session-tool.ts',
 ]);
 
+/**
+ * Non-literal dynamic imports that have been manually proven unreachable from
+ * the network boundary. Keys are `<file>-><expression>`; unresolved expressions
+ * not registered here fail closed instead of disappearing from the closure.
+ * Keep this empty unless a real dynamic-loading case cannot be made static.
+ */
+const AUDITED_UNRESOLVED_DYNAMIC_IMPORTS = new Set<string>([]);
+
 function normalizePosix(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\.\//, '');
 }
@@ -105,15 +113,31 @@ function resolveLocalSpecifier(fromRelFile: string, specifier: string): string |
   throw new Error(`Unresolved local specifier "${specifier}" from ${fromRelFile}`);
 }
 
+interface DynamicImportEdge {
+  specifier: string;
+  resolved: string | null;
+  auditKey: string;
+}
+
 interface ExtractedImports {
   staticRuntime: string[];
-  dynamicLocal: Array<{ specifier: string; resolved: string }>;
+  dynamicLocal: DynamicImportEdge[];
   typeOnly: string[];
 }
 
-function extractLocalImports(relFile: string): ExtractedImports {
+function staticallyKnownSpecifier(expression: ts.Expression): string | null {
+  let current = expression;
+  while (
+    ts.isParenthesizedExpression(current)
+    || ts.isAsExpression(current)
+    || ts.isSatisfiesExpression(current)
+    || ts.isTypeAssertionExpression(current)
+  ) current = current.expression;
+  return ts.isStringLiteral(current) || ts.isNoSubstitutionTemplateLiteral(current) ? current.text : null;
+}
+
+function extractLocalImportsFromSource(relFile: string, code: string): ExtractedImports {
   const abs = resolve(ROOT, relFile);
-  const code = readFileSync(abs, 'utf8');
   const scriptKind = relFile.endsWith('.tsx')
     ? ts.ScriptKind.TSX
     : relFile.endsWith('.ts') || relFile.endsWith('.mts')
@@ -123,7 +147,7 @@ function extractLocalImports(relFile: string): ExtractedImports {
 
   const staticRuntime = new Set<string>();
   const typeOnly = new Set<string>();
-  const dynamicLocal = new Map<string, string>();
+  const dynamicLocal = new Map<string, DynamicImportEdge>();
 
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -151,13 +175,30 @@ function extractLocalImports(relFile: string): ExtractedImports {
       }
       const resolved = resolveLocalSpecifier(relFile, spec);
       if (resolved) (isTypeOnly ? typeOnly : staticRuntime).add(resolved);
-    } else if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0]!)) {
+    } else if (ts.isCallExpression(node)) {
       const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
       if (isDynamicImport || isRequire) {
-        const spec = node.arguments[0]!.text;
-        const resolved = resolveLocalSpecifier(relFile, spec);
-        if (resolved) dynamicLocal.set(resolved, spec);
+        const argument = node.arguments[0];
+        const spec = argument ? staticallyKnownSpecifier(argument) : null;
+        if (spec !== null) {
+          const resolved = resolveLocalSpecifier(relFile, spec);
+          if (resolved) {
+            const auditKey = `${relFile}->${resolved}`;
+            dynamicLocal.set(auditKey, { specifier: spec, resolved, auditKey });
+          }
+        } else {
+          const expressionText = argument?.getText(sf).replace(/\s+/g, ' ') ?? '<missing>';
+          const auditKey = `${relFile}->${expressionText}`;
+          if (!AUDITED_UNRESOLVED_DYNAMIC_IMPORTS.has(auditKey)) {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+            throw new Error(
+              `Unresolvable dynamic ${isDynamicImport ? 'import' : 'require'} at ${relFile}:${line} `
+              + `(${expressionText}); use a string literal or explicitly audit ${auditKey}`,
+            );
+          }
+          dynamicLocal.set(auditKey, { specifier: expressionText, resolved: null, auditKey });
+        }
       }
     }
     ts.forEachChild(node, visit);
@@ -166,15 +207,65 @@ function extractLocalImports(relFile: string): ExtractedImports {
 
   return {
     staticRuntime: [...staticRuntime].sort(),
-    dynamicLocal: [...dynamicLocal.entries()].map(([resolved, specifier]) => ({ specifier, resolved })),
+    dynamicLocal: [...dynamicLocal.values()],
     typeOnly: [...typeOnly].sort(),
   };
+}
+
+function extractLocalImports(relFile: string): ExtractedImports {
+  return extractLocalImportsFromSource(relFile, readFileSync(resolve(ROOT, relFile), 'utf8'));
+}
+
+function propertyName(property: ts.PropertyName): string | undefined {
+  return ts.isIdentifier(property) || ts.isStringLiteralLike(property) ? property.text : undefined;
+}
+
+function objectProperty(object: ts.ObjectLiteralExpression, name: string): ts.PropertyAssignment | undefined {
+  return object.properties.find((entry): entry is ts.PropertyAssignment => (
+    ts.isPropertyAssignment(entry) && propertyName(entry.name) === name
+  ));
+}
+
+/** Resolve the unit project's configured setup/globalSetup files as execution edges. */
+function extractVitestUnitSetupFiles(relFile: string): string[] {
+  const code = readFileSync(resolve(ROOT, relFile), 'utf8');
+  const sf = ts.createSourceFile(relFile, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let unitProject: ts.ObjectLiteralExpression | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isObjectLiteralExpression(node)) {
+      const name = objectProperty(node, 'name');
+      if (name && ts.isStringLiteralLike(name.initializer) && name.initializer.text === 'unit') {
+        unitProject = node;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  if (!unitProject) throw new Error(`No Vitest unit project found in ${relFile}`);
+
+  const resolvedSeeds = new Set<string>();
+  for (const key of ['globalSetup', 'setupFiles'] as const) {
+    const property = objectProperty(unitProject, key);
+    if (!property) continue;
+    if (!ts.isArrayLiteralExpression(property.initializer)) {
+      throw new Error(`Vitest unit ${key} in ${relFile} must be a static array`);
+    }
+    for (const element of property.initializer.elements) {
+      if (!ts.isStringLiteralLike(element)) {
+        throw new Error(`Vitest unit ${key} in ${relFile} contains a non-literal entry: ${element.getText(sf)}`);
+      }
+      const resolved = resolveLocalSpecifier(relFile, element.text);
+      if (!resolved) throw new Error(`Vitest unit ${key} entry is not local: ${element.text}`);
+      resolvedSeeds.add(resolved);
+    }
+  }
+  return [...resolvedSeeds].sort();
 }
 
 function collectRuntimeClosure(seeds: readonly string[]) {
   const visited = new Set<string>();
   const edges = new Map<string, string[]>();
-  const dynamicEdges: Array<{ from: string; to: string; specifier: string }> = [];
+  const dynamicEdges: Array<{ from: string; to: string | null; specifier: string; key: string }> = [];
   const queue = [...seeds];
 
   while (queue.length > 0) {
@@ -189,9 +280,8 @@ function collectRuntimeClosure(seeds: readonly string[]) {
       if (!visited.has(target)) queue.push(target);
     }
     for (const dyn of extracted.dynamicLocal) {
-      dynamicEdges.push({ from: current, to: dyn.resolved, specifier: dyn.specifier });
-      const edgeKey = `${current}->${dyn.resolved}`;
-      if (!AUDITED_NON_NETWORK_LAZY_IMPORTS.has(edgeKey) && !visited.has(dyn.resolved)) {
+      dynamicEdges.push({ from: current, to: dyn.resolved, specifier: dyn.specifier, key: dyn.auditKey });
+      if (dyn.resolved && !AUDITED_NON_NETWORK_LAZY_IMPORTS.has(dyn.auditKey) && !visited.has(dyn.resolved)) {
         queue.push(dyn.resolved);
       }
     }
@@ -242,15 +332,48 @@ describe('sandbox-network.yml paths — transitive runtime dependency guard', ()
     .map((name) => `src/core/${name}`)
     .sort();
 
+  const vitestUnitSetupFiles = extractVitestUnitSetupFiles('vitest.config.ts');
   const seeds = [
     'test/sandbox-network-linux.test.ts',
     'src/adapters/backend/sandbox.ts',
     'src/sandbox-network-runner.ts',
     ...sandboxNetworkCoreFiles,
     'scripts/build-bun-binary.mjs',
+    'vitest.config.ts',
+    ...vitestUnitSetupFiles,
   ];
 
   const closure = collectRuntimeClosure(seeds);
+
+  it('discovers the Vitest unit setup/globalSetup execution edges', () => {
+    expect(vitestUnitSetupFiles).toEqual(expect.arrayContaining([
+      'test/unit-global-setup.ts',
+      'test/tmux-fence-global-setup.ts',
+      'test/hc-fence-global-setup.ts',
+      'test/tmux-fence-setup.ts',
+      'test/hc-fence-setup.ts',
+      'test/unit-setup.ts',
+    ]));
+  });
+
+  it('fails closed on dynamic imports/requires whose specifier is not static', () => {
+    const from = 'src/sandbox-network-runner.ts';
+    expect(() => extractLocalImportsFromSource(from, `const specifier = './cli.js'; void import(specifier);`))
+      .toThrow(/Unresolvable dynamic import.*sandbox-network-runner/);
+    expect(() => extractLocalImportsFromSource(from, `const specifier = './cli.js'; require(specifier);`))
+      .toThrow(/Unresolvable dynamic require.*sandbox-network-runner/);
+    expect(() => extractLocalImportsFromSource(from, 'void import(`./cli-${kind}.js`);'))
+      .toThrow(/Unresolvable dynamic import/);
+
+    for (const source of [
+      `void import('./cli.js');`,
+      'void import(`./cli.js`);',
+      `void import('./cli.js' as string);`,
+    ]) {
+      const extracted = extractLocalImportsFromSource(from, source);
+      expect(extracted.dynamicLocal.map(edge => edge.resolved)).toEqual(['src/cli.ts']);
+    }
+  });
 
   it('covers every transitive local runtime dependency of the sandbox-network execution chain', () => {
     const standaloneStaticDeps = collectRuntimeClosure(extractLocalImports('src/standalone-entry.ts').staticRuntime).files;
@@ -274,8 +397,11 @@ describe('sandbox-network.yml paths — transitive runtime dependency guard', ()
   });
 
   it('keeps audited non-network lazy imports accurate and non-stale', () => {
-    const observedKeys = new Set(closure.dynamicEdges.map((edge) => `${edge.from}->${edge.to}`));
-    const stale = [...AUDITED_NON_NETWORK_LAZY_IMPORTS].filter((key) => !observedKeys.has(key));
+    const observedKeys = new Set(closure.dynamicEdges.map(edge => edge.key));
+    const stale = [
+      ...AUDITED_NON_NETWORK_LAZY_IMPORTS,
+      ...AUDITED_UNRESOLVED_DYNAMIC_IMPORTS,
+    ].filter(key => !observedKeys.has(key));
     expect(stale).toEqual([]);
   });
 

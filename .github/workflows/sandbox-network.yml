@@ -2,8 +2,9 @@ name: Sandbox network boundary
 
 # Narrowed to the verified runtime dependency closure of the Linux network
 # boundary test (`test/sandbox-network-linux.test.ts`), the compiled
-# single-file binary builder (`scripts/build-bun-binary.mjs`), and its
-# `__sandbox-network-runner` dispatch entry (`src/standalone-entry.ts`).
+# single-file binary builder (`scripts/build-bun-binary.mjs`), its
+# `__sandbox-network-runner` dispatch entry (`src/standalone-entry.ts`), and
+# the Vitest unit project's config imports plus setup/globalSetup execution edges.
 #
 # Guarded against drift by `test/sandbox-network-paths.test.ts`: any new local
 # runtime import added anywhere in that closure fails unit tests until it is
@@ -33,6 +34,9 @@ on:
       - 'bunfig.toml'
       - 'tsconfig.json'
       - 'vitest.config.ts'
+      - 'scripts/duration-shards.mjs'
+      - 'scripts/test-concurrency.mjs'
+      - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
@@ -84,6 +88,17 @@ on:
       - 'src/utils/process-identity.ts'
       - 'src/utils/traex-runtime-env.ts'
       - 'test/sandbox-network-*'
+      - 'test/hc-fence-global-setup.ts'
+      - 'test/hc-fence-setup.ts'
+      - 'test/helpers/fence-home-env.ts'
+      - 'test/helpers/hc-fence.ts'
+      - 'test/helpers/session-data-dir-fence.ts'
+      - 'test/helpers/systemd-fence.ts'
+      - 'test/helpers/tmux-fence.ts'
+      - 'test/tmux-fence-global-setup.ts'
+      - 'test/tmux-fence-setup.ts'
+      - 'test/unit-global-setup.ts'
+      - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
   push:
     branches:
@@ -96,6 +111,9 @@ on:
       - 'bunfig.toml'
       - 'tsconfig.json'
       - 'vitest.config.ts'
+      - 'scripts/duration-shards.mjs'
+      - 'scripts/test-concurrency.mjs'
+      - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
@@ -147,6 +165,17 @@ on:
       - 'src/utils/process-identity.ts'
       - 'src/utils/traex-runtime-env.ts'
       - 'test/sandbox-network-*'
+      - 'test/hc-fence-global-setup.ts'
+      - 'test/hc-fence-setup.ts'
+      - 'test/helpers/fence-home-env.ts'
+      - 'test/helpers/hc-fence.ts'
+      - 'test/helpers/session-data-dir-fence.ts'
+      - 'test/helpers/systemd-fence.ts'
+      - 'test/helpers/tmux-fence.ts'
+      - 'test/tmux-fence-global-setup.ts'
+      - 'test/tmux-fence-setup.ts'
+      - 'test/unit-global-setup.ts'
+      - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
 
 permissions:

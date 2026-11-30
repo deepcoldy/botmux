@@ -682,6 +682,113 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     if (!step.if) return true;
     return isTruthy(evaluateExpression(unwrap(step.if), context, { format, always: () => true }));
   };
+  const gateSteps = (['build', 'test', 'bun-test-shards', 'bun-test'] as const).map((jobId) => {
+    const step = (ci.jobs[jobId]?.steps ?? []).find(s => s.run?.includes('ci-binary-trigger-base.mjs'));
+    expect(step, `${jobId} must use the trusted base classifier`).toBeDefined();
+    return step!;
+  });
+  const trustedGateRun = gateSteps[0]!.run!;
+
+  it('pins all four gates to the same trusted HEAD^1 classifier with fail-safe outputs', () => {
+    expect(new Set(gateSteps.map(step => step.run)).size).toBe(1);
+    expect(trustedGateRun).toContain("git show 'HEAD^1:scripts/ci-binary-trigger.mjs'");
+    expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
+    expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
+    expect(trustedGateRun).toContain('node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"');
+    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\n'");
+    expect(trustedGateRun).toContain("echo 'docs_only=false'");
+    expect(trustedGateRun).not.toContain('node scripts/ci-binary-trigger.mjs');
+  });
+
+  it('executes the base classifier instead of the PR classifier and fails closed on an unverified merge', () => {
+    const classifier = (label: string, output: string) => [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(process.env.GITHUB_OUTPUT, ${JSON.stringify(output)});`,
+      `console.log(${JSON.stringify(label)});`,
+      '',
+    ].join('\n');
+    const oldBase = classifier('BASE_WITHOUT_DOCS_OUTPUT', 'run_binaries=false\n');
+    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\n');
+    const repo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': oldBase },
+      prCommits: [(work) => {
+        writeRel(work, 'scripts/ci-binary-trigger.mjs', untrustedHead);
+        writeRel(work, 'README.md', '# docs\n');
+      }],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const output = join(repo.root, 'trusted-gate-output.txt');
+    const stdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: output,
+        RUNNER_TEMP: makeTempDir('ci-trusted-gate-runner-temp-'),
+      },
+    });
+    expect(stdout).toContain('BASE_WITHOUT_DOCS_OUTPUT');
+    expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
+    // The base predates docs_only: absence must become an explicit full-CI false.
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\n');
+
+    const fallbackOutput = join(repo.root, 'unverified-gate-output.txt');
+    execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: '0'.repeat(40),
+        GITHUB_OUTPUT: fallbackOutput,
+        RUNNER_TEMP: makeTempDir('ci-unverified-gate-runner-temp-'),
+      },
+    });
+    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\n');
+  });
+
+  it('allows a trusted base classifier to enable the docs-only fast-path without consulting the PR version', () => {
+    const trustedBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\n');",
+      "console.log('BASE_WITH_DOCS_OUTPUT');",
+      '',
+    ].join('\n');
+    const untrustedHead = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\n');",
+      "console.log('PR_UNTRUSTED_CLASSIFIER');",
+      '',
+    ].join('\n');
+    const repo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': trustedBase },
+      prCommits: [(work) => writeRel(work, 'scripts/ci-binary-trigger.mjs', untrustedHead)],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const output = join(repo.root, 'trusted-docs-gate-output.txt');
+    const stdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: output,
+        RUNNER_TEMP: makeTempDir('ci-trusted-docs-gate-runner-temp-'),
+      },
+    });
+    expect(stdout).toContain('BASE_WITH_DOCS_OUTPUT');
+    expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\n');
+  });
 
   it('computes run_binaries and docs_only inside build using fetch-depth: 2 and audits domains on docs-only PRs', () => {
     const build = ci.jobs.build;
