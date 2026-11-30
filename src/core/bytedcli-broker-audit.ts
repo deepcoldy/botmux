@@ -2,6 +2,7 @@ import { constants, lstatSync, mkdirSync, openSync, fstatSync, fsyncSync, closeS
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { BytedcliExecErrorCode, BytedcliExecOutcome } from '../cli/bytedcli-exec-protocol.js';
+import { GIT_PUSH_OPERATION_ID, validGitPushBranch, validGitPushRepo } from './git-push-operation.js';
 
 export interface BytedcliAuditRecord {
   readonly phase: 'intent' | 'result'; readonly daemonBootId: string; readonly botAppId: string;
@@ -58,9 +59,13 @@ function safeRecord(record: BytedcliAuditRecord): string {
       || /(?:https?:\/\/|Bearer\s|eyJ[A-Za-z0-9_-]+\.)/i.test(value))) throw new Error('unsafe_audit_record');
   }
   for (const [key, value] of Object.entries(record.resources)) {
-    if (!resourceKeys.has(key) || typeof value !== 'string' || value.length > 256
+    if (!(resourceKeys.has(key) || record.operationId === GIT_PUSH_OPERATION_ID && (key === 'branch' || key === 'commit'))
+      || typeof value !== 'string' || value.length > 256
       || !/^[A-Za-z0-9_./-]+$/.test(value)) throw new Error('unsafe_audit_resource');
   }
+  if (record.operationId === GIT_PUSH_OPERATION_ID && (Object.keys(record.resources).length !== 3
+    || !validGitPushRepo(record.resources.repo ?? '') || !validGitPushBranch(record.resources.branch ?? '')
+    || !/^[a-f0-9]{40}$/.test(record.resources.commit ?? ''))) throw new Error('unsafe_audit_resource');
   const encoded = JSON.stringify(record) + '\n';
   if (Buffer.byteLength(encoded) > 8192) throw new Error('unsafe_audit_record');
   return encoded;

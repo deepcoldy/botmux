@@ -289,7 +289,7 @@ import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 import { setUsageLedgerPricingResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
-import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, stripBotMentions, stripLeadingMentions, type MessageResource } from './im/lark/message-parser.js';
+import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
@@ -28715,7 +28715,7 @@ function groupAutoTitleSeedFrom(gatedText: string, mentions: LarkMessage['mentio
 /** Answer a document task without creating/steering an unrelated DM session.
  * Only signed inbound plain-text replies to the exact delivered card qualify. */
 function handleDocumentAskTextReply(data: any, ctx: RoutingContext): boolean {
-  if (ctx.chatType !== 'p2p' || data.sender?.sender_type !== 'user'
+  if (ctx.forwardSeedData || ctx.chatType !== 'p2p' || data.sender?.sender_type !== 'user'
     || data.message?.message_type !== 'text') return false;
   const { parsed, resources } = parseEventMessage(data);
   if (resources.length || !parsed.senderId || !parsed.parentId) return false;
@@ -28740,6 +28740,56 @@ function handlePendingForkTopicInput(data: any, ctx: RoutingContext): boolean {
       .catch(err => logger.debug(`Pending /fork topic notice failed: ${String(err)}`));
   }
   return true;
+}
+
+/** Resolve, parse, expand, and bind resources for a coalesced forward seed so
+ *  both new-topic and existing-session (handleThreadReply) entries compose the
+ *  exact same `<forwarded_context>` + attachments + mentions. */
+async function resolveForwardSeedForTurn(
+  seedData: any,
+  larkAppId: string,
+  numberer: ImgNumberer,
+  audioReply: (text: string) => Promise<string>,
+): Promise<{
+  content: string;
+  resources: MessageResource[];
+  mentions: import('./types.js').LarkMention[] | undefined;
+}> {
+  await resolveNonsupportMessage(seedData, larkAppId);
+  const seedMessageId = seedData.message?.message_id as string | undefined;
+  const seedResult = parseEventMessage(seedData, numberer);
+  if (seedResult.parsed.msgType === 'merge_forward' && seedMessageId) {
+    const { extraResources } = await expandMergeForward(
+      larkAppId,
+      seedMessageId,
+      seedResult.parsed,
+      numberer,
+    );
+    seedResult.resources.push(...extraResources);
+  }
+  if (seedResult.parsed.msgType === 'audio' && seedMessageId) {
+    const audioOutcome = await resolveInboundAudio(
+      larkAppId,
+      seedMessageId,
+      seedResult.parsed.msgType,
+      seedData.message?.content ?? '',
+      seedResult.parsed.content,
+      audioReply,
+      seedResult.parsed.senderId,
+    );
+    if (audioOutcome.kind === 'transcribed') {
+      seedResult.parsed.content = audioOutcome.text;
+    }
+    // If seed audio transcription failed, keep the '[语音]' placeholder so the
+    // follow-up comment still reaches the session rather than being dropped.
+  }
+  return {
+    mentions: seedResult.parsed.mentions,
+    content: seedResult.parsed.content.trim(),
+    resources: seedMessageId
+      ? bindResourcesToMessage(seedResult.resources, seedMessageId)
+      : seedResult.resources,
+  };
 }
 
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
@@ -28782,7 +28832,9 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     && anchor === messageId
     // 「话题内发送 + 同时发送到会话」的消息 root_id 为空但带 thread_id——
     // 语境属于既有话题，绝不当全新会话建群（回退 thread 旧行为）。
-    && !data?.message?.thread_id
+    // 已配对的 forwardSeedData 则来自先前准入的顶层种子；dispatcher 已为
+    // p2pMode=group 把锚点改成附言 messageId，不能再因其 thread_id 挡回 DM。
+    && (!data?.message?.thread_id || !!ctx.forwardSeedData)
     // 斜杠命令判定必须**早于扣费**：/help、/login、/close 本来就不进 CLI，既不该
     // 被预扣一次额度，也不该在额度耗尽时被这道闸静默丢掉（下面的 return 会让命令
     // 根本执行不到）。maybeBirthSessionGroup 对同一条消息本就返回 null（命令不建
@@ -28853,9 +28905,18 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     let birthPromptContent: string | undefined;
     let birthPromptAttachments: Array<{ type: string; name: string }> | undefined;
     try {
-      const preview = parseEventMessage(data, createImgNumberer());
-      birthPromptContent = preview.parsed.content;
-      birthPromptAttachments = preview.resources.map(r => ({ type: r.type, name: r.name }));
+      const previewNumberer = createImgNumberer();
+      const seedPreview = ctx.forwardSeedData
+        ? parseEventMessage(ctx.forwardSeedData, previewNumberer)
+        : undefined;
+      const preview = parseEventMessage(data, previewNumberer);
+      birthPromptContent = seedPreview
+        ? composeForwardFollowupContent(seedPreview.parsed.content, preview.parsed.content)
+        : preview.parsed.content;
+      birthPromptAttachments = [
+        ...(seedPreview?.resources ?? []),
+        ...preview.resources,
+      ].map(r => ({ type: r.type, name: r.name }));
     } catch (err) {
       logger.debug(`[hooks:${larkAppId}] birth-turn prompt preview failed, gating on metadata only: ${err}`);
     }
@@ -28940,24 +29001,21 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
   let forwardSeedContent = '';
   let forwardSeedResources: MessageResource[] = [];
   let forwardSeedMentions: import('./types.js').LarkMention[] | undefined;
+  const newTopicAudioReply = (text: string) => {
+    if (!isMessageListenerTaskAnchor(anchor)) return replyMessage(larkAppId, replyAnchorId, text, 'text');
+    logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
+    return Promise.resolve('');
+  };
   if (ctx.forwardSeedData) {
-    await resolveNonsupportMessage(ctx.forwardSeedData, larkAppId);
-    const seedMessageId = ctx.forwardSeedData.message?.message_id as string | undefined;
-    const seedResult = parseEventMessage(ctx.forwardSeedData, numberer);
-    if (seedResult.parsed.msgType === 'merge_forward' && seedMessageId) {
-      const { extraResources } = await expandMergeForward(
-        larkAppId,
-        seedMessageId,
-        seedResult.parsed,
-        numberer,
-      );
-      seedResult.resources.push(...extraResources);
-    }
-    forwardSeedMentions = seedResult.parsed.mentions;
-    forwardSeedContent = seedResult.parsed.content.trim();
-    forwardSeedResources = seedMessageId
-      ? bindResourcesToMessage(seedResult.resources, seedMessageId)
-      : seedResult.resources;
+    const resolvedSeed = await resolveForwardSeedForTurn(
+      ctx.forwardSeedData,
+      larkAppId,
+      numberer,
+      newTopicAudioReply,
+    );
+    forwardSeedMentions = resolvedSeed.mentions;
+    forwardSeedContent = resolvedSeed.content;
+    forwardSeedResources = resolvedSeed.resources;
   }
   await resolveNonsupportMessage(data, larkAppId);
   const { parsed, resources } = parseEventMessage(data, numberer);
@@ -28987,11 +29045,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
       data.message?.content ?? '',
       parsed.content,
       // A silent listener task keeps transcription progress and failures out of the source group.
-      (text) => {
-        if (!isMessageListenerTaskAnchor(anchor)) return replyMessage(larkAppId, replyAnchorId, text, 'text');
-        logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
-        return Promise.resolve('');
-      },
+      newTopicAudioReply,
       parsed.senderId,
     );
     if (audioOutcome.kind === 'transcribed') {
@@ -29020,8 +29074,11 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
   // 卡片标题的占位符（`[文件 1: 季度汇报.pdf]`）不在此列，那是有效标题来源。
   if (ctx.sessionGroupBirth && !ctx.sessionGroupTitleScheduled && isSessionGroup(chatId)) {
     const sgEntry = getSessionGroup(chatId);
-    if (sgEntry && !sgEntry.titled && shouldSeedSessionGroupTitle(parsed.content)) {
-      scheduleSessionGroupTitle({ larkAppId, chatId, userText: parsed.content });
+    const titleInput = forwardSeedContent
+      ? composeForwardFollowupContent(forwardSeedContent, parsed.content)
+      : parsed.content;
+    if (sgEntry && !sgEntry.titled && shouldSeedSessionGroupTitle(titleInput)) {
+      scheduleSessionGroupTitle({ larkAppId, chatId, userText: titleInput });
     }
   }
   const groupAutoTitlePending = groupAutoTitleEligible(data, larkAppId, chatId, chatType);
@@ -29683,7 +29740,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
       // counting the turn-window and mis-releasing --mention-back. Direct-admitted
       // (not handleThreadReply) so we don't re-enter the #597 admission lock.
       await handleThreadReplyAdmitted(data, { ...ctx, scope, anchor }, {
-        parsed,
+        parsed: forwardSeedContent ? { ...parsed, content } : parsed,
         resources,
         attachments,
         quotaChecked: true,
@@ -31544,30 +31601,65 @@ async function handleThreadReplyAdmitted(
   const { chatId: ctxChatId, chatType: ctxChatType, scope, anchor, larkAppId, replyRootId, substituteTrigger } = ctx;
   const runtimeSessionKey = sessionKey(ctx.runtimeRoutingAnchor ?? anchor, larkAppId);
   await waitForAutoStartJoinReady(larkAppId, anchor);
-  // replay 已是首过 preamble 的结果：不再解析 nonsupport/interactive，也不重新 parse。
-  if (!prepared && !replay) await resolveNonsupportMessage(data, larkAppId);
-  const parsedResult = replay ?? prepared ?? parseEventMessage(data);
-  const parsed = parsedResult.parsed;
-  const resources = parsedResult.resources;
-  // Expand merge_forward: fetch sub-messages and collect their resources.
-  // 快照里的 resources 已经含展开结果，重入再拉会把子消息资源追加第二遍。
-  if (!prepared && !replay && parsed.msgType === 'merge_forward') {
-    const { extraResources } = await expandMergeForward(larkAppId, parsed.messageId, parsed);
-    resources.push(...extraResources);
+  // replay 已是首过 preamble 的结果：不再解析 nonsupport/interactive/forwardSeed，也不重新 parse。
+  let forwardSeedContent = '';
+  let parsed: LarkMessage;
+  let resources: MessageResource[];
+  let followupMentions: import('./types.js').LarkMention[] | undefined;
+  const threadAudioReply = (text: string) =>
+    replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  if (!prepared && !replay) {
+    const numberer = createImgNumberer();
+    let forwardSeedResources: MessageResource[] = [];
+    let forwardSeedMentions: import('./types.js').LarkMention[] | undefined;
+    if (ctx.forwardSeedData) {
+      const resolvedSeed = await resolveForwardSeedForTurn(
+        ctx.forwardSeedData,
+        larkAppId,
+        numberer,
+        threadAudioReply,
+      );
+      forwardSeedMentions = resolvedSeed.mentions;
+      forwardSeedContent = resolvedSeed.content;
+      forwardSeedResources = resolvedSeed.resources;
+    }
+    await resolveNonsupportMessage(data, larkAppId);
+    const parsedResult = parseEventMessage(data, numberer);
+    parsed = parsedResult.parsed;
+    resources = parsedResult.resources;
+    followupMentions = parsed.mentions;
+    // Expand merge_forward: fetch sub-messages and collect their resources.
+    // 快照里的 resources 已经含展开结果，重入再拉会把子消息资源追加第二遍。
+    if (parsed.msgType === 'merge_forward') {
+      const { extraResources } = await expandMergeForward(larkAppId, parsed.messageId, parsed, numberer);
+      resources.push(...extraResources);
+    }
+    if (forwardSeedResources.length > 0) {
+      resources.unshift(...forwardSeedResources);
+    }
+    if (ctx.forwardSeedData) {
+      parsed.mentions = mergeMessageMentions(forwardSeedMentions, followupMentions);
+    }
+  } else {
+    const parsedResult = replay ?? prepared!;
+    parsed = parsedResult.parsed;
+    resources = parsedResult.resources;
+    followupMentions = parsed.mentions;
   }
 
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) learnFromMentions(larkAppId, parsed.mentions);
 
   // 语音消息转写：必须排在会话群自愈命名之前，让转写文本（而非 '[语音]'
-  // 占位符）喂给标题生成。prepared 重投路径下 content 已带前缀时幂等跳过。
-  if (parsed.msgType === 'audio') {
+  // 占位符）喂给标题生成。prepared / replay 重投路径已完成转写并可能已拼接
+  // `<forwarded_context>`，必须跳过避免重复转写冲掉转发上下文。
+  if (!prepared && !replay && parsed.msgType === 'audio') {
     const audioOutcome = await resolveInboundAudio(
       larkAppId,
       parsed.messageId ?? ctx.messageId,
       parsed.msgType,
       data.message?.content ?? '',
       parsed.content,
-      (text) => replyMessage(larkAppId, anchor, text, 'text'),
+      threadAudioReply,
       parsed.senderId,
     );
     if (audioOutcome.kind === 'transcribed') {
@@ -31577,6 +31669,8 @@ async function handleThreadReplyAdmitted(
     }
   }
 
+  const followupTitleSource = parsed.content.trim();
+
   // 会话群自愈命名：出生时 AI 命名失败（CLI 抖动/超时/当时无模板）的群会停在
   // 截断占位名——任意后续文本消息触发一次补跑（title 服务内 in-flight 去重 +
   // titled 标记幂等），把偶发失败自动治愈，而不是永远留疤。
@@ -31585,8 +31679,11 @@ async function handleThreadReplyAdmitted(
   // Completion Proposal 合成续跑不是真人新消息，同样不触发改名。
   if (!ctx.completionProposalContinuation && !ctx.crossChatThreadFollowUp && ctxChatType === 'group' && isSessionGroup(ctxChatId)) {
     const sgEntry = getSessionGroup(ctxChatId);
-    if (sgEntry && !sgEntry.titled && shouldSeedSessionGroupTitle(parsed.content)) {
-      scheduleSessionGroupTitle({ larkAppId, chatId: ctxChatId, userText: parsed.content });
+    const titleInput = forwardSeedContent
+      ? composeForwardFollowupContent(forwardSeedContent, parsed.content)
+      : parsed.content;
+    if (sgEntry && !sgEntry.titled && shouldSeedSessionGroupTitle(titleInput)) {
+      scheduleSessionGroupTitle({ larkAppId, chatId: ctxChatId, userText: titleInput });
     }
   }
   const groupAutoTitlePending = !ctx.completionProposalContinuation
@@ -31662,6 +31759,9 @@ async function handleThreadReplyAdmitted(
     : undefined;
   let threadCommandLane = parsed.content.trim();
   if (threadCommandPrompt) parsed.content = threadCommandPrompt;
+  if (forwardSeedContent) {
+    parsed.content = composeForwardFollowupContent(forwardSeedContent, parsed.content);
+  }
 
   // A listener may use chat scope and therefore arrive through an existing
   // session's reply path after its first match. Apply its untrusted wrapper
@@ -31704,13 +31804,19 @@ async function handleThreadReplyAdmitted(
 
   // `let` (not const): the v3 grill gate below may replace this with a
   // skill-trigger prompt when the user sends `/workflow [new] <目标>` mid-thread.
+  // A coalesced forward already carries the seed inline in `<forwarded_context>`,
+  // so suppress only a quote whose actual parent is that seed. rootId may equal
+  // the seed while parentId quotes a different message; that context must stay.
+  const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
+    && (!parsed.parentId
+      || parsed.parentId === ctx.forwardSeedData.message?.message_id);
   const baseQuoteAndBotContext = zeroInjection ? ''
-    : buildQuoteHint(
+    : (suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
         parsed,
         crossChatOrigin ? 'thread' : scope,
         crossChatOrigin?.followedRootMessageId ?? anchor,
         localeForBot(larkAppId),
-      )
+      ))
       + botSenderPrefix
       + buildReportReplyContext(inputSession?.session.reportReplyReferences);
   const initialCodexAppMessageContext = zeroInjection ? ''
@@ -31773,7 +31879,7 @@ async function handleThreadReplyAdmitted(
   // Strip leading @<bot> mentions so "@bot /restart" is recognized as a command.
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
-  let cmdContent = stripLeadingMentions(threadCommandLane, parsed.mentions);
+  let cmdContent = stripLeadingMentions(threadCommandLane, followupMentions);
   // The administrative effort prefix was already consumed. Its attached task
   // remains literal model text while quota/resources/principal admission run.
   // Cross-chat thread follow-up replies from another group are also literal
@@ -32046,7 +32152,7 @@ async function handleThreadReplyAdmitted(
   // 没有 hook 连着的 dormant hook ask（hook 随 CLI 退出、或重启后还没重连）不在
   // 候选里——broker 的 list/find 已过滤：此刻没有 CLI 在等答案，这条文字照常进会话。
   let blockCrossPrincipalBusinessFallback = false;
-  const askCandidate = (ctx.effortTaskReentry || ctx.crossChatThreadFollowUp || ctx.completionProposalContinuation) ? null : askCustomReplyCandidate({
+  const askCandidate = (ctx.effortTaskReentry || ctx.crossChatThreadFollowUp || ctx.completionProposalContinuation || ctx.forwardSeedData) ? null : askCustomReplyCandidate({
     senderOpenId: threadSenderOpenId,
     chatId: threadChatId,
     cmdContent,
@@ -32184,7 +32290,7 @@ async function handleThreadReplyAdmitted(
   // cmdContent (mention-stripped), matching the host-ask gate below: a raw
   // "@<bot> 另开任务" is not a choice, so the answer would fall through, the
   // record would time out, and the notice would ask for the answer just sent.
-  if (dsPre && threadTrustedCaller && !blockCrossPrincipalBusinessFallback
+  if (dsPre && threadTrustedCaller && !blockCrossPrincipalBusinessFallback && !ctx.forwardSeedData
     && await trySettleCrossPrincipalProposerChoice(dsPre, threadTrustedCaller, cmdContent, parsed.mentions)) {
     markIngressAdmitted(ctx);
     return;
@@ -32990,7 +33096,9 @@ async function handleThreadReplyAdmitted(
       await notifyAssistantUnclaimed(larkAppId, autoCreateChatId);
       return;
     }
-    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, parsed.content.substring(0, 50), autoCreateChatType, undefined, { source: 'ordinary-feishu' });
+    const threadTurnTitleText = ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content;
+    const autoCreateTitle = threadTurnTitleText.substring(0, 50);
+    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, { source: 'ordinary-feishu' });
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);
@@ -33039,7 +33147,7 @@ async function handleThreadReplyAdmitted(
     const groupChatName = await groupChatNamePromise;
     if (groupChatName) session.chatDisplayName = groupChatName;
     session.nativeSessionTitle = buildBotmuxLarkNativeSessionTitle(
-      parsed.content,
+      threadTurnTitleText,
       parsed.mentions,
       groupChatName,
     );
@@ -33113,7 +33221,7 @@ async function handleThreadReplyAdmitted(
       // helper is also used by bot-added / scheduler / system bootstrap).
       ...(codexAppSteerable ? { pendingCodexAppSteerable: true as const } : {}),
       ownerOpenId,
-      currentTurnTitle: parsed.content.substring(0, 50),
+      currentTurnTitle: autoCreateTitle,
       workingDir: pinnedWorkingDir,
     };
     if (pinnedWorkingDir) {
@@ -33175,7 +33283,7 @@ async function handleThreadReplyAdmitted(
       if (await replyInvalidWorkingDirs(anchor, larkAppId, newDs)) return;
       markIngressAdmitted(ctx);
       newDs.initialStartPending = false; // pendingRepo/worktree now owns buffering
-      startAutoWorktreePending(newDs, { anchor, baseDir: pinnedWorkingDir, title: parsed.content.substring(0, 50), prompt: promptContent, operatorOpenId: ownerOpenId });
+      startAutoWorktreePending(newDs, { anchor, baseDir: pinnedWorkingDir, title: autoCreateTitle, prompt: promptContent, operatorOpenId: ownerOpenId });
       return;
     }
 
@@ -33544,7 +33652,7 @@ async function handleThreadReplyAdmitted(
         if (ctx.effortTaskReentry && ctx.durablePrimaryDispatch && !hasDurablePrimaryInputCommit(ds, parsed.messageId)) {
           retryDurablePrimaryIngress(ctx, 'attached task provider submit receipt is still pending');
         }
-        beginNewTurn(ds, parsed.content, parsed.messageId);
+        beginNewTurn(ds, ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content, parsed.messageId);
         if (turnTrustedCaller) {
           setActiveInteractiveTurn(
             ds,
@@ -33602,7 +33710,7 @@ async function handleThreadReplyAdmitted(
     // 飞书消息轮（非文档评论轮）：docCommentTargets 是 per-turn map，本轮 turnId
     // 不会命中文档评论的 key，无需显式清盘。
     resetUsageLimitForNewTurn(ds);
-    ds.currentTurnTitle = parsed.content.substring(0, 50);
+    ds.currentTurnTitle = (ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content).substring(0, 50);
     // The cosmetic freeze step (above) is gated on a live worker. With no
     // worker we just park the current card in frozenCards — the upcoming
     // new POST will recall it. Parking instead of deleting preserves the

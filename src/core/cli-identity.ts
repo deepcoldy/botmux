@@ -2351,9 +2351,10 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
 }
 
 const GIT_COMMIT_WRAPPER_MARKER = '# botmux trigger-user git commit identity';
+const GIT_MIXED_MODE_REMOTE_MSG = 'botmux: git_remote_unavailable_in_mixed_mode: 混合模式不向会话导出 Git 远端凭据；普通 git push 使用宿主适配和本轮触发人的授权。请使用会话 PATH 中的 git wrapper；直接 SSH/askpass 认证不受支持，不要读取宿主密钥或导出 token。';
 
 /** Parse global options in a function so exec receives the original argv. */
-export function renderGitCommitWrapper(realGit: string, resolver: readonly string[]): string {
+export function renderGitCommitWrapper(realGit: string, resolver?: readonly string[], refusePush = false, pushClient?: readonly string[]): string {
   return [
     '#!/bin/sh',
     GIT_COMMIT_WRAPPER_MARKER,
@@ -2386,6 +2387,10 @@ export function renderGitCommitWrapper(realGit: string, resolver: readonly strin
     '      -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source|--shallow-file|--replace-git-ref)',
     '        [ "$#" -ge 2 ] || return 1; shift 2 ;;',
     '      -*) shift ;;',
+    // Explain the mode restriction before an SSH remote can fail host-key
+    // verification. The credential boundary itself remains the sandbox.
+    ...(refusePush ? [pushClient ? '      push) return 2 ;;'
+      : `      push) printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2; exit 77 ;;`] : []),
     '      commit|commit-tree|merge|cherry-pick|revert|rebase|am|pull)',
     '        case "$#:${2-}" in 2:--abort|2:--quit|2:-h|2:--help) return 1 ;; esac',
     '        return 0 ;;',
@@ -2394,7 +2399,13 @@ export function renderGitCommitWrapper(realGit: string, resolver: readonly strin
     '  done',
     '  return 1',
     '}',
-    'if ! needs_actor "$@"; then exec "$real_git" "$@"; fi',
+    'needs_actor "$@"',
+    'action=$?',
+    'case "$action" in',
+    '  1) exec "$real_git" "$@" ;;',
+    ...(pushClient ? [`  2) exec ${pushClient.map(shellSingleQuote).join(' ')} "$@" ;;`] : []),
+    'esac',
+    ...(resolver ? [
     // The current-actor route attests the turn principal, not a speaker selected
     // for one command. Until it has speaker-aware semantics, never silently
     // attribute a requested BOTMUX_AS call to the principal. Read-only and push
@@ -2413,6 +2424,7 @@ export function renderGitCommitWrapper(realGit: string, resolver: readonly strin
     'name=${override_name-${email%@*}}',
     'email=${override_email-$email}',
     'exec "$real_git" -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
+    ] : ['exec "$real_git" "$@"']),
     '',
   ].join('\n');
 }
@@ -2732,8 +2744,8 @@ export function prepareTriggerUserCliEnv(
   const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
     '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
   let installedAny = false;
-  if (gitResolver) {
-    if (process.platform !== 'linux') {
+  if (gitResolver || strictBroker) {
+    if (gitResolver && process.platform !== 'linux') {
       // The resolver proves lineage through /proc and the daemon's loopback
       // peer scan, neither of which exists off Linux. The wrapper still fails
       // closed (every governed subcommand exits 77); say why in the log so the
@@ -2742,10 +2754,15 @@ export function prepareTriggerUserCliEnv(
         + 'on this platform git commit-family commands will be refused until it is turned off');
     }
     const realGit = findRealToolBinary('git', childEnv.PATH, [wrapperDir]);
-    if (!realGit) throw new Error('gitCommitIdentity requires git on PATH');
-    mkdirSync(wrapperDir, { recursive: true });
-    atomicWriteFileSync(join(wrapperDir, 'git'),
-      renderGitCommitWrapper(sessionVisiblePath(realGit, canonicalPaths), gitResolver), { mode: 0o755 });
+    if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
+    if (realGit) {
+      mkdirSync(wrapperDir, { recursive: true });
+      const pushClient = strictBroker && brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
+        '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
+        realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+      atomicWriteFileSync(join(wrapperDir, 'git'),
+        renderGitCommitWrapper(sessionVisiblePath(realGit, canonicalPaths), gitResolver, strictBroker, pushClient), { mode: 0o755 });
+    }
   }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
     [tool, ...(IDENTITY_WRAPPER_ALIASES[tool] ?? [])].map(name => [tool, name] as const))) {
@@ -2805,7 +2822,9 @@ export function prepareTriggerUserCliEnv(
   // per-turn identity with no second credential path to keep in sync.
   if (strictBroker) {
     const denied = join(wrapperDir, GIT_ASKPASS_BASENAME);
-    atomicWriteFileSync(denied, '#!/bin/sh\nexit 77\n', { mode: 0o755 });
+    atomicWriteFileSync(denied, '#!/bin/sh\n'
+      + `printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2\n`
+      + 'exit 77\n', { mode: 0o755 });
     childEnv.GIT_ASKPASS = denied;
     childEnv.GIT_TERMINAL_PROMPT = '0';
     gitConfigPairs = [['credential.helper', ''], ['core.askPass', denied]];

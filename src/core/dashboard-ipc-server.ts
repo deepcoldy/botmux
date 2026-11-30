@@ -363,7 +363,8 @@ import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
 import { isSessionStopped } from './session-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
-import { deliverAuthLink, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
@@ -373,7 +374,7 @@ import { safeRequirementUrl } from './dispatch-task-tree.js';
 import { createDispatchTaskTreeCards, isTaskTreeCardGone, type TaskTreeOrchestrator } from '../services/dispatch-task-tree-card.js';
 import { listDispatchTreeSessionRows } from '../services/dispatch-task-tree-sessions.js';
 import { knownBotAppIds } from '../services/known-bot-app-ids.js';
-import { deleteMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listThreadMessages, listChatMessages, listChatMessagesUntil, listChatBotMembers, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail, type ChatBotMember } from '../im/lark/client.js';
+import { deleteMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
 import { fillNativeTopicId, isNativeTopicId } from './native-topic-id.js';
 import { parseProjectCoordinatorAction } from '../services/project-coordinator.js';
 import { createGroupMessageRecallService } from '../services/group-message-recall-lark.js';
@@ -421,7 +422,7 @@ import {
   readGroupCollaborationMode,
 } from '../services/group-collaboration-mode-store.js';
 import { publishNativeTopicLinkPatchForSession } from './session-activity.js';
-import { parseApiMessage, cardContentHasUpgradeFallback, resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
+import { resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
 import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot } from './session-manager.js';
 import { reconcileResumedStreamingCard } from './resume-streaming-card.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
@@ -508,8 +509,13 @@ import { resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
-import { enrichHistorySenders } from '../dashboard/history-senders.js';
-import { seedSessionHistoryIdentity } from '../dashboard/session-history-identity.js';
+import {
+  handleSessionHistoryGet,
+  handleSessionHistoryMediaGet,
+  handleSessionHistoryMergeForwardGet,
+  handleSessionHistoryReactionsGet,
+  type SessionHistoryRouteDeps,
+} from '../dashboard/session-history-structured.js';
 import {
   validateCodexAppManagedSendOrigin,
 } from '../utils/codex-app-dispatch-ledger.js';
@@ -1454,7 +1460,9 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // forge readiness or an ask for that session.
   if (method === 'POST' && pathname === '/api/session-ready') return true;
   if (method === 'POST' && pathname === '/api/claude-compaction-start-v1') return true;
-  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/cli-resolved')) return true;
+  // All three handleAskRequest spellings (legacy, form and no-deadline), plus
+  // cli-resolved, authenticate through that same session-scoped capability.
+  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/cli-resolved')) return true;
   // The dsh-tui wrapper plugin's structured end-of-turn report (`botmux
   // __turn-idle-v2`) runs INSIDE the CLI process, so it cannot read the host
   // secret either. The handler verifies this session's rotating per-turn
@@ -5809,6 +5817,30 @@ async function handleProviderAuthRequest(
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
 
+/** Only the broker's frozen attended actor can request this notification. */
+async function requestBrokerActorAuthorization(
+  {authority,signal}: Pick<import('./bytedcli-executor.js').BytedcliExecutionRequest,'authority'|'signal'>,
+): Promise<{status:import('./provider-auth-request.js').ProviderAuthStatus}> {
+  const ds = findActiveBySessionId(authority.sessionId);
+  const openId = authority.personalAuthOpenId;
+  if (!ds || ds.larkAppId !== authority.botAppId || !openId) return {status:'unavailable'};
+  return requestBytedcliActorAuthorization(authority,signal,{
+    botConfig:()=>getBot(ds.larkAppId).config,
+    bindingKey:activePlatformCredentialBindingKey,platformPage:platformAuthorizeUrl,
+    locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
+    local:{
+      bytedcliAuthorized:async person=>{
+        const pending=pendingBytedcliChallenge(person);
+        if (pending && (await completeBytedcliLogin(person,pending)).state === 'authorized') return true;
+        const {state}=await describeBytedcliAuth(person);
+        return state === 'unknown' ? 'unknown' : state === 'authorized';
+      },startBytedcliLogin,
+    },
+    deliver:(text,command,isCurrent)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command),
+    platformOutcome:(asked,isCurrent)=>platformCardOutcome(ds,asked,isCurrent),
+  });
+}
+
 /**
  * What the agent and the conversation learn after the platform was asked for an
  * authorization card. The card itself is the platform bot's direct message to
@@ -5843,12 +5875,13 @@ async function platformCardOutcome(
  * whatever else the person lacks in the same message. The agent only ever
  * gets the delivery outcome.
  */
-function authLinkDeliverer(
+export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
-  published: PublishedIdentity, isCurrent?: () => boolean,
+  published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
 ): (text: string, privateCommand: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
-  const privateChat = ds.chatType === 'p2p';
+  const privateChat = ds.chatType === 'p2p' && !directCard;
+  const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
   return async (text, privateCommand) => {
     const others = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
@@ -5860,8 +5893,9 @@ function authLinkDeliverer(
       locale: loc,
       privateCommand,
       replyInPlace: content => replyInSession(ds, content, isCurrent),
-      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to, content),
-      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card) }),
+      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
+        directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
+      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
       isCurrent,
     }).catch(err => {
       logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
@@ -8436,82 +8470,50 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
   jsonRes(res, 200, { ok: true, mode: result.mode });
 }, { ok: false, reason: 'larkAppId_not_set' }));
 
-// 会话历史：实时拉取该会话所在话题/群的飞书消息（与 botmux history 同链路，
-// 消息体不落盘），给 dashboard 的会话历史弹窗。复杂卡片的「请升级」兜底文本
-// 用 message.get 的完整表示补齐；merge_forward 保持占位符（原型不展开）。
-ipcRoute('GET', '/api/sessions/:sessionId/history', async (req, res, params) => {
-  const session = findSessionRecord(params.sessionId);
-  if (!session) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
-  const appId = session.larkAppId || cachedLarkAppId;
-  if (!appId) return jsonRes(res, 422, { ok: false, error: 'no_lark_app' });
-  // No-transport session (apiOnly bot or HTTP virtual chat) has no Feishu chat
-  // history — listChatMessages/listThreadMessages would dial Feishu with a
-  // synthetic chatId. Return empty history instead of making the network call.
-  if (!larkTransportEnabled({ chatId: session.chatId, apiOnly: getBot(appId).config.apiOnly })) {
-    return jsonRes(res, 200, { ok: true, messages: [], hint: 'no_feishu_transport' });
-  }
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '80', 10) || 80, 1), 200);
-  try {
-    const raw = session.scope === 'chat'
-      ? await listChatMessages(appId, session.chatId, limit)
-      : await listThreadMessages(appId, session.chatId, session.rootMessageId, limit);
-    const messages = await Promise.all(raw.map(async (m: any) => {
-      const parsed = parseApiMessage(m);
-      if (parsed.msgType === 'interactive' && cardContentHasUpgradeFallback(parsed.content)) {
-        const merged = await resolveMergedCardContent(appId, parsed.messageId).catch(() => null);
-        if (merged) parsed.content = merged.text;
-      }
-      return {
-        messageId: parsed.messageId,
-        senderId: parsed.senderId,
-        senderType: parsed.senderType,
-        // 服务端返回的发送者名（with_sender_name=true，bot 也有）。enrich 阶段
-        // 本地花名册/contact 解析不到时兜底用它——第三方 bot 不再是一串 open_id。
-        ...(parsed.senderName ? { senderName: parsed.senderName } : {}),
-        msgType: parsed.msgType,
-        content: parsed.content,
-        // Lark create_time 是毫秒 epoch 字符串——规范成数字，前端 new Date 直接用
-        createTime: Number(parsed.createTime) || undefined,
-      };
-    }));
-    // 真人发送者补名字+头像（contact API，带缓存；不在可见范围的回退占位）
-    const senders = new Map<string, { name: string; avatarUrl?: string } | null>();
-    await Promise.all(
-      [...new Set(messages.filter(m => m.senderType === 'user' && m.senderId).map(m => m.senderId))]
-        .map(async id => { senders.set(id, await getUserProfile(appId, id)); }),
-    );
-    // Bot sender ids are scoped to the observing app. Reuse the chat-member
-    // resolver (cross-ref + observed bot roster) instead of assuming every
-    // non-user message came from the bot that owns this dashboard session.
-    const resolvedBotMembers: ChatBotMember[] = await listChatBotMembers(appId, session.chatId).catch(() => [] as ChatBotMember[]);
-    let botInfosRaw: unknown;
+// 会话历史（结构化飞书消息、游标分页、表情回应、合并转发展开、鉴权媒体代理）。
+// 全部实现集中在 src/dashboard/session-history-structured.ts，这里只做薄路由挂载。
+const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
+  findSessionRecord: sessionId => findSessionRecord(sessionId),
+  resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
+  isTransportEnabled: (session, appId) => {
     try {
-      botInfosRaw = JSON.parse(readFileSync(join(config.session.dataDir, 'bots-info.json'), 'utf8'));
-    } catch { /* missing/corrupt cache degrades to name/open_id placeholders */ }
-    // listChatBotMembers can be temporarily unavailable during startup. Always
-    // retain a local self-bot fallback so its own messages still have identity.
-    let self: ReturnType<typeof getBot> | undefined;
+      return larkTransportEnabled({ chatId: session.chatId, apiOnly: getBot(appId).config.apiOnly });
+    } catch {
+      return larkTransportEnabled({ chatId: session.chatId, apiOnly: false });
+    }
+  },
+  readBotInfosRaw: () => {
     try {
-      self = getBot(appId);
-    } catch { /* session record may outlive a removed bot config */ }
-    const { botMembers, botInfos } = seedSessionHistoryIdentity(
-      appId,
-      self,
-      resolvedBotMembers,
-      botInfosRaw,
-    );
+      return JSON.parse(readFileSync(join(config.session.dataDir, 'bots-info.json'), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  },
+  getSelfIdentity: appId => {
+    try {
+      return getBot(appId);
+    } catch {
+      return undefined;
+    }
+  },
+  errorText: err => ipcErrorText(err),
+};
 
-    jsonRes(res, 200, {
-      ok: true,
-      scope: session.scope ?? 'thread',
-      ownerOpenId: session.ownerOpenId,
-      messages: enrichHistorySenders(messages, senders, botMembers, botInfos),
-    });
-  } catch (err: any) {
-    jsonRes(res, 502, { ok: false, error: ipcErrorText(err) });
-  }
-});
+ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
+  handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/history/reactions', (req, res, params) =>
+  handleSessionHistoryReactionsGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (req, res, params) =>
+  handleSessionHistoryMergeForwardGet(req, res, params.sessionId, params.messageId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', (req, res, params) =>
+  handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps),
+);
 
 // Authenticated host API; deliberately outside the core-only public allowlist.
 ipcRoute('GET', '/api/sessions/:sessionId/trigger-registration', (req, res, params) => {
@@ -15880,6 +15882,7 @@ export function startIpcServer(opts: {
     canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
     identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
+    requestActorAuthorization:requestBrokerActorAuthorization,
   }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
   const server: Server = createServer(async (req, res) => {
     requestBytedcliBrokers.set(req, bytedcliBroker);
