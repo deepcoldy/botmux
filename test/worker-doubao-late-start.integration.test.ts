@@ -20,6 +20,7 @@ import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
+import { WebSocket } from './helpers/node-ws.js';
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
@@ -52,7 +53,7 @@ afterEach(async () => {
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
 
-function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean } = {}) {
+function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean; localSync?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'doubao-late-start-'));
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -93,7 +94,8 @@ function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fr
     prompt: opts.fresh
       ? `<session_id>${sessionId}</session_id>\n<user_message>first task: inspect the build</user_message>`
       : 'first task: inspect the build', turnId: 'om_turn_1',
-    larkAppId: 'app_doubao', larkAppSecret: 'test-only', apiOnly: true,
+    larkAppId: 'app_doubao', larkAppSecret: 'test-only', apiOnly: !opts.localSync,
+    ...(opts.localSync ? { promptInjection: 'none' as const } : {}),
     ...(opts.handoff ? { finalOutputHandoff: { version: 2, token: 'fixture-token', admitNew: true } } : {}),
   } satisfies DaemonToWorker;
   const spawnObserver = (message: DaemonToWorker) => {
@@ -163,6 +165,35 @@ async function finishFirstTurn(s: ReturnType<typeof startScenario>): Promise<voi
 }
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input accepted while the CLI is busy', () => {
+  it.each(['tmux', 'pty'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {
+    const s = startScenario({ fresh: true, exportOnly: true, backend, localSync: true });
+    await finishFirstTurn(s);
+    const ready = s.messages.find(msg => msg.type === 'ready') as Extract<WorkerToDaemon, { type: 'ready' }>;
+    const web = new WebSocket(`ws://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`);
+    try {
+      await new Promise<void>((resolve, reject) => { web.once('open', resolve); web.once('error', reject); });
+      const localIds: string[] = [];
+      for (const [n, answer] of [[2, 'LOCAL_FIRST'], [3, 'LOCAL_REPEAT']] as const) {
+        web.send(JSON.stringify({ type: 'input', data: 'typed in native terminal\x13' }));
+        await s.waitUntil(() => s.messages.filter(msg => msg.type === 'terminal_turn_started').length === n - 1, 'local input attributed');
+        const local = s.messages.filter(msg => msg.type === 'terminal_turn_started').at(-1) as Extract<WorkerToDaemon, { type: 'terminal_turn_started' }>;
+        localIds.push(local.turnId);
+        if (n === 3) {
+          appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'LOCAL_FIRST' }) + '\n');
+          await pause(1_500);
+          expect(s.finals(local.turnId)).toEqual([]);
+        } else expect(readFileSync(s.trajectory, 'utf8')).toBe('');
+        s.control(`finish-${n}`, answer);
+        await s.waitUntil(() => s.finals(local.turnId).length > 0, 'local export response', 30_000);
+        expect(s.finals(local.turnId).map(msg => (msg as { content: string }).content)).toEqual([answer]);
+      }
+      await pause(1_500);
+      expect(new Set(localIds).size).toBe(localIds.length);
+      expect(s.finals(localIds[0]!)).toHaveLength(1);
+      expect(s.finals(localIds[1]!)).toHaveLength(1);
+    } finally { web.close(); }
+  }, 100_000);
+
   it.each(['tmux', 'pty'] as const)('bypasses asynchronous clipboard work and automatically collects consecutive answers on %s', async backend => {
     const s = startScenario({ fresh: true, exportOnly: true, backend, pasteDelayMs: 1600 });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'delayed paste first submit', 30_000);

@@ -96,6 +96,7 @@ export interface DoubaoRecoveryView {
   sessionId: string;
   generation: string;
   idle: boolean;
+  syncLocalTurns?: boolean;
   turns: readonly CodexPendingTurn[];
 }
 
@@ -120,7 +121,8 @@ export class DoubaoExportRecovery {
     const now = this.hooks.now?.() ?? Date.now();
     let view: DoubaoRecoveryView | undefined;
     try { view = this.hooks.view(); } catch { view = undefined; }
-    const pending = view?.turns.filter(turn => turn.started && turn.finalText === undefined && !turn.isLocal) ?? [];
+    const pending = view?.turns.filter(turn => turn.started && turn.finalText === undefined
+      && (!turn.isLocal || view.syncLocalTurns === true)) ?? [];
     for (const turn of this.waits.keys()) {
       if (!view?.idle || !pending.includes(turn) || this.waits.get(turn)!.generation !== view.generation) this.waits.delete(turn);
     }
@@ -145,7 +147,8 @@ export class DoubaoExportRecovery {
         const exported = await this.hooks.readExport(view.sessionId);
         const current = this.hooks.view();
         if (!current?.idle || current.path !== view.path || current.sessionId !== view.sessionId
-          || current.generation !== view.generation || !current.turns.includes(turn) || turn.finalText !== undefined) continue;
+          || current.generation !== view.generation || !current.turns.includes(turn) || turn.finalText !== undefined
+          || turn.isLocal && current.syncLocalTurns !== true) continue;
         const rechecked = doubaoExportFrontier(current.path, turn);
         if (!rechecked || rechecked.assignmentHash !== frontier.assignmentHash || rechecked.index !== frontier.index) continue;
         const answer = doubaoExportAnswer(frontier, exported);

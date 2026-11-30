@@ -20796,7 +20796,7 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     return {
       path: codexBridgeRolloutPath, sessionId: nativeId,
       generation: `${cliSpawnGeneration}:${cliInterruptGeneration}:${webTerminalInputGeneration}`,
-      idle, turns: codexBridgeQueue.peek()
+      idle, syncLocalTurns: zeroPromptTerminalSync(), turns: codexBridgeQueue.peek()
     };
   },
   readExport: nativeId => exportDoubaoSession(cliAdapter!.resolvedBin, nativeId, {
@@ -30391,7 +30391,7 @@ function settleBackendScreenBeforeIdle(
 /** Submission writes must surface ZMX's explicit false result, while its
  * best-effort navigation/startup keystrokes keep their non-throwing contract. */
 function adapterInputHandle(target: SessionBackend): PtyHandle {
-  if (target instanceof PtyBackend && lastInitConfig?.cliId === 'doubao') {
+  if (lastInitConfig?.cliId === 'doubao' && target instanceof PtyBackend) {
     return {
       write: data => target.write(data),
       captureViewportAsync: async () => {

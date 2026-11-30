@@ -326,9 +326,18 @@ export interface DoubaoExportFrontier {
  * plus the exact attributed section can prove an occurrence (including repeats).
  * Never use prefix matching or select the last non-empty exported response. */
 export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): DoubaoExportFrontier | undefined {
-  const proof = turn.nativeUserProof;
+  // Local turns are synthesized from an admitted assignment user event. Its
+  // UUID is retained in the turn ID, and its full text/time remain on the turn.
+  const localInput = turn.isLocal && turn.turnId.startsWith('codex-local-')
+    && typeof turn.userText === 'string' && turn.transcriptStartTimeMs !== undefined;
+  const proof = turn.nativeUserProof ?? (localInput ? {
+    uuid: turn.turnId.slice('codex-local-'.length),
+    hash: createHash('sha256').update(turn.userText!).digest('hex'),
+    timestampMs: turn.transcriptStartTimeMs!,
+  } : undefined);
+  const inputHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
   const sessionId = /[/\\]\.sessions[/\\](\d{10,24})[/\\]agents[/\\]/.exec(path)?.[1];
-  if (!sessionId || !proof || !turn.wholeInputHash) return;
+  if (!sessionId || !proof || !inputHash) return;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
   try {
     if (statSync(assignment).size > 4 * 1024 * 1024) return;
@@ -344,10 +353,10 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): Doub
     // through that same adapter, never arbitrary suffixes or prefix matching.
     const capture = user && /\n\n<botmux_routing>\nbotmux_input_id: ([a-f0-9]{32})\n<\/botmux_routing>$/.exec(user.text);
     const markedInput = capture ? user!.text.slice(0, capture.index) : undefined;
-    const matchesMark = user && (wholeInputHash(user.text) === turn.wholeInputHash
+    const matchesMark = user && (wholeInputHash(user.text) === inputHash
       || capture && markedInput !== undefined
       && doubaoContentWithCaptureId(markedInput, capture[1]!) === user.text
-      && wholeInputHash(markedInput) === turn.wholeInputHash);
+      && wholeInputHash(markedInput) === inputHash);
     if (!user || user.timestampMs !== proof.timestampMs
       || createHash('sha256').update(user.text).digest('hex') !== proof.hash
       || !matchesMark) return;

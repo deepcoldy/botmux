@@ -77,6 +77,7 @@ describe('Doubao export recovery authority', () => {
     let state: unknown;
     let offset = 0;
     let idle = true;
+    let syncLocalTurns = false;
     let generation = 'generation-1';
     const exported: Array<{ query: string; response: string }> = [];
     const emitted: Array<{ turnId: string; answer?: string; status?: string }> = [];
@@ -102,6 +103,14 @@ describe('Doubao export recovery authority', () => {
       drain();
       return q.peek().find(turn => turn.turnId === id)!;
     };
+    const localRequest = (text: string) => {
+      q.setLocalTurns(true, now);
+      appendFileSync(assignment, `## [${new Date(now).toISOString()}] 需求\n${text}\n\n`);
+      appendFileSync(trajectory, JSON.stringify({ role: 'user', content: text }) + '\n');
+      exported.push({ query: text, response: '' });
+      drain();
+      return q.peek().find(turn => turn.isLocal)!;
+    };
     const readExport = vi.fn(async () => structuredClone(exported) as unknown);
     const commitMode = vi.fn((path: string) => commitDoubaoExportMode(root, path));
     const settle = vi.fn((turn: (ReturnType<typeof q.peek>)[number], answer: string | undefined) => {
@@ -109,16 +118,17 @@ describe('Doubao export recovery authority', () => {
       if (answer === undefined) turn.terminalStatus = 'ambiguous';
       collect();
     });
-    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, turns: q.peek() }));
+    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, syncLocalTurns, turns: q.peek() }));
     const recovery = new DoubaoExportRecovery({
       view,
       readExport, commitMode, settle, now: () => now, graceMs: 10, deadlineMs: 100_000,
     });
     const eligible = async () => { await recovery.tick(); now += 20; };
     return {
-      q, request, exported, readExport, commitMode, settle, recovery, eligible, emitted, drain, collect,
+      q, request, localRequest, exported, readExport, commitMode, settle, recovery, eligible, emitted, drain, collect,
       assignment, trajectory, root, view, advance: (ms: number) => { now += ms; },
-      setIdle: (value: boolean) => { idle = value; }, changeGeneration: () => { generation += '-next'; }
+      setIdle: (value: boolean) => { idle = value; }, changeGeneration: () => { generation += '-next'; },
+      setLocalSync: (value: boolean) => { syncLocalTurns = value; },
     };
   }
 
@@ -153,6 +163,64 @@ describe('Doubao export recovery authority', () => {
     // Export must still equal the persisted native input, including its id.
     expect(doubaoExportAnswer(doubaoExportFrontier(r.trajectory, turn)!,
       [{ query: input, response: 'WRONG_QUERY' }])).toBeUndefined();
+  });
+
+  it('recovers a terminal-typed repeated input after a managed answer committed the source barrier', async () => {
+    const r = rig();
+    r.request('om_first', 'repeat');
+    r.exported[0]!.response = 'MANAGED';
+    await r.eligible(); await r.recovery.tick();
+    r.advance(1_000);
+    const local = r.localRequest('repeat');
+    expect(local.isLocal).toBe(true);
+    r.setLocalSync(true);
+    r.exported[1]!.response = 'LOCAL';
+    appendFileSync(r.trajectory, JSON.stringify({ role: 'assistant', content: 'MANAGED' }) + '\n');
+    r.drain(); r.collect();
+    expect(r.emitted.map(turn => turn.answer)).toEqual(['MANAGED']);
+    expect(doubaoExportFrontier(r.trajectory, { ...local, transcriptStartTimeMs: local.transcriptStartTimeMs! - 1 })).toBeUndefined();
+    expect(doubaoExportFrontier(r.trajectory, { ...local, userText: 'another local input' })).toBeUndefined();
+    await r.eligible(); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted.map(turn => [turn.turnId, turn.answer])).toEqual([['om_first', 'MANAGED'], [local.turnId, 'LOCAL']]);
+    expect(r.q.peek()).toEqual([]);
+  });
+
+  it('does not export local turns without terminal sync and rechecks that permission after export IO', async () => {
+    const r = rig();
+    const local = r.localRequest('terminal input');
+    r.exported[0]!.response = 'STALE';
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).not.toHaveBeenCalled();
+    r.setLocalSync(true);
+    let complete!: (value: unknown) => void;
+    r.readExport.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    await r.eligible();
+    const flight = r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    r.setLocalSync(false);
+    complete(structuredClone(r.exported));
+    await flight;
+    expect(r.emitted).toEqual([]);
+    expect(r.q.peek()).toContain(local);
+    r.setLocalSync(true);
+    r.exported[0]!.response = 'CURRENT';
+    r.advance(6_000);
+    await r.recovery.tick();
+    expect(r.emitted.map(turn => turn.answer)).toEqual(['CURRENT']);
+  });
+
+  it('bounds an unprovable local turn instead of guessing an exported response', async () => {
+    const r = rig();
+    const local = r.localRequest('terminal input');
+    r.setLocalSync(true);
+    local.userText = undefined;
+    r.exported[0]!.response = 'UNPROVEN';
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).not.toHaveBeenCalled();
+    r.advance(200_000);
+    await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: local.turnId, answer: '', status: 'ambiguous' }]);
+    expect(r.q.peek()).toEqual([]);
   });
 
   it.each(['changed-request', 'malformed-id', 'trailing-text', 'capture-without-envelope'] as const)(
