@@ -16,6 +16,7 @@
  * the person can get it — the link itself is never posted.
  */
 import { t, type Locale } from '../i18n/index.js';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
 
 export type AuthLinkDelivery = 'inline' | 'dm' | 'ephemeral' | 'dm_failed' | 'cancelled_before_write';
 
@@ -61,7 +62,11 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     providerAttempted = true;
     try { await send(); return 'sent'; }
     catch (error) {
-      if (error instanceof AuthLinkWriteCancelledError) { providerAttempted=previouslyAttempted; return 'cancelled'; }
+      // A retry fence can cancel after an earlier transient provider write.
+      // That write has an unknown outcome, so its delivery claim must survive.
+      if (error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0) {
+        providerAttempted=previouslyAttempted; return 'cancelled';
+      }
       return 'failed';
     }
   };

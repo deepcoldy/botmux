@@ -3,7 +3,7 @@ import { authLinkDeliverer } from '../src/core/dashboard-ipc-server.js';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { executeWithLarkGate, __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { requestBytedcliActorAuthorization } from '../src/core/bytedcli-actor-authorization.js';
-import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { __resetProviderAuthForTest, __providerAuthTrackedForTest } from '../src/core/provider-auth-request.js';
 
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(1_000_000); __testOnly_resetLarkGate(); __resetProviderAuthForTest();
@@ -17,6 +17,14 @@ async function waitForQueuedGate(timer: ReturnType<typeof vi.spyOn>) {
     await Promise.resolve();
   }
   throw new Error('provider write did not enter the rate-limit queue');
+}
+async function waitForRetry(timer: ReturnType<typeof vi.spyOn>): Promise<number> {
+  for (let tick = 0; tick < 1000; tick++) {
+    const backoff = timer.mock.calls.map(call => call[1]).find((delay): delay is number => typeof delay === 'number' && delay > 0);
+    if (backoff !== undefined) return backoff;
+    await Promise.resolve();
+  }
+  throw new Error('provider write did not enter the retry backoff');
 }
 function fixture() {
   let phase: 'old' | 'new' = 'old';
@@ -62,4 +70,34 @@ it('retains the delivery claim when an earlier direct-message write was accepted
   expect(f.request).not.toHaveBeenCalled(); expect(f.writes).toEqual(['accepted-dm']);
   const next = f.ask('new'); await vi.advanceTimersByTimeAsync(1000);
   expect(await next).toEqual({ status: 'undeliverable' }); expect(f.writes).toEqual(['accepted-dm']);
+});
+it('retains the delivery claim when turn replacement cancels a direct-message retry after a transient response', async () => {
+  vi.stubEnv('BOTMUX_LARK_QPS', '1000'); vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '1');
+  const f = fixture();
+  f.create.mockImplementationOnce(async () => { f.writes.push('transient-dm'); return { code: 230049, msg: 'message is being sent' }; });
+  const timer = vi.spyOn(globalThis, 'setTimeout');
+  const old = f.ask('old'); const backoff = await waitForRetry(timer);
+  expect(f.writes).toEqual(['transient-dm']);
+  f.replaceTurn(); await vi.advanceTimersByTimeAsync(backoff);
+  expect(await old).toEqual({ status: 'undeliverable' });
+  expect(__providerAuthTrackedForTest()).toBe(1);
+  expect(f.writes).toEqual(['transient-dm']); expect(f.request).not.toHaveBeenCalled();
+  expect(await f.ask('new')).toEqual({ status: 'undeliverable' });
+  expect(f.create).toHaveBeenCalledTimes(1); expect(f.writes).toEqual(['transient-dm']);
+});
+it('retains the delivery claim when turn replacement cancels an ephemeral-card retry after a transient response', async () => {
+  vi.stubEnv('BOTMUX_LARK_QPS', '1000'); vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '1');
+  const f = fixture();
+  f.create.mockImplementationOnce(async () => { f.writes.push('refused-dm'); return { code: 10003, data: { message_id: '' } }; });
+  f.request.mockImplementationOnce(async () => { f.writes.push('transient-ephemeral'); return { code: 230049, msg: 'message is being sent' }; });
+  const timer = vi.spyOn(globalThis, 'setTimeout');
+  const old = f.ask('old'); const backoff = await waitForRetry(timer);
+  expect(f.writes).toEqual(['refused-dm', 'transient-ephemeral']);
+  f.replaceTurn(); await vi.advanceTimersByTimeAsync(backoff);
+  expect(await old).toEqual({ status: 'undeliverable' });
+  expect(__providerAuthTrackedForTest()).toBe(1);
+  expect(f.writes).toEqual(['refused-dm', 'transient-ephemeral']);
+  expect(await f.ask('new')).toEqual({ status: 'undeliverable' });
+  expect(f.create).toHaveBeenCalledTimes(1); expect(f.request).toHaveBeenCalledTimes(1);
+  expect(f.writes).toEqual(['refused-dm', 'transient-ephemeral']);
 });
