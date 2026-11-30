@@ -1055,8 +1055,13 @@ export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: bo
  *  and the private snapshot so the two never drift. */
 function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState | undefined, locale?: Locale, idleLabel?: boolean | StreamCardLabel): string {
   const waiting = waitingCardLabel(status, idleLabel);
-  if (waiting && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
-    && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
+  // cli_start keeps the canonical starting header (「启动中…」/「Starting…」):
+  // restored/not-yet-initialized cards and the #4067 restored-card contract
+  // rely on that exact status label. The wait reason/elapsed/hint still render
+  // in the botmux_stream_waiting body line below.
+  if (waiting && waiting.reason !== 'cli_start'
+    && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
+      && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
     return t(`card.wait.${waiting.reason}`, undefined, locale);
   }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);

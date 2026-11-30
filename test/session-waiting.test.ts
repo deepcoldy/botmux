@@ -128,7 +128,15 @@ describe('observed session waiting', () => {
       const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'codex', 'hidden',
         undefined, undefined, false, false, locale, undefined, undefined, false,
         undefined, undefined, undefined, { waiting }));
-      expect(card.header.title.content).toContain(t(`card.wait.${reason}`, undefined, locale));
+      if (reason === 'cli_start') {
+        // Restored/not-initialized cards keep the canonical starting header
+        // (restored-card-toggle-status contract, #4067); the wait detail is the
+        // body line asserted below.
+        expect(card.header.title.content).toContain(t('card.status.starting', undefined, locale));
+        expect(card.header.title.content).not.toContain(t(`card.wait.cli_start`, undefined, locale));
+      } else {
+        expect(card.header.title.content).toContain(t(`card.wait.${reason}`, undefined, locale));
+      }
       const line = card.elements.find((e: { element_id?: string }) => e.element_id === 'botmux_stream_waiting');
       expect(line.content).toContain(t('card.wait.elapsed', { seconds: 4 }, locale));
       expect(line.content).toContain(t(`card.wait.hint.${reason}`, undefined, locale));
