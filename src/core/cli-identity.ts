@@ -2902,17 +2902,24 @@ export function prepareTriggerUserCliEnv(
     if (webhookGitHost) {
       atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
     }
-    // #4040 mixed-mode push authorization client (strict broker mode). The
-    // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
-    const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
-      '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
-      realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
-    atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
-      realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
-      webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
-        helperPath, resolver: gitWebhookResolver } : undefined,
-      strictBroker, pushClient,
-    ), { mode: 0o755 });
+    // Install the git wrapper only when a real git is visible on the initial
+    // PATH, or in webhook mode where run_git re-searches PATH at invocation
+    // time (so a git added by a later login shell is still found). In strict
+    // mode without an initial git (#4040 behavior), writing a real_git=''
+    // wrapper would intercept that later PATH git and fail with 126.
+    if (realGit || webhookGitHost) {
+      // #4040 mixed-mode push authorization client (strict broker mode). The
+      // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
+      const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
+        '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
+        realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+      atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
+        realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
+        webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
+          helperPath, resolver: gitWebhookResolver } : undefined,
+        strictBroker, pushClient,
+      ), { mode: 0o755 });
+    }
   }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
     [tool, ...(IDENTITY_WRAPPER_ALIASES[tool] ?? [])].map(name => [tool, name] as const))) {

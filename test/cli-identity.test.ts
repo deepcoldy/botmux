@@ -34,6 +34,7 @@ import {
   recallProvenIdentityContent,
   forgetProvenIdentityContent,
   sessionActiveTurnPath,
+  sessionIdentityBinDir,
   installIdentityWrapper,
   identityWrapperInstalled,
   renderGitAskpassScript,
@@ -1940,5 +1941,80 @@ describe('tool-owning process identity environment', () => {
     const env = { PATH: '/usr/bin:/bin' };
     prepareTriggerUserCliEnv(env, dir, SESSION, undefined, () => {});
     expect(env).toEqual({ PATH: '/usr/bin:/bin' });
+  });
+});
+
+// Merge regression for PR #4055 + #4040 (review P2): the git wrapper install
+// condition must not write a real_git='' wrapper in strict mode when no git is
+// visible on the initial PATH, or it would intercept a git added by a later
+// login-shell PATH and fail with 126. Webhook mode keeps the dynamic PATH search.
+describe('git wrapper install PATH boundary', () => {
+  it('strict mode without an initial git installs no empty-real_git wrapper, so a later PATH git is reachable', async () => {
+    // The strict broker entry resolves only under the Bun/TS runner context (same
+    // harness as test/bytedcli-strict-runtime.test.ts); the regression is in the
+    // wrapper install condition inside prepareTriggerUserCliEnv.
+    const { spawnSyncBunTsEvalWithRepoImports } = await import('./helpers/ts-runner.js');
+    const result = spawnSyncBunTsEvalWithRepoImports(`
+      import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join, delimiter } from 'node:path';
+      import { spawnSync } from 'node:child_process';
+      import { prepareTriggerUserCliEnv, sessionIdentityBinDir } from './src/core/cli-identity.ts';
+      const root = mkdtempSync(join(tmpdir(), 'git-late-path-strict-'));
+      try {
+        const emptyBin = join(root, 'empty-bin');
+        mkdirSync(emptyBin, { recursive: true });
+        const lateBin = join(root, 'late-bin');
+        mkdirSync(lateBin, { recursive: true });
+        writeFileSync(join(lateBin, 'git'), '#!/bin/sh\\necho late-real-git\\n', { mode: 0o755 });
+        const env = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+        const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor', gitHost: 'code.example.com' };
+        prepareTriggerUserCliEnv(env, root, 'sess-abc123', policy, () => {}, 'proven',
+          { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+        const wrapperDir = sessionIdentityBinDir(root, 'sess-abc123');
+        if (existsSync(join(wrapperDir, 'git'))) throw new Error('strict mode installed an empty-real_git git wrapper');
+        const probe = spawnSync('git', ['--version'], {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: wrapperDir + delimiter + lateBin },
+        });
+        if (probe.status !== 0 || probe.stdout.trim() !== 'late-real-git') {
+          throw new Error('late PATH git unreachable: status=' + probe.status + ' stdout=' + probe.stdout + ' stderr=' + probe.stderr);
+        }
+        process.stdout.write('strict-late-path-ok');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    `, { cwd: process.cwd(), encoding: 'utf8', timeout: 30_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(result.stdout).toBe('strict-late-path-ok');
+  });
+
+  it('webhook mode still installs the dynamic-PATH git wrapper when no git is on the initial PATH', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-late-path-webhook-'));
+    try {
+      const emptyBin = join(root, 'empty-bin');
+      mkdirSync(emptyBin, { recursive: true });
+      const lateBin = join(root, 'late-bin');
+      mkdirSync(lateBin, { recursive: true });
+      writeFileSync(join(lateBin, 'git'), '#!/bin/sh\necho webhook-late-git\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = { PATH: emptyBin, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+      const policy: any = {
+        enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+        bytecloudExecution: 'trigger-user', gitHost: 'code.example.com',
+      };
+      prepareTriggerUserCliEnv(env, root, SESSION, policy, () => {}, 'proven',
+        { appId: 'app', ipcPort: 1 }, { loopbackShared: true });
+      const wrapperDir = sessionIdentityBinDir(root, SESSION);
+      expect(existsSync(join(wrapperDir, 'git'))).toBe(true);
+      expect(existsSync(join(wrapperDir, 'botmux-webhook-git-credential'))).toBe(true);
+      const probe = spawnSync(join(wrapperDir, 'git'), ['--version'], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${lateBin}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(probe.status, String(probe.stderr)).toBe(0);
+      expect(probe.stdout.trim()).toContain('webhook-late-git');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
