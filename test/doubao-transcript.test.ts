@@ -45,6 +45,23 @@ describe('Doubao export recovery authority', () => {
     await expect(exportDoubaoSession(fake, SID, { cwd: root })).resolves.toEqual(expected);
   });
 
+  it('reads a snapshot larger than one pipe buffer without truncation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-large-'));
+    const { trajectory } = makeSession(root);
+    const ctlDir = join(root, 'ctl');
+    const fake = writeFakeDoubaoTui(root, { systemDir: dirname(trajectory), ctlDir, inputLog: join(root, 'inputs.jsonl') });
+    // A multi-turn snapshot can exceed the 128KiB Linux pipe capacity. Capturing
+    // stdout through a pipe raced a fast-exiting CLI and could deliver only the
+    // first pipe buffer, so a valid snapshot parsed as truncated; file capture
+    // must preserve the whole response regardless of child exit timing.
+    const expected = [
+      { query: 'first task', response: 'FIRST' },
+      { query: 'x'.repeat(200_000), response: 'LARGE_INPUT_ANSWER' },
+    ];
+    writeFileSync(join(ctlDir, 'export.json'), JSON.stringify(expected));
+    await expect(exportDoubaoSession(fake, SID, { cwd: root })).resolves.toEqual(expected);
+  });
+
   it.each(['export-hang', 'export-held-pipes'])('bounds export settlement despite %s', async mode => {
     const root = mkdtempSync(join(tmpdir(), 'doubao-export-bounded-'));
     const { trajectory } = makeSession(root);

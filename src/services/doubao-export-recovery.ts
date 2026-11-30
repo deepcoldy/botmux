@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -31,9 +31,12 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
   return new Promise((resolve, reject) => {
     let directory: string | undefined;
     let inputFd: number | undefined;
+    let outputFd: number | undefined;
+    let outputPath: string | undefined;
     let child: ReturnType<typeof spawn> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
+    let stderrBytes = 0;
     const cleanup = () => {
       if (directory) { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
     };
@@ -41,7 +44,7 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      child?.stdout?.destroy(); child?.stderr?.destroy();
+      child?.stderr?.destroy();
       cleanup();
       if (error) reject(error); else resolve(value);
     };
@@ -62,30 +65,42 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
       // even for --export. An empty regular file supplies no task input.
       directory = mkdtempSync(join(tmpdir(), 'botmux-doubao-export-'));
       inputFd = openSync(join(directory, 'stdin'), 'wx+', 0o600);
+      // Capture stdout in a regular file rather than a pipe: on some Node
+      // releases a child that writes a large (>128KiB) JSON snapshot and exits
+      // immediately can leave the pipe reader with only the first pipe buffer,
+      // so a valid multi-turn export would parse as truncated. File output is
+      // complete when the process exits and is bounded by the same 4MiB cap.
+      outputPath = join(directory, 'export.json');
+      outputFd = openSync(outputPath, 'wx', 0o600);
       child = spawn(bin, ['--export', sessionId], {
         ...options, detached: process.platform !== 'win32',
-        stdio: [inputFd, 'pipe', 'pipe'], windowsHide: true
+        stdio: [inputFd, outputFd, 'pipe'], windowsHide: true
       });
       closeSync(inputFd); inputFd = undefined;
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      child.stdout?.on('data', (chunk: Buffer) => {
+      closeSync(outputFd); outputFd = undefined;
+      child.stderr?.on('data', (chunk: Buffer) => {
         if (settled) return;
-        bytes += chunk.length;
-        if (bytes > 4 * 1024 * 1024) abort();
-        else chunks.push(chunk);
+        stderrBytes += chunk.length;
+        if (stderrBytes > 4 * 1024 * 1024) abort();
       });
-      child.stderr?.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 4 * 1024 * 1024) abort(); });
       child.once('error', abort);
       child.once('close', (code, signal) => {
         if (settled) return;
         if (code !== 0 || signal || child?.killed) { finish(new Error('doubao_export_unavailable')); return; }
-        try { finish(undefined, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        let raw: Buffer;
+        try {
+          if (stderrBytes > 4 * 1024 * 1024 || statSync(outputPath!).size > 4 * 1024 * 1024) {
+            finish(new Error('doubao_export_unavailable')); return;
+          }
+          raw = readFileSync(outputPath!);
+        } catch { finish(new Error('doubao_export_unavailable')); return; }
+        try { finish(undefined, JSON.parse(raw.toString('utf8'))); }
         catch { finish(new Error('doubao_export_invalid')); }
       });
       timer = setTimeout(abort, 8_000);
     } catch {
       if (inputFd !== undefined) { try { closeSync(inputFd); } catch { } }
+      if (outputFd !== undefined) { try { closeSync(outputFd); } catch { } }
       abort();
     }
   });
