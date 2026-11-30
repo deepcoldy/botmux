@@ -2662,6 +2662,27 @@ describe('session_ready across a worker-local rebind', () => {
     expect(h.readyCalls).toEqual([]);
   });
 
+  it.each([false, true])('retires a confirmed suspended runtime even if another control starts (cancel: %s)', async cancel => {
+    const s = fixture(); const host = nativeSessionHandler(s, 'claude-code');
+    const execution = s.controller.admitInput('suspended-turn');
+    s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+    s.store.apply(s.ref, { type: 'execution_phase', execution, runtime: s.runtime, phase: 'accepted' });
+    const suspend = s.controller.beginControl('suspend').operation;
+    s.controller.controlStarted(suspend.operationId); s.controller.controlResult(suspend.operationId, 'confirmed');
+    if (cancel) {
+      const operation = s.controller.beginControl('cancel', undefined, execution).operation;
+      s.controller.controlStarted(operation.operationId);
+    }
+    await host.handle({ type: 'runtime_binding', bindingId: 'binding-old',
+      identity: { backend: 'tmux', physicalId: '111:start1', nativeSessionId: 'native1', proof: 'process_start' },
+      sessionContract: { ...s.context(1), bindingId: 'binding-old' } });
+    expect(host.env.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'runtime_contract_assigned', bindingId: 'binding-old', runtime: s.runtime, mayExecute: false,
+    }));
+    expect(host.env.worker.send.mock.calls.some(([message]: any[]) => message.type === 'runtime_contract_physical_assigned')).toBe(false);
+    expect(s.store.read(s.ref)?.lifecycle).toBe('suspended');
+  });
+
   it('does not carry held readiness through confirmed suspend and cold resume', async () => {
     vi.useFakeTimers();
     const s = fixture(); const h = readyHarness(new WorkerSessionEventScope(s.ref, s.worker), s.runtime);

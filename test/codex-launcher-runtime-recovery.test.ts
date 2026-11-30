@@ -5,13 +5,18 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SessionController } from '../src/core/session-controller.js';
 import { survivingConfiguredCodexLeaf } from '../src/core/codex-launcher-runtime-recovery.js';
-import { captureConfiguredCodexExecutable } from '../src/core/session-discovery.js';
+import { captureConfiguredCodexExecutable, findLaunchedCliPid } from '../src/core/session-discovery.js';
+import { readCodexLiveSessionId } from '../src/services/codex-transcript.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { standaloneSleep } from './helpers/standalone-sleep.js';
+
+const sleepBin = standaloneSleep();
+if (process.platform === 'linux' && !sleepBin.path) console.warn(`[codex-launcher-recovery] SKIP: ${sleepBin.reason}`);
 
 const children: ChildProcess[] = [];
 const roots: string[] = [];
@@ -23,7 +28,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it.skipIf(process.platform !== 'linux').each([
+it.skipIf(process.platform !== 'linux' || !sleepBin.path).each([
   { shape: 'direct shebang exec', direct: true, bare: false, flags: false, deleted: false },
   { shape: 'explicit node argv', direct: false, bare: false, flags: false, deleted: false },
   { shape: 'direct bare command', direct: true, bare: true, flags: false, deleted: false },
@@ -37,7 +42,7 @@ it.skipIf(process.platform !== 'linux').each([
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
   const rollout = join(sessions, `rollout-2026-11-30T00-00-00-${sid}.jsonl`);
   writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: sid, source: 'cli', thread_source: 'user' } }) + '\n');
-  const native = join(root, 'codex'); copyFileSync('/bin/sleep', native);
+  const native = join(root, 'codex'); copyFileSync(sleepBin.path!, native);
   const pidFile = join(root, 'leaf.json');
   const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
   let node = resolveNodeExecutable()!;
@@ -67,6 +72,9 @@ child.on('exit', () => process.exit());
   }
   const leafPid = JSON.parse(readFileSync(pidFile, 'utf8')).pid as number;
   await new Promise(resolve => setTimeout(resolve, 30));
+  expect(readProcessStartIdentity(leafPid), 'native fixture must remain alive').toBeDefined();
+  expect(findLaunchedCliPid(launcher.pid!, 'codex'), 'native fixture must be discoverable').toBe(leafPid);
+  expect(readCodexLiveSessionId(leafPid), 'native fixture must hold the rollout fd').toBe(sid);
   const workerProcess = spawn('/bin/sleep', ['120'], { stdio: 'ignore' }); children.push(workerProcess);
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`,
     proof: 'process_start' as const, nativeSessionId: sid, configuredExecutable };

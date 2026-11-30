@@ -33242,12 +33242,20 @@ function setupWorkerHandlers(
           if (!liveRuntime || !sameWorker(liveRuntime.worker, contractWorker)) return;
           const isCurrent = sameRuntime(state.activeRuntime, liveRuntime.ref);
           const controlBlocked = !!state.activeOperationId && state.activeOperationId !== msg.operationId;
-          if (isCurrent && (controlBlocked || ['suspending', 'suspended'].includes(state.lifecycle))) {
+          const closeOperation = sessionController.operation(msg.operationId);
+          const closeControl = state.lifecycle === 'closing' && !!msg.operationId && state.activeOperationId === msg.operationId
+            && liveRuntime.identity?.backend === 'remote-runner'
+            && ds.initConfig?.backendType === 'remote-runner' && !ds.initConfig.prompt && !ds.initConfig.turnId
+            && !!normalizeRemoteRunnerBackendState(ds.initConfig.remoteBackendState)
+            && ds.initConfig.sessionCommand?.operationId === msg.operationId
+            && closeOperation?.kind === 'close' && ['applying', 'uncertain'].includes(closeOperation.phase);
+          if (isCurrent && (closeControl || (state.lifecycle !== 'suspended'
+            && (controlBlocked || state.lifecycle === 'suspending')))) {
             // Bind the physical observer so it can receive control commands,
             // but leave execution grants undecided until the control settles.
-            if (state.lifecycle !== 'suspended') worker.send({ type: 'runtime_contract_physical_assigned',
+            worker.send({ type: 'runtime_contract_physical_assigned',
               bindingId: msg.bindingId, runtime: liveRuntime.ref });
-            sessionController.deferRuntimeAssignment(msg.bindingId, () => {
+            if (!closeControl) sessionController.deferRuntimeAssignment(msg.bindingId, () => {
               void handleWorkerMessage(msg).catch(error => logger.warn(`[${t}] Deferred runtime assignment failed: ${String(error)}`));
             });
             return;

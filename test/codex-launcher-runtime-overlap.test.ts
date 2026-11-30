@@ -12,10 +12,16 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { sameRuntime, sameWorker } from '../src/services/session-contract.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { findLaunchedCliPid } from '../src/core/session-discovery.js';
+import { readCodexLiveSessionId } from '../src/services/codex-transcript.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { standaloneSleep } from './helpers/standalone-sleep.js';
+
+const sleepBin = standaloneSleep();
+if (process.platform === 'linux' && !sleepBin.path) console.warn(`[codex-launcher-overlap] SKIP: ${sleepBin.reason}`);
 
 const children: ChildProcess[] = [];
 const roots: string[] = [];
@@ -32,7 +38,7 @@ async function fixture(restored = true) {
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
   const rollout = join(sessions, `rollout-2026-11-30T00-00-00-${sid}.jsonl`);
   writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: sid, source: 'cli', thread_source: 'user' } }) + '\n');
-  const native = join(root, 'codex'); copyFileSync('/bin/sleep', native);
+  const native = join(root, 'codex'); copyFileSync(sleepBin.path!, native);
   const pidFile = join(root, 'leaf.json');
   const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
   symlinkSync(script, executable);
@@ -49,6 +55,9 @@ child.on('exit', () => process.exit());`);
   }
   expect(leafPid).toBeDefined();
   await new Promise(resolve => setTimeout(resolve, 30));
+  expect(readProcessStartIdentity(leafPid!), 'native fixture must remain alive').toBeDefined();
+  expect(findLaunchedCliPid(launcher.pid!, 'codex'), 'native fixture must be discoverable').toBe(leafPid);
+  expect(readCodexLiveSessionId(leafPid!), 'native fixture must hold the rollout fd').toBe(sid);
   const workerProcess = spawn('/bin/sleep', ['120'], { stdio: 'ignore' }); children.push(workerProcess);
   const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const, executable, update: { provider: 'none' as const } };
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`, proof: 'process_start' as const, nativeSessionId: sid };
@@ -71,7 +80,7 @@ child.on('exit', () => process.exit());`);
   return { root, ref, store, ds, controller, oldWorker, source, worker, current, execution, leafIdentity };
 }
 
-it.skipIf(process.platform !== 'linux').each(['cancel', 'suspend'] as const)('does not bridge authority during %s, and safely retries after rejection', async kind => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['cancel', 'suspend'] as const)('does not bridge authority during %s, and safely retries after rejection', async kind => {
 
   const s = await fixture(); vi.useFakeTimers();
   const operation = s.controller.beginControl(kind, undefined, kind === 'cancel' ? s.execution : undefined).operation;
@@ -88,7 +97,7 @@ it.skipIf(process.platform !== 'linux').each(['cancel', 'suspend'] as const)('do
   expect(s.store.execution(s.ref, s.execution.executionId)?.runtime).toEqual(s.source);
 });
 
-it.skipIf(process.platform !== 'linux')('rejects changed runtime configuration rather than grafting the old turn onto it', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects changed runtime configuration rather than grafting the old turn onto it', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const changed = join(s.root, 'changed'); mkdirSync(changed);
@@ -100,7 +109,7 @@ it.skipIf(process.platform !== 'linux')('rejects changed runtime configuration r
   expect(s.store.authorizeExecutionObserver(s.ref, s.worker, s.execution)).toBe(false);
 });
 
-it.skipIf(process.platform !== 'linux')('rolls back a recovery link and its checkpoint on a half-write, then recovers after reopening', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rolls back a recovery link and its checkpoint on a half-write, then recovers after reopening', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const revision = s.store.read(s.ref)!.revision;
@@ -124,7 +133,7 @@ it.skipIf(process.platform !== 'linux')('rolls back a recovery link and its chec
   expect(scope.canSubmit(s.execution.turnId)).toBe(false);
 });
 
-it.skipIf(process.platform !== 'linux')('retries a failed host checkpoint without releasing an early observer decision or replaying input', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('retries a failed host checkpoint without releasing an early observer decision or replaying input', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const send = vi.fn(); s.ds.worker.send = send;
@@ -146,7 +155,7 @@ it.skipIf(process.platform !== 'linux')('retries a failed host checkpoint withou
   expect(s.store.execution(s.ref, s.execution.executionId)).toMatchObject({ phase: 'reconciling', runtime: s.source });
 });
 
-it.skipIf(process.platform !== 'linux')('retains the recovery grant across a second worker replacement without reusing the original producer', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('retains the recovery grant across a second worker replacement without reusing the original producer', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   s.controller.recoverConfiguredCodexLauncher(s.worker);
@@ -186,7 +195,7 @@ it.each(['retired', 'superseded'] as const)('a delayed grant cannot republish a 
   expect(publish).not.toHaveBeenCalled();
 });
 
-it.skipIf(process.platform !== 'linux').each(['restored', 'in-process'] as const)('interrupts the exact $0 turn through current-runtime IPC and accepts its current-scope receipt', async mode => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['restored', 'in-process'] as const)('interrupts the exact $0 turn through current-runtime IPC and accepts its current-scope receipt', async mode => {
 
   const s = await fixture(mode === 'restored'); vi.useFakeTimers();
   if (mode === 'restored') {
@@ -240,7 +249,7 @@ it.skipIf(process.platform !== 'linux').each(['restored', 'in-process'] as const
   expect(s.store.execution(s.ref, s.execution.executionId)).toMatchObject({ phase: mode === 'restored' ? 'reconciling' : 'accepted', runtime: s.source });
 });
 
-it.skipIf(process.platform !== 'linux')('rejects an old-runtime or different-execution interrupt receipt without confirming cancellation', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects an old-runtime or different-execution interrupt receipt without confirming cancellation', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   s.controller.recoverConfiguredCodexLauncher(s.worker);
@@ -265,7 +274,7 @@ it.skipIf(process.platform !== 'linux')('rejects an old-runtime or different-exe
   expect(s.store.read(s.ref)?.activeOperationId).toBe(operation.operationId);
 });
 
-it.skipIf(process.platform !== 'linux')('periodic transcript drains hold successors during a delayed recovery grant and emit each turn once', async () => {
+it.skipIf(process.platform !== 'linux' || !sleepBin.path)('periodic transcript drains hold successors during a delayed recovery grant and emit each turn once', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const next = s.controller.admitInput('om_successor'); s.store.bindQueuedExecution(s.ref, next, s.current.ref);

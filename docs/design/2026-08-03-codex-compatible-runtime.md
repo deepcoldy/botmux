@@ -283,11 +283,15 @@ Linux 恢复通过 `/proc/<pid>/exe` 确认 Node/nodejs 解释器，不依赖可
 `codex` 身份与进程打开的 rollout 会话 ID 均需通过复核。
 
 验证成功只补持久 runtime continuation 与观察权限，不重放旧 execution 输入。
-取消或暂停尚未结算时，宿主 assignment 标记 `physicalOnly: true`；worker 只确认
+取消或暂停尚未结算时，宿主发送 `runtime_contract_physical_assigned`；worker 只确认
 物理 binding，保留提交限制、ready 和未送达 raw input。同一物理 CLI 的语义重绑定
 不得解除限制；完整 assignment 到达后才重放 ready 并重驱既有输入队列。控制等待期间
 同物理 ready 不受原 5 秒 assignment 超时丢弃；不同物理替换或 worker cleanup
 清除这些信号。控制 IPC 仍可通行，Codex App engine proof 不继承此回调重定向。
+
+已确认的暂停不再等待完整授权：迟到的身份报告收到退役决定，worker 退出并交接未送达
+输入。远端显式关闭唤醒的空输入控制 worker，在持久 provider 状态和同一个活动 close
+operation 均匹配时保留物理 binding，以完成取消与关闭回执；不授予输入权限。
 
 ### 10.6 Setup 与 Dashboard
 
