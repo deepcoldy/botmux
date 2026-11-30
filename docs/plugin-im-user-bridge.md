@@ -150,7 +150,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 字段说明：
 - `scope`: `"thread"`（回复进 `rootMessageId` 所在话题）或 `"chat"`（直接发送到 `chatId` 群/私聊）；
 - `rootMessageId` / `rootMessageAnchor`: 仅在 `scope === "thread"` 时提供；`rootMessageAnchor` 为宿主尽力补齐的定位锚点（获取失败或总预算紧张时可能省略，插件应仅将其作为辅助定位信息，权威锚点始终是 `rootMessageId`）；
-- `replyToMessageId` / `replyToAnchor`: 可选；若存在 `replyToMessageId`，宿主在调用插件前已通过 `message.get` 做 fail-closed 校验，确保该消息归属当前会话的 `chatId`（且 `scope === "thread"` 时归属当前 `rootMessageId` 话题）；
+- `replyToMessageId` / `replyToAnchor`: 可选；若存在 `replyToMessageId`，宿主在调用插件前已通过 `message.get` 做 fail-closed 校验，确保该消息归属当前会话的 `chatId`（且 `scope === "thread"` 时，除目标即 `rootMessageId` 本身外，严格校验目标 `item.thread_id` 与会话根消息解析出的 `omt_` 话题 ID 一致，拒绝仅带 `root_id` 的普通引用气泡与跨话题消息）；
 - `mentionBot`: 当 `enabled === true` 时，插件应优先按 `botOpenId`（或兼容 `botName`/`appId`）在消息中原生 `@` 目标 Bot；
 - `clientRequestId`: 可选请求幂等键（详见第 5 节）。
 

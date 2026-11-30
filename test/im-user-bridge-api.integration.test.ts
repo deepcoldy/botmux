@@ -288,6 +288,16 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
               message_id: 'om_reply_target',
               chat_id: 'oc_authoritative_chat',
               root_id: 'om_authoritative_root',
+              thread_id: 'omt_authoritative_root',
+            }],
+          };
+        }
+        if (messageId === 'om_authoritative_root') {
+          return {
+            items: [{
+              message_id: 'om_authoritative_root',
+              chat_id: 'oc_authoritative_chat',
+              thread_id: 'omt_authoritative_root',
             }],
           };
         }
@@ -672,7 +682,7 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     }
   });
 
-  it('enforces fail-closed session binding on replyToMessageId (rejects cross-chat, cross-thread, missing/timeout; allows same-session)', async () => {
+  it('enforces authoritative omt_ thread_id session binding on replyToMessageId (rejects quote-only, cross-thread, null root thread_id, cross-chat; allows thread-only & root)', async () => {
     const bridgeToken = 'reply_bind_bridge_token_0123456789abcdefghij';
     const sentPayloads: any[] = [];
     const bridgeServer = createServer(async (req, res) => {
@@ -716,14 +726,21 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     });
 
     const messageTable: Record<string, any> = {
-      om_same_thread: { message_id: 'om_same_thread', chat_id: 'oc_chat_1', root_id: 'om_root_1' },
-      om_root_1: { message_id: 'om_root_1', chat_id: 'oc_chat_1', thread_id: 'omt_1' },
-      om_other_chat: { message_id: 'om_other_chat', chat_id: 'oc_foreign_chat', root_id: 'om_root_1' },
-      om_other_thread: { message_id: 'om_other_thread', chat_id: 'oc_chat_1', root_id: 'om_root_other' },
+      // Thread-only reply (e.g. after root withdrawal): carries omt_1 without root_id -> MUST ALLOW.
+      om_thread_only: { message_id: 'om_thread_only', chat_id: 'oc_chat_1', thread_id: 'omt_1' },
+      // Quote-only bubble in regular chat: carries root_id matching om_root_1, NO thread_id -> MUST REJECT.
+      om_quote_only: { message_id: 'om_quote_only', chat_id: 'oc_chat_1', root_id: 'om_root_1' },
+      // Cross-thread reply: carries a different omt_ thread_id (even if root_id were set) -> MUST REJECT.
+      om_cross_thread: { message_id: 'om_cross_thread', chat_id: 'oc_chat_1', root_id: 'om_root_1', thread_id: 'omt_other' },
+      // Root message itself (may not have thread_id yet on brand-new topic) -> MUST ALLOW.
+      om_root_1: { message_id: 'om_root_1', chat_id: 'oc_chat_1' },
+      om_other_chat: { message_id: 'om_other_chat', chat_id: 'oc_foreign_chat', thread_id: 'omt_1' },
       om_top_level_outside_thread: { message_id: 'om_top_level_outside_thread', chat_id: 'oc_chat_1' },
-      om_deleted: { message_id: 'om_deleted', chat_id: 'oc_chat_1', root_id: 'om_root_1', deleted: true },
+      om_deleted: { message_id: 'om_deleted', chat_id: 'oc_chat_1', thread_id: 'omt_1', deleted: true },
       om_same_chat_2: { message_id: 'om_same_chat_2', chat_id: 'oc_chat_2' },
     };
+
+    let resolvedRootThreadId: string | null = 'omt_1';
 
     const ipcServer = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -741,6 +758,9 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
             const item = messageTable[messageId];
             return { items: item ? [item] : [] };
           },
+          fetchMessageThreadId: async (_appId, rootId) => (
+            rootId === 'om_root_1' ? resolvedRootThreadId : null
+          ),
         });
         return;
       }
@@ -752,8 +772,9 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
 
     // Rejected cases (fail closed with 400 reply_target_not_in_session, zero plugin sends).
     for (const badId of [
+      'om_quote_only',
+      'om_cross_thread',
       'om_other_chat',
-      'om_other_thread',
       'om_top_level_outside_thread',
       'om_deleted',
       'om_nonexistent',
@@ -770,13 +791,25 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     }
     expect(sentPayloads).toHaveLength(0);
 
-    // Allowed: reply inside same thread.
-    const okThreadReply = await httpJson(ipcPort, {
+    // Fail-closed when session root's omt_ thread_id resolves to null.
+    resolvedRootThreadId = null;
+    const nullRootThread = await httpJson(ipcPort, {
       method: 'POST',
       path: '/api/sessions/sess-thread-bind/send-as-user',
-      body: { text: 'same thread', replyToMessageId: 'om_same_thread', bridgePluginId: 'bridge-a' },
+      body: { text: 'root thread unresolved', replyToMessageId: 'om_thread_only', bridgePluginId: 'bridge-a' },
     });
-    expect(okThreadReply.status).toBe(200);
+    expect(nullRootThread.status).toBe(400);
+    expect(nullRootThread.json.code).toBe('reply_target_not_in_session');
+    expect(sentPayloads).toHaveLength(0);
+
+    // Allowed: thread-only reply (no root_id, matching omt_1 thread_id).
+    resolvedRootThreadId = 'omt_1';
+    const okThreadOnly = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-thread-bind/send-as-user',
+      body: { text: 'thread only reply', replyToMessageId: 'om_thread_only', bridgePluginId: 'bridge-a' },
+    });
+    expect(okThreadOnly.status).toBe(200);
 
     // Allowed: replying directly to the thread's own root message.
     const okThreadRoot = await httpJson(ipcPort, {
@@ -797,11 +830,76 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     const badChatReply = await httpJson(ipcPort, {
       method: 'POST',
       path: '/api/sessions/sess-chat-bind/send-as-user',
-      body: { text: 'other chat', replyToMessageId: 'om_same_thread', bridgePluginId: 'bridge-a' },
+      body: { text: 'other chat', replyToMessageId: 'om_thread_only', bridgePluginId: 'bridge-a' },
     });
     expect(badChatReply.status).toBe(400);
     expect(badChatReply.json.code).toBe('reply_target_not_in_session');
     expect(sentPayloads).toHaveLength(3);
+  });
+
+  it('aborts proxyToDaemon immediately when the browser disconnects mid-send at the Dashboard edge', async () => {
+    const csrfTokens = new ControlCsrfTokens();
+    const validCsrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+
+    let proxySignal: AbortSignal | undefined;
+    let proxyStarted!: () => void;
+    const proxyStartedPromise = new Promise<void>(resolve => { proxyStarted = resolve; });
+    let proxyAborted!: () => void;
+    const proxyAbortedPromise = new Promise<void>(resolve => { proxyAborted = resolve; });
+
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: () => 'cli_demo_app',
+        proxyToDaemon: (_appId, _path, init) => {
+          proxySignal = init.signal ?? undefined;
+          proxyStarted();
+          return new Promise<Response>((_resolve, reject) => {
+            if (proxySignal?.aborted) {
+              proxyAborted();
+              reject(new DOMException('aborted', 'AbortError'));
+              return;
+            }
+            proxySignal?.addEventListener('abort', () => {
+              proxyAborted();
+              reject(new DOMException('aborted', 'AbortError'));
+            }, { once: true });
+          });
+        },
+      });
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+
+    const payload = JSON.stringify({ text: 'abort me on disconnect', bridgePluginId: 'bridge-a' });
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port: dashPort,
+      method: 'POST',
+      path: '/api/sessions/sess-disconnect/send-as-user',
+      headers: {
+        host: `127.0.0.1:${dashPort}`,
+        origin: `http://127.0.0.1:${dashPort}`,
+        'sec-fetch-site': 'same-origin',
+        [CONTROL_CSRF_HEADER]: validCsrf,
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(payload)),
+      },
+      agent: false,
+    });
+    req.on('error', () => { /* expected ECONNRESET on client destroy */ });
+    req.end(payload);
+
+    await proxyStartedPromise;
+    expect(proxySignal).toBeDefined();
+    expect(proxySignal?.aborted).toBe(false);
+
+    // Simulate browser tab close / abort mid-flight.
+    req.destroy();
+    await proxyAbortedPromise;
+    expect(proxySignal?.aborted).toBe(true);
   });
 
   it('enforces end-to-end send deadline: skips anchor when tight, stops before send on expiry, and refuses late send responses', async () => {

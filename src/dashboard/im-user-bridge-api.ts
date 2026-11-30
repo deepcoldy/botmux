@@ -29,6 +29,7 @@ import {
   getCachedChatModeStrict,
   getChatModeStrict,
   getMessageDetail,
+  getMessageThreadId,
   getUserProfile,
 } from '../im/lark/client.js';
 import { parseApiMessage } from '../im/lark/message-parser.js';
@@ -116,6 +117,11 @@ export interface ImUserBridgeApiDeps {
     messageId: string,
     options?: { userCardContent?: boolean; timeoutMs?: number; signal?: AbortSignal },
   ) => Promise<any>;
+  fetchMessageThreadId?: (
+    larkAppId: string,
+    messageId: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ) => Promise<string | null>;
   fetchRootMessageAnchor?: (
     larkAppId: string,
     rootMessageId: string,
@@ -480,6 +486,18 @@ function createSubDeadlineController(
   };
 }
 
+function extractThreadIdFromDetail(detail: any): string | null {
+  const candidates = [
+    detail?.items?.[0]?.thread_id,
+    detail?.thread_id,
+    detail?.message?.thread_id,
+  ];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
 async function verifyReplyTargetInSession(params: {
   appId: string;
   replyToMessageId: string;
@@ -488,7 +506,9 @@ async function verifyReplyTargetInSession(params: {
   rootMessageId?: string;
   timeoutMs: number;
   parentSignal: AbortSignal;
+  now: () => number;
   fetchMessageDetail: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
+  fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']>;
 }): Promise<{ ok: true } | { ok: false; kind: 'not_in_session' | 'deadline' }> {
   if (params.parentSignal.aborted || params.timeoutMs <= 0) {
     return { ok: false, kind: 'deadline' };
@@ -497,6 +517,8 @@ async function verifyReplyTargetInSession(params: {
     return { ok: false, kind: 'not_in_session' };
   }
 
+  const verifyDeadlineAt = params.now() + params.timeoutMs;
+  const remainingVerifyMs = () => Math.max(0, verifyDeadlineAt - params.now());
   const { controller, cleanup } = createSubDeadlineController(params.timeoutMs, params.parentSignal);
   try {
     const detail = await raceWithSignal(
@@ -526,12 +548,42 @@ async function verifyReplyTargetInSession(params: {
       return { ok: false, kind: 'not_in_session' };
     }
     if (params.scope === 'thread') {
-      const rootId = typeof item.root_id === 'string' && item.root_id ? item.root_id : undefined;
-      const threadId = typeof item.thread_id === 'string' && item.thread_id ? item.thread_id : undefined;
-      const isRootMessageItself = params.replyToMessageId === params.rootMessageId
-        && (!rootId || rootId === params.rootMessageId);
-      const belongsToThread = isRootMessageItself || (rootId || threadId) === params.rootMessageId;
-      if (!belongsToThread) {
+      if (!params.rootMessageId) {
+        return { ok: false, kind: 'not_in_session' };
+      }
+      const rootId = typeof item.root_id === 'string' && item.root_id.trim() ? item.root_id.trim() : undefined;
+      if (params.replyToMessageId === params.rootMessageId) {
+        // Replying directly to the session's root message itself is valid (a brand-new
+        // topic root may not have an `omt_` thread_id yet until the first reply lands).
+        if (rootId && rootId !== params.rootMessageId) {
+          return { ok: false, kind: 'not_in_session' };
+        }
+        return { ok: true };
+      }
+
+      // Authoritative Lark thread membership signal is `thread_id` (`omt_...`).
+      // A quote bubble in a regular chat carries `root_id` without `thread_id`,
+      // while a reply after root withdrawal carries `thread_id` without `root_id`.
+      const targetThreadId = typeof item.thread_id === 'string' && item.thread_id.trim()
+        ? item.thread_id.trim()
+        : null;
+      if (!targetThreadId || !targetThreadId.startsWith('omt_')) {
+        return { ok: false, kind: 'not_in_session' };
+      }
+
+      const rootResolveBudgetMs = remainingVerifyMs();
+      if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+      if (rootResolveBudgetMs <= 0) return { ok: false, kind: 'not_in_session' };
+
+      const rootThreadId = await raceWithSignal(
+        params.fetchMessageThreadId(params.appId, params.rootMessageId, {
+          timeoutMs: rootResolveBudgetMs,
+          signal: controller.signal,
+        }),
+        controller.signal,
+      );
+      if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+      if (!rootThreadId || !rootThreadId.startsWith('omt_') || targetThreadId !== rootThreadId) {
         return { ok: false, kind: 'not_in_session' };
       }
     }
@@ -912,6 +964,22 @@ export async function handleSendAsUserRequest(
     const rootMessageId = target.rootMessageId;
     const textLength = Array.from(parsedInput.value.text).length;
     const fetchMessageDetail = deps.fetchMessageDetail ?? getMessageDetail;
+    const fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']> =
+      deps.fetchMessageThreadId
+      ?? (deps.fetchMessageDetail
+        ? async (a, id, opts) => {
+            try {
+              const detail = await deps.fetchMessageDetail!(a, id, {
+                userCardContent: false,
+                ...opts,
+              });
+              return extractThreadIdFromDetail(detail);
+            } catch (err) {
+              if (opts?.signal?.aborted) throw err;
+              return null;
+            }
+          }
+        : getMessageThreadId);
 
     const failDeadline = (pluginId?: string) => {
       const durationMs = Math.max(0, now() - startedAt);
@@ -943,7 +1011,9 @@ export async function handleSendAsUserRequest(
         rootMessageId,
         timeoutMs: verifyBudgetMs,
         parentSignal: deadlineController.signal,
+        now,
         fetchMessageDetail,
+        fetchMessageThreadId,
       });
       if (!verified.ok) {
         if (verified.kind === 'deadline') {
@@ -1134,12 +1204,26 @@ export async function handleDashboardImUserBridgeHttp(
     if (sessionId) {
       const owner = deps.ownerOf(sessionId);
       if (owner) {
+        const statusProxyController = new AbortController();
+        const statusProxyTimer = setTimeout(() => {
+          statusProxyController.abort(new DOMException('daemon_status_timeout', 'TimeoutError'));
+        }, 8_000);
+        statusProxyTimer.unref?.();
+        const onStatusClientClose = () => {
+          if (!res.writableEnded) {
+            statusProxyController.abort(new DOMException('client_disconnected', 'AbortError'));
+          }
+        };
+        res.on('close', onStatusClientClose);
+        if (res.destroyed || res.writableEnded) onStatusClientClose();
         try {
           const upstream = await deps.proxyToDaemon(owner, `/api/im-user-bridge/status${url.search}`, {
             method: 'GET',
-            signal: AbortSignal.timeout(8_000),
+            signal: statusProxyController.signal,
           });
+          if (statusProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
           const text = await upstream.text();
+          if (statusProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
           res.writeHead(upstream.status, {
             'content-type': 'application/json; charset=utf-8',
             'cache-control': 'no-store',
@@ -1148,6 +1232,7 @@ export async function handleDashboardImUserBridgeHttp(
           res.end(text);
           return true;
         } catch (err: any) {
+          if (res.destroyed || res.writableEnded) return true;
           const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
           writeJson(res, timedOut ? 504 : 502, {
             ok: false,
@@ -1156,6 +1241,9 @@ export async function handleDashboardImUserBridgeHttp(
             message: '查询桥接状态失败',
           });
           return true;
+        } finally {
+          clearTimeout(statusProxyTimer);
+          res.off('close', onStatusClientClose);
         }
       }
     }
@@ -1246,14 +1334,29 @@ export async function handleDashboardImUserBridgeHttp(
       return true;
     }
 
+    const sendProxyController = new AbortController();
+    const sendProxyTimer = setTimeout(() => {
+      sendProxyController.abort(new DOMException('daemon_send_timeout', 'TimeoutError'));
+    }, 20_000);
+    sendProxyTimer.unref?.();
+    const onSendClientClose = () => {
+      if (!res.writableEnded) {
+        sendProxyController.abort(new DOMException('client_disconnected', 'AbortError'));
+      }
+    };
+    res.on('close', onSendClientClose);
+    if (res.destroyed || res.writableEnded) onSendClientClose();
+
     try {
       const upstream = await deps.proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/send-as-user`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(parsedInput.value),
-        signal: AbortSignal.timeout(20_000),
+        signal: sendProxyController.signal,
       });
+      if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
       const text = await upstream.text();
+      if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
       res.writeHead(upstream.status, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
@@ -1261,6 +1364,7 @@ export async function handleDashboardImUserBridgeHttp(
       });
       res.end(text);
     } catch (err: any) {
+      if (res.destroyed || res.writableEnded) return true;
       const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
       writeJson(res, timedOut ? 504 : 502, {
         ok: false,
@@ -1268,6 +1372,9 @@ export async function handleDashboardImUserBridgeHttp(
         error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
         message: timedOut ? '发送超时，请检查飞书或插件状态' : '无法连接到所属 Bot 进程',
       });
+    } finally {
+      clearTimeout(sendProxyTimer);
+      res.off('close', onSendClientClose);
     }
     return true;
   }

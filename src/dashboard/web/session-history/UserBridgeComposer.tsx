@@ -67,6 +67,7 @@ export interface UserBridgeComposerProps {
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];
 const OPTIMISTIC_RETENTION_MS = 30_000;
 const MAX_COMPOSER_TEXT_LENGTH = 8_000;
+const UNKNOWN_DELIVERY_ERROR_TEXT = '发送结果未知，消息可能已送达，请先刷新历史确认';
 
 export function appendOptimisticHistoryMessage(
   messages: readonly any[],
@@ -109,10 +110,16 @@ function targetScopeLabel(ctx: UserBridgeSessionContext | undefined): string {
 }
 
 function shouldShowMentionToggle(ctx: UserBridgeSessionContext | undefined): boolean {
-  if (!ctx || !ctx.botName) return false;
+  if (!ctx) return false;
   if (ctx.chatType === 'p2p' || ctx.chatMode === 'p2p') return false;
   if (ctx.chatMode === 'topic') return false;
   return ctx.scope === 'chat' || ctx.requireMention;
+}
+
+function isTimeoutOutcome(status: number, body: Record<string, any>): boolean {
+  return status === 504
+    || body?.code === 'plugin_im_user_bridge_timeout'
+    || body?.code === 'daemon_timeout';
 }
 
 export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.Element | null {
@@ -128,6 +135,12 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   const sendingRef = useRef(false);
   const sendEpochRef = useRef(0);
+  const pendingRequestRef = useRef<{
+    sessionId: string;
+    bridgePluginId: string;
+    text: string;
+    clientRequestId: string;
+  } | null>(null);
   const composingRef = useRef(false);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const onRefreshRef = useRef(props.onRefreshHistory);
@@ -140,6 +153,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   useEffect(() => {
     sendEpochRef.current += 1;
+    pendingRequestRef.current = null;
     clearRefreshTimers();
     setStatus(null);
     setErrorText(null);
@@ -235,8 +249,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     sendingRef.current = true;
     setSending(true);
     setErrorText(null);
-    const clientRequestId = makeClientRequestId();
-    const effectiveMention = showMentionToggle ? mentionBot : false;
+
+    const prevPending = pendingRequestRef.current;
+    const clientRequestId = (
+      prevPending
+      && prevPending.sessionId === props.sessionId
+      && prevPending.bridgePluginId === selectedBridge.pluginId
+      && prevPending.text === trimmed
+    )
+      ? prevPending.clientRequestId
+      : makeClientRequestId();
+    pendingRequestRef.current = {
+      sessionId: props.sessionId,
+      bridgePluginId: selectedBridge.pluginId,
+      text: trimmed,
+      clientRequestId,
+    };
+
+    const effectiveMention = showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
 
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/send-as-user`, {
@@ -256,6 +286,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       const body = await response.json().catch(() => ({})) as Record<string, any>;
       if (sendEpochRef.current !== epoch) return;
       if (!response.ok || body?.ok !== true) {
+        if (isTimeoutOutcome(response.status, body)) {
+          setErrorText(UNKNOWN_DELIVERY_ERROR_TEXT);
+          void onRefreshRef.current?.();
+          return;
+        }
         const message = typeof body?.message === 'string' && body.message.trim()
           ? body.message.trim()
           : typeof body?.code === 'string' && body.code.trim()
@@ -267,12 +302,13 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         return;
       }
 
+      pendingRequestRef.current = null;
       setText('');
       const sentAt = typeof body.sentAt === 'number' && Number.isFinite(body.sentAt)
         ? body.sentAt
         : Date.now();
-      const displayContent = effectiveMention && sessionContext?.botName
-        ? `@${sessionContext.botName} ${trimmed}`
+      const displayContent = effectiveMention
+        ? `@${sessionContext?.botName || 'Bot'} ${trimmed}`
         : trimmed;
       props.onMessageSent?.({
         messageId: typeof body.messageId === 'string' && body.messageId ? body.messageId : clientRequestId,
@@ -293,7 +329,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       scheduleBoundedRefresh(epoch);
     } catch {
       if (sendEpochRef.current === epoch) {
-        setErrorText('网络异常，消息未能发送，请稍后重试');
+        setErrorText(UNKNOWN_DELIVERY_ERROR_TEXT);
+        void onRefreshRef.current?.();
       }
     } finally {
       if (sendEpochRef.current === epoch) {
@@ -308,6 +345,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     scheduleBoundedRefresh,
     selectedBridge,
     sessionContext?.botName,
+    sessionContext?.requireMention,
     showMentionToggle,
     text,
   ]);
@@ -383,7 +421,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                 disabled={sending}
                 onChange={event => setMentionBot(event.currentTarget.checked)}
               />
-              <span>@{sessionContext!.botName}</span>
+              <span>@{sessionContext?.botName || 'Bot'}</span>
             </label>
           ) : null}
         </span>
