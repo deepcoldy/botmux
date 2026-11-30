@@ -32,6 +32,12 @@ describe('WeCom native command trigger configuration',()=>{
   await f.receive('second','/solve additional input');await f.bridge.tick();expect(f.trigger.mock.calls[1][0].envelope.rawText).toBe('New template\n\nadditional input');
   expect(f.trigger.mock.calls[1][0].target.sessionId).toBe('session');
  });
+ it('renders an @-mentioned trigger command in a group like the bare command',async()=>{
+  // WeCom delivers group messages with the bot mention in the text.
+  const f=fixture();await f.patch({commandTriggers:{enabled:true,commands:[{cmd:'/solve',prompt:'Solve this: {args}'}],chats:['native-group']}});
+  await f.receive('mention','@native-bot /solve with a mention');await f.bridge.tick();
+  expect(f.trigger.mock.calls[0][0].envelope.rawText).toBe('Solve this: with a mention');
+ });
  it('rejects daemon, native passthrough, malformed and oversized commands at the same write boundary',async()=>{
   const f=fixture();await f.patch({botConfig:{customPassthroughCommands:['/native-command']}});
   for(const cmd of ['/stop','/model','/native-command','/bad command'])await expect(f.patch({commandTriggers:{enabled:true,commands:[{cmd,prompt:'request'}]}})).rejects.toThrow('wecom_invalid_configuration');
