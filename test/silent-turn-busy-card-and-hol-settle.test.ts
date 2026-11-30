@@ -1132,6 +1132,8 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       } as DaemonSession;
       const controller = new SessionController(ds, store);
       const workerRef = controller.bindWorker(1).worker;
+      const execution = controller.admitInput('om_turn_1');
+      expect(store.execution(ref, execution.executionId)?.phase).toBe('queued');
       const staleWorker = { workerId: 'w-stale', generation: 0, pid: 9999 };
       const gateway = new SessionEventGateway(store, ref);
 
@@ -1170,7 +1172,26 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
 
       expect(gateway.admit('turn_input_superseded', stamped.sessionContract, workerRef).kind).toBe('worker');
       expect(controller.ingest(stamped, workerRef).kind).toBe('worker');
+      expect(store.execution(ref, execution.executionId)).toMatchObject({
+        phase: 'cancelled',
+        terminal: { status: 'cancelled', evidence: 'worker_superseded', errorCode: 'bridge_head_of_line_dropped' },
+      });
       expect(controller.ingest(stamped, staleWorker).kind).toBe('reject');
+
+      const reconfirmed = controller.admitInput('om_turn_reconfirm');
+      const reconfirmable = {
+        ...stamped,
+        turnId: 'om_turn_reconfirm',
+        reason: 'bridge_mark_expired',
+        rememberTerminal: false,
+        sessionContract: {
+          ...stamped.sessionContract,
+          eventId: `${workerRef.workerId}:3`,
+          sequence: 3,
+        },
+      };
+      expect(controller.ingest(reconfirmable, workerRef).kind).toBe('worker');
+      expect(store.execution(ref, reconfirmed.executionId)?.phase).toBe('queued');
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
