@@ -689,7 +689,7 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2058,16 +2058,17 @@ async function codexLaunchReasoningEffort(
   cliBin: string,
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
+  const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
-    // A wrapper or Codex profile picks the provider, and a remote backend runs
-    // the CLI elsewhere; the local catalogue cannot speak for those, so only
-    // the static table applies.
-    loadCatalog: cfg.wrapperCli?.trim() || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+    requireCatalog: Boolean(customWrapper),
+    // Profiles, remote backends and registered gateway integrations keep
+    // their existing policies. A custom launcher supplies its own catalogue.
+    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
       ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env }),
+      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -43593,6 +43594,7 @@ async function spawnCliBody(
       env: buildEffectiveChildEnv({ base: childEnv, botEnv: perBotInjectEnv }),
       model: cfg.model,
       serviceTier: cfg.serviceTier,
+      wrapperCli: cfg.wrapperCli,
     });
     if (!tierCheck.ok) throw new Error(`Codex service tier rejected: ${tierCheck.error}`);
   }

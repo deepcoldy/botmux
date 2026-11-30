@@ -42,6 +42,10 @@ export const MODEL_DETECT_TTL_MS = 10 * 60 * 1000;
 
 /** detectModels 的可选注入依赖（生产代码不传，测试用 fake 验证缓存/去重）。 */
 export interface DetectModelsOptions {
+  /** A probe through the saved local launcher, rather than the native binary. */
+  readonly capabilitiesDetector?: () => Promise<readonly DebugModelCapabilities[] | null>;
+  /** Never substitute native static guesses for a custom launcher's catalogue. */
+  readonly requireRuntimeCatalog?: boolean;
   /** 时钟注入（TTL 判定用），默认 Date.now。 */
   readonly now?: () => number;
   /** 适配器工厂注入，默认 createCliAdapterSync。 */
@@ -193,11 +197,12 @@ async function detectModelCatalogWith(
     const operation = Promise.resolve().then(async (): Promise<DetectedModelCatalog | null> => {
       try {
         if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) return null;
-        const adapter = opt.key === 'aiden-x-codex'
+        const adapter = opt.key === 'aiden-x-codex' || opts?.capabilitiesDetector
           ? undefined
           : await factory(opt.cliId, opts?.runtimeExecutable);
         // Keep the adapter-level check for callers without a static preflight.
         if (opt.key !== 'aiden-x-codex'
+          && !opts?.capabilitiesDetector
           && !adapter?.detectModelCapabilities
           && !adapter?.detectModels) return null;
 
@@ -223,9 +228,11 @@ async function detectModelCatalogWith(
 
         const promise = (async (): Promise<DetectedModelCatalog | null> => {
           try {
-            const capabilities = adapter?.detectModelCapabilities
-              ? await adapter.detectModelCapabilities({ env: opts?.probeEnv })
-              : undefined;
+            const capabilities = opts?.capabilitiesDetector
+              ? await opts.capabilitiesDetector()
+              : adapter?.detectModelCapabilities
+                ? await adapter.detectModelCapabilities({ env: opts?.probeEnv })
+                : undefined;
             const aidenDetector = opts?.aidenCodexDetector ?? detectAidenCodexModels;
             const adapterProbeOptions: CliModelDetectionOptions = {
               env: probeEnv,
@@ -236,7 +243,7 @@ async function detectModelCatalogWith(
             };
             const models = opt.key === 'aiden-x-codex'
               ? await (isolated && opts?.probeEnv ? aidenDetector(opts.probeEnv) : aidenDetector())
-              : adapter?.detectModelCapabilities
+              : opts?.capabilitiesDetector || adapter?.detectModelCapabilities
                 ? capabilities?.map(model => model.slug) ?? null
                 : await adapter?.detectModels?.(adapterProbeOptions) ?? null;
             // 只缓存非空成功结果；失败（null/空数组/异常）不缓存，下次调用重试。
@@ -246,7 +253,7 @@ async function detectModelCatalogWith(
               models: [...models],
               // A wrapper can remap models or credentials. Until its probe runs
               // through the real launcher, expose only the legacy slug list.
-              ...(!opt.wrapperCli && capabilities && capabilities.length > 0
+              ...((!opt.wrapperCli || opts?.capabilitiesDetector) && capabilities && capabilities.length > 0
                 ? { modelCapabilities: capabilities }
                 : {}),
             };
@@ -351,6 +358,8 @@ export interface ModelChoicesResponse {
     readonly standard?: readonly string[];
     readonly max?: readonly string[];
   }>>;
+  /** Whether model capabilities came from a confirmed runtime launcher probe (#4033). */
+  readonly capabilityStatus?: 'confirmed' | 'unconfirmed';
 }
 
 /**
@@ -379,7 +388,10 @@ export async function buildModelChoicesResponse(
   opts?: DetectModelsOptions,
 ): Promise<ModelChoicesResponse> {
   const now = opts?.now ?? (() => Date.now());
-  const staticChoices = staticModelChoices(key);
+  // #4033: a custom local launcher's runtime catalogue must not be substituted
+  // by native static guesses. PR #4050's Remote Runner catalog branch below
+  // takes precedence for remote-runner selections.
+  const staticChoices = opts?.requireRuntimeCatalog ? [] : staticModelChoices(key);
   const selectedCliId = lookupCliSelection(key)?.cliId;
   const remoteCatalog = selectedCliId === 'remote-runner' ? readRemoteRunnerModelCatalog() : null;
   const live = remoteCatalog
@@ -434,6 +446,7 @@ export async function buildModelChoicesResponse(
     models,
     source,
     detectedAt: now(),
+    ...(opts?.requireRuntimeCatalog ? { capabilityStatus: live?.modelCapabilities?.length ? 'confirmed' as const : 'unconfirmed' as const } : {}),
     ...(browserCapabilities && browserCapabilities.length > 0 ? { modelCapabilities: browserCapabilities } : {}),
     ...(Object.keys(reasoningEffortsByModel).length > 0 ? { reasoningEffortsByModel } : {}),
     ...(Object.keys(backendVariantsByModel).length > 0 ? { backendVariantsByModel } : {}),

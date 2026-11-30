@@ -13,6 +13,30 @@ afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(d
 const bot = { larkAppId: 'app', cliId: 'codex', wrapperCli: 'aiden x codex', env: { PATH: '/bot/bin' } } as BotConfig;
 
 describe('save probe input identity', () => {
+  it('probes the explicitly configured local launcher and appends adapter args', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'custom launcher ')); dirs.push(root);
+    const tool = join(root, 'local launcher'); writeFileSync(tool, '#!/bin/sh\nexit 72\n'); chmodSync(tool, 0o755);
+    const command = `"${tool}" --account "work profile"`;
+    const entry = { ...bot, wrapperCli: undefined };
+    const plan = agentSaveProbePlan(entry, 'codex', { wrapperCli: command }, {});
+    expect(plan.selection.wrapperCli).toBe(command);
+    expect((await probeAgentSaveAvailability(plan)).availability)
+      .toMatchObject({ status: 'available', command: tool, resolvedPath: tool });
+    expect(agentSaveProbePlan(entry, 'codex', { wrapperCli: command + ' --changed' }, {}).fingerprint)
+      .not.toBe(plan.fingerprint);
+  });
+
+  it('preserves a saved launcher on old-client saves and supports explicit clear', () => {
+    const entry = { ...bot, wrapperCli: 'custom-launcher --account work' };
+    expect(agentSaveProbePlan(entry, 'codex', {}, {}).selection.wrapperCli).toBe(entry.wrapperCli);
+    expect(agentSaveProbePlan(entry, 'codex', { wrapperCli: null }, {}).selection.wrapperCli).toBeUndefined();
+    expect(agentSaveProbePlan(entry, 'claude-code', { wrapperCli: 'claude-w' }, {}).selection)
+      .toMatchObject({ cliId: 'claude-code', wrapperCli: 'claude-w' });
+    expect(() => agentSaveProbePlan(entry, 'codex', { wrapperCli: '"unclosed' }, {})).toThrow('invalid_wrapper_cli');
+    expect(() => agentSaveProbePlan(entry, 'mira', { wrapperCli: 'launcher' }, {})).toThrow('wrapper_cli_unsupported');
+    expect(() => agentSaveProbePlan(entry, 'forge-x-traex', { wrapperCli: 'launcher' }, {})).toThrow('wrapper_launch_mode_conflict');
+  });
+
   it('preserves the locked custom wrapper for same-selection old clients', () => {
     const plan = agentSaveProbePlan(bot, 'aiden-x-codex', {}, {});
     expect(plan.selection.wrapperCli).toBe(bot.wrapperCli);
