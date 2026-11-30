@@ -66,7 +66,8 @@ import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
-import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot } from './core/ask-broker.js';
+import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
+import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
@@ -30716,6 +30717,7 @@ async function handleBotAdded(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.ownerOpenId = humanOperatorOpenId;
+    if (operatorIsBot) session.botOrigin = true;
     session.lastCallerOpenId = humanOperatorOpenId;
     session.lastMessageAt = new Date(now).toISOString();
     session.scope = scope;
@@ -32996,6 +32998,7 @@ async function handleThreadReplyAdmitted(
     const ownerUnionId = isForeignBot ? undefined : senderUId;
     session.larkAppId = larkAppId;
     session.ownerOpenId = ownerOpenId;
+    if (isForeignBot) session.botOrigin = true;
     // creatorOpenId is the raw creating sender — set even for foreign-bot
     // sessions (unlike ownerOpenId, nulled above) so `botmux report` can find the
     // dispatch orchestrator on a no-`/repo` kickoff auto-create. See Session.creatorOpenId.
@@ -36184,6 +36187,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   );
   setExplicitAskSessionChecker(ask => !sessionsRestored
     || explicitAskSessionBound(ask, findActiveBySessionId(ask.sessionId)));
+  setAskOwnerResolver(createAskOwnerResolver({
+    session: sessionId => {
+      const ds = findActiveBySessionId(sessionId);
+      if (!ds || ds.session.status !== 'active') return undefined;
+      return {
+        larkAppId: ds.larkAppId, chatId: ds.chatId,
+        rootMessageId: ds.session.scope === 'chat' ? null : ds.session.rootMessageId,
+        ownerOpenId: ds.session.ownerOpenId,
+        botOrigin: hasBotOriginEvidence(ds.session,
+          creator => isKnownPeerBot(config.session.dataDir, ds.larkAppId, creator)) || undefined,
+      };
+    },
+    botOwner: getOwnerOpenId,
+    canOperate,
+    isPeerBot: (appId, openId) => isKnownPeerBot(config.session.dataDir, appId, openId),
+  }));
 
   // Resume pending `botmux ask` cards that outlived a daemon restart. Each is
   // restored as a DORMANT ask (card still live in Feishu, no waiter yet). The

@@ -108,6 +108,16 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   unprocessedQueuedCount?: number;
 }
 
+/** Display history may adopt a broker snapshot only for the exact same card and session. */
+export function replyCardAskSnapshotMatches(
+  record: Pick<TurnReplyCardRecord, 'larkAppId' | 'sessionId' | 'chatId'>,
+  stored: PendingAsk,
+  live: PendingAsk,
+): boolean {
+  return live.askId === stored.askId && live.nonce === stored.nonce
+    && live.larkAppId === record.larkAppId && live.sessionId === record.sessionId && live.chatId === record.chatId;
+}
+
 export type TurnReplyCardEvent =
   | { kind: 'start' }
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
@@ -163,6 +173,10 @@ export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>):
 
 export interface TurnReplyCardTransport {
   render(record: TurnReplyCardRecord): string;
+  /** Daemon recovery reads the current broker snapshot while holding the store write lock. */
+  getLiveAsk?(askId: string): PendingAsk | undefined;
+  /** Exact display-only result from the durable receipt after handoff release. */
+  getDurableAskResult?(ask: PendingAsk, messageId?: string): AskResult | undefined;
   send(content: string, uuid: string): Promise<string>;
   patch(messageId: string, content: string): Promise<void>;
   beforeEffect(): void | Promise<void>;
@@ -181,6 +195,16 @@ export interface TurnReplyCardTransport {
   /** Visible destination used if `send()` creates a fresh card in this update. */
   deliveredTarget?(): import('../core/reply-target.js').SessionReplyTarget | undefined;
   usage?: import('../im/lark/md-card.js').CardUsageSnapshot;
+}
+
+/** Owner hints come from the live Ask broker, not a durable permission snapshot.
+ * Also strips the field from records written before this projection existed. */
+function withoutRuntimeAskOwners(record: TurnReplyCardRecord): TurnReplyCardRecord {
+  if (!record.asks) return record;
+  return { ...record, asks: record.asks.map(entry => {
+    const { ownerAnswererOpenId: _owner, ...ask } = entry.ask;
+    return { ...entry, ask };
+  }) };
 }
 
 /** One durable publisher shared by the daemon and short-lived `botmux send`
@@ -209,11 +233,11 @@ export class TurnReplyCardStore {
       || !Array.isArray(record.progress) || !Array.isArray(record.tools)) {
       throw new Error('Invalid reply-card record');
     }
-    return record;
+    return withoutRuntimeAskOwners(record);
   }
 
   private write(key: TurnReplyCardKey, record: TurnReplyCardRecord): void {
-    atomicWriteFileSync(this.path(key), JSON.stringify(record), {
+    atomicWriteFileSync(this.path(key), JSON.stringify(withoutRuntimeAskOwners(record)), {
       mode: 0o600, followTargetSymlink: false, durable: true,
     });
   }
@@ -320,19 +344,63 @@ export class TurnReplyCardStore {
       if (record.withdrawn && event.kind === 'recover') return { messageId: record.messageId, delivered: false, record };
       if (record.withdrawn) throw new ReplyCardWithdrawnError();
       if (event.kind === 'recover') {
+        const provisionalAsk = (record.asks ?? []).some(entry => entry.runtimeInvalidated);
+        const cleanTerminal = replyCardIsTerminal(record) && record.phase !== 'ambiguous'
+          && !record.pendingPatch && !record.publishPending;
         // Selection must happen after acquiring the same lock as live writers.
         if (!record.messageId || (event.beforeMs !== undefined && (record.updatedAtMs ?? record.createdAtMs) >= event.beforeMs)
-          || (replyCardIsTerminal(record) && record.phase !== 'ambiguous' && !record.pendingPatch && !record.publishPending)) {
+          || (cleanTerminal && !provisionalAsk)) {
           return { messageId: record.messageId, delivered: false, record };
         }
-        if (replyCardIsTerminal(record) && record.pendingPatch) {
+        // Reconcile the broker's durable outcome and derive orphans from the SAME
+        // live view while holding the store write lock. A caller-side askId-only
+        // list can be stale after lock waiting and ignores the card/session binding.
+        let reconciledAsk = false;
+        let orphanAskIds = event.orphanAskIds ?? [];
+        if (io.getLiveAsk) {
+          orphanAskIds = [];
+          for (const entry of record.asks ?? []) {
+            if (entry.result && !entry.runtimeInvalidated) continue;
+            const live = io.getLiveAsk(entry.ask.askId);
+            if (!live || !replyCardAskSnapshotMatches(record, entry.ask, live)) {
+              const result = entry.ask.larkAppId === record.larkAppId && entry.ask.sessionId === record.sessionId
+                && entry.ask.chatId === record.chatId ? io.getDurableAskResult?.(entry.ask, record.messageId) : undefined;
+              if (result) {
+                entry.ask = { ...entry.ask, settled: true, result };
+                entry.result = result;
+                delete entry.runtimeInvalidated;
+                reconciledAsk = true;
+                continue;
+              }
+              orphanAskIds.push(entry.ask.askId);
+              continue;
+            }
+            entry.ask = live;
+            if (live.result) {
+              entry.result = live.result;
+              delete entry.runtimeInvalidated;
+            }
+            reconciledAsk = true;
+          }
+        }
+        // A pending or freshly reconciled Ask includes live responder state.
+        // Re-render instead of replaying a body cached before that state changed.
+        const pendingAsk = (record.asks ?? []).some(entry => !entry.result && !entry.ask.settled);
+        if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk) {
           await this.retryPendingPatchLocked(key, record, io);
           return { messageId: record.messageId, delivered: true, card: record.lastCard, record };
         }
-        hideUndeliveredFinal = record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
-        event = !hideUndeliveredFinal
-          ? { kind: 'refresh' }
-          : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds: event.orphanAskIds };
+        if (cleanTerminal && !pendingAsk) {
+          // A confirmed terminal phase was already acknowledged. Reconcile only
+          // the provisional Ask display; do not rewrite it as disconnected.
+          hideUndeliveredFinal = false;
+          event = { kind: 'refresh' };
+        } else {
+          hideUndeliveredFinal = record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
+          event = !hideUndeliveredFinal
+            ? { kind: 'refresh' }
+            : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds };
+        }
       }
       if (event.kind === 'display_retired' && event.silent) {
         const retiredPhase = event.phase ?? 'completed';
@@ -536,6 +604,9 @@ export class TurnReplyCardStore {
       // pointing at an attachment containing the previous progress/answer.
       if (record.overflowMessageId && overflowText !== priorOverflowText) delete record.overflowMessageId;
       if (record.omitImages && record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
+      // A recovered same-content pending PATCH carries a forced repair intent:
+      // preserve it even when the newly rendered body still equals lastCard.
+      if (recovering && record.pendingPatch?.content === record.lastCard) record.forceRepublish = true;
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;

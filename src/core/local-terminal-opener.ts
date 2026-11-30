@@ -36,6 +36,7 @@ interface EffectiveCliConfig {
   cliLaunchMode?: CliLaunchMode;
   model?: string;
   env?: Record<string, string>;
+  envUnset?: readonly string[];
 }
 
 function shellQuote(value: string): string {
@@ -56,8 +57,9 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; env?: Record<string, string> } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
+  const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
   return {
     cliId: (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId,
     cliPathOverride: ds.session.cliPathOverride ?? ds.initConfig?.cliPathOverride ?? botCfg?.cliPathOverride,
@@ -67,7 +69,8 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     // actually spawned with (initConfig), then what botmux would launch next
     // (live bot config — see resolveSessionLaunchModel).
     model: ds.initConfig?.model ?? resolveSessionLaunchModel(ds, botCfg),
-    env: ds.initConfig?.env ?? botCfg?.env,
+    env: ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env),
+    envUnset: ds.initConfig?.envUnset ?? botCfg?.envUnset,
   };
 }
 
@@ -124,12 +127,15 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
 
   let rawResume: string | null;
   let resumeEnv: Readonly<Record<string, string>> | undefined;
+  let resumeEnvUnset: readonly string[] | undefined;
   try {
     rawResume = adapter.buildResumeCommand?.({
       sessionId: ds.session.sessionId,
       cliSessionId: ds.session.cliSessionId,
     }) ?? null;
-    resumeEnv = adapter.buildResumeCommandEnv?.({ env: cfg.env });
+    const envOpts = { env: cfg.env, envUnset: cfg.envUnset };
+    resumeEnv = adapter.buildResumeCommandEnv?.(envOpts);
+    resumeEnvUnset = adapter.buildResumeCommandEnvUnset?.(envOpts);
   } catch (err) {
     // Adapter configuration error (e.g. an NCA home resolving to the filesystem
     // root). Surface it instead of falling through to a silent fresh launch.
@@ -141,7 +147,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
     };
   }
 
-  const finalizeCommand = (command: string) => `${cd} && ${withResumeCommandEnv(`exec ${command}`, resumeEnv)}`;
+  const finalizeCommand = (command: string) => `${cd} && ${withResumeCommandEnv(`exec ${command}`, resumeEnv, resumeEnvUnset)}`;
 
   if (rawResume) {
     const decorated = cfg.cliLaunchMode

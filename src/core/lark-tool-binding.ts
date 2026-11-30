@@ -343,8 +343,8 @@ export function larkToolPassthroughEnv(inherited: NodeJS.ProcessEnv): NodeJS.Pro
 
 export function larkToolChildEnv(
   inherited: NodeJS.ProcessEnv, binding: LarkToolBinding,
-  /** `appId` is set only for a platform-issued user grant (a different application by design). */
-  identity?: { mode: 'bot' | 'user'; credential: string; appId?: string },
+  /** A platform or machine user can belong to a different application. */
+  identity?: { mode: 'bot' | 'user'; credential: string; appId?: string; brand?: Brand },
 ): NodeJS.ProcessEnv {
   const env = { ...inherited };
   for (const key of Object.keys(env)) {
@@ -354,7 +354,7 @@ export function larkToolChildEnv(
   env.LARKSUITE_CLI_CONFIG_DIR = binding.configDir;
   env.LARKSUITE_CLI_DATA_DIR = join(binding.configDir, 'data');
   env.LARKSUITE_CLI_APP_ID = identity?.mode === 'user' && identity.appId ? identity.appId : binding.appId;
-  env.LARKSUITE_CLI_BRAND = binding.brand;
+  env.LARKSUITE_CLI_BRAND = identity?.mode === 'user' && identity.brand ? identity.brand : binding.brand;
   env.LARKSUITE_CLI_NO_UPDATE_NOTIFIER = '1';
   env.LARKSUITE_CLI_NO_SKILLS_NOTIFIER = '1';
   if (identity?.mode === 'bot') env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN = identity.credential;

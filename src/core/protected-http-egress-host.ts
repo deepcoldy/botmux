@@ -18,6 +18,7 @@ import {
   PROTECTED_LOOPBACK_ATTESTATION_HEADER,
   PROTECTED_LOOPBACK_PEER_PID_HEADER,
   PROTECTED_LOOPBACK_PEER_START_HEADER,
+  PROTECTED_LOOPBACK_PROC_START,
 } from './protected-loopback-attestation.js';
 import type { ProcessIdentity } from './current-actor-attestation.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './plugins/mcp/socket-dir.js';
@@ -318,7 +319,7 @@ function loopbackRequestHeaders(
   const procStart = valuesByName.get(PROTECTED_LOOPBACK_PEER_START_HEADER)?.[0];
   const pid = Number(pidText);
   if (!/^\d+$/.test(pidText ?? '') || !Number.isSafeInteger(pid) || pid <= 1
-    || !/^\d{1,64}$/.test(procStart ?? '')) {
+    || !PROTECTED_LOOPBACK_PROC_START.test(procStart ?? '')) {
     throw new InvalidRequestError('invalid_loopback_peer');
   }
   return { headers, peer: { pid, procStart: procStart! } };

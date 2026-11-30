@@ -36,7 +36,7 @@ async function main(): Promise<void> {
   if (isPassthrough && !invocation.offline && process.env.BOTMUX_AS) {
     throw new Error('BOTMUX_AS cannot be used with --profile: that call runs with the profile\'s own login, not as a person of the turn');
   }
-  let identity: { mode: 'bot' | 'user'; credential: string; appId?: string } | undefined;
+  let identity: { mode: 'bot' | 'user'; credential: string; appId?: string; brand?: 'feishu' | 'lark' } | undefined;
   let native = false;
   if (!invocation.offline) {
     const port = parseDaemonIpcPort(findOnlineDaemon(binding.appId, binding.dataDir)?.ipcPort)
@@ -44,29 +44,47 @@ async function main(): Promise<void> {
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
     const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
     // `--as user` can run a platform credential grant inside this request.
-    const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
-      body: payload, signal: AbortSignal.timeout(GRANT_ROUTE_CLIENT_TIMEOUT_MS),
-    });
-    const raw = await response.text();
-    const result = JSON.parse(raw) as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string; credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string; issuer?: string; actingAs?: string };
-    if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
+    const request = async (body: string) => {
+      const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body, signal: AbortSignal.timeout(GRANT_ROUTE_CLIENT_TIMEOUT_MS),
+      });
+      const result = await response.json() as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
+        credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
+        issuer?: string; actingAs?: string; brand?: string; userName?: string };
+      if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
+      return result;
+    };
+    let result = await request(payload);
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
     native = invocation.mode === 'user' && result.native === true;
-    if (native) process.stderr.write(`botmux: --as user 使用本机 lark-cli 登录${machineUserSuffix(binding.realBinary)}\n`);
+    let machine = false;
+    if (native && !isPassthrough && process.platform === 'linux') {
+      result = await request(JSON.stringify({ mode: 'user', machineCredential: true }));
+      if (result.issuer !== 'machine' || result.native === true || !['feishu', 'lark'].includes(result.brand ?? '')) {
+        throw new Error('The lark-cli machine identity does not match this invocation');
+      }
+      native = false; machine = true;
+    }
+    if (native || machine) {
+      const name = typeof result.userName === 'string' ? result.userName.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 64) : '';
+      const suffix = machine ? (name ? `（${name}）` : '') : machineUserSuffix(binding.realBinary);
+      process.stderr.write(`botmux: --as user 使用本机 lark-cli 登录${suffix}\n`);
+    }
     if (isPassthrough && result.policyOnly !== true) throw new Error('The lark-cli policy check did not complete');
     if (!native && !isPassthrough) {
       const credentialType = invocation.mode === 'bot' ? 'tenant_access_token' : 'user_access_token';
       // A user grant issued by the botmux platform belongs to the platform's own
       // application; the daemon says so explicitly. Bot calls and every other user
       // grant stay pinned to the bound application.
-      const platformUser = invocation.mode === 'user' && result.issuer === 'platform'
+      const externalUser = invocation.mode === 'user' && (result.issuer === 'platform' || machine)
         && typeof result.appId === 'string' && isLarkAppId(result.appId);
-      if ((platformUser ? false : result.appId !== binding.appId) || result.mode !== invocation.mode
+      if ((externalUser ? false : result.appId !== binding.appId) || result.mode !== invocation.mode
         || result.credentialType !== credentialType || typeof result.credential !== 'string' || !result.credential) {
         throw new Error('The lark-cli identity does not match this invocation');
       }
-      identity = { mode: invocation.mode, credential: result.credential, ...(platformUser ? { appId: result.appId } : {}) };
+      identity = { mode: invocation.mode, credential: result.credential, ...(externalUser ? { appId: result.appId } : {}),
+        ...(machine ? { brand: result.brand as 'feishu' | 'lark' } : {}) };
       // No person started this turn: the daemon used the bot owner's own grant.
       if (invocation.mode === 'user' && result.actingAs === 'owner') {
         process.stderr.write('botmux: 本轮没有真人发起，--as user 使用 bot 主人的飞书授权\n');

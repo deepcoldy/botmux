@@ -44,11 +44,16 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       turnTimeoutMs,
       forkSession,
       env,
+      envUnset,
     }) {
       if (resume && forkSession) {
         throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
       }
-      const nativeEnv = { ...process.env, ...env };
+      // Match the eventual child boundary: removals affect inherited values
+      // only; an explicit per-session/bot `env` entry still wins over them.
+      const inheritedEnv = { ...process.env };
+      for (const key of envUnset ?? []) delete inheritedEnv[key];
+      const nativeEnv = { ...inheritedEnv, ...env };
       dataDir = atomcodeDataDir(nativeEnv);
       mkdirSync(dataDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
@@ -77,12 +82,20 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       const nativeId = cliSessionId.replace(/^acp-/, '');
       return `atomcode resume '${nativeId.replace(/'/g, "'\\''")}'`;
     },
-    buildResumeCommandEnv({ env }) {
-      const nativeEnv = { ...process.env, ...env };
+    buildResumeCommandEnv({ env, envUnset }) {
+      const inheritedEnv = { ...process.env };
+      for (const key of envUnset ?? []) delete inheritedEnv[key];
+      const nativeEnv = { ...inheritedEnv, ...env };
       // Pin only an explicitly configured home. The default remains portable, and
       // unrelated per-bot values (which may contain credentials) never enter the command.
       if (!nativeEnv.ATOMCODE_HOME?.trim()) return undefined;
       return { ATOMCODE_HOME: atomcodeDataDir(nativeEnv) };
+    },
+    buildResumeCommandEnvUnset({ env, envUnset }) {
+      if (env?.ATOMCODE_HOME?.trim()) return undefined;
+      return envUnset?.includes('ATOMCODE_HOME') || (env && 'ATOMCODE_HOME' in env)
+        ? ['ATOMCODE_HOME']
+        : undefined;
     },
     writeInput(pty, content, context) {
       return writeRunnerInput(
