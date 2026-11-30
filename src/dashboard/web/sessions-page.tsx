@@ -66,7 +66,6 @@ import {
   type SessionRowFilters,
   fetchPickerBots,
   formatTokenCount,
-  historySenderKey,
   isUnknownChatSession,
   lockActionLabel,
   openWriteLink,
@@ -87,6 +86,8 @@ import {
 } from './sessions.js';
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
+import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
 import {
   filterMentionBots,
@@ -129,15 +130,6 @@ type ChatFilterOption = { value: string; label: string };
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
 }
-
-type HistoryState = {
-  sessionId: string;
-  loading: boolean;
-  messages: any[];
-  ownerOpenId?: string;
-  error?: string;
-  staleHint?: { running: string; disk: string };
-};
 
 type TerminalState = {
   sessionId: string;
@@ -415,13 +407,6 @@ function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): 
   else cmp = String(av).localeCompare(String(bv));
   if (cmp === 0) cmp = Number(a.lastMessageAt ?? 0) - Number(b.lastMessageAt ?? 0);
   return sortDir === 'asc' ? cmp : -cmp;
-}
-
-function historyTime(v: unknown): string {
-  if (v === undefined || v === null || v === '') return '';
-  const n = Number(v);
-  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date(String(v));
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
 }
 
 function insightDur(ms?: number): string {
@@ -981,39 +966,52 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
-function HistoryBubble(props: { message: any; ownerOpenId?: string; groupStart: boolean }): React.JSX.Element {
-  const m = props.message;
-  const human = m.senderType === 'user';
-  const botSender = m.senderType === 'app' || m.senderType === 'bot';
-  const name = human
-    ? (m.senderName || (props.ownerOpenId && m.senderId === props.ownerOpenId ? t('sessions.history.owner') : t('sessions.history.user')))
-    : (m.senderName || String(m.senderId ?? '').slice(0, 16) || t(botSender ? 'sessions.history.bot' : 'sessions.history.system'));
-  const content = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
-  return (
-    <div className={`history-msg${props.groupStart ? ' group-start' : ' continuation'}`}>
-      {props.groupStart ? (human ? (
-        m.senderAvatar ? (
-          <img className="history-avatar-img" src={String(m.senderAvatar)} alt="" decoding="async" referrerPolicy="no-referrer" />
-        ) : <span className="history-avatar-user" aria-hidden="true">{String(name).slice(0, 1)}</span>
-      ) : <span className="history-avatar-bot" dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name, larkAppId: m.senderBotAppId, avatarUrl: m.senderAvatar, size: 'sm' }))} />) : <span className="history-avatar-spacer" aria-hidden="true" />}
-      <div className="history-msg-main">
-        {props.groupStart ? <div className="history-msg-meta"><span>{name}</span><time>{historyTime(m.createTime)}</time></div> : null}
-        <div className="history-bubble">{content}</div>
-      </div>
-    </div>
-  );
-}
-
-function HistoryModal(props: { state: HistoryState | null; onClose: () => void }): React.JSX.Element {
+export function HistoryModal(props: {
+  state: HistoryState | null;
+  onClose: () => void;
+  onLoadMore?: () => void;
+  footer?: React.ReactNode;
+}): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const pinnedSessionRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
   const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
-  // Open pinned to the newest message (old imperative code did scrollTop = scrollHeight).
+  const count = props.state?.messages.length ?? 0;
+  const loadingMore = Boolean(props.state?.loadingMore);
+  const currentSessionId = props.state?.sessionId ?? null;
+
   useEffect(() => {
-    if (!loaded) return;
+    if (!currentSessionId) {
+      pinnedSessionRef.current = null;
+    }
+    prependAnchorRef.current = null;
+  }, [currentSessionId]);
+
+  // Initial open pins to the newest message; prepending older messages keeps the
+  // current reading position stable and clears stale anchors on empty/failed pages.
+  useLayoutEffect(() => {
     const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [loaded, props.state?.sessionId, props.state?.messages.length]);
+    if (!el || !props.state) return;
+    if (prependAnchorRef.current && !loadingMore) {
+      if (loaded && count > prependAnchorRef.current.count) {
+        el.scrollTop += el.scrollHeight - prependAnchorRef.current.scrollHeight;
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
+      el.scrollTop = el.scrollHeight;
+      pinnedSessionRef.current = props.state.sessionId;
+    }
+  }, [loaded, props.state?.sessionId, count, loadingMore]);
+
+  const handleLoadMore = useCallback(() => {
+    const el = bodyRef.current;
+    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, count };
+    props.onLoadMore?.();
+  }, [count, props.onLoadMore]);
+
   return (
     <ModalDialog
       id="history-modal"
@@ -1044,21 +1042,36 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               </div>
             ) : null}
             {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
-              <div className="history-error">{t('sessions.history.empty')}</div>
-            ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
-              <div className="history-list">
-                {props.state.messages.map((message, index, messages) => (
-                  <HistoryBubble
-                    key={message.messageId ?? index}
-                    message={message}
-                    ownerOpenId={props.state?.ownerOpenId}
-                    groupStart={index === 0 || historySenderKey(messages[index - 1]) !== historySenderKey(message)}
-                  />
-                ))}
+              <div className="history-error">
+                {props.state.hasMore && props.onLoadMore ? (
+                  <div className="fh-load-more-bar">
+                    <button
+                      type="button"
+                      className="fh-load-more-btn"
+                      disabled={props.state.loadingMore}
+                      onClick={handleLoadMore}
+                    >
+                      {props.state.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
+                    </button>
+                  </div>
+                ) : null}
+                <div>{t('sessions.history.empty')}</div>
               </div>
             ) : null}
+            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
+              <FeishuHistoryView
+                sessionId={props.state.sessionId}
+                messages={props.state.messages}
+                ownerOpenId={props.state.ownerOpenId}
+                scope={props.state.scope}
+                hasMore={props.state.hasMore}
+                loadingMore={props.state.loadingMore}
+                onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                scrollContainerRef={bodyRef}
+              />
+            ) : null}
           </div>
+          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -2062,6 +2075,9 @@ export function SessionsPage(): React.JSX.Element {
     finally { setHistoryLoading(false); }
   };
   const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const historyStateRef = useRef<HistoryState | null>(null);
+  historyStateRef.current = historyState;
+  const historyReqSeqRef = useRef(0);
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -2452,13 +2468,50 @@ export function SessionsPage(): React.JSX.Element {
       if (button) button.disabled = false;
     }
   }, []);
+  const hydrateHistoryReactions = useCallback((sessionId: string, messages: readonly HistoryMessageItem[], seq: number): void => {
+    const ids = messages
+      .filter(m => !m.deleted && m.reactions === undefined && typeof m.messageId === 'string' && m.messageId.startsWith('om_'))
+      .map(m => m.messageId!);
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+        );
+        if (!res.ok || historyReqSeqRef.current !== seq) return;
+        const body = await res.json().catch(() => ({}));
+        if (historyReqSeqRef.current !== seq) return;
+        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
+        if (!byId || typeof byId !== 'object') return;
+        setHistoryState(prev => {
+          if (!prev || prev.sessionId !== sessionId || historyReqSeqRef.current !== seq) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m => (
+              m.messageId && Array.isArray(byId[m.messageId])
+                ? { ...m, reactions: byId[m.messageId] }
+                : m
+            )),
+          };
+        });
+      } catch { /* graceful degradation */ }
+    })();
+  }, []);
+
+  const closeHistoryModal = useCallback((): void => {
+    historyReqSeqRef.current += 1;
+    setHistoryState(null);
+  }, []);
+
   const openHistoryModal = useCallback((row: any): void => {
     if (!sessionSupports(row, 'history')) return;
+    const seq = ++historyReqSeqRef.current;
     setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
     void (async () => {
       try {
         const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
         const body = await r.json().catch(() => ({}));
+        if (historyReqSeqRef.current !== seq) return;
         if (!r.ok || body?.ok === false) {
           const errCode = String(body?.error ?? r.status);
           let staleHint: HistoryState['staleHint'];
@@ -2479,16 +2532,66 @@ export function SessionsPage(): React.JSX.Element {
               }
             } catch { /* raw not_found only */ }
           }
+          if (historyReqSeqRef.current !== seq) return;
           setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
           return;
         }
-        const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages, ownerOpenId: body.ownerOpenId } : prev);
+        const messages: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        const scope = body.scope === 'chat' ? 'chat' : 'thread';
+        setHistoryState(prev => prev?.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages,
+          ownerOpenId: body.ownerOpenId,
+          scope,
+          hasMore: Boolean(body.hasMore && body.pageToken),
+          pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+        } : prev);
+        hydrateHistoryReactions(row.sessionId, messages, seq);
       } catch (e) {
+        if (historyReqSeqRef.current !== seq) return;
         setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
       }
     })();
-  }, []);
+  }, [hydrateHistoryReactions]);
+
+  const loadMoreSessionHistory = useCallback((): void => {
+    const current = historyStateRef.current;
+    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
+    const { sessionId, pageToken } = current;
+    const seq = historyReqSeqRef.current;
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true } : prev);
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
+        );
+        const body = await r.json().catch(() => ({}));
+        if (historyReqSeqRef.current !== seq) return;
+        if (!r.ok || body?.ok === false) {
+          setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+          return;
+        }
+        const older: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        setHistoryState(curr => {
+          if (!curr || curr.sessionId !== sessionId || historyReqSeqRef.current !== seq) return curr;
+          const seen = new Set(curr.messages.map(m => m.messageId).filter(Boolean));
+          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
+          return {
+            ...curr,
+            loadingMore: false,
+            messages: [...uniqueOlder, ...curr.messages],
+            hasMore: Boolean(body.hasMore && body.pageToken),
+            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+          };
+        });
+        hydrateHistoryReactions(sessionId, older, seq);
+      } catch {
+        if (historyReqSeqRef.current !== seq) return;
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
 
   const openTerminalModal = useCallback((row: any): void => {
     if (!dashboardShellAllowsWebTerminal()) return;
@@ -2971,7 +3074,7 @@ export function SessionsPage(): React.JSX.Element {
         suspendSession={suspendSession}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
-      <HistoryModal state={historyState} onClose={() => setHistoryState(null)} />
+      <HistoryModal state={historyState} onClose={closeHistoryModal} onLoadMore={loadMoreSessionHistory} />
       {createDialogEl ? createPortal(
         <CreateSessionDialog
           dialog={createDialogEl}
