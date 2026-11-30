@@ -73,10 +73,15 @@ function signedAssertion(options: SignedAssertionOptions = {}): {
   const signingInput = `${header}.${payload}`;
   let signature = sign(null, Buffer.from(signingInput), signKey).toString('base64url');
   if (options.mutateSignature) {
-    // Flip one base64url payload character; the bytes still decode but the
-    // Ed25519 signature no longer matches.
-    const last = signature[signature.length - 1]!;
-    signature = signature.slice(0, -1) + (last === 'A' ? 'B' : 'A');
+    // Mutate the DECODED signature bytes. Flipping the last base64url
+    // character is unreliable: a 64-byte Ed25519 signature encodes to 86 chars,
+    // and the final char carries only the top 2 bits of the last byte, so an
+    // adjacent-alphabet swap such as A→B decodes to identical bytes for the
+    // ~1/4 of signatures whose last char is A (measured 520/2000). Flipping
+    // byte 0's low bit changes the signature deterministically.
+    const signatureBytes = Buffer.from(signature, 'base64url');
+    signatureBytes[0] = signatureBytes[0]! ^ 0x01;
+    signature = signatureBytes.toString('base64url');
   }
   return { assertion: `${signingInput}.${signature}`, headers, target, body };
 }
