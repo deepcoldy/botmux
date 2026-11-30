@@ -15,7 +15,6 @@ import {
   type SecretaryV2HostDeps,
 } from '../../src/secretary-v2/host.js';
 import { secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
-import { legacyOwnerUnionResolver, runSecretaryV2MigrateCommand } from '../../src/secretary-v2/migrate-cli.js';
 import { writeFileSync } from 'node:fs';
 import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
@@ -501,7 +500,7 @@ describe('secretary v2 wiring helpers', () => {
   });
 });
 
-describe('secretary v2 review r1: live target checks, topic roots, schedules, executor mapping, migrate CLI', () => {
+describe('secretary v2 review r1: live target checks, topic roots, schedules, executor mapping', () => {
   it('rejects a root-DM write when the owner leaves the target group after the cached authorization', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
@@ -642,21 +641,6 @@ describe('secretary v2 review r1: live target checks, topic roots, schedules, ex
     const live = secretaryFactsForLiveTurn({ larkAppId: APP, sessionId: 'sess', chatId: GROUP, workerGeneration: 1, origin: { turnId: 'om_bot_reply' } });
     expect(live).toMatchObject({ topicId: TOPIC, caller: { senderType: 'bot', unionId: EXEC_UNION } });
   });
-
-  it('migrate CLI dry-runs by default, needs the dry-run fingerprint to apply and never publishes an empty ledger', () => {
-    const dataDir = makeDataDir();
-    writeFileSync(join(dataDir, 'secretary-owner-unions-cli_abc.json'), JSON.stringify({ ou_owner: 'on_owner', ou_bad: 'ou_not_union' }));
-    const resolve = legacyOwnerUnionResolver(dataDir);
-    expect(resolve('cli_abc', 'ou_owner')).toBe('on_owner');
-    expect(resolve('cli_abc', 'ou_bad')).toBeNull();
-    expect(resolve('../x', 'ou_owner')).toBeNull();
-    const dry = runSecretaryV2MigrateCommand(dataDir, []);
-    expect(dry.code).toBe(0);
-    const fp = JSON.parse(dry.output).legacySnapshotFingerprint as string;
-    expect(runSecretaryV2MigrateCommand(dataDir, ['--apply']).code).toBe(1);
-    expect(runSecretaryV2MigrateCommand(dataDir, ['--apply', '--fingerprint', 'stale']).output).toContain('不一致');
-    expect(runSecretaryV2MigrateCommand(dataDir, ['--apply', '--fingerprint', fp]).output).toContain('空总账');
-  });
 });
 
 describe('secretary v2 review r1 (Evoker): lock order, task.new ordering, reopen, receipts, close replay', () => {
@@ -729,7 +713,7 @@ describe('secretary v2 review r1 (Evoker): lock order, task.new ordering, reopen
   });
 });
 
-describe('secretary v2 review r2 (Alex): live projections and migration publish gate', () => {
+describe('secretary v2 review r2 (Alex): live projections', () => {
   it('stops injecting a group into the root board on the very next turn after the owner leaves (hot cache)', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
@@ -747,20 +731,6 @@ describe('secretary v2 review r2 (Alex): live projections and migration publish 
     let calls = 0;
     const leaving = () => { if (++calls === 2) world.ownerChats.delete(OTHER); return facts; };
     expect((await run(world, leaving, { action: 'find', keyword: 'needle' })).text).toContain('共 0 条');
-  });
-
-  it('checks the fingerprint and non-emptiness on the snapshot it actually publishes, leaving the target untouched otherwise', async () => {
-    const { runSecretaryV2Migration } = await import('../../src/secretary-v2/migrate.js');
-    const { existsSync } = await import('node:fs');
-    const { secretaryV2RootDir } = await import('../../src/secretary-v2/bindings.js');
-    const dataDir = makeDataDir();
-    const fp = runSecretaryV2Migration({ dataDir, dryRun: true }).legacySnapshotFingerprint;
-    expect(() => runSecretaryV2Migration({ dataDir, dryRun: false, expectedFingerprint: 'reviewed-other', requireNonEmpty: true }))
-      .toThrow(expect.objectContaining({ code: 'secretary_migration_fingerprint_mismatch' }));
-    expect(existsSync(secretaryV2RootDir(dataDir))).toBe(false);
-    expect(() => runSecretaryV2Migration({ dataDir, dryRun: false, expectedFingerprint: fp, requireNonEmpty: true }))
-      .toThrow(expect.objectContaining({ code: 'secretary_migration_empty' }));
-    expect(existsSync(secretaryV2RootDir(dataDir))).toBe(false);
   });
 });
 

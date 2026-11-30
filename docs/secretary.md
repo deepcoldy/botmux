@@ -22,7 +22,6 @@
 
 - 升级后旧群秘书的群内旁听、台账记录、话题巡检与 watch 提醒全部停止，不会再自动运行。
 - 旧数据文件 `group-secretary.json`、`group-secretary-ledger-<appId>.json`、`group-secretary-watches-<appId>.json` 原样留在数据目录里，新版不读取、不导入、也不删除；需要时可自行查阅或归档。
-- `botmux secretary migrate` 只处理旧个人秘书的 SQLite 任务库与 v1 看板，不处理上述群秘书文件。
 
 如需继续使用秘书：
 

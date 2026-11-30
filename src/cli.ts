@@ -24176,19 +24176,6 @@ switch (command) {
       console.log(SECRETARY_V2_USAGE);
       break;
     }
-    if (argv[0] === 'migrate') {
-      // 宿主机运维命令：默认干跑；--apply --fingerprint 才发布 v2 目录（旧数据只读不删）。会话里禁止使用。
-      if (process.env.BOTMUX_SESSION_ID) {
-        console.error('botmux secretary migrate 只能由宿主机运维直接执行，不能在 botmux 会话里使用');
-        process.exitCode = 1;
-        break;
-      }
-      const { runSecretaryV2MigrateCommand } = await import('./secretary-v2/migrate-cli.js');
-      const result = runSecretaryV2MigrateCommand(resolveDataDir(), argv.slice(1));
-      (result.code === 0 ? console.log : console.error)(result.output);
-      process.exitCode = result.code;
-      break;
-    }
     try {
       const action = parseSecretaryV2Args(argv, () => readFileSync(0, 'utf8'));
       const sessionId = process.env.BOTMUX_SESSION_ID;

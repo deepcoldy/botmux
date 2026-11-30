@@ -8,4 +8,3 @@ export * from './bindings.js';
 export * from './store.js';
 export * from './permissions.js';
 export * from './render.js';
-export * from './migrate.js';
