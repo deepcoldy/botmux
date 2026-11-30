@@ -63,7 +63,7 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
         await expect.poll(() => input.getAttribute('aria-invalid')).toBe('true');
         expect(await input.evaluate(node => node === document.activeElement)).toBe(true);
         expect(saves).toHaveLength(0);
-        const command = 'codex-w -c model_provider=llmgw -c model=gemini-4-carbon';
+        const command = 'codex-w -c model_provider=llmgw';
         await input.fill(command);
         await save.click();
         await expect.poll(() => saves.length).toBe(1);
