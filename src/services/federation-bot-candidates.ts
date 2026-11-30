@@ -10,7 +10,7 @@ export interface FederationBotCandidate {
   larkAppId: string; name: string; machineId: string; machineName: string;
   capability: string | null; online: boolean; inChat: boolean;
 }
-type CandidateEvidence = FederationBotCandidate & { dispatchExcluded?: boolean; larkTransportEnabled?: boolean };
+type CandidateEvidence = FederationBotCandidate & { larkTransportEnabled?: boolean };
 
 export function selectFederationBotCandidates(input: CandidateEvidence[], selfAppId: string, limit = 30): FederationBotCandidate[] {
   const grouped = new Map<string, CandidateEvidence[]>();
@@ -20,7 +20,7 @@ export function selectFederationBotCandidates(input: CandidateEvidence[], selfAp
   }
   return [...grouped.entries()].flatMap(([appId, versions]) => {
     if (appId === selfAppId || new Set(versions.map(entry => entry.machineId)).size !== 1
-      || versions.some(entry => entry.dispatchExcluded || entry.larkTransportEnabled === false)) return [];
+      || versions.some(entry => entry.larkTransportEnabled === false)) return [];
     const candidate = versions[0];
     return [{ larkAppId: appId, name: candidate.name.slice(0, 160), machineId: candidate.machineId,
       machineName: candidate.machineName.slice(0, 160), capability: candidate.capability?.slice(0, 500) ?? null,
@@ -42,21 +42,21 @@ export async function federationBotCandidates(dataDir: string, selfAppId: string
       const running = roster.bots.find(entry => entry.larkAppId === bot.larkAppId);
       evidence.push({ larkAppId: bot.larkAppId, name: bot.displayName || running?.name || bot.larkAppId, machineId: local.deploymentId,
         machineName: local.name, capability: running?.capability ?? null, online: online.has(bot.larkAppId), inChat: present.has(bot.larkAppId),
-        dispatchExcluded: bot.dispatchExcluded, larkTransportEnabled: !bot.apiOnly });
+        larkTransportEnabled: !bot.apiOnly });
     }
   }
   for (const { deployment } of listAllFederatedDeployments(dataDir)) {
     for (const bot of deployment.bots) evidence.push({ larkAppId: bot.larkAppId, name: bot.botName,
       machineId: deployment.deploymentId, machineName: deployment.name, capability: bot.capability ?? null,
       online: Date.now() - deployment.lastSeenAt < FEDERATION_STALE_MS, inChat: present.has(bot.larkAppId),
-      dispatchExcluded: bot.dispatchExcluded, larkTransportEnabled: bot.larkTransportEnabled });
+      larkTransportEnabled: bot.larkTransportEnabled });
   }
   for (const hub of await refreshFederationHubRosters(dataDir, fetch, { cache: true })) {
     for (const bot of hub.bots) {
       if (bot.machineId === local.deploymentId) continue;
       evidence.push({ larkAppId: bot.appId, name: bot.name ?? bot.appId, machineId: bot.machineId,
         machineName: bot.machineName ?? bot.machineId, capability: bot.capability ?? null, online: bot.stale === false,
-        inChat: present.has(bot.appId), dispatchExcluded: bot.dispatchExcluded, larkTransportEnabled: bot.larkTransportEnabled });
+        inChat: present.has(bot.appId), larkTransportEnabled: bot.larkTransportEnabled });
     }
   }
   return selectFederationBotCandidates(evidence, selfAppId, options.limit);

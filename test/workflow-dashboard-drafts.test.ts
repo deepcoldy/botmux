@@ -568,19 +568,6 @@ describe('roster rule shared with the Feishu entry', () => {
     const asSteward = await buildV3BotRoster({ orchestratorAppId: STEWARD, bots: BOTS, probe, nameOf });
     expect(asSteward.bots[0]).toMatchObject({ larkAppId: STEWARD, main: true });
   });
-
-  it('buildV3BotRoster leaves out a bot excluded from dispatch, but never the orchestrator', async () => {
-    const probe = {
-      isConfigured: () => true, isDaemonOnline: () => true,
-      inChat: async () => 'yes' as const, opensTopicSessions: async () => 'yes' as const, ensureGrant: async () => {},
-    };
-    const nameOf = (appId: string) => NAMES[appId] ?? appId;
-    const bots = BOTS.map((bot) => (bot.larkAppId === DOC || bot.larkAppId === MAIN ? { ...bot, dispatchExcluded: true } : bot));
-    const roster = await buildV3BotRoster({ orchestratorAppId: MAIN, bots, probe, nameOf });
-    expect(roster.bots.map((bot) => bot.larkAppId)).not.toContain(DOC);
-    expect(roster.excluded.map((entry) => entry.larkAppId)).toContain(DOC);
-    expect(roster.bots.find((bot) => bot.larkAppId === MAIN)).toMatchObject({ main: true });
-  });
 });
 
 it('WorkflowDraftService is exported for the daemon wiring', () => {

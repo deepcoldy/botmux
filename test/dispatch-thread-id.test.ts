@@ -203,7 +203,6 @@ function harness(mode: Mode, options: {
         })),
       };
       if (path === './core/role-resolver.js') return { readRoleDispatchCompletionEnabled: () => false };
-      if (path === './services/dispatch-exclusion.js') return { excludedLocalBotOpenIds: () => new Map() };
       throw new Error('Unexpected import: ' + path);
     },
   };

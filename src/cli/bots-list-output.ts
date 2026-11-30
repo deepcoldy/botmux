@@ -12,8 +12,6 @@ export type BotCollaborationFacts = {
   mentionMode: 'always' | 'topic' | 'never' | 'ambient';
   replyMode: 'chat' | 'chat-topic' | 'new-topic' | 'shared';
   transport: boolean;
-  /** Owner marked the bot 不参与调度 (BotConfig.dispatchExcluded). */
-  dispatchExcluded?: boolean;
 };
 
 export type BotCollaborationFactsByAppId = Readonly<Record<string, BotCollaborationFacts>>;
@@ -41,9 +39,6 @@ export type BotListOutputEntry = {
     /** Dispatch wakes the target with an @; `mentionable` says whether this openId is reliable. */
     trigger: 'mention';
     workspace: 'required' | 'optional' | 'none' | 'unknown';
-    /** Present (true) only when the owner excluded this bot from dispatch:
-     *  `botmux dispatch` refuses it as an executor. Chat @ still works. */
-    excluded?: true;
   };
   /** Evidence available to an orchestrator before dispatching work to this bot. */
   collaboration: {
@@ -163,14 +158,13 @@ export const collaborationHelp = {
   },
 } as const;
 
-function dispatchGuide(capability: string | null | undefined, facts?: BotCollaborationFacts): BotListOutputEntry['dispatch'] {
+function dispatchGuide(capability: string | null | undefined): BotListOutputEntry['dispatch'] {
   const workspace = capability?.match(/\bworkspace\s*:\s*(required|optional|none)\b/i)?.[1]?.toLowerCase();
   return {
     trigger: 'mention',
     workspace: workspace === 'required' || workspace === 'optional' || workspace === 'none'
       ? workspace
       : 'unknown',
-    ...(facts?.dispatchExcluded === true ? { excluded: true as const } : {}),
   };
 }
 
@@ -231,7 +225,7 @@ export function formatChatBotsForCli(
       hasTeamRole: cb.hasTeamRole,
       mentionable: cb.mentionable,
       mentionSource: cb.mentionSource,
-      dispatch: dispatchGuide(cb.capability, factsByAppId[cb.larkAppId]),
+      dispatch: dispatchGuide(cb.capability),
     } satisfies Omit<BotListOutputEntry, 'collaboration'>;
     return { ...row, collaboration: collaborationGuide(row, true, factsByAppId[row.larkAppId]) };
   });
@@ -257,7 +251,7 @@ export function formatBotInfoEntriesForCli(
         hasTeamRole: false,
         mentionable: b.larkAppId === currentLarkAppId,
         mentionSource: (b.larkAppId === currentLarkAppId ? 'self' : 'fallback') as 'self' | 'fallback',
-        dispatch: dispatchGuide(null, factsByAppId[b.larkAppId]),
+        dispatch: dispatchGuide(null),
       } satisfies Omit<BotListOutputEntry, 'collaboration'>;
       return { ...row, collaboration: collaborationGuide(row, false, factsByAppId[row.larkAppId]) };
     });

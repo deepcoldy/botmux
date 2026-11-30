@@ -4,10 +4,10 @@ import { selectFederationBotCandidates } from '../src/services/federation-bot-ca
 const bot = (appId: string, overrides = {}) => ({ larkAppId: appId, name: appId, machineId: 'machine',
   machineName: 'host', capability: 'coding', online: false, inChat: false, ...overrides });
 
-it('projects only public fields, excludes self, disabled transport and opted-out bots', () => {
+it('projects only public fields, excludes self and disabled transport', () => {
   const result = selectFederationBotCandidates([
     bot('cli_self'), bot('cli_worker', { secret: 'private', adminUnionIds: ['on_private'] }),
-    bot('cli_excluded', { dispatchExcluded: true }), bot('cli_core', { larkTransportEnabled: false }),
+    bot('cli_core', { larkTransportEnabled: false }),
   ], 'cli_self');
   expect(result).toEqual([bot('cli_worker')]);
 });
@@ -19,7 +19,4 @@ it('deduplicates replicas, preserves ambiguous deployment identity and bounds on
   expect(result.slice(0, 10).every(entry => entry.online)).toBe(true);
   expect(new Set(result.map(entry => entry.larkAppId)).size).toBe(30);
   expect(selectFederationBotCandidates(input.slice(-2), 'cli_self')).toEqual([]);
-});
-it('an excluded replica cannot be reintroduced by an older federation snapshot', () => {
-  expect(selectFederationBotCandidates([bot('cli_worker'), bot('cli_worker', { dispatchExcluded: true })], 'cli_self')).toEqual([]);
 });

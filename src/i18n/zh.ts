@@ -1205,7 +1205,6 @@ export const messages: Record<string, string> = {
   'config.label.autoStartOnGroupJoin': '进群即开工',
   'config.label.autoStartOnNewTopic': '新话题即开工',
   'config.label.chatManagerEnabled': '群负责人（默认接待者）',
-  'config.label.dispatchExcluded': '不参与调度',
   'config.label.disableCliBypass': '关绕过·更安全',
   'config.label.restrictGrantCommands': '被授权人仅对话',
   'config.label.p2pOpen': '私聊全开',

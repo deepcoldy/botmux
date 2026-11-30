@@ -8474,8 +8474,6 @@ function SessionModeSection(props: {
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
   const [chatManagerSharedTopicStatus, setChatManagerSharedTopicStatus] = useState<StatusMessage>(null);
-  const [dispatchExcluded, setDispatchExcluded] = useState(props.bot.dispatchExcluded === true);
-  const [dispatchExcludedStatus, setDispatchExcludedStatus] = useState<StatusMessage>(null);
 
   useEffect(() => {
     setP2p(normalizeP2pMode(props.bot.p2pMode));
@@ -8494,9 +8492,6 @@ function SessionModeSection(props: {
   useEffect(() => {
     setChatManagerSharedTopic(props.bot.chatManagerSharedTopic === true);
   }, [props.bot.chatManagerSharedTopic]);
-  useEffect(() => {
-    setDispatchExcluded(props.bot.dispatchExcluded === true);
-  }, [props.bot.dispatchExcluded]);
 
   async function saveP2p(next: string): Promise<void> {
     const mode = normalizeP2pMode(next);
@@ -8730,19 +8725,6 @@ function SessionModeSection(props: {
         }}
       />
       <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={chatManagerSharedTopicStatus} attr={{ 'data-chat-manager-shared-topic-status': '' }} /></div>
-
-      <ToggleRow
-        checked={dispatchExcluded}
-        disabled={busy === 'dispatchExcluded'}
-        dataAction="toggle-dispatch-excluded"
-        title={tr('botDefaults.dispatchExcludedTitle')}
-        help={tr('botDefaults.dispatchExcludedHelp')}
-        onChange={checked => {
-          setDispatchExcluded(checked);
-          void saveCardMode('dispatchExcluded', { dispatchExcluded: checked }, setDispatchExcludedStatus);
-        }}
-      />
-      <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={dispatchExcludedStatus} attr={{ 'data-dispatch-excluded-status': '' }} /></div>
 
       <footer className="bd-session-mode-footer">{tr('botDefaults.sessionModeFooter')}</footer>
 

@@ -131,7 +131,6 @@ function sanitizeBots(input: unknown): FederatedBot[] {
       // stays undefined → consumers treat undefined as legacy normal (true).
       // Only an explicit boolean is propagated, so a false (apiOnly) survives.
       larkTransportEnabled: typeof r.larkTransportEnabled === 'boolean' ? r.larkTransportEnabled : undefined,
-      ...(r.dispatchExcluded === true ? { dispatchExcluded: true } : {}),
       ownerUnionId: typeof r.ownerUnionId === 'string' ? r.ownerUnionId : undefined,
       ownerName: typeof r.ownerName === 'string' ? r.ownerName : undefined,
     });

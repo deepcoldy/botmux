@@ -183,12 +183,9 @@ function localBots(dataDir: string, live?: LiveBot[]): FederatedBot[] {
   // safe-but-degraded) rather than fail-open and mislabel a core-only bot as
   // normal. A healthy spoke reads config fine and federates the real per-bot value.
   let apiOnlyIds = new Set<string>();
-  let excludedIds = new Set<string>();
   let configReadable = true;
   try {
-    const configs = loadBotConfigs();
-    apiOnlyIds = new Set(configs.filter(b => b.apiOnly === true).map(b => b.larkAppId));
-    excludedIds = new Set(configs.filter(b => b.dispatchExcluded === true).map(b => b.larkAppId));
+    apiOnlyIds = new Set(loadBotConfigs().filter(b => b.apiOnly === true).map(b => b.larkAppId));
   } catch { configReadable = false; }
   return buildTeamRoster(dataDir, undefined, undefined, live).bots.map(b => ({
     larkAppId: b.larkAppId,
@@ -197,7 +194,6 @@ function localBots(dataDir: string, live?: LiveBot[]): FederatedBot[] {
     capability: b.capability,
     hasTeamRole: b.hasTeamRole,
     larkTransportEnabled: configReadable ? !apiOnlyIds.has(b.larkAppId) : false,
-    ...(excludedIds.has(b.larkAppId) ? { dispatchExcluded: true } : {}),
     // owner (union_id+name) federated so the hub can pull owners into 拉群
     ownerUnionId: b.owner?.unionId,
     ownerName: b.owner?.name,

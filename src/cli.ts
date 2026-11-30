@@ -18737,22 +18737,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       console.error(`--bot-app 不是本机已配置 Bot: ${targetAppId}`);
       process.exit(1);
     }
-    if (botConfigs.find(cfg => cfg.larkAppId === targetAppId)?.dispatchExcluded === true) {
-      console.error(`--bot-app ${targetAppId} 已被标记为不参与调度，不能派活给它；请换一个 Bot（群里直接 @ 它聊天不受影响）。`);
-      process.exit(1);
-    }
     if (!parsedBotApps.some(item => item.appId === targetAppId)) parsedBotApps.push({ appId: targetAppId, role });
-  }
-  {
-    const { excludedLocalBotOpenIds } = await import('./services/dispatch-exclusion.js');
-    const excludedByOpenId = excludedLocalBotOpenIds(resolveDataDir(), appId, botConfigs);
-    for (const bot of legacyBots) {
-      const excludedApp = excludedByOpenId.get(bot.openId);
-      if (excludedApp) {
-        console.error(`--bot ${bot.name ?? bot.openId}（${excludedApp}）已被标记为不参与调度，不能派活给它；请换一个 Bot（群里直接 @ 它聊天不受影响）。`);
-        process.exit(1);
-      }
-    }
   }
 
   const dispatchRoute = (path: string, body: Record<string, unknown>) => postCurrentSessionDaemonRoute({
@@ -22262,7 +22247,6 @@ botmux bots — 机器人协作花名册 / 团队补人
           mentionMode: cfg.regularGroupMentionMode ?? 'always',
           replyMode: cfg.chatReplyModes?.[s.chatId] ?? cfg.regularGroupReplyMode ?? 'chat-topic',
           transport: cfg.apiOnly !== true,
-          ...(cfg.dispatchExcluded === true ? { dispatchExcluded: true } : {}),
         };
       }
     } catch { /* config unreadable under isolation: all facts stay unknown */ }

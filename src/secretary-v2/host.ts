@@ -346,6 +346,7 @@ export const SECRETARY_V2_RULES = [
   '6. 需要看现场用 botmux secretary read <ref>；需要推一下用 botmux secretary nudge <ref> --text …（只能推任务所在的群或话题）。',
   '7. 查历史用 botmux secretary find <关键词>；看树用 botmux secretary node show。',
   '8. 巡检：只在根私聊用 botmux schedule 建每 2 小时一次的巡检，提示词里写明先跑 botmux secretary node show（巡检回合不会自动注入总账）；到点只看超过 4 小时没动静的 doing 任务，read 现场后必要时 nudge，完成或卡住就改成 delivered / waiting_you。',
+  '9. 主人在对话里说过哪些 Bot 不要派活（或只派给谁），选执行者时照办。',
   '</secretary_rules>',
 ].join('\n');
 

@@ -9,7 +9,7 @@ export interface FederationHubRoster {
   membership: RemoteMembership;
   deploymentIds: string[];
   bots: Array<{ appId: string; machineId: string; unionId?: string; adminUnionIds?: string[]; dispatchAdminUnionIds?: string[];
-    larkTransportEnabled?: boolean; dispatchExcluded?: boolean; stale?: boolean;
+    larkTransportEnabled?: boolean; stale?: boolean;
     name?: string; machineName?: string; capability?: string | null }>;
 }
 
@@ -100,7 +100,7 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
       });
       if (!response.ok) return;
       const roster = await response.json() as { ok?: boolean; deployments?: Array<{ id?: string; local?: boolean }>;
-        bots?: Array<{ larkAppId?: string; name?: string; capability?: string | null; botUnionId?: string; adminUnionIds?: unknown; dispatchAdminUnionIds?: unknown; larkTransportEnabled?: boolean; dispatchExcluded?: unknown;
+        bots?: Array<{ larkAppId?: string; name?: string; capability?: string | null; botUnionId?: string; adminUnionIds?: unknown; dispatchAdminUnionIds?: unknown; larkTransportEnabled?: boolean;
           deployment?: { id?: string; name?: string; local?: boolean; stale?: boolean } }> };
       if (roster.ok !== true || !Array.isArray(roster.deployments)) return;
       const hubs = roster.deployments.filter(deployment => deployment?.local === true);
@@ -126,7 +126,6 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
               && bot.dispatchAdminUnionIds.every(admin => typeof admin === 'string' && admin.startsWith('on_'))
               ? [...new Set(bot.dispatchAdminUnionIds)] as string[] : [],
           larkTransportEnabled: bot.larkTransportEnabled,
-          ...(bot.dispatchExcluded === true ? { dispatchExcluded: true } : {}),
           stale: bot.deployment.stale !== false,
           ...(typeof bot.botUnionId === 'string' ? { unionId: bot.botUnionId } : {}) }];
       }) : [];

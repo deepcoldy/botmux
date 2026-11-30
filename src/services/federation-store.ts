@@ -25,10 +25,6 @@ export interface FederatedBot {
    *  versions; ABSENT means a pre-capability spoke → treated as legacy normal
    *  (true) for backward compatibility. */
   larkTransportEnabled?: boolean;
-  /** Owner marked this bot "不参与调度" (BotConfig.dispatchExcluded): peers must
-   *  not pick it as a dispatch executor. Only an explicit `true` is
-   *  federated; absent = participates (legacy spokes never send it). */
-  dispatchExcluded?: boolean;
   /** Tenant-stable bot id (used by P2 拉群 to add the bot cross-app). */
   botUnionId?: string;
   adminUnionIds?: string[];

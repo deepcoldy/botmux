@@ -154,8 +154,6 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   chatManagerEnabled: boolean;
   /** 共享回复模式下，群负责人免 @ 接的顶层消息也开话题，默认关。 */
   chatManagerSharedTopic: boolean;
-  /** 不参与调度（见 BotConfig.dispatchExcluded），默认关。 */
-  dispatchExcluded: boolean;
   autoStartExcludedChats: string[];
   /** 主动开工 — 入群执行命令开关（不经 LLM，见 BotConfig.groupJoinCommandEnabled）。 */
   groupJoinCommandEnabled: boolean;
@@ -216,7 +214,6 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
-      dispatchExcluded: c.dispatchExcluded === true,
       autoStartExcludedChats: c.autoStartExcludedChats ?? [],
       groupJoinCommandEnabled: c.groupJoinCommandEnabled === true,
       groupJoinCommand: typeof c.groupJoinCommand === 'string' ? c.groupJoinCommand : '',
@@ -266,7 +263,6 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
-      dispatchExcluded: false,
       autoStartExcludedChats: [],
       groupJoinCommandEnabled: false,
       groupJoinCommand: '',
@@ -415,7 +411,6 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
-    apply(entry, 'dispatchExcluded', patch.dispatchExcluded);
     if (patch.autoStartExcludedChats !== undefined) {
       if (patch.autoStartExcludedChats.length) entry.autoStartExcludedChats = patch.autoStartExcludedChats;
       else delete entry.autoStartExcludedChats;
@@ -468,7 +463,6 @@ async function updateBotCardPrefsInternal(
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
-        dispatchExcluded: entry.dispatchExcluded === true,
         autoStartExcludedChats: entry.autoStartExcludedChats ?? [],
         groupJoinCommandEnabled: entry.groupJoinCommandEnabled === true,
         groupJoinCommand: typeof entry.groupJoinCommand === 'string' ? entry.groupJoinCommand : '',
@@ -605,9 +599,6 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.chatManagerSharedTopic !== undefined) {
     bot.config.chatManagerSharedTopic = patch.chatManagerSharedTopic || undefined;
-  }
-  if (patch.dispatchExcluded !== undefined) {
-    bot.config.dispatchExcluded = patch.dispatchExcluded || undefined;
   }
   if (patch.groupJoinCommandEnabled !== undefined) {
     bot.config.groupJoinCommandEnabled = patch.groupJoinCommandEnabled || undefined;
