@@ -335,6 +335,7 @@ describe('handleCodexCapacityRetry', () => {
 
     const fork = harness.forkedCalls[0];
     expect(fork.spawnModelOverride).toBe('gpt-5.4');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.4', previousSpawnModelOverride: undefined });
     expect(fork.modelPin).toBeUndefined();
     expect(fork.opts.resume).toBe(true);
     expect(fork.opts.turnId).toMatch(new RegExp(`^${CODEX_CAPACITY_FALLBACK_TURN_PREFIX}`));
@@ -359,6 +360,21 @@ describe('handleCodexCapacityRetry', () => {
     expect(harness.askInputs).toHaveLength(2);
     expect(harness.askInputs[1]?.requestId).toBe(`${nextTurnId}:gpt-5.4:gpt-5.3-codex`);
     expect(harness.forkedCalls[1]?.spawnModelOverride).toBe('gpt-5.3-codex');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.3-codex', previousSpawnModelOverride: undefined });
+    settleCodexCapacityFallback(ds, 'turn_terminal:completed', ds.lastCliInputTurnId);
+    expect(ds.codexCapacityFallback).toBeUndefined();
+    expect(ds.codexCapacityOverride?.model).toBe('gpt-5.3-codex');
+  });
+
+  it('retains the original trigger override across repeated temporary downgrades', async () => {
+    const ds = makeDs({ spawnModelOverride: 'trigger-model' });
+    const harness = makeDeps(ds);
+    handleCodexCapacityRetry(ds, makeTrigger(ds).trigger, harness.deps);
+    await flushMicrotasks();
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.4', previousSpawnModelOverride: 'trigger-model' });
+    handleCodexCapacityRetry(ds, makeTrigger(ds, { turnId: ds.lastCliInputTurnId, model: 'gpt-5.4', worker: ds.worker }).trigger, harness.deps);
+    await flushMicrotasks();
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-5.3-codex', previousSpawnModelOverride: 'trigger-model' });
   });
 
   it('moves both current and pending turn to the hop turn and rotates slots so the new card never reuses the prior uuid', async () => {
@@ -596,6 +612,7 @@ describe('handleCodexCapacityRetry', () => {
     await flushMicrotasks();
 
     expect(ds.spawnModelOverride).toBe('gpt-6.1-sol');
+    expect(ds.codexCapacityOverride).toBeUndefined();
     expect(ds.activeInteractiveTurn?.turnId).toBe(TURN);
     expect(ds.codexCapacityFallback?.declinedForTurn).toBe(true);
     expect(reply).toHaveBeenCalledWith(expect.stringContaining('失败'));

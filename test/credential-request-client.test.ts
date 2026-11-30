@@ -76,7 +76,7 @@ describe('requestCredentialAuthorization', () => {
     ['429 request_cap', 429, { error: 'request_cap' }, { reason: 'request_cap' }],
     ['429 rate_limited', 429, { error: 'rate_limited' }, { reason: 'failed', detail: 'http 429 rate_limited' }],
     ['403', 403, { error: 'machine_mismatch' }, { reason: 'failed', detail: 'http 403 machine_mismatch' }],
-    ['503', 503, { error: 'store_unavailable' }, { reason: 'failed', detail: 'http 503 store_unavailable' }],
+    ['503', 503, { error: 'store_unavailable' }, { reason: 'failed', detail: 'http 503 store_unavailable',writeOutcomeUnknown:true }],
   ])('classifies %s', async (_label, status, json, expected) => {
     const { http } = fakeHttp([{ status, json }]);
     expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({ ok: false, ...expected });
@@ -85,7 +85,7 @@ describe('requestCredentialAuthorization', () => {
   it('sends one request only after a network error and never throws', async () => {
     const { calls, http } = fakeHttp([new Error('socket hang up'), { status: 200, json: { ok: true, status: 'sent' } }]);
     const r = await requestCredentialAuthorization(REQ, { binding: BINDING, http });
-    expect(r).toEqual({ ok: false, reason: 'failed', detail: 'socket hang up' });
+    expect(r).toEqual({ ok: false, reason: 'failed', detail: 'socket hang up',writeOutcomeUnknown:true });
     expect(calls).toHaveLength(1);
   });
 
