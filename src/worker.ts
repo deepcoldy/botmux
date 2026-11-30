@@ -566,7 +566,7 @@ import { TraexTurnCompletionTracker } from './services/traex-turn-completion.js'
 import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
-import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid } from './services/coco-transcript.js';
+import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
 import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -44984,8 +44984,15 @@ async function spawnCliBody(
       adapterSessionId: effectiveAdapterSessionId,
     });
   } else if (cfg.cliId === 'coco') {
-    const eventsPath = cocoEventsPathForSession(effectiveAdapterSessionId);
-    codexBridgeAttach(eventsPath, effectiveResume ? 'baseline-existing' : 'fresh-empty');
+    const source = resolveCocoSpawnTranscript({
+      adapterSessionId: effectiveAdapterSessionId,
+      cliSessionId: effectiveCliSessionId,
+      resume: effectiveResume,
+      reattached: actuallyReattachedPersistent,
+      cliPid: adapterInputHandle(backend).cliPid ?? cliPid ?? undefined,
+    });
+    if (source.observedSessionId) persistCliSessionId(source.observedSessionId);
+    codexBridgeAttach(source.eventsPath, source.mode);
     codexBridgeStartTimer();
   } else if (cfg.cliId === 'doubao') {
     // Doubao's native snowflake session id is unknown until the first submit
