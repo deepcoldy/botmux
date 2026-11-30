@@ -30,6 +30,8 @@ interface FooterRun { card: any; raw: string; stderr: string }
 
 function runSend(input: {
   args: string[];
+  requireMentionDecision?: boolean;
+  body?: { text: string; source: 'stdin' | 'file' };
   binding?: 'verified' | 'forged' | 'absent';
   humanSender?: string;
   ownerOpenId?: string;
@@ -123,7 +125,13 @@ function runSend(input: {
       writeFileSync(image, 'png-bytes');
       uploadArgs.push('--images', image);
     }
-    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...uploadArgs, ...input.args], {
+    const bodyArgs: string[] = [];
+    if (input.body?.source === 'file') {
+      const contentPath = join(root, 'message.md');
+      writeFileSync(contentPath, input.body.text);
+      bodyArgs.push('--content-file', contentPath);
+    }
+    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...uploadArgs, ...bodyArgs, ...input.args], {
       cwd: repoRoot,
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -136,8 +144,15 @@ function runSend(input: {
             `cli_dispatcher:sid_dispatcher_in_topic:${input.dispatcherSessionDuringUpload}`,
         } : {}),
       },
+      ...(input.body?.source === 'stdin' ? { input: input.body.text } : {}),
       encoding: 'utf8', timeout: 60_000,
     });
+    if (input.requireMentionDecision) {
+      expect(result.status, String(result.stderr)).toBe(2);
+      expect(String(result.stderr)).toContain('--mention-back');
+      expect(String(result.stdout)).not.toContain('CAPTURE_REPLY=');
+      return { card: undefined, raw: '', stderr: String(result.stderr) };
+    }
     expect(result.status, String(result.stderr)).toBe(0);
     const captured = String(result.stdout).split('\n').find(line => line.startsWith('CAPTURE_REPLY='));
     expect(captured, String(result.stdout) + String(result.stderr)).toBeDefined();
@@ -281,5 +296,71 @@ describe('a dispatched sub-topic must not @-address the dispatcher bot', () => {
   it('still addresses the dispatcher when the topic has no binding', () => {
     const { raw } = runSend({ args: ['--mention-back', '结果已交回原会话。'], binding: 'absent' });
     expect(raw).toContain(`<at id=${DISPATCHER}>`);
+  });
+});
+
+describe('explicit-only addressing keeps prose literal', () => {
+  it('still requires an explicit addressing decision', () => {
+    runSend({
+      args: ['--no-auto-mention', '请 @Dispatcher 核对。'],
+      binding: 'absent', requireMentionDecision: true,
+    });
+  });
+
+  it('notifies the explicit recipient without auto-mentioning a second bot', () => {
+    const { card, raw } = runSend({
+      args: ['--mention', `${HUMAN}:Reviewer`, '--no-auto-mention', '同步 @Dispatcher 的变更，请 @Reviewer 核对。'],
+      binding: 'absent', resolveVia: 'crossRef',
+    });
+    expect(raw).toContain('@Dispatcher 的变更');
+    expect(raw).toContain('@Reviewer 核对');
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+    expect(footerText(card)).toContain(`<at id=${HUMAN}>`);
+    expect(raw.match(new RegExp(`<at id=${HUMAN}>`, 'g'))).toHaveLength(1);
+  });
+
+  it('keeps the existing mention-back recipient, with the address in the footer', () => {
+    const { card, raw } = runSend({
+      args: ['--mention-back', '--no-auto-mention', '同步 @Dispatcher 的变更。示例：`@Dispatcher`'],
+      binding: 'absent', resolveVia: 'crossRef',
+    });
+    expect(raw).toContain('@Dispatcher 的变更');
+    expect(raw).toContain('`@Dispatcher`');
+    expect(footerText(card)).toContain(`<at id=${DISPATCHER}>`);
+    expect(raw.match(new RegExp(`<at id=${DISPATCHER}>`, 'g'))).toHaveLength(1);
+  });
+
+  it.each(['stdin', 'file'] as const)('keeps literal Markdown mentions read from %s', source => {
+    const { card, raw } = runSend({
+      args: ['--mention', `${HUMAN}:Reviewer`, '--no-auto-mention'],
+      body: { source, text: '同步 @Dispatcher 的结果。\n\n`@Reviewer`' },
+      binding: 'absent', resolveVia: 'crossRef',
+    });
+    expect(raw).toContain('@Dispatcher 的结果');
+    expect(raw).toContain('`@Reviewer`');
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+    expect(footerText(card)).toContain(`<at id=${HUMAN}>`);
+  });
+
+  it('preserves the explicit dispatcher guard when targeting the same delegated topic', () => {
+    const { raw } = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '--no-auto-mention', '记录 @Dispatcher 的进展。'],
+      binding: 'verified', resolveVia: 'crossRef',
+    });
+    expect(raw).toContain('@Dispatcher');
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+  });
+
+  it('keeps custom-card Markdown literal and mentions the explicit recipient only in the footer', () => {
+    const custom = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '关于 @Dispatcher 的交付，请 @Reviewer 看这里。' },
+    ] } });
+    const { card, raw } = runSend({
+      args: ['--mention', `${HUMAN}:Reviewer`, '--no-auto-mention', '--card-json', custom],
+      binding: 'absent', resolveVia: 'crossRef',
+    });
+    expect(card.body.elements[0].content).toContain('@Reviewer 看这里');
+    expect(footerText(card)).toContain(`<at id=${HUMAN}>`);
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
   });
 });

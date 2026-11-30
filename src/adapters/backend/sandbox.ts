@@ -1878,6 +1878,7 @@ export interface RelayRequest {
 const RELAY_FLAGS_NOVAL = new Set([
   '--mention-back',
   '--no-mention',
+  '--no-auto-mention',
   '--no-quote',
   '--voice',
   '--slash',
