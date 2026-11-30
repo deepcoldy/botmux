@@ -6312,13 +6312,6 @@ export function createLarkEventDispatcherRuntime(
                 appId: larkAppId, chatId: receipt.chatId, rootMessageId: receipt.messageId, groupChatId: chatId,
                 groupMessageId: messageId, ownerOpenId: user, createdAtMs: Date.now(),
               });
-              beforeIntakeWrite();
-              // A bot AppLink opens the viewer's own DM. Never publish a private chat or message ID.
-              const href = `https://${larkHosts(brand).applink}/client/bot/open?appId=${encodeURIComponent(larkAppId)}`;
-              const content = JSON.stringify({ zh_cn: { content: [[{ tag: 'a', text: '打开机器人私聊', href }]] } });
-              await replyMessage(larkAppId, messageId, content, 'post', true,
-                privateIntakeDeliveryId(larkAppId, messageId + '-open-dm'), undefined, { beforeWrite: beforeIntakeWrite })
-                .catch(() => logger.warn('Unable to post the private Oncall chat link to the original question'));
             }
             beforeIntakeWrite();
             const { rootMessageId: privateRoot, chatId: dmChatId } = binding;

@@ -1314,24 +1314,6 @@ describe('strict private Oncall group intake', () => {
     return { chatId: dmChatId, messageId, messageType: 'text', content: JSON.stringify({ text }) };
   }
 
-  function expectOpenPrivateChat(index: number, source: string, host = 'applink.feishu.cn') {
-    const [appId, parent, content, type, threaded, uuid] = mockReplyMessage.mock.calls[index] as unknown as string[];
-    expect([appId, parent, type, threaded]).toEqual([MY_APP_ID, source, 'post', true]);
-    expect(uuid).toBeTruthy();
-    expect(JSON.parse(content)).toEqual({ zh_cn: { content: [[{
-      tag: 'a', text: expect.any(String), href: `https://${host}/client/bot/open?appId=${MY_APP_ID}`,
-    }]] } });
-  }
-
-  it('still starts the private consultation when the group link cannot be delivered', async () => {
-    mockPrivateForward.mockResolvedValueOnce(textReceipt('om_dm_link_failure_root', 'question'));
-    mockReplyMessage.mockRejectedValueOnce(new Error('reply forbidden'));
-    await deliver(groupAsk('om_group_link_failure', 'question'));
-    expectOpenPrivateChat(0, 'om_group_link_failure');
-    expect(handlers.handleNewTopic).toHaveBeenCalledExactlyOnceWith(expect.anything(),
-      expect.objectContaining({ chatId: dmChatId, anchor: 'om_dm_link_failure_root' }));
-  });
-
   it('waits for the receipt and first turn when a DM reply arrives during the send', async () => {
     const receipt = Promise.withResolvers<ReturnType<typeof textReceipt>>();
     mockPrivateForward.mockReturnValueOnce(receipt.promise);
@@ -1423,8 +1405,6 @@ describe('strict private Oncall group intake', () => {
       expect.objectContaining({ durablePrimaryDispatch: expect.objectContaining({ attempt: 3 }) }),
     );
     expect(mockPrivateForward).toHaveBeenCalledOnce();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expectOpenPrivateChat(0, seed.message.message_id);
   });
 
   it('dispatches two group questions only to their respective DM threads and requires an exact reply', async () => {
@@ -1442,9 +1422,7 @@ describe('strict private Oncall group intake', () => {
       expect.objectContaining({ chatId: dmChatId, scope: 'thread', anchor: 'om_funds_root_a' }));
     expect(handlers.handleNewTopic).toHaveBeenNthCalledWith(2, expect.anything(),
       expect.objectContaining({ chatId: dmChatId, anchor: 'om_funds_root_b' }));
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
-    expectOpenPrivateChat(0, 'om_funds_group_a');
-    expectOpenPrivateChat(1, 'om_funds_group_b');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
 
     handlers.isSessionOwner.mockImplementation(anchor => anchor.startsWith('om_funds_root_'));
     await deliver(dmReply('om_funds_dm_invalid', 'om_funds_root_b', 'ou_other_user'));
@@ -1453,7 +1431,7 @@ describe('strict private Oncall group intake', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(3);
     expect(handlers.handleNewTopic).toHaveBeenLastCalledWith(expect.anything(),
       expect.objectContaining({ chatId: dmChatId, anchor: 'om_funds_dm_unquoted' }));
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
     await deliver(dmReply('om_funds_dm_follow_a', 'om_funds_root_a'));
     expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(expect.anything(),
@@ -1557,8 +1535,7 @@ describe('strict private Oncall group intake', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       message: expect.objectContaining({ message_id: root, message_type: type, content, mentions }),
     }), expect.objectContaining({ chatId: dmChatId, anchor: root }));
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expectOpenPrivateChat(0, ask.message.message_id);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it.each([true, false])('forwards an illustrated post only to its author and reads the DM image (receipt body: %s)', async hasBody => {
@@ -1577,8 +1554,7 @@ describe('strict private Oncall group intake', () => {
     expect(mockPrivateForward).toHaveBeenCalledExactlyOnceWith(MY_APP_ID, seed.message.message_id, { type: 'open_id', id: USER_OPEN_ID },
       expect.any(String), expect.objectContaining({ beforeWrite: expect.any(Function) }));
     expect(mockPrivateIntakeReceipt).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expectOpenPrivateChat(0, seed.message.message_id);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
     expect(handlers.handleNewTopic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       message: expect.objectContaining({ message_type: 'post', message_id: privateRoot, content: copiedContent }),
     }), expect.objectContaining({ chatId: dmChatId, anchor: privateRoot }));
@@ -1591,9 +1567,8 @@ describe('strict private Oncall group intake', () => {
     await deliver(groupAsk('om_unreadable_source', 'private question'));
     expect(mockPrivateForward).toHaveBeenCalledOnce();
     expect(mockPrivateIntakeReceipt).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
-    expectOpenPrivateChat(0, 'om_unreadable_source');
-    expect(mockReplyMessage.mock.calls[1]?.slice(0, 3)).toEqual([MY_APP_ID, root,
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([MY_APP_ID, root,
       '消息已转到私聊，但机器人暂时无法读取内容。请回复这条消息继续咨询。']);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     await deliver(dmReply('om_follow_after_read_error', root));
@@ -1711,8 +1686,7 @@ describe('strict private Oncall group intake', () => {
     expect(capture).toHaveBeenCalledExactlyOnceWith(unrelated);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expectOpenPrivateChat(0, 'om_funds_in_flight_unrelated');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('keeps durable primary capture out while a receipt is commit-unknown', async () => {
@@ -1761,9 +1735,8 @@ describe('strict private Oncall group intake', () => {
     await deliver(groupAsk(`om_private_${kind}_source`, command));
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
-    expectOpenPrivateChat(0, `om_private_${kind}_source`);
-    expect(mockReplyMessage.mock.calls[1]?.slice(0, 3)).toEqual([MY_APP_ID, `om_private_${kind}_root`,
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([MY_APP_ID, `om_private_${kind}_root`,
       '私聊接待暂不支持斜杠命令或话题指令，请直接描述问题。']);
   });
 });
