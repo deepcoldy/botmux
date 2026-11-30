@@ -19,7 +19,7 @@
 // boundary vitest gives for free.
 //
 // Startup per file is expensive. CI distributes the isolated processes across
-// four duration-balanced shards; --timings-output records their real wall times
+// duration-balanced shards; --timings-output records their real wall times
 // for later calibration without changing their isolation boundary.
 //
 // A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` /

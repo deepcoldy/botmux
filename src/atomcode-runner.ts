@@ -79,6 +79,14 @@ const session = new AtomcodeAcpSession({
     nativeSessionId = sessionId;
     if (!closing) output.marker('thread', { threadId: sessionId });
   },
+  onRuntime(runtime) {
+    if (closing || !nativeSessionId) return;
+    output.marker('runtime', { threadId: nativeSessionId, ...runtime });
+  },
+  onReasoningEffort(reasoningEffort) {
+    if (closing || !nativeSessionId) return;
+    output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
+  },
 });
 
 let active: AbortController | undefined;

@@ -5891,7 +5891,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                     else void saveOperationRule(row.id, value);
                   }}>
                   <option value="">{tr('botDefaults.bytedcliPolicyRule.inherit')}</option>
-                  <option value="machine">{tr('botDefaults.bytedcliPolicyRule.machine')}</option>
+                  {row.kind === 'builtin' && row.execution === 'host-git' ? null : <option value="machine">{tr('botDefaults.bytedcliPolicyRule.machine')}</option>}
                   <option value="actor">{tr('botDefaults.bytedcliPolicyRule.actor')}</option>
                   <option value="deny">{tr('botDefaults.bytedcliPolicyRule.deny')}</option>
                 </select></td>

@@ -1159,10 +1159,14 @@ export async function scanChatMemberPages(
  * UI degrades gracefully rather than rendering "undefined". For p2p chats the
  * returned name may be an empty string; treat that as "no display name" and
  * also fall back. */
-export async function getChatName(larkAppId: string, chatId: string): Promise<string | null> {
+export async function getChatName(
+  larkAppId: string,
+  chatId: string,
+  options?: LarkRequestOptions,
+): Promise<string | null> {
   try {
     const c = getBotClient(larkAppId);
-    const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {}, options);
     if (res.code !== 0) return null;
     const name = String(res.data?.name ?? '').trim();
     return name.length > 0 ? name : null;
