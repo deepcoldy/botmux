@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
-  BINARY_TRIGGER_EXACT_PATHS,
+  BINARY_TRIGGER_RULES,
   classifyChangedFiles,
   decideBinaryRun,
   matchBinaryTriggerPath,
   resolvePullRequestChangedFiles,
 } from '../scripts/ci-binary-trigger.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const SCRIPT = join(ROOT, 'scripts/ci-binary-trigger.mjs');
@@ -135,6 +136,7 @@ describe('ci-binary-trigger path classification', () => {
   it.each([
     ['package.json', 'dependencies-and-build-config'],
     ['bun.lock', 'dependencies-and-build-config'],
+    ['bunfig.toml', 'dependencies-and-build-config'],
     ['tsconfig.json', 'dependencies-and-build-config'],
     ['.github/workflows/ci.yml', 'ci-and-release-workflows'],
     ['.github/workflows/release.yml', 'ci-and-release-workflows'],
@@ -191,8 +193,9 @@ describe('ci-binary-trigger path classification', () => {
     expect(matchBinaryTriggerPath('./scripts/build-bun-binary.mjs')).toBe('packaging-and-smoke-scripts');
   });
 
-  it('keeps every exact path in BINARY_TRIGGER_EXACT_PATHS pointing to a real file in the repo', () => {
-    const missing = BINARY_TRIGGER_EXACT_PATHS.filter((rel) => !existsSync(join(ROOT, rel)));
+  it('keeps every exact trigger path pointing to a real file in the repo', () => {
+    const exactPaths = BINARY_TRIGGER_RULES.flatMap((rule) => rule.exact);
+    const missing = exactPaths.filter((rel) => !existsSync(join(ROOT, rel)));
     expect(missing).toEqual([]);
   });
 });
@@ -387,8 +390,11 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       ],
     });
     const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    // Node's runtime-aware runner injects `--import tsx`; resolve it from this
+    // temporary cwd without changing the repository's shared dependencies.
+    symlinkSync(join(ROOT, 'node_modules'), join(runner, 'node_modules'), 'dir');
     const prOutput = join(repo.root, 'github-output-pr.txt');
-    const prRun = spawnSync(process.execPath, [SCRIPT], {
+    const prRun = spawnSyncTsScript(SCRIPT, [], {
       cwd: runner,
       encoding: 'utf8',
       env: {
@@ -404,7 +410,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\n');
 
     const pushOutput = join(repo.root, 'github-output-push.txt');
-    const pushRun = spawnSync(process.execPath, [SCRIPT], {
+    const pushRun = spawnSyncTsScript(SCRIPT, [], {
       cwd: runner,
       encoding: 'utf8',
       env: {

@@ -27,7 +27,7 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
   Object.freeze({
     id: 'dependencies-and-build-config',
     description: 'Dependencies, lockfile (canvas skia tarball pins), and TS build config',
-    exact: Object.freeze(['package.json', 'bun.lock', 'tsconfig.json']),
+    exact: Object.freeze(['package.json', 'bun.lock', 'bunfig.toml', 'tsconfig.json']),
     prefixes: Object.freeze([]),
     patterns: Object.freeze([]),
   }),
@@ -150,10 +150,6 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
     ]),
   }),
 ]);
-
-export const BINARY_TRIGGER_EXACT_PATHS = Object.freeze(
-  BINARY_TRIGGER_RULES.flatMap((rule) => rule.exact),
-);
 
 /** Normalize a repo-relative path to POSIX form without leading `./`. */
 export function normalizeRepoPath(rawPath) {
