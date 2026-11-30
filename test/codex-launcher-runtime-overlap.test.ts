@@ -12,12 +12,11 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { sameRuntime, sameWorker } from '../src/services/session-contract.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
-import { findLaunchedCliPid } from '../src/core/session-discovery.js';
-import { readCodexLiveSessionId } from '../src/services/codex-transcript.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 
 const sleepBin = standaloneSleep();
@@ -54,11 +53,8 @@ child.on('exit', () => process.exit());`);
     if (!leafPid) await new Promise(resolve => setTimeout(resolve, 10));
   }
   expect(leafPid).toBeDefined();
-  await new Promise(resolve => setTimeout(resolve, 30));
-  expect(readProcessStartIdentity(leafPid!), 'native fixture must remain alive').toBeDefined();
-  expect(findLaunchedCliPid(launcher.pid!, 'codex'), 'native fixture must be discoverable').toBe(leafPid);
-  expect(readCodexLiveSessionId(leafPid!), 'native fixture must hold the rollout fd').toBe(sid);
-  const workerProcess = spawn('/bin/sleep', ['120'], { stdio: 'ignore' }); children.push(workerProcess);
+  await waitForCodexLauncherProcessReady(launcher.pid!, leafPid!, sid);
+  const workerProcess = await spawnSleepWorkerAfter(readProcessStartIdentity(leafPid!)!, children);
   const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const, executable, update: { provider: 'none' as const } };
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`, proof: 'process_start' as const, nativeSessionId: sid };
   const leafIdentity = { ...oldIdentity, physicalId: `${leafPid}:${readProcessStartIdentity(leafPid!)}` };

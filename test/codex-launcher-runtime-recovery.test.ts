@@ -5,14 +5,14 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SessionController } from '../src/core/session-controller.js';
 import { survivingConfiguredCodexLeaf } from '../src/core/codex-launcher-runtime-recovery.js';
-import { captureConfiguredCodexExecutable, findLaunchedCliPid } from '../src/core/session-discovery.js';
-import { readCodexLiveSessionId } from '../src/services/codex-transcript.js';
+import { captureConfiguredCodexExecutable } from '../src/core/session-discovery.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 
 const sleepBin = standaloneSleep();
@@ -71,11 +71,8 @@ child.on('exit', () => process.exit());
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   const leafPid = JSON.parse(readFileSync(pidFile, 'utf8')).pid as number;
-  await new Promise(resolve => setTimeout(resolve, 30));
-  expect(readProcessStartIdentity(leafPid), 'native fixture must remain alive').toBeDefined();
-  expect(findLaunchedCliPid(launcher.pid!, 'codex'), 'native fixture must be discoverable').toBe(leafPid);
-  expect(readCodexLiveSessionId(leafPid), 'native fixture must hold the rollout fd').toBe(sid);
-  const workerProcess = spawn('/bin/sleep', ['120'], { stdio: 'ignore' }); children.push(workerProcess);
+  await waitForCodexLauncherProcessReady(launcher.pid!, leafPid, sid);
+  const workerProcess = await spawnSleepWorkerAfter(readProcessStartIdentity(leafPid)!, children);
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`,
     proof: 'process_start' as const, nativeSessionId: sid, configuredExecutable };
   const leafIdentity = { ...oldIdentity, physicalId: `${leafPid}:${readProcessStartIdentity(leafPid)}` };
