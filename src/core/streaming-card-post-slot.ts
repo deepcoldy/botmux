@@ -565,6 +565,12 @@ export function acquireLegacyMigrationStreamingCardPostSlot(
   return { slot, reused: false };
 }
 
+/** The nonce is provisional until the resume POST proves its successor id. */
+export function isResumeStreamingCardPostNonce(ds: DaemonSession): boolean {
+  const resume = sessionSlots.get(ds)?.resume;
+  return resume !== undefined && resume.nonce === ds.streamCardNonce;
+}
+
 export function acquireResumeStreamingCardPostSlot(
   ds: DaemonSession,
   input: ResumeSlotAcquireInput,
