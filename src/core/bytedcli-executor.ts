@@ -28,6 +28,8 @@ export interface BytedcliFrozenAuthority {
   readonly executionIdentity?: 'machine' | 'actor';
   readonly operationPolicy?: BytedcliFrozenOperationPolicy;
   readonly actor?: BytedcliVerifiedActor; readonly recheck: BytedcliAuthorityRecheck;
+  /** Host-verified attended human only; business delegation never grants login control. */
+  readonly personalAuthOpenId?: string;
   /** Frozen host state check without starting delegated provider work. Used
    * only for refusals that expose no business data or execution authority. */
   readonly current?: () => BytedcliExecErrorCode | undefined;

@@ -178,5 +178,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     // Authenticated sentinel: ordinary topics do not have dispatch attempts.
     dispatchAttempt:execution.dispatchAttempt ?? 0,policyFingerprint:fingerprint,
     ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),
+    ...(actor && !delegated && !taskId && caller?.senderType === 'user'
+      ? { personalAuthOpenId: actor.credentialOpenId } : {}),
     ...(operation.execution === 'host-git' ? { gitHost: policy!.gitHost!.toLowerCase() } : {}),recheck,current:synchronousCheck})};
 }

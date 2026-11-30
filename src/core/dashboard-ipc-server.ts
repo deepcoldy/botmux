@@ -363,7 +363,8 @@ import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
 import { isSessionStopped } from './session-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
-import { deliverAuthLink, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
@@ -5809,6 +5810,30 @@ async function handleProviderAuthRequest(
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
 
+/** Only the broker's frozen attended actor can request this notification. */
+async function requestBrokerActorAuthorization(
+  {authority,signal}: Pick<import('./bytedcli-executor.js').BytedcliExecutionRequest,'authority'|'signal'>,
+): Promise<{status:import('./provider-auth-request.js').ProviderAuthStatus}> {
+  const ds = findActiveBySessionId(authority.sessionId);
+  const openId = authority.personalAuthOpenId;
+  if (!ds || ds.larkAppId !== authority.botAppId || !openId) return {status:'unavailable'};
+  return requestBytedcliActorAuthorization(authority,signal,{
+    botConfig:()=>getBot(ds.larkAppId).config,
+    bindingKey:activePlatformCredentialBindingKey,platformPage:platformAuthorizeUrl,
+    locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
+    local:{
+      bytedcliAuthorized:async person=>{
+        const pending=pendingBytedcliChallenge(person);
+        if (pending && (await completeBytedcliLogin(person,pending)).state === 'authorized') return true;
+        const {state}=await describeBytedcliAuth(person);
+        return state === 'unknown' ? 'unknown' : state === 'authorized';
+      },startBytedcliLogin,
+    },
+    deliver:(text,command,isCurrent)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command),
+    platformOutcome:(asked,isCurrent)=>platformCardOutcome(ds,asked,isCurrent),
+  });
+}
+
 /**
  * What the agent and the conversation learn after the platform was asked for an
  * authorization card. The card itself is the platform bot's direct message to
@@ -5843,12 +5868,13 @@ async function platformCardOutcome(
  * whatever else the person lacks in the same message. The agent only ever
  * gets the delivery outcome.
  */
-function authLinkDeliverer(
+export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
-  published: PublishedIdentity, isCurrent?: () => boolean,
+  published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
 ): (text: string, privateCommand: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
-  const privateChat = ds.chatType === 'p2p';
+  const privateChat = ds.chatType === 'p2p' && !directCard;
+  const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
   return async (text, privateCommand) => {
     const others = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
@@ -5860,8 +5886,9 @@ function authLinkDeliverer(
       locale: loc,
       privateCommand,
       replyInPlace: content => replyInSession(ds, content, isCurrent),
-      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to, content),
-      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card) }),
+      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
+        directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
+      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
       isCurrent,
     }).catch(err => {
       logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
@@ -15880,6 +15907,7 @@ export function startIpcServer(opts: {
     canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
     identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
     schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
+    requestActorAuthorization:requestBrokerActorAuthorization,
   }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
   const server: Server = createServer(async (req, res) => {
     requestBytedcliBrokers.set(req, bytedcliBroker);

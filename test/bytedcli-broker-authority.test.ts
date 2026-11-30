@@ -61,6 +61,18 @@ describe('frozen peer business authority',()=>{
     rememberLarkToolDelegation(dataDir,'s-authority','executing-A',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_human',tools:['bytedcli'],dispatchRoot:'root'});
     const delegated=await resolve(f,write);expect(delegated.ok).toBe(true);if(delegated.ok)expect(delegated.authority.actor?.credentialOpenId).toBe('ou_source');
   });
+  it('only a verified attended requester may receive a broker authorization card',async()=>{
+    const f=setup();
+    const direct=await resolve(f,write);
+    expect(direct).toMatchObject({ok:true,authority:{personalAuthOpenId:'ou_A'}});
+    const machine=await resolve(f,read);
+    if(machine.ok)expect(machine.authority).not.toHaveProperty('personalAuthOpenId');
+    f.ds.managedTurnOrigin.trustedCaller={senderType:'bot'};
+    rememberLarkToolDelegation(dataDir,'s-authority','executing-A',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_human',tools:['bytedcli'],dispatchRoot:'root'});
+    const delegated=await resolve(f,write);
+    expect(delegated.ok).toBe(true);
+    if(delegated.ok)expect(delegated.authority).not.toHaveProperty('personalAuthOpenId');
+  });
   it.each(['policy','acl','containment','epoch','binding','worker','identityTurn'])('rejects %s changes after admission',async key=>{
     const f=setup();const result=await resolve(f,write);expect(result.ok).toBe(true);if(!result.ok)return;f.change(key);
     expect(await result.authority.recheck()).toBeDefined();
