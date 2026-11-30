@@ -89,6 +89,37 @@ const STATUS_ROW = new RegExp(
 const PROMPT_ROW = /^[›❯](?:[ \t]|$)/;
 /** Native status cells can be cut off by a cwd wider than the pane. */
 const TRUNCATED_STATUS_ROW = /^[ \t]*(?![^\r\n]*│)\S[^\r\n]* · [^\r\n]*…[ \t]*$/;
+const MODEL_CONTEXT_ROW = /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|—)(?: · [^\r\n]*)?[ \t]*$/;
+
+// Startup diagnostics (e.g. an unparsable SKILL.md) are collected in the
+// bottom warning indicator, right-aligned on the hint row. A wide pane shows
+// `⚠ N warning(s) · f2 to view`; narrow panes degrade it to `⚠ N · f2` and
+// then bare `⚠ N` (measured thresholds: 52 / 25 / 15 cols). It is a notice,
+// not an input owner, so a hint row carrying any of these shapes is still
+// the native composer footer. Below ~25 cols the hint tokens themselves are
+// dropped and the warning indicator becomes the whole footer row.
+const WARNING_INDICATOR = '⚠[ \\t]+\\d+(?:[ \\t]+warnings?[ \\t]+·[ \\t]+f2[ \\t]+to[ \\t]+view|[ \\t]+·[ \\t]+f2)?';
+const WARNING_SUFFIX = `(?:[ \\t]+${WARNING_INDICATOR})?`;
+const WARNING_ONLY_ROW = new RegExp(`^[ \\t]*${WARNING_INDICATOR}[ \\t]*$`);
+const NATIVE_HINT_TOKEN = '(?:\\? for shortcuts|← for agents)';
+const ACCESS_HINT_PREFIX = '(?:(?:[☢▧] )?(?:Full Access|Read Only|Auto Mode|Workspace Edit|Auto|Default)(?: \\(shift\\+tab to cycle\\))?[ \\t]+·[ \\t]+)?';
+function hintWithWarnings(hintToken: string): string {
+  return `${hintToken}(?:[ \\t]+·[ \\t]+${hintToken})*${WARNING_SUFFIX}`;
+}
+const COMPLETE_STATUS_HINT_ROW = new RegExp(`^[ \\t]*${ACCESS_HINT_PREFIX}${hintWithWarnings(NATIVE_HINT_TOKEN)}[ \\t]*$`);
+
+function composerFooterLayout(screen: string) {
+  const rows = stripAnsiScreenText(screen).trimEnd().split(/\r?\n/);
+  let composer = rows.length - 1;
+  while (composer >= 0 && !PROMPT_ROW.test(rows[composer]!)) composer--;
+  if (composer < 0 || !TRAEX_EMPTY_COMPOSER_HINTS.has(rows[composer]!.slice(1).trim())) return;
+  const footer = rows.slice(composer + 1).filter(row => row.trim());
+  // The bottom rule may be a line or a solid row of upper half-blocks.
+  // The solid rule starts at column zero; wrapped draft rows are indented.
+  const hasBottomRule = /^(?:[ \t]*─+|▀{3,})[ \t]*$/.test(footer[0] ?? '');
+  if (hasBottomRule) footer.shift();
+  return { rows, composer, footer, hasBottomRule };
+}
 
 /** Native /model overlays replace the composer. Match only the live tail
  * below the final rule, never an old menu quoted in the transcript. Return
@@ -236,29 +267,29 @@ export function traexSessionRenameSurface(screen: string, command: string): Sess
  * empty-session footer before token usage exists.
  * The worker supplies an authoritative rendered viewport, never raw PTY bytes.
  */
-export function traexRestoredComposerReady(
-  screen: string,
-  opts: {
-    resumedSession?: boolean;
-    requireThreadReady?: boolean;
-    nativeIdleReported?: boolean;
-    /** The footer belongs to a composer holding a draft (the caller blanked
-     * the draft rows). TraeX swaps the native hint row for draft-only hints
-     * then; only traexComposerHoldsInput judges such a surface. */
-    draftFooter?: boolean;
-    /** Rename classification must still parse a draft while a turn is busy. */
-    allowBusy?: boolean;
-  } = {},
+export function traexRestoredComposerReady(screen: string, opts: TraexComposerReadyOptions = {}): boolean {
+  const layout = composerFooterLayout(screen);
+  return !!layout && composerFooterIsReady(layout, opts);
+}
+
+interface TraexComposerReadyOptions {
+  resumedSession?: boolean;
+  requireThreadReady?: boolean;
+  nativeIdleReported?: boolean;
+  /** The footer belongs to a composer holding a draft (the caller blanked
+   * the draft rows). TraeX swaps the native hint row for draft-only hints
+   * then; only traexComposerHoldsInput judges such a surface. */
+  draftFooter?: boolean;
+  /** Rename classification must still parse a draft while a turn is busy. */
+  allowBusy?: boolean;
+}
+
+type ComposerFooterLayout = NonNullable<ReturnType<typeof composerFooterLayout>>;
+
+function composerFooterIsReady(
+  { rows, composer, footer, hasBottomRule }: ComposerFooterLayout,
+  opts: TraexComposerReadyOptions,
 ): boolean {
-  const rows = stripAnsiScreenText(screen).trimEnd().split(/\r?\n/);
-  let composer = rows.length - 1;
-  while (composer >= 0 && !PROMPT_ROW.test(rows[composer]!)) composer--;
-  if (composer < 0 || !TRAEX_EMPTY_COMPOSER_HINTS.has(rows[composer]!.slice(1).trim())) return false;
-  const footer = rows.slice(composer + 1).filter(row => row.trim());
-  // The optional bottom rule can be a line or a solid row of upper half-blocks.
-  // The solid rule starts at column zero; wrapped draft rows are indented.
-  const hasBottomRule = /^(?:[ \t]*─+|▀{3,})[ \t]*$/.test(footer[0] ?? '');
-  if (hasBottomRule) footer.shift();
   if (footer.length < 1 || footer.length > 2) return false;
   // An owned native idle/done proves initialization even when a newer CLI
   // changes its status cells. Still require a known EMPTY prompt and a rule
@@ -300,15 +331,6 @@ export function traexRestoredComposerReady(
   // composer and fail the empty-composer hint check above; anything rendered
   // above an intact composer is covered by the worker's startup-blocker
   // probes and its flush-time re-checks, not by this predicate.
-  // Startup diagnostics (e.g. an unparsable SKILL.md) are collected in the
-  // bottom warning indicator, right-aligned on the hint row. A wide pane shows
-  // `⚠ N warning(s) · f2 to view`; narrow panes degrade it to `⚠ N · f2` and
-  // then bare `⚠ N` (measured thresholds: 52 / 25 / 15 cols). It is a notice,
-  // not an input owner, so a hint row carrying any of these shapes is still
-  // the native composer footer. Below ~25 cols the hint tokens themselves are
-  // dropped and the warning indicator becomes the whole footer row.
-  const warningIndicator = '⚠[ \\t]+\\d+(?:[ \\t]+warnings?[ \\t]+·[ \\t]+f2[ \\t]+to[ \\t]+view|[ \\t]+·[ \\t]+f2)?';
-  const warningSuffix = `(?:[ \\t]+${warningIndicator})?`;
   // A large paste collapses into a `[Pasted Content N chars]` chip and the
   // hint row becomes the chip's own key hint (0.214.1 and 0.216.0, recorded:
   // bold `paste again` + dim ` expand`). Below the provisional composer it is
@@ -317,10 +339,9 @@ export function traexRestoredComposerReady(
   // composer, so only a draft-holding footer may carry it.
   const hintToken = opts.draftFooter
     ? '(?:\\? for shortcuts|← for agents|paste again expand)'
-    : '(?:\\? for shortcuts|← for agents)';
-  const hintOnlyRow = new RegExp(`^[ \\t]*${hintToken}(?:[ \\t]+·[ \\t]+${hintToken})*${warningSuffix}[ \\t]*$`);
-  const warningOnlyRow = new RegExp(`^[ \\t]*${warningIndicator}[ \\t]*$`);
-  const warningOnlyFooter = warningOnlyRow.test(footer[footer.length - 1]!);
+    : NATIVE_HINT_TOKEN;
+  const hintOnlyRow = new RegExp(`^[ \\t]*${hintWithWarnings(hintToken)}[ \\t]*$`);
+  const warningOnlyFooter = WARNING_ONLY_ROW.test(footer[footer.length - 1]!);
   const shortcutOnlyFooter = footer.length === 1 && (hintOnlyRow.test(footer[0]!) || warningOnlyFooter);
   // A fresh 0.214.1 TUI paints this provisional surface BEFORE its app-server
   // thread/start response. It accepts paste then, but drops Enter; the draft
@@ -343,7 +364,7 @@ export function traexRestoredComposerReady(
   // so this arm deliberately trusts the footer-region geometry; revisit it if
   // a future build moves notification content below the composer.
   if (!reportedIdleFooter && !repositoryNotice && !shortcutOnlyFooter
-    && !/^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|—)(?: · [^\r\n]*)?[ \t]*$/.test(footer[0]!)
+    && !MODEL_CONTEXT_ROW.test(footer[0]!)
     && !TRUNCATED_STATUS_ROW.test(footer[0]!)) return false;
   // Only the model cell is initialization evidence; a cwd named "loading"
   // in a later footer cell must not strand an otherwise initialized prompt.
@@ -352,7 +373,7 @@ export function traexRestoredComposerReady(
   // qdh-topic profile) omit the standard permission label, so the second
   // footer row is a bare hint row; on a narrow pane the hint tokens are
   // dropped entirely and only the width-degraded warning indicator remains.
-  if (!reportedIdleFooter && footer.length === 2 && !hintOnlyRow.test(footer[1]!) && !warningOnlyRow.test(footer[1]!)
+  if (!reportedIdleFooter && footer.length === 2 && !hintOnlyRow.test(footer[1]!) && !WARNING_ONLY_ROW.test(footer[1]!)
     && !/^[ \t]*(?:[☢▧] )?(?:Full Access|Read Only|Auto Mode|Workspace Edit|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!)) return false;
   // A login banner can be taller than the nearby live-status region. Inspect
   // all rows above the composer for native login prompts, but do not treat
@@ -362,4 +383,22 @@ export function traexRestoredComposerReady(
   const live = rows.slice(Math.max(0, composer - 3), composer + 1).join('\n');
   return opts.allowBusy === true
     || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|Too many requests right now/i.test(live);
+}
+
+/** A ready composer may hide its Context cell. Before restarting it, require
+ * an identifiable model and complete evidence in the remaining footer. */
+export function traexReadyComposerModelCell(screen: string): string | undefined {
+  const layout = composerFooterLayout(screen);
+  if (!layout || !composerFooterIsReady(layout, {})) return;
+  const [status, hint] = layout.footer;
+  if (!status) return;
+  const cells = status.trim().split(' · ');
+  const [model, cwd] = cells;
+  if (MODEL_CONTEXT_ROW.test(status)) return model;
+  // The cutoff must be in the sole path cell. Other status cells or
+  // unrecognized text after the footer hints leave the screen ambiguous.
+  if (cells.length !== 2 || !TRUNCATED_STATUS_ROW.test(status)
+    || !cwd || !/^(?:\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(cwd)) return;
+  if (hint && !COMPLETE_STATUS_HINT_ROW.test(hint) && !WARNING_ONLY_ROW.test(hint)) return;
+  return model;
 }

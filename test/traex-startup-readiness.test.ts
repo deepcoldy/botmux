@@ -527,6 +527,8 @@ describe('TraeX 0.214.1 managed-config footer variants', () => {
 
   it.each([
     ['ascii dots are not native truncation', LONG_CWD_TRUNCATED.replace('…', '...')],
+    ['text after the ellipsis', LONG_CWD_TRUNCATED.replace('…', '… unexpected text')],
+    ['loading model before truncated cwd', LONG_CWD_TRUNCATED.replace(/^[ \t]*[^·]+ · /, '  loading · ')],
     ['truncated row without cell separators', '  some truncated row without separators…'],
     ['bordered banner row is not a footer cell', '  │ GPT-6.1-Sol · /tmp/repo/compo…'],
     ['unknown label on the second row', '  qdh-topic something unknown'],
