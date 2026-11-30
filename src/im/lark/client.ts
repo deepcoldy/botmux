@@ -49,6 +49,17 @@ import {
 import type { ChatContext } from '../../types.js';
 import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, type ResourceStream } from './resource-range-download.js';
 import { fdWriteAll } from './async-fd.js';
+import {
+  bindCardKitSnapshotId,
+  deleteCardSnapshot,
+  deleteCardSnapshotElement,
+  insertCardSnapshotElements,
+  patchCardSnapshotElement,
+  recordCardSnapshot,
+  replaceCardSnapshotElement,
+  updateCardSnapshotByCardId,
+  updateCardSnapshotElementContent,
+} from '../../dashboard/session-history-card-cache.js';
 
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
@@ -424,6 +435,7 @@ export async function sendMessage(
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
+    if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -497,6 +509,12 @@ export async function replyMessage(
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    if (msgType === 'interactive') {
+      recordCardSnapshot(replyId, body, {
+        larkAppId,
+        ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
+      });
+    }
     logger.info(`Replied ${replyId} to message ${messageId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: messageId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -652,6 +670,63 @@ export async function removeReaction(larkAppId: string, messageId: string, react
     }
     logger.info(`Removed reaction ${reactionId} from message ${messageId}`);
   });
+}
+
+export interface LarkMessageReactionItem {
+  reactionId?: string;
+  emojiType: string;
+  operatorId?: string;
+  operatorType?: string;
+  actionTime?: string;
+}
+
+/**
+ * List emoji reactions on a message via `im.v1.messageReaction.list` (routed
+ * through `larkGet` to avoid empty-GET-body 411s). Caps at 2 pages (100 items)
+ * so high-traffic reactions never stall history rendering.
+ */
+export async function listMessageReactions(
+  larkAppId: string,
+  messageId: string,
+  options?: LarkRequestOptions,
+): Promise<LarkMessageReactionItem[]> {
+  assertLarkTransport(larkAppId, 'listMessageReactions');
+  const c = getBotClient(larkAppId);
+  const items: LarkMessageReactionItem[] = [];
+  let pageToken: string | undefined;
+  const MAX_PAGES = 2;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    options?.signal?.throwIfAborted();
+    const res = await larkGet(
+      c,
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      {
+        page_size: 50,
+        user_id_type: 'open_id',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      },
+      options,
+    );
+    if (res?.code !== 0) {
+      throw larkApiError('list message reactions', res);
+    }
+    for (const raw of res.data?.items ?? []) {
+      const emojiType = typeof raw?.reaction_type?.emoji_type === 'string'
+        ? raw.reaction_type.emoji_type.trim()
+        : '';
+      if (!emojiType) continue;
+      items.push({
+        ...(typeof raw?.reaction_id === 'string' ? { reactionId: raw.reaction_id } : {}),
+        emojiType,
+        ...(typeof raw?.operator?.operator_id === 'string' ? { operatorId: raw.operator.operator_id } : {}),
+        ...(typeof raw?.operator?.operator_type === 'string' ? { operatorType: raw.operator.operator_type } : {}),
+        ...(typeof raw?.action_time === 'string' ? { actionTime: raw.action_time } : {}),
+      });
+    }
+    if (!res.data?.has_more || !res.data?.page_token) break;
+    pageToken = res.data.page_token;
+  }
+  return items;
 }
 
 /**
@@ -1338,6 +1413,7 @@ export async function deleteMessage(
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return outcomeFor(res.code);
       }
+      deleteCardSnapshot(messageId);
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
@@ -1555,11 +1631,12 @@ export async function updateMessage(
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     if (beforeWrite) await beforeWrite(topicLookup.lookup);
     const c = getBotClient(larkAppId);
+    const stampedContent = stampBotmuxCallbackMarkers(cardJson);
     let res: any;
     try {
       res = await c.im.v1.message.patch({
         path: { message_id: messageId },
-        data: { content: stampBotmuxCallbackMarkers(cardJson) },
+        data: { content: stampedContent },
       });
     } catch (err: any) {
       const code = getLarkErrorCode(err);
@@ -1576,6 +1653,7 @@ export async function updateMessage(
       if (res.code === LARK_CODE_MESSAGE_UPDATE_EXPIRED) throw new MessageUpdateExpiredError(messageId);
       throw larkApiError('update message', res);
     }
+    recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
   });
 }
@@ -1638,6 +1716,7 @@ export async function resolveCardKitId(larkAppId: string, messageId: string): Pr
     }
     const cardId = res.data?.card_id;
     if (!cardId) throw new Error('CardKit id conversion returned no card_id');
+    bindCardKitSnapshotId(cardId, messageId);
     return cardId;
   });
 }
@@ -1664,6 +1743,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
       if (response.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
       throw larkApiError('update CardKit card', response);
     }
+    updateCardSnapshotByCardId(cardId, content, messageId);
   });
 }
 
@@ -1724,6 +1804,7 @@ export async function updateCardStreamElementContent(
     if (res.code !== 0) {
       throw larkApiError('stream CardKit element content', res);
     }
+    updateCardSnapshotElementContent(cardId, elementId, content, messageId);
   });
 }
 
@@ -1749,6 +1830,7 @@ export async function patchCardStreamElement(
     if (res.code !== 0) {
       throw larkApiError('patch CardKit element', res);
     }
+    patchCardSnapshotElement(cardId, elementId, partialElement, messageId);
   });
 }
 
@@ -1785,6 +1867,7 @@ export async function insertCardElements(
       },
     });
     if (res.code !== 0) throw larkApiError('insert CardKit elements', res);
+    insertCardSnapshotElements(cardId, placement, elements, messageId);
   });
 }
 
@@ -1807,6 +1890,7 @@ export async function replaceCardElement(
       data: { element: JSON.stringify(element), sequence, uuid },
     });
     if (res.code !== 0) throw larkApiError('replace CardKit element', res);
+    replaceCardSnapshotElement(cardId, elementId, element, messageId);
   });
 }
 
@@ -1827,6 +1911,7 @@ export async function deleteCardElement(
       data: { sequence, uuid },
     });
     if (res.code !== 0) throw larkApiError('delete CardKit element', res);
+    deleteCardSnapshotElement(cardId, elementId, messageId);
   });
 }
 
@@ -3092,6 +3177,115 @@ export async function listChatMessages(
     { containerType: 'chat', containerId: chatId, errorAction: 'list chat messages' },
     pageSize,
   );
+}
+
+export interface SessionHistoryPageOptions {
+  scope: 'chat' | 'thread';
+  chatId: string;
+  rootMessageId?: string;
+  limit?: number;
+  pageToken?: string;
+}
+
+export interface SessionHistoryPageResult {
+  messages: any[];
+  hasMore: boolean;
+  pageToken?: string;
+  threadId?: string;
+}
+
+/**
+ * Fetch one cursor-paginated window of messages for a session (newest -> oldest
+ * on the wire, returned chronologically oldest -> newest).
+ *
+ * Unlike `listContainerTail`, this never slices mid-page so the returned
+ * `pageToken` lines up with the exact oldest returned message (zero gaps or
+ * duplicates when loading earlier pages).
+ */
+export async function listSessionMessagesPage(
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+): Promise<SessionHistoryPageResult> {
+  const c = getBotClient(larkAppId);
+  const targetLimit = Math.min(Math.max(Math.floor(options.limit ?? 50), 1), 200);
+  const protection = new ProtectedResultStore(config.session.dataDir);
+
+  let containerType: 'chat' | 'thread' = 'chat';
+  let containerId = options.chatId;
+  let threadId: string | undefined;
+  let filterByRootId: string | undefined;
+
+  if (options.scope !== 'chat') {
+    if (!options.rootMessageId) {
+      // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
+      return { messages: [], hasMore: false };
+    }
+    threadId = await resolveThreadId(c, options.rootMessageId);
+    if (threadId) {
+      containerType = 'thread';
+      containerId = threadId;
+    } else {
+      filterByRootId = options.rootMessageId;
+    }
+  }
+
+  const collected: any[] = [];
+  let cursor = options.pageToken?.trim() || undefined;
+  let hasMore = false;
+  const maxRequests = filterByRootId ? 12 : Math.ceil(targetLimit / LARK_MESSAGE_LIST_MAX_PAGE);
+
+  for (let reqIdx = 0; reqIdx < maxRequests; reqIdx++) {
+    const remaining = targetLimit - collected.length;
+    if (remaining <= 0) break;
+    // Once we have found topic matches in chat-filter fallback mode, stop scanning
+    // after 6 pages so we stay responsive while preserving cursor pagination.
+    if (filterByRootId && reqIdx >= 6 && collected.length > 0) break;
+    const requestSize = filterByRootId
+      ? LARK_MESSAGE_LIST_MAX_PAGE
+      : Math.min(remaining, LARK_MESSAGE_LIST_MAX_PAGE);
+    const res = await larkGet(c, '/open-apis/im/v1/messages', {
+      container_id_type: containerType,
+      container_id: containerId,
+      page_size: requestSize,
+      sort_type: 'ByCreateTimeDesc',
+      with_sender_name: 'true',
+      ...(cursor ? { page_token: cursor } : {}),
+    });
+    if (res.code !== 0) {
+      throw larkApiError(containerType === 'thread' ? 'list thread messages' : 'list chat messages', res);
+    }
+    const pageItems = (res.data?.items ?? []).map((item: unknown) =>
+      protection.redactMessage(item, containerType === 'chat' ? containerId : undefined),
+    );
+    if (filterByRootId) {
+      for (const item of pageItems) {
+        if (item.message_id === filterByRootId || item.root_id === filterByRootId) {
+          collected.push(item);
+        }
+      }
+    } else {
+      collected.push(...pageItems);
+    }
+    const nextToken = typeof res.data?.page_token === 'string' && res.data.page_token.trim()
+      ? res.data.page_token.trim()
+      : undefined;
+    hasMore = Boolean(res.data?.has_more && nextToken);
+    cursor = hasMore ? nextToken : undefined;
+    if (!hasMore) break;
+    if (collected.length >= targetLimit) break;
+  }
+
+  collected.reverse();
+  if (filterByRootId) {
+    collected.sort((a, b) => (a.create_time ?? '').localeCompare(b.create_time ?? ''));
+  }
+
+  return {
+    messages: collected,
+    hasMore,
+    ...(hasMore && cursor ? { pageToken: cursor } : {}),
+    ...(threadId ? { threadId } : {}),
+  };
 }
 
 export interface ChatMessageScanOptions {

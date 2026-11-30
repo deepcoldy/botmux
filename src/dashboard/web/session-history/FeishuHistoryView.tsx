@@ -1,0 +1,494 @@
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { botAvatarHtml, t, ui } from '../ui.js';
+import { historySenderKey } from '../sessions.js';
+import { FeishuCardRenderer } from './FeishuCardRenderer.js';
+import { FeishuImageLightbox, type LightboxImage } from './FeishuMediaRenderer.js';
+import { FeishuPostRenderer } from './FeishuPostRenderer.js';
+import { FeishuQuoteBar } from './FeishuQuoteBar.js';
+import { FeishuReactionBar } from './FeishuReactionBar.js';
+import {
+  formatShortTime,
+  formatTimeDivider,
+  rawHtml,
+  shouldInsertTimeDivider,
+  type HistoryMessageItem,
+} from './types.js';
+import './session-history.css';
+
+interface MergeForwardOverlayState {
+  messageId: string;
+  title: string;
+  loading: boolean;
+  messages: HistoryMessageItem[];
+  error?: string;
+}
+
+function resolveSenderDisplay(
+  message: HistoryMessageItem,
+  ownerOpenId?: string,
+): { name: string; isHuman: boolean; isBot: boolean; isSelf: boolean; avatar?: string } {
+  const isHuman = message.senderType === 'user';
+  const isBot = message.senderType === 'app' || message.senderType === 'bot';
+  const isSelf = Boolean(isHuman && ownerOpenId && message.senderId === ownerOpenId);
+  const name = isHuman
+    ? (message.senderName || (isSelf ? t('sessions.history.owner') : t('sessions.history.user')))
+    : (message.senderName || String(message.senderId ?? '').slice(0, 16) || t(isBot ? 'sessions.history.bot' : 'sessions.history.system'));
+  const avatar = message.senderAvatar || message.avatarUrl || undefined;
+  return { name, isHuman, isBot, isSelf, avatar };
+}
+
+function isStandaloneMediaType(message: HistoryMessageItem): boolean {
+  if (message.deleted) return false;
+  if (message.msgType === 'sticker' || message.msgType === 'image' || message.msgType === 'file'
+    || message.msgType === 'media' || message.msgType === 'audio' || message.msgType === 'merge_forward') {
+    return true;
+  }
+  return false;
+}
+
+function MessageAvatar(props: {
+  name: string;
+  isHuman: boolean;
+  avatar?: string;
+  larkAppId?: string;
+}): React.JSX.Element {
+  if (props.isHuman) {
+    if (props.avatar) {
+      return (
+        <img
+          className="fh-avatar-img"
+          src={props.avatar}
+          alt=""
+          decoding="async"
+          referrerPolicy="no-referrer"
+        />
+      );
+    }
+    return (
+      <span className="fh-avatar-user" aria-hidden="true">
+        {String(props.name).slice(0, 1).toUpperCase()}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="fh-avatar-bot"
+      dangerouslySetInnerHTML={rawHtml(botAvatarHtml({
+        name: props.name,
+        larkAppId: props.larkAppId,
+        avatarUrl: props.avatar,
+        size: 'sm',
+      }))}
+    />
+  );
+}
+
+function MessageRow(props: {
+  sessionId: string;
+  message: HistoryMessageItem;
+  scope?: 'chat' | 'thread';
+  ownerOpenId?: string;
+  groupStart: boolean;
+  highlighted: boolean;
+  messageById: ReadonlyMap<string, HistoryMessageItem>;
+  onJumpToMessage?: (messageId: string) => void;
+  onOpenLightbox: (img: LightboxImage) => void;
+  onOpenMergeForward: (messageId: string, title?: string) => void;
+}): React.JSX.Element {
+  const m = props.message;
+  const sender = resolveSenderDisplay(m, props.ownerOpenId);
+  const messageId = m.messageId ?? '';
+
+  if (m.deleted) {
+    return (
+      <div
+        className="fh-system-row fh-recalled-row"
+        data-message-id={messageId || undefined}
+      >
+        <span className="fh-system-pill">
+          {sender.name} {t('sessions.history.recalled')}
+        </span>
+      </div>
+    );
+  }
+
+  if (m.msgType === 'system') {
+    return (
+      <div
+        className="fh-system-row"
+        data-message-id={messageId || undefined}
+      >
+        <span className="fh-system-pill">{String(m.content ?? '').trim() || t('sessions.history.system')}</span>
+      </div>
+    );
+  }
+
+  const isCard = m.msgType === 'interactive' || Boolean(m.card);
+  const standaloneMedia = !isCard && isStandaloneMediaType(m);
+  const showQuote = Boolean(
+    m.parentId && (props.scope === 'chat' || !m.rootId || m.parentId !== m.rootId),
+  );
+  const quotedMessage = showQuote && m.parentId ? props.messageById.get(m.parentId) : undefined;
+  const fallbackContent = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
+  const timeText = formatShortTime(m.createTime);
+
+  const rowClasses = [
+    'fh-msg',
+    sender.isSelf ? 'fh-msg-self' : 'fh-msg-peer',
+    props.groupStart ? 'is-group-start' : 'is-continuation',
+    isCard ? 'is-card-msg' : '',
+    props.highlighted ? 'is-highlighted' : '',
+  ].filter(Boolean).join(' ');
+
+  return (
+    <div className={rowClasses} data-message-id={messageId || undefined}>
+      {!sender.isSelf ? (
+        props.groupStart ? (
+          <MessageAvatar
+            name={sender.name}
+            isHuman={sender.isHuman}
+            avatar={sender.avatar}
+            larkAppId={m.senderBotAppId}
+          />
+        ) : <span className="fh-avatar-spacer" aria-hidden="true" />
+      ) : null}
+
+      <div className="fh-msg-main">
+        {props.groupStart ? (
+          <div className="fh-msg-meta">
+            <span className="fh-msg-sender">{sender.name}</span>
+            {sender.isBot ? <span className="fh-bot-badge">{t('sessions.history.botBadge')}</span> : null}
+            {timeText ? <time className="fh-msg-time">{timeText}</time> : null}
+          </div>
+        ) : null}
+
+        {showQuote && m.parentId ? (
+          <FeishuQuoteBar
+            parentId={m.parentId}
+            quotedMessage={quotedMessage}
+            ownerOpenId={props.ownerOpenId}
+            onJump={props.onJumpToMessage}
+          />
+        ) : null}
+
+        {isCard ? (
+          <FeishuCardRenderer
+            sessionId={props.sessionId}
+            messageId={messageId}
+            card={m.card}
+            fallbackText={fallbackContent}
+            mentions={m.mentions}
+            onOpenLightbox={props.onOpenLightbox}
+          />
+        ) : standaloneMedia ? (
+          <div className={`fh-media-shell${m.msgType === 'sticker' ? ' is-sticker' : ''}`}>
+            <FeishuPostRenderer
+              sessionId={props.sessionId}
+              messageId={messageId}
+              parts={m.parts}
+              fallbackContent={fallbackContent}
+              mentions={m.mentions}
+              onOpenLightbox={props.onOpenLightbox}
+              onOpenMergeForward={props.onOpenMergeForward}
+            />
+          </div>
+        ) : (
+          <div className={`fh-bubble${sender.isSelf ? ' fh-bubble-self' : ' fh-bubble-peer'}`}>
+            <FeishuPostRenderer
+              sessionId={props.sessionId}
+              messageId={messageId}
+              parts={m.parts}
+              fallbackContent={fallbackContent}
+              mentions={m.mentions}
+              onOpenLightbox={props.onOpenLightbox}
+              onOpenMergeForward={props.onOpenMergeForward}
+            />
+          </div>
+        )}
+
+        {m.updated ? (
+          <div className="fh-msg-status">
+            <span className="fh-edited-badge">{t('sessions.history.edited')}</span>
+          </div>
+        ) : null}
+
+        <FeishuReactionBar reactions={m.reactions} />
+      </div>
+
+      {sender.isSelf ? (
+        props.groupStart ? (
+          <MessageAvatar
+            name={sender.name}
+            isHuman={sender.isHuman}
+            avatar={sender.avatar}
+          />
+        ) : <span className="fh-avatar-spacer" aria-hidden="true" />
+      ) : null}
+    </div>
+  );
+}
+
+function ForwardedMessageTree(props: {
+  sessionId: string;
+  messages: readonly HistoryMessageItem[];
+  onOpenLightbox: (img: LightboxImage) => void;
+  depth?: number;
+}): React.JSX.Element {
+  const depth = props.depth ?? 0;
+  return (
+    <div className={`fh-forward-list${depth > 0 ? ' is-nested' : ''}`}>
+      {props.messages.map((msg, idx) => {
+        const sender = resolveSenderDisplay(msg);
+        const msgId = msg.messageId ?? `fwd-${depth}-${idx}`;
+        const isCard = msg.msgType === 'interactive' || Boolean(msg.card);
+        const fallback = String(msg.content ?? '').trim() || `[${msg.msgType ?? 'message'}]`;
+        return (
+          <div key={msgId} className="fh-forward-item">
+            <MessageAvatar
+              name={sender.name}
+              isHuman={sender.isHuman}
+              avatar={sender.avatar}
+              larkAppId={msg.senderBotAppId}
+            />
+            <div className="fh-forward-item-main">
+              <div className="fh-msg-meta">
+                <span className="fh-msg-sender">{sender.name}</span>
+                {sender.isBot ? <span className="fh-bot-badge">{t('sessions.history.botBadge')}</span> : null}
+                {msg.createTime ? <time className="fh-msg-time">{formatShortTime(msg.createTime)}</time> : null}
+              </div>
+              {msg.children && msg.children.length > 0 ? (
+                <div className="fh-forward-nested-box">
+                  <div className="fh-forward-nested-title">{t('sessions.history.mergeForwardTitle')}</div>
+                  <ForwardedMessageTree
+                    sessionId={props.sessionId}
+                    messages={msg.children}
+                    onOpenLightbox={props.onOpenLightbox}
+                    depth={depth + 1}
+                  />
+                </div>
+              ) : isCard ? (
+                <FeishuCardRenderer
+                  sessionId={props.sessionId}
+                  messageId={msg.messageId ?? ''}
+                  card={msg.card}
+                  fallbackText={fallback}
+                  mentions={msg.mentions}
+                  onOpenLightbox={props.onOpenLightbox}
+                />
+              ) : (
+                <div className="fh-forward-body">
+                  <FeishuPostRenderer
+                    sessionId={props.sessionId}
+                    messageId={msg.messageId ?? ''}
+                    parts={msg.parts}
+                    fallbackContent={fallback}
+                    mentions={msg.mentions}
+                    onOpenLightbox={props.onOpenLightbox}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface FeishuHistoryViewProps {
+  sessionId: string;
+  messages: readonly HistoryMessageItem[];
+  ownerOpenId?: string;
+  scope?: 'chat' | 'thread';
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Element {
+  const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [mergeForward, setMergeForward] = useState<MergeForwardOverlayState | null>(null);
+  const mergeCacheRef = useRef<Map<string, HistoryMessageItem[]>>(new Map());
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    mergeCacheRef.current.clear();
+    setMergeForward(null);
+    setLightbox(null);
+    setHighlightedId(null);
+  }, [props.sessionId]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!mergeForward) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !lightbox) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMergeForward(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [mergeForward, lightbox]);
+
+  const messageById = useMemo(() => {
+    const map = new Map<string, HistoryMessageItem>();
+    for (const m of props.messages) {
+      if (m.messageId) map.set(m.messageId, m);
+    }
+    return map;
+  }, [props.messages]);
+
+  const handleJumpToMessage = useCallback((targetId: string) => {
+    const root = props.scrollContainerRef?.current ?? listRef.current;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(targetId)
+      : targetId.replace(/["\\]/g, '\\$&');
+    const target = root?.querySelector?.(`[data-message-id="${escaped}"]`) as HTMLElement | null;
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setHighlightedId(targetId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => setHighlightedId(null), 1600);
+  }, [props.scrollContainerRef]);
+
+  const handleOpenMergeForward = useCallback((messageId: string, title?: string) => {
+    const label = title || t('sessions.history.mergeForwardTitle');
+    const cached = mergeCacheRef.current.get(messageId);
+    if (cached) {
+      setMergeForward({ messageId, title: label, loading: false, messages: cached });
+      return;
+    }
+    setMergeForward({ messageId, title: label, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(props.sessionId)}/history/${encodeURIComponent(messageId)}/merge-forward`,
+        );
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || body?.ok === false) {
+          setMergeForward(prev => prev?.messageId === messageId
+            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status) }
+            : prev);
+          return;
+        }
+        const items = Array.isArray(body?.messages) ? body.messages as HistoryMessageItem[] : [];
+        mergeCacheRef.current.set(messageId, items);
+        setMergeForward(prev => prev?.messageId === messageId
+          ? { messageId, title: label, loading: false, messages: items }
+          : prev);
+      } catch (err) {
+        setMergeForward(prev => prev?.messageId === messageId
+          ? { messageId, title: label, loading: false, messages: [], error: String(err) }
+          : prev);
+      }
+    })();
+  }, [props.sessionId]);
+
+  const locale = ui.locale;
+
+  return (
+    <div className="fh-view" ref={listRef}>
+      {props.hasMore && props.onLoadMore ? (
+        <div className="fh-load-more-bar">
+          <button
+            type="button"
+            className="fh-load-more-btn"
+            disabled={props.loadingMore}
+            onClick={props.onLoadMore}
+          >
+            {props.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
+          </button>
+        </div>
+      ) : null}
+
+      <div className="fh-list">
+        {props.messages.map((message, index, list) => {
+          const prev = index > 0 ? list[index - 1] : undefined;
+          const showDivider = shouldInsertTimeDivider(prev, message);
+          const prevNonGroupable = Boolean(prev?.deleted || prev?.msgType === 'system');
+          const currNonGroupable = Boolean(message.deleted || message.msgType === 'system');
+          const groupStart = index === 0
+            || showDivider
+            || prevNonGroupable
+            || currNonGroupable
+            || historySenderKey(prev) !== historySenderKey(message);
+
+          return (
+            <div key={message.messageId ?? `m-${index}`} className="fh-item-slot">
+              {showDivider && message.createTime ? (
+                <div className="fh-time-divider">
+                  <span>{formatTimeDivider(message.createTime, locale)}</span>
+                </div>
+              ) : null}
+              <MessageRow
+                sessionId={props.sessionId}
+                message={message}
+                scope={props.scope}
+                ownerOpenId={props.ownerOpenId}
+                groupStart={groupStart}
+                highlighted={Boolean(message.messageId && highlightedId === message.messageId)}
+                messageById={messageById}
+                onJumpToMessage={handleJumpToMessage}
+                onOpenLightbox={setLightbox}
+                onOpenMergeForward={handleOpenMergeForward}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {mergeForward ? (
+        <div
+          className="fh-drawer-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={mergeForward.title}
+          onClick={e => { if (e.target === e.currentTarget) setMergeForward(null); }}
+        >
+          <div className="fh-drawer-panel">
+            <div className="fh-drawer-head">
+              <strong className="fh-drawer-title">{mergeForward.title}</strong>
+              <button
+                type="button"
+                className="fh-drawer-close"
+                aria-label={t('sessions.dismiss')}
+                onClick={() => setMergeForward(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="fh-drawer-body">
+              {mergeForward.loading ? (
+                <div className="fh-drawer-status">{t('sessions.history.mergeForwardLoading')}</div>
+              ) : mergeForward.error ? (
+                <div className="fh-drawer-status is-error">
+                  {t('sessions.history.mergeForwardFail')}: {mergeForward.error}
+                </div>
+              ) : mergeForward.messages.length === 0 ? (
+                <div className="fh-drawer-status">{t('sessions.history.mergeForwardEmpty')}</div>
+              ) : (
+                <ForwardedMessageTree
+                  sessionId={props.sessionId}
+                  messages={mergeForward.messages}
+                  onOpenLightbox={setLightbox}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <FeishuImageLightbox image={lightbox} onClose={() => setLightbox(null)} />
+    </div>
+  );
+}
