@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -406,5 +406,23 @@ describe('Secretary v2 review fixes: persistence failure semantics', () => {
       secretaryAppId: 'cli_sec', ownerUnionId: 'on_intruder', ownerOpenId: 'ou_intruder', dmChatId: 'oc_dm_intruder',
     })).toThrowError(/corrupt/);
     expect(readFileSync(bindingsPath, 'utf8')).toBe('null\n');
+  });
+
+  it('does not report a committed task create/update as failed when only the derived board.md rename fails', () => {
+    const ctx = boundCtx();
+    const boardDir = boardDirFor(ctx.dataDir, 'cli_sec', 'on_owner');
+    // board.md 变成非空目录：派生投影的 rename 必然失败，权威 state.json 不受影响。
+    rmSync(boardMarkdownPath(boardDir), { force: true });
+    mkdirSync(join(boardMarkdownPath(boardDir), 'blocker'), { recursive: true });
+    const input = { nodeId: 'oc_dm', title: 'only once', assignee: { appId: 'cli_exec', name: 'Exec' }, turnId: 'turn_p', requestId: 'req_p' };
+    const first = createTaskInStore(ctx, input);
+    expect(first.duplicate).toBe(false);
+    const updated = updateTaskInStore(ctx, { ref: first.task.ref, actorKind: 'owner', by: 'owner', note: 'n1', turnId: 'turn_p', requestId: 'req_u' });
+    expect(updated.duplicate).toBe(false);
+    rmSync(boardMarkdownPath(boardDir), { recursive: true, force: true });
+    expect(createTaskInStore(ctx, input).duplicate).toBe(true);
+    const tasks = loadSecretaryState(ctx).nodes['oc_dm'].tasks;
+    expect(tasks.map(t => t.title)).toEqual(['only once']);
+    expect(tasks[0].log.map(l => l.text)).toEqual(['n1']);
   });
 });

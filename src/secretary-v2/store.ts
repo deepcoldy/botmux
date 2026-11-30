@@ -28,6 +28,7 @@ import {
   writeTextAtomic,
 } from './fs-atomic.js';
 import { renderBoardMarkdown } from './render.js';
+import { logger } from '../utils/logger.js';
 import {
   AUTO_COMPLETE_DELAY_MS,
   IDLE_NODE_ARCHIVE_MS,
@@ -438,7 +439,7 @@ function flushPendingArchiveOpsUnlocked(
   commitStateUnlocked(boardDir, state, faults);
 
   // Rebuild derived index.json + board.md (independently rebuildable even if interrupted here).
-  rebuildDerivedProjectionsUnlocked(boardDir, state);
+  refreshProjectionsAfterCommit(boardDir, state, 'all');
 }
 
 /**
@@ -494,7 +495,7 @@ function reconcileConfirmedNudgesUnlocked(
 
   state.pendingNudges = state.pendingNudges.filter(p => !(p.state === 'confirmed' && p.feishuMessageId));
   commitStateUnlocked(boardDir, state, ctx.faults);
-  rebuildBoardMarkdownUnlocked(boardDir, state);
+  refreshProjectionsAfterCommit(boardDir, state, 'board');
 }
 
 /** Independently rebuild `archive/index.json` and `board.md` from `state.json` + `archive/*.json`. */
@@ -543,6 +544,20 @@ function rebuildBoardMarkdownUnlocked(boardDir: string, state: SecretaryStateFil
   writeTextAtomic(mdPath, md, { mode: 0o600, fsyncParentDir: false });
 }
 
+/**
+ * 权威 `state.json` 已提交后刷新派生投影（`board.md` / `archive/index.json`）。
+ * 投影可随时从权威状态重建、下次提交也会自愈；这里失败只记日志、不抛出，
+ * 否则调用方会把已经成功的权威写入当失败重放（例如再建一条重复任务）。
+ */
+function refreshProjectionsAfterCommit(boardDir: string, state: SecretaryStateFile, scope: 'board' | 'all'): void {
+  try {
+    if (scope === 'all') rebuildDerivedProjectionsUnlocked(boardDir, state);
+    else rebuildBoardMarkdownUnlocked(boardDir, state);
+  } catch (err) {
+    logger.warn(`[secretary-v2] derived projection rebuild failed after state.json commit in ${boardDir}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export function findActiveTaskInState(
   state: SecretaryStateFile,
   ref: string,
@@ -573,7 +588,7 @@ function loadAndRecoverStateUnlocked(
       now: opts.initIfMissing.now,
     });
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildDerivedProjectionsUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'all');
     return state;
   }
   state = validateStateInvariants(raw);
@@ -708,7 +723,7 @@ export function ensureNodeInStore(
       if (changed) {
         existing.updatedAt = nowIso;
         commitStateUnlocked(boardDir, state, ctx.faults);
-        rebuildBoardMarkdownUnlocked(boardDir, state);
+        refreshProjectionsAfterCommit(boardDir, state, 'board');
       }
       return existing;
     }
@@ -776,7 +791,7 @@ export function ensureNodeInStore(
     };
     state.nodes[id] = node;
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return node;
   });
 }
@@ -822,7 +837,7 @@ export function attachNodeParent(
     target.parentId = newParent.id;
     target.updatedAt = nowIso;
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return target;
   });
 }
@@ -853,7 +868,7 @@ export function updateNodeSummaryInStore(
     }
     node.updatedAt = nowIso;
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return node;
   });
 }
@@ -879,7 +894,7 @@ export function archiveNodeInStore(
     node.archivedAt = nowIso;
     node.updatedAt = nowIso;
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return node;
   });
 }
@@ -949,7 +964,7 @@ export function createTaskInStore(
     }
 
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return { task, duplicate: false };
   });
 }
@@ -1100,7 +1115,7 @@ export function updateTaskInStore(
       recordRecentRequest(state, input.turnId, input.requestId, nowIso, task.ref);
     }
     commitStateUnlocked(boardDir, state, ctx.faults);
-    rebuildBoardMarkdownUnlocked(boardDir, state);
+    refreshProjectionsAfterCommit(boardDir, state, 'board');
     return { task, duplicate: false };
   });
 }
@@ -1296,7 +1311,7 @@ export function runMaintenanceSweep(
     if (autoCompletedRefs.length > 0 || autoArchivedNodeIds.length > 0) {
       commitStateUnlocked(boardDir, state, ctx.faults);
       flushPendingArchiveOpsUnlocked(boardDir, state, ctx.faults);
-      rebuildBoardMarkdownUnlocked(boardDir, state);
+      refreshProjectionsAfterCommit(boardDir, state, 'board');
     }
 
     return { autoCompletedRefs, autoArchivedNodeIds };
