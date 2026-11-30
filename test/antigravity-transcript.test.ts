@@ -1954,6 +1954,23 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
 
     writeFileSync(path, [
+      line(userRecord('旧格式同行前缀引用')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Command output: Tool is running as a background task with task id: legacy/task-same-line\n',
+      }),
+      line(plannerStep({ step: 2, content: '同一行前缀引用也不算后台任务。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const sameLineDrained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(sameLineDrained.state.hasPendingTask).toBeUndefined();
+    expect(sameLineDrained.state.pendingTaskIds).toBeUndefined();
+    expect(sameLineDrained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+      .toEqual(['同一行前缀引用也不算后台任务。']);
+
+    writeFileSync(path, [
       line(userRecord('旧格式头部发起')),
       line({
         step_index: 1,
