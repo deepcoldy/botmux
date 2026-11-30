@@ -34,7 +34,7 @@ function harness(cliId = 'codex') {
     codexModelMigrationCheckNeeded: () => false,
     idleDetector: { isStartupPending: () => false },
     shouldHoldCodexRunnerInput: () => false,
-    backend: {}, cliAdapter: {},
+    backend: { write: vi.fn(() => true) }, cliAdapter: {},
     currentInputDeliveryQuarantine: () => false,
     nativeSessionForkPending: () => false,
     holdForNativeSessionFork: () => false,
