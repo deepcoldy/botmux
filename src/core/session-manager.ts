@@ -1,3 +1,4 @@
+import { holdTerminalWakeForHandshake } from './terminal-viewer-presence.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
@@ -4469,6 +4470,11 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
     if (!forkWorker(ds, '', true)) {
       logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
       return undefined;
+    }
+    if (coldWake && ds.worker) {
+      // The browser must first wait for the worker to bind its port and load
+      // the terminal page. A fork which never gets a viewer has a finite hold.
+      holdTerminalWakeForHandshake(ds.worker, Date.now() + TERMINAL_COLD_WAKE_TIMEOUT_MS + TERMINAL_REATTACH_TIMEOUT_MS);
     }
     forkedCold = coldWake;
   }

@@ -1,3 +1,4 @@
+import { terminalViewerHoldsWorker } from './terminal-viewer-presence.js';
 import type { DaemonSession } from './types.js';
 import {
   cliReportsTurnTerminals,
@@ -666,7 +667,7 @@ export function sweepIdleWorkers(
     // fills the count backfill while still over cap (TTL suspensions lower
     // liveCount too, so the cap may be reached early). `continue` (not break):
     // later TTL-due entries must still be visited.
-    if (!isTtl && (cap <= 0 || liveCount <= cap)) continue;
+    if (!isTtl && (cap <= 0 || liveCount <= cap || terminalViewerHoldsWorker(ds.worker, now))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (!suspendWorker(ds, reason)) continue;
     suspended.push({ sessionId: ds.session.sessionId, reason });
@@ -701,7 +702,7 @@ export async function sweepIdleWorkersAsync(
 
     const isTtl = idleTtlExpiredNow(candidate, opts);
     const isOverCap = cap > 0 && liveWorkers(activeSessions).length > cap;
-    if (!isTtl && !isOverCap) continue;
+    if (!isTtl && (!isOverCap || terminalViewerHoldsWorker(candidate.worker, opts.now ?? Date.now()))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
     suspended.push({ sessionId: candidate.session.sessionId, reason });

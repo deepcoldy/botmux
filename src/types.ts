@@ -2886,6 +2886,7 @@ export type WorkerToDaemonBase =
    * it to a successor worker. Sent before any other message whenever it
    * changed, so it never trails the commit ACK or the screen status it
    * qualifies. */
+  | { type: 'terminal_viewer_presence'; connected: boolean }
   | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
   /** Native write observation for display timing; never an admission or completion receipt. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
