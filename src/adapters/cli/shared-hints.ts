@@ -22,6 +22,7 @@ import { resolveConditionalLine } from '../../skills/effective-builtins.js';
 import type { ReplyDelivery } from '../../core/reply-delivery.js';
 import { larkUserNative, triggerUserAuthApplies, type TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { larkToolPrompt } from '../../core/lark-tool-binding.js';
+import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
 import type { CliId } from './types.js';
 
@@ -304,6 +305,7 @@ export function buildCredentialBoundaryBlock(
     '<botmux_credentials>',
     line('ai.credentials.never_read_others'),
     line('ai.credentials.never_forward'),
+    ...(bytecloudBrokerEnabled(policy) ? [line('ai.credentials.bytecloud_mixed_mode')] : []),
     ...turnSpeakersLines(speakers, locale),
     ...(lark ? [
       line('ai.credentials.on_auth_failure'),
