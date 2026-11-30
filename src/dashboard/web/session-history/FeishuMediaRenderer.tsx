@@ -57,9 +57,11 @@ export function FeishuImageThumb(props: {
 }): React.JSX.Element {
   const [failed, setFailed] = useState(false);
   const src = mediaProxyUrl(props.sessionId, props.messageId, props.imageKey, 'image');
+  // No forged extension: the proxy sniffs the real MIME, and the Feishu image
+  // key carries no type information (a .png name would lie for JPEG/GIF/WebP).
   const downloadUrl = mediaProxyUrl(props.sessionId, props.messageId, props.imageKey, 'image', {
     download: true,
-    name: `${props.imageKey}.png`,
+    name: props.imageKey,
   });
 
   if (failed) {

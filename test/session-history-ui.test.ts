@@ -206,6 +206,13 @@ describe('FeishuHistoryView & message renderers', () => {
     await act(async () => { thumbBtn.props.onClick(); });
     expect(renderer!.root.findAllByProps({ className: 'fh-lightbox' })).toHaveLength(1);
 
+    // The download link must not forge a .png extension: the proxy sniffs the
+    // real MIME, and an image key carries no type information.
+    const downloadLink = renderer!.root.findAllByProps({ className: 'fh-lightbox-btn' })[0]!;
+    expect(downloadLink.props.href).toContain('download=1');
+    expect(downloadLink.props.href).toContain('img_v3_pic');
+    expect(downloadLink.props.href).not.toContain('.png');
+
     // Close lightbox
     const closeLightbox = renderer!.root.findAllByProps({ className: 'fh-lightbox-btn' }).at(-1)!;
     await act(async () => { closeLightbox.props.onClick(); });
@@ -218,6 +225,70 @@ describe('FeishuHistoryView & message renderers', () => {
     const drawerHtml = JSON.stringify(renderer!.toJSON());
     expect(drawerHtml).toContain('Nested Sender');
     expect(drawerHtml).toContain('Inside forwarded thread');
+  });
+
+  it('makes merge-forward buttons inside the forwarded drawer clickable for nested forwards', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/history/om_outer/merge-forward')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          messageId: 'om_outer',
+          messages: [{
+            messageId: 'om_child',
+            senderId: 'ou_sub',
+            senderType: 'user',
+            senderName: 'Nested Sender',
+            msgType: 'merge_forward',
+            parts: [{ type: 'merge_forward', messageId: 'om_child', title: '内层转发' }],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.endsWith('/history/om_child/merge-forward')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          messageId: 'om_child',
+          messages: [{
+            messageId: 'om_grand',
+            senderId: 'ou_sub',
+            senderType: 'user',
+            senderName: 'Nested Sender',
+            msgType: 'text',
+            content: 'grandchild text',
+            parts: [{ type: 'text', text: 'grandchild text' }],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+        sessionId: 'sess-nested',
+        messages: [{
+          messageId: 'om_outer',
+          senderId: 'ou_u1',
+          senderType: 'user',
+          senderName: 'User',
+          msgType: 'merge_forward',
+          parts: [{ type: 'merge_forward', messageId: 'om_outer', title: '外层转发' }],
+        }],
+      }));
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ className: 'fh-merge-forward-card' }).props.onClick();
+    });
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions/sess-nested/history/om_outer/merge-forward');
+
+    // The drawer's own merge-forward button (the outer-list one stays mounted, so
+    // take the last rendered card) must issue the nested expansion request.
+    const drawerButtons = renderer!.root.findAllByProps({ className: 'fh-merge-forward-card' });
+    expect(drawerButtons.length).toBeGreaterThanOrEqual(2);
+    await act(async () => { drawerButtons.at(-1)!.props.onClick(); });
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions/sess-nested/history/om_child/merge-forward');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('grandchild text');
   });
 
   it('renders Feishu Schema 2.0 card with colored header, table, collapsible panel toggle, and XSS-safe markdown', async () => {

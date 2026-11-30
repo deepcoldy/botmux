@@ -233,6 +233,7 @@ function ForwardedMessageTree(props: {
   sessionId: string;
   messages: readonly HistoryMessageItem[];
   onOpenLightbox: (img: LightboxImage) => void;
+  onOpenMergeForward: (messageId: string, title?: string) => void;
   depth?: number;
 }): React.JSX.Element {
   const depth = props.depth ?? 0;
@@ -264,6 +265,7 @@ function ForwardedMessageTree(props: {
                     sessionId={props.sessionId}
                     messages={msg.children}
                     onOpenLightbox={props.onOpenLightbox}
+                    onOpenMergeForward={props.onOpenMergeForward}
                     depth={depth + 1}
                   />
                 </div>
@@ -285,6 +287,7 @@ function ForwardedMessageTree(props: {
                     fallbackContent={fallback}
                     mentions={msg.mentions}
                     onOpenLightbox={props.onOpenLightbox}
+                    onOpenMergeForward={props.onOpenMergeForward}
                   />
                 </div>
               )}
@@ -481,6 +484,7 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                   sessionId={props.sessionId}
                   messages={mergeForward.messages}
                   onOpenLightbox={setLightbox}
+                  onOpenMergeForward={handleOpenMergeForward}
                 />
               )}
             </div>
