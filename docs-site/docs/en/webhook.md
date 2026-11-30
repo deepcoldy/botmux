@@ -134,6 +134,12 @@ New webhooks can only use "**Single turn**": the bot responds to the event once.
 
 The old "Workflow" type (Legacy v2) is retired: it can't be created, existing ones can only have their config maintained, and calls return `410 legacy_workflow_retired`. Its type can't be changed; create a new Single turn webhook to replace it. For the current workflows, see [Workflow](/en/workflow).
 
+## Delivering a webhook as a user
+
+A platform that supports user authentication can verify the caller and sign a single-use assertion for the bound machine. The connector verifies its token or HMAC, and the machine applies the bot's `runAs` rules to check the caller's access to the target chat or session. The event payload is treated as external data.
+
+With the bot's `triggerUserAuth` ByteCloud capability enabled in `trigger-user` execution mode, managed `bytedcli`, Bits and Codebase commands can use the caller's credential for that turn. Codebase exchanges it at the bot's configured `gitTokenExchangeUrl`. A caller whose JWT expires can trigger a new turn with a valid JWT.
+
 ## Verification
 
 Chosen per webhook, one of two.

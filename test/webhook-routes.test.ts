@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, createPrivateKey, sign as signEd25519 } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,12 +19,14 @@ let dataDir = '';
 let prevDataDir: string | undefined;
 
 async function startWebhookServer(opts: {
+  platformBridge?: boolean;
   createLifecycleGroup?: any;
   proxyToDaemon?: any;
   resolveMentionIdentities?: any;
 } = {}): Promise<void> {
   vi.resetModules();
   const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
+  const { registerPlatformTunnelBridge } = await import('../src/platform/tunnel-peers.js');
   const proxyToDaemon = opts.proxyToDaemon ?? vi.fn(async () => ({
     status: 200,
     text: async () => JSON.stringify({ ok: true, triggerId: 'trg_upstream', action: 'delivered', target: { kind: 'turn', chatId: 'oc_new' } }),
@@ -39,6 +41,9 @@ async function startWebhookServer(opts: {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'not_found' }));
   });
+  if (opts.platformBridge) {
+    server.on('connection', socket => socket.once('close', registerPlatformTunnelBridge(socket.remotePort)));
+  }
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   if (!addr || typeof addr === 'string') throw new Error('bad test server address');
@@ -211,6 +216,104 @@ afterEach(async () => {
 });
 
 describe('webhook route verification helpers', () => {
+  it('binds the person in a Go-signed delivery after connector verification and consumes its proof once', async () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+    const dispatch = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, triggerId: 'verified-turn', action: 'delivered' })));
+    await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+    await seedTokenConnector();
+    const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+    const { validateTriggerRequest } = await import('../src/services/trigger-types.js');
+    registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue((fixture.at - 5) * 1000);
+    const post = (body: string, headers: Record<string, string> = {}) => fetch(baseUrl + userWebhookPrefix + fixture.target, {
+      method: 'POST', headers: { ...fixture.headers, [webhookAssertionHeader]: fixture.assertion, ...headers }, body,
+    });
+    expect((await post(fixture.body, { authorization: 'Bearer invalid' })).status).toBe(401);
+    expect((await post(fixture.body + ' ')).status).toBe(401);
+    expect((await post(fixture.body, { 'x-botmux-chat-id': 'elsewhere' })).status).toBe(401);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((await post(fixture.body)).status).toBe(200);
+    const [, path, init] = dispatch.mock.calls[0]!;
+    expect(path).toBe('/api/trigger/webhook-user');
+    const trigger = JSON.parse(String(init.body));
+    expect(trigger.runAs).toBe('person@example.com');
+    expect(trigger.envelope).toMatchObject({ trusted: false, payload: { sender_username: 'unverified', alert: 'ci-red' } });
+    expect(trigger.payloadTrusted).toBeUndefined();
+    expect(String(init.body)).not.toContain(fixture.assertion);
+    expect(validateTriggerRequest(trigger, true).ok).toBe(true);
+    expect(validateTriggerRequest(trigger).ok).toBe(false);
+    clock.mockReturnValue((fixture.at + 26) * 1000);
+    expect((await post(fixture.body)).status).toBe(409);
+    clock.mockReturnValue((fixture.at + 30) * 1000);
+    expect((await post(fixture.body)).status).toBe(401);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes a signed tool handoff only on the trusted IPC hop', async () => {
+    const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+    const dispatch = vi.fn(async (_bot: string, _path: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, triggerId: 'verified-credential-turn', action: 'delivered' })));
+    await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+    await seedTokenConnector();
+    const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+    registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+    vi.spyOn(Date, 'now').mockReturnValue(fixture.at * 1000);
+    const [header, encodedClaims] = String(fixture.assertion).split('.');
+    const claims = JSON.parse(Buffer.from(encodedClaims!, 'base64url').toString('utf8'));
+    const data = `${header}.${Buffer.from(JSON.stringify({ ...claims, credential: true })).toString('base64url')}`;
+    const seed = createHmac('sha256', 'webhook conformance fixture').update('botmux/webhook-user/v1/ed25519').digest('base64url');
+    const key = createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: fixture.publicKey, d: seed }, format: 'jwk' });
+    const proof = `${data}.${signEd25519(null, Buffer.from(data), key).toString('base64url')}`;
+    const res = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
+      method: 'POST',
+      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override' },
+      body: fixture.body,
+    });
+    expect(res.status).toBe(200);
+    const [, path, init] = dispatch.mock.calls[0]!;
+    expect(path).toBe('/api/trigger/webhook-user');
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-tool-proof')).toBe(proof);
+    expect(String(init.body)).not.toContain(proof);
+    expect(String(init.body)).not.toContain('caller override');
+  });
+
+  it.each(['Rpc-Persist-Jwt-Token', 'X-Botmux-Webhook-User-Auth'])(
+    'keeps the legacy %s HMAC header usable by direct connectors', async (headerName) => {
+      const dispatch = vi.fn(async () =>
+        new Response(JSON.stringify({ ok: true, triggerId: 'legacy-turn', action: 'delivered' })));
+      await startWebhookServer({ proxyToDaemon: dispatch });
+      const connector = await seedTokenConnector();
+      const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+      const { upsertConnector } = await import('../src/services/connector-store.js');
+      const secret = createWebhookSecret('review-legacy-secret');
+      upsertConnector({
+        ...connector,
+        verify: { ...connector.verify, type: 'hmac-sha256', secretRef: secret.ref, signatureHeader: headerName },
+        promptEnvelope: { ...connector.promptEnvelope, headerAllowlist: [headerName] },
+      });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const headers = (body: string) => ({
+        'x-botmux-timestamp': ts, 'x-botmux-nonce': 'legacy-test',
+        [headerName]: sign('review-legacy-secret', ts, body),
+      });
+      const target = baseUrl + '/webhook/' + connector.id;
+      expect((await fetch(target + '?capabilities=1', { headers: headers('') })).status).toBe(200);
+      const body = '{"legacy":true}';
+      expect((await fetch(target, { method: 'POST', headers: headers(body), body })).status).toBe(200);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      if (headerName === 'Rpc-Persist-Jwt-Token') {
+        expect(JSON.stringify(dispatch.mock.calls)).not.toContain(headers(body)[headerName]);
+      } else {
+        expect(JSON.stringify(dispatch.mock.calls)).toContain(headers(body)[headerName]);
+      }
+    });
+
+  it('rejects a signed user webhook on an ordinary loopback connection', async () => {
+    await startWebhookServer();
+    const { userWebhookPrefix } = await import('../src/platform/webhook-user.js');
+    expect((await fetch(baseUrl + userWebhookPrefix + '/webhook/conn_token', { method: 'POST' })).status).toBe(403);
+  });
   it('strictly verifies direct open_ids with the target bot before mentioning them', async () => {
     const resolveRaw = vi.fn(async (_botId: string, identities: string[]) => ({
       map: new Map(identities.map(identity => [identity, 'ou_resolved_email'])),
@@ -1040,4 +1143,41 @@ describe('legacy workflow connector tombstone', () => {
     });
     expect(captured).toHaveLength(0);
   });
+});
+
+it('collapses a retry across JWT fallback without exposing another identity trigger', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/webhook-user.json', import.meta.url), 'utf8'));
+  const dispatch = vi.fn(async () =>
+    new Response(JSON.stringify({ ok: true, triggerId: 'synthetic-turn', action: 'delivered' })));
+  await startWebhookServer({ platformBridge: true, proxyToDaemon: dispatch });
+  await seedTokenConnector();
+  const { registerWebhookUserKey, userWebhookPrefix, webhookAssertionHeader } = await import('../src/platform/webhook-user.js');
+  registerWebhookUserKey({}, fixture.machine, fixture.publicKey);
+  vi.spyOn(Date, 'now').mockReturnValue(fixture.at * 1000);
+  const { createHash } = await import('node:crypto');
+  const headers = { ...fixture.headers, 'idempotency-key': 'review-event' };
+  const hash = createHash('sha256');
+  for (const field of ['POST', fixture.target, headers.authorization, '', headers['x-botmux-chat-id'],
+    '', '', '', '', '', '', '', headers['idempotency-key'], '']) hash.update(field).update('\0');
+  const request = hash.update(fixture.body).digest('base64url');
+  const [header, encodedClaims] = String(fixture.assertion).split('.');
+  const claims = JSON.parse(Buffer.from(encodedClaims!, 'base64url').toString('utf8'));
+  const data = header + '.' + Buffer.from(JSON.stringify({ ...claims, request })).toString('base64url');
+  const seed = createHmac('sha256', 'webhook conformance fixture').update('botmux/webhook-user/v1/ed25519').digest('base64url');
+  const key = createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: fixture.publicKey, d: seed }, format: 'jwk' });
+  const proof = data + '.' + signEd25519(null, Buffer.from(data), key).toString('base64url');
+  const verified = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
+    method: 'POST', headers: { ...headers, [webhookAssertionHeader]: proof }, body: fixture.body,
+  });
+  expect(verified.status).toBe(200);
+  const connectorRetry = () => fetch(baseUrl + fixture.target, { method: 'POST', headers, body: fixture.body });
+  const fallback = await connectorRetry();
+  expect(fallback.status).toBe(200);
+  const duplicate = await fallback.json();
+  expect(duplicate.action).toBe('ignored');
+  expect(duplicate.idempotency.firstTriggerId).toBeUndefined();
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  const anotherRetry = await connectorRetry();
+  expect((await anotherRetry.json()).action).toBe('ignored');
+  expect(dispatch).toHaveBeenCalledTimes(1);
 });
