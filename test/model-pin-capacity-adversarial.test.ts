@@ -83,6 +83,55 @@ describe('capacity ownership adversarial integration', () => {
     expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toEqual(pin);
   });
 
+  it.each([false, true])('a manual pin already admitted before the answer cancels the waiting switch only after commit (writeFails=%s)', async writeFails => {
+    const h = harness();
+    expect(handleCodexCapacityRetry(h.ds, h.trigger(), h.deps)).toBe(true);
+    await flush();
+    expect(h.fork).toHaveBeenCalledTimes(1);
+    const worker = h.ds.worker;
+    const answer = deferred<any>();
+    h.deps.registerAsk = () => answer.promise;
+    expect(handleCodexCapacityRetry(h.ds, h.trigger(), h.deps)).toBe(true);
+    await flush();
+
+    // Model/effort discovery holds the admission before its writer runs. The
+    // confirmation then queues a mutation behind this already admitted action.
+    const discovery = deferred<void>();
+    let admitted = false;
+    const selection = withBotTurnAdmission(APP, async () => {
+      admitted = true;
+      await discovery.promise;
+      if (writeFails) {
+        store.__testOnly_setBeforeRowPersist(() => { throw new Error('injected disk failure'); });
+        try { expect(() => writeSessionModelPin(h.ds, pin)).toThrow('injected disk failure'); }
+        finally { store.__testOnly_setBeforeRowPersist(undefined); }
+      } else writeSessionModelPin(h.ds, pin);
+    });
+    await flush();
+    expect(admitted).toBe(true);
+    answer.resolve({ kind: 'answered', answers: [['temporary']], by: 'ou_human', comment: null, timedOut: false });
+    await flush();
+    expect(h.ds.codexCapacityFallback?.switching).toBe(true);
+    expect(h.ds.worker).toBe(worker);
+    expect(h.fork).toHaveBeenCalledTimes(1);
+
+    discovery.resolve();
+    await selection;
+    await flush();
+    if (writeFails) {
+      expect(h.fork).toHaveBeenCalledTimes(2);
+      expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toBeUndefined();
+      expect(h.ds.codexCapacityOverride).toBeDefined();
+    } else {
+      expect(h.fork).toHaveBeenCalledTimes(1);
+      expect(h.ds.worker).toBe(worker);
+      expect(h.ds.codexCapacityFallback).toBeUndefined();
+      expect(h.ds.codexCapacityOverride).toBeUndefined();
+      expect(latestModelForRespawn(h.ds)).toBe(pin.model);
+      expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toEqual(pin);
+    }
+  });
+
   it('real admission serializes a manual choice behind an in-flight retirement and ignores duplicate retries', async () => {
     const h = harness();
     const exit = deferred<boolean>();
@@ -134,6 +183,93 @@ describe('capacity ownership adversarial integration', () => {
     expect(h.ds.codexCapacityOverride).toEqual({ model: 'gpt-5.4', previousSpawnModelOverride: undefined });
     writeSessionModelPin(h.ds, pin);
     expect(latestModelForRespawn(h.ds)).toBe(pin.model);
+    expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toEqual(pin);
+  });
+
+  it.each(['temporary', 'pin'] as const)('a committed unpin cancels a waiting %s downgrade without restoring the old pin', async mode => {
+    const h = harness();
+    writeSessionModelPin(h.ds, pin);
+    const worker = h.ds.worker;
+    const answer = deferred<any>();
+    h.deps.registerAsk = () => answer.promise;
+    expect(handleCodexCapacityRetry(h.ds, h.trigger(), h.deps)).toBe(true);
+    await flush();
+    const release = deferred<void>();
+    const action = withBotTurnAdmission(APP, async () => {
+      await release.promise;
+      expect(writeSessionModelPin(h.ds, undefined)).toBe(true);
+    });
+    await flush();
+    answer.resolve({ kind: 'answered', answers: [[mode]], by: 'ou_human', comment: null, timedOut: false });
+    await flush();
+    expect(h.ds.codexCapacityFallback?.switching).toBe(true);
+    release.resolve();
+    await action;
+    await flush();
+    expect(h.fork).not.toHaveBeenCalled();
+    expect(h.ds.worker).toBe(worker);
+    expect(h.ds.codexCapacityFallback).toBeUndefined();
+    expect(h.ds.session.modelPin).toBeUndefined();
+    store.init(APP);
+    expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toBeUndefined();
+    expect(latestModelForRespawn(h.ds)).toBe('gpt-6.1-sol');
+  });
+
+  it('a failed unpin leaves a waiting permanent downgrade eligible', async () => {
+    const h = harness();
+    writeSessionModelPin(h.ds, pin);
+    const answer = deferred<any>();
+    h.deps.registerAsk = () => answer.promise;
+    expect(handleCodexCapacityRetry(h.ds, h.trigger(), h.deps)).toBe(true);
+    await flush();
+    const release = deferred<void>();
+    const action = withBotTurnAdmission(APP, async () => {
+      await release.promise;
+      store.__testOnly_setBeforeRowPersist(() => { throw new Error('unpin disk failure'); });
+      try { expect(() => writeSessionModelPin(h.ds, undefined)).toThrow('unpin disk failure'); }
+      finally { store.__testOnly_setBeforeRowPersist(undefined); }
+    });
+    await flush();
+    answer.resolve({ kind: 'answered', answers: [['pin']], by: 'ou_human', comment: null, timedOut: false });
+    await flush();
+    expect(h.ds.codexCapacityFallback?.switching).toBe(true);
+    release.resolve();
+    await action;
+    await flush();
+    expect(h.fork).toHaveBeenCalledTimes(1);
+    expect(h.ds.session.modelPin?.model).toBe('gpt-5.4');
+    store.init(APP);
+    expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin?.model).toBe('gpt-5.4');
+  });
+
+  it('a cancelled switch cannot revive after its drain deadline expires and the held admission releases', async () => {
+    const h = harness();
+    const worker = h.ds.worker;
+    const answer = deferred<any>();
+    h.deps.registerAsk = () => answer.promise;
+    expect(handleCodexCapacityRetry(h.ds, h.trigger(), h.deps)).toBe(true);
+    await flush();
+    const write = deferred<void>();
+    const finish = deferred<void>();
+    const action = withBotTurnAdmission(APP, async () => {
+      await write.promise;
+      writeSessionModelPin(h.ds, pin);
+      await finish.promise;
+    });
+    await flush();
+    answer.resolve({ kind: 'answered', answers: [['pin']], by: 'ou_human', comment: null, timedOut: false });
+    await flush();
+    expect(h.ds.codexCapacityFallback?.switching).toBe(true);
+    write.resolve();
+    await flush();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.ds.codexCapacityFallback).toBeUndefined();
+    finish.resolve();
+    await action;
+    await flush();
+    expect(h.fork).not.toHaveBeenCalled();
+    expect(h.ds.worker).toBe(worker);
+    expect(h.ds.session.modelPin).toEqual(pin);
     expect(store.getOwnedSession(h.ds.session.sessionId)?.modelPin).toEqual(pin);
   });
 });

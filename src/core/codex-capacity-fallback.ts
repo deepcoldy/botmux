@@ -87,6 +87,9 @@ export interface CodexCapacityFallbackState {
   switching?: boolean;
   /** The source turn completed naturally while a confirmed switch was in flight. */
   terminalSettled?: boolean;
+  /** A newer explicit model choice superseded this switch, including while
+   * its mutation is still waiting for an existing admission to drain. */
+  modelPinChanged?: boolean;
 }
 
 export interface CodexCapacityFallbackTrigger {
@@ -246,6 +249,7 @@ export function settleCodexCapacityFallback(
     // A natural answer is an external cancellation, unlike the kill/new-generation
     // notifications produced by this switch itself. Keep the state as the switch's
     // ownership token, but make every subsequent checkpoint refuse the resume.
+    if (reason === 'model_pin_changed') state.modelPinChanged = true;
     if (reason === 'final_output' || reason.startsWith('turn_terminal:')) {
       state.terminalSettled = true;
     }
@@ -294,7 +298,7 @@ async function runDowngrade(
     dashboardEventBus.publish({ type: 'session.update', body: { sessionId, patch } });
   });
 
-  const switchCancelled = (): boolean => state.terminalSettled === true || ds.codexCapacityFallback !== state;
+  const switchCancelled = (): boolean => state.terminalSettled === true || state.modelPinChanged === true || ds.codexCapacityFallback !== state;
   const cancelledOutcome = (): DowngradeOutcome => switchCancelled() ? 'gone' : 'declined';
 
   const gate = await withMutation(ds.larkAppId, MUTATION_ACQUIRE_TIMEOUT_MS, async (): Promise<DowngradeOutcome> => {
