@@ -16606,8 +16606,18 @@ async function cmdSend(
     const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
     const topicRoot = threadRootForReachability(reachabilityTarget);
     const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
+    const allowedHumanOpenIds = new Set<string>();
+    if (topicRoot && coordinator && !noMention) {
+      try {
+        // 秘书规则 3 要求 delivered / waiting_you 时在派单话题 @ 主人。只放行这个 App
+        // 当前已开启绑定的主人；未绑定、已关闭或绑定不可读时都维持原真人 @ 清洗。
+        const { getBinding } = await import('./secretary-v2/bindings.js');
+        const binding = getBinding(dataDir, appId);
+        if (binding?.status === 'on') allowedHumanOpenIds.add(binding.ownerOpenId);
+      } catch { /* no readable active binding → keep the original scrub */ }
+    }
     const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
-      knownBotOpenIds, mentions, text, card: customCard,
+      knownBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
       listChatBotOpenIds: async () => {
         // 只认飞书实时的群 Bot 成员接口：/introduce、/grant 记下的"观察到的 Bot"可能其实是真人。
         const { listCurrentChatBotMembers } = await import('./im/lark/client.js');

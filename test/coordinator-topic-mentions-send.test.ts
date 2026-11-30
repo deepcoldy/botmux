@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
-function send(args: string[], coordinator: 'dispatch' | 'none' = 'dispatch') {
+function send(args: string[], coordinator: 'dispatch' | 'none' = 'dispatch', secretaryStatus?: 'on' | 'off') {
   const directory = mkdtempSync(join(tmpdir(), 'coordinator-topic-at-'));
   try {
     const dataDir = join(directory, 'data'); mkdirSync(dataDir);
@@ -24,6 +24,16 @@ function send(args: string[], coordinator: 'dispatch' | 'none' = 'dispatch') {
     if (coordinator === 'dispatch') writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify({
       om_topic: { orchAppId: 'cli_test', orchChatId: 'oc_test', targetChatId: 'oc_test' },
     }));
+    if (secretaryStatus) {
+      mkdirSync(join(dataDir, 'secretary-v2'), { recursive: true });
+      writeFileSync(join(dataDir, 'secretary-v2', 'bindings.json'), JSON.stringify({ version: 1, bindings: {
+        cli_test: {
+          secretaryAppId: 'cli_test', ownerUnionId: 'on_owner', ownerOpenId: 'ou_efd05e8ed643eb061e77ac5f98d0eaeb',
+          dmChatId: 'oc_owner_dm', status: secretaryStatus, revision: secretaryStatus === 'on' ? 1 : 2,
+          enabledAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
+        },
+      } }));
+    }
     const result = spawnSyncTsScript(fileURLToPath(new URL('./fixtures/send-mention-handoff-capture.ts', import.meta.url)), ['send', ...args], {
       env: { PATH: process.env.PATH, HOME: directory, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
         BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_SESSION_ID: 'topic-mentions', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_SESSION_SCOPE: 'thread' },
@@ -40,6 +50,17 @@ describe('single human mention destination for coordinators', () => {
   it('silences topic human mentions from a dispatch coordinator on normal user turns', () => {
     const sent = send(['--mention', 'ou_efd05e8ed643eb061e77ac5f98d0eaeb:Owner', '进展已记录，请 @Owner 确认']);
     expect(sent.content).toContain('进展已记录');
+    expect(sent.content).not.toMatch(/<at\b/);
+  });
+
+  it('keeps the bound secretary owner mention in a dispatch topic', () => {
+    const sent = send(['--mention', 'ou_efd05e8ed643eb061e77ac5f98d0eaeb:Owner', '进展已记录，请 @Owner 确认'], 'dispatch', 'on');
+    expect(sent.content).toContain('ou_efd05e8ed643eb061e77ac5f98d0eaeb');
+    expect(sent.content).toMatch(/<at\b/);
+  });
+
+  it('still silences the owner mention while the secretary binding is off', () => {
+    const sent = send(['--mention', 'ou_efd05e8ed643eb061e77ac5f98d0eaeb:Owner', '进展已记录，请 @Owner 确认'], 'dispatch', 'off');
     expect(sent.content).not.toMatch(/<at\b/);
   });
 

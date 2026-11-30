@@ -3,6 +3,8 @@ export interface CoordinatorMention { open_id: string; name: string }
 export function coordinatorTopicMentions(input: {
   silent: boolean;
   knownBotOpenIds: ReadonlySet<string>;
+  /** 秘书 v2 已开启绑定主人的窄例外；其他真人仍一律剥除。 */
+  allowedHumanOpenIds?: ReadonlySet<string>;
   mentions: CoordinatorMention[];
   text: string;
   card?: Record<string, unknown>;
@@ -12,7 +14,7 @@ export function coordinatorTopicMentions(input: {
   if (!input.silent) return { ...input, muteAddressing: false, dropped: [] };
   const dropped = new Set<string>();
   const keep = (id: string): boolean => {
-    if (input.knownBotOpenIds.has(id)) return true;
+    if (input.knownBotOpenIds.has(id) || input.allowedHumanOpenIds?.has(id)) return true;
     dropped.add(id);
     return false;
   };
@@ -48,6 +50,7 @@ export function coordinatorTopicMentions(input: {
 export async function resolveCoordinatorTopicMentions(input: {
   silent: boolean;
   knownBotOpenIds: Iterable<string>;
+  allowedHumanOpenIds?: ReadonlySet<string>;
   mentions: CoordinatorMention[];
   text: string;
   card?: Record<string, unknown>;

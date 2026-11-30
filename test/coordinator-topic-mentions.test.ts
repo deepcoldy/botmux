@@ -30,6 +30,24 @@ describe('secretary topic mentions', () => {
     expect(droppedTopicMentionsNotice([], base().mentions)).toBeUndefined();
   });
 
+  it('keeps only the explicitly allowed secretary owner, not other humans', async () => {
+    const otherHuman = 'ou_other_human';
+    const card = { elements: [{ tag: 'at', user_id: human, user_name: 'owner' }, { tag: 'at', user_id: otherHuman, user_name: 'other' }] };
+    const result = await resolveCoordinatorTopicMentions(base({
+      allowedHumanOpenIds: new Set([human]),
+      mentions: [...base().mentions, { open_id: otherHuman, name: 'other' }],
+      text: `<at id=${human}>owner</at> 请确认；<at id=${otherHuman}>other</at> 不需要提醒`,
+      card,
+    }));
+    expect(result.mentions.map(mention => mention.open_id)).toEqual([local, remote, human]);
+    expect(result.dropped).toEqual([otherHuman]);
+    expect(result.text).toContain(`<at id=${human}>owner</at>`);
+    expect(result.text).not.toContain(otherHuman);
+    const elements = (result.card as typeof card).elements;
+    expect(elements[0]).toEqual({ tag: 'at', user_id: human, user_name: 'owner' });
+    expect(elements[1].tag).not.toBe('at');
+  });
+
   it('falls back to the local rule and reports the drop when the roster is unavailable', async () => {
     const result = await resolveCoordinatorTopicMentions(base({ listChatBotOpenIds: async () => { throw new Error('offline'); } }));
     expect(result.mentions.map(mention => mention.open_id)).toEqual([local]);
