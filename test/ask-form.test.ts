@@ -89,6 +89,72 @@ describe('form schema and callback validation', () => {
 });
 
 describe('production broker and card callback', () => {
+  it.each([false, true])('preserves labelled web links in input-form prompts before and after settlement (%s)', async (settled) => {
+    const linkedQuestions: AskQuestion[] = [
+      {
+        prompt: 'Review [TRD](https://bytedance.larkoffice.com/wiki/doc123) and [preview](http://localhost:3000/path_(v2)) before _confirming_.\nUnsupported: ![img](https://example.com/a.png) [js](javascript:alert(1)) [file](file:///tmp/a)',
+        multiSelect: false,
+        options: [{ key: 'approve', label: 'Approve' }, { key: 'revise', label: 'Revise' }],
+      },
+      {
+        prompt: 'Adjustment notes for [tracking doc](https://bytedance.larkoffice.com/docx/doc456)',
+        multiSelect: false,
+        options: [],
+        input: { type: 'text', required: false },
+      },
+    ];
+    registerAsk({ ...base, questions: linkedQuestions }); await vi.advanceTimersByTimeAsync(0);
+    const result: AskResult | undefined = settled
+      ? { kind: 'answered', answers: [['approve'], []], inputs: [null, 'looks good'], by: 'ou_requester', comment: null, timedOut: false }
+      : undefined;
+    const collectMarkdown = (node: unknown): string[] => {
+      if (!node || typeof node !== 'object') return [];
+      const cur = !Array.isArray(node) && (node as any).tag === 'markdown' && typeof (node as any).content === 'string'
+        ? [(node as any).content] : [];
+      return [...cur, ...Object.values(node).flatMap(collectMarkdown)];
+    };
+    const card = JSON.parse(buildAskCard(sent, result));
+    const markdown = collectMarkdown(card).join('\n');
+    expect(markdown).toContain('[TRD](https://bytedance.larkoffice.com/wiki/doc123)');
+    expect(markdown).toContain('[preview](http://localhost:3000/path_%28v2%29)');
+    expect(markdown).toContain('[tracking doc](https://bytedance.larkoffice.com/docx/doc456)');
+    expect(markdown).toContain('\\_confirming\\_');
+    expect(markdown).not.toContain('\\[TRD\\]');
+    expect(markdown).not.toContain('\\[tracking doc\\]');
+    expect(markdown).toContain('\\[img\\]');
+    expect(markdown).toContain('\\[js\\]');
+    expect(markdown).toContain('\\[file\\]');
+  });
+
+  it('preserves labelled web links while stripping mentions and HTML tags in embedded input forms', async () => {
+    const collectMarkdown = (node: unknown): string[] => {
+      if (!node || typeof node !== 'object') return [];
+      const cur = !Array.isArray(node) && (node as any).tag === 'markdown' && typeof (node as any).content === 'string'
+        ? [(node as any).content] : [];
+      return [...cur, ...Object.values(node).flatMap(collectMarkdown)];
+    };
+    const linkedQuestions: AskQuestion[] = [
+      {
+        prompt: 'Ping <at id=ou_123></at> to review [spec](https://example.com/spec) <script>',
+        multiSelect: false,
+        options: [{ key: 'yes', label: 'Yes' }],
+      },
+      {
+        prompt: 'Note',
+        multiSelect: false,
+        options: [],
+        input: { type: 'text', required: false },
+      },
+    ];
+    registerAsk({ ...base, questions: linkedQuestions }); await vi.advanceTimersByTimeAsync(0);
+    const elements = buildTurnReplyAskElements({ ask: sent }, 'zh');
+    const markdown = collectMarkdown(elements).join('\n');
+    expect(markdown).toContain('[spec](https://example.com/spec)');
+    expect(markdown).toContain('\\[mention\\]');
+    expect(markdown).not.toContain('<at id=ou_123>');
+    expect(markdown).toContain('&lt;script&gt;');
+  });
+
   it('keeps one extra approval-disclaimer line only for unrestricted input forms', async () => {
     registerAsk({ ...base, answererOpenId: undefined }); await vi.advanceTimersByTimeAsync(0);
     const unrestricted = sent;
