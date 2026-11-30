@@ -20,7 +20,7 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 vi.mock('../src/services/session-store.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/services/session-store.js')>(),
-  updateSession: () => {},
+  updateSession: vi.fn(),
 }));
 vi.mock('../src/global-config.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/global-config.js')>(),
@@ -34,7 +34,8 @@ vi.mock('../src/services/statusline-snapshot.js', async (importOriginal) => ({
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { notePromptCacheKeepaliveResult, resetPromptCacheKeepalive, runPromptCacheKeepaliveSweep } from '../src/core/prompt-cache-keepalive.js';
 import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
-import { stampIdleSinceAt } from '../src/core/worker-pool.js';
+import { updateSession } from '../src/services/session-store.js';
+import { reserveWorkerGeneration, stampIdleSinceAt } from '../src/core/worker-pool.js';
 import { deriveKanbanColumn } from '../src/dashboard/web/kanban-model.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -99,6 +100,49 @@ beforeEach(() => {
 });
 
 describe('busySinceAt', () => {
+  it('projects the first real working edge after replacing an idle worker with a keep-alive in flight', () => {
+    const ds = makeDs();
+    reserveWorkerGeneration(ds);
+    keepalive(ds, NOON);
+    notePromptCacheKeepaliveResult(ds, true);
+    screenUpdate(ds, 'idle', NOON + SEC);
+    reserveWorkerGeneration(ds);
+    expect(ds.promptCacheKeepalive).toMatchObject({ pings: 1, lastPingAt: NOON });
+    expect(runPromptCacheKeepaliveSweep([ds], { bot: {}, dataDir: '/tmp/unused', send: () => true,
+      log: () => {}, now: new Date(NOON + 30 * SEC) })).toBe(0);
+    const at = NOON + 40 * SEC;
+    screenUpdate(ds, 'starting', at);
+    expect(ds.busySinceAt).toBe(at);
+    expect(deriveSessionTaskStatus(row(ds))).toEqual({ kind: 'working', since: at });
+    expect(deriveKanbanColumn(row(ds))).toBe('in_progress');
+  });
+
+  it('does not send another ping when the old worker left its delivery unacknowledged', () => {
+    const ds = makeDs();
+    reserveWorkerGeneration(ds);
+    keepalive(ds, NOON);
+    reserveWorkerGeneration(ds);
+
+    const send = vi.fn(() => true);
+    runPromptCacheKeepaliveSweep([ds], {
+      bot: {}, dataDir: '/tmp/unused', send, log: () => {}, now: new Date(NOON + 30 * SEC),
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(ds.promptCacheKeepalive).toMatchObject({ pings: 0, inFlightSince: NOON });
+  });
+
+  it('keeps an in-flight ping and its budget when the replacement generation cannot be persisted', () => {
+    const ds = makeDs();
+    reserveWorkerGeneration(ds);
+    keepalive(ds, NOON);
+    const previous = ds.promptCacheKeepalive;
+    vi.mocked(updateSession).mockImplementationOnce(() => { throw new Error('disk full'); });
+    expect(() => reserveWorkerGeneration(ds)).toThrow('disk full');
+    expect(ds.promptCacheKeepalive).toEqual(previous);
+    screenUpdate(ds, 'working', NOON + SEC);
+    expect(ds.busySinceAt).toBeUndefined();
+  });
+
   it('进入忙碌时记下时刻，一直忙着不动，离开忙碌就清掉', () => {
     const ds = makeDs();
     screenUpdate(ds, 'starting', NOON);
