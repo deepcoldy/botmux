@@ -34,16 +34,6 @@ const {
 
 const HISTORY_PATH = join(home, '.gemini', 'antigravity-cli', 'history.jsonl');
 
-/** Mirror of antigravity.ts's private `historyMarker` (kept in sync with
- *  the copy in antigravity-history.test.ts). */
-function jsonEncodedPrefix(content: string): string {
-  return JSON.stringify(content.slice(0, 40))
-    .slice(1, -1)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
-}
-
 /** agy is Go and writes history.jsonl with encoding/json's default
  *  SetEscapeHTML(true), so `<` / `>` / `&` land as `<` / `>` /
  *  `&` on disk. The adapter's marker matches that encoding, so the
@@ -288,11 +278,25 @@ describe('antigravity writeInput — single-Enter submit', () => {
     const promptA = `${sharedPrefix}<message_location message_id="om_A" placement="chat" />\n\n<user_message>\nA\n</user_message>`;
     const promptB = `${sharedPrefix}<message_location message_id="om_B" placement="chat" />\n\n<user_message>\nB\n</user_message>`;
     const selected = adapterForVersion('1.5.4');
-    // Session A's Enter is dropped; sibling Session B submits an unrelated turn
-    // whose first >40 chars match Session A's <botmux_reminder>.
-    const fake = makePty({ onEnter: () => appendHistory(promptB) });
+    // 1.5.4 submits through one bracketed-paste `pty.write(frame + '\r')` (not
+    // sendSpecialKeys('Enter')), so the sibling's history line must be appended
+    // from the write edge — wiring onEnter alone never fires on this path and
+    // would leave the delta empty, making the assertion vacuous. Session A's own
+    // Enter is dropped: only sibling B's line (same leading boilerplate,
+    // different full content) lands in the shared history.jsonl delta.
+    const fake = makePty();
+    fake.pty.write = (data: string) => {
+      expect(data).toContain('\x1b[200~');
+      appendHistory(promptB);
+      return true;
+    };
     const res = await selected.writeInput(fake.pty, promptA);
     expect(res?.submitted).toBe(false);
+    // Positive control for the full-content guard: B's prefix-sharing line must
+    // not satisfy the recheck, while A's own exact line landing later does.
+    expect(res?.recheck?.()).toBe(false);
+    appendHistory(promptA);
+    expect(res?.recheck?.()).toBeTruthy();
   });
 
   it('keeps version selection local to each launch and resets it on unknown launches', async () => {

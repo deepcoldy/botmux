@@ -136,7 +136,7 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
   return false;
 }
 
-/** Build a JSON-escaped prefix marker for substring-matching against
+/** Build a JSON-escaped full-content marker for substring-matching against
  *  history.jsonl's raw bytes. Three things to keep aligned with agy's
  *  on-disk encoding:
  *
@@ -150,8 +150,10 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
  *       and `<botmux_routing>` tags) would NEVER match and the worker
  *       would always show a spurious "submit not confirmed" warning,
  *       even though the model did receive the prompt.
- *    3. 40 chars is plenty unique even when several bots submit nearly
- *       identical opening lines.
+ *    3. The needle matches the FULL encoded display value including the
+ *       closing quote. Concurrent sessions share identical leading
+ *       `<botmux_reminder>` / `<role>` boilerplate, so a 40-char prefix
+ *       could confirm a sibling session's freshly appended line.
  */
 function historyMarker(content: string): string {
   // Match the full encoded display string (not a 40-char prefix) so concurrent
