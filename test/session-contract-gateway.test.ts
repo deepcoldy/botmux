@@ -2579,7 +2579,7 @@ describe('session_ready across a worker-local rebind', () => {
     state.replayDeferredSessionReady = loadWorkerFunction('replayDeferredSessionReady', state);
     const assigned = loadWorkerFunction<(msg: any) => void>('handleContractDaemonMessage', state);
     state.handleContractDaemonMessage = (msg: any) => {
-      if (msg.type === 'runtime_contract_assigned') return assigned(msg);
+      if (msg.type === 'runtime_contract_assigned' || msg.type === 'runtime_contract_physical_assigned') return assigned(msg);
       readyCalls.push(msg);
     };
     state.dispatchDaemonMessage = loadWorkerFunction('dispatchDaemonMessage', state);
@@ -2703,7 +2703,9 @@ describe('session_ready across a worker-local rebind', () => {
     host.env.handleWorkerMessage = host.handle;
     const deliveries: Promise<void>[] = [];
     host.env.worker.send.mockImplementation((message: any) => {
-      if (message.type === 'runtime_contract_assigned') deliveries.push(h.state.handleContractDaemonMessage(message));
+      if (message.type === 'runtime_contract_assigned' || message.type === 'runtime_contract_physical_assigned') {
+        deliveries.push(Promise.resolve(h.state.dispatchDaemonMessage(message)));
+      }
     });
     let release!: () => void;
     const flush = vi.spyOn(s.controller, 'flushPrimary').mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
@@ -2715,7 +2717,7 @@ describe('session_ready across a worker-local rebind', () => {
     const operation = s.controller.beginControl(kind, undefined, kind === 'cancel' ? execution : undefined).operation;
     s.controller.controlStarted(operation.operationId);
     release(); await pending; await Promise.all(deliveries.splice(0));
-    expect(host.env.worker.send).toHaveBeenCalledWith(expect.objectContaining({ physicalOnly: true }));
+    expect(host.env.worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_physical_assigned' }));
     expect(h.scope.canSubmit('new-input')).toBe(false);
     h.state.dispatchDaemonMessage({ ...readyMessage(runtime), requestId: 'new-ready' });
     await vi.advanceTimersByTimeAsync(6_000);

@@ -175,7 +175,8 @@ it.each([
   s.controller.controlStarted(operation.operationId);
   setTimeout(s.release, 200); await vi.advanceTimersByTimeAsync(200); await pending;
   const physical = s.worker.send.mock.calls.at(-1)![0];
-  expect(physical).toMatchObject({ type: 'runtime_contract_assigned', runtime: current });
+  expect(physical).toMatchObject({ type: 'runtime_contract_physical_assigned', runtime: current });
+  expect(physical.mayExecute).toBeUndefined();
   expect(physical.observedExecutions).toBeUndefined();
   expect(physical.executions).toBeUndefined();
   expect(physical.observerDecision).toBeUndefined();

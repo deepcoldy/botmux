@@ -33245,8 +33245,8 @@ function setupWorkerHandlers(
           if (isCurrent && (controlBlocked || ['suspending', 'suspended'].includes(state.lifecycle))) {
             // Bind the physical observer so it can receive control commands,
             // but leave execution grants undecided until the control settles.
-            if (state.lifecycle !== 'suspended') worker.send({ type: 'runtime_contract_assigned',
-              bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute: true, physicalOnly: true });
+            if (state.lifecycle !== 'suspended') worker.send({ type: 'runtime_contract_physical_assigned',
+              bindingId: msg.bindingId, runtime: liveRuntime.ref });
             sessionController.deferRuntimeAssignment(msg.bindingId, () => {
               void handleWorkerMessage(msg).catch(error => logger.warn(`[${t}] Deferred runtime assignment failed: ${String(error)}`));
             });

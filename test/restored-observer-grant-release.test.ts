@@ -10,7 +10,7 @@ import { RestoredObserverGrantWait, RESTORED_OBSERVER_GRANT_WAIT_MS } from '../s
 import { sameWorker } from '../src/services/session-contract.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import * as realSessions from '../src/services/session-store.js';
-import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
 const cfg = vi.hoisted(() => ({ dir: '' }));
@@ -83,8 +83,10 @@ function restoredReplacement(shape: Shape) {
     retireStructuredTurnAttribution: vi.fn(),
   });
   workerEnv.codexBridgeDrainAndMaybeEmit = () => scope.run(binding, emit);
-  const assign = loadWorkerMessageHandler('runtime_contract_assigned', workerEnv);
-  ds.worker = { send: (message: any) => { if (message.type === 'runtime_contract_assigned') pending.push(assign(message)); } };
+  const assign = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', workerEnv);
+  ds.worker = { send: (message: any) => {
+    if (message.type === 'runtime_contract_assigned' || message.type === 'runtime_contract_physical_assigned') pending.push(assign(message));
+  } };
   hostEnv.worker = ds.worker;
   hostEnv.handleWorkerMessage = loadWorkerPoolClosure<any>('handleWorkerMessage', hostEnv);
   const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };

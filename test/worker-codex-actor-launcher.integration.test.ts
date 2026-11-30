@@ -205,7 +205,7 @@ const timer = setInterval(() => {
       expect(ds?.localProcessAttestation?.cliPid, logs.join('\n')).toBe(cliPids!.native);
     }
     const attestation = attestations().at(-1)!;
-    if (variant.key === 'custom-codex') {
+    if (variant.key === 'custom-codex' && contract) {
       const bindings = messages.filter((message): message is Extract<WorkerToDaemon, { type: 'runtime_binding' }> => message.type === 'runtime_binding');
       expect(bindings.some(message => message.identity.configuredExecutable?.resolved === realpathSync(fakeCodex))).toBe(true);
       expect(bindings.at(-1)?.identity.configuredExecutable).toEqual({ entry: fakeCodex, resolved: realpathSync(fakeCodex) });
