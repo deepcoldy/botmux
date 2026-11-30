@@ -443,7 +443,7 @@ function flushPendingArchiveOpsUnlocked(
 
 /**
  * Reconcile any `confirmed` entries in `state.pendingNudges` into durable `state.nudgeOutcomes`
- * (and active task `log` ONLY when binding is ON and active task `taskBatchId` matches).
+ * (and active task `log` ONLY when binding is ON at the authorized revision and active task `taskBatchId` matches).
  */
 function reconcileConfirmedNudgesUnlocked(
   ctx: StoreContext,
@@ -458,10 +458,11 @@ function reconcileConfirmedNudgesUnlocked(
   const bindingIsOn = !!liveBinding && liveBinding.status === 'on' && liveBinding.ownerUnionId === ctx.ownerUnionId;
 
   for (const pending of confirmedList) {
-    // Only append active task log if binding is ON AND the exact active taskBatchId still exists!
-    // Never resurrect closed tasks, never pollute a reopened task's new taskBatchId,
-    // and never append active task log after `/secretary off` (factual outcome only).
-    if (bindingIsOn) {
+    // Only append active task log if binding is ON at the SAME revision the nudge was authorized
+    // under AND the exact active taskBatchId still exists! Never resurrect closed tasks, never
+    // pollute a reopened task's new taskBatchId, and never append active task log after
+    // `/secretary off` or an off→on cycle (late receipt: factual outcome only).
+    if (bindingIsOn && liveBinding.revision === pending.authSnapshot.bindingRevision) {
       const found = findActiveTaskInState(state, pending.ref);
       if (found && found.task.taskBatchId === pending.taskBatchId) {
         appendTaskLog(found.task, {
@@ -1529,7 +1530,7 @@ export function confirmNudgeSent(
     commitStateUnlocked(boardDir, state, ctx.faults);
     ctx.faults?.onPoint?.('after_confirmed_before_reconcile');
 
-    // Step 2: reconcile factually into nudgeOutcomes (+ active task log iff binding ON & taskBatchId matches).
+    // Step 2: reconcile factually into nudgeOutcomes (+ active task log iff binding ON at same revision & taskBatchId matches).
     reconcileConfirmedNudgesUnlocked(ctx, boardDir, state, nowIso);
     return state.nudgeOutcomes[input.requestKey];
   });

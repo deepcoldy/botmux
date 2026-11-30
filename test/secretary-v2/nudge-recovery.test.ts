@@ -143,6 +143,42 @@ describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r
     expect(logs).toHaveLength(1);
   });
 
+  it('late receipt after /secretary off→on (binding revision changed) records the outcome but does not touch the current task log', () => {
+    const { binding, ctx, task } = setup();
+    const claimed = claimNudgeSend(ctx, {
+      turnId: 'turn_late',
+      requestId: 'req_late',
+      ref: task.ref,
+      targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'],
+      bodyText: 'nudge before off',
+      by: 'owner',
+      expectedBindingRevision: binding.revision,
+    });
+    expect(claimed.action).toBe('send');
+
+    // 发送在途时主人 off→on：绑定 revision 变了，同一任务批次仍在。
+    disableBinding(ctx.dataDir, { secretaryAppId: 'cli_allay', ownerUnionId: 'on_vogel' });
+    const reenabled = enableBinding(ctx.dataDir, {
+      secretaryAppId: 'cli_allay',
+      ownerUnionId: 'on_vogel',
+      ownerOpenId: 'ou_vogel',
+      dmChatId: 'oc_dm',
+    });
+    expect(reenabled.revision).toBeGreaterThan(binding.revision);
+    const logBefore = loadSecretaryState(ctx).nodes['oc_A'].tasks[0].log.length;
+
+    const out = confirmNudgeSent(ctx, { requestKey: 'turn_late:req_late', feishuMessageId: 'om_late' });
+    expect(out.outcome).toBe('confirmed');
+    const after = loadSecretaryState(ctx);
+    expect(after.nudgeOutcomes['turn_late:req_late']?.feishuMessageId).toBe('om_late');
+    expect(after.pendingNudges).toHaveLength(0);
+    const taskAfter = after.nodes['oc_A'].tasks[0];
+    expect(taskAfter.taskBatchId).toBe(task.taskBatchId);
+    expect(taskAfter.log).toHaveLength(logBefore);
+    expect(taskAfter.log.some(l => l.feishuMessageId === 'om_late')).toBe(false);
+  });
+
   it('retains durable nudgeOutcomes past >200 ordinary writes, rejects same-key different-params, and preserves rollback manifest', () => {
     const { binding, ctx, task } = setup();
 
