@@ -940,15 +940,19 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
       expect(configuredRuntimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
       expect(configuredEfforts).toEqual(['high']);
 
-      // Turn 2 reuses the warm connection and observes mid-turn config_option_update changes,
-      // including clearing effort back to null when ACP switches reasoning_effort to off.
+      // Turn 2 reuses the warm connection: runTurn first replays the settled
+      // snapshot once (so a replacement worker reattaching to this surviving
+      // runner recovers state; the same worker's publish dedupe absorbs the
+      // duplicate), then observes mid-turn config_option_update changes,
+      // including clearing effort back to null when ACP switches to off.
       await configuredSession.runTurn({ content: 'runtime-update', onUserInput: async () => ({}) }, new AbortController().signal);
       expect(configuredRuntimes).toEqual([
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
         { model: 'codingplan/glm-5', reasoningEffort: 'high' },
         { model: 'codingplan/glm-5', reasoningEffort: 'max' },
         { model: 'codingplan/glm-5' },
       ]);
-      expect(configuredEfforts).toEqual(['high', 'max', null]);
+      expect(configuredEfforts).toEqual(['high', 'high', 'max', null]);
     } finally {
       await configuredSession.close(true);
     }

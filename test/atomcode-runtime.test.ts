@@ -239,4 +239,72 @@ describe('AtomCode runtime and reasoning_observed wiring', () => {
     expect(wire.patched.at(-1)?.model).toBe('AtomGit-qwen3.8-27b');
     expect(cardUsageRuntimeSegment(wire.patched.at(-1)!, 'zh').startsWith('**AtomGit-qwen3.8-27b**')).toBe(true);
   });
+
+  it('recovers the card on a replacement worker generation when the surviving runner replays its warm-turn snapshot', async () => {
+    // Persistent-backend worker replacement (tmux/zellij family):
+    // setupWorkerHandlers clears ds runtime state for workerGeneration 5 while
+    // the original runner and its warm ACP connection survive. The runner's
+    // warm-turn replay emits the unchanged snapshot again; the NEW worker's
+    // marker dedupe is empty, so the markers must validate against W2 and
+    // repopulate the gen-5 daemon state and the final card.
+    const worker2 = {} as NonNullable<DaemonSession['worker']>;
+    const state = makeDaemonSession({
+      worker: worker2,
+      workerGeneration: 5,
+      session: {
+        sessionId: 'botmux-atomcode-sid',
+        cliSessionId: SID,
+        cliId: 'atomcode',
+        reasoningEffort: 'high',
+        workerGeneration: 5,
+        model: 'launch-model',
+      },
+    });
+    // Mirror setupWorkerHandlers' generation-bound runtime clear.
+    state.activeModel = undefined;
+    state.activeReasoningEffort = undefined;
+    state.nativeReasoningObservation = undefined;
+
+    const patched: ReturnType<typeof withCardRuntimeIdentity>[] = [];
+    const handlePool = loadWorkerPoolMessageHandlers(['active_runtime', 'native_reasoning'], {
+      ds: state,
+      worker: worker2,
+      workerGeneration: 5,
+      effectiveCliId: 'atomcode',
+      applyNativeReasoningObservation,
+      scheduleActiveRuntimePatch: () => patched.push(
+        withCardRuntimeIdentity(state, { context: null, tokens: null }, 'atomcode'),
+      ),
+      logger: { warn: vi.fn() },
+      t: 'atomcode',
+    });
+
+    const handleMarker = loadWorkerFunction<(kind: string, payload: Record<string, unknown>) => Promise<boolean>>(
+      'handleTrustedCodexAppMarker',
+      {
+        lastInitConfig: { cliId: 'atomcode', cliSessionId: SID } as Record<string, unknown>,
+        cliAdapter: { runnerFramedInput: true },
+        // Forward the worker's IPC publishes straight into the gen-5 daemon
+        // handlers to exercise marker validation -> pool state -> card projection.
+        publishActiveRuntime: (runtime: unknown) =>
+          handlePool({ type: 'active_runtime', ...(runtime as Record<string, unknown>) }),
+        publishNativeReasoningObservation: (observation: unknown) =>
+          handlePool({ type: 'native_reasoning', ...(observation as Record<string, unknown>) }),
+        rejectCodexAppControlMarker: vi.fn(),
+      },
+    );
+
+    // The surviving runner's warm-turn replay markers (covered end-to-end in
+    // atomcode-runner.test.ts) arrive at the replacement worker.
+    expect(await handleMarker('runtime', { threadId: SID, model: 'codingplan/glm-5', reasoningEffort: 'high' })).toBe(true);
+    expect(await handleMarker('reasoning_observed', { nativeSessionId: SID, reasoningEffort: 'high' })).toBe(true);
+
+    expect(state.activeModel).toBe('codingplan/glm-5');
+    expect(state.activeReasoningEffort).toBe('high');
+    const card = patched.at(-1)!;
+    expect(card.model).toBe('codingplan/glm-5');
+    expect(card.reasoningEffort).toBe('high');
+    expect(card.reasoningEffortSource).toBe('selected');
+    expect(cardUsageRuntimeSegment(card, 'zh')).toContain('glm-5');
+  });
 });

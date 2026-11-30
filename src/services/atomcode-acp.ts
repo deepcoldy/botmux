@@ -801,6 +801,12 @@ class AtomcodeAcpConnection {
     this.announceRuntime();
   }
 
+  /** Last server-acknowledged runtime snapshot for a forced replay to a
+   *  replacement worker that reattached to this surviving runner. */
+  snapshotRuntimeState(): { runtime: AtomcodeAcpRuntime; reasoningEffort: CodexReasoningEffort | null | undefined } {
+    return { runtime: { ...this.runtime }, reasoningEffort: this.latestReasoningEffort };
+  }
+
   private drainEarlyConfigUpdates(): void {
     for (const params of this.earlyConfigUpdates.splice(0)) {
       if (params.sessionId === this.sessionId && isObject(params.update)) {
@@ -989,6 +995,15 @@ export class AtomcodeAcpSession {
       const existing = this.connection;
       if (existing && existing.isReusable()) {
         conn = existing;
+        // A replacement worker on a persistent backend (tmux/zellij/herdr/zmx)
+        // can attach to this same surviving runner and its warm ACP connection.
+        // That worker's marker dedupe starts empty and the daemon cleared runtime
+        // state when it bound the new worker generation, while change-deduped
+        // announcements from earlier turns are never re-sent. Re-emit the last
+        // settled snapshot at the start of this warm turn so the replacement
+        // worker recovers the card; the originating worker's publish dedupe
+        // suppresses unchanged frames on the ordinary path.
+        this.replayWarmRuntime(conn);
       } else {
         if (existing) {
           await awaitWithAbort(this.detachAndClose(existing, false), turnSignal);
@@ -1085,6 +1100,18 @@ export class AtomcodeAcpSession {
     }
     if (this.teardownPromise) {
       await this.teardownPromise.catch(() => {});
+    }
+  }
+
+  /** Re-emit the last acknowledged runtime/effort through the observers without
+   *  the change dedupe in {@link publishRuntimeState}. The runner turns these
+   *  into markers; the worker-side publish dedupe (and the daemon generation
+   *  binding) decide whether the IPC reaches the card. */
+  private replayWarmRuntime(conn: AtomcodeAcpConnection): void {
+    const snapshot = conn.snapshotRuntimeState();
+    try { this.opts.onRuntime?.({ ...snapshot.runtime }); } catch { /* cosmetic metadata must not break execution */ }
+    if (snapshot.reasoningEffort !== undefined) {
+      try { this.opts.onReasoningEffort?.(snapshot.reasoningEffort); } catch { /* cosmetic metadata must not break execution */ }
     }
   }
 
