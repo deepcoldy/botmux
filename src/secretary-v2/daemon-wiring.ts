@@ -23,6 +23,7 @@ import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import { effectiveBotDisplayName, getBot, getBotOpenId, loadBotConfigsCached } from '../bot-registry.js';
 import { cachedFederationHubRosters } from '../services/federation-hub-roster.js';
 import { listAllFederatedDeployments } from '../services/federation-store.js';
+import { FEDERATION_STALE_MS } from '../services/federation-roster.js';
 import { getSessionGroup } from '../services/session-groups-store.js';
 import { secretaryInboundFor, type SecretaryTurnFacts, type SecretaryV2HostDeps } from './host.js';
 
@@ -57,13 +58,19 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
         .filter(cfg => cfg.larkAppId && cfg.larkAppId !== larkAppId && cfg.apiOnly !== true
           && getBotUnionId(dataDir, cfg.larkAppId) === unionId)
         .map(cfg => cfg.larkAppId),
-      rosters: [...cachedFederationHubRosters(dataDir), ...hostedFederationRosters(dataDir)],
+      rosters: [
+        ...cachedFederationHubRosters(dataDir, { maxAgeMs: FEDERATION_HUB_ROSTER_MAX_AGE_MS }),
+        ...hostedFederationRosters(dataDir, { excludeAppId: larkAppId }),
+      ],
     }),
     botNameForAppId: appId => {
       try { return effectiveBotDisplayName(getBot(appId)); } catch { /* 不是本 daemon 的 Bot */ }
       const local = loadBotConfigsCached().find(cfg => cfg.larkAppId === appId);
       if (local?.displayName) return local.displayName;
-      for (const hub of [...cachedFederationHubRosters(dataDir), ...hostedFederationRosters(dataDir)]) {
+      for (const hub of [
+        ...cachedFederationHubRosters(dataDir, { maxAgeMs: FEDERATION_HUB_ROSTER_MAX_AGE_MS }),
+        ...hostedFederationRosters(dataDir, { excludeAppId: larkAppId }),
+      ]) {
         const bot = hub.bots.find(b => b.appId === appId && b.name);
         if (bot?.name) return bot.name;
       }
@@ -94,19 +101,33 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
  * 执行者 Bot 的 appId：本机兄弟与联邦名册的候选合并后必须恰好一个 App；
  * 不同 App 撞同一个 union_id（歧义）或都不认识时返回 undefined（失败关闭）。
  */
+/** 本机加入的 hub 名单最多信多久：刷新失败时旧名单过期即不再参与执行者识别（与 federated-bot-trust 一致）。 */
+const FEDERATION_HUB_ROSTER_MAX_AGE_MS = 90_000;
+
 /**
  * 本机作为 hub 托管的团队成员（别的部署加入本机团队时登记的 bot）。秘书所在机器是 hub 时，
  * 跨机执行者只出现在这里，不在"本机加入的 hub"名单里；两边一起参与 union_id → appId 判唯一。
  */
-export function hostedFederationRosters(dataDir: string): Array<{ bots: Array<{ appId: string; unionId?: string; name?: string; stale?: boolean }> }> {
+export function hostedFederationRosters(
+  dataDir: string,
+  opts: { excludeAppId?: string; now?: number } = {},
+): Array<{ bots: Array<{ appId: string; unionId?: string; name?: string; stale: boolean }> }> {
+  const now = opts.now ?? Date.now();
   try {
-    return listAllFederatedDeployments(dataDir).map(({ deployment }) => ({
-      bots: (deployment.bots ?? []).map(bot => ({
-        appId: bot.larkAppId,
-        ...(bot.botUnionId ? { unionId: bot.botUnionId } : {}),
-        ...(bot.botName ? { name: bot.botName } : {}),
-      })),
-    }));
+    return listAllFederatedDeployments(dataDir).map(({ deployment }) => {
+      // 与 hub 侧花名册同一口径：超过 FEDERATION_STALE_MS 没同步的成员部署算过期，不再放行。
+      const stale = !Number.isFinite(deployment.lastSeenAt) || now - deployment.lastSeenAt > FEDERATION_STALE_MS;
+      return {
+        bots: (deployment.bots ?? [])
+          .filter(bot => bot.larkAppId && bot.larkAppId !== opts.excludeAppId && bot.larkTransportEnabled !== false)
+          .map(bot => ({
+            appId: bot.larkAppId,
+            ...(bot.botUnionId ? { unionId: bot.botUnionId } : {}),
+            ...(bot.botName ? { name: bot.botName } : {}),
+            stale,
+          })),
+      };
+    });
   } catch {
     return [];
   }
@@ -178,6 +199,8 @@ export function secretaryFactsForLiveTurn(input: {
   scheduled?: (turnId: string) => { verified: boolean; liveFire: boolean; creatorUnionId?: string };
   /** 当前绑定的根私聊 chat。根私聊会话管着整棵树，下级群/话题的回复被路由回它时，按入站来源放行。 */
   rootDmChatId?: string;
+  /** 宿主为该回合记下的跨群回流来源（crossChatOrigin.followedChatId）；只有真实回流回合才放行。 */
+  crossChatFollowedChatId?: (turnId: string) => string | undefined;
 }): SecretaryTurnFacts | null {
   const turnId = input.origin?.identityTurnId ?? input.origin?.turnId;
   if (!turnId) return null;
@@ -193,7 +216,8 @@ export function secretaryFactsForLiveTurn(input: {
   }
   const record = secretaryInboundFor(input.larkAppId, turnId);
   if (!record) return null;
-  const routedIntoRoot = !!input.rootDmChatId && input.chatId === input.rootDmChatId;
+  const routedIntoRoot = !!input.rootDmChatId && input.chatId === input.rootDmChatId
+    && input.crossChatFollowedChatId?.(turnId) === record.chatId;
   if (record.chatId !== input.chatId && !routedIntoRoot) return null;
   return {
     ...base,

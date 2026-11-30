@@ -16,6 +16,7 @@ import {
 } from '../../src/secretary-v2/host.js';
 import { hostedFederationRosters, secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
 import { registerDeployment } from '../../src/services/federation-store.js';
+import { FEDERATION_STALE_MS } from '../../src/services/federation-roster.js';
 import { writeFileSync } from 'node:fs';
 import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
@@ -497,10 +498,14 @@ describe('secretary v2 wiring helpers', () => {
     expect(inbound).toMatchObject({ chatId: GROUP, topicId: TOPIC });
     rememberSecretaryInbound(APP, 'om_routed', { chatId: GROUP, topicId: TOPIC, senderType: 'user', unionId: OWNER_UNION });
     const live = { larkAppId: APP, sessionId: 's', chatId: DM, workerGeneration: 1, origin: { turnId: 'om_routed' } };
-    expect(secretaryFactsForLiveTurn({ ...live, rootDmChatId: DM })).toMatchObject({ chatId: GROUP, topicId: TOPIC });
+    const routed = { rootDmChatId: DM, crossChatFollowedChatId: (t: string) => (t === 'om_routed' ? GROUP : undefined) };
+    expect(secretaryFactsForLiveTurn({ ...live, ...routed })).toMatchObject({ chatId: GROUP, topicId: TOPIC });
+    // 宿主没有记下这次跨群回流、或回流来源不是这个群：不放行。
+    expect(secretaryFactsForLiveTurn({ ...live, rootDmChatId: DM })).toBeNull();
+    expect(secretaryFactsForLiveTurn({ ...live, rootDmChatId: DM, crossChatFollowedChatId: () => OTHER })).toBeNull();
     // 没有活体绑定的根私聊、或会话不是根私聊：仍按原规则拒绝。
     expect(secretaryFactsForLiveTurn(live)).toBeNull();
-    expect(secretaryFactsForLiveTurn({ ...live, chatId: OTHER, rootDmChatId: DM })).toBeNull();
+    expect(secretaryFactsForLiveTurn({ ...live, chatId: OTHER, ...routed })).toBeNull();
   });
 
   it('treats bots hosted by this hub deployment as federation candidates for executor identity', () => {
@@ -517,10 +522,18 @@ describe('secretary v2 wiring helpers', () => {
       expect(hostedFederationRosters(dir)).toEqual([]);
       registerDeployment(dir, 'default', { deploymentId: 'dep_remote', name: 'remote', bots: [
         { larkAppId: 'cli_remote', botName: 'remote-worker', cliId: 'claude-code', botUnionId: 'on_remote' },
+        { larkAppId: 'cli_apionly', botName: 'api-only', cliId: 'claude-code', botUnionId: 'on_api', larkTransportEnabled: false },
       ] });
       const rosters = hostedFederationRosters(dir);
-      expect(rosters).toEqual([{ bots: [{ appId: 'cli_remote', unionId: 'on_remote', name: 'remote-worker' }] }]);
+      expect(rosters).toEqual([{ bots: [{ appId: 'cli_remote', unionId: 'on_remote', name: 'remote-worker', stale: false }] }]);
       expect(uniqueBotAppIdForUnionId('on_remote', { local: [], rosters })).toBe('cli_remote');
+      // 自己、无飞书通道的 bot 不算候选。
+      expect(hostedFederationRosters(dir, { excludeAppId: 'cli_remote' })).toEqual([{ bots: [] }]);
+      // 成员部署超过 FEDERATION_STALE_MS 没同步：过期，不再放行。
+      const later = Date.now() + FEDERATION_STALE_MS + 1_000;
+      const stale = hostedFederationRosters(dir, { now: later });
+      expect(stale[0]!.bots[0]!.stale).toBe(true);
+      expect(uniqueBotAppIdForUnionId('on_remote', { local: [], rosters: stale })).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
