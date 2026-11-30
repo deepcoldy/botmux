@@ -1660,6 +1660,11 @@ export function writeScheduleBotGrantConfig(patch: {
   return readGlobalConfig().scheduleDelegation;
 }
 
+// The Dashboard may save this in another process while the daemon awaits a version probe.
+export function readBuiltinCodexUpdateSource(): MaintenanceConfig['builtinCodexUpdateSource'] {
+  return readGlobalConfig({ fresh: true }).maintenance?.builtinCodexUpdateSource;
+}
+
 /** Merge only the maintenance sub-config, preserving unknown sibling keys.
  *  Shallow-merges at the task level (autoUpdate / autoRestart): callers send
  *  the full task object, so a present key replaces it wholesale. */

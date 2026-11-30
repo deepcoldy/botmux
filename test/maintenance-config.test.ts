@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import {
   globalConfigPath,
   readGlobalConfig,
+  readBuiltinCodexUpdateSource,
   mergeMaintenanceConfig,
   isValidHhMm,
   parseMaintenancePatch,
@@ -44,6 +45,14 @@ describe('maintenance global config', () => {
   it('absent maintenance section reads as undefined (feature off by default)', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ lang: 'zh' }));
     expect(readGlobalConfig().maintenance).toBeUndefined();
+  });
+
+  it('observes a separate Dashboard process saving the source before the normal config cache expires', () => {
+    mergeMaintenanceConfig({ builtinCodexUpdateSource: 'internal' });
+    expect(readBuiltinCodexUpdateSource()).toBe('internal');
+    // An external writer cannot invalidate this process's in-memory cache.
+    writeFileSync(globalConfigPath(), JSON.stringify({ maintenance: { builtinCodexUpdateSource: 'none' } }));
+    expect(readBuiltinCodexUpdateSource()).toBe('none');
   });
 
   it('round-trips the built-in Codex source independently of botmux notifications', () => {
