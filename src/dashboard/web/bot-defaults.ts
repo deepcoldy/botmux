@@ -91,7 +91,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.autoModelTitle', 'botDefaults.autoModelPreflightLoadCheck',
       'botDefaults.autoModelOverloadThreshold', 'botDefaults.autoModelPreflightTimeout',
       'botDefaults.autoModelReselectPerTurn',
-      'botDefaults.agentCli', 'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
+      'botDefaults.agentCli', 'botDefaults.launcherCompatibility', 'botDefaults.launcherTitle',
+      'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
       'botDefaults.runtimeUpdateProvider', 'botDefaults.nativeSubagentModel', 'botDefaults.nativeSubagentCustomModel',
       'botDefaults.nativeSubagentReasoningEffort', 'botDefaults.nativeSubagentCustomReasoningEffort',
       'botDefaults.riffBaseUrl', 'botDefaults.riffSystemPrompt', 'botDefaults.riffSetupCommands',
@@ -425,6 +426,7 @@ export type CliOption = {
   available?: boolean;
   availabilityStatus?: import('../../setup/cli-availability.js').CliAvailabilityStatus;
   command?: string;
+  wrapperCli?: string;
   /** Launch commands and short aliases from the CLI registry, used only for search. */
   searchTerms?: readonly string[];
   availabilityReason?: string;
@@ -507,6 +509,8 @@ export type BotDefaultsRow = {
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */
   cliPathOverride?: string | null;
   wrapperCli?: string | null;
+  localLauncherConfigSupported?: boolean;
+  antigravityTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
@@ -994,6 +998,7 @@ export async function fetchDetectedModels(
   source: 'live' | 'static';
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
+  capabilityStatus?: 'confirmed' | 'unconfirmed';
 } | null> {
   try {
     const query = new URLSearchParams({ key });
@@ -1034,6 +1039,7 @@ export async function fetchDetectedModels(
     return {
       models,
       source,
+      ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),
       ...(reasoningEffortsByModel ? { reasoningEffortsByModel } : {}),
     };
