@@ -20,7 +20,7 @@ export const SECRETARY_V2_USAGE = [
   '  botmux secretary read <ref|nodeId> [--limit N]',
   '  botmux secretary nudge <ref> [--mention <ou_id>]… (--text … | --text-file -)',
   '  botmux secretary find <关键词> [--week YYYY-Www] [--limit N]',
-  '  botmux secretary migrate [--dry-run] | --apply --fingerprint <指纹>   （宿主机运维：旧秘书数据迁入 v2，默认干跑）',
+  '  botmux secretary migrate [--dry-run] | --apply --fingerprint <指纹>   （宿主机运维：只迁旧个人秘书的 SQLite 任务库与 v1 看板，不迁旧群秘书 group-secretary*.json；默认干跑）',
   '所有写命令可加 --request-id <id>：同一回合内用同一个 id 重试不会重复记账或重复发送。',
 ].join('\n');
 

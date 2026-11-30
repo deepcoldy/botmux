@@ -534,7 +534,7 @@ export function handleSecretaryBindingCommand(
   deps: SecretaryV2HostDeps,
   input: SecretaryBindingCommandInput,
 ): string {
-  if (input.chatType !== 'p2p') return '秘书开关只能在和我的私聊里由主人本人操作。';
+  if (input.chatType !== 'p2p') return '秘书开关只能在和我的私聊里由主人本人操作。旧版按群开启的群秘书已下线（群内旁听、巡检不再运行，旧数据不迁移）；请在和我的私聊里发 /secretary on 开启新版秘书。';
   if (input.senderType !== 'user' || !input.senderOpenId) return '秘书开关只接受真人在私聊里发送。';
   if (!input.senderUnionId) return '暂时拿不到你的 union_id，无法绑定；稍后再试。';
   if (!deps.canOperate(input.senderOpenId, input.senderUnionId)) return '你没有这个 Bot 的管理权限，不能开关秘书。';
@@ -556,7 +556,7 @@ export function handleSecretaryBindingCommand(
       loadSecretaryState(ctx, { initIfMissing: { dmChatId: binding.dmChatId } });
       // 恢复时补扫一次 24h 自动完成（锁内 5 条件复核）。
       runMaintenanceSweep(ctx);
-      return '秘书已开启。这个私聊是总账的根节点；之后在这里或你拉我进的群里派的活都会记进总账。';
+      return '秘书已开启。这个私聊是总账的根节点；之后在这里或你拉我进的群里派的活都会记进总账。如果之前关闭了较久，关闭期间已到期的待你回复升级可能会在开启后立即补发。';
     }
     disableBinding(deps.dataDir, { secretaryAppId: deps.appId, ownerUnionId: input.senderUnionId });
     return '秘书已关闭。总账保留不删；/secretary on 可恢复。';

@@ -2,6 +2,13 @@
  * Secretary v2 one-shot migration tool from legacy s40 SQLite + v1 board JSON
  * (SPEC r6 §3 + REVIEW.alex.r4/r5/r6 + pre-review fixes).
  *
+ * Scope: ONLY the former personal-secretary SQLite stores and v1 board projections listed
+ * below. The upstream group secretary (`/secretary on` in a group) files —
+ * `group-secretary.json`, `group-secretary-ledger-<appId>.json`,
+ * `group-secretary-watches-<appId>.json` — are intentionally NOT migrated: that feature is
+ * replaced without data migration (see docs/secretary.md). Those files are left on disk
+ * untouched and are never read by v2.
+ *
  * Guarantees:
  * - Reads legacy `secretary-bindings.sqlite`, `group-secretary-tasks.sqlite`
  *   (`tasks` + `group_tasks` partitions), and per-owner v1 `secretary-board/<ownerUnionId>/`

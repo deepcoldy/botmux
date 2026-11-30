@@ -1,5 +1,7 @@
 /**
  * `botmux secretary migrate`：宿主机运维入口（SPEC r6 §3）。
+ * 只覆盖旧个人秘书的 SQLite 任务库与 v1 看板；旧群秘书（群内 /secretary on）的
+ * group-secretary*.json 不迁移、不读取，升级后需按 docs/secretary.md 重新开启。
  * - 默认干跑，输出计数、隔离清单与旧数据快照指纹。
  * - `--apply --fingerprint <干跑指纹>` 才发布；指纹对不上（旧数据在干跑后变过）或一条绑定都迁不过来时拒绝，
  *   避免先发布空总账、之后被已存在目录保护挡住补迁。
