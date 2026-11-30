@@ -685,6 +685,56 @@ describe('stuck-page card content and result reporting (integration)', () => {
     return JSON.parse(sessionReplyMock.mock.calls[call][1] as string);
   }
 
+  it('publishes Claude blocking attention before card delivery and clears it on recovery', async () => {
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockImplementationOnce(() => new Promise(() => {}));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.agentAttention?.reason).toContain('Claude Code');
+    expect(ds.stuckWarningNonce).toBe(1);
+    const { publishAttentionPatch } = await import('../src/core/session-activity.js');
+    const { dashboardEventBus } = await import('../src/core/dashboard-events.js');
+    publishAttentionPatch(ds);
+    expect(vi.mocked(dashboardEventBus.publish).mock.calls.at(-1)?.[0]).toMatchObject({
+      body: { patch: { tuiPromptActive: true } },
+    });
+    const { invalidateStuckWarning } = await import('../src/core/worker-pool.js');
+    invalidateStuckWarning(ds, 'prompt_ready');
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.stuckWarningNonce).toBeUndefined();
+  });
+
+  it('keeps blocking attention after a refused card until a fresh viewport proves recovery', async () => {
+    vi.mocked(getBot).mockReturnValueOnce({ config: { cliId: 'claude-code' } } as any);
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockRejectedValue(new Error('card delivery failed'));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.stuckWarningNonce).toBeUndefined();
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working' });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working', claudeBillingPromptActive: false });
+    await flush();
+    expect(ds.agentAttention).toBeUndefined();
+  });
+
+  it('keeps unrelated attention when clearing a stuck page', async () => {
+    const { ds } = setup({ agentAttention: { kind: 'blocked', reason: 'independent delivery failure', at: 10 } });
+    ds.stuckWarningPageType = 'claude auto mode billing';
+    const { clearStuckWarningAuthority } = await import('../src/core/worker-pool.js');
+    clearStuckWarningAuthority(ds);
+    expect(ds.agentAttention?.reason).toBe('independent delivery failure');
+  });
+
   it('posts the keyed card for the classified page with notice, screen tail and nonce', async () => {
     const { ds, fakeWorker } = setup();
     fakeWorker.emit('message', {

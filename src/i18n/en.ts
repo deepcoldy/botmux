@@ -532,6 +532,7 @@ export const messages: Record<string, string> = {
   'card.stuck.page.antigravity_question': 'Antigravity opened its own question picker in the terminal (this question could not be turned into a Lark question card). The picker reads input as keystrokes, so later messages are held. To answer, open the web terminal and choose there; if no answer is needed, press "Esc Skip this question" and the model gets "User Skipped".',
   'card.stuck.page.antigravity_permission': 'Antigravity is waiting for a tool permission decision in the terminal (approving runs the command, and some rows save a lasting allow rule), so this card offers no key. Later messages are held; open the web terminal to decide.',
   'card.stuck.key.antigravity_skip_question': 'Esc Skip this question',
+  'card.stuck.page.claude_auto_mode_billing': 'Claude Code is waiting on its auto-mode classifier billing compatibility notice, not executing the task. Continuing may resume a pending tool action; this card offers no acknowledgement key. Read the notice in the original writable terminal and choose continue or cancel. Read isolation and permissions are unchanged.',
   'card.stuck.page.unknown': 'Unrecognised page: this card offers no keys. Open the web terminal to check and handle it manually.',
   'card.stuck.screen_tail': 'Bottom of the terminal:',
   'card.stuck.hint.initiator': 'The sender of this turn or an admin can press the keys below; keys marked "admin only" are for admins. You can also handle it in the web terminal.',

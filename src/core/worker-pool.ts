@@ -24082,6 +24082,13 @@ export function clearStuckWarningAuthority(ds: DaemonSession): void {
  * clearStuckWarningAuthority() to drop the markers.
  */
 export function invalidateStuckWarning(ds: DaemonSession, reason: string): void {
+  // A refused notice card still leaves the runtime blocked. Clear only this
+  // notice's attention on an actual recovery/replacement, not on POST failure.
+  const billingNotice = tr('card.stuck.page.claude_auto_mode_billing', undefined, localeForBot(ds.larkAppId));
+  if (ds.agentAttention?.reason === billingNotice) {
+    ds.agentAttention = undefined;
+    publishAttentionPatch(ds);
+  }
   if (!ds.stuckWarningCardId && !ds.stuckWarningTurnId && ds.stuckWarningNonce === undefined) return;
   const t = tag(ds);
   if (ds.stuckWarningCardId) {
@@ -24093,6 +24100,7 @@ export function invalidateStuckWarning(ds: DaemonSession, reason: string): void 
   }
   logger.debug(`[${t}] invalidateStuckWarning (${reason}): turn=${ds.stuckWarningTurnId ?? 'none'} nonce=${ds.stuckWarningNonce ?? 'none'}`);
   clearStuckWarningAuthority(ds);
+  publishAttentionPatch(ds);
 }
 
 function hasTuiPromptAuthority(ds: DaemonSession): boolean {
@@ -28513,6 +28521,14 @@ function setupWorkerHandlers(
         const prevActivity = typeof prevLabel === 'object' && 'activity' in prevLabel ? prevLabel.activity : undefined;
         ds.lastScreenContent = msg.content;
         ds.lastScreenStatus = projectedScreenStatus;
+        if (msg.claudeBillingPromptActive === false) {
+          // A fresh worker viewport, not status alone, proves this notice left.
+          // The task may still be working; do not keep an obsolete blocked card.
+          if (ds.stuckWarningPageType === 'claude auto mode billing'
+            || ds.agentAttention?.reason === tr('card.stuck.page.claude_auto_mode_billing', undefined, loc)) {
+            invalidateStuckWarning(ds, 'claude_billing_notice_left');
+          }
+        }
         const frameTargetsTerminatedTurn = !!screenTurnId
           && ds.lastTurnTerminalStatus !== undefined
           && ds.lastTurnTerminalTurnId === screenTurnId
@@ -29595,6 +29611,11 @@ function setupWorkerHandlers(
         ds.stuckWarningCliLifetime = msg.cliLifetime;
         const pageType = msg.matchedPattern;
         ds.stuckWarningPageType = pageType;
+        if (pageType === 'claude auto mode billing') {
+          if (raiseDaemonAttention(ds, 'blocked', tr('card.stuck.page.claude_auto_mode_billing', undefined, loc), msg.turnId)) {
+            publishAttentionPatch(ds);
+          }
+        }
         // Freeze who may press the card's `initiator` keys now, from the exact
         // turn the warning names — the in-memory caller may be cleared by the
         // turn's terminal before anyone clicks. Same rule as the recovery-retry

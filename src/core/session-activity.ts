@@ -190,7 +190,7 @@ export function publishAttentionPatch(ds: DaemonSession): void {
       sessionId: ds.session.sessionId,
       patch: {
         pendingRepo: !!ds.pendingRepo,
-        tuiPromptActive: !!ds.tuiPromptCardId,
+        tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
         // Object when raised, null to clear — SSE consumers merge the patch, so
         // null overwrites the prior value and drops the row out of needs-you.
         agentAttention: ds.agentAttention

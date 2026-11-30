@@ -472,7 +472,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
     ...queuedActivationRowFields(ds.session),
-    tuiPromptActive: !!ds.tuiPromptCardId,
+    tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
