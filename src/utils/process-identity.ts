@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { darwinReadProcessStartIdentity } from './darwin-libproc.js';
+import { darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
+import { isPrivateDarwinRuntimeDirectory, isPrivateDarwinRuntimeFile } from './darwin-runtime-directory.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
 
@@ -205,23 +206,29 @@ function processMatchesOwnership(pid: number, ownership: TraexProcessOwnership |
 }
 
 /**
- * PIDs on Linux whose executable image lives under `dir`.
+ * PIDs whose native executable image lives under `dir`.
  *
  * Used to prove that no launcher/CLI/helper of a released TRAE runtime can
  * still write its private snapshot directory. A recorded CLI pid alone is not
  * enough: bwrap/forge/scope layers may outlive the leaf and a pre-exec launcher
  * has no traex pid yet.
  *
- * Matching is by physical object as well as path: `/proc/<pid>/exe` is statted
+ * Linux matches by physical object as well as path: `/proc/<pid>/exe` is statted
  * through the magic link, so a bind/overlay alias that resolves to a different
  * path but the same inode still matches. The ` (deleted)` suffix is a property
  * of the link text, not of the inode, and is stripped before path comparison.
  *
- * Returns `undefined` when the platform has no proven source (macOS) or `/proc`
+ * Darwin supports private current-user directories using UID-filtered libproc
+ * enumeration and mapped vnode IDs. Cross-user/shared targets, unsupported
+ * mappings and incomplete scans remain unknown. Environment ownership markers
+ * are not inspected there: all same-user matching images conservatively count.
+ *
+ * Returns `undefined` when the platform has no proven source or `/proc`
  * cannot be read. Callers must treat that as "no additional evidence", never as
  * "nothing is running".
  */
 export function findProcessesRunningUnder(dir: string, ownership?: TraexProcessOwnership): number[] | undefined {
+  if (process.platform === 'darwin') return findDarwinProcessesRunningUnder(dir);
   if (process.platform !== 'linux') return undefined;
   const canonicalDir = canonicalPathAllowMissing(dir);
   if (canonicalDir === undefined) return undefined;
@@ -277,4 +284,109 @@ export function findProcessesRunningUnder(dir: string, ownership?: TraexProcessO
     if ((pathMatches || objectMatches) && processMatchesOwnership(pid, ownership)) pids.push(pid);
   }
   return pids;
+}
+
+function findDarwinProcessesRunningUnder(dir: string): number[] | undefined {
+  const canonical = canonicalPathAllowMissing(dir);
+  const uid = process.geteuid?.();
+  if (canonical === undefined || uid === undefined) return undefined;
+  // Without persisted evidence, a vanished directory's former owner/mode/ACL
+  // cannot be inferred from its current parent. The UID-filtered inventory is
+  // authoritative only for a scope that is private right now.
+  const directoryStamp = (path: string): string => {
+    const st = statSync(path, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.uid}:${st.mode}:${st.ctimeNs}`;
+  };
+  let directoryIdentity: string;
+  try {
+    const st = statSync(canonical, { bigint: true });
+    const before = directoryStamp(canonical);
+    if (!st.isDirectory() || st.uid !== BigInt(uid) || !isPrivateDarwinRuntimeDirectory(canonical)) return undefined;
+    if (directoryStamp(canonical) !== before) return undefined;
+    directoryIdentity = before;
+  } catch {
+    return undefined;
+  }
+  const readManifestEvidence = (): { objects: string[]; stamp: string } | undefined => {
+    const path = join(canonical, 'manifest.json');
+    const targetIdentity = (value: unknown): string | undefined => {
+      if (!value || typeof value !== 'object') return undefined;
+      const devIno = (value as { devIno?: unknown }).devIno;
+      if (typeof devIno !== 'string') return undefined;
+      const match = /^(-?\d+):([1-9]\d*)$/.exec(devIno);
+      if (!match) return undefined;
+      try {
+        return `${BigInt.asUintN(32, BigInt(match[1]))}:${BigInt(match[2])}`;
+      } catch {
+        return undefined;
+      }
+    };
+    try {
+      // The manifest itself is cleanup authority: another UID or a writable
+      // shared manifest must not be able to erase the historical helper list.
+      if (!isPrivateDarwinRuntimeFile(path)) throw new Error('unproven manifest privacy');
+      const raw = readFileSync(path, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        version?: unknown; verified?: unknown; comboKey?: unknown; traex?: unknown; helper?: unknown;
+      };
+      if (parsed.version !== 1 || parsed.verified !== true
+        || typeof parsed.comboKey !== 'string' || parsed.comboKey.length === 0) return undefined;
+      const traex = targetIdentity(parsed.traex);
+      const helper = parsed.helper === undefined ? undefined : targetIdentity(parsed.helper);
+      if (!traex || (parsed.helper !== undefined && !helper)) return undefined;
+      return { objects: helper ? [traex, helper] : [traex], stamp: raw };
+    } catch {
+      return undefined;
+    }
+  };
+  const readTargets = (): { objects: Set<string>; stamp: string } => {
+    const objects = new Set<string>(), stamps: string[] = [];
+    let mainMissing = false, helperMissing = false;
+    for (const name of ['traex', 'traex-code-mode-host']) {
+      const path = join(canonical, name);
+      try {
+        const st = statSync(path, { bigint: true });
+        // A private directory may still contain another UID's or a writable
+        // shared executable. PROC_UID_ONLY cannot prove that such a writer is
+        // gone, so validate both the entry and its canonical destination.
+        if (!isPrivateDarwinRuntimeFile(path)) throw new Error('unproven executable privacy');
+        objects.add(`${BigInt.asUintN(32, st.dev)}:${st.ino}`);
+        stamps.push(`${name}:${st.dev}:${st.ino}:${st.nlink}:${st.mode}:${st.uid}:${st.ctimeNs}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (name === 'traex') mainMissing = true;
+        else helperMissing = true;
+        stamps.push(`${name}:missing`);
+      }
+    }
+    const manifest = readManifestEvidence();
+    if (manifest) {
+      for (const object of manifest.objects) objects.add(object);
+      stamps.push(`manifest:${manifest.stamp}`);
+    } else {
+      stamps.push('manifest:unproven');
+    }
+    // A missing path otherwise erases the dev/inode needed to recognize a live
+    // external hardlink. Only a verified snapshot manifest can supply that
+    // historical identity or prove that the optional helper never existed.
+    if ((mainMissing || helperMissing) && !manifest) {
+      throw new Error('missing executable without persisted identity');
+    }
+    return { objects, stamp: stamps.join('|') };
+  };
+  try {
+    const targets = readTargets();
+    const images = darwinReadUserExecutableImages();
+    if (!images) return undefined;
+    // Permission/ACL, directory replacement, symlink and file-object changes
+    // during the scan invalidate its scope. Never release using stale proof.
+    if (!isPrivateDarwinRuntimeDirectory(canonical) || directoryStamp(canonical) !== directoryIdentity
+      || canonicalPathAllowMissing(dir) !== canonical || readTargets().stamp !== targets.stamp) return undefined;
+    const prefix = canonical.endsWith('/') ? canonical : `${canonical}/`;
+    return images.filter(image => image.path.startsWith(prefix)
+      || canonicalPathAllowMissing(image.path)?.startsWith(prefix)
+      || targets.objects.has(`${image.dev}:${image.ino}`)).map(image => image.pid);
+  } catch {
+    return undefined;
+  }
 }
