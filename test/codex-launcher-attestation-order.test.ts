@@ -188,7 +188,9 @@ it.each([
     expect(admission.kind).toBe('historical');
     expect(s.controller.operation(operation.operationId)?.phase).toBe('confirmed');
   }
-  await vi.advanceTimersByTimeAsync(0);
+  // refresh() schedules reassignment with a native microtask. Bun's fake timer
+  // advance does not drain that queue; yield until the real handler settles.
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
   const granted = s.worker.send.mock.calls.at(-1)![0];
   expect(granted.observedExecutions).toEqual([{ runtime: s.source, execution: successor ?? execution }]);
   expect(granted.observerDecision).toBe(true);
