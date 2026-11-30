@@ -993,7 +993,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'haiku', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('haiku', { field: 'cli' }), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+    });
     expect(bot.config.model).toBe('haiku');
     expect(ds.session.model).toBe('session-model');
     expect(ds.activeModel).toBe('session-model');
@@ -1013,6 +1015,22 @@ describe('/models bot defaults at top level', () => {
     const result = await handleCardAction(data, depsWith(makeDs()), LARK_APP_ID);
     expect(applyConfigField).not.toHaveBeenCalled();
     expect(result.toast.type).not.toBe('success');
+  });
+
+  it('refreshes an old default-model card after the custom catalogue rejects its selection', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['gateway/allowed'];
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
+    vi.mocked(applyConfigField).mockResolvedValue({ ok: false, reason: 'model_not_in_custom_picker' });
+
+    const result = await handleCardAction(defaultPick('haiku'), depsWith(undefined), LARK_APP_ID);
+    const select = result.card.data.elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(result.toast.type).toBe('warning');
+    expect(select.options.map((o: any) => o.value)).toEqual(['__unset__', 'gateway/allowed']);
+    expect(select.placeholder.content).toBe('opus');
+    expect(select.initial_option).toBeUndefined();
   });
 
   it.each(['cli', 'backend'])('does not stamp old model choices with changed defaults after saving: %s', async change => {
@@ -1154,7 +1172,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'default', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+    });
     expect(result.toast.type).toBe('success');
   });
 

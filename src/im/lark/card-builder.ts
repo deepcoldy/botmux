@@ -162,11 +162,11 @@ const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly st
   { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots', 'larkUserOwnerFallback'] },
 ];
 
-function configSelect(placeholder: string, initial: string, options: Array<{ text: string; value: string }>, value: Record<string, string>): any {
+function configSelect(placeholder: string, initial: string | undefined, options: Array<{ text: string; value: string }>, value: Record<string, string>): any {
   return {
     tag: 'select_static',
     placeholder: { tag: 'plain_text', content: placeholder },
-    initial_option: initial,
+    ...(initial !== undefined ? { initial_option: initial } : {}),
     options: options.map(o => ({ text: { tag: 'plain_text', content: o.text }, value: o.value })),
     value,
   };
@@ -236,8 +236,11 @@ export function buildConfigCard(data: ConfigCardData, locale?: Locale): string {
   const runSelects: any[] = [
     configSelect('CLI', data.cliId, data.cliOptions.map(o => ({ text: o.label, value: o.id })), { action: 'config_set', field: 'cli', ...locVal }),
   ];
-  if (data.modelChoices.length > 0) {
-    runSelects.push(configSelect('model', data.model && data.modelChoices.includes(data.model) ? data.model : CONFIG_UNSET,
+  if (data.modelChoices.length > 0 || data.customModelsOnly) {
+    const currentOutsideChoices = data.customModelsOnly && data.model && !data.modelChoices.includes(data.model)
+      ? data.model : undefined;
+    const initialModel = currentOutsideChoices ? undefined : (data.model && data.modelChoices.includes(data.model) ? data.model : CONFIG_UNSET);
+    runSelects.push(configSelect(currentOutsideChoices ?? 'model', initialModel,
       [{ text: def, value: CONFIG_UNSET }, ...data.modelChoices.map(m => ({ text: data.modelChoiceLabels?.[m] ?? m, value: m }))],
       { action: 'config_set', field: 'model', ...locVal }));
   }

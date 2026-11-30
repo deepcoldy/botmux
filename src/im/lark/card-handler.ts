@@ -2833,11 +2833,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
-        const { models, load } = await defaultModelPickerData(larkAppId);
+        const { models, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
-        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
       }
       const d = getConfigCardData(larkAppId, modelChoices);
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
@@ -2955,9 +2956,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           selectionKey: String(value.selection_key),
           requireLaunchModelSupport: true,
           actorOpenId: operatorOpenId,
-          ...(effortPicker ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null } : {}),
+          ...(effortPicker
+            ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
+            : { requirePickerModelChoice: true }),
         })
-      : applyConfigField(larkAppId, spec, fieldValue);
+      : applyConfigField(larkAppId, spec, fieldValue, spec.configKey === 'model' ? {
+          selectionKey: defaultModelSelectionKey(larkAppId),
+          requirePickerModelChoice: true,
+          actorOpenId: operatorOpenId,
+        } : undefined);
     let r;
     if (value.action === 'config_toggle') {
       if (spec.kind !== 'boolean') return { toast: { type: 'error', content: t('cmd.config.invalid_bool', { field: spec.key, value: '' }, loc) } };
@@ -2978,6 +2985,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
     }
     if (!r.ok) {
+      if (r.reason === 'model_not_in_custom_picker') {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) }, ...(await reRender()) };
+      }
       if (defaultPicker && r.reason === 'config_selection_changed') {
         return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
@@ -2988,16 +2998,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: failure.actionable ? 'warning' : 'error', content: failure.text } };
     }
     if (defaultPicker) {
-      const refreshKey = defaultModelSelectionKey(larkAppId);
-      const { models: choices, load } = await defaultModelPickerData(larkAppId);
-      const current = getBot(larkAppId);
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
+      const refreshKey = defaultModelSelectionKey(larkAppId);
+      const { models: choices, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
+      const current = getBot(larkAppId);
       if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText} · ${t('card.models.changed', undefined, loc)}${pickerNote}` } };
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
-        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };
@@ -3924,17 +3935,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const changingModel = actionType === 'session_model_pick' || actionType === 'reply_model_pick';
       if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
       const selected = typeof action?.option === 'string' ? action.option : '';
-      const configured = JSON.stringify(getBot(ds.larkAppId).config.customModels);
+      const pickerConfig = getBot(ds.larkAppId).config;
+      const configured = JSON.stringify([pickerConfig.customModelsOnly, pickerConfig.customModels]);
       const models = await sessionModelChoices(ds);
       const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
         const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
+        const currentConfig = getBot(ds.larkAppId).config;
         if (current !== ds || value.session_id !== ds.session.sessionId
           || !sessionUsesClaudeCode(ds)
           || value.lark_app_id !== ds.larkAppId || value.chat_id !== ds.chatId || rootId !== sessionAnchorId(ds)
           || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
           || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)
-          || (pickerAction === 'reply_model_pick' && getBot(ds.larkAppId).config.replyCardActions !== true)
-          || (changingModel && configured !== JSON.stringify(getBot(ds.larkAppId).config.customModels))
+          || (pickerAction === 'reply_model_pick' && currentConfig.replyCardActions !== true)
+          || (changingModel && configured !== JSON.stringify([currentConfig.customModelsOnly, currentConfig.customModels]))
           || value.claude_settings_version !== claudeSettingsPickerVersion(ds)) return 'card.session_settings.stale';
         if (!supportsClaudeSessionSettings(ds)) return 'card.session_settings.unsupported';
         if (!canSaveClaudeSessionSettings(ds)) return 'card.session_settings.busy';

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { sessionModelChoices } from '../src/im/lark/session-model-picker.js';
+import { buildSessionModelPickerCard, defaultModelChoices, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -43,7 +43,7 @@ beforeEach(() => {
   detectModelsMock.mockResolvedValue(['live-model']);
   staticModelChoicesMock.mockReset();
   staticModelChoicesMock.mockReturnValue(['static-model']);
-  vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot }) as any);
+  vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot, resolvedAllowedUsers: ['ou_owner'] }) as any);
 });
 
 afterEach(() => {
@@ -72,6 +72,42 @@ it('matching sessions probe their runtime and include configured custom models',
   expect(models).toEqual(['gateway/custom', 'configured-model', 'observed-model', 'live-model']);
 });
 
+it.each(['claude-code', 'cursor'])('offers only configured model IDs in both menus for %s', async (cliId) => {
+  bot.cliId = cliId;
+  bot.customModelsOnly = true;
+  bot.customModels = ['gateway/second', 'gateway/first'];
+  const session = sessionFixture();
+  session.session.cliId = cliId;
+  session.session.modelPin = { model: 'previous-pin' };
+
+  expect(await sessionModelChoices(session)).toEqual(['gateway/second', 'gateway/first']);
+  expect(await defaultModelChoices(app)).toEqual(['gateway/second', 'gateway/first']);
+  expect(detectModelsMock).not.toHaveBeenCalled();
+});
+
+it('keeps the default clear action and omits an empty session dropdown in strict mode', async () => {
+  bot.cliId = 'cursor';
+  bot.customModelsOnly = true;
+  bot.customModels = undefined;
+
+  const session = sessionFixture();
+  session.session.cliId = 'cursor';
+  const sessionModels = await sessionModelChoices(session);
+  expect(sessionModels).toEqual([]);
+  const sessionCard = JSON.parse(buildSessionModelPickerCard(session, 'root', sessionModels, session.activeModel, 'en'));
+  const sessionActions = sessionCard.elements.flatMap((element: any) => element.actions ?? []);
+  expect(sessionActions.some((action: any) => action.value?.action === 'reply_model_pick')).toBe(false);
+
+  const reply = vi.fn(async (_rootId: string, _content: string, _type?: string) => 'om_card');
+  await showDefaultModelPicker(app, 'root', 'ou_owner', reply, 'en');
+  const card = JSON.parse(reply.mock.calls[0][1]);
+  const select = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'models_default_pick');
+  expect(select.options.map((option: any) => option.value)).toEqual(['__unset__']);
+  expect(select.placeholder.content).toBe('configured-model');
+  expect(select.initial_option).toBeUndefined();
+});
+
 it('共享上下文判定数据根已重定向时，会话选择器不调用 live 目录', async () => {
   sharedProbeCanRun = false;
   const models = await sessionModelChoices(sessionFixture());
@@ -81,7 +117,8 @@ it('共享上下文判定数据根已重定向时，会话选择器不调用 liv
   expect(models).toContain('static-model');
 });
 
-it('runtime-deviating launch snapshots neither probe nor inherit bot candidates', async () => {
+it.each([false, true])('runtime-deviating launch snapshots use their own choices (customModelsOnly: %s)', async (customModelsOnly) => {
+  bot.customModelsOnly = customModelsOnly;
   const ds = sessionFixture();
   ds.session.cliLaunchSnapshot = {
     version: 1,

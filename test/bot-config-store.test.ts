@@ -70,6 +70,15 @@ it('loads safe gateway model IDs and preserves the configured order', async () =
   expect(config.customModels).toEqual(['gateway/model_v2:1.0', 'Gateway/model_v2:1.0', 'two-2', ...additional.slice(0, 47)]);
 });
 
+it('enables customModelsOnly only for a JSON boolean true', async () => {
+  const { registry } = await freshModules();
+  const configs = registry.parseBotConfigsFromText(JSON.stringify([true, false, 'true', 1].map((value, index) => ({
+    larkAppId: `app_custom_models_only_${index}`, larkAppSecret: 'secret', cliId: 'claude-code',
+    customModels: ['gateway/model'], customModelsOnly: value,
+  }))));
+  expect(configs.map(config => config.customModelsOnly === true)).toEqual([true, false, false, false]);
+});
+
 it('keeps the configured model inside the /botconfig dropdown cap', async () => {
   const { registry, store } = await freshModules();
   const { buildConfigCard } = await import('../src/im/lark/card-builder.js');
@@ -84,6 +93,25 @@ it('keeps the configured model inside the /botconfig dropdown cap', async () => 
     .find((action: any) => action.value?.field === 'model');
   expect(select.initial_option).toBe(current);
   expect(select.options.map((option: any) => option.value)).toEqual(['__unset__', ...models.slice(0, 48), current]);
+});
+
+it.each([
+  { customModels: ['gateway/second', 'gateway/first'] },
+  { customModels: [] },
+])('shows a previous model without offering it in a custom-only /botconfig card ($customModels)', async ({ customModels }) => {
+  const { registry, store } = await freshModules();
+  const { buildConfigCard } = await import('../src/im/lark/card-builder.js');
+  const appId = 'app_custom_models_only_dropdown';
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code',
+    model: 'previous-model', customModels, customModelsOnly: true });
+
+  const data = store.getConfigCardData(appId, ['sonnet']);
+  const card = JSON.parse(buildConfigCard(data!));
+  const select = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.field === 'model');
+  expect(select.options.map((option: any) => option.value)).toEqual(['__unset__', ...customModels]);
+  expect(select.placeholder.content).toContain('previous-model');
+  expect(select.initial_option).toBeUndefined();
 });
 
 it('keeps a pending selection and the active model inside a full session dropdown', () => {
@@ -124,6 +152,36 @@ describe('bot-config store', () => {
     registry.loadBotConfigs().forEach((c: any) => registry.registerBot(c));
     return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
+
+  it('rechecks a card model pick against the persisted custom-only list', async () => {
+    const { registry, store } = await loaded({ model: 'opus' });
+    const model = store.findConfigField('model')!;
+    const picker = { selectionKey: 'claude-code', requirePickerModelChoice: true };
+    writeConfig({ model: 'opus', customModelsOnly: true, customModels: [' gateway/model ', 'not a valid model'] });
+
+    expect(await store.applyConfigField('app_default', model, 'sonnet', picker))
+      .toMatchObject({ ok: false, reason: 'model_not_in_custom_picker' });
+    expect(readConfig().model).toBe('opus');
+    expect(registry.getBot('app_default').config.model).toBe('opus');
+
+    expect(await store.applyConfigField('app_default', model, 'gateway/model', picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('gateway/model');
+    expect(await store.applyConfigField('app_default', model, null, picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBeUndefined();
+  });
+
+  it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
+    const { store } = await loaded({
+      backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],
+    });
+    const data = store.getConfigCardData('app_default', ['sonnet']);
+    expect(data?.modelChoices).toEqual(['sonnet']);
+
+    const model = store.findConfigField('model')!;
+    const picker = { selectionKey: 'claude-code', requirePickerModelChoice: true };
+    expect(await store.applyConfigField('app_default', model, 'sonnet', picker)).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('sonnet');
+  });
 
   it('assistantGroupChat: an immediate boolean that persists and reaches the live config', async () => {
     const { registry, store } = await loaded({ assistantMode: true });
