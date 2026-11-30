@@ -792,6 +792,29 @@ describe('/models shortcut', () => {
     expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['shortcut', 'reply-menu'] as const)('keeps unpin available through the %s entry when the strict catalogue is empty', async entry => {
+    const cliId = entry === 'shortcut' ? 'claude-code' : 'codex';
+    enableMenu(cliId);
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = undefined;
+    const pin = { model: 'previous-model', source: 'command', setBy: OWNER, setAt: '2026-11-30T00:00:00Z' } as const;
+    const ds = makeDs({ activeModel: pin.model, sessionOverrides: { cliId, model: pin.model, modelPin: pin } as any });
+    if (entry === 'shortcut') {
+      await showSessionModelPicker(ds, ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
+    } else {
+      const opened = await handleCardAction(menuData('model'), depsWith(ds), LARK_APP_ID);
+      await opened.afterAck();
+    }
+
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const actions = card.elements.flatMap((element: any) => element.actions ?? []);
+    const pickerAction = entry === 'shortcut' ? 'session_model_pick' : 'reply_model_pick';
+    expect(actions.some((action: any) => action.value?.action === pickerAction)).toBe(false);
+    expect(actions.find((action: any) => action.value?.action === 'session_model_unpin')?.value)
+      .toMatchObject({ expected_pin_set_at: pin.setAt });
+  });
+
   it('shows a notice instead of an empty select when no usable model slugs exist', async () => {
     detectModelsMock.mockResolvedValue(['bad model', 'bad\nmodel']);
     await showSessionModelPicker(makeDs(), ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
@@ -993,7 +1016,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'haiku', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('haiku', { field: 'cli' }), depsWith(ds), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, 'haiku', {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+    });
     expect(bot.config.model).toBe('haiku');
     expect(ds.session.model).toBe('session-model');
     expect(ds.activeModel).toBe('session-model');
@@ -1013,6 +1038,22 @@ describe('/models bot defaults at top level', () => {
     const result = await handleCardAction(data, depsWith(makeDs()), LARK_APP_ID);
     expect(applyConfigField).not.toHaveBeenCalled();
     expect(result.toast.type).not.toBe('success');
+  });
+
+  it('refreshes an old default-model card after the custom catalogue rejects its selection', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['gateway/allowed'];
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
+    vi.mocked(applyConfigField).mockResolvedValue({ ok: false, reason: 'model_not_in_custom_picker' });
+
+    const result = await handleCardAction(defaultPick('haiku'), depsWith(undefined), LARK_APP_ID);
+    const select = result.card.data.elements.find((e: any) => e.tag === 'action').actions[0];
+    expect(result.toast.type).toBe('warning');
+    expect(select.options.map((o: any) => o.value)).toEqual(['__unset__', 'gateway/allowed']);
+    expect(select.placeholder.content).toBe('opus');
+    expect(select.initial_option).toBeUndefined();
   });
 
   it.each(['cli', 'backend'])('does not stamp old model choices with changed defaults after saving: %s', async change => {
@@ -1154,7 +1195,9 @@ describe('/models bot defaults at top level', () => {
       return { ok: true, newText: 'default', effect: 'next-session' } as any;
     });
     const result = await handleCardAction(defaultPick('__unset__'), depsWith(undefined), LARK_APP_ID);
-    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, { selectionKey: 'claude-code', requireLaunchModelSupport: true, actorOpenId: OWNER });
+    expect(applyConfigField).toHaveBeenCalledWith(LARK_APP_ID, modelSpec, null, {
+      selectionKey: 'claude-code', requireLaunchModelSupport: true, requirePickerModelChoice: true, actorOpenId: OWNER,
+    });
     expect(result.toast.type).toBe('success');
   });
 
@@ -1522,6 +1565,22 @@ describe('model pin explicit entry semantics', () => {
     expect(ds.session.modelPin?.model).toBe('sonnet'); expect(ds.spawnModelOverride).toBe('opus');
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
     if (kind === 'command') expect(JSON.stringify(vi.mocked(deps.sessionReply).mock.calls)).toContain('spawn-override');
+  });
+  it('applies a card model after a settled temporary capacity downgrade', async () => {
+    const pool = await useRealWriter(); enableMenu('codex');
+    detectModelsMock.mockResolvedValue(['gpt-6.2-sol']);
+    const ds = makeDs({ activeModel: 'gpt-6-astra', spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra' },
+      sessionOverrides: { cliId: 'codex', backendType: 'pty' } } as any);
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('gpt-6.2-sol'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type, JSON.stringify(result)).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('gpt-6.2-sol');
+    expect(ds.spawnModelOverride).toBeUndefined();
+    expect(ds.codexCapacityOverride).toBeUndefined();
+    expect(deliver).toHaveBeenCalledWith(ds, '/model gpt-6.2-sol', expect.anything());
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(pool.latestModelForRespawn(ds)).toBe('gpt-6.2-sol');
   });
   it.each(['command', 'card'])('%s retains omitted effort only for the same pinned model', async kind => {
     await useRealWriter(); enableMenu('claude-code'); detectModelsMock.mockResolvedValue(['sonnet', 'opus']); const ds = makeDs();

@@ -11013,6 +11013,14 @@ export function writeSessionModelPin(
     try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
     catch (error) { ds.session.modelPin = before; throw error; }
   }
+  // Persist the explicit choice first. A failed write must leave the running
+  // capacity fallback intact. Trigger/API overrides keep their original priority.
+  if (pin && ds.codexCapacityOverride) {
+    if (ds.spawnModelOverride === ds.codexCapacityOverride.model) {
+      ds.spawnModelOverride = ds.codexCapacityOverride.previousSpawnModelOverride;
+    }
+    delete ds.codexCapacityOverride;
+  }
   if (!pin) ds.modelPinCleared = true;
   else delete ds.modelPinCleared;
   callbacks?.onCodexCapacitySettle?.(ds, 'model_pin_changed');
@@ -12091,7 +12099,7 @@ async function prepareLiveRemoteWorkerClose(
   };
   // A live worker is preparing now: any earlier worker loss is history, and a
   // later one starts its own window.
-  riffWorkerGoneSince.delete(ds);
+  riffWorkerGoneSince.delete(ds.session.sessionId);
   let matchedCloseResult = false;
   const result = await new Promise<RemoteWorkerCloseResult>((resolve) => {
     let settled = false;
@@ -12836,12 +12844,17 @@ async function prepareRiffExplicitClose(
   return cancelWorkerlessRiffLineage(ds, session, backendType);
 }
 
-/** Cancel a worker-less Riff row's exact persisted task (idempotent HTTP
- * cancel) and re-check that the lineage did not move underneath it. */
+/** Cancel a worker-less Riff row's exact persisted task and re-check that the
+ * lineage did not move underneath it. A rejected cancel is not by itself proof
+ * that the task survives: after a successful earlier cancel (or a lost response)
+ * the thread listing may already prove it terminal. Fresh worker-less closes use
+ * that proof as a fallback. Uncertain reconciliation delegates it to its caller,
+ * which supplies the existing quiet-window and frozen-identity contracts. */
 async function cancelWorkerlessRiffLineage(
   ds: DaemonSession | undefined,
   session: Session,
   backendType: BackendType | undefined,
+  opts: { deferRejectedCancelProof?: boolean } = {},
 ): Promise<RemoteClosePreparation> {
   const taskId = session.riffParentTaskId;
   const durableBefore = sessionStore.getSession(session.sessionId);
@@ -12861,34 +12874,66 @@ async function cancelWorkerlessRiffLineage(
   }
   if (!taskId) return { ok: true };
 
+  const riffConfig = riffConfigForSession(ds, session);
   const cleanup = await cleanupExplicitSessionBacking({
     sessionId: session.sessionId,
     backendType,
     riffParentTaskId: taskId,
-    riffConfig: riffConfigForSession(ds, session),
+    riffConfig,
   });
   const closeLabel = ds ? tag(ds) : session.sessionId.slice(0, 8);
+  let terminalProofAfterRejection = false;
   if (!cleanup.ok) {
-    logger.warn(
-      `[${closeLabel}] explicit close refused: ${cleanup.kind}; `
-      + `Riff task ${taskId} remains active and retryable`,
-    );
-    return {
-      ok: false,
-      error: cleanup.kind === 'riff_config_missing' ? 'riff_config_missing' : 'riff_cancel_failed',
-      retryable: true,
-      taskId,
-    };
+    if (cleanup.kind === 'riff_config_missing' || opts.deferRejectedCancelProof) {
+      logger.warn(
+        `[${closeLabel}] explicit close refused: ${cleanup.kind}; `
+        + `Riff task ${taskId} remains active and retryable`,
+      );
+      return {
+        ok: false,
+        error: cleanup.kind === 'riff_config_missing' ? 'riff_config_missing' : 'riff_cancel_failed',
+        retryable: true,
+        taskId,
+      };
+    }
+    const proof = await proveRiffThreadStopped({
+      threadId: session.sessionId,
+      riffConfig,
+      knownTaskIds: [taskId],
+      quietSinceMs: riffWorkerlessProofQuietSince(session),
+      maxWaitMs: RIFF_RECONCILE_MAX_QUIET_WAIT_MS,
+    });
+    if (!proof.ok) {
+      logger.warn(
+        `[${closeLabel}] explicit close cancel was rejected and the thread was not proven stopped: `
+        + `${proof.kind}${proof.taskId ? ` (task ${proof.taskId})` : ''}${proof.error ? `: ${proof.error}` : ''}`,
+      );
+      return {
+        ok: false,
+        error: proof.kind === 'riff_thread_quiet_period_pending'
+          ? 'riff_close_reconcile_wait'
+          : 'riff_cancel_failed',
+        retryable: true,
+        taskId: proof.taskId ?? taskId,
+      };
+    }
+    terminalProofAfterRejection = true;
+    if (proof.cancelledTaskIds.length > 0) {
+      logger.warn(
+        `[${closeLabel}] Riff thread still had running task(s) after the lineage cancel was rejected; `
+        + `cancelled ${proof.cancelledTaskIds.join(', ')}`,
+      );
+    }
   }
-  if (cleanup.kind !== 'cancelled_riff') return { ok: true };
+  if (cleanup.kind !== 'cancelled_riff' && !terminalProofAfterRejection) return { ok: true };
 
   const latest = sessionStore.getSession(session.sessionId);
   const latestTaskId = latest?.riffParentTaskId;
   const runtimeTaskId = ds?.session.riffParentTaskId;
-  if (!latest || latest.status !== 'active' || latestTaskId !== cleanup.taskId
-      || (ds && runtimeTaskId !== cleanup.taskId)) {
+  if (!latest || latest.status !== 'active' || latestTaskId !== taskId
+      || (ds && runtimeTaskId !== taskId)) {
     logger.warn(
-      `[${closeLabel}] explicit close cancelled stale Riff task ${cleanup.taskId}, `
+      `[${closeLabel}] explicit close prepared stale Riff task ${taskId}, `
       + `but runtime/durable lineage or status changed to `
       + `${runtimeTaskId ?? 'none'}/${latestTaskId ?? 'none'}/${latest?.status ?? 'missing'}; retry required`,
     );
@@ -12896,12 +12941,16 @@ async function cancelWorkerlessRiffLineage(
       ok: false,
       error: 'riff_task_changed',
       retryable: true,
-      taskId: latestTaskId ?? runtimeTaskId ?? cleanup.taskId,
+      taskId: latestTaskId ?? runtimeTaskId ?? taskId,
     };
   }
 
-  logger.info(`[${closeLabel}] Riff task ${cleanup.taskId} cancellation prepared for explicit close`);
-  return { ok: true, taskId: cleanup.taskId };
+  logger.info(
+    terminalProofAfterRejection
+      ? `[${closeLabel}] Riff task ${taskId} terminal thread proof prepared for explicit close after cancel rejection`
+      : `[${closeLabel}] Riff task ${taskId} cancellation prepared for explicit close`,
+  );
+  return { ok: true, taskId };
 }
 
 /** A Riff session whose `uncertain` close fence is being reconciled right now
@@ -12909,23 +12958,36 @@ async function cancelWorkerlessRiffLineage(
  * late result out even while the fence briefly reads `uncertain` again. */
 const riffCloseReconcileInFlight = new WeakSet<DaemonSession>();
 
-/** When the last worker process of a fenced Riff session was seen gone. A
- * request that worker had already sent can still create a task after this, so
- * the thread is only trusted once that window has passed
- * (proveRiffThreadStopped `quietSinceMs`). Kept across reconcile retries so a
- * retry never waits the window out again; reset when a live worker prepares. */
-const riffWorkerGoneSince = new WeakMap<DaemonSession, { atMs: number }>();
+/** When the last worker process of a Riff session was seen gone. A request
+ * that worker had already sent can still create a task after this, so a thread
+ * is trusted only after this quiet window. Keyed by session id so a fresh close
+ * after daemon restart can establish the window and retain it across retries;
+ * live prepare resets it and only a successful durable close removes it. */
+const riffWorkerGoneSince = new Map<string, { atMs: number }>();
 
-/** Start (or, on an observed exit, restart) the window for a fenced Riff
- * session that just lost a worker process. Called as soon as the loss is seen
- * (the exit handler, or a reconcile that finds none), so a close made long
- * after a crash need not wait at all. */
+/** Start (or, on an observed exit, restart) the quiet window for a Riff session
+ * whose worker is gone. Called for every current Riff worker exit, and by a
+ * worker-less close that has no reliable prior timestamp (including daemon
+ * restart). A later close reuses the original start instead of postponing the
+ * proof forever. */
 function noteRiffCloseWorkerGone(ds: DaemonSession, opts: { exited?: boolean } = {}): void {
   if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'riff') return;
+  const sessionId = ds.session.sessionId;
   // An observed exit is the definitive moment the process could no longer
   // send anything; any other sighting only starts the clock once.
-  if (!opts.exited && riffWorkerGoneSince.has(ds)) return;
-  riffWorkerGoneSince.set(ds, { atMs: Date.now() });
+  if (!opts.exited && riffWorkerGoneSince.has(sessionId)) return;
+  riffWorkerGoneSince.set(sessionId, { atMs: Date.now() });
+}
+
+/** Quiet-window start for a fresh rejected-cancel proof. Reuse an observed
+ * worker exit when available; otherwise (including an offline row after daemon
+ * restart) establish one now and keep it across close retries. */
+function riffWorkerlessProofQuietSince(session: Session): number {
+  const existing = riffWorkerGoneSince.get(session.sessionId);
+  if (existing) return existing.atMs;
+  const atMs = Date.now();
+  riffWorkerGoneSince.set(session.sessionId, { atMs });
+  return atMs;
 }
 
 /** Worker processes of this session that are no longer usable but have not
@@ -13144,20 +13206,27 @@ async function reconcileUncertainRiffClose(
     }
     holdFence('preparing');
     logger.warn(`[${tag(ds)}] explicit close reconciles uncertain Riff close ${requestId} without a worker`);
-    const prepared = await cancelWorkerlessRiffLineage(ds, ds.session, 'riff');
+    const initial = await cancelWorkerlessRiffLineage(ds, ds.session, 'riff', {
+      deferRejectedCancelProof: true,
+    });
     if (!holdsFence()) return refuse('fence_changed_during_cancel');
-    if (!prepared.ok) {
+    if (!initial.ok && initial.error !== 'riff_cancel_failed') {
       keepUncertain();
-      return prepared;
+      return initial;
     }
+    // A rejected lineage cancel must still reach the thread proof below. The
+    // failed preparation carries the exact task id it attempted, so the proof
+    // remains anchored even when an earlier cancel already made it terminal.
+    const preparedTaskId = initial.taskId;
     // Riff's listing is owner-scoped, so an empty answer under a different
     // identity reads exactly like "nothing running". With a recorded lineage
-    // that is checked directly (the listing must contain it, and the cancel
-    // above just reached it). Without one, the only anchor is that the bot's
-    // endpoint and identity are still the ones this session's worker ran with.
+    // that is checked directly (the listing must contain it, which anchors the
+    // owner even when its duplicate cancel was rejected). Without one, the only
+    // anchor is that the bot's endpoint and identity are still the ones this
+    // session's worker ran with.
     const frozenRiffConfig = riffConfigFrozenAtFork(ds);
     const liveRiffConfig = riffConfigForSession(ds, ds.session);
-    const identityAnchoredByLineage = !!prepared.taskId;
+    const identityAnchoredByLineage = !!preparedTaskId;
     const proofConfig = identityAnchoredByLineage ? liveRiffConfig : frozenRiffConfig;
     // The daemon calls Riff with its own process env, while the worker ran
     // with the bot's filtered one (a strict envPolicy drops e.g. the lane
@@ -13185,8 +13254,8 @@ async function reconcileUncertainRiffClose(
     const proof = await proveRiffThreadStopped({
       threadId: ds.session.sessionId,
       riffConfig: proofConfig,
-      ...(prepared.taskId ? { knownTaskIds: [prepared.taskId] } : {}),
-      quietSinceMs: riffWorkerGoneSince.get(ds)!.atMs,
+      ...(preparedTaskId ? { knownTaskIds: [preparedTaskId] } : {}),
+      quietSinceMs: riffWorkerGoneSince.get(ds.session.sessionId)!.atMs,
       maxWaitMs: RIFF_RECONCILE_MAX_QUIET_WAIT_MS,
     });
     if (!holdsFence()) return refuse('fence_changed_during_thread_check');
@@ -13209,14 +13278,18 @@ async function reconcileUncertainRiffClose(
         ...((proof.taskId ?? fenceTaskId) ? { taskId: (proof.taskId ?? fenceTaskId)! } : {}),
       };
     }
-    if (ds.session.riffParentTaskId !== prepared.taskId) {
+    const latest = sessionStore.getSession(ds.session.sessionId);
+    const latestTaskId = latest?.riffParentTaskId;
+    const runtimeTaskId = ds.session.riffParentTaskId;
+    if (!latest || latest.status !== 'active' || latestTaskId !== preparedTaskId
+        || runtimeTaskId !== preparedTaskId) {
       keepUncertain();
       return {
         ok: false,
         error: 'riff_task_changed',
         retryable: true,
-        ...((ds.session.riffParentTaskId ?? prepared.taskId)
-          ? { taskId: (ds.session.riffParentTaskId ?? prepared.taskId)! }
+        ...((runtimeTaskId ?? latestTaskId ?? preparedTaskId)
+          ? { taskId: (runtimeTaskId ?? latestTaskId ?? preparedTaskId)! }
           : {}),
       };
     }
@@ -13233,9 +13306,9 @@ async function reconcileUncertainRiffClose(
     ds.remoteCloseState = {
       phase: 'prepared',
       requestId,
-      ...(prepared.taskId ? { taskId: prepared.taskId } : {}),
+      ...(preparedTaskId ? { taskId: preparedTaskId } : {}),
     };
-    return prepared;
+    return { ok: true, ...(preparedTaskId ? { taskId: preparedTaskId } : {}) };
   } catch (err) {
     // Never leave this reconciliation's `preparing` behind: nothing would ever
     // move it again (it is not `uncertain`, so no close reconciles it).
@@ -16100,6 +16173,12 @@ async function closeSessionBody(
       void unpinProvenStreamingCardTargets(closeAppId, closePinnedStreamingTargets);
     }
   }
+
+  // Keep the quiet-window start through every failed prepare/commit retry. It
+  // becomes irrelevant only after the Riff close has durably committed (or was
+  // already closed); deleting it earlier would restart the window after a disk
+  // failure and could postpone convergence forever.
+  if (isOwnedRiffClose) riffWorkerGoneSince.delete(sessionId);
 
   if (ds) {
     disposeOrdinaryTurnRecovery(ds.session);
@@ -19328,6 +19407,7 @@ async function forkFromSource(
       // Explicit per-trigger model override travels with the runtime session, so a
       // fork of a trigger session launches on the same model the caller asked for.
       ...(ds.spawnModelOverride ? { spawnModelOverride: ds.spawnModelOverride } : {}),
+      ...(ds.codexCapacityOverride ? { codexCapacityOverride: { ...ds.codexCapacityOverride } } : {}),
     };
 
     // First owner wins: a concurrent creator (another /resume or /fork copy, an
@@ -27342,13 +27422,29 @@ function setupWorkerHandlers(
           }
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
+        let retiredReasoning = false;
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
-            if (effectiveCliId === 'grok') ds.activeReasoningEffort = undefined;
+            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode') ds.activeReasoningEffort = undefined;
           }
-          scheduleActiveRuntimePatch(ds);
+          retiredReasoning = true;
+        } else if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeReasoningEffort !== undefined) {
+          ds.activeReasoningEffort = undefined;
+          retiredReasoning = true;
         }
+        // AtomCode's model is observed only over the ACP runtime channel. A
+        // respawned runner owns a fresh AtomcodeAcpSession; when its first
+        // resume response omits the model option that session skips the empty
+        // runtime announcement, so without this boundary clear the previous
+        // generation's live activeModel would remain on the card indefinitely.
+        // Until the new ACP reading arrives the card falls back to the frozen
+        // launch model (withCardRuntimeIdentity's ds.session.model fallback).
+        if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeModel !== undefined) {
+          ds.activeModel = undefined;
+          retiredReasoning = true;
+        }
+        if (retiredReasoning) scheduleActiveRuntimePatch(ds);
         break;
       }
       case 'queued_activation_submitted': {
@@ -34347,9 +34443,12 @@ function setupWorkerHandlers(
       ds.taskContinuationRpcProof = undefined;
       ds.activeInteractiveTurn = undefined;
       callbacks?.onCodexCapacitySettle?.(ds, 'worker_exit');
+      // Every current Riff worker exit bounds its in-flight remote writes, even
+      // when no close fence exists yet. A later fresh rejected-cancel proof must
+      // reuse this timestamp rather than trusting an immediate thread listing.
+      noteRiffCloseWorkerGone(ds, { exited: true });
       if (ds.remoteCloseState) {
         ds.remoteCloseState = { ...ds.remoteCloseState, phase: 'uncertain' };
-        noteRiffCloseWorkerGone(ds, { exited: true });
       }
       // Do not clear remoteShutdownState here. Only the shutdown coordinator can
       // release a generation after lineage persistence or admission restore.

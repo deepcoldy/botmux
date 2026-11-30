@@ -29413,10 +29413,16 @@ async function handleTrustedCodexAppMarker(
   payload: Record<string, unknown>,
   control?: { generation: string; seq: number; socket?: Socket; channelId?: number; epoch?: string },
 ): Promise<boolean> {
-  if (kind === 'reasoning_observed' && lastInitConfig?.cliId === 'antigravity' && cliAdapter?.runnerFramedInput) {
+  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode')
+    && cliAdapter?.runnerFramedInput
+    ? lastInitConfig.cliId
+    : undefined;
+  if (kind === 'reasoning_observed' && acpRuntimeCliId) {
     if (typeof payload.nativeSessionId !== 'string'
+      || (acpRuntimeCliId === 'atomcode'
+        && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
       || (payload.reasoningEffort !== null && !isNativeReasoningEffort(payload.reasoningEffort))) return false;
-    publishNativeReasoningObservation({ cliId: 'antigravity', nativeSessionId: payload.nativeSessionId,
+    publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
       reasoningEffort: payload.reasoningEffort, source: 'acp-config' });
     return true;
   }
@@ -29448,10 +29454,14 @@ async function handleTrustedCodexAppMarker(
     }
     return true;
   }
-  if (kind === 'runtime' && lastInitConfig?.cliId === 'antigravity' && cliAdapter?.runnerFramedInput) {
-    if (typeof payload.threadId !== 'string' || payload.threadId !== lastInitConfig.cliSessionId
+  if (kind === 'runtime' && acpRuntimeCliId) {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
-      || (payload.reasoningEffort !== undefined && (typeof payload.reasoningEffort !== 'string' || payload.reasoningEffort.length > 32))) return false;
+      || (payload.reasoningEffort !== undefined && (
+        typeof payload.reasoningEffort !== 'string'
+        || payload.reasoningEffort.length > 32
+        || (acpRuntimeCliId === 'atomcode' && !isNativeReasoningEffort(payload.reasoningEffort))
+      ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
       ...(typeof payload.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
@@ -34076,9 +34086,13 @@ async function flushPending(): Promise<void> {
     return;
   }
 
-  const serialRemoteTurns = effectiveBackendType === 'remote-runner'
-    && ((lastInitConfig?.backendConfig as import('./adapters/backend/remote-runner-config.js').RemoteRunnerConfig | undefined)
-      ?.delegatedSlashCommands?.length ?? 0) > 0;
+  // The remote-runner backend serializes turns itself (its activeTurnId guard
+  // rejects a second in-flight turn with submitted:false). The flush FIFO gate
+  // must therefore apply to EVERY remote-runner session: tying it to
+  // delegatedSlashCommands made non-delegated sessions (the default) drain
+  // successor messages straight into the active turn, where the backend guard
+  // rejected them as submit_impossible and dropped the dequeued items (#3484).
+  const serialRemoteTurns = effectiveBackendType === 'remote-runner';
   isFlushing = true;
   const promptReadyAtFlushStart = isPromptReady;
   let itemsWrittenInThisFlush = 0;
@@ -38324,6 +38338,9 @@ async function spawnCliBody(
   nativeReasoningNotBeforeMs = spawnStartedAtMs;
   lastNativeReasoningKey = undefined;
   nativeReasoningClock = undefined;
+  activeRuntimePublished = false;
+  publishedActiveRuntime = {};
+  publishedActiveRuntimeSeeded = false;
   restartInterruptionScanBeforeMs = undefined;
   // Every spawn is a new CLI process that can show the picker again. Not all
   // respawns pass through killCli() (e.g. the retry after a crash-loop park),

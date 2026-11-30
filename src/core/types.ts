@@ -320,6 +320,9 @@ export interface DaemonSession {
    *  Kept (not cleared after the first spawn) so a spawn retry or an in-boot
    *  re-fork of the same session launches identically. */
   spawnModelOverride?: string;
+  /** Ownership of a temporary capacity override; survives turn settlement so
+   * a later explicit pin can remove only this fallback, not a trigger choice. */
+  codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI

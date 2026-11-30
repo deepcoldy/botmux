@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions } from '../core/model-value-pattern.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
@@ -486,7 +486,14 @@ export interface ConfigSelectionPrecondition {
   /** null means the CLI default model; omitted means no model condition. */
   model?: string | null;
   requireLaunchModelSupport?: boolean;
+  /** Check named picker options against the current opt-in list under the write lock. */
+  requirePickerModelChoice?: boolean;
   actorOpenId?: string;
+}
+
+function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
+  return botAcceptsLaunchModel(config)
+    && (!isTtadkWrapper(config.wrapperCli) || ttadkAcceptsModel(config.wrapperCli));
 }
 
 export async function applyConfigField(
@@ -670,6 +677,14 @@ async function applyConfigFieldInternal(
         ? effective.trim()
         : undefined
       : currentModel;
+    if (spec.configKey === 'model' && precondition?.requirePickerModelChoice && entry.customModelsOnly === true
+      && nextModel && supportsConfiguredModelChoices({
+        cliId: currentCliId as BotConfig['cliId'], backendType: entry.backendType,
+        wrapperCli: typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined,
+      })
+      && !normalizeCustomModels(entry.customModels)?.includes(nextModel)) {
+      return { write: false, result: 'model_not_in_custom_picker' };
+    }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
       ? entry.reasoningEffort
       : undefined;
@@ -1446,6 +1461,7 @@ export interface ConfigCardData {
   cliOptions: Array<{ id: string; label: string }>;
   model: string | null;
   modelChoices: string[];
+  customModelsOnly?: boolean;
   /** Reasoning levels offered when this bot's CLI supports the control. */
   reasoningEfforts?: string[];
   /** Currently configured reasoning effort (null = CLI/model default). */
@@ -1482,13 +1498,14 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
   if (cfg.cliId === 'zcode' && selectedModel) {
     try { const ref = resolveZcodeModelReference(selectedModel, { ...process.env, ...cfg.env }); selectedModel = `${ref.providerId}/${ref.modelId}`; } catch { /* stale selections remain visible */ }
   }
-  const supportsConfiguredModel = botAcceptsLaunchModel(cfg)
-    && (!isTtadkWrapper(cfg.wrapperCli) || ttadkAcceptsModel(cfg.wrapperCli));
+  const supportsConfiguredModel = supportsConfiguredModelChoices(cfg);
   const configured = supportsConfiguredModel && selectedModel && !modelChoices.includes(selectedModel)
     && DEFAULT_MODEL_VALUE_PATTERN.test(selectedModel)
     ? [selectedModel] : [];
   const custom = supportsConfiguredModel ? cfg.customModels ?? [] : [];
-  const options = limitModelOptions([...custom, ...configured, ...modelChoices], selectedModel ?? undefined, true);
+  const customModelsOnly = supportsConfiguredModel && cfg.customModelsOnly === true;
+  const candidates = customModelsOnly ? custom : [...custom, ...configured, ...modelChoices];
+  const options = limitModelOptions(candidates, selectedModel ?? undefined, true);
   const modelChoiceLabels = cfg.cliId === 'zcode'
     // Same model name behind two gateways must stay distinguishable in the card.
     ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))])) : undefined;
@@ -1500,6 +1517,7 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
     model: selectedModel,
     ...(modelChoiceLabels ? { modelChoiceLabels } : {}),
     modelChoices: options,
+    ...(customModelsOnly ? { customModelsOnly: true } : {}),
     ...(isConfigurableReasoningCliId(cfg.cliId)
       ? {
         reasoningEfforts: [...reasoningEffortsForCliModel(cfg.cliId, cfg.model)],

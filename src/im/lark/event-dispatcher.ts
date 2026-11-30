@@ -31,7 +31,7 @@ import { commandSpec, isBuiltinMentionlessInvocation } from '../../core/command-
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, type MentionIdentity } from './message-parser.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
@@ -88,7 +88,7 @@ import {
   globalQuotaKey,
   removeExpiredGrant,
 } from '../../services/grant-store.js';
-import { ForwardFollowupBuffer } from './forward-followup-buffer.js';
+import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import { claimMessageOnce, hasClaimedMessage, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
 import {
@@ -3803,6 +3803,8 @@ export interface RoutingContext {
   queuePostAdmissionControl?: (event: DurableInboxEvent) => void;
 }
 
+type ForwardFollowupKind = 'topic-seed' | 'chat-forward';
+
 interface PendingForwardTopicPayload {
   data: any;
   ctx: RoutingContext;
@@ -3812,6 +3814,9 @@ interface PendingForwardTopicPayload {
    *  arrives a moment later pairs with it instead of being dropped as an
    *  un-@ reply in a topic the bot does not own yet (#3784). */
   autoTopicSeed?: boolean;
+  /** Distinguishes regular-group chat-scope / p2p non-text forward seeds from
+   *  legacy topic-chat new-topic seeds (omitted on older persisted records). */
+  forwardKind?: ForwardFollowupKind;
 }
 
 function listenerRoutingContext(input: {
@@ -4053,30 +4058,6 @@ function historyMessageSender(message: any): {
   };
 }
 
-/**
- * 飞书「修改」消息走的是富文本编辑器：一条原本的 text 消息保存后，REST 回读的
- * body.content 会变成 {"text":"<p>正文</p>"}（多段为多个 <p>），而正常 WS 事件
- * 是 {"text":"正文"}。若不解包，字面 HTML 会漏给 CLI，且 `<p>/solve …</p>` 这类
- * 编辑补 @ 的斜杠命令会让群闸 startsWith('/') 失效。这里把「整段恰好被一个或多个
- * <p> 包裹」的 text 还原成按换行连接的纯文本；只在能确认整体就是段落包裹时处理，
- * 用户正文里本来就含 `<p>` 字样的消息绝不误伤。
- */
-function unwrapEditedTextContent(rawContent: string): string {
-  let parsed: any;
-  try {
-    parsed = JSON.parse(rawContent);
-  } catch {
-    return rawContent;
-  }
-  const text = parsed?.text;
-  if (typeof text !== 'string' || !text.includes('<p>')) return rawContent;
-  const paragraphs = [...text.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1]);
-  // 去掉所有 <p>…</p> 后若还有非空白残留，说明 <p> 只是正文的一部分，保持原样。
-  const residual = text.replace(/<p>[\s\S]*?<\/p>/g, '').trim();
-  if (paragraphs.length === 0 || residual !== '') return rawContent;
-  return JSON.stringify({ ...parsed, text: paragraphs.join('\n') });
-}
-
 function larkReceiveEventFromHistoryMessage(
   message: any,
   chatId: string,
@@ -4093,11 +4074,16 @@ function larkReceiveEventFromHistoryMessage(
   const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
+  const messageType = message?.message_type ?? message?.msg_type;
+  const rawContent = message?.content ?? message?.body?.content;
+  const content = (!messageType || messageType === 'text') && typeof rawContent === 'string'
+    ? unwrapParagraphWrappedTextContent(rawContent)
+    : rawContent;
   return {
     message: {
       ...message,
-      message_type: message?.message_type ?? message?.msg_type,
-      content: message?.content ?? message?.body?.content,
+      message_type: messageType,
+      content,
       chat_id: message?.chat_id ?? chatId,
       chat_type: message?.chat_type ?? chatType,
     },
@@ -4454,6 +4440,10 @@ async function dispatchHumanMessageViaHandlers(
       retryPending: !!payload.ctx.ingressAdmission?.retryReason,
     })) {
       markMessageTriggered(appId, messageId);
+      const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
+      if (typeof seedMessageId === 'string' && seedMessageId && seedMessageId !== messageId) {
+        markMessageTriggered(appId, seedMessageId);
+      }
     }
     if (key) pendingMessageTriggers.delete(key);
   }
@@ -4700,6 +4690,33 @@ function usesForwardFollowupDelay(mentionMode: GroupMentionMode): boolean {
   return mentionMode === 'never' || mentionMode === 'ambient';
 }
 
+/** Default grace window (ms) for coalescing a forwarded non-text seed with its
+ *  immediate follow-up comment in regular-group chat-scope or p2p chats.
+ *  Capped by `config.daemon.forwardFollowupWaitMs` and disabled when that is 0. */
+export const CHAT_SCOPE_FORWARD_FOLLOWUP_DEFAULT_WAIT_MS = 700;
+
+/** Non-plain-text message types commonly sent as the first message of a Lark
+ *  "forward + comment" pair in regular groups and DMs. Plain `text` stays
+ *  zero-latency so everyday chat typing responsiveness is unaffected. */
+export const CHAT_SCOPE_FORWARD_SEED_TYPES: ReadonlySet<string> = new Set([
+  'share_chat',
+  'share_user',
+  'merge_forward',
+  'file',
+  'image',
+  'media',
+  'audio',
+  'interactive',
+  'post',
+]);
+
+export function resolveChatForwardFollowupWaitMs(
+  configuredWaitMs = config.daemon.forwardFollowupWaitMs,
+): number {
+  if (!Number.isFinite(configuredWaitMs) || configuredWaitMs <= 0) return 0;
+  return Math.min(CHAT_SCOPE_FORWARD_FOLLOWUP_DEFAULT_WAIT_MS, configuredWaitMs);
+}
+
 /**
  * Per-app barriers that resolve once `restoreActiveSessions()` completes.
  *
@@ -4851,7 +4868,7 @@ export function extractMessageTextForRouting(message: any): string | null {
     // before parseTopicHeader sees the content. Mirrors the
     // resolveMentions logic in parseEventMessage.
     if (typeof obj?.text === 'string') {
-      let text: string = obj.text;
+      let text: string = unwrapParagraphWrappedText(obj.text);
       const mentions = message?.mentions;
       if (Array.isArray(mentions)) {
         for (const m of mentions) {
@@ -5939,9 +5956,19 @@ export function createLarkEventDispatcherRuntime(
   // on it so isSessionOwner reads the populated activeSessions map. If the app
   // was already marked ready (e.g. tests or a restart within the same process),
   // resolve immediately.
+  let sessionsRestored = sessionsReadyApps.has(larkAppId);
+  // Per-anchor tails stay visible after sessionsReady resolves until the
+  // corresponding flush has finished. A Set cleared by markReady cannot cover
+  // a message that is still crossing its own async routing awaits.
+  const startupDeferredAnchors = new Map<string, Promise<void>>();
   let resolveSessionsReady!: () => void;
-  const sessionsReady = new Promise<void>(resolve => { resolveSessionsReady = resolve; });
-  if (sessionsReadyApps.has(larkAppId)) resolveSessionsReady();
+  const sessionsReady = new Promise<void>(resolve => {
+    resolveSessionsReady = () => {
+      sessionsRestored = true;
+      resolve();
+    };
+  });
+  if (sessionsRestored) resolveSessionsReady();
   sessionsReadyBarriers.set(larkAppId, { promise: sessionsReady, resolve: resolveSessionsReady });
   const dispatchHumanMessage = async (payload: PendingForwardTopicPayload): Promise<void> => {
     // capMs=0: forward-followup dispatch serializes STRICTLY per anchor (wait for
@@ -5951,15 +5978,35 @@ export function createLarkEventDispatcherRuntime(
     // message-listener) keeps serializeByAnchor's default cap.
     await dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
   };
+  const queueStartupDeferredAnchor = (anchor: string, task: () => Promise<void>): Promise<void> => {
+    const previous = startupDeferredAnchors.get(anchor) ?? Promise.resolve();
+    const run = previous.then(task);
+    // A failed flush is logged by its caller but must not cancel later work on
+    // this anchor. Keep a resolved-on-failure tail solely for FIFO sequencing.
+    const tail = run.catch(() => undefined);
+    startupDeferredAnchors.set(anchor, tail);
+    void tail.then(() => {
+      if (startupDeferredAnchors.get(anchor) === tail) startupDeferredAnchors.delete(anchor);
+    });
+    return run;
+  };
   const dispatchPersistedForwardFollowup = async (
     seedMessageId: string,
     payload: PendingForwardTopicPayload,
   ): Promise<void> => {
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
-    await sessionsReady;
-    await dispatchHumanMessage(payload);
-    removeForwardFollowup(larkAppId, seedMessageId);
+    const dispatch = async () => {
+      await sessionsReady;
+      await dispatchHumanMessage(payload);
+      removeForwardFollowup(larkAppId, seedMessageId);
+    };
+    // Register synchronously, before the first await. Join an existing tail even
+    // when readiness was published while this message was crossing other awaits.
+    if (!sessionsRestored || startupDeferredAnchors.has(payload.ctx.anchor)) {
+      return queueStartupDeferredAnchor(payload.ctx.anchor, dispatch);
+    }
+    return dispatch();
   };
   // Load persisted seeds into the buffer immediately so root-linked
   // clarifications can pair with them while the WS is already receiving
@@ -5981,8 +6028,10 @@ export function createLarkEventDispatcherRuntime(
     const isUnpairedSeed = !record.payload.ctx.forwardSeedData;
     // Startup restore precedes signed-default hydration; cold cache is
     // deliberately fail-closed until the next authorized human message.
-    const delayStillEnabled = usesForwardFollowupDelay(resolveGroupMentionMode(larkAppId, chatId))
-      || record.payload.autoTopicSeed === true;  // auto-start seeds are held under any mode (#3784)
+    const delayStillEnabled = record.payload.forwardKind === 'chat-forward'
+      ? resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs) > 0
+      : (usesForwardFollowupDelay(resolveGroupMentionMode(larkAppId, chatId))
+        || record.payload.autoTopicSeed === true);  // auto-start seeds are held under any mode (#3784)
     if (isUnpairedSeed && delayStillEnabled && remainingMs > 0 && forwardFollowups.hold({
       larkAppId,
       chatId,
@@ -6138,8 +6187,12 @@ export function createLarkEventDispatcherRuntime(
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
     primary?: PrimaryProcessContext,
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
+    let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+    let pairedForwardSeedDispatched = false;
+    let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+    let stalePendingSeedDispatched = false;
     try {
-      data = redactProtectedLarkEvent(data, config.session.dataDir);
+      data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
       const sender = data.sender;
       if (!message) return;
@@ -7248,74 +7301,127 @@ export function createLarkEventDispatcherRuntime(
       // extractMessageTextForRouting 只 join text 节点，拼出来的正文天然以命令开头，
       // 拿它做位置判断会把前导 @ 误判成「命令在最前」（见 commandPrecedesMentions）。
       const commandLeadsMessage = commandPrecedesMentions(message);
-      let pairedForwardSeed;
-      let stalePendingSeed;
-      // Require isAllowed before pairing: a root-linked clarification from a
-      // sender who was /revoked within the grace window must not consume the
-      // seed from the buffer or overwrite the durable paired record. The seed
-      // stays in the buffer and flushes on its original timer. Paired seeds
-      // only arise under never/ambient modes, where a legitimate merge always
-      // requires isAllowed anyway.
-      if (!crossChatFollowUp && !yieldToImportedTopicHandler && senderOpenId && isAllowed && message.root_id && !isControlCommand) {
-        await waitForSeedRoutingGate(message.root_id);
-        const pairingInput = {
-          larkAppId,
-          chatId,
-          senderOpenId,
-          rootId: message.root_id,
-        };
-        const pairingMentionMode = resolveGroupMentionMode(larkAppId, chatId);
-        const pairingDelayEnabled = usesForwardFollowupDelay(pairingMentionMode);
-        const ambientRedirect = pairingDelayEnabled
-          && pairingMentionMode === 'ambient'
-          && !explicitlyMentionedThisBot
-          && await mentionsOtherInChat();
-        if (pairingDelayEnabled && !ambientRedirect) {
-          pairedForwardSeed = forwardFollowups.take(pairingInput);
-        } else if (!pairingDelayEnabled) {
-          // A held auto-start seed pairs under any mention mode (#3784); any
-          // other held seed here is stale (the chat left never/ambient).
-          const held = forwardFollowups.take(pairingInput);
-          if (held?.payload.autoTopicSeed) pairedForwardSeed = held;
-          else stalePendingSeed = held;
+      // Require isAllowed before pairing: a root/parent-linked clarification
+      // from a sender who was /revoked within the grace window must not consume
+      // the seed from the buffer or overwrite the durable paired record. The
+      // seed stays in the buffer and flushes on its original timer.
+      const candidateForwardLinkIds: string[] = [];
+      if (typeof message.root_id === 'string' && message.root_id) {
+        candidateForwardLinkIds.push(message.root_id);
+      }
+      if (typeof message.parent_id === 'string' && message.parent_id && message.parent_id !== message.root_id) {
+        candidateForwardLinkIds.push(message.parent_id);
+      }
+      if (
+        !crossChatFollowUp
+        && !yieldToImportedTopicHandler
+        && !messageListener
+        && !substituteTrigger
+        && !forceTopicApplied
+        && senderOpenId
+        && isAllowed
+        && candidateForwardLinkIds.length > 0
+        && !isControlCommand
+      ) {
+        for (const linkId of candidateForwardLinkIds) {
+          await waitForSeedRoutingGate(linkId);
+        }
+        let matchedLinkId: string | undefined;
+        let peekedSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
+        for (const linkId of candidateForwardLinkIds) {
+          const candidate = forwardFollowups.peek({
+            larkAppId,
+            chatId,
+            senderOpenId,
+            rootId: linkId,
+          });
+          if (!candidate) continue;
+          // Preserve root_id-only matching for legacy topic seeds; chat-forward
+          // seeds match either root_id or parent_id.
+          if (candidate.payload.forwardKind === 'chat-forward' || linkId === message.root_id) {
+            matchedLinkId = linkId;
+            peekedSeed = candidate;
+            break;
+          }
+        }
+        if (peekedSeed && matchedLinkId) {
+          const pairingInput = {
+            larkAppId,
+            chatId,
+            senderOpenId,
+            rootId: matchedLinkId,
+          };
+          if (peekedSeed.payload.forwardKind === 'chat-forward') {
+            if (routingSource === 'topic-chat' || resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs) <= 0) {
+              stalePendingSeed = forwardFollowups.take(pairingInput);
+            } else {
+              const groupRedirect = chatType === 'group'
+                && resolveGroupMentionMode(larkAppId, chatId) !== 'never'
+                && !explicitlyMentionedThisBot
+                && await mentionsOtherInChat();
+              if (!groupRedirect) {
+                pairedForwardSeed = forwardFollowups.take(pairingInput);
+              }
+            }
+          } else {
+            const pairingMentionMode = resolveGroupMentionMode(larkAppId, chatId);
+            const pairingDelayEnabled = usesForwardFollowupDelay(pairingMentionMode);
+            const ambientRedirect = pairingDelayEnabled
+              && pairingMentionMode === 'ambient'
+              && !explicitlyMentionedThisBot
+              && await mentionsOtherInChat();
+            if (pairingDelayEnabled && !ambientRedirect) {
+              pairedForwardSeed = forwardFollowups.take(pairingInput);
+            } else if (!pairingDelayEnabled) {
+              // A held auto-start seed pairs under any mention mode (#3784); any
+              // other held seed here is stale (the chat left never/ambient).
+              const held = forwardFollowups.take(pairingInput);
+              if (held?.payload.autoTopicSeed) pairedForwardSeed = held;
+              else stalePendingSeed = held;
+            }
+          }
         }
       }
       if (pairedForwardSeed) {
-        // The clarification becomes the visible Lark topic root. The earlier
-        // forwarded seed is retained only as prompt context, so the bot never
-        // emits a reply under the forwarding bubble itself.
-        routing.scope = 'thread';
-        routing.anchor = messageId;
-        routingSource = 'topic-chat';
-        replyRootId = undefined;
-        ownsSession = false;
-        try {
-          putForwardFollowup(larkAppId, {
-            messageId: pairedForwardSeed.messageId,
-            dueAt: Date.now(),
-            payload: {
-              data,
-              ctx: {
-                ...pairedForwardSeed.payload.ctx,
-                chatId,
-                messageId,
-                chatType,
-                larkAppId,
-                scope: 'thread',
-                anchor: messageId,
-                replyRootId: undefined,
-                forwardSeedData: pairedForwardSeed.payload.data,
-              },
-              ownsSession: false,
-            },
-          });
-        } catch (err) {
-          logger.warn(`[forward-followup] failed to persist provisional paired payload: ${err}`);
+        // Keep the unpaired seed record intact on disk until all pre-dispatch
+        // gates (`beforeSessionTurn`, summary prompt, etc.) succeed; only then
+        // overwrite it with the paired payload before dispatching below.
+        if (pairedForwardSeed.payload.forwardKind === 'chat-forward') {
+          const seedCtx = pairedForwardSeed.payload.ctx;
+          if (seedCtx.scope === 'chat') {
+            routing.scope = 'chat';
+            routing.anchor = seedCtx.anchor;
+            routingSource = chatType === 'p2p' ? 'p2p' : 'regular-group-chat';
+            replyRootId = replyRootId ?? seedCtx.replyRootId;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? pairedForwardSeed.payload.ownsSession;
+          } else {
+            const p2pMode = getBot(larkAppId)?.config?.p2pMode;
+            routing.scope = 'thread';
+            routing.anchor = (p2pMode !== 'group' && message.root_id === pairedForwardSeed.messageId && message.thread_id)
+              ? pairedForwardSeed.messageId
+              : messageId;
+            routingSource = 'p2p';
+            replyRootId = undefined;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+          }
+          logger.info(
+            `[forward-followup] merged chat-forward seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} scope=${routing.scope}`,
+          );
+        } else {
+          // The clarification becomes the visible Lark topic root. The earlier
+          // forwarded seed is retained only as prompt context, so the bot never
+          // emits a reply under the forwarding bubble itself.
+          routing.scope = 'thread';
+          routing.anchor = messageId;
+          routingSource = 'topic-chat';
+          replyRootId = undefined;
+          ownsSession = false;
+          logger.info(
+            `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
+          );
         }
-        logger.info(
-          `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
-          `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
-        );
       }
 
       // Permission gating — same shape as before, just keyed on
@@ -7457,9 +7563,10 @@ export function createLarkEventDispatcherRuntime(
           || (isAllowed && mentionMode === 'never')
           || (isAllowed && mentionMode === 'ambient' && !mentionsOther)
           || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id && !mentionsOther)
-          // A clarification paired with a held auto-start seed (#3784): the seed
-          // already admitted the topic; pairing itself required isAllowed.
-          || (isAllowed && !!pairedForwardSeed?.payload.autoTopicSeed)
+          // A clarification paired with a held auto-start seed (#3784) or an
+          // already-admitted chat-scope forward seed: the seed already passed
+          // group admission, and pairing itself required isAllowed + non-redirect.
+          || (isAllowed && (!!pairedForwardSeed?.payload.autoTopicSeed || pairedForwardSeed?.payload.forwardKind === 'chat-forward'))
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
@@ -7619,9 +7726,6 @@ export function createLarkEventDispatcherRuntime(
       if (chatType === 'p2p' && forceTopicApplied) {
         recordP2pForceTopicRoot(larkAppId, messageId, chatId);
       }
-      const payload = {
-        data, ctx, ownsSession, ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
-      } satisfies PendingForwardTopicPayload;
       const groupMentionMode = resolveGroupMentionMode(larkAppId, chatId);
       const shouldDelayTopicSeed = config.daemon.forwardFollowupWaitMs > 0
         // Durable primary routing cannot hold seeds yet (it throws below), so an
@@ -7634,14 +7738,64 @@ export function createLarkEventDispatcherRuntime(
         && ctx.scope === 'thread'
         && ctx.anchor === messageId
         && !ownsSession;
-      if (shouldDelayTopicSeed) {
+      const chatForwardWaitMs = resolveChatForwardFollowupWaitMs(config.daemon.forwardFollowupWaitMs);
+      const isChatOrP2pForwardTarget =
+        (chatType === 'p2p' && routingSource === 'p2p')
+        || (chatType === 'group' && ctx.scope === 'chat' && routingSource === 'regular-group-chat');
+      const shouldDelayChatForwardSeed = !shouldDelayTopicSeed
+        && chatForwardWaitMs > 0
+        && !primary
+        && !pairedForwardSeed
+        && !isControlCommand
+        && !forceTopicApplied
+        && !!senderOpenId
+        && !message.root_id
+        && !message.thread_id
+        && !message.parent_id
+        && !ctx.messageListener
+        && !ctx.substituteTrigger
+        && !ctx.crossChatThreadFollowUp
+        && !ctx.summaryCommand
+        && isChatOrP2pForwardTarget
+        && CHAT_SCOPE_FORWARD_SEED_TYPES.has(inboundMessageType);
+      const payload = {
+        data,
+        ctx,
+        ownsSession,
+        ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
+        ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
+      } satisfies PendingForwardTopicPayload;
+
+      // Preserve strict FIFO ordering on chat-scope anchors: if the same sender
+      // has an earlier unlinked chat-forward seed held on this anchor and sends a
+      // new non-control message that did NOT pair with it, drain the earlier
+      // seed(s) ahead of this message so a newer turn never overtakes an older seed.
+      const priorChatForwardSeeds = (
+        !primary
+        && !pairedForwardSeed
+        && !isControlCommand
+        && ctx.scope === 'chat'
+        && !!senderOpenId
+      )
+        ? forwardFollowups.takeMatching(seed =>
+            seed.larkAppId === larkAppId
+            && seed.chatId === chatId
+            && seed.senderOpenId === senderOpenId
+            && seed.payload.forwardKind === 'chat-forward'
+            && seed.payload.ctx.scope === 'chat'
+            && seed.payload.ctx.anchor === ctx.anchor,
+          )
+        : [];
+
+      if (shouldDelayTopicSeed || shouldDelayChatForwardSeed) {
         if (primary) {
           throw new Error('durable primary routing does not yet support delayed forward-followup seeds');
         }
+        const holdWaitMs = shouldDelayTopicSeed ? config.daemon.forwardFollowupWaitMs : chatForwardWaitMs;
         try {
           putForwardFollowup(larkAppId, {
             messageId,
-            dueAt: Date.now() + config.daemon.forwardFollowupWaitMs,
+            dueAt: Date.now() + holdWaitMs,
             payload,
           });
           if (forwardFollowups.hold({
@@ -7651,10 +7805,16 @@ export function createLarkEventDispatcherRuntime(
             messageId,
             payload,
             flush: delayedPayload => dispatchPersistedForwardFollowup(messageId, delayedPayload),
-          })) {
+          }, holdWaitMs)) {
+            for (const prior of priorChatForwardSeeds) {
+              void dispatchPersistedForwardFollowup(prior.messageId, prior.payload)
+                .catch(err => logger.warn(
+                  `[forward-followup] failed to flush prior chat-forward seed=${prior.messageId.substring(0, 12)}: ${err}`,
+                ));
+            }
             logger.debug(
-              `[forward-followup] holding topic seed msg=${messageId.substring(0, 12)} ` +
-              `for ${config.daemon.forwardFollowupWaitMs}ms`,
+              `[forward-followup] holding ${shouldDelayChatForwardSeed ? 'chat-forward' : 'topic'} seed ` +
+              `msg=${messageId.substring(0, 12)} for ${holdWaitMs}ms`,
             );
             return;
           }
@@ -7668,39 +7828,58 @@ export function createLarkEventDispatcherRuntime(
         if (primary) {
           throw new Error('durable primary routing does not yet support paired forward-followup seeds');
         }
+        const pairedPayload: PendingForwardTopicPayload = {
+          ...payload,
+          ...(pairedForwardSeed.payload.forwardKind ? { forwardKind: pairedForwardSeed.payload.forwardKind } : {}),
+        };
         try {
           putForwardFollowup(larkAppId, {
             messageId: pairedForwardSeed.messageId,
             dueAt: Date.now(),
-            payload,
+            payload: pairedPayload,
           });
         } catch (err) {
           logger.warn(`[forward-followup] failed to persist paired payload before dispatch: ${err}`);
         }
-        void dispatchPersistedForwardFollowup(pairedForwardSeed.messageId, payload)
+        pairedForwardSeedDispatched = true;
+        void dispatchPersistedForwardFollowup(pairedForwardSeed.messageId, pairedPayload)
           .catch(err => logger.error(`Error handling paired message event: ${err}`));
         return;
       }
 
-      if (stalePendingSeed) {
+      const pendingSeedsToFlush = [
+        ...(stalePendingSeed ? [stalePendingSeed] : []),
+        ...priorChatForwardSeeds.filter(seed => seed.messageId !== stalePendingSeed?.messageId),
+      ];
+      if (pendingSeedsToFlush.length > 0) {
         if (primary) {
           throw new Error('durable primary routing does not yet support stale forward-followup seeds');
         }
-        // The mention mode changed while a seed was held. Release the raw chat
-        // ingress lane immediately, but enqueue the stale seed before the
-        // current reply once session restoration is complete. Both calls append
-        // synchronously to the same canonical FIFO; their handler completion is
-        // deliberately not awaited by the raw lane.
-        void sessionsReady.then(() => {
-          void dispatchHumanMessage(stalePendingSeed.payload)
-            .then(() => removeForwardFollowup(larkAppId, stalePendingSeed.messageId))
-            .catch(err => logger.warn(
-              `[forward-followup] failed to flush stale seed=${stalePendingSeed.messageId.substring(0, 12)}; `
-              + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
-            ));
+        stalePendingSeedDispatched = true;
+        const enqueuePendingThenCurrent = () => {
+          for (const pendingSeed of pendingSeedsToFlush) {
+            void dispatchHumanMessage(pendingSeed.payload)
+              .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
+              .catch(err => logger.warn(
+                `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
+                + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
+              ));
+          }
           void dispatchHumanMessage(payload)
             .catch(err => logger.error(`Error handling message event: ${err}`));
-        }).catch(err => logger.error(`Error awaiting restored sessions for stale seed: ${err}`));
+        };
+        // Release the raw chat ingress lane immediately, but enqueue earlier
+        // pending seeds ahead of the current message once session restoration
+        // is complete. All calls append synchronously to the same canonical
+        // FIFO; their handler completion is deliberately not awaited by the raw lane.
+        if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
+          void queueStartupDeferredAnchor(ctx.anchor, async () => {
+            await sessionsReady;
+            enqueuePendingThenCurrent();
+          }).catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
+        } else {
+          enqueuePendingThenCurrent();
+        }
         return;
       }
 
@@ -7718,12 +7897,38 @@ export function createLarkEventDispatcherRuntime(
         await dispatchHumanMessage(payload);
         return primaryResult(ctx, primary);
       }
+      // Join the per-anchor tail even after sessionsRestored flips true: the
+      // restored flush may still be running, and this message may have crossed
+      // its own async gates while readiness was published.
+      const startupDeferred = startupDeferredAnchors.get(ctx.anchor);
+      if (startupDeferred) {
+        void startupDeferred.then(() => dispatchHumanMessage(payload))
+          .catch(err => logger.error(`Error handling message event: ${err}`));
+        return;
+      }
       void dispatchHumanMessage(payload)
         .catch(err => logger.error(`Error handling message event: ${err}`));
     } catch (err) {
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
     } finally {
+      // Taking a paired/stale candidate clears its only in-memory timer. Any
+      // return or throw before the canonical dispatch was enqueued must flush
+      // the original unpaired payload here, not just the catch/blocked paths.
+      // Successful paths set the dispatched flag before enqueueing; setting it
+      // here before the async attempt also gives each taken seed one rescue.
+      if (!primary && pairedForwardSeed && !pairedForwardSeedDispatched) {
+        pairedForwardSeedDispatched = true;
+        const seedToRescue = pairedForwardSeed;
+        void dispatchPersistedForwardFollowup(seedToRescue.messageId, seedToRescue.payload)
+          .catch(flushErr => logger.warn(`[forward-followup] failed to rescue paired seed=${seedToRescue.messageId.substring(0, 12)}: ${flushErr}`));
+      }
+      if (!primary && stalePendingSeed && !stalePendingSeedDispatched) {
+        stalePendingSeedDispatched = true;
+        const staleToRescue = stalePendingSeed;
+        void dispatchPersistedForwardFollowup(staleToRescue.messageId, staleToRescue.payload)
+          .catch(flushErr => logger.warn(`[forward-followup] failed to rescue stale seed=${staleToRescue.messageId.substring(0, 12)}: ${flushErr}`));
+      }
       seedRoutingGate?.complete();
     }
   }
@@ -7797,8 +8002,11 @@ export function createLarkEventDispatcherRuntime(
       // 让下游与 WS 事件完全同形：REST 正文在 body.content，把它提升到 content
       //（resolveNonsupportMessage 回读时也是这么做的）。编辑富文本编辑器额外包了
       // <p> 段落，需先还原为普通 text 消息形态。
-      if (current.body?.content) {
-        data.message.content = unwrapEditedTextContent(current.body.content);
+      if (typeof current.body?.content === 'string') {
+        const msgType = data.message.message_type ?? current.msg_type;
+        data.message.content = (!msgType || msgType === 'text')
+          ? unwrapParagraphWrappedTextContent(current.body.content)
+          : current.body.content;
       }
 
       // 群聊上下文共享：编辑后的正文也要进旁听记录，而且必须在下面各种早退
@@ -8025,7 +8233,10 @@ export function createLarkEventDispatcherRuntime(
     // 标记已处理避免复入链路重复采集。
     const data = larkReceiveEventFromHistoryMessage(current, current.chat_id ?? chatId);
     if (typeof current.body?.content === 'string') {
-      data.message.content = unwrapEditedTextContent(current.body.content);
+      const msgType = data.message.message_type ?? current.msg_type;
+      data.message.content = (!msgType || msgType === 'text')
+        ? unwrapParagraphWrappedTextContent(current.body.content)
+        : current.body.content;
     }
     data.__groupContextHandled = true;
     await ensureBotOpenId(larkAppId).catch(() => { /* degrade; heartbeat retries */ });
@@ -8346,9 +8557,10 @@ export function createLarkEventDispatcherRuntime(
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': (rawData: any) => {
-      // Redact at the earliest synchronous boundary, before pre-ACK capture or
-      // the durable Inbox can persist an alternate raw representation.
-      const data = redactProtectedLarkEvent(rawData, config.session.dataDir);
+      // Redact & unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
+      // boundary, before pre-ACK capture, slash-command routing, or durable Inbox
+      // persistence can observe an alternate raw representation.
+      const data = normalizeInboundTextEvent(redactProtectedLarkEvent(rawData, config.session.dataDir));
       // The SDK acknowledges when this callback returns. Capture before the
       // ordinary ACK-safe async scheduler, or a crash could lose accepted input.
       // Durable primary is the exception: its callback must first persist the
@@ -8414,11 +8626,14 @@ export function createLarkEventDispatcherRuntime(
         claim,
       );
       const rawSenderType = data?.sender?.sender_type;
+      const rawMsgType = rawMessage?.message_type ?? rawMessage?.msg_type;
+      const mayHoldSeed = rawMessage?.chat_type !== 'p2p'
+        || (!rawMessage?.parent_id && CHAT_SCOPE_FORWARD_SEED_TYPES.has(rawMsgType));
       if (
         scheduled
         && config.daemon.forwardFollowupWaitMs > 0
         && rawMessage?.message_id
-        && rawMessage.chat_type !== 'p2p'
+        && mayHoldSeed
         && !rawMessage.root_id
         && !rawMessage.thread_id
         && rawSenderType !== 'app'
@@ -8756,7 +8971,7 @@ export function createLarkEventDispatcherRuntime(
       // Inbox rows written before this guard may still be raw. Sanitize again
       // at claim time because capture runs before the canonical routing step.
       if (message.eventType === 'lark.im.message.receive_v1') {
-        message = { ...message, data: redactProtectedLarkEvent(message.data as any, config.session.dataDir) };
+        message = { ...message, data: normalizeInboundTextEvent(redactProtectedLarkEvent(message.data as any, config.session.dataDir)) };
       }
       const primary = { message, context };
       const result = await serializeByAnchor(
