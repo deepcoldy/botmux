@@ -610,6 +610,49 @@ describe('durable inbox primary consumer', () => {
     await store.close();
   });
 
+  it('clears per-claim memory and restores evidence from shared state on the next attempt', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_claim_memory_cleanup').event);
+    const readEvidence = vi.spyOn(store, 'readAuxiliaryState');
+    const retried = deferred<void>();
+    const exhausted: Array<{ inputReachedWorker: boolean; inputEvidenceUnknown: boolean }> = [];
+    let dispatches = 0;
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-memory-cleanup',
+      concurrency: 1,
+      intervalMs: 10,
+      retryDelayMs: 100,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch: async (_message, context) => {
+        dispatches += 1;
+        if (dispatches === 1) {
+          context.admissionEvidence!.inputReachedWorker = true;
+          return { kind: 'retry', reason: 'provider submit receipt is still pending' };
+        }
+        throw new Error('failed after the first claim released its memory');
+      },
+      onRetried: () => {
+        clock += 100;
+        readEvidence.mockClear();
+        retried.resolve();
+      },
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await retried.promise;
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(dispatches).toBe(2);
+    // Without finally-cleanup the old in-memory Set/Map short-circuits this
+    // recovery read. The read proves the next claim uses durable evidence and
+    // still reaches the correct positive notification outcome.
+    expect(readEvidence).toHaveBeenCalled();
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: true, inputEvidenceUnknown: false });
+    await consumer.stop();
+    await store.close();
+  });
+
   it('keeps an accepted intent unknown when the acceptance upgrade failed before restart', async () => {
     let clock = 1_000;
     const store = sqliteStore(() => clock);

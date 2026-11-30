@@ -536,6 +536,11 @@ export function startDurableInboxPrimaryConsumer(
       }
     } finally {
       clearInterval(renewalTimer);
+      const eventId = claim.event.eventId;
+      acceptedEvents.delete(eventId);
+      dispatchIntents.delete(eventId);
+      unknownEvidenceEvents.delete(eventId);
+      evidenceWrites.delete(eventId);
       controllers.delete(controller);
     }
   };

@@ -164,7 +164,10 @@ export function createDaemonGlobalConfigSnapshotController(input: {
     },
     async applyReload(path: string): Promise<GlobalConfig> {
       const observedGeneration = generation;
-      const loaded = await input.readDocument(path);
+      const loaded = await readRequiredConfigWithBudget(
+        () => input.readDocument(path),
+        primeBudgetMs,
+      );
       if (generation !== observedGeneration) {
         return document.config;
       }

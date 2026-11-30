@@ -98,6 +98,31 @@ describe('daemon global config snapshot controller', () => {
     expect(controller.readFreshness()).toEqual({ state: 'failed' });
   });
 
+  it('times out a hung global apply without publishing, then recovers on the next apply', async () => {
+    let clock = 1_000;
+    const readDocument = vi.fn()
+      .mockResolvedValueOnce({ raw: { lang: 'zh' }, config: { lang: 'zh' as const } })
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockResolvedValueOnce({ raw: { lang: 'en' }, config: { lang: 'en' as const } });
+    const controller = createDaemonGlobalConfigSnapshotController({
+      readDocument,
+      primeBudgetMs: 5,
+      now: () => clock,
+    });
+    expect(await controller.primeAtStartup('/shared/config.json')).toBe('ready');
+    expect(controller.snapshotHooks.read().lang).toBe('zh');
+
+    await expect(controller.applyReload('/shared/config.json'))
+      .rejects.toThrow('durable config reload timed out');
+    expect(controller.snapshotHooks.read().lang).toBe('zh');
+    expect(controller.readFreshness()).toEqual({ state: 'ready', lastGoodAt: 1_000 });
+
+    clock = 2_000;
+    expect((await controller.applyReload('/shared/config.json')).lang).toBe('en');
+    expect(controller.snapshotHooks.read().lang).toBe('en');
+    expect(controller.readFreshness()).toEqual({ state: 'ready', lastGoodAt: 2_000 });
+  });
+
   it('does not skip initial group-context apply when startup read failed and guards applyReload against concurrent local publish', async () => {
     const bootInspection: DurableConfigInspection = {
       scope: 'group-context',

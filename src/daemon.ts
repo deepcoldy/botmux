@@ -39056,8 +39056,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const snapshot = sessionStore.getOwnedSession(sessionId);
         const runtime = snapshot?.larkAppId ? durablePrimaryRuntimeByApp.get(snapshot.larkAppId) : undefined;
         if (snapshot && runtime) {
-          await commitDurableLarkBackgroundClose({ facade: runtime.session, session: snapshot, reason: context })
-            .catch(err => logger.warn(`[group-idle-close] canonical close sync failed for ${sessionId.slice(0, 8)}: ${String(err)}`));
+          const synced = await commitDurableLarkBackgroundClose({
+            facade: runtime.session,
+            session: snapshot,
+            reason: context,
+          }).catch(err => {
+            logger.warn(`[group-idle-close] canonical close sync failed for ${sessionId.slice(0, 8)}: ${String(err)}`);
+            return undefined;
+          });
+          if (synced?.kind === 'not_applicable' && synced.reason === 'canonical Session was replaced') {
+            logger.warn(
+              `[group-idle-close] canonical close skipped for ${sessionId.slice(0, 8)}: ${synced.reason}`,
+            );
+          }
         }
       }
       return closed;
