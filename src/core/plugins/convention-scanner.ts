@@ -27,6 +27,7 @@ import {
 } from '../protected-mcp-capabilities.js';
 import { normalizeProtectedHttpEgressPolicy } from '../protected-http-egress.js';
 import { scanPluginBytedcliOperationPresets } from './bytedcli-operation-presets.js';
+import { parsePluginSubstituteIntentContribution } from './substitute-intent/protocol.js';
 
 function isFile(path: string): boolean {
   try {
@@ -365,11 +366,17 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const service = scanService(runtimeDir, manifest.service?.mode);
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
+  const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');
+  const hasSubstituteIntent = isFile(substituteIntentPath);
+  if (hasSubstituteIntent && !service) throw new Error('plugin_substitute_intent_service_required');
+  const substituteIntent = hasSubstituteIntent
+    ? parsePluginSubstituteIntentContribution(JSON.parse(readFileSync(substituteIntentPath, 'utf-8')))
+    : undefined;
   const webhooks = scanWebhooks(runtimeDir, service);
   if (webhooks) {
     assertWebhookRoutesAvoidReservedEndpoints(
       webhooks,
-      collectReservedPluginCallbackEndpoints({ cardActions, commands }),
+      collectReservedPluginCallbackEndpoints({ cardActions, commands, substituteIntent }),
     );
   }
   const prerequisiteEntry = 'prerequisites/index.mjs';
@@ -387,6 +394,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   };
   if (cardActions) contributions.cardActions = cardActions;
   if (commands) contributions.commands = commands;
+  if (substituteIntent) contributions.substituteIntent = substituteIntent;
   if (webhooks) contributions.webhooks = webhooks;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }

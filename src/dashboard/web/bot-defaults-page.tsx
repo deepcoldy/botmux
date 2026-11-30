@@ -32,6 +32,7 @@ import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallGroupPolicy } from '../../services/oncall-group-policy.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
+import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
   evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
@@ -1645,6 +1646,11 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
+            {activeTab === 'sessions' && !bot.apiOnly ? (
+              <div className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
+                <SubstituteRoutesPanel appId={bot.larkAppId} />
+              </div>
+            ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
               <CrossBotSection bot={bot} putCardPref={putCardPref} />

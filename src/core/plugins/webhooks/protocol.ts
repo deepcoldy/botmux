@@ -159,10 +159,12 @@ export function pathMatchesBlockedPrefix(normalizedPath: string, normalizedPrefi
 export function collectReservedPluginCallbackEndpoints(contributions?: {
   cardActions?: { endpoint: string };
   commands?: { endpoint: string };
+  substituteIntent?: { endpoint: string };
 }): string[] {
   const endpoints: string[] = [...PLUGIN_RESERVED_HOST_CALLBACK_PREFIXES];
   if (contributions?.cardActions) endpoints.push(contributions.cardActions.endpoint);
   if (contributions?.commands) endpoints.push(contributions.commands.endpoint);
+  if (contributions?.substituteIntent) endpoints.push(contributions.substituteIntent.endpoint);
   return endpoints;
 }
 

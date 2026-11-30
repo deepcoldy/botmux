@@ -162,6 +162,11 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     ],
   },
   {
+    id: 'substitute-routes',
+    tab: 'sessions',
+    titleKey: 'substituteRoutes.title',
+  },
+  {
     id: 'command-trigger',
     tab: 'sessions',
     titleKey: 'botDefaults.sectionCommandTrigger',

@@ -89,6 +89,12 @@ export interface PluginCommandsContribution {
   commands: PluginCommandEntry[];
 }
 
+/** Install-time declaration of the internal substitute intent classifier endpoint. */
+export interface PluginSubstituteIntentContribution {
+  schemaVersion: 1;
+  endpoint: string;
+}
+
 /** One external webhook route exposed at `POST /webhook/plugin/<pluginId><path>`. */
 export interface PluginWebhookRouteEntry {
   /** Relative route path under `/webhook/plugin/<pluginId>` (starts with `/`, no trailing `/`). */
@@ -118,6 +124,7 @@ export interface PluginContributions {
   service?: PluginServiceContribution;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
@@ -219,5 +226,6 @@ export interface PluginMaterializedFile {
   service?: Array<{ name: string }>;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
 }

@@ -29,6 +29,15 @@ const { SUBST_TEST_TMP_PREFIX, useRealSubstituteStore } = vi.hoisted(() => ({
   useRealSubstituteStore: { value: false },
 }));
 
+const { mockClassifySubstituteIntent, mockRecordSubstituteRoute } = vi.hoisted(() => ({
+  mockClassifySubstituteIntent: vi.fn(),
+  mockRecordSubstituteRoute: vi.fn(),
+}));
+vi.mock('../src/core/plugins/substitute-intent/gateway.js', () => ({
+  classifySubstituteIntent: mockClassifySubstituteIntent,
+}));
+vi.mock('../src/services/substitute-route-audit.js', () => ({ recordSubstituteRoute: mockRecordSubstituteRoute }));
+
 const mockExistsSync = vi.fn(() => true);
 const mockReadFileSync = vi.fn(() => '[]');
 const mockWriteFileSync = vi.fn();
@@ -1021,7 +1030,9 @@ function setupBotState(opts?: {
 	  summaryMemory?: boolean;
 	  summaryMemoryPath?: string;
 	  cardActionAckTimeoutMs?: number;
-	  substituteMode?: {
+	  substituteIntentPlugin?: string;
+  substituteTopicSessions?: boolean;
+  substituteMode?: {
 	    enabled: boolean;
 	    targets: Array<{ appId?: string; openId?: string; userId?: string; unionId?: string; name?: string }>;
 	    keywords?: string[];
@@ -1065,7 +1076,9 @@ function setupBotState(opts?: {
 	      summaryMemory: opts?.summaryMemory,
 	      summaryMemoryPath: opts?.summaryMemoryPath,
 	      cardActionAckTimeoutMs: opts?.cardActionAckTimeoutMs,
-	      substituteMode: opts?.substituteMode,
+	      substituteIntentPlugin: opts?.substituteIntentPlugin,
+      substituteTopicSessions: opts?.substituteTopicSessions,
+      substituteMode: opts?.substituteMode,
 	    },
     botOpenId: opts && 'botOpenId' in opts ? opts.botOpenId : MY_OPEN_ID,
     resolvedAllowedUsers: opts?.allowedUsers ?? [],
@@ -7574,6 +7587,174 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       }
     }
   }
+
+  it('isolates actionable mentions by question and preserves their native thread for follow-ups', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture',
+      substituteTopicSessions: true,
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockClassifySubstituteIntent.mockReset();
+    mockRecordSubstituteRoute.mockClear();
+    mockClassifySubstituteIntent.mockResolvedValueOnce('classifier_ignore').mockResolvedValueOnce('classifier_handle').mockResolvedValue('classifier_uncertain');
+    handlers.isSessionOwner.mockImplementation(anchor => anchor === 'om_question_a');
+    for (const [id, text, rootId] of [
+      ['om_thanks', '收到，谢谢', undefined],
+      ['om_question_b', '请查报警', undefined],
+      ['om_question_c', '这个怎么回事？', undefined],
+      ['om_followup', '再查华东', 'om_question_a'],
+    ] as const) {
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_substitute_topics', messageId: id, rootId,
+        content: JSON.stringify({ text: '@_sub ' + text }),
+        mentions: [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    }
+    expect(mockClassifySubstituteIntent.mock.calls.map(([, pluginId, text]) => [pluginId, text])).toEqual([
+      ['intent-fixture', '收到，谢谢'], ['intent-fixture', '请查报警'], ['intent-fixture', '这个怎么回事？'],
+    ]);
+    expect(mockRecordSubstituteRoute.mock.calls.map(([, , row]) => [row.messageId, row.reason, row.ignored])).toEqual([
+      ['om_thanks', 'classifier_ignore', true], ['om_question_b', 'classifier_handle', false],
+      ['om_question_c', 'classifier_uncertain', false], ['om_followup', 'quoted_message', false],
+    ]);
+    expect(handlers.handleNewTopic.mock.calls.map(([, ctx]) => [ctx.scope, ctx.anchor, ctx.replyRootId]))
+      .toEqual([['thread', 'om_question_b', undefined], ['thread', 'om_question_c', undefined]]);
+    expect(handlers.handleThreadReply).toHaveBeenCalledTimes(1);
+    expect(handlers.handleThreadReply.mock.calls[0]?.[1]).toMatchObject({
+      scope: 'thread', anchor: 'om_question_a', substituteTrigger: expect.anything(),
+    });
+  });
+
+  it('keeps a direct bot mention on its configured route with substitute isolation enabled', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture', substituteTopicSessions: true,
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockClassifySubstituteIntent.mockReset();
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_explicit_route', messageId: 'om_explicit_route',
+      content: JSON.stringify({ text: '@_bot @_sub 请查报警' }),
+      mentions: [
+        { key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } },
+        { key: '@_sub', name: 'Oncall', id: { open_id: 'ou_sub' } },
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(mockClassifySubstituteIntent).not.toHaveBeenCalled();
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]).toMatchObject({ scope: 'chat', anchor: 'oc_explicit_route' });
+    expect(calls[0]?.[1].substituteTrigger).toBeUndefined();
+  });
+
+  it('honors a per-chat disable that arrives during classification', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture', substituteTopicSessions: true,
+    });
+    mockGetChatMode.mockResolvedValue('group');
+    mockRecordSubstituteRoute.mockClear();
+    mockClassifySubstituteIntent.mockReset();
+    mockClassifySubstituteIntent.mockImplementationOnce(async () => {
+      mockIsSubstituteEnabledForChat.mockReturnValue(false);
+      return 'classifier_handle';
+    });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_disable_in_flight', messageId: 'om_disable_in_flight',
+      content: JSON.stringify({ text: '@_sub 请查报警' }),
+      mentions: [{ key: '@_sub', name: 'Oncall', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(mockClassifySubstituteIntent).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockRecordSubstituteRoute).toHaveBeenCalledWith(expect.any(String), MY_APP_ID, {
+      messageId: 'om_disable_in_flight', chatId: 'oc_disable_in_flight', reason: 'chat_disabled', ignored: true,
+    });
+  });
+
+  it.each(['before', 'during'] as const)('honors talk revocation %s classification', async phase => {
+    const bot = setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture', substituteTopicSessions: true,
+    });
+    const revokeTalk = () => {
+      bot.resolvedAllowedUsers = ['ou_other'];
+      bot.resolvedBlockedUsers = [USER_OPEN_ID];
+    };
+    mockGetChatMode.mockImplementation(async () => {
+      if (phase === 'before') revokeTalk();
+      return 'group';
+    });
+    mockClassifySubstituteIntent.mockReset();
+    mockClassifySubstituteIntent.mockImplementationOnce(async () => {
+      revokeTalk();
+      return 'classifier_handle';
+    });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_revoked_talk', messageId: 'om_revoked_talk',
+      content: JSON.stringify({ text: '@_sub 请查报警' }),
+      mentions: [{ key: '@_sub', name: 'Oncall', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(mockClassifySubstituteIntent).toHaveBeenCalledTimes(phase === 'before' ? 0 : 1);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['clear no-op', 'classifier_ignore', '收到，谢谢', false, true, false, true, false],
+    ['uncertain or actionable', 'classifier_uncertain', '这个怎么回事', false, true, false, true, true],
+    ['provider unavailable', 'classifier_unavailable', '这个怎么回事', false, true, false, true, true],
+    ['explicit bot mention', 'classifier_ignore', '这个怎么回事', true, true, false, false, true],
+    ['quoted follow-up', 'classifier_ignore', '这个怎么回事', false, false, false, false, true],
+    ['confirmation in existing shared session', 'classifier_ignore', '可以', false, true, true, false, true],
+    ['acknowledgement with thanks in existing shared session', 'classifier_ignore', '收到，谢谢', false, true, true, true, false],
+    ['standalone thanks in existing shared session', 'classifier_ignore', '谢谢！', false, true, true, true, false],
+  ] as const)('substitute intent: %s preserves the selected routing policy',
+    async (_label, decision, body, direct, topLevel, owned, shouldClassify, shouldDispatch) => {
+      mockClassifySubstituteIntent.mockReset();
+      mockClassifySubstituteIntent.mockResolvedValue(decision);
+      setupBotState({
+        allowedUsers: [USER_OPEN_ID],
+        substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+        substituteIntentPlugin: 'intent-fixture',
+      });
+      mockGetChatMode.mockResolvedValue('group');
+      handlers.isSessionOwner.mockReturnValue(owned);
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: (direct ? '@_bot @_sub ' : '@_sub ') + body }),
+        rootId: topLevel ? undefined : 'older-thread',
+        mentions: [
+          { key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } },
+          ...(direct ? [{ key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } }] : []),
+        ],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(mockClassifySubstituteIntent).toHaveBeenCalledTimes(shouldClassify ? 1 : 0);
+      const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+      if (!shouldDispatch) {
+        expect(calls).toHaveLength(0);
+        return;
+      }
+      expect(calls).toHaveLength(1);
+      if (!direct) {
+        expect(calls[0]?.[1]).toMatchObject({ scope: 'chat', anchor: event.message.chat_id });
+      }
+    });
 
   it('substituteMode: direct @bot still answers when @target misses keywords', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {

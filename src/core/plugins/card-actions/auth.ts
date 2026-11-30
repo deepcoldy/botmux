@@ -18,6 +18,7 @@ import {
   pluginCardActionTokenPath,
   pluginHome,
   pluginPrivateDir,
+  pluginSubstituteIntentTokenPath,
   pluginWebhookTokenPath,
 } from '../paths.js';
 
@@ -124,3 +125,9 @@ export const readPluginWebhookToken = (pluginId: string): string =>
 
 export const getOrCreatePluginWebhookToken = (pluginId: string): string =>
   getOrCreatePrivatePluginToken(pluginId, pluginWebhookTokenPath, 'plugin_webhook_token');
+
+export const readPluginSubstituteIntentToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');
+
+export const getOrCreatePluginSubstituteIntentToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');
