@@ -636,7 +636,7 @@ export async function markTraexRuntimeRunning(
     const occupant = read.registry.occupants.find(row => row.occupantId === occupantId);
     if (!occupant) return false;
     const proven = !!detail.comboKey && detail.validateContent?.() === true;
-    if (detail.validateContent && !proven) return false;
+    const invalidProof = !!detail.validateContent && !proven;
     const now = detail.now ?? Date.now();
     const current = withoutStaleCliBirth(occupant, detail);
     // A PID can exec again without changing its birth tuple. Acquisition may
@@ -657,7 +657,11 @@ export async function markTraexRuntimeRunning(
       heartbeatAt: now,
       leaseUntil: now + TRAEX_RUNTIME_LEASE_MS,
     };
-    if (contentConflict) {
+    // Invalid proof must still attach the observed PID/birth atomically. A
+    // late-PID reservation left untouched here would be impossible to release
+    // after CLI death while its worker remains alive. Revoke only this handle's
+    // content authority; the !proven guard below keeps every alias unchanged.
+    if (contentConflict || invalidProof) {
       updated.comboKey = '';
       delete updated.installSignature;
     }
@@ -680,7 +684,7 @@ export async function markTraexRuntimeRunning(
       };
     });
     writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants });
-    return !contentConflict;
+    return !contentConflict && !invalidProof;
   });
   return locked.acquired && locked.value;
 }
