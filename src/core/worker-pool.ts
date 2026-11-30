@@ -8055,7 +8055,8 @@ function settleStaleBusyCardStatus(
       && ds.lastTurnTerminalDispatchAttempt === terminalAttempt
       && receipt.revision === (ds.streamCardStatusRevision ?? 0)
       && !hasUnsettledAcceptedInput(ds) && !ds.usageLimit
-      && (ds.backgroundTaskCount ?? 0) === 0;
+      && (ds.backgroundTaskCount ?? 0) === 0
+      && !sessionHasLiveWorkAfterTerminal(ds);
     const accepted = scheduleCardPatch(ds, cardJson, turnId, {
       visibleStatus: 'idle',
       owns: ownsPatch,
@@ -8074,9 +8075,10 @@ function settleStaleBusyCardStatus(
         if (receipt.repaintRequested
           && sessionHasLiveWorkAfterTerminal(ds)
           && isRealStreamingCardId(ds.streamCardId)) {
-          scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId);
+          scheduleCardPatch(ds, buildStreamingCardJson(ds, 'working'), turnId, { visibleStatus: 'working' });
         }
         receipt.repaintRequested = false;
+        if (delivered) cancelPostTerminalStatusSettle(ds);
       },
     });
     if (!accepted) { receipt.pending = false; return false; }
@@ -28995,19 +28997,10 @@ function setupWorkerHandlers(
             && !sessionHasLiveWorkAfterTerminal(ds)
             && visibleTurnSettled;
           if (silentHostIdleCanSettleVisibleCard) {
-            const cardJson = buildStreamingCardJson(ds, 'idle');
-            // Only cancel the 2s post-terminal settle timer and advance card
-            // revision once the PATCH actually delivers: on a transient 503 the
-            // card stays tracked as busy and both 2s/120s self-heals retry it.
-            scheduleCardPatch(ds, cardJson, visibleTurnId, {
-              visibleStatus: 'idle',
-              onSettled: delivered => {
-                if (!delivered) return;
-                postTerminalCardSettles.delete(ds);
-                bumpStreamCardStatusRevision(ds);
-                cancelPostTerminalStatusSettle(ds);
-              },
-            });
+            // Use the common post-terminal receipt: direct-submit can arrive
+            // while this PATCH is queued/in-flight and must either veto the idle
+            // write or obtain an explicit working repaint after delivery.
+            settleStaleBusyCardStatus(ds, visibleTurnId, 'prompt-ready-missing', true, ownsLifecycleMutation);
           }
           break;
         }

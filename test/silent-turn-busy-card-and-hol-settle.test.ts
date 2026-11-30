@@ -331,6 +331,93 @@ describe('Scenario A: silent scheduled host absorbing visible turn settles card 
     killWorker(ds);
   });
 
+  async function verifySilentHostIdleDirectSubmit(order: 'before-write' | 'after-write'): Promise<void> {
+    const ds = setupDs({ lastScreenStatus: 'idle' });
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    (ds.worker as any).emit('message', {
+      type: 'turn_input_committed', turnId: SILENT_HOST, dispatchAttempt: 1,
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'silent running', status: 'working', turnId: SILENT_HOST, dispatchAttempt: 1,
+    });
+    await flushMicrotasks();
+
+    noteNonSilentTurnActivity(ds);
+    ds.currentTurnId = VISIBLE_TURN;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = VISIBLE_TURN;
+    ds.streamCardTurnGeneration = 2;
+    await postTurnStartingCard(ds, sessionReplyMock as any, VISIBLE_TURN);
+    await flushMicrotasks();
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: VISIBLE_TURN });
+    (ds.worker as any).emit('message', {
+      type: 'native_input_consumed', turnId: VISIBLE_TURN,
+      proofKind: 'claude_transcript_user_record',
+      absorbedIntoTurnId: SILENT_HOST, absorbedIntoDispatchAttempt: 1,
+    });
+
+    let realCardStatus = 'working';
+    const delivered: string[] = [];
+    let idleWrites = 0;
+    let releaseIdle: (() => void) | undefined;
+    vi.mocked(updateMessage).mockClear();
+    vi.mocked(updateMessage).mockImplementation(async (_app, _id, json, opts) => {
+      const status = JSON.parse(String(json)).status as string;
+      const complete = (): void => {
+        realCardStatus = status;
+        delivered.push(status);
+      };
+      if (status === 'idle' && idleWrites++ === 0) {
+        if (order === 'after-write') opts?.beforeWrite?.();
+        return new Promise<void>((resolve, reject) => {
+          releaseIdle = () => {
+            try {
+              if (order === 'before-write') opts?.beforeWrite?.();
+              complete();
+              resolve();
+            } catch (error) { reject(error); }
+          };
+        });
+      }
+      opts?.beforeWrite?.();
+      complete();
+    });
+
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, dispatchAttempt: 1, status: 'completed',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: VISIBLE_TURN, status: 'completed',
+      absorbedIntoTurnId: SILENT_HOST, absorbedIntoDispatchAttempt: 1,
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'prompt ready', status: 'idle', turnId: SILENT_HOST, dispatchAttempt: 1,
+    });
+    await flushMicrotasks();
+    expect(releaseIdle).toBeDefined();
+
+    (ds.worker as any).emit('message', { type: 'direct_submit_started' });
+    await flushMicrotasks();
+    releaseIdle!();
+    await flushMicrotasks();
+
+    if (order === 'before-write') expect(delivered).not.toContain('idle');
+    else expect(delivered).toEqual(['idle', 'working']);
+    expect(realCardStatus).toBe('working');
+    await vi.advanceTimersByTimeAsync(2_500);
+    await flushMicrotasks();
+    expect(realCardStatus).toBe('working');
+    killWorker(ds);
+  }
+
+  it('rejects the silent-host idle write when direct submit starts before beforeWrite', async () => {
+    await verifySilentHostIdleDirectSubmit('before-write');
+  });
+
+  it('repaints working when direct submit starts after the silent-host idle beforeWrite', async () => {
+    await verifySilentHostIdleDirectSubmit('after-write');
+  });
+
   it('does not create a card or spuriously PATCH an already-idle card (tracked OR restored/untracked) when a silent turn finishes alone', async () => {
     for (const initialStatus of ['idle', undefined] as const) {
       vi.mocked(updateMessage).mockClear();
