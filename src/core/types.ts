@@ -106,6 +106,13 @@ export interface DaemonSession {
   /** Re-delivered Remote Runner finals whose `final_ack` has not yet been
    * reported back by the worker. Managed only by `remote-final-redelivery-ack.ts`. */
   remoteFinalRedeliveryAcks?: Map<string, { settled: Promise<void>; settle: () => void }>;
+  /** Exact persistAckRequestId → daemon delivery outcome. Independent of the
+   * provider ack Map so a same-turn replacement cannot misattribute persistence. */
+  remoteFinalRedeliveryPersistence?: Map<string, {
+    turnId: string;
+    settled: Promise<boolean>;
+    settle: (ok: boolean) => void;
+  }>;
   /** True after the current worker generation has completed init. Kept
    * separate from workerPort because backends without a Web Terminal still
    * emit screen/idle/screenshot updates and support native local attach. */

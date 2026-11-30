@@ -14,7 +14,11 @@ export const ORPHAN_PROOF_FINAL_ACK_WAIT_MS = 5_000;
  * retires the worker right after handing a re-delivered final off (such as an
  * orphan-reconcile proof owner) waits here first; otherwise the provider keeps
  * its copy and re-delivers it on every later attach. */
-export function beginRemoteFinalRedeliveryAck(ds: DaemonSession, turnId: string): () => void {
+export function beginRemoteFinalRedeliveryAck(
+  ds: DaemonSession,
+  turnId: string,
+  persistRequestId?: string,
+): () => void {
   let resolve!: () => void;
   const settled = new Promise<void>(done => { resolve = done; });
   const pending = ds.remoteFinalRedeliveryAcks ??= new Map();
@@ -38,6 +42,34 @@ export function beginRemoteFinalRedeliveryAck(ds: DaemonSession, turnId: string)
   // The superseded waiter itself is released right away.
   pending.set(turnId, entry);
   previous?.settle();
+  if (persistRequestId) {
+    const pendingPersistence = ds.remoteFinalRedeliveryPersistence ??= new Map();
+    // requestId is unique per final_output IPC. A new hand-off of the same turn
+    // supersedes older request outcomes only AFTER the new entry is installed;
+    // otherwise supersede cleanup could detach the Map with the new entry.
+    let resolvePersisted!: (ok: boolean) => void;
+    const persisted = new Promise<boolean>(done => { resolvePersisted = done; });
+    const persistenceEntry = {
+      turnId,
+      settled: persisted,
+      settle: (ok: boolean) => {
+        // A false outcome is retained as current-turn evidence: a caller that
+        // starts waiting only after the failure must not mistake an empty Map
+        // for success. A newer request for the same turn explicitly supersedes it.
+        if (ok && pendingPersistence.get(persistRequestId) === persistenceEntry) {
+          pendingPersistence.delete(persistRequestId);
+        }
+        if (ok && pendingPersistence.size === 0 && ds.remoteFinalRedeliveryPersistence === pendingPersistence) {
+          delete ds.remoteFinalRedeliveryPersistence;
+        }
+        resolvePersisted(ok);
+      },
+    };
+    pendingPersistence.set(persistRequestId, persistenceEntry);
+    for (const existing of [...pendingPersistence.values()]) {
+      if (existing !== persistenceEntry && existing.turnId === turnId) existing.settle(true);
+    }
+  }
   return entry.settle;
 }
 
@@ -60,5 +92,33 @@ export async function waitForRemoteFinalRedeliveryAcks(
     const pending = [...(ds.remoteFinalRedeliveryAcks?.values() ?? [])].map(entry => entry.settled);
     if (pending.length === 0) return true;
     if (!await waitAllWithin(pending, deadlineMs, now)) return false;
+  }
+}
+
+/** Record the daemon's exact final_output delivery result before any provider
+ * acknowledgement or worker-retirement decision. */
+export function noteRemoteFinalRedeliveryPersisted(
+  ds: DaemonSession,
+  persistRequestId: string,
+  ok: boolean,
+): void {
+  ds.remoteFinalRedeliveryPersistence?.get(persistRequestId)?.settle(ok);
+}
+
+/** Missing-remote terminalization must not kill the only worker holding a final
+ * before the daemon has durably handed it off. Unlike an ack wait, this accepts
+ * "persisted, provider ack still pending" because no later reattach is needed. */
+export async function waitForRemoteFinalRedeliveryPersistence(
+  ds: DaemonSession,
+  deadlineMs: number,
+  now: () => number = Date.now,
+): Promise<boolean> {
+  await Promise.resolve();
+  for (;;) {
+    const pending = [...(ds.remoteFinalRedeliveryPersistence?.values() ?? [])]
+      .map(entry => entry.settled);
+    if (pending.length === 0) return true;
+    if (!await waitAllWithin(pending, deadlineMs, now)) return false;
+    if ((await Promise.all(pending)).some(ok => !ok)) return false;
   }
 }

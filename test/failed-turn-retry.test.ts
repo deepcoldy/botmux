@@ -9,6 +9,7 @@ import {
   retryCooldownRemaining,
   markRetryAttempt,
   refundRetryAttempt,
+  clearRecoveredRemoteTurnMarker,
 } from '../src/services/failed-turn-retry.js';
 import type { FailedTurnRecord } from '../src/types.js';
 
@@ -66,6 +67,24 @@ describe('buildFailedTurnRecord', () => {
       { cliInput: 'input' },
     );
     expect(record?.errorCode).toBeUndefined();
+  });
+});
+
+describe('recovered remote-turn marker cleanup', () => {
+  it('clears only current orphan evidence while preserving the retry record', () => {
+    const session = {
+      lastFailedTurn: {
+        turnId: 'om_recovered', userPrompt: 'p', cliInput: 'i', failedAt: '2026-10-05T00:00:00.000Z',
+        status: 'ambiguous' as const, retryCount: 1, recoveredRemoteTurn: true as const,
+      },
+    };
+    expect(clearRecoveredRemoteTurnMarker(session, 'om_other')).toBe(false);
+    expect(session.lastFailedTurn.recoveredRemoteTurn).toBe(true);
+    expect(clearRecoveredRemoteTurnMarker(session, 'om_recovered')).toBe(true);
+    expect(session.lastFailedTurn).toEqual({
+      turnId: 'om_recovered', userPrompt: 'p', cliInput: 'i', failedAt: '2026-10-05T00:00:00.000Z',
+      status: 'ambiguous', retryCount: 1,
+    });
   });
 });
 

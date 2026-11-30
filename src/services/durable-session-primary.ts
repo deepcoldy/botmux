@@ -526,15 +526,31 @@ export async function commitDurableLarkRemoteSnapshot(input: {
       else delete session.remoteRunnerUsage;
       if (local.openTodos) session.openTodos = local.openTodos;
       else delete session.openTodos;
-      if (local.lastFailedTurn?.recoveredRemoteTurn) {
-        session.lastFailedTurn = local.lastFailedTurn;
+      const canonicalFailed = parsed.session.lastFailedTurn;
+      const localFailed = local.lastFailedTurn;
+      if (localFailed?.recoveredRemoteTurn) {
+        session.lastFailedTurn = localFailed;
+      } else if (canonicalFailed?.recoveredRemoteTurn) {
+        // Propagate resolution of the exact recovered failure too, not only its
+        // original assertion. A missing local record or a newer/same record from
+        // the authoritative owner clears the stale stranded marker; an older,
+        // unrelated local record cannot overwrite newer canonical evidence.
+        const sameRecord = !!localFailed
+          && localFailed.turnId === canonicalFailed.turnId
+          && localFailed.failedAt === canonicalFailed.failedAt;
+        const localIsNewer = !!localFailed
+          && Date.parse(localFailed.failedAt) >= Date.parse(canonicalFailed.failedAt);
+        if (!localFailed || sameRecord || localIsNewer) {
+          if (localFailed) session.lastFailedTurn = localFailed;
+          else delete session.lastFailedTurn;
+        }
       }
-      if (local.activeTurnOwners && local.activeTurnOwners.length > 0) {
-        const localIds = new Set(local.activeTurnOwners.map(entry => entry.turnId));
-        session.activeTurnOwners = [
-          ...(parsed.session.activeTurnOwners ?? []).filter(entry => !localIds.has(entry.turnId)),
-          ...local.activeTurnOwners,
-        ].slice(-16);
+      if (local.activeTurnOwners !== undefined) {
+        // The detached owner has the authoritative bounded list once it has
+        // observed the ledger. Replacement, rather than union, removes terminal
+        // turns; undefined preserves data from a mixed-version previous owner.
+        if (local.activeTurnOwners.length > 0) session.activeTurnOwners = local.activeTurnOwners;
+        else delete session.activeTurnOwners;
       }
       const projection: DurablePrimarySessionProjection = {
         version: DURABLE_PRIMARY_SESSION_VERSION,

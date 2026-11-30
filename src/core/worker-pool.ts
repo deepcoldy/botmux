@@ -355,6 +355,7 @@ import {
 import {
   beginRemoteFinalRedeliveryAck,
   settleRemoteFinalRedeliveryAck,
+  noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
@@ -1329,6 +1330,8 @@ type WorkerStartupState = {
   ready: boolean;
   failureNotified: boolean;
   onPreReadyExit?: () => void;
+  /** Exact process-level worker ready boundary for a caller-owned startup. */
+  onWorkerReady?: () => void;
   /** Explicit Remote Runner rebuilds cross two readiness boundaries: the Node
    * worker can initialize before the provider returns its rebuild `ready`
    * state. Keep this callback armed across worker `ready` and backend-state
@@ -21711,6 +21714,8 @@ export type ForkWorkerOptions = {
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
+  /** Called once after this exact fork reaches its process-level ready IPC. */
+  onWorkerReady?: () => void;
   /** Called once when an admitted Remote Runner worker survives startup but
    * its backend exits before publishing the rebuilt backend state. */
   onRemoteBackendStartupExit?: () => boolean | Promise<boolean>;
@@ -23710,6 +23715,7 @@ function forkWorkerPrepared(
     ownerOnlyActivationToken: opts.memoryNoticeAudience === 'owner-only'
       ? ds.session.queuedActivationToken : undefined,
     onPreReadyExit: opts.onPreReadyExit,
+    onWorkerReady: opts.onWorkerReady,
     onRemoteBackendStartupExit: opts.onRemoteBackendStartupExit,
   };
 
@@ -27137,7 +27143,9 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        if (msg.durablePrimaryInbox) {
+        if (msg.durablePrimaryInbox || msg.recoveredTurn
+            || (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+            || ds.session.cliId === 'remote-runner') {
           try {
             cb.onTurnInputCommitted?.(ds, msg, { workerGeneration });
           } catch (err) {
@@ -27373,7 +27381,13 @@ function setupWorkerHandlers(
         }
         startupState.ready = true;
         startupState.onPreReadyExit = undefined;
+        const onWorkerReady = startupState.onWorkerReady;
+        startupState.onWorkerReady = undefined;
         ds.workerReady = true;
+        try { onWorkerReady?.(); }
+        catch (error) {
+          logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
         resumeCotMessage(ds);
         // A generation reached ready: the transient-startup failing streak is
         // over. Clear the budget and any still-pending retry timer (an inbound
@@ -34423,7 +34437,7 @@ function setupWorkerHandlers(
           },
         },
       });
-      if (preReadyExit) {
+      if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;
         try { onPreReadyExit?.(); }
@@ -34658,12 +34672,16 @@ function finalOutputPersistAck(
   const requestId = msg.persistAckRequestId;
   if (!requestId) return () => {};
   const settleRedeliveryAck = msg.pendingFinalRedelivery
-    ? beginRemoteFinalRedeliveryAck(ds, msg.turnId)
+    ? beginRemoteFinalRedeliveryAck(ds, msg.turnId, requestId)
     : undefined;
   let answered = false;
   return ok => {
     if (answered) return;
     answered = true;
+    // Persistence is a separate fact from provider final_ack. Record it before
+    // worker liveness/IPC checks so terminalization can safely distinguish a
+    // slow acknowledgement from an answer that never reached durable delivery.
+    noteRemoteFinalRedeliveryPersisted(ds, requestId, ok);
     if (worker.killed || worker.connected === false || typeof worker.exitCode === 'number') {
       settleRedeliveryAck?.();
       return;

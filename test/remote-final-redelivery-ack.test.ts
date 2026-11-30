@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   beginRemoteFinalRedeliveryAck,
   settleRemoteFinalRedeliveryAck,
+  noteRemoteFinalRedeliveryPersisted,
+  waitForRemoteFinalRedeliveryPersistence,
   waitForRemoteFinalRedeliveryAcks,
 } from '../src/core/remote-final-redelivery-ack.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -54,5 +56,41 @@ describe('remote final redelivery ack tracker', () => {
     expect(await waiting).toBe(true);
     expect(settled).toBe(true);
     expect(ds.remoteFinalRedeliveryAcks).toBeUndefined();
+  });
+
+  it('tracks persistence per exact request across same-turn replacement', async () => {
+    const ds = {} as DaemonSession;
+    beginRemoteFinalRedeliveryAck(ds, 'turn-1', 'request-1');
+    beginRemoteFinalRedeliveryAck(ds, 'turn-1', 'request-2');
+    noteRemoteFinalRedeliveryPersisted(ds, 'request-1', true);
+    let settled = false;
+    const waiting = waitForRemoteFinalRedeliveryPersistence(ds, Date.now() + 1_000).then(ok => {
+      settled = true;
+      return ok;
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(settled).toBe(false);
+    noteRemoteFinalRedeliveryPersisted(ds, 'request-2', true);
+    expect(await waiting).toBe(true);
+    expect(ds.remoteFinalRedeliveryPersistence).toBeUndefined();
+    settleRemoteFinalRedeliveryAck(ds, 'turn-1');
+  });
+
+  it('times out unresolved persistence and recovers on exact later success', async () => {
+    const ds = {} as DaemonSession;
+    beginRemoteFinalRedeliveryAck(ds, 'turn-slow', 'request-slow');
+    expect(await waitForRemoteFinalRedeliveryPersistence(ds, Date.now() + 25)).toBe(false);
+    expect(ds.remoteFinalRedeliveryPersistence?.size).toBe(1);
+    noteRemoteFinalRedeliveryPersisted(ds, 'request-slow', true);
+    expect(await waitForRemoteFinalRedeliveryPersistence(ds, Date.now() + 1_000)).toBe(true);
+    expect(ds.remoteFinalRedeliveryPersistence).toBeUndefined();
+  });
+
+  it('fails terminalization persistence wait on an explicit delivery failure', async () => {
+    const ds = {} as DaemonSession;
+    beginRemoteFinalRedeliveryAck(ds, 'turn-1', 'request-failed');
+    noteRemoteFinalRedeliveryPersisted(ds, 'request-failed', false);
+    expect(await waitForRemoteFinalRedeliveryPersistence(ds, Date.now() + 1_000)).toBe(false);
+    expect(ds.remoteFinalRedeliveryPersistence?.size).toBe(1);
   });
 });

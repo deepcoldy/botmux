@@ -166,6 +166,10 @@ export class RemoteRunnerBackend implements SessionBackend {
   /** interruptActiveTurn callers waiting for the active turn to be accepted or
    * to end; woken on either edge and re-check state themselves. */
   private readonly activeTurnEdgeWaiters = new Set<() => void>();
+  /** Stop calls and their actual terminal_input wire requests. A new final-
+   * owning turn must not cross either fence: the provider's Ctrl-C command has
+   * no target turn, so a late receipt/application otherwise lands on a successor. */
+  private readonly pendingTurnStopFences = new Set<Promise<void>>();
   private readonly enforceFinalBindingCommit: boolean;
   private ready = false;
   private killed = false;
@@ -383,46 +387,82 @@ export class RemoteRunnerBackend implements SessionBackend {
       return { outcome: 'no_active_turn' };
     }
     if (!this.providerCapabilities.has('terminal_input')) return { outcome: 'unknown', turnId };
-    while (this.activeTurnId === turnId && !this.activeTurnAccepted) {
-      if (Date.now() >= deadlineMs) return { outcome: 'not_ready', turnId };
-      await this.waitForActiveTurnEdge(deadlineMs);
-    }
-    for (;;) {
-      if (this.activeTurnId !== turnId) return { outcome: 'no_active_turn', turnId };
-      const generation = this.state?.generation;
-      if (!this.ready || !this.child || this.killed || generation === undefined) {
-        return { outcome: 'unknown', turnId };
+    let releaseFence!: () => void;
+    const fence = new Promise<void>(resolve => { releaseFence = resolve; });
+    this.pendingTurnStopFences.add(fence);
+    try {
+      while (this.activeTurnId === turnId && !this.activeTurnAccepted) {
+        if (Date.now() >= deadlineMs) return { outcome: 'not_ready', turnId };
+        await this.waitForActiveTurnEdge(deadlineMs);
       }
-      const requestId = this.requestId('terminal-input');
-      // Keep the normal operation timeout so a late receipt is still consumed
-      // as its answer rather than as a protocol violation; only this caller
-      // stops waiting at its deadline.
-      const receipt = this.request(
-        remoteRunnerCommand('terminal_input', { requestId, generation, data: '\x03' }),
-        event => event.type === 'status',
-        this.operationTimeoutMs,
-      );
-      try {
-        await this.withTimeout(
-          receipt,
-          Math.max(1, deadlineMs - Date.now()),
-          'remote runner terminal_input receipt missed the stop deadline',
-        );
-        return { outcome: 'sent', turnId };
-      } catch (error) {
-        const failure = error instanceof RemoteRunnerRequestError ? error.event : null;
-        if (failure?.code === 'terminal_input_no_active_turn') return { outcome: 'no_active_turn', turnId };
-        // `not_applied` is what providers without the not_ready split answer
-        // while the turn is still starting; both prove Ctrl-C was not sent.
-        const notYet = failure !== null && failure.status !== 'ambiguous' && failure.retryable
-          && (failure.code === 'terminal_input_not_ready' || failure.code === 'terminal_input_not_applied');
-        if (!notYet) {
-          logger.warn(`[remote-runner] stop of turn ${turnId.substring(0, 12)} is unconfirmed: ${error instanceof Error ? error.message : String(error)}`);
+      for (;;) {
+        if (this.activeTurnId !== turnId) return { outcome: 'no_active_turn', turnId };
+        const generation = this.state?.generation;
+        if (!this.ready || !this.child || this.killed || generation === undefined) {
           return { outcome: 'unknown', turnId };
         }
-        if (deadlineMs - Date.now() <= ACTIVE_TURN_INTERRUPT_RETRY_MS) return { outcome: 'not_ready', turnId };
-        await this.waitForActiveTurnEdge(Date.now() + ACTIVE_TURN_INTERRUPT_RETRY_MS);
+        const requestId = this.requestId('terminal-input');
+        // Keep the normal operation timeout so a late receipt is still consumed
+        // as its answer rather than as a protocol violation; only this caller
+        // stops waiting at its deadline.
+        const receipt = this.request(
+          remoteRunnerCommand('terminal_input', { requestId, generation, data: '\x03' }),
+          event => event.type === 'status',
+          this.operationTimeoutMs,
+        );
+        this.trackTurnStopWire(receipt);
+        try {
+          await this.withTimeout(
+            receipt,
+            Math.max(1, deadlineMs - Date.now()),
+            'remote runner terminal_input receipt missed the stop deadline',
+          );
+          return { outcome: 'sent', turnId };
+        } catch (error) {
+          const failure = error instanceof RemoteRunnerRequestError ? error.event : null;
+          if (failure?.code === 'terminal_input_no_active_turn') return { outcome: 'no_active_turn', turnId };
+          // `not_applied` is what providers without the not_ready split answer
+          // while the turn is still starting; both prove Ctrl-C was not sent.
+          const notYet = failure !== null && failure.status !== 'ambiguous' && failure.retryable
+            && (failure.code === 'terminal_input_not_ready' || failure.code === 'terminal_input_not_applied');
+          if (!notYet) {
+            logger.warn(`[remote-runner] stop of turn ${turnId.substring(0, 12)} is unconfirmed: ${error instanceof Error ? error.message : String(error)}`);
+            return { outcome: 'unknown', turnId };
+          }
+          if (deadlineMs - Date.now() <= ACTIVE_TURN_INTERRUPT_RETRY_MS) return { outcome: 'not_ready', turnId };
+          await this.waitForActiveTurnEdge(Date.now() + ACTIVE_TURN_INTERRUPT_RETRY_MS);
+        }
       }
+    } finally {
+      this.pendingTurnStopFences.delete(fence);
+      releaseFence();
+    }
+  }
+
+  /** Track the provider request itself, not only the caller's shorter stop
+   * deadline. withTimeout may return `unknown` while the request remains able
+   * to reach the provider; its wire fence stays until response/request timeout. */
+  private trackTurnStopWire(receipt: Promise<RemoteRunnerEvent>): void {
+    const fence = receipt.then(() => undefined, (error: unknown) => {
+      // A local operation timeout only stops listening; it cannot prove the
+      // already-written Ctrl-C was never applied. Retire this provider generation
+      // before any successor can be admitted. The same holds for an explicitly
+      // ambiguous provider answer. Definitive non-ambiguous failures are safe.
+      if (!(error instanceof RemoteRunnerRequestError) || error.event.status === 'ambiguous') {
+        this.failProtocol(
+          `remote runner stop wire did not reach a definitive outcome: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    });
+    this.pendingTurnStopFences.add(fence);
+    void fence.then(() => {
+      this.pendingTurnStopFences.delete(fence);
+    });
+  }
+
+  private async waitForTurnStopFences(): Promise<void> {
+    while (this.pendingTurnStopFences.size > 0) {
+      await Promise.all([...this.pendingTurnStopFences]);
     }
   }
 
@@ -458,6 +498,11 @@ export class RemoteRunnerBackend implements SessionBackend {
         failureReason: error instanceof Error ? error.message : String(error),
       };
     }
+    // A terminal_input Ctrl-C carries no target turn. Do not let a new final-
+    // owning turn enter the provider while any stop call — or its late wire
+    // request after a caller-side timeout — can still apply to the wrong turn.
+    // Steers are different: they explicitly target the already-active turn.
+    if (!input.activeTurnSteer) await this.waitForTurnStopFences();
     if (!this.child || this.killed || this.closing || this.shutdownDetaching || !this.ready) {
       return {
         submitted: false,

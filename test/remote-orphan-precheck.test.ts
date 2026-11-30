@@ -41,6 +41,36 @@ describe('remote orphan precheck', () => {
     });
   });
 
+  it.each([undefined, { mode: 'strict' } as const])('freezes the exact session owner after env merging (policy=%o)', envPolicy => {
+    const base = {
+      PATH: process.env.PATH,
+      BOTMUX_OWNER_OPEN_ID: 'ou_stale',
+      __OWNER_OPEN_ID: 'ou_stale',
+    };
+    const botEnv = { BOTMUX_OWNER_OPEN_ID: 'ou_bot_config', __OWNER_OPEN_ID: 'ou_bot_config' };
+    const owned = remoteOrphanPrecheckEnv({
+      base,
+      session: {
+        sessionId: 'sess-owner', chatId: 'oc_chat', rootMessageId: 'om_root', larkAppId: 'cli_app', ownerOpenId: 'ou_actual',
+      } as Session,
+      botEnv,
+      envPolicy,
+    });
+    expect(owned.BOTMUX_OWNER_OPEN_ID).toBe('ou_actual');
+    expect(owned.__OWNER_OPEN_ID).toBe('ou_actual');
+
+    const ownerless = remoteOrphanPrecheckEnv({
+      base,
+      session: {
+        sessionId: 'sess-ownerless', chatId: 'oc_chat', rootMessageId: 'om_rootless', larkAppId: 'cli_app',
+      } as Session,
+      botEnv,
+      envPolicy,
+    });
+    expect(ownerless.BOTMUX_OWNER_OPEN_ID).toBeUndefined();
+    expect(ownerless.__OWNER_OPEN_ID).toBeUndefined();
+  });
+
   it('builds session routing env and runs provider --orphan-precheck with fail-open fallbacks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-orphan-precheck-'));
     dirs.push(dir);

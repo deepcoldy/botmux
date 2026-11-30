@@ -1,6 +1,69 @@
 import type { Session } from '../types.js';
+import type { DaemonSession } from '../core/types.js';
 
 export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'ready';
+
+/** Persist only host-authenticated authority for a provider-committed turn.
+ * The recovered-turn gate additionally requires the exact current commit proof,
+ * so this record alone never authorizes execution. */
+export function rememberRemoteActiveTurnOwner(
+  ds: DaemonSession,
+  turnId: string,
+  recordedAtMs: number = Date.now(),
+): boolean {
+  const active = ds.activeInteractiveTurn;
+  if (!active || active.turnId !== turnId || active.caller.requestLarkAppId !== ds.larkAppId) return false;
+  const entry = {
+    turnId: active.turnId,
+    caller: structuredClone(active.caller),
+    ...(active.controller ? { controller: structuredClone(active.controller) } : {}),
+    ...(active.userPrompt ? { userPrompt: active.userPrompt } : {}),
+    recordedAtMs,
+  };
+  ds.session.activeTurnOwners = [
+    ...(ds.session.activeTurnOwners ?? []).filter(owner => owner.turnId !== active.turnId),
+    entry,
+  ].slice(-16);
+  return true;
+}
+
+/** Restore authority only for the exact provider-owned turn being recovered.
+ * A different in-memory owner is newer and must never be overwritten. */
+export function restoreRemoteActiveTurnOwner(ds: DaemonSession, turnId: string): boolean {
+  if (ds.activeInteractiveTurn) return ds.activeInteractiveTurn.turnId === turnId;
+  const owner = ds.session.activeTurnOwners?.slice().reverse().find(entry => entry.turnId === turnId);
+  if (!owner || owner.caller.requestLarkAppId !== ds.larkAppId
+      || (owner.controller && owner.controller.requestLarkAppId !== ds.larkAppId)) return false;
+  ds.activeInteractiveTurn = {
+    turnId,
+    caller: structuredClone(owner.caller),
+    ...(owner.controller ? { controller: structuredClone(owner.controller) } : {}),
+    ...(owner.userPrompt ? { userPrompt: owner.userPrompt } : {}),
+  };
+  return true;
+}
+
+/** Terminal evidence ends steer eligibility but leaves other bounded history. */
+export function forgetRemoteActiveTurnOwner(ds: DaemonSession, turnId: string): boolean {
+  const previous = ds.session.activeTurnOwners;
+  if (!previous?.some(owner => owner.turnId === turnId)) return false;
+  const next = previous.filter(owner => owner.turnId !== turnId);
+  // undefined means this owner never observed the ledger (for example after a
+  // mixed-version takeover); [] is an authoritative all-terminal observation.
+  ds.session.activeTurnOwners = next;
+  return true;
+}
+
+/** An ambiguous recovered turn may still be provider-owned and reattachable;
+ * retain its exact owner for that recovery. Definitive terminals retire it. */
+export function settleRemoteActiveTurnOwner(
+  ds: DaemonSession,
+  terminal: { turnId: string; status: string },
+): boolean {
+  if (terminal.status === 'ambiguous') return false;
+  return forgetRemoteActiveTurnOwner(ds, terminal.turnId);
+}
+
 export type DurablePrimaryRejectedLiveSendDisposition = 'retry' | 'ignored';
 export type DurablePrimaryInputCommit = NonNullable<Session['durablePrimaryInputCommits']>[number];
 export type DurablePrimaryWorkerStartBlocker = 'pending-repo' | 'in-flight-claim';

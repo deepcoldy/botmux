@@ -473,6 +473,64 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     expect(await ackPromise).toBe(true);
   });
 
+  it.each([
+    { receiptDelayMs: 50, stopBudgetMs: 2_000, expectedStop: 'sent', operationTimeoutMs: 500, expectedBSubmitted: true },
+    { receiptDelayMs: 150, stopBudgetMs: 50, expectedStop: 'unknown', operationTimeoutMs: 500, expectedBSubmitted: true },
+    { receiptDelayMs: 200, stopBudgetMs: 50, expectedStop: 'unknown', operationTimeoutMs: 100, expectedBSubmitted: false },
+  ])('fences successor turns until the stop wire settles (%o)', async ({ receiptDelayMs, stopBudgetMs, expectedStop, operationTimeoutMs, expectedBSubmitted }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-rr-stop-successor-'));
+    dirs.push(dir);
+    const bin = writeProvider(dir, 'stop-successor.mjs', `
+const state = { version, provider: 'stop-successor', generation: 1, remoteSessionId: 'rs-1' };
+let stopRequestId;
+let stopAnswered = false;
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'hello') {
+    emit({ type: 'hello', requestId: cmd.requestId, provider: 'stop-successor', capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status', 'terminal_input'] });
+  } else if (cmd.type === 'start') {
+    emit({ type: 'ready', requestId: cmd.requestId, state });
+  } else if (cmd.type === 'turn') {
+    emit({ type: 'status', requestId: cmd.requestId, status: 'busy' });
+    if (cmd.turnId === 'turn-b') {
+      if (!stopAnswered) {
+        emit({ type: 'failure', turnId: 'turn-b', code: 'cancelled', message: 'Ctrl-C applied to successor B', status: 'cancelled', retryable: false });
+      } else {
+        emit({ type: 'final', turnId: 'turn-b', content: 'B survived' });
+      }
+    }
+  } else if (cmd.type === 'terminal_input') {
+    stopRequestId = cmd.requestId;
+    emit({ type: 'final', turnId: 'turn-a', content: 'A finished before the stop receipt' });
+    setTimeout(() => {
+      stopAnswered = true;
+      emit({ type: 'status', requestId: stopRequestId, status: 'ready' });
+    }, ${receiptDelayMs});
+  }
+});
+`);
+    const backend = new RemoteRunnerBackend({
+      expectedProvider: 'stop-successor', operationTimeoutMs,
+    }, 'sess-stop-successor');
+    backends.push(backend);
+    backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
+    await backend.waitUntilReady();
+    const finalA = new Promise<void>(resolve => backend.onTurnFinal(() => resolve()));
+    const failureB = new Promise<any>(resolve => backend.onTurnFailure(resolve));
+    expect((await backend.submitTurn({ turnId: 'turn-a', content: 'A' })).submitted).toBe(true);
+    const stopping = backend.interruptActiveTurn(Date.now() + stopBudgetMs, { expectedTurnId: 'turn-a' });
+    await finalA;
+    const submittingB = backend.submitTurn({ turnId: 'turn-b', content: 'B' });
+    const stopResult = await stopping;
+    expect(stopResult).toEqual({ outcome: expectedStop, turnId: 'turn-a' });
+    expect((await submittingB).submitted).toBe(expectedBSubmitted);
+    const failure = await Promise.race([
+      failureB,
+      new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 30)),
+    ]);
+    expect(failure).toBeUndefined();
+  });
+
   it('fits default unconfigured remote-runner graceful shutdown inside the 48s DAEMON_SHUTDOWN_MAX_MS budget', async () => {
     const now = 1_700_000_000_000;
     const ds = {

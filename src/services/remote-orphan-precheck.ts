@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import type { RemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import { botInjectedEnv, buildSessionChildEnv, type EnvPolicy } from '../core/env-policy.js';
+import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { storedSessionAnchorId } from '../core/types.js';
 import type { Session } from '../types.js';
 
@@ -53,7 +54,12 @@ export function remoteOrphanPrecheckEnv(input: {
   env.BOTMUX_LARK_APP_ID = input.session.larkAppId ?? '';
   env.BOTMUX_SESSION_SCOPE = anchor.startsWith('om_') ? 'thread' : 'chat';
   env.BOTMUX_ROOT_MESSAGE_ID = anchor;
-  return { ...env, ...botInjectedEnv(input.botEnv, input.envPolicy) };
+  const merged = { ...env, ...botInjectedEnv(input.botEnv, input.envPolicy) };
+  // Config-controlled inheritance and bot.env must never select the identity
+  // whose lineage this read-only proof inspects. Ownerless Sessions must not
+  // leak the daemon's own (or a caller Session's) owner into the provider.
+  applySessionOwnerEnv(merged, input.session.ownerOpenId);
+  return merged;
 }
 
 export function parseRemoteOrphanPrecheckOutput(stdout: string): RemoteOrphanPrecheckResult {

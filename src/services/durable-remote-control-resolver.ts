@@ -58,6 +58,7 @@ export interface DurableRemoteControlResolverOptions {
   ): Promise<RemoteOrphanPrecheckResult | undefined>;
   orphanReconciliationVerdict?(session: DaemonSession): RemoteRunnerOrphanVerdict | undefined;
   awaitRedeliveredFinalAcks?(session: DaemonSession): Promise<boolean>;
+  awaitRedeliveredFinalPersistence?(session: DaemonSession): Promise<boolean>;
   isResumeReady(session: DaemonSession): boolean;
   handoffReleasesRecoveryCard?(session: DaemonSession): boolean;
   buildOrphanedCard?(session: DaemonSession | Session): string;
@@ -170,21 +171,19 @@ export function createDurableRemoteControlResolver(
     if (control.action === 'handoff' && !handoffBaselineState && !handoffUnrecordedRemote) {
       return { kind: 'ignored', reason: 'canonical Session is not backed by a Remote Runner' };
     }
-    const handoffNeverStartedRemote = control.action === 'handoff'
+    // Generation zero without remote ids is NOT proof that no turn was
+    // submitted: durablePrimaryInputCommits may already prove the provider
+    // accepted the first turn while its lineage report is still in flight.
+    // Always reattach this state; never materialize a close without a provider
+    // proof. A genuinely never-started Session can remain active and serve its
+    // first turn after the handoff.
+    const handoffGenerationZero = control.action === 'handoff'
       && handoffBaselineState?.generation === 0
       && !handoffBaselineState.remoteSessionId
       && !handoffBaselineState.agentThreadId;
     if (control.action === 'handoff'
-        && !handoffNeverStartedRemote
         && now() - context.claim.event.createdAt >= TRUSTED_HANDOFF_HORIZON_MS) {
       return { kind: 'ignored', reason: 'stale remote handoff exceeded its recovery horizon' };
-    }
-    if (handoffNeverStartedRemote && persisted?.status !== 'closed') {
-      persisted = options.materializeClosedSession({
-        ...structuredClone(canonicalSession),
-        status: 'closed',
-        closedAt: new Date(now()).toISOString(),
-      });
     }
 
     const orphanBaselineState = control.action === 'terminalize_orphan'
@@ -208,12 +207,24 @@ export function createDurableRemoteControlResolver(
       }
     }
     if (control.action === 'terminalize_orphan' && live) {
-      if (canonicalSession.lastFailedTurn?.recoveredRemoteTurn === true) {
-        await options.abandonOrphanTakeover(control.sessionId);
+      const retainedProof = live.initConfig?.remoteResumeMode === 'orphan-reconcile';
+      const liveFailure = live.session.lastFailedTurn;
+      const hasNewerInput = !!liveFailure && (
+        (!!live.session.lastCliInputTurnId && live.session.lastCliInputTurnId !== liveFailure.turnId)
+        || (!!live.activeInteractiveTurn && live.activeInteractiveTurn.turnId !== liveFailure.turnId)
+      );
+      if (!retainedProof && !hasNewerInput
+          && canonicalSession.lastFailedTurn?.recoveredRemoteTurn === true
+          && liveFailure?.recoveredRemoteTurn === true) {
+        // The canonical marker may lag a completion/newer admission that the
+        // live owner already persisted locally. Only an owner that still holds
+        // the same unresolved evidence may be displaced; pass its identity so a
+        // concurrent replacement cannot be retired by this stale control.
+        await options.abandonOrphanTakeover(control.sessionId, live);
         live = options.findActiveSession(control.sessionId);
         persisted = options.getPersistedSession(control.sessionId);
       }
-      if (live) {
+      if (live && !retainedProof) {
         return { kind: 'ignored', reason: 'orphan control found a live local runtime owner' };
       }
     }
@@ -231,9 +242,7 @@ export function createDurableRemoteControlResolver(
       ...(control.action === 'handoff' ? { retiringOwnerId: control.retiringOwnerId } : {}),
     } as unknown as DurableJson;
 
-    const effectiveCardMessageId = handoffNeverStartedRemote && control.cardMessageId.startsWith('om_')
-      ? control.cardMessageId
-      : canonicalSession.streamCardId;
+    const effectiveCardMessageId = canonicalSession.streamCardId;
     const orphanCard = control.action === 'terminalize_orphan'
       && !options.privateCard
       && typeof effectiveCardMessageId === 'string'
@@ -276,21 +285,6 @@ export function createDurableRemoteControlResolver(
           },
         };
       }
-      if (handoffNeverStartedRemote && current.status === 'closed') {
-        return {
-          result: result('closed', undefined, {
-            retiringOwnerId: control.retiringOwnerId,
-            applied: false,
-            recovery: 'never-started',
-          }),
-          evidence: {
-            source: 'session-store',
-            status: 'closed',
-            recovery: 'never-started',
-            ...(current.closedAt ? { closedAt: current.closedAt } : {}),
-          },
-        };
-      }
       if (control.action === 'handoff' && current.status === 'active') {
         const active = options.findActiveSession(control.sessionId);
         const recoveredState = normalizeRemoteRunnerBackendState(
@@ -302,7 +296,7 @@ export function createDurableRemoteControlResolver(
             || (handoffBaselineState
               && (recoveredState.provider !== handoffBaselineState.provider
                 || recoveredState.generation < handoffBaselineState.generation))
-            || !recoveredState.remoteSessionId
+            || (!recoveredState.remoteSessionId && !handoffGenerationZero && !handoffUnrecordedRemote)
             || !options.isResumeReady(active)) return undefined;
         return {
           result: result('active', undefined, {
@@ -410,8 +404,9 @@ export function createDurableRemoteControlResolver(
           const proofOwner = takeover.owner;
           let proofOwnerAbandoned = false;
           let proofOwnerClosed = false;
+          let proofOwnerRetained = false;
           const abandonProofOwner = async (): Promise<void> => {
-            if (proofOwnerAbandoned || proofOwnerClosed) return;
+            if (proofOwnerAbandoned || proofOwnerClosed || proofOwnerRetained) return;
             proofOwnerAbandoned = true;
             await options.abandonOrphanTakeover(control.sessionId, proofOwner).catch(() => undefined);
           };
@@ -446,6 +441,12 @@ export function createDurableRemoteControlResolver(
             }
             const verdict = options.orphanReconciliationVerdict?.(proofOwner);
             if (verdict?.verdict === 'not_orphan' && verdict.reason === 'remote_turn_inflight') {
+              // A recovered turn does not displace older ready.pendingFinals.
+              // Drain their final_ack before killing this proof owner; the
+              // reattached worker must not receive the same copies again merely
+              // because the proof worker died before its acknowledgements.
+              await options.awaitRedeliveredFinalAcks?.(proofOwner);
+              if (signal.aborted) throw signal.reason;
               await abandonProofOwner();
               const reattached = await options.takeOverActiveSession(
                 canonicalKey,
@@ -500,6 +501,56 @@ export function createDurableRemoteControlResolver(
                 error: 'provider did not advance into a missing-remote terminal lineage',
               };
             }
+            // Missing-remote proof can still carry historical pendingFinals.
+            // Wait for exact final_output persistence, not provider final_ack:
+            // after this close there is no next attach that could use a retained
+            // provider copy. Until persistence is proven, retain the proof owner
+            // across timeout/abort so its only attached worker is not destroyed.
+            proofOwnerRetained = true;
+            const finalsPersisted = await options.awaitRedeliveredFinalPersistence?.(proofOwner);
+            if (finalsPersisted !== false) proofOwnerRetained = false;
+            if (signal.aborted) throw signal.reason;
+            if (finalsPersisted === false) {
+              return {
+                kind: 'not_applied',
+                error: 'remote final persistence is still pending; proof owner retained',
+              };
+            }
+            if (options.findActiveSession(control.sessionId) !== proofOwner) {
+              await abandonProofOwner();
+              return {
+                kind: 'not_applied',
+                error: 'orphan proof owner changed while final persistence was pending',
+              };
+            }
+            const currentRecord = await options.store.readSession(canonicalKey);
+            if (signal.aborted) throw signal.reason;
+            const currentCanonical = canonicalPrimarySession(currentRecord);
+            const currentRemote = normalizeRemoteRunnerBackendState(currentCanonical?.remoteBackendState);
+            if (currentRecord?.revision !== canonical?.revision
+                || !currentCanonical || currentCanonical.sessionId !== control.sessionId
+                || currentCanonical.status !== 'active'
+                || !currentRemote
+                || currentRemote.provider !== orphanBaselineState.provider
+                || currentRemote.generation !== orphanBaselineState.generation
+                || currentRemote.remoteSessionId !== orphanBaselineState.remoteSessionId) {
+              await abandonProofOwner();
+              return {
+                kind: 'not_applied',
+                error: 'canonical Session changed while orphan final persistence was pending',
+              };
+            }
+            const currentProved = normalizeRemoteRunnerBackendState(proofOwner.session.remoteBackendState);
+            if (!currentProved || currentProved.remoteSessionId
+                || currentProved.generation !== provedState.generation
+                || currentProved.provider !== provedState.provider
+                || currentProved.agentThreadId !== provedState.agentThreadId) {
+              await abandonProofOwner();
+              return {
+                kind: 'not_applied',
+                error: 'proof owner lineage changed while orphan final persistence was pending',
+              };
+            }
             const closed = await options.terminalizeOrphanSession(control.sessionId);
             if (!closed.ok) {
               await abandonProofOwner();
@@ -551,9 +602,7 @@ export function createDurableRemoteControlResolver(
               || parsed.action !== control.action
               || parsed.sessionId !== control.sessionId
               || (status !== 'closed' && status !== 'active')
-              || (control.action === 'handoff'
-                && status !== 'active'
-                && !(handoffNeverStartedRemote && status === 'closed'))
+              || (control.action === 'handoff' && status !== 'active')
               || (control.action === 'terminalize_orphan'
                 && status !== 'closed'
                 && !(status === 'active' && parsed.applied === false && parsed.ignored === true))

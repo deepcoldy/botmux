@@ -7,6 +7,7 @@ import {
   buildFailedTurnRecord,
   failedTurnDirectFailureProofMatches,
   syncFailedTurnDirectFailureProof,
+  clearRecoveredRemoteTurnMarker,
 } from '../services/failed-turn-retry.js';
 import { turnAnswersInChat } from './failed-turn-rewind.js';
 import { isAutoCompactSafeComposerRefusal } from './auto-compact.js';
@@ -305,6 +306,14 @@ export function recordFailedTurnTerminal(
   }
   if (terminal.status === 'completed' && ds.session.workerGeneration === context.workerGeneration) {
     clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
+    if (clearRecoveredRemoteTurnMarker(ds.session, terminal.turnId)) {
+      // Keep the failed-turn record available for /retry, but stop presenting
+      // its historical recovered failure as current orphan evidence. Keep the
+      // in-memory clear on an I/O error so the live-owner guard stays safe;
+      // the next admission/snapshot persists it again.
+      try { store.updateSession(ds.session); }
+      catch (error) { logger.warn(`[recovery] Failed to clear recovered-turn marker: ${String(error)}`); }
+    }
   }
   if (terminal.status !== 'failed' && terminal.status !== 'ambiguous') return;
   // A fail-closed refusal of synthetic maintenance is expected operational

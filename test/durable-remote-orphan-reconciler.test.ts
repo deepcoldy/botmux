@@ -14,6 +14,8 @@ import {
 import { durableRemoteOrphanControlPartition } from '../src/services/durable-lark-session-control.js';
 import { DURABLE_INBOX_LANE_SESSION_CONTROL } from '../src/services/durable-coordination.js';
 import type { Session } from '../src/types.js';
+import { recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 const dirs: string[] = [];
 
@@ -132,6 +134,40 @@ describe('durable remote orphan reconciler', () => {
       generation: 1,
       epoch: durableRemoteOrphanScanEpoch(clock, 's1'),
     }));
+    await store.close();
+  });
+
+  it('does not scan a completed recovered turn as stranded despite recent/local-owner guards', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-orphan-completed-recovery-'));
+    dirs.push(dir);
+    const clock = 1_700_000_000_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coord.sqlite'), { now: () => clock });
+    const session = {
+      sessionId: 'sess-recovered', chatId: 'oc_chat', rootMessageId: 'om_recovered', larkAppId: 'cli_app',
+      scope: 'thread', title: 'Recovered', workingDir: '/tmp', cliId: 'remote-runner', backendType: 'remote-runner',
+      status: 'active', createdAt: new Date(clock - 1000).toISOString(), lastMessageAt: new Date(clock).toISOString(),
+      workerGeneration: 7,
+      remoteBackendState: { version: 1 as const, provider: 'demo', generation: 1, remoteSessionId: 'remote-recovered' },
+      lastFailedTurn: {
+        turnId: 'om_turn', failedAt: new Date(clock - 500).toISOString(), status: 'ambiguous',
+        userPrompt: 'work', cliInput: 'work', retryCount: 0, recoveredRemoteTurn: true as const,
+      },
+    } as Session;
+    const ds = {
+      session, workerGeneration: 7, lastCliInputTurnId: 'om_turn', lastUserPrompt: 'work', lastCliInput: 'work',
+    } as unknown as DaemonSession;
+    recordFailedTurnTerminal(ds, { turnId: 'om_turn', status: 'completed' }, {
+      workerGeneration: 7, caller: undefined, silent: false,
+    });
+    expect(session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+    // The historical failed-turn record remains available for /retry.
+    expect(session.lastFailedTurn?.turnId).toBe('om_turn');
+    await seedRemoteSession(store, session, clock);
+    const scanned = await scanDurableRemoteOrphans({
+      store, larkAppId: 'cli_app', ownerId: 'reconciler', hasLocalOwner: () => true,
+      recentActivityMs: 60 * 60_000, now: () => clock,
+    });
+    expect(scanned.enqueued).toBe(0);
     await store.close();
   });
 });
