@@ -1401,10 +1401,17 @@ function foldRecord(
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
-      // Asynchronous task/subagent callbacks are not model recovery from an
-      // unrecovered ERROR_MESSAGE; keep an active error latch intact until the
-      // planner itself resumes at a strictly newer logical step.
-      ...errorLatchState(state),
+      // Error-latch recovery across an async task/subagent callback is mode
+      // dependent (merge of PR #4054 and PR #4133):
+      //  - adopt mode observes the user's own CLI; a waking callback carrying a
+      //    strictly newer logical step is forward progress and clears the latch
+      //    so a later explicit follow-up is classified as a clean supersession
+      //    (PR #4054, antigravity-subagent-adopt latch test);
+      //  - managed botmux sessions own the Lark delivery path; async callbacks
+      //    are not model recovery from a fatal ERROR, so the latch stays until
+      //    the planner itself resumes at a strictly newer step (PR #4133's
+      //    post-fold ERROR + late callback fail-closed regression).
+      ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
     };
   }
   if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
