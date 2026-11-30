@@ -28,6 +28,7 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
+import { readAtomcodeUsage } from '../services/atomcode-usage.js';
 import { readCursorUsage } from '../services/cursor-usage.js';
 import { readKimiModelContextWindow } from '../services/kimi-transcript.js';
 import { cursorConfigDirForBot } from '../services/cursor-paths.js';
@@ -82,16 +83,15 @@ export interface SessionUsageSnapshot {
   costCny?: number;
 }
 
-/** What `SessionUsageSnapshot.context` was measured from, for `botmux observe`
- *  (Claude Code and Codex only). Kept out of the snapshot itself so the card
- *  pipeline keeps seeing exactly the shape it always did. `measuredAtMs` is the
- *  transcript entry's own timestamp (file mtime only when the entry carries
- *  none). `compactions` is null when it cannot be counted reliably (e.g. an
- *  oversized Codex rollout with no incremental cursor yet) — unknown, never 0. */
+/** What `SessionUsageSnapshot.context` was measured from, for `botmux observe`.
+ *  Kept out of the snapshot itself so the card pipeline keeps seeing exactly the
+ *  shape it always did. `measuredAtMs` is the transcript entry's own timestamp,
+ *  or a file-mtime upper bound for native formats without per-entry timestamps.
+ *  `compactions` is null when it cannot be counted reliably — unknown, never 0. */
 export interface SessionContextObservation {
   measuredAtMs: number;
   compactions: number | null;
-  source: 'claude-transcript' | 'codex-rollout';
+  source: 'claude-transcript' | 'codex-rollout' | 'atomcode-index';
 }
 
 export interface SessionTokenUsageQuery {
@@ -1688,6 +1688,16 @@ export function getSessionUsageRecovery(
 }
 
 export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoint = false): SessionTokenUsage | null {
+  if (q.cliId === 'atomcode') {
+    const { snapshot, transcriptPath } = readAtomcodeSessionUsage(q);
+    if (!snapshot.tokens) return null;
+    return includeCheckpoint && transcriptPath
+      ? {
+          ...snapshot.tokens,
+          nativeCheckpoint: createHash('sha256').update(`atomcode-index\0${transcriptPath}`).digest('hex'),
+        }
+      : snapshot.tokens;
+  }
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   const checkpoint = includeCheckpoint ? read?.agg.latestCodexUsageSource?.checkpoint : undefined;
@@ -1718,6 +1728,24 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   return { measuredAtMs: Math.round(measuredAtMs), compactions, source: 'codex-rollout' };
 }
 
+function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
+  snapshot: SessionUsageSnapshot;
+  transcriptPath?: string;
+} {
+  const resolved = resolveSessionTranscriptPath(q);
+  const snapshot = resolved && q.cliSessionId
+    ? readAtomcodeUsage(resolved.path, q.cliSessionId, q.fresh)
+    : null;
+  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  return {
+    snapshot: {
+      ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
+      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    },
+    ...(resolved ? { transcriptPath: resolved.path } : {}),
+  };
+}
+
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
@@ -1730,17 +1758,33 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
     return { ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
       ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}) };
   }
+  if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
 }
 
-/** One transcript read feeding BOTH the cumulative token totals and the
- *  context gauge plus its provenance (`botmux observe` rows). Same file cache
- *  as getSessionUsageSnapshot, so asking for the extra provenance never costs a
- *  second scan. CLIs other than Claude Code / Codex get no observation. */
+/** One native read feeding BOTH the cumulative token totals and the context
+ *  gauge plus its provenance (`botmux observe` rows). Asking for the extra
+ *  provenance never costs a second native read. CLIs without a supported
+ *  absolute context measurement get no observation. */
 export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   contextObservation?: SessionContextObservation;
 } {
+  if (q.cliId === 'atomcode') {
+    const { snapshot, transcriptPath } = readAtomcodeSessionUsage(q);
+    let contextObservation: SessionContextObservation | undefined;
+    if (transcriptPath && snapshot.context && snapshot.context.usedTokens > 0) {
+      try {
+        const measuredAtMs = statSync(transcriptPath).mtimeMs;
+        if (Number.isFinite(measuredAtMs) && measuredAtMs > 0) {
+          contextObservation = {
+            measuredAtMs: Math.round(measuredAtMs), compactions: null, source: 'atomcode-index',
+          };
+        }
+      } catch { /* The file may have rotated after the read; omit unproven context. */ }
+    }
+    return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
+  }
   if (q.cliId === 'cursor' || q.cliId === 'minimax') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;

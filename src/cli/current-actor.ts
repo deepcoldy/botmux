@@ -2,6 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
+import {
+  darwinReadLiveProcessBsdInfo,
+  darwinReadProcessArgsAndEnv,
+  darwinReadProcessPath,
+} from '../utils/darwin-libproc.js';
 
 export const CURRENT_ACTOR_SCHEMA = 'botmux.current-actor.v2' as const;
 export const CURRENT_ACTOR_ROUTE = '/api/current-actor';
@@ -77,7 +82,15 @@ export function normalizeActorEmail(value: unknown): string {
   return email;
 }
 
+function usesDarwinLibproc(procRoot: string): boolean {
+  return procRoot === '/proc' && process.platform === 'darwin';
+}
+
 function parentPid(pid: number, procRoot: string): number | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    const info = darwinReadLiveProcessBsdInfo(pid);
+    return info && Number.isSafeInteger(info.ppid) && info.ppid > 0 ? info.ppid : undefined;
+  }
   if (process.platform === 'linux' || procRoot !== '/proc') {
     try {
       const raw = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
@@ -98,6 +111,9 @@ function parentPid(pid: number, procRoot: string): number | undefined {
 }
 
 function processEnvironment(pid: number, procRoot: string): Record<string, string> | undefined {
+  if (usesDarwinLibproc(procRoot)) {
+    return darwinReadProcessArgsAndEnv(pid)?.env;
+  }
   if (process.platform !== 'linux' && procRoot === '/proc') return undefined;
   try {
     const env: Record<string, string> = {};
@@ -121,6 +137,17 @@ function processEnvironment(pid: number, procRoot: string): Record<string, strin
  * merely changes argv/comm to look like tmux must not truncate attestation.
  */
 function isTmuxServerProcess(pid: number, procRoot: string): boolean {
+  if (usesDarwinLibproc(procRoot)) {
+    const info = darwinReadLiveProcessBsdInfo(pid);
+    if (!info) return false;
+    // Darwin lacks setproctitle: a daemonized tmux server keeps pbi_comm === 'tmux'
+    // under launchd (ppid === 1) instead of Linux's 'tmux: server'.
+    if (info.comm !== 'tmux: server' && !(info.comm === 'tmux' && info.ppid === 1)) {
+      return false;
+    }
+    const executable = darwinReadProcessPath(pid);
+    return !!executable && basename(executable) === 'tmux';
+  }
   try {
     const raw = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
     const openParen = raw.indexOf('(');
@@ -140,7 +167,7 @@ export function resolveBotmuxAncestorContext(
   startPid = process.ppid,
   procRoot = '/proc',
 ): BotmuxAncestorContext {
-  if (process.platform !== 'linux' && procRoot === '/proc') {
+  if (procRoot === '/proc' && process.platform !== 'linux' && process.platform !== 'darwin') {
     throw new CurrentActorError('current actor ancestor attestation is unsupported');
   }
   const contexts: BotmuxAncestorContext[] = [];

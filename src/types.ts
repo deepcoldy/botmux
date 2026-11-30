@@ -1067,6 +1067,9 @@ export interface Session {
   /** Daemon-selected, app-scoped session owner. Frozen for the worker lifetime;
    *  not the current-turn sender. Absent for ownerless/foreign-bot sessions. */
   ownerOpenId?: string;       // receives owner-only replies/mentions
+  /** Host-certified bot/automation creation evidence. Missing ownerOpenId alone
+   *  never proves this; legacy or ambiguous sessions stay fail-closed. */
+  botOrigin?: true;
   /** Host-persisted physical association version. Only explicit route/import
    * commits advance this, never a worker restart or ordinary new turn. */
   projectRouteRevision?: number;
@@ -3092,6 +3095,9 @@ export type WorkerToDaemonBase =
    *  daemon may surface it), never an input receipt. */
   | {
       type: 'traex_runtime_deferred';
+      /** RPC engages before spawnCli creates a pending runtime binding. Its
+       *  wait must not borrow the previous runtime's binding as episode proof. */
+      preBinding?: true;
       blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
       detail: string;
       /** Turn this spawn is holding. Lets the daemon correct a scheduled run

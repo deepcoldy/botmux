@@ -12,7 +12,7 @@ const SECRET = /^[a-f0-9]{64}$/;
 const IDENTIFIER = /^[A-Za-z0-9._:-]{1,512}$/;
 const SERVICE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const METHOD = /^[!#$%&'*+\-.^_`|~0-9A-Z]+$/;
-const PROC_START = /^\d{1,64}$/;
+export const PROTECTED_LOOPBACK_PROC_START = /^(?:\d{1,64}|\d{1,20}\.\d{6})$/;
 const NONCE = /^[a-f0-9]{32}$/;
 const MAX_AGE_MS = 10_000;
 
@@ -85,7 +85,7 @@ function validRequest(input: ProtectedLoopbackAttestationRequest): boolean {
     && (input.dispatchAttempt === undefined
       || (Number.isSafeInteger(input.dispatchAttempt) && input.dispatchAttempt > 0))
     && Number.isSafeInteger(input.peer.pid) && input.peer.pid > 1
-    && PROC_START.test(input.peer.procStart)
+    && PROTECTED_LOOPBACK_PROC_START.test(input.peer.procStart)
     && METHOD.test(input.method) && input.method === input.method.toUpperCase()
     && input.path.startsWith('/') && input.path.length <= 2_048 && !/[\r\n]/.test(input.path)
     && Number.isSafeInteger(input.issuedAtMs ?? Date.now()) && (input.issuedAtMs ?? Date.now()) > 0
@@ -166,7 +166,7 @@ export function verifyProtectedLoopbackProxyAttestation(
     || payload.method !== expected.method || payload.path !== expected.path
     || payload.headersDigest !== digest(headers) || payload.bodyDigest !== digest(expected.body)
     || !Number.isSafeInteger(payload.peerPid) || payload.peerPid <= 1
-    || !PROC_START.test(payload.peerProcStart)
+    || !PROTECTED_LOOPBACK_PROC_START.test(payload.peerProcStart)
     || !Number.isSafeInteger(payload.issuedAtMs) || payload.issuedAtMs <= 0
     || !NONCE.test(payload.nonce)
     || !Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0

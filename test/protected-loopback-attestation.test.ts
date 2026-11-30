@@ -62,6 +62,26 @@ describe('protected loopback proxy attestation', () => {
     expect(verifyProtectedLoopbackProxyAttestation(verifySecret, token, verifyExpected)).toBeNull();
   });
 
+  it('accepts a fixed-width Darwin microsecond peer identity end-to-end', () => {
+    const peer = { pid: 321, procStart: '1764380010.111111' };
+    const token = createProtectedLoopbackProxyAttestation(secret, { ...request, peer });
+
+    expect(verifyProtectedLoopbackProxyAttestation(secret, token, expected)).toEqual(peer);
+  });
+
+  it.each([
+    '1764380010.1',
+    '1764380010.1234567',
+    '1764380010.abcdef',
+    '1764380010.111111.2',
+    `${'1'.repeat(21)}.111111`,
+  ])('rejects a malformed microsecond peer identity: %s', (procStart) => {
+    expect(() => createProtectedLoopbackProxyAttestation(secret, {
+      ...request,
+      peer: { pid: 321, procStart },
+    })).toThrow('invalid_protected_loopback_attestation');
+  });
+
   it('rejects payload mutation even when the encoded token remains syntactically valid', () => {
     const token = createProtectedLoopbackProxyAttestation(secret, request);
     const [payload, signature] = token.split('.');

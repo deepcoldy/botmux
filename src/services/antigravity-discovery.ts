@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } fro
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
-import { readProcessStartIdentity } from '../utils/process-identity.js';
+import { readAttestedProcessStartIdentity } from '../utils/process-identity.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -165,7 +165,7 @@ export function findAttestedAntigravityConversationId(
   const pid = attestation?.cliPid;
   const expectedBirth = attestation?.cliProcStart;
   if (!pid || !Number.isFinite(pid) || pid <= 0 || !expectedBirth) return null;
-  const readBirth = deps?.readProcessStartIdentity ?? readProcessStartIdentity;
+  const readBirth = deps?.readProcessStartIdentity ?? readAttestedProcessStartIdentity;
   const inspect = deps?.inspectByPid ?? ((p: number) => inspectAntigravityConversationIdByPid(p));
   if (readBirth(pid) !== expectedBirth) return null;
   const inspected = inspect(pid);
