@@ -180,29 +180,66 @@ export function readJsonStrict<T>(filePath: string): T | null {
   return parsed as T;
 }
 
-/** Synchronous exclusive directory lock using atomic mkdir (.lock dir). */
+interface LockOwner { pid: number; token: string }
+
+function readLockOwner(ownerFile: string): LockOwner | null {
+  try {
+    const [pid, token] = readFileSync(ownerFile, 'utf8').trim().split(':');
+    const n = Number(pid);
+    return Number.isInteger(n) && n > 0 && token ? { pid: n, token } : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Synchronous exclusive directory lock using atomic mkdir (.lock dir).
+ * 锁目录里写 `pid:token`：只有持有者进程已不在、且锁超过 LOCK_STALE_MS 才视为遗留锁接管；
+ * 释放时只删 token 仍是自己的锁，避免旧持有者的 finally 删掉别人已接管的锁。
+ */
 export function withDirLock<T>(dir: string, fn: () => T, timeoutMs = LOCK_TIMEOUT_MS): T {
   ensureDirPrivate(dir);
   const lockDir = join(dir, '.lock');
   const ownerFile = join(lockDir, 'owner');
   const deadline = Date.now() + timeoutMs;
+  const token = randomBytes(8).toString('hex');
 
   while (true) {
     try {
       mkdirSync(lockDir, { mode: 0o700 });
       try {
-        writeFileSync(ownerFile, `${process.pid}:${Date.now()}\n`, { mode: 0o600 });
-      } catch { /* ignore */ }
+        writeFileSync(ownerFile, `${process.pid}:${token}:${Date.now()}\n`, { mode: 0o600, flag: 'wx' });
+      } catch (err) {
+        try { rmdirSync(lockDir); } catch { /* ignore */ }
+        throw err;
+      }
       break;
     } catch (err: any) {
       if (err?.code !== 'EEXIST') throw err;
-      // Check stale lock
+      // Check stale lock: old AND its holder process is gone (or never recorded an owner).
       try {
         const st = statSync(lockDir);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          try { if (existsSync(ownerFile)) unlinkSync(ownerFile); } catch { /* ignore */ }
-          try { rmdirSync(lockDir); } catch { /* ignore */ }
-          continue;
+          const owner = readLockOwner(ownerFile);
+          if (!owner || !isPidAlive(owner.pid)) {
+            // 接管前再核一次：仍是刚才判定为遗留的那把锁才删。
+            let removed = false;
+            if (readLockOwner(ownerFile)?.token === owner?.token) {
+              try { if (existsSync(ownerFile)) unlinkSync(ownerFile); } catch { /* ignore */ }
+              try { rmdirSync(lockDir); removed = true; } catch { /* ignore */ }
+            }
+            if (removed) continue;
+          }
         }
       } catch {
         continue;
@@ -218,8 +255,10 @@ export function withDirLock<T>(dir: string, fn: () => T, timeoutMs = LOCK_TIMEOU
   try {
     return fn();
   } finally {
-    try { if (existsSync(ownerFile)) unlinkSync(ownerFile); } catch { /* ignore */ }
-    try { rmdirSync(lockDir); } catch { /* ignore */ }
+    if (readLockOwner(ownerFile)?.token === token) {
+      try { unlinkSync(ownerFile); } catch { /* ignore */ }
+      try { rmdirSync(lockDir); } catch { /* ignore */ }
+    }
   }
 }
 

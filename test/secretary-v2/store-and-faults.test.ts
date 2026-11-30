@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,6 +24,7 @@ import {
   updateNodeSummaryInStore,
   updateTaskInStore,
   weeklyArchivePath,
+  withDirLock,
   type FaultPoint,
 } from '../../src/secretary-v2/index.js';
 
@@ -446,5 +448,44 @@ describe('Secretary v2 review fixes: persistence failure semantics', () => {
     const tasks = loadSecretaryState(ctx).nodes['oc_dm'].tasks;
     expect(tasks.map(t => t.title)).toEqual(['A']);
     expect(tasks[0].log.map(l => l.text)).toEqual(['first']);
+  });
+});
+
+describe('Secretary v2 review fixes: directory lock ownership', () => {
+  function staleLock(dir: string, pid: number, token: string): string {
+    const lockDir = join(dir, '.lock');
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, 'owner'), `${pid}:${token}:0\n`);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, old, old);
+    return lockDir;
+  }
+
+  it('never steals an old lock whose holder process is still alive', () => {
+    const dir = makeDataDir();
+    staleLock(dir, process.ppid, 'alive-holder');
+    let ran = false;
+    let code: string | undefined;
+    try { withDirLock(dir, () => { ran = true; }, 50); } catch (e) { code = (e as SecretaryV2Error).code; }
+    expect(code).toBe('secretary_lock_timeout');
+    expect(ran).toBe(false);
+    expect(readFileSync(join(dir, '.lock', 'owner'), 'utf8')).toContain('alive-holder');
+  });
+
+  it('takes over an old lock whose holder process is gone', () => {
+    const dir = makeDataDir();
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid!;
+    staleLock(dir, deadPid, 'dead-holder');
+    expect(withDirLock(dir, () => 'ran', 50)).toBe('ran');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+  });
+
+  it('only releases the lock it still owns', () => {
+    const dir = makeDataDir();
+    withDirLock(dir, () => {
+      // 模拟锁在持有期间被别人接管：旧持有者退出时不得删掉新锁。
+      writeFileSync(join(dir, '.lock', 'owner'), `${process.ppid}:new-holder:0\n`);
+    });
+    expect(readFileSync(join(dir, '.lock', 'owner'), 'utf8')).toContain('new-holder');
   });
 });
