@@ -472,6 +472,7 @@ import { readPlatformBinding } from './platform/binding.js';
 import { buildPlatformDashboardLoginUrl } from './core/dashboard-url.js';
 import { loadDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { InflightInputTracker } from './core/inflight-input-tracker.js';
+import { MissingBackendRecovery, type MissingBackendRecoveryResult, type MissingBackendSnapshot } from './core/missing-backend-recovery.js';
 import { InputTurnDeduper } from './core/input-turn-dedupe.js';
 import { isOrdinaryImTurnId } from './core/ordinary-im-turn.js';
 import {
@@ -33440,6 +33441,9 @@ function promotePendingHumanInterruption(): boolean {
 }
 
 async function flushPending(): Promise<void> {
+  // Fatal error delivery may await an IPC ACK before process exit. This
+  // generation must not submit another accepted input during that window.
+  if (fatalWorkerErrorPending) return;
   // Settlement is bookkeeping, not a CLI write; dirty must not strand it.
   settleFailedTurnRewindOffQueue('left the queue before it reached the CLI', false);
   if (webTerminalInputWireDirty()) return;
@@ -33475,7 +33479,11 @@ async function flushPending(): Promise<void> {
   // input outside the runner until this connection's state is authenticated.
   if (isCodexAppCliId(lastInitConfig?.cliId) && !codexAppRuntimeTypeAheadReady()) return;
   if (isFlushing) return;  // while loop in active flush will pick up new messages
-  if (!backend || !cliAdapter) return;
+  if (!backend) {
+    requestMissingBackendRecovery();
+    return;
+  }
+  if (!cliAdapter) return;
   if (putBackStoppedRewindCutBeforeWrites()) return;
   if (pendingMessages[0]?.traexAutoModelContinuation) armTraexContinuationGrantWait();
   if (
@@ -35839,6 +35847,88 @@ function locateOnEffectiveChildPath(
   return null;
 }
 
+function missingBackendRecoverySnapshot(): MissingBackendSnapshot {
+  return {
+    generation: cliSpawnGeneration,
+    restartEpoch: cliRestartEpoch,
+    backendPresent: backend !== null,
+    inputPending: pendingMessages.length > 0,
+    initializing: !initPromptMaterialized || initialInputOwnershipPending,
+    restarting: cliRestartInProgress || replacementSpawnInProgress || !!tmuxRestartTimer
+      || !!codexAutoUpgrade || !!activeRestartAttemptId,
+    retiring: closeRequested || fatalWorkerErrorPending || !!parentExitShutdown,
+  };
+}
+
+const missingBackendRecovery = new MissingBackendRecovery({
+  snapshot: missingBackendRecoverySnapshot,
+  recover: recoverMissingBackend,
+  unavailable: () => {
+    const head = pendingMessages[0];
+    log('Missing CLI backend could not be safely recovered; queued inputs remain unsubmitted');
+    send({
+      type: 'user_notify',
+      kind: 'input_not_submitted',
+      message: 'CLI backend is unavailable and automatic recovery could not be confirmed. Queued inputs have not been submitted; restart this session to reconcile them.',
+      ...(head?.turnId ? { turnId: head.turnId } : {}),
+      ...(head?.dispatchAttempt !== undefined ? { dispatchAttempt: head.dispatchAttempt } : {}),
+    });
+  },
+});
+
+function requestMissingBackendRecovery(): void {
+  missingBackendRecovery.request();
+}
+
+async function recoverMissingBackend(
+  generation: number,
+  onOwnedRestartEpoch: (restartEpoch: number) => void,
+): Promise<MissingBackendRecoveryResult> {
+  const cfg = lastInitConfig;
+  const epoch = cliRestartEpoch;
+  const superseded = () => closeRequested || fatalWorkerErrorPending || backend !== null
+    || !!parentExitShutdown || cliRestartEpoch !== epoch
+    || cliSpawnGeneration !== generation || cliRestartInProgress || replacementSpawnInProgress
+    || !!tmuxRestartTimer || !!codexAutoUpgrade || !!activeRestartAttemptId;
+  if (superseded()) return 'superseded';
+  // Only an owned tmux target has a proven hot-reattach path. Never turn a
+  // provider/adopted task or an unconfirmed write into a second CLI execution.
+  const target = cfg?.persistentBackendTarget;
+  if (!cfg || cfg.adoptMode || cfg.existingAppServerEndpoint || effectiveBackendType !== 'tmux'
+    || isWorkflowWorker() || isCodexAppCliId(cfg.cliId) || codexRpcEngine || durableTurnInFlight
+    // killCli's normal restart cleanup retires a sandbox/credential view.
+    // With no backend handle its surviving pane cannot be torn down first;
+    // leave those views intact and surface unavailability instead.
+    || sandboxEnabled() || sandboxTreeOutlivesWorker || currentCliCredentialIsolated
+    || inflightInputs.hasUnacked() || (currentBotmuxTurnId && inflightInputs.hasLiveTurn(currentBotmuxTurnId))
+    || cliSubmissionInFlight || isFlushing
+    || queuedActivationReceipts.size() > 0
+    || pendingMessages.some(item => item.dispatchAttempt !== undefined || item.durablePrimaryInbox)
+    || target?.backendType !== 'tmux' || target.sessionName !== TmuxBackend.sessionName(cfg.sessionId)) {
+    return 'unavailable';
+  }
+  const probe = probePersistentBackendTarget(target);
+  if (superseded()) return 'superseded';
+  if (probe === 'unknown') return 'retry';
+  log(`Recovering missing CLI backend (generation=${generation}, persistent pane=${probe})`);
+  return new Promise(resolve => {
+    void restartCliProcess('missing backend handle', {
+      preservePending: true,
+      preserveUnwrittenInputsOnFailure: true,
+      skipRestartBudget: probe === 'exists',
+      ...(probe === 'exists' && cfg.cliSessionId && (cfg.cliId === 'traex' || cfg.cliId === 'claude-code')
+        ? { exactResumeSessionId: cfg.cliSessionId } : {}),
+      onOwnedRestartEpoch,
+      onRespawnSettled: result => {
+        resolve(result === 'spawned' ? 'recovered' : result === 'superseded' ? 'superseded' : 'unavailable');
+      },
+    }).catch(error => {
+      log(`Missing backend recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+      resolve('unavailable');
+    });
+  });
+}
+
 function sendToPty(
   content: string,
   turnId?: string,
@@ -35870,6 +35960,7 @@ function sendToPty(
     taskContinuation?: import('./types.js').TaskContinuationDispatchMarker;
   } = {},
 ): boolean {
+  if (fatalWorkerErrorPending) return false;
   rememberTurnLinkRefMode(turnId, opts.dispatchAttempt, opts.linkRefMode);
   // A followed cross-chat bot reply is a separate source-turn principal even
   // when another reply from the same peer bot currently owns the CLI. Keep it
@@ -35926,10 +36017,17 @@ function sendToPty(
   // backend is rebuilt. Preserve incoming attempt N+1 in the worker queue; the
   // old early-return silently dropped it after receiver had already persisted
   // DISPATCHED.
-  if (cliRestartInProgress || !backend) {
+  if (cliRestartInProgress) {
     freshnessInputQueue.enqueueNormal(next);
     coalescePendingScheduledInputs();
     log(`Queued message while CLI backend is restarting (${pendingMessages.length} pending)`);
+    return true;
+  }
+  if (!backend) {
+    freshnessInputQueue.enqueueNormal(next);
+    coalescePendingScheduledInputs();
+    log(`Queued message while CLI backend is unavailable (${pendingMessages.length} pending)`);
+    requestMissingBackendRecovery();
     return true;
   }
   if (!cliAdapter) return false;
@@ -46174,6 +46272,9 @@ async function restartCliProcess(
   opts: {
     immediate?: boolean;
     preservePending?: boolean;
+    /** Keep definitely-unwritten ordinary inputs across every failed launch
+     *  in this owned recovery chain, including convergence/follow-up restarts. */
+    preserveUnwrittenInputsOnFailure?: boolean;
     /** Explicit user restart may retry unconfirmed activations once in the new generation. */
     allowUnconfirmedActivationReplay?: boolean;
     skipRestartBudget?: boolean;
@@ -46184,9 +46285,15 @@ async function restartCliProcess(
     beforeRespawn?: (retiring: { pid?: number; processScope: number[] }) => Promise<void>;
     /** Keep the Linux scratch view for the respawn (see killCli). */
     preserveScratchTreeForRespawn?: boolean;
+    /** Missing-backend recovery only: witness every restart owned by this
+     *  recovery chain. Its settlement is deferred across internal follow-ups;
+     *  external successors do not carry this callback and retire the episode. */
+    onOwnedRestartEpoch?: (restartEpoch: number) => void;
     /** Called exactly once with how this restart ended, including when it never
      *  got as far as a spawn. 'spawned' runs while input is still queued for
-     *  the replacement. A failed spawn exits the worker right after. */
+     *  the replacement. With onOwnedRestartEpoch it covers the final follow-up;
+     *  otherwise it describes the first replacement. A failed spawn exits the
+     *  worker right after. */
     onRespawnSettled?: (result: 'spawned' | 'failed' | 'superseded') => void;
   } = {},
 ): Promise<void> {
@@ -46201,6 +46308,10 @@ async function restartCliProcess(
     } catch (err) {
       log(`onRespawnSettled failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+  const failRestart = async (error: unknown): Promise<void> => {
+    if (opts.preserveUnwrittenInputsOnFailure) saveUnsentInputsForSuccessor('owned backend recovery launch failed');
+    await sendFatalWorkerErrorAndExit(error);
   };
   if (codexAutoUpgrade) {
     // This restart is abandoned; the server-loss marker must not survive to be
@@ -46224,12 +46335,17 @@ async function restartCliProcess(
     queuedActivationReceipts.clear();
     log(`In-worker CLI restart (${reason}) has an unsettled queued activation receipt; retiring worker for daemon journal recovery`);
     settleRespawn('failed');
-    void sendFatalWorkerErrorAndExit(
+    void failRestart(
       new Error(`In-worker CLI restart (${reason}) requires daemon journal recovery for unsettled queued activation`),
     );
     return;
   }
   restartEpoch = ++cliRestartEpoch;
+  try {
+    opts.onOwnedRestartEpoch?.(restartEpoch);
+  } catch (err) {
+    log(`onOwnedRestartEpoch failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
   cancelPendingCliRestart = () => settleRespawn('superseded');
   // Invalidate queued/deferred callbacks before async teardown begins. Waiting
   // until killCli/spawnCli would leave a window where an old timer can mutate
@@ -46347,7 +46463,7 @@ async function restartCliProcess(
         // cliRestartInProgress / rawInputRestartGate deliberately stay armed so no
         // input is accepted while the outcome is unknown.
         settleRespawn('failed');
-        await sendFatalWorkerErrorAndExit(new Error(
+        await failRestart(new Error(
           `restart teardown not proven: ${teardownVerdict.reason ?? 'unknown'}`,
         ));
         return;
@@ -46421,14 +46537,16 @@ async function restartCliProcess(
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             replacementSpawnInProgress = false;
             if (codexRpcEngine) armRpcStartupDialogDismiss();
-            settleRespawn('spawned');
+            // Recovery keeps its deadline and settlement across an internal
+            // follow-up. Other callers retain the first-replacement contract.
+            if (!opts.onOwnedRestartEpoch) settleRespawn('spawned');
           } catch (err) {
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             replacementSpawnInProgress = false;
             cliRestartInProgress = false;
             settleRespawn(err instanceof CliSpawnSupersededError ? 'superseded' : 'failed');
             if (err instanceof CliSpawnSupersededError) return;
-            await sendFatalWorkerErrorAndExit(err);
+            await failRestart(err);
             return;
           }
         } else {
@@ -46477,9 +46595,19 @@ async function restartCliProcess(
           // The follow-up builds from the latest settings: the pending folded
           // request owns its receipt (the stale replacement never settles it).
           adoptPendingLaunchConvergence();
-          void restartCliProcess(reason, { preservePending: true, skipRestartBudget: followup.skipRestartBudget });
+          void restartCliProcess(reason, {
+            preservePending: true, skipRestartBudget: followup.skipRestartBudget,
+            ...(opts.preserveUnwrittenInputsOnFailure ? { preserveUnwrittenInputsOnFailure: true } : {}),
+            ...(opts.onOwnedRestartEpoch ? {
+              onOwnedRestartEpoch: opts.onOwnedRestartEpoch,
+              onRespawnSettled: opts.onRespawnSettled,
+            } : {}),
+          });
           return;
         }
+        // The owned recovery chain ends only when no internal follow-up remains.
+        // Its original deadline stayed armed across every witnessed epoch.
+        if (opts.onOwnedRestartEpoch) settleRespawn('spawned');
         // A request folded in after the snapshot whose settings this
         // replacement already runs (by value) needs no respawn: it settles here.
         adoptPendingLaunchConvergence();
@@ -46508,7 +46636,7 @@ async function restartCliProcess(
       cliRestartInProgress = false;
       settleRespawn('failed');
       try {
-        await sendFatalWorkerErrorAndExit(err);
+        await failRestart(err);
       } catch { /* sendFatalWorkerErrorAndExit is already best-effort */ }
     }
   };
@@ -52708,6 +52836,27 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'message': {
+      if (fatalWorkerErrorPending) {
+        // Preserve prior admission facts: a retry of an already accepted
+        // input must not become a new "never admitted" rejection.
+        const prior = msg.turnId && msg.dispatchAttempt === undefined && !lastInitConfig?.adoptMode
+          ? ordinaryImTurnDedupe.state(msg.turnId) : undefined;
+        if (prior === 'committed') {
+          acknowledgeTurnInputCommitted(msg.turnId);
+          break;
+        }
+        if (prior === 'inflight' || (msg.turnId && (
+          pendingMessages.some(item => item.turnId === msg.turnId && item.dispatchAttempt === msg.dispatchAttempt)
+          || pendingAdoptMessages.some(item => item.turnId === msg.turnId && item.dispatchAttempt === msg.dispatchAttempt)
+          || inflightInputs.hasLiveTurn(msg.turnId)
+        ))) break;
+        if (msg.turnId) send({
+          type: 'turn_input_rejected', turnId: msg.turnId,
+          ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+          reason: 'cli_input_unavailable', rejectedBeforeAdmission: true,
+        });
+        break;
+      }
       if (lastInitConfig?.deploymentContinuation || restoredDeploymentTurnId) discardDeploymentContinuation();
       // 每轮消息都捎带 daemon 侧当前解析出的模型，覆盖 respawn 快照——理由与
       // restart 那条通道相同，但这里管的是**崩溃 park 后由消息触发的恢复重启**：
@@ -54440,6 +54589,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // The journal handoff has a new owner from this point. Retire any owned
+      // recovery before asynchronous teardown so its old deadline cannot report
+      // a false input failure while suspend is still completing.
+      missingBackendRecovery.dispose();
       // Inputs not written to the CLI yet go to the session's next worker, as
       // on a shutdown exit.
       saveUnsentInputsForSuccessor('suspend');
@@ -54586,6 +54739,7 @@ grokRuntimePollTimer.unref?.();
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
 
 function cleanup(): void {
+  missingBackendRecovery.dispose();
   clearDeferredSessionReady();
   if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
@@ -54638,6 +54792,9 @@ function shutdownWorkerForParentExit(reason: string, exitCode = 0): void {
 }
 
 async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Promise<void> {
+  // Dispose before RPC teardown yields: a missing-handle timer must never
+  // revive the CLI generation that this worker is already retiring.
+  missingBackendRecovery.dispose();
   // Retirement starts before the first await. A title/plugin/teardown continuation
   // may otherwise respawn a replacement while RPC shutdown is still waiting,
   // reviving the generation this process is supposed to retire.
