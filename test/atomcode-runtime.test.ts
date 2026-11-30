@@ -200,4 +200,43 @@ describe('AtomCode runtime and reasoning_observed wiring', () => {
     expect(activeOnlyWire.patched).toHaveLength(1);
     expect(activeOnlyWire.patched[0]?.reasoningEffort).toBeUndefined();
   });
+
+  it('retires the previous generation activeModel on a fresh atomcode spawn when the new runner first resume reports no model', () => {
+    // Cross-generation shape from review P2: gen-1 already observed a live
+    // model on ds.activeModel. A respawned runner owns a fresh
+    // AtomcodeAcpSession whose first empty resume (no model option) skips
+    // onRuntime (pinned by the no-model-config ACP test), so no runtime clear
+    // reaches the daemon. The cliSpawnGeneration boundary must retire the
+    // stale model itself; the card may fall back to the frozen launch model
+    // but must never keep the previous generation's observed model.
+    const state = makeDaemonSession({
+      session: {
+        sessionId: 'botmux-atomcode-sid',
+        cliSessionId: SID,
+        cliId: 'atomcode',
+        reasoningEffort: 'high',
+        workerGeneration: 4,
+        model: 'launch-model',
+      },
+      activeModel: 'previous-spawn-model',
+      activeReasoningEffort: 'high',
+      localProcessAttestation: { cliSpawnGeneration: 1 } as DaemonSession['localProcessAttestation'],
+    });
+    const wire = wireDaemon(state);
+
+    wire.handle({ type: 'local_process_attestation', cliSpawnGeneration: 2 });
+
+    expect(state.activeModel).toBeUndefined();
+    expect(state.activeReasoningEffort).toBeUndefined();
+    const retiredCard = wire.patched.at(-1)!;
+    expect(retiredCard.model).toBe('launch-model');
+    expect(retiredCard.reasoningEffort).toBeUndefined();
+    expect(cardUsageRuntimeSegment(retiredCard, 'zh')).toBe('**launch-model**');
+
+    // The new generation's first ACP runtime reading repopulates the card.
+    wire.handle({ type: 'active_runtime', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' });
+    expect(state.activeModel).toBe('AtomGit-qwen3.8-27b');
+    expect(wire.patched.at(-1)?.model).toBe('AtomGit-qwen3.8-27b');
+    expect(cardUsageRuntimeSegment(wire.patched.at(-1)!, 'zh').startsWith('**AtomGit-qwen3.8-27b**')).toBe(true);
+  });
 });
