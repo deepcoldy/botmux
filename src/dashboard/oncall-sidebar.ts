@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ONCALL_SIDEBAR_PATH_PREFIX, parseOncallSidebarPath } from '../core/host-capability-link.js';
+import { chatAppLink, larkHosts } from '../im/lark/lark-hosts.js';
 import { OncallFormStore } from '../services/oncall-form-store.js';
 import type { OncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { ensureSelectedOncallQuery, nativeSelectionSourceType, oncallSidebarPage, oncallSidebarSource } from '../services/oncall-sidebar-link.js';
@@ -32,7 +33,7 @@ export function handleOncallSidebar(req: IncomingMessage, res: ServerResponse, u
   }
   const link = entry && !url.search && forms.readNativeSidebarLink(entry.appId, entry.id, entry.token, readPolicy);
   const page = link && entry && oncallSidebarPage(link, entry.id);
-  if (!page) {
+  if (!link || !page) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('表单入口已失效，请从最新的飞书卡片重新打开。');
     return true;
   }
@@ -52,7 +53,9 @@ export function handleOncallSidebar(req: IncomingMessage, res: ServerResponse, u
   }
 
   const nonce = randomBytes(16).toString('base64');
-  const entryData = JSON.stringify({ href: page.href, origin: page.origin, source: oncallSidebarSource(page) }).replaceAll('<', '\\u003c');
+  const brand = new URL(link).hostname === larkHosts('lark').applink ? 'lark' : 'feishu';
+  const entryData = JSON.stringify({ href: page.href, origin: page.origin, source: oncallSidebarSource(page),
+    chatLink: chatAppLink('', brand) }).replaceAll('<', '\\u003c');
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy': `default-src 'none'; base-uri 'none'; frame-src ${[page.origin, ...origins].join(' ')}; connect-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'`,
@@ -62,6 +65,7 @@ export function handleOncallSidebar(req: IncomingMessage, res: ServerResponse, u
 <script nonce="${nonce}">
 const form = document.getElementById('form');
 const entry = ${entryData};
+let openedChat = false;
 window.addEventListener('message', async event => {
   if (event.origin !== entry.origin || event.source !== form.contentWindow) return;
   if (event.data?.eventName === 'getParentUrl') {
@@ -74,10 +78,16 @@ window.addEventListener('message', async event => {
   const headers = { 'X-Oncall-Flow': String(result.oncallFlowId), 'X-Oncall-Chat': result.openChatId };
   for (const delay of [0, 500, 2000]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    let response;
     try {
-      const response = await fetch(location.pathname, { method: 'POST', headers, keepalive: true });
-      if (response.ok || response.status < 500) return;
-    } catch {}
+      response = await fetch(location.pathname, { method: 'POST', headers, keepalive: true });
+    } catch { continue; }
+    if (response.status === 204 && !openedChat) {
+      openedChat = true;
+      // The native form may already have switched chats while the receipt was in flight.
+      if (!document.hidden) location.assign(entry.chatLink + encodeURIComponent(result.openChatId));
+    }
+    if (response.status < 500) return;
   }
 });
 form.src = entry.href;

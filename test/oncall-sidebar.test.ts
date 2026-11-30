@@ -30,7 +30,7 @@ beforeEach(() => {
 });
 afterEach(() => { rmSync(dataDir, { recursive: true, force: true }); vi.useRealTimers(); vi.unstubAllEnvs(); });
 
-async function fixture(oldMarker = false, question = 'private question') {
+async function fixture(oldMarker = false, question = 'private question', appLinkHost = 'applink.feishu.cn') {
   const forms = new OncallFormStore(dataDir);
   const draft = forms.open({
     appId, ownerOpenId: owner, region: 'cn', priority: 'P2', description: 'private question', typeId: 2,
@@ -43,7 +43,7 @@ async function fixture(oldMarker = false, question = 'private question') {
   nativePage.searchParams.set('type', '2');
   nativePage.searchParams.set('region', draft.region);
   nativePage.searchParams.set('query', question);
-  const appLink = new URL('https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&width=430');
+  const appLink = new URL(`https://${appLinkHost}/client/web_url/open?mode=sidebar-semi&width=430`);
   appLink.searchParams.set('url', nativePage.href);
   await forms.use(appId, draft.id, owner, async draft => {
     draft.nativeFormLink = appLink.href;
@@ -138,15 +138,20 @@ it('revokes the issued page after a policy or target change or an existing hando
   expect(visit(page).status).toBe(404);
 });
 
-it('receives completion only from the selected native frame and records it against the issuing card', async () => {
+it.each([
+  { appLinkHost: 'applink.feishu.cn', hidden: false },
+  { appLinkHost: 'applink.larksuite.com', hidden: false },
+  { appLinkHost: 'applink.feishu.cn', hidden: true },
+])('records the selected frame receipt and opens its chat only in a visible sidebar ($appLinkHost, hidden=$hidden)', async ({ appLinkHost, hidden }) => {
   vi.stubEnv('ONCALL_SIDEBAR_LOGIN_ORIGINS', 'https://auth.example.test https://login.example.test');
-  const { draft, forms, page, nativePage } = await fixture(false, '');
+  const { draft, forms, page, nativePage } = await fixture(false, '', appLinkHost);
   const { status, body, res } = visit(page);
   expect(status).toBe(200);
   expect(res.writeHead.mock.calls[0][1]['Content-Security-Policy']).toContain(
     'frame-src https://oncall.example.test https://auth.example.test https://login.example.test;');
   const frame = { src: '', contentWindow: { postMessage: vi.fn() } };
   const listen = vi.fn();
+  const openChat = vi.fn();
   const post = vi.fn(async (path: string, options: RequestInit) => {
     const headers = new Headers(options.headers);
     const response = { setHeader: vi.fn(), writeHead: vi.fn().mockReturnThis(), end: vi.fn() };
@@ -156,8 +161,8 @@ it('receives completion only from the selected native frame and records it again
     return { ok: status === 204, status };
   });
   const script = body.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1];
-  runInNewContext(script, { document: { getElementById: () => frame }, window: { addEventListener: listen },
-    location: { pathname: page.pathname }, fetch: post, setTimeout });
+  runInNewContext(script, { document: { hidden, getElementById: () => frame }, window: { addEventListener: listen },
+    location: { pathname: page.pathname, assign: openChat }, fetch: post, setTimeout: (callback: () => void) => callback() });
   const form = new URL(frame.src);
   expect(form.searchParams.get('type')).toBe(nativePage.searchParams.get('type'));
   expect(form.searchParams.get('query')).toBe('申请人工 Oncall');
@@ -169,8 +174,17 @@ it('receives completion only from the selected native frame and records it again
   expect(post).not.toHaveBeenCalled();
   await handler({ ...event, data: { eventName: 'getParentUrl' } });
   expect(frame.contentWindow.postMessage).toHaveBeenCalledWith({ url: origin + '/chat?bm_form=' + form.searchParams.get('bm_form') }, origin);
+  await handler({ ...event, data: { ...event.data, data: { oncallFlowId: 1234, openChatId: 'https://unrelated.example.test' } } });
+  post.mockResolvedValueOnce({ ok: false, status: 409 });
   await handler(event);
-  await handler(event);
+  expect(openChat).not.toHaveBeenCalled();
+  post.mockResolvedValueOnce({ ok: false, status: 503 });
+  await Promise.all([handler(event), handler(event)]);
+  if (hidden) expect(openChat).not.toHaveBeenCalled();
+  else {
+    expect(openChat).toHaveBeenCalledTimes(1);
+    expect(openChat).toHaveBeenCalledWith(`https://${appLinkHost}/client/chat/open?openChatId=oc_destination`);
+  }
   const attempt = await forms.use(appId, draft.id, owner, async current => current.nativeSubmission!.attempts[0]);
   expect(attempt?.receipt).toEqual({ flowId: '1234', openChatId: 'oc_destination' });
 });
