@@ -30,7 +30,14 @@ export interface DurableLarkPostAdmissionOutput {
 export type DurableLarkCanonicalHandlerResult =
   | { kind: 'admitted'; session: Session }
   | { kind: 'ignored'; reason: string }
-  | { kind: 'retry'; reason: string; progressToken?: string };
+  | {
+      kind: 'retry';
+      reason: string;
+      progressToken?: string;
+      wakeKey?: string;
+      retryAfterMs?: number;
+      countsAsFailure?: true;
+    };
 
 export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryDispatchContext {
   /** Raw event data after the durable envelope identity has been validated. */
@@ -53,6 +60,14 @@ export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryD
   queuePostAdmissionOutput(output: DurableLarkPostAdmissionOutput): void;
   /** 仅在本轮 canonical admission 提交后排入生命周期请求。 */
   queuePostAdmissionControl(event: DurableInboxEvent): void;
+  /**
+   * Write this message's canonical Session admission before the handler returns.
+   * A new topic's opening turn may wait for a slow startup receipt; persisting
+   * early ensures a replica replaying the message after failover can take over
+   * the same logical Session instead of creating a duplicate. The final
+   * admission merges idempotently.
+   */
+  admitSessionEarly(session: Session): Promise<void>;
 }
 
 export interface DurableLarkCanonicalDispatchOptions {
@@ -62,6 +77,38 @@ export interface DurableLarkCanonicalDispatchOptions {
     message: DurableLarkMessageClaim,
     context: DurableLarkCanonicalHandlerContext,
   ): Promise<DurableLarkCanonicalHandlerResult>;
+  /** Waits between admission commit attempts after a thrown store error. */
+  admissionRetryDelaysMs?: readonly number[];
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Observer for an admission attempt that threw and will be retried. */
+  onAdmissionRetry?: (input: { eventId: string; attempt: number; error: unknown }) => void;
+}
+
+/**
+ * The handler has already applied local side effects for an admitted message,
+ * so a single failed provider request must not turn into an Inbox redelivery
+ * that finds the message already handled and drops it with no canonical
+ * Session. The admission write merges from the current record under the same
+ * owner, so retrying a failed or unknown-outcome attempt is idempotent.
+ */
+export const DURABLE_CANONICAL_ADMISSION_RETRY_DELAYS_MS: readonly number[] = [200, 500, 1_000, 2_000, 4_000];
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortError(signal));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -139,6 +186,13 @@ export function createDurableLarkCanonicalDispatch(
           }
           outputs.push(JSON.parse(JSON.stringify(output)) as DurableLarkPostAdmissionOutput);
         },
+        async admitSessionEarly(session) {
+          if (context.signal.aborted) throw abortError(context.signal);
+          const admitted = await admitDurableLarkSession({ facade: options.facade, message, session });
+          if (admitted.kind !== 'committed') {
+            throw new Error(`durable canonical early admission failed: ${admitted.kind}`);
+          }
+        },
         queuePostAdmissionControl(event) {
           if (!acceptingOutputs) {
             throw new Error('durable canonical post-admission control was queued after handler completion');
@@ -180,12 +234,23 @@ export function createDurableLarkCanonicalDispatch(
       if (!reason || reason.length > 512) {
         throw new Error('durable canonical retry result requires a bounded reason');
       }
+      const wakeKey = result.wakeKey?.trim();
+      if (wakeKey !== undefined && (!wakeKey || wakeKey.length > 512)) {
+        throw new Error('durable canonical retry wakeKey must be bounded');
+      }
+      const retryAfterMs = result.retryAfterMs;
+      if (retryAfterMs !== undefined && (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0)) {
+        throw new Error('durable canonical retryAfterMs must be a positive finite number');
+      }
       return {
         kind: 'retry',
         reason,
         ...(typeof result.progressToken === 'string' && result.progressToken
           ? { progressToken: result.progressToken.slice(0, 256) }
           : {}),
+        ...(wakeKey ? { wakeKey } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        ...(result.countsAsFailure ? { countsAsFailure: true as const } : {}),
       };
     }
     if (result.kind === 'ignored') {
@@ -201,11 +266,26 @@ export function createDurableLarkCanonicalDispatch(
     if (result.kind !== 'admitted' || !result.session) {
       throw new Error('durable canonical handler returned an invalid result');
     }
-    const admitted = await admitDurableLarkSession({
-      facade: options.facade,
-      message,
-      session: result.session,
-    });
+    const retryDelays = options.admissionRetryDelaysMs ?? DURABLE_CANONICAL_ADMISSION_RETRY_DELAYS_MS;
+    const sleep = options.sleep ?? abortableSleep;
+    let admitted: Awaited<ReturnType<typeof admitDurableLarkSession>>;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        admitted = await admitDurableLarkSession({
+          facade: options.facade,
+          message,
+          session: result.session,
+        });
+        break;
+      } catch (error) {
+        if (context.signal.aborted || attempt >= retryDelays.length) throw error;
+        try {
+          options.onAdmissionRetry?.({ eventId: message.eventId, attempt: attempt + 1, error });
+        } catch { /* observers cannot alter admission */ }
+        await sleep(retryDelays[attempt]!, context.signal);
+        if (context.signal.aborted) throw abortError(context.signal);
+      }
+    }
     if (admitted.kind !== 'committed') {
       throw new Error(`durable canonical Session admission failed: ${admitted.kind}`);
     }

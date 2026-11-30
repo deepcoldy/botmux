@@ -373,6 +373,9 @@ export interface DaemonSession {
     rebuild?: { repo: string; branch: string };
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
+  /** In-memory guard preventing idle retirement while a durable primary inbox
+   *  message is actively waiting to be admitted on this Session. */
+  durableIngressWaitingUntil?: number;
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** Exact structured scheduled input (content + trustedCaller/linkRefs) built
    *  for a fresh scheduled fire. A refused durable admission keeps it here so

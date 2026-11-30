@@ -386,6 +386,7 @@ describe('durable inbox primary consumer', () => {
       workerId: 'primary-boot',
       concurrency: 1,
       intervalMs: 60_000,
+      now: () => 8_000,
       dispatch: async () => ({ kind: 'committed' } as never),
     });
     await consumer.ready;
@@ -403,6 +404,7 @@ describe('durable inbox primary consumer', () => {
       workerId: 'primary-boot',
       concurrency: 1,
       intervalMs: 60_000,
+      now: () => 8_000,
       dispatch: async message => {
         const result = committed(message);
         return {
@@ -541,5 +543,85 @@ describe('durable inbox primary consumer', () => {
     await sawAbort.promise;
     await consumer.ready;
     expect(store.completeInboxClaim).not.toHaveBeenCalled();
+  });
+
+  it('parks a wakeKey retry and redelivers immediately when wakeRetry fires', async () => {
+    let clock = 1_000;
+    const retried: Array<{ claim: InboxClaim; visibleAt: number }> = [];
+    const store = inboxStore({ claims: [claim('om_parked')], retried });
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      retryDelayMs: 5_000,
+      now: () => clock,
+      dispatch: async () => ({
+        kind: 'retry',
+        reason: 'active turn in progress',
+        wakeKey: 'session:sess-1',
+      }),
+    });
+    await consumer.ready;
+    expect(retried).toHaveLength(0);
+
+    clock = 1_200;
+    consumer.wakeRetry('session:sess-1');
+    await vi.waitFor(() => expect(retried).toHaveLength(1));
+    expect(retried[0]!.visibleAt).toBe(1_200);
+    await consumer.stop();
+  });
+
+  it('pauses and resumes claims, counts consecutive countsAsFailure retries, and reports claim timing', async () => {
+    let clock = 1_000;
+    const timings: unknown[] = [];
+    const exhausted: unknown[] = [];
+    const completed: InboxClaim[] = [];
+    const baseClaim = claim('om_fail');
+    const c1 = { ...baseClaim, event: { ...baseClaim.event, createdAt: 900 } };
+    const c2 = { ...baseClaim, event: { ...baseClaim.event, createdAt: 900 }, attempts: 2 };
+    const okClaim = claim('om_ok');
+    const c3 = { ...okClaim, event: { ...okClaim.event, createdAt: 950 } };
+    const store = inboxStore({ claims: [c1, c2, c3], completed });
+
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 2,
+      now: () => clock,
+      dispatch: async message => {
+        clock += 50;
+        if (message.messageId === 'om_fail') {
+          return { kind: 'retry', reason: 'receipt timed out', countsAsFailure: true };
+        }
+        return committed(message);
+      },
+      onExhausted: entry => { exhausted.push(entry); },
+      onClaimSettled: timing => { timings.push(timing); },
+    });
+    await consumer.ready;
+    expect(exhausted).toHaveLength(1);
+    expect(completed.map(c => c.event.eventId)).toEqual([
+      'im.message.receive_v1:cli_test:om_fail',
+      'im.message.receive_v1:cli_test:om_ok',
+    ]);
+    expect(timings).toHaveLength(1);
+    expect(timings[0]).toMatchObject({ eventId: 'im.message.receive_v1:cli_test:om_ok', heldMs: 50 });
+
+    consumer.pauseClaims();
+    const afterPause = claim('om_paused');
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => ({
+      ...afterPause,
+      workerId: input.workerId,
+    }));
+    consumer.wake();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(completed.some(c => c.event.eventId === afterPause.event.eventId)).toBe(false);
+
+    consumer.resumeClaims();
+    await vi.waitFor(() => expect(completed.some(c => c.event.eventId === afterPause.event.eventId)).toBe(true));
+    await consumer.stop();
   });
 });

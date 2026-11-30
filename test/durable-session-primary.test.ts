@@ -23,6 +23,7 @@ import {
   admitDurableLarkSession,
   checkpointDurableLarkSession,
   claimDurableLarkActiveSession,
+  commitDurableLarkBackgroundClose,
   commitDurableLarkSessionControl,
   durablePrimarySessionProjection,
   listValidDurablePrimarySessions,
@@ -716,5 +717,46 @@ describe('durable primary Session admission', () => {
       onInvalid,
     )).toEqual([expect.objectContaining({ sessionId: 'session-1' })]);
     expect(onInvalid).toHaveBeenCalledWith(invalid, expect.any(Error));
+  });
+
+  it('releases the Session lease after background close commits or finds canonical already closed', async () => {
+    const tempBase = join(homedir(), 'temp');
+    mkdirSync(tempBase, { recursive: true });
+    const dir = mkdtempSync(join(tempBase, 'botmux-bg-close-lease-'));
+    try {
+      const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 100 });
+      const facade = createDurableSessionFacade({
+        store,
+        ownerId: 'bg-close-owner',
+        keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+      });
+      const activeSession = session();
+      await admitDurableLarkSession({ facade, message: message('om_bg_close'), session: activeSession });
+      expect(facade.ownsLease('om_root::cli_test')).toBe(true);
+
+      const closed = { ...activeSession, status: 'closed' as const, closedAt: '2026-10-09T00:05:00.000Z' };
+      const committed = await commitDurableLarkBackgroundClose({
+        facade,
+        session: closed,
+        reason: 'group-idle-close',
+      });
+      expect(committed.kind).toBe('committed');
+      expect(facade.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+
+      // Re-running after canonical is already closed must not leak or renew a lease.
+      const repeated = await commitDurableLarkBackgroundClose({
+        facade,
+        session: closed,
+        reason: 'group-idle-close',
+      });
+      expect(repeated).toEqual({ kind: 'not_applicable', reason: 'canonical Session is already closed' });
+      expect(facade.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+      await facade.stop();
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
