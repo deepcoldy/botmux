@@ -473,11 +473,27 @@ export function contentCompatible(a: string, b: string): boolean {
 }
 
 export function describeTraexRuntimeBlockers(blockers: readonly TraexRuntimeBlocker[]): string {
-  return blockers.map((blocker) => {
+  // One process may have several owner handles after persistent reattachment.
+  // Group diagnostics only; never remove occupancy or collapse distinct
+  // content claims in the registry to make a start look safe.
+  const groups = new Map<string, { blocker: TraexRuntimeBlocker; count: number }>();
+  for (const blocker of blockers) {
+    const key = blocker.pid !== undefined
+      ? `${blocker.pid}:${blocker.comboKey}:${blocker.fixedPath}`
+      : blocker.occupantId;
+    const group = groups.get(key);
+    if (!group) groups.set(key, { blocker, count: 1 });
+    else {
+      group.count += 1;
+      if (blocker.phase === 'running') group.blocker = blocker;
+    }
+  }
+  return [...groups.values()].map(({ blocker, count }) => {
     const version = blocker.comboKey ? `content ${blocker.comboKey.slice(0, 12)}` : 'unknown content';
     const pid = blocker.pid !== undefined ? `, pid ${blocker.pid}` : '';
-    const pinned = blocker.fixedPath ? ', pinned old executable' : '';
-    return `${version} (${blocker.phase}${pid}${pinned})`;
+    const pinned = blocker.fixedPath ? ', pinned executable' : '';
+    const aliases = count > 1 ? `, ${count} registrations` : '';
+    return `${version} (${blocker.phase}${pid}${pinned}${aliases})`;
   }).join('; ');
 }
 
@@ -607,11 +623,28 @@ function withoutStaleCliBirth(
 export async function markTraexRuntimeRunning(
   domain: TraexRuntimeDomain,
   occupantId: string,
-  detail: { cliPid: number; cliStart?: string; snapshotDir?: string; comboKey?: string; installSignature?: string; now?: number },
+  detail: {
+    cliPid: number; cliStart?: string; snapshotDir?: string; comboKey?: string; installSignature?: string; now?: number;
+    /** Fresh mapped-image proof, rechecked inside the lock. Only this proof
+     * permits repairing old unknown reattach aliases; pid+birth is not enough. */
+    validateContent?: () => boolean;
+  },
 ): Promise<boolean> {
-  return mutateOccupant(domain, occupantId, (occupant, now) => {
+  const locked = await withExclusiveFileLock(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, () => {
+    const read = readRegistry(domain);
+    if (read.kind !== 'ok') return false;
+    const occupant = read.registry.occupants.find(row => row.occupantId === occupantId);
+    if (!occupant) return false;
+    const proven = !!detail.comboKey && detail.validateContent?.() === true;
+    if (detail.validateContent && !proven) return false;
+    const now = detail.now ?? Date.now();
     const current = withoutStaleCliBirth(occupant, detail);
-    return {
+    // A PID can exec again without changing its birth tuple. Acquisition may
+    // have inherited a historical key, but fresh image proof that contradicts
+    // it must never leave that key authorizing an overlap with the old bytes.
+    // Do not relabel the old writer tree: downgrade this handle to unknown.
+    const contentConflict = proven && current.comboKey !== '' && current.comboKey !== detail.comboKey;
+    const updated: TraexRuntimeOccupant = {
       ...current,
       phase: 'running',
       cliPid: detail.cliPid,
@@ -624,7 +657,32 @@ export async function markTraexRuntimeRunning(
       heartbeatAt: now,
       leaseUntil: now + TRAEX_RUNTIME_LEASE_MS,
     };
+    if (contentConflict) {
+      updated.comboKey = '';
+      delete updated.installSignature;
+    }
+    const occupants = read.registry.occupants.map(row => {
+      if (row.occupantId === occupantId) return updated;
+      // A reconnect often learns its PID only AFTER reserving. Older workers
+      // left unknown aliases of that very leaf, which otherwise block forever
+      // even after this worker has proven its content. Preserve owner handles,
+      // phases and helper/group holds; do not infer proof for another process
+      // or overwrite a previously proven (possibly conflicting) identity.
+      if (!proven || updated.comboKey !== detail.comboKey || !detail.cliStart
+        || row.comboKey !== '' || row.occupancyOnly !== true || row.snapshotDir || row.deathUnproven
+        || row.cliPid !== detail.cliPid || row.cliStart !== detail.cliStart) return row;
+      const { installSignature: _oldSignature, ...rest } = row;
+      void _oldSignature;
+      return {
+        ...rest,
+        comboKey: detail.comboKey!,
+        ...(detail.installSignature ? { installSignature: detail.installSignature } : {}),
+      };
+    });
+    writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants });
+    return !contentConflict;
   });
+  return locked.acquired && locked.value;
 }
 
 /**

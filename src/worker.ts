@@ -552,7 +552,7 @@ import {
   acquireTraexRuntimeOccupancy,
   applyTraexRuntimeOwnershipEnv,
   assertTraexOpaqueLaunchEntry,
-  captureTraexRunningContentIdentity,
+  captureTraexRunningPidContentIdentity,
   daemonBirthIdentity,
   traexLaunchUsesSharedRuntimeGate,
   type TraexRuntimeBlocker,
@@ -37999,8 +37999,7 @@ async function registerAdoptedTraexRuntime(
   traexRuntimeLeaseContext = context;
   startTraexSpawnLeaseHeartbeat(context);
   if (cliPid) {
-    const running = readRunningExeIdentity(cliPid, cliStart);
-    void (running ? captureTraexRunningContentIdentity(running) : Promise.resolve(undefined))
+    void captureTraexRunningPidContentIdentity(cliPid, cliStart)
       .then(identity => context.settled ? undefined : context.lease.markRunning(cliPid, cliStart, identity))
       .catch(error => log(`[traex-runtime] adopted runtime identity backfill failed: ${String(error)}`));
   }
@@ -40249,11 +40248,9 @@ async function spawnCliBody(
   const captureRunningContentKey = async (
     pid: number,
     cliStart?: string,
-  ): Promise<{ comboKey: string; installSignature?: string } | undefined> => {
-    const running = readRunningExeIdentity(pid, cliStart);
-    if (!running) return undefined;
+  ): Promise<{ comboKey: string; installSignature?: string; validateContent: () => boolean } | undefined> => {
     try {
-      return await captureTraexRunningContentIdentity(running);
+      return await captureTraexRunningPidContentIdentity(pid, cliStart);
     } catch (err) {
       log(`[traex-runtime] could not capture content identity for pid ${pid}: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
