@@ -21059,20 +21059,29 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // the journaled turn instead of letting shouldSynthesizeJournalInterruption
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
-          const flushCleanAntigravityColdResume = structuredBridgeIs('antigravity')
+          let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
+          if (structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
             && typeof drainAntigravityTranscriptForRestartScan === 'function'
-            && typeof antigravityRestartTurnOpen === 'function'
-            && !antigravityRestartTurnOpen(
-              drainAntigravityTranscriptForRestartScan(rolloutPath, recoveryPlan.fromOffset, preRestartBeforeMs),
+            && typeof antigravityRestartTurnOpen === 'function') {
+            const scan = drainAntigravityTranscriptForRestartScan(
+              rolloutPath,
+              recoveryPlan.fromOffset,
               preRestartBeforeMs,
             );
+            if (!antigravityRestartTurnOpen(scan, preRestartBeforeMs)) {
+              verifiedColdResumeFinal = scan.flushedTrailingFinal;
+            }
+          }
           const result = structuredBridgeIngestPath(
             rolloutPath,
             recoveryPlan.fromOffset,
-            flushCleanAntigravityColdResume ? { flushAntigravityTrailingFinal: true } : {},
+            verifiedColdResumeFinal ? {
+              flushAntigravityTrailingFinal: true,
+              expectedAntigravityTrailingFinal: verifiedColdResumeFinal,
+            } : {},
           );
           const minMarkTime = Math.min(...restorable.map(e => e.markTimeMs));
           const cutoff = minMarkTime - 5_000;

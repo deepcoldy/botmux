@@ -148,6 +148,12 @@ function genericDoneRecord(step: number, iso: string, content: string) {
   };
 }
 
+function stepless(record: Record<string, unknown>): Record<string, unknown> {
+  const copy = { ...record };
+  delete copy.step_index;
+  return copy;
+}
+
 function buildProductionRecords(opts: {
   includeManualSuspend?: boolean;
   tailRecord?: Record<string, unknown> | null;
@@ -646,6 +652,44 @@ describe('Antigravity folded follow-up + host final + manual_suspend settlement'
       },
     ]);
   });
+
+  it('keeps the pending veto until a folded successor clears, then settles an exact-final host', () => {
+    const successorTaskId = `${CONVERSATION_ID}/task-folded-successor`;
+    const h = createWorkerBridgeHarness({
+      markers: [makeMarker({
+        turnId: HOST_TURN_ID,
+        sentAtMs: Date.parse('2026-12-01T16:26:41Z'),
+        responseKind: 'final',
+        messageId: 'om_final_host_before_successor_done',
+      })],
+    });
+    h.queue.mark(HOST_TURN_ID, larkEnvelope(HOST_TURN_ID, 'Host work'), Date.parse('2026-12-01T16:21:00Z'));
+    h.queue.mark(FOLDED_TURN_ID, larkEnvelope(FOLDED_TURN_ID, 'Folded work'), Date.parse('2026-12-01T16:26:34Z'));
+    writePaired([
+      userRecord(1, '2026-12-01T16:21:03Z', HOST_TURN_ID, 'Host work'),
+      bgRunningRecord(2, '2026-12-01T16:24:50Z', `${CONVERSATION_ID}/task-host-before-fold`),
+      userRecord(3, '2026-12-01T16:26:35Z', FOLDED_TURN_ID, 'Folded work'),
+      bgRunningRecord(4, '2026-12-01T16:26:40Z', successorTaskId),
+    ]);
+
+    // This path deliberately reports live work without emitting while the
+    // successor is pending. Once that exact task settles, the same host's
+    // already-delivered final can be promoted without waiting for another send.
+    expect(h.scope.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.emittedTerminals).toEqual([]);
+
+    appendPaired([
+      bgDoneSystemRecord(5, '2026-12-01T16:27:00Z', successorTaskId, 'successor done'),
+    ]);
+    expect(h.scope.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.emittedTerminals).toEqual([
+      {
+        turnId: HOST_TURN_ID,
+        status: 'completed',
+        outputDisposition: 'explicit_final_delivered',
+      },
+    ]);
+  });
 });
 
 describe('Strict negative cases — never mask real interruptions or foreign/progress deliveries', () => {
@@ -942,7 +986,7 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
     expect(scope.log).not.toHaveBeenCalledWith(expect.stringContaining('turnOpen=true'));
   });
 
-  it('does not synthesize turnOpen=true during baseline-existing cold resume when .structured journal predates the 2-tick quiet flush, while still reporting unfinished turns', () => {
+  describe('baseline-existing cold resume with a journaled trailing final', () => {
     const now = Date.now();
     const tHost = now - 60_000;
     const tBg1 = now - 50_000;
@@ -950,19 +994,39 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
     const tBg1Done = now - 30_000;
     const tFinal = now - 10_000;
     const tBefore = now - 2_000;
-    const foldedText = larkEnvelope(FOLDED_TURN_ID, 'Quick status check while task 1 runs?');
 
-    const runAttach = (records: Record<string, unknown>[]) => {
+    const runAttach = (
+      records: Record<string, unknown>[],
+      opts: {
+        preAttachTurn?: { turnId: string; body: string; markTimeMs: number };
+        journalTurn?: { turnId: string; body: string; markTimeMs: number };
+      } = {},
+    ) => {
+      const journalTurn = opts.journalTurn ?? {
+        turnId: FOLDED_TURN_ID,
+        body: 'Quick status check while task 1 runs?',
+        markTimeMs: tFolded - 500,
+      };
+      const drainedEvents: Array<{ kind: string; text: string; timestampMs: number }> = [];
+      const emitBatches: Array<Array<{ turnId: string; finalText?: string; terminalStatus?: string }>> = [];
+      const recovery = { restored: 0 };
       writePaired(records);
       const journalPath = join(tempRoot, `${SESSION_ID}.structured`);
       writeBridgeTurnJournal(journalPath, [{
-        turnId: FOLDED_TURN_ID,
+        turnId: journalTurn.turnId,
         jsonlPath: fullPath,
         offsetAtMark: 0,
-        markTimeMs: tFolded - 500,
-        contentFingerprint: foldedText,
+        markTimeMs: journalTurn.markTimeMs,
+        fingerprint: larkEnvelope(journalTurn.turnId, journalTurn.body),
       }]);
       const queue = new CodexBridgeQueue();
+      if (opts.preAttachTurn) {
+        queue.mark(
+          opts.preAttachTurn.turnId,
+          larkEnvelope(opts.preAttachTurn.turnId, opts.preAttachTurn.body),
+          opts.preAttachTurn.markTimeMs,
+        );
+      }
       const scope: Record<string, any> = {
         sessionId: SESSION_ID,
         lastInitConfig: { cliId: 'antigravity', adoptMode: false },
@@ -997,7 +1061,11 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
         selectRestorableBridgeTurns,
         readBridgeTurnJournal,
         planBridgeTurnRecovery,
-        restoreCodexAdoptTurns,
+        restoreCodexAdoptTurns: (...args: Parameters<typeof restoreCodexAdoptTurns>) => {
+          const result = restoreCodexAdoptTurns(...args);
+          recovery.restored = result.restored;
+          return result;
+        },
         selectStaleRestoredJournalTurns,
         shouldSynthesizeJournalInterruption,
         baselineJsonlCursor,
@@ -1009,9 +1077,25 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
         mergeInterruptedWork,
         withoutReportedTasks,
         hasInterruptedWork,
-        structuredBridgeIngestPath: (p: string, off: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
-          drainAntigravityTranscript(p, off, {}, { adoptMode: false, flushTrailingFinal: opts?.flushAntigravityTrailingFinal === true }),
-        emitReadyCodexTurns: vi.fn(),
+        structuredBridgeIngestPath: (p: string, off: number, opts?: {
+          flushAntigravityTrailingFinal?: boolean;
+          expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
+        }) => {
+          const result = drainAntigravityTranscript(p, off, {}, {
+            adoptMode: false,
+            flushTrailingFinal: opts?.flushAntigravityTrailingFinal === true,
+            expectedTrailingFinal: opts?.expectedAntigravityTrailingFinal,
+          });
+          drainedEvents.push(...result.events.map(event => ({ kind: event.kind, text: event.text, timestampMs: event.timestampMs })));
+          return result;
+        },
+        emitReadyCodexTurns: vi.fn(() => {
+          emitBatches.push(queue.drainEmittable().map(turn => ({
+            turnId: turn.turnId,
+            finalText: turn.finalText,
+            terminalStatus: turn.terminalStatus,
+          })));
+        }),
         checkpointStructuredBridgeRecovery: vi.fn(),
         checkpointCodexAdoptRecovery: vi.fn(),
         idleDetector: { fireIdle: vi.fn() },
@@ -1026,31 +1110,94 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       scope.scanRestartInterruption = loadWorkerFunction('scanRestartInterruption', scope);
       const attach = loadWorkerFunction<(path: string, mode: 'baseline-existing') => void>('codexBridgeAttach', scope);
       attach(fullPath, 'baseline-existing');
-      return { scope, queue };
+      return { scope, queue, drainedEvents, emitBatches, recovery };
     };
 
-    // Positive: cleanly completed turn suspended before the 2-tick quiet flush.
-    const clean = runAttach([
-      userRecord(205, new Date(tHost).toISOString(), HOST_TURN_ID, 'Execute multi-stage long workflow'),
-      bgRunningRecord(233, new Date(tBg1).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'bg_task_1'),
-      userRecord(235, new Date(tFolded).toISOString(), FOLDED_TURN_ID, 'Quick status check while task 1 runs?'),
-      bgDoneSystemRecord(245, new Date(tBg1Done).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'done'),
-      genericDoneRecord(302, new Date(tFinal - 1_000).toISOString(), 'botmux send --response-kind final'),
-      plannerRecord(305, new Date(tFinal).toISOString(), 'BOTMUX_NOTHING_TO_SEND'),
-    ]);
-    expect(clean.scope.pendingRestartInterruption).toBeUndefined();
-    expect(selectStaleRestoredJournalTurns(clean.queue.peek())).toEqual([]);
-    expect(clean.scope.emitReadyCodexTurns).toHaveBeenCalled();
+    it('restores a clean final without masking a genuinely unfinished turn', () => {
+      // Positive: cleanly completed turn suspended before the 2-tick quiet flush.
+      const clean = runAttach([
+        userRecord(205, new Date(tHost).toISOString(), HOST_TURN_ID, 'Execute multi-stage long workflow'),
+        bgRunningRecord(233, new Date(tBg1).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'bg_task_1'),
+        userRecord(235, new Date(tFolded).toISOString(), FOLDED_TURN_ID, 'Quick status check while task 1 runs?'),
+        bgDoneSystemRecord(245, new Date(tBg1Done).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'done'),
+        genericDoneRecord(302, new Date(tFinal - 1_000).toISOString(), 'botmux send --response-kind final'),
+        plannerRecord(305, new Date(tFinal).toISOString(), 'BOTMUX_NOTHING_TO_SEND'),
+      ]);
+      expect(clean.scope.pendingRestartInterruption).toBeUndefined();
+      expect(clean.recovery.restored).toBeGreaterThan(0);
+      expect(clean.drainedEvents).toContainEqual(expect.objectContaining({
+        kind: 'assistant_final',
+        text: 'BOTMUX_NOTHING_TO_SEND',
+      }));
+      expect(clean.emitBatches.flat()).toContainEqual(expect.objectContaining({
+        turnId: FOLDED_TURN_ID,
+        finalText: 'BOTMUX_NOTHING_TO_SEND',
+      }));
+      expect(selectStaleRestoredJournalTurns(clean.queue.peek())).toEqual([]);
+      expect(clean.scope.emitReadyCodexTurns).toHaveBeenCalled();
 
-    // Negative: genuinely unfinished turn (missing step 305) MUST still report turnOpen=true.
-    const unfinished = runAttach([
-      userRecord(205, new Date(tHost).toISOString(), HOST_TURN_ID, 'Execute multi-stage long workflow'),
-      bgRunningRecord(233, new Date(tBg1).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'bg_task_1'),
-      userRecord(235, new Date(tFolded).toISOString(), FOLDED_TURN_ID, 'Quick status check while task 1 runs?'),
-      bgDoneSystemRecord(245, new Date(tBg1Done).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'done'),
-      genericDoneRecord(302, new Date(tFinal - 1_000).toISOString(), 'botmux send --response-kind final'),
-    ]);
-    expect(unfinished.scope.pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
+      // Negative: genuinely unfinished turn (missing step 305) MUST still report turnOpen=true.
+      const unfinished = runAttach([
+        userRecord(205, new Date(tHost).toISOString(), HOST_TURN_ID, 'Execute multi-stage long workflow'),
+        bgRunningRecord(233, new Date(tBg1).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'bg_task_1'),
+        userRecord(235, new Date(tFolded).toISOString(), FOLDED_TURN_ID, 'Quick status check while task 1 runs?'),
+        bgDoneSystemRecord(245, new Date(tBg1Done).toISOString(), `${CONVERSATION_ID}/task-bg-1`, 'done'),
+        genericDoneRecord(302, new Date(tFinal - 1_000).toISOString(), 'botmux send --response-kind final'),
+      ]);
+      expect(unfinished.scope.pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
+      expect(unfinished.recovery.restored).toBeGreaterThan(0);
+      expect(unfinished.emitBatches.flat()).toEqual([]);
+    });
+
+    it('does not let a verified pre-restart candidate flush a marked post-restart successor final', () => {
+      const postRestartTurnId = 'om_after_resume_quiet_window';
+      const postRestartCandidate = 'New turn candidate still waiting for quiet confirmation';
+      const result = runAttach([
+        userRecord(1, new Date(tHost).toISOString(), HOST_TURN_ID, 'Old question'),
+        plannerRecord(2, new Date(tHost + 1_000).toISOString(), 'old complete answer'),
+        userRecord(3, new Date(tBefore + 1_000).toISOString(), postRestartTurnId, 'New input after resume'),
+        plannerRecord(4, new Date(tBefore + 2_000).toISOString(), postRestartCandidate),
+      ], {
+        journalTurn: {
+          turnId: HOST_TURN_ID,
+          body: 'Old question',
+          markTimeMs: tHost - 500,
+        },
+        preAttachTurn: {
+          turnId: postRestartTurnId,
+          body: 'New input after resume',
+          markTimeMs: tBefore + 500,
+        },
+      });
+
+      expect(result.scope.pendingRestartInterruption).toBeUndefined();
+      expect(result.recovery.restored).toBeGreaterThan(0);
+      expect(result.emitBatches.flat()).toContainEqual(expect.objectContaining({
+        turnId: HOST_TURN_ID,
+        finalText: 'old complete answer',
+      }));
+      expect(result.emitBatches.flat().some(turn => turn.turnId === postRestartTurnId)).toBe(false);
+      expect(result.drainedEvents).not.toContainEqual(expect.objectContaining({
+        kind: 'assistant_final',
+        text: postRestartCandidate,
+      }));
+      const successor = result.queue.peek().find(turn => turn.turnId === postRestartTurnId);
+      expect(successor?.started).toBe(true);
+      expect(successor?.finalText).toBeUndefined();
+
+      // The blocked cold flush must not drop the successor candidate: a later
+      // viewport-confirmed quiet flush still releases exactly this retained state.
+      const quiet = drainAntigravityTranscript(
+        fullPath,
+        result.scope.codexBridgeOffset,
+        result.scope.structuredBridgeDriverState,
+        { flushTrailingFinal: true },
+      );
+      expect(quiet.events).toContainEqual(expect.objectContaining({
+        kind: 'assistant_final',
+        text: postRestartCandidate,
+      }));
+    });
   });
 
   it('reports turnOpen=false for a normal completed single turn with trailing CHECKPOINT, pure Reminder, or post-restart torn tail', () => {
@@ -1090,6 +1237,75 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       plannerRecord(3, '2026-12-01T17:19:09Z', 'Resumed process reply'),
     ]);
     expect(runScan().pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
+  });
+
+  it('retires a uniquely attributable folded host task on a legacy single-task cancellation', () => {
+    writePaired([
+      userRecord(1, '2026-12-01T17:00:00Z', HOST_TURN_ID, 'Run one background task'),
+      bgRunningRecord(2, '2026-12-01T17:00:05Z', `${CONVERSATION_ID}/task-cancel-one`),
+      userRecord(3, '2026-12-01T17:00:10Z', FOLDED_TURN_ID, 'Folded follow-up'),
+      {
+        step_index: 4,
+        created_at: '2026-12-01T17:00:15Z',
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: 'Task was cancelled',
+      },
+      plannerRecord(5, '2026-12-01T17:00:20Z', 'Folded answer'),
+    ]);
+    const scan = drainAntigravityTranscriptForRestartScan(fullPath, 0, RESUME_BEFORE_MS);
+    expect(scan.events).toContainEqual(expect.objectContaining({
+      kind: 'assistant_final',
+      text: 'Folded answer',
+    }));
+    expect(antigravityRestartTurnOpen(scan, RESUME_BEFORE_MS)).toBe(false);
+    expect(runScan().pendingRestartInterruption).toBeUndefined();
+  });
+
+  it('keeps a single-task cancellation ambiguous when two folded host tasks are still open', () => {
+    writePaired([
+      userRecord(1, '2026-12-01T17:00:00Z', HOST_TURN_ID, 'Run two background tasks'),
+      bgRunningRecord(2, '2026-12-01T17:00:05Z', `${CONVERSATION_ID}/task-cancel-a`),
+      bgRunningRecord(3, '2026-12-01T17:00:06Z', `${CONVERSATION_ID}/task-cancel-b`),
+      userRecord(4, '2026-12-01T17:00:10Z', FOLDED_TURN_ID, 'Folded follow-up'),
+      {
+        step_index: 5,
+        created_at: '2026-12-01T17:00:15Z',
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: 'Task was cancelled',
+      },
+      plannerRecord(6, '2026-12-01T17:00:20Z', 'Folded answer'),
+    ]);
+    const scan = drainAntigravityTranscriptForRestartScan(fullPath, 0, RESUME_BEFORE_MS);
+    expect(scan.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    expect(antigravityRestartTurnOpen(scan, RESUME_BEFORE_MS)).toBe(true);
+  });
+
+  it('uses the same pure-stepless error recovery semantics for live delivery and restart scan', () => {
+    writePaired([
+      stepless(userRecord(0, '2026-12-01T17:00:00Z', HOST_TURN_ID, 'Legacy question')),
+      {
+        created_at: '2026-12-01T17:00:05Z',
+        source: 'SYSTEM',
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        content: 'Transient legacy error',
+      },
+      stepless(plannerRecord(0, '2026-12-01T17:00:10Z', 'Recovered answer')),
+    ]);
+    const live = drainAntigravityTranscript(fullPath, 0, {}, { flushTrailingFinal: true });
+    expect(live.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual([
+      'Recovered answer',
+    ]);
+    const scan = drainAntigravityTranscriptForRestartScan(fullPath, 0, RESUME_BEFORE_MS);
+    expect(scan.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual([
+      'Recovered answer',
+    ]);
+    expect(antigravityRestartTurnOpen(scan, RESUME_BEFORE_MS)).toBe(false);
+    expect(runScan().pendingRestartInterruption).toBeUndefined();
   });
 
   it.each([
@@ -1135,6 +1351,20 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
           content: 'fatal model error',
         },
       }),
+    },
+    {
+      label: 'pure legacy error discards an older candidate without a recovery reply',
+      records: [
+        stepless(userRecord(0, '2026-12-01T17:00:00Z', HOST_TURN_ID, 'Legacy question')),
+        stepless(plannerRecord(0, '2026-12-01T17:00:04Z', 'Stale answer from before the error')),
+        {
+          created_at: '2026-12-01T17:00:05Z',
+          source: 'SYSTEM',
+          type: 'ERROR_MESSAGE',
+          status: 'DONE',
+          content: 'Unrecovered legacy error',
+        },
+      ],
     },
     {
       label: 'ended on non-DONE PLANNER_RESPONSE (status=RUNNING)',

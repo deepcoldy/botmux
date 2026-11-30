@@ -1188,6 +1188,11 @@ function foldRecord(
     const legacySteplessContent = !state.errorLatchMixed
       && state.errorStep === undefined
       && step === undefined;
+    // A pure legacy ERROR -> DONE content sequence is the recovery signal that
+    // the live quiet flush already accepts. Clear its latch when this NEW
+    // candidate is created; mixed/indexed errors retain the strict newer-step
+    // requirement, and an error still discards any older candidate outright.
+    const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
     if (nextErrorLatch.endedWithError && !legacySteplessContent) {
       // An active error latch blocks content-only candidates unless logical
       // recovery is proven (`step > errorStep`) or both records are pure
@@ -1208,7 +1213,7 @@ function foldRecord(
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
-      ...nextErrorLatch,
+      ...acceptedErrorLatch,
     };
   }
 
@@ -1495,6 +1500,11 @@ export interface AntigravityRestartScanResult {
    *  an unrecovered error, a torn trailing record, or unclosed non-final
    *  activity (used when `fromOffset > 0` truncated the opening `USER_INPUT`). */
   hasUnclosedTailActivity: boolean;
+  /** The exact pre-restart candidate this scan actually flushed, plus the
+   *  complete-line offset at which it was verified. A cold-recovery ingest may
+   *  flush only this identity; a post-restart candidate must await its own
+   *  viewport-confirmed quiet tick. */
+  flushedTrailingFinal?: { uuid: string; offset: number };
   state: AntigravityTranscriptState;
 }
 
@@ -1595,6 +1605,15 @@ export function drainAntigravityTranscriptForRestartScan(
         if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
           openCrossTurnTasks.clear();
           openCrossTurnSubagents.clear();
+        } else if (!/^Reminder:/i.test(trimmedPayload)
+          && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)
+          && openCrossTurnTasks.size === 1
+          && openCrossTurnSubagents.size === 0
+          && !hasAntigravityPendingTasks(state)) {
+          // A sender-less single-task notice is attributable only when the map
+          // contains the sole outstanding task and the current folded turn has
+          // no anonymous/named work or subagent that the notice could mean.
+          openCrossTurnTasks.clear();
         }
       } else {
         if (sender) openCrossTurnSubagents.delete(sender);
@@ -1649,6 +1668,7 @@ export function drainAntigravityTranscriptForRestartScan(
   const hasOpenCrossTurnWork = [...openCrossTurnTasks.values(), ...openCrossTurnSubagents.values()]
     .some(atMs => beforeMs - atMs <= RESTART_CROSS_TURN_TASK_MAX_AGE_MS);
   const hasOldProcessPendingTail = pendingTail.length > 0 && !sawPostRestartRecord;
+  let flushedTrailingFinal: { uuid: string; offset: number } | undefined;
   if (
     state.provisionalFinal
     && !hasOldProcessPendingTail
@@ -1656,6 +1676,7 @@ export function drainAntigravityTranscriptForRestartScan(
     && !hasOpenCrossTurnWork
     && !state.endedWithError
   ) {
+    flushedTrailingFinal = { uuid: state.provisionalFinal.uuid, offset: newOffset };
     events.push(state.provisionalFinal);
     state = ignoredDaemonTaskState(state);
     sawUnclosedActivitySinceLastClose = false;
@@ -1667,7 +1688,12 @@ export function drainAntigravityTranscriptForRestartScan(
     || hasOldProcessPendingTail
     || sawUnclosedActivitySinceLastClose;
 
-  return { events, hasUnclosedTailActivity, state };
+  return {
+    events,
+    hasUnclosedTailActivity,
+    ...(flushedTrailingFinal ? { flushedTrailingFinal } : {}),
+    state,
+  };
 }
 
 /** Read a completed native side turn by its receipt's conversation ID. Refuse
