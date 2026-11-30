@@ -676,7 +676,8 @@ export class SessionController {
         event = {
           type: 'execution_terminal', execution: superseded.ref,
           ...(terminalRuntime ? { runtime: terminalRuntime } : {}),
-          status: 'cancelled', evidence: 'worker_superseded', errorCode: message.reason,
+          status: 'cancelled', evidence: 'worker_superseded',
+          ...(typeof message.reason === 'string' ? { errorCode: message.reason } : {}),
         };
       }
     }
