@@ -1030,14 +1030,14 @@ export function updateTaskInStore(
       const prev = state.recentRequests.find(r => r.turnId === input.turnId && r.requestId === input.requestId);
       if (prev) {
         assertSameRequest(prev, fingerprint, input.turnId, input.requestId);
-        const cur = findActiveTaskInState(state, input.ref);
-        if (cur) return { task: cur.task, duplicate: true };
-        // 关单请求的重放：返回原关单批次，而不是报找不到活跃任务。
+        // 原关单结果优先于同 ref 的新活跃批次；重开后的 B2 不能冒充原请求关闭的 B1。
         if (prev.resultCompletionId && prev.resultWeek) {
           const weekly = loadWeeklyArchiveUnlocked(boardDir, state.secretaryAppId, state.ownerUnionId, prev.resultWeek);
           const item = weekly.items.find(i => i.ref === input.ref && i.completionId === prev.resultCompletionId);
           if (item) return { task: item.task, archivedItem: item, duplicate: true };
         }
+        const cur = findActiveTaskInState(state, input.ref);
+        if (cur) return { task: cur.task, duplicate: true };
       }
     }
 

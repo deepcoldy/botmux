@@ -917,9 +917,10 @@ export async function executeSecretaryV2Action(
         ...(action.note ? { note: clampText(action.note) } : {}),
         ...(action.artifacts ? { artifacts: action.artifacts } : {}),
       };
-      // 已关单请求的重放：任务已不在活跃表，由内核按 (turnId, requestId) 返回原关单批次；结果仍按当前范围过滤。
-      if (action.requestId && !findActiveTaskInState(run.state, action.ref)
-        && run.state.recentRequests.some(r => r.turnId === turnId && r.requestId === action.requestId)) {
+      // 已关单请求的重放：即使同 ref 随后已重开，也按 (turnId, requestId) 返回原关单批次，
+      // 不能落到当前活跃批次。操作指纹与当前可见范围仍分别由内核和下方复核。
+      if (action.requestId && run.state.recentRequests.some(r => r.turnId === turnId && r.requestId === action.requestId
+        && r.resultRef === action.ref && r.resultCompletionId && r.resultWeek)) {
         const replayed = updateTaskInStore(run.ctx, {
           ref: action.ref, actorKind: run.token.principalKind, by, ...fields, turnId, requestId: action.requestId,
           expectedBindingRevision: run.token.bindingRevision,

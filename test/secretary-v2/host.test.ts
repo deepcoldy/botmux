@@ -836,6 +836,29 @@ describe('secretary v2 review: task batch compare-and-swap', () => {
     expect((await run(world, facts, { action: 'task.update', ref, note: 'n', requestId: 'u1' })).text).toContain('重复请求');
     expect(loadSecretaryState(ctx).nodes[GROUP]!.tasks[0]!.log.filter(l => l.text === 'n')).toHaveLength(1);
   });
+
+  it('replays an original close after reopen with the original archived result', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const ref = String(created.data?.ref);
+    const facts = ownerFacts(DM);
+    expect((await run(world, facts, { action: 'task.update', ref, status: 'done', requestId: 'close_original' })).text).toContain('已归档');
+    const ctx = { dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION };
+    const original = loadArchivedItems(ctx).find(item => item.ref === ref)!;
+    await run(world, ownerFacts(DM), { action: 'task.reopen', ref });
+    const reopened = loadSecretaryState(ctx).nodes[GROUP]!.tasks[0]!;
+    expect(reopened.taskBatchId).not.toBe(original.taskBatchId);
+
+    const replay = await run(world, facts, { action: 'task.update', ref, status: 'done', requestId: 'close_original' });
+    expect(replay.text).toContain('重复请求');
+    expect(replay.text).toContain('[done]');
+    expect(replay.text).toContain(original.week);
+    const current = loadSecretaryState(ctx).nodes[GROUP]!.tasks[0]!;
+    expect(current.taskBatchId).toBe(reopened.taskBatchId);
+    expect(current.status).toBe('doing');
+    expect(loadArchivedItems(ctx)).toHaveLength(1);
+  });
 });
 
 describe('secretary v2 review r4 (Alex): pre-send ordering and executor identity re-check', () => {
