@@ -1386,6 +1386,9 @@ export function buildStreamingCard(
       { action: 'toggle_substitute', desired: substituteControl.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
+  const effortControl = !adoptMode && usage?.reasoningControl;
+  const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
     // visibility, nonce and durable desired-state guards remain identical.
@@ -1401,7 +1404,7 @@ export function buildStreamingCard(
     };
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
-  } else if (morePanelButtons.length > 0) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -1421,6 +1424,7 @@ export function buildStreamingCard(
         })),
       });
     }
+    foldedMorePanelElements = [...panelRows];
     elements.push({
       tag: 'collapsible_panel',
       expanded: false,
@@ -1431,10 +1435,9 @@ export function buildStreamingCard(
         icon_position: 'right',
         icon_expanded_angle: -180,
       },
-      elements: panelRows,
+      elements: foldedMorePanelElements,
     });
   }
-  const effortControl = !adoptMode && usage?.reasoningControl;
   if (effortControl && effortControl.choices.length > 0) {
     const claude = effortControl.claude;
     // Keep the saved Claude selection visible while the usage line reports
@@ -1442,7 +1445,7 @@ export function buildStreamingCard(
     const candidate = claude ? effortControl.selected : usage?.reasoningEffort;
     const displayedEffort = effortControl.choices.find(effort => effort === candidate)
       ?? effortControl.choices.find(effort => effort === effortControl.selected);
-    elements.push({ tag: 'action', actions: [{
+    const effortSelect = {
       tag: 'select_static',
       placeholder: { tag: 'plain_text', content: t('card.effort.select', undefined, locale) },
       ...(displayedEffort ? { initial_option: displayedEffort } : {}),
@@ -1453,7 +1456,7 @@ export function buildStreamingCard(
       })),
       value: { action: 'set_reasoning_effort', ...actionBase, expected_effort: effortControl.selected ?? '',
         ...(claude ? { expected_model: claude.model } : {}) },
-    }] });
+    };
     const effortScope = claude
       ? t(claude.disabledBy ? `card.effort.claude_${claude.disabledBy}_override`
         : effortControl.pending ? 'card.effort.claude_pending' : 'card.effort.claude_scope', undefined, locale)
@@ -1461,7 +1464,25 @@ export function buildStreamingCard(
         ? t('card.effort.next_turn', { effort: effortControl.selected ?? '' }, locale)
         : t(effortControl.pending ? 'card.effort.pending' : 'card.effort.scope', undefined, locale)
           + (effortControl.pending && effortControl.selected ? ` (${effortControl.selected})` : '');
-    elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    if (foldedMorePanelElements) {
+      // collapsible_panel is a native Schema 2.0 container even in this legacy
+      // card shell, and the client sends the JSON unchanged. Its children must
+      // therefore be native elements: direct select_static + markdown, not the
+      // legacy action + note wrappers used by the classic flat layout. Keep the
+      // select's callback value byte-for-byte equivalent in both layouts.
+      foldedMorePanelElements.push({
+        ...effortSelect,
+        width: 'fill',
+        margin: '6px 0px 0px 0px',
+      }, {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: effortScope,
+      });
+    } else {
+      elements.push({ tag: 'action', actions: [effortSelect] });
+      elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    }
   }
 
   // ── Writable terminal link (opt-in) ─────────────────────────────────────
