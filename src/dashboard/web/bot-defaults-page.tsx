@@ -50,6 +50,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
+import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
@@ -3521,6 +3522,10 @@ export function BotAgentSection(props: {
   const previousAutoSettings = useRef<TraexAutoModelPreviousSettings>({ ...bot.traexAutoModel?.previousSettings });
   const [cliKey, setCliKey] = useState(initialKey);
   const [cliSelectionTouched, setCliSelectionTouched] = useState(false);
+  const [launcherCommand, setLauncherCommand] = useState(bot.wrapperCli ?? '');
+  const [launcherTouched, setLauncherTouched] = useState(false);
+  const [launcherError, setLauncherError] = useState<string | null>(null);
+  const launcherInput = useRef<HTMLInputElement>(null);
   const [model, setModel] = useState(autoDraftRef.current.enabled ? 'auto'
     : typeof bot.model === 'string' ? bot.model : '');
   const [autoModelEnabled, setAutoModelEnabled] = useState(autoDraftRef.current.enabled);
@@ -3615,6 +3620,9 @@ export function BotAgentSection(props: {
   useEffect(() => {
     setCliKey(agentSelectionKey(bot, props.sessionFallback));
     setCliSelectionTouched(false);
+    setLauncherCommand(bot.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     const stored = selectedAgentCliId(agentSelectionKey(bot, props.sessionFallback)) === 'traex'
       ? readAutoModelDraft(providerBotKey(bot)) : undefined;
     const draft = autoModelDraftFromConfig(bot.traexAutoModel, {
@@ -3749,6 +3757,9 @@ export function BotAgentSection(props: {
     const previousKey = cliKey;
     setCliKey(nextKey);
     setCliSelectionTouched(true);
+    setLauncherCommand(selectedCliOption(cliState.options, nextKey)?.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     // A saved profile applies only to native Codex. Leaving Codex with a
     // profile still selected must explicitly clear it on save (the daemon
     // rejects the combination); coming back before saving restores it.
@@ -3806,6 +3817,14 @@ export function BotAgentSection(props: {
     setAgentStatus(null);
     setRuntimeStatus(null);
     setNativePolicyErrors({ model: null, effort: null });
+    if (launcherTouched) {
+      try { normalizeLauncherCommand(launcherCommand); }
+      catch {
+        setLauncherError(tr('botDefaults.launcherInvalid'));
+        launcherInput.current?.focus();
+        return;
+      }
+    }
     let cliRuntime: CliRuntimeConfig | null | undefined;
     if (runtimeTouched) cliRuntime = null;
     if (runtimeTouched && cliKey === 'codex' && runtimeDraft.mode === 'custom') {
@@ -3919,6 +3938,7 @@ export function BotAgentSection(props: {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
         ...(cliSelectionTouched ? { replaceCliSelection: true } : {}),
+        ...(launcherTouched ? { wrapperCli: launcherCommand.trim() || null } : {}),
         model,
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
@@ -3949,7 +3969,9 @@ export function BotAgentSection(props: {
           cliPathOverride: res.body.cliPathOverride === undefined
             ? runtimeTouched ? null : bot.cliPathOverride ?? null
             : res.body.cliPathOverride,
-          wrapperCli: res.body.wrapperCli ?? null,
+          wrapperCli: res.body.wrapperCli === undefined
+            ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+            : res.body.wrapperCli,
           cliLaunchMode: res.body.cliLaunchMode ?? null,
           model: res.body.model ?? '',
           traexAutoModel: res.body.traexAutoModel ?? undefined,
@@ -4267,7 +4289,7 @@ export function BotAgentSection(props: {
   // Old dashboard payloads can omit agentSelectionKey while still carrying a
   // legacy wrapperCli. Keep the custom-runtime editor hidden until the user
   // explicitly selects bare Codex; structured runtimes and wrappers cannot mix.
-  const isBareCodex = cliKey === 'codex' && (!bot.wrapperCli || cliSelectionTouched);
+  const isBareCodex = cliKey === 'codex' && !launcherCommand.trim();
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
@@ -4294,6 +4316,39 @@ export function BotAgentSection(props: {
     <BotSettingSection title={tr('botDefaults.sectionAgent')}>
       <AgentManagedLock lock={props.lock} section="exec">
       <BotCliField value={cliKey} disabled={agentBusy} options={cliOptions} onChange={updateCli} hint={availabilityStatus==='unavailable'&&!usesAlternativeCodexExecutable?<small className="hint-warn">{tr('botDefaults.agentMissingHint',{command:option?.command??cliKey})}</small>:undefined}/>
+      {bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+        <div className="bd-row" data-local-launcher="">
+          <label>
+            <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
+            <input
+              ref={launcherInput}
+              type="text"
+              name="localLauncherCommand"
+              data-input="agentLauncherCommand"
+              value={launcherCommand}
+              disabled={agentBusy}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={tr('botDefaults.launcherPlaceholder')}
+              aria-invalid={!!launcherError}
+              onChange={event => {
+                const value = event.currentTarget.value;
+                setLauncherCommand(value);
+                setLauncherTouched(true);
+                setLauncherError(null);
+                if (value.trim() && (runtimeDraft.mode !== 'official' || bot.cliPathOverride)) {
+                  setRuntimeDraft(runtimeDraftFromBot({ cliRuntime: null, cliPathOverride: null }));
+                  setRuntimeTouched(true);
+                }
+              }}
+            />
+          </label>
+          <small className={launcherError ? 'hint-warn' : 'hint'} aria-live="polite">
+            {launcherError ?? tr('botDefaults.launcherNote')}
+          </small>
+        </div>
+      ) : null}
       {isBareCodex ? (
         <div className="bd-codex-runtime" data-codex-runtime="">
           <div className="bd-runtime-heading">

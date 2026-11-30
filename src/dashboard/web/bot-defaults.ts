@@ -425,6 +425,7 @@ export type CliOption = {
   available?: boolean;
   availabilityStatus?: import('../../setup/cli-availability.js').CliAvailabilityStatus;
   command?: string;
+  wrapperCli?: string;
   /** Launch commands and short aliases from the CLI registry, used only for search. */
   searchTerms?: readonly string[];
   availabilityReason?: string;
@@ -507,6 +508,8 @@ export type BotDefaultsRow = {
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */
   cliPathOverride?: string | null;
   wrapperCli?: string | null;
+  localLauncherConfigSupported?: boolean;
+  antigravityTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;

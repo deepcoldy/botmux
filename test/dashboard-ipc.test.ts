@@ -9725,12 +9725,36 @@ esac
       expect(getBot(appId).config.wrapperCli).toBe(wrapperCli);
     });
 
-    it('uses the locked disk wrapper instead of stale memory or client text', async () => {
+    it('keeps an authoritative launcher clear when an old client omits the field', async () => {
       await setup({ cliId: 'codex', wrapperCli: 'codex --profile stale' });
       await rmwBotEntry(appId, entry => { delete entry.wrapperCli; return { write: true, result: null }; });
-      const response = await save({ cliId: 'codex', wrapperCli: 'codex --profile stale', model: 'new' });
+      const response = await save({ cliId: 'codex', model: 'new' });
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ wrapperCli: null });
+      expect(disk()).not.toHaveProperty('wrapperCli');
+      expect(getBot(appId).config.wrapperCli).toBeUndefined();
+    });
+
+    it('persists, reloads and clears an explicitly configured local launcher', async () => {
+      await setup({ cliId: 'codex', model: 'configured-model' });
+      const tool = join(dir, 'custom launcher');
+      writeFileSync(tool, '#!/bin/sh\nexit 72\n'); chmodSync(tool, 0o755);
+      const wrapperCli = `"${tool}" --account "work profile"`;
+      const response = await save({ cliId: 'codex', model: 'configured-model', wrapperCli });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ wrapperCli, model: 'configured-model' });
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      expect(loadBotConfigs()[0]?.wrapperCli).toBe(wrapperCli);
+      expect(getBot(appId).config.wrapperCli).toBe(wrapperCli);
+      const readback = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(await readback.json()).toMatchObject({ wrapperCli, localLauncherConfigSupported: true });
+      await save({ cliId: 'codex', model: 'changed-model' });
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      const invalid = await save({ cliId: 'codex', wrapperCli: '"unclosed' });
+      expect(invalid.status).toBe(400);
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      const clear = await save({ cliId: 'codex', model: 'changed-model', wrapperCli: null });
+      expect(clear.status).toBe(200);
       expect(disk()).not.toHaveProperty('wrapperCli');
       expect(getBot(appId).config.wrapperCli).toBeUndefined();
     });

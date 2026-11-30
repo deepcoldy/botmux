@@ -506,7 +506,7 @@ import {
 } from '../services/headless-session-store.js';
 import { resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
-import { agentSaveProbePlan, probeAgentSaveAvailability, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
+import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { enrichHistorySenders } from '../dashboard/history-senders.js';
 import { seedSessionHistoryIdentity } from '../dashboard/session-history-identity.js';
@@ -12483,6 +12483,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     cliRuntime,
     cliPathOverride,
     wrapperCli,
+    localLauncherConfigSupported: true,
+    antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -13420,6 +13422,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     cliId?: unknown;
     replaceCliSelection?: unknown;
+    wrapperCli?: unknown;
     model?: unknown;
     modelBackendVariant?: unknown;
     reasoningEffort?: unknown;
@@ -13452,7 +13455,6 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   let nextProfile: string | undefined;
   try { requestedProfile = normalizeCodexProfile(body.codexProfile); }
   catch { return jsonRes(res, 400, { ok: false, error: 'codex_profile_invalid_name' }); }
-  const requestedSelection = selected;
   const rpcFieldPresent = Object.prototype.hasOwnProperty.call(body, 'codexRpcInput');
   if (rpcFieldPresent && body.codexRpcInput !== null && typeof body.codexRpcInput !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_codex_rpc_input' });
@@ -13677,9 +13679,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // Runtime edits explicitly choose a distribution (null chooses the official
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
-      selected = !selectionChanged && !runtimeFieldPresent
-        ? { cliId: requestedSelection.cliId, wrapperCli: entry.wrapperCli, cliLaunchMode: entry.cliLaunchMode }
-        : requestedSelection;
+      selected = resolveAgentSaveSelection(entry, key, body);
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
