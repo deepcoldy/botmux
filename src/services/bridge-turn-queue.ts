@@ -117,6 +117,11 @@ export interface BridgePendingTurn {
    * final message reads `end_turn` while the text block, an API error that cut
    * the stream and the Stop hooks may all still follow. See drainEmittable. */
   awaitingDurationMarker?: boolean;
+  /** Sticky after a Stop hook reopens a provisional assistant terminal. Unlike
+   *  the live continuation flags, streaming `stop_reason:null` records do not
+   *  clear it: the rewritten turn must not settle from an idle edge until it
+   *  reaches a terminal record or an explicitly bounded release. */
+  stopHookReopened?: boolean;
   /** Its `system/turn_duration` was read: the turn's last record. Anything the
    *  assistant writes after it belongs to the next turn. */
   closedByDurationMarker?: boolean;
@@ -858,6 +863,7 @@ export class BridgeTurnQueue {
   private reopenProvisionalTerminal(turn: BridgePendingTurn): void {
     turn.terminalObserved = false;
     turn.awaitingDurationMarker = false;
+    turn.stopHookReopened = true;
     if (turn.terminalOutcome?.status === 'completed') {
       delete turn.terminalOutcome;
     }
@@ -1060,6 +1066,19 @@ export class BridgeTurnQueue {
     return (this.durationMarkerSeen || !this.durationMarkerWaitExpired)
       && turn.awaitingDurationMarker === true
       && turn === this.collecting;
+  }
+
+  /** True while a Stop-hook-reopened turn is still collecting its rewrite.
+   *  This deliberately survives intermediate streaming assistant records: only
+   *  terminal evidence, a bounded release, or a generation-ending restore may
+   *  settle it. */
+  isStopHookReopenedOpen(turn: BridgePendingTurn): boolean {
+    return turn.stopHookReopened === true
+      && turn.started
+      && turn === this.collecting
+      && !turn.terminalObserved
+      && !turn.closedByDurationMarker
+      && !turn.rateLimited;
   }
 
   /** True while the transcript is still writing `turn`: it started, it is the
@@ -1455,6 +1474,7 @@ export class BridgeTurnQueue {
             live.activitySeq++;
             this.collecting.terminalObserved = true;
             this.collecting.awaitingDurationMarker = false;
+            this.collecting.stopHookReopened = false;
             this.collecting.closedByDurationMarker = true;
             this.collecting.terminalOutcome ??= {
               status: 'cancelled',
@@ -1680,6 +1700,7 @@ export class BridgeTurnQueue {
           this.recentUnobservedTurn = null;
           if (this.collecting) {
             this.collecting.rateLimited = true;
+            this.collecting.stopHookReopened = false;
             const live = this.liveStates.get(this.collecting);
             if (live) {
               live.pendingToolUseIds.clear();
@@ -1749,6 +1770,7 @@ export class BridgeTurnQueue {
               }
             }
             this.collecting.terminalObserved = true;
+            this.collecting.stopHookReopened = false;
           }
           continue;
         }
@@ -1901,6 +1923,7 @@ export class BridgeTurnQueue {
         }
         if (isClaudeTurnTerminalEvent(ev) && this.collecting) {
           this.collecting.terminalObserved = true;
+          this.collecting.stopHookReopened = false;
           // Provisional: this may be any block of the final message, not its
           // last one. Records that follow stay attributed here because the turn
           // keeps `collecting`; drainEmittable holds it for the duration marker.
@@ -1933,6 +1956,7 @@ export class BridgeTurnQueue {
           live.activitySeq++;
           this.collecting.terminalObserved = true;
           this.collecting.awaitingDurationMarker = false;
+          this.collecting.stopHookReopened = false;
           if (isClaudeTurnDurationEvent(ev)) {
             this.collecting.closedByDurationMarker = true;
             try { onTurnDurationAttributed?.(ev, this.collecting); } catch { /* observer channel — never break attribution */ }
@@ -2723,6 +2747,19 @@ export class BridgeTurnQueue {
         && head.dispatchAttempt !== undefined
         && !head.terminalObserved
         && !(opts.releaseHeldTerminals && head.terminalOutcome?.status === 'ambiguous')) break;
+      // A live non-local Stop-hook rewrite is still open even after a visible
+      // streaming block clears the transient in-flight flags. Ordinary/per-read/
+      // idle drains must not emit that partial answer or terminal. Local/adopt
+      // turns keep their existing idle contract (they have no open-turn bounded
+      // watchdog). Only an explicitly bounded caller (onlyTurn), generation
+      // teardown, or a dead-writer restore may release a protected turn before
+      // terminal evidence arrives.
+      if (!opts.releaseHeldTerminals
+        && !opts.onlyTurn
+        && !head.isLocal
+        && !opts.adoptMode
+        && this.isStopHookReopenedOpen(head)
+        && !(opts.terminalBoundary && (head.restoredFromJournal || head.carriedAcrossGeneration))) break;
       // Neither the per-read drain nor the idle edge may settle a turn on a
       // block-level stop_reason when its duration marker is due: the reader can
       // stop between two records of one message (the idle edge, too, can beat
@@ -2753,6 +2790,7 @@ export class BridgeTurnQueue {
         }
       }
       this.queue.shift();
+      head.stopHookReopened = false;
       if (this.collecting === head) this.collecting = null;
       out.push(head);
       for (const absorbed of head.absorbedTurns ?? []) {

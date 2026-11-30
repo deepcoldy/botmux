@@ -45249,6 +45249,26 @@ async function spawnCliBody(
     const awaitingHead = bridgeJsonlPath && !lastInitConfig?.adoptMode ? bridgeQueue.peek()[0] : undefined;
     if (awaitingHead && !awaitingHead.isLocal && !awaitingHead.rateLimited
       && !awaitingHead.restoredFromJournal && !awaitingHead.carriedAcrossGeneration
+      && bridgeQueue.isStopHookReopenedOpen(awaitingHead)) {
+      // A visible null-stop_reason rewrite chunk clears the queue's transient
+      // in-flight evidence. Do not let an authoritative OSC idle (or an
+      // explicit-send fast path) turn that into permission to drain and ready:
+      // the sticky reopened state keeps the SAME bounded watchdog episode alive
+      // until the rewritten terminal, with the normal dead/timeout exits.
+      if (cliProcessAliveFromBackend(observedBackend) === false) {
+        onBoundedRelease(awaitingHead, source, 'release-dead');
+        return;
+      }
+      if (maybeHoldOpenClaudeTurn(source, observedBackend, onBoundedRelease, { forceHold: true })) {
+        return;
+      }
+      // The guards above prove a live open head, so a declined force-hold is
+      // unexpected. Fail closed rather than emitting a partial rewrite.
+      idleDetector?.reset();
+      return;
+    }
+    if (awaitingHead && !awaitingHead.isLocal && !awaitingHead.rateLimited
+      && !awaitingHead.restoredFromJournal && !awaitingHead.carriedAcrossGeneration
       && bridgeQueue.isAwaitingDurationMarker(awaitingHead)
       && !bridgeQueue.isFreshHeadAwaitingMarker(awaitingHead)
       && cliProcessAliveFromBackend(observedBackend) !== false) {

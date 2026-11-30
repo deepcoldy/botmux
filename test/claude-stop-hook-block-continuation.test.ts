@@ -1198,4 +1198,99 @@ describe('Claude Code Stop hook block continuation (#4034)', () => {
       }
     }
   });
+
+  it('holds a sticky reopened turn across visible null chunks and emits only the rewritten final', () => {
+    const q = new BridgeTurnQueue();
+    q.noteDurationMarkerObserved();
+    const prompt = 'sticky reopened idle drain';
+    q.mark('om_sticky_reopened', makeFingerprint(prompt), Date.parse('2026-11-30T04:37:00.000Z'), prompt);
+    const opening = [
+      mkUser('u1', prompt, '2026-11-30T04:37:00.500Z'),
+      mkAssistant('a1', 'u1', 'rejected draft', '2026-11-30T04:37:05.000Z', 'end_turn'),
+      mkStopHookFeedback('fb1', 'a1', 'rewrite', '2026-11-30T04:37:05.200Z'),
+      mkStopHookSummary('s1', 'fb1', '2026-11-30T04:37:05.300Z', {
+        hookErrors: ['rewrite'], failedHookErrorIndexes: [], preventedContinuation: false,
+      }),
+      mkAssistant('a_part', 's1', 'unfinished rewrite chunk', '2026-11-30T04:37:05.400Z', null),
+    ];
+    q.ingest(opening);
+
+    const head = q.peek()[0]!;
+    expect(head.stopHookReopened).toBe(true);
+    expect(head.terminalObserved).toBe(false);
+    expect(q.isStopHookReopenedOpen(head)).toBe(true);
+    expect(q.drainEmittable()).toEqual([]);
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+
+    const ending = [
+      mkAssistantToolUse('a_tool', 'a_part', 'tu_rewrite', 'Bash', '2026-11-30T04:37:06.000Z'),
+      mkToolResult('tr_rewrite', 'a_tool', 'tu_rewrite', '2026-11-30T04:37:06.100Z'),
+      mkApiRequest('2026-11-30T04:37:06.200Z', 'req-final'),
+      mkAssistant('a_final', 'tr_rewrite', 'rewritten final only', '2026-11-30T04:37:07.000Z', 'end_turn'),
+      mkTurnDuration('td_final', 'a_final', '2026-11-30T04:37:07.100Z'),
+    ];
+    q.ingest(ending);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    expect(ready).toHaveLength(1);
+    expect(ready[0]).toMatchObject({
+      turnId: 'om_sticky_reopened', closedByDurationMarker: true, stopHookReopened: false,
+    });
+    expect(trailingAssistantText([...opening, ...ending], ['a1', 'a_part', 'a_final'])).toBe('rewritten final only');
+  });
+
+  it('keeps bounded-release and dead-writer restore exits open for a sticky reopened turn', () => {
+    const reopenedQueue = (opts: { restoredFromJournal?: boolean } = {}): BridgeTurnQueue => {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      const prompt = `bounded reopened ${opts.restoredFromJournal === true}`;
+      q.mark('om_reopened_exit', makeFingerprint(prompt), Date.parse('2026-11-30T04:37:00.000Z'), prompt, undefined, opts);
+      q.ingest([
+        mkUser('u1', prompt, '2026-11-30T04:37:00.500Z'),
+        mkAssistant('a1', 'u1', 'draft', '2026-11-30T04:37:05.000Z', 'end_turn'),
+        mkStopHookFeedback('fb1', 'a1', 'rewrite', '2026-11-30T04:37:05.200Z'),
+        mkAssistant('a_part', 'fb1', 'partial rewrite', '2026-11-30T04:37:05.400Z', null),
+      ]);
+      expect(q.isStopHookReopenedOpen(q.peek()[0]!)).toBe(true);
+      return q;
+    };
+
+    const bounded = reopenedQueue();
+    expect(bounded.drainEmittable({
+      terminalBoundary: true,
+      onlyTurn: { turnId: 'om_reopened_exit', dispatchAttempt: undefined },
+    })).toHaveLength(1);
+
+    const teardown = reopenedQueue();
+    expect(teardown.drainEmittable({ terminalBoundary: true, releaseHeldTerminals: true })).toHaveLength(1);
+
+    const restored = reopenedQueue({ restoredFromJournal: true });
+    expect(restored.drainEmittable({ terminalBoundary: true })).toHaveLength(1);
+  });
+
+  it('preserves the existing idle exit for local and adopt turns outside the bounded watchdog scope', () => {
+    const adopt = new BridgeTurnQueue();
+    adopt.noteDurationMarkerObserved();
+    const adoptPrompt = 'adopt reopened idle';
+    adopt.mark('om_adopt_reopened', makeFingerprint(adoptPrompt), Date.parse('2026-11-30T04:37:00.000Z'), adoptPrompt);
+    adopt.ingest([
+      mkUser('u_adopt', adoptPrompt, '2026-11-30T04:37:00.500Z'),
+      mkAssistant('a_adopt', 'u_adopt', 'draft', '2026-11-30T04:37:05.000Z', 'end_turn'),
+      mkStopHookFeedback('fb_adopt', 'a_adopt', 'rewrite', '2026-11-30T04:37:05.200Z'),
+      mkAssistant('a_adopt_part', 'fb_adopt', 'partial', '2026-11-30T04:37:05.400Z', null),
+    ]);
+    expect(adopt.isStopHookReopenedOpen(adopt.peek()[0]!)).toBe(true);
+    expect(adopt.drainEmittable({ terminalBoundary: true, adoptMode: true })).toHaveLength(1);
+
+    const local = new BridgeTurnQueue();
+    local.noteDurationMarkerObserved();
+    local.ingest([
+      mkUser('u_local', 'local terminal input', '2026-11-30T04:37:00.500Z'),
+      mkAssistant('a_local', 'u_local', 'draft', '2026-11-30T04:37:05.000Z', 'end_turn'),
+      mkStopHookFeedback('fb_local', 'a_local', 'rewrite', '2026-11-30T04:37:05.200Z'),
+      mkAssistant('a_local_part', 'fb_local', 'partial', '2026-11-30T04:37:05.400Z', null),
+    ]);
+    expect(local.peek()[0]?.isLocal).toBe(true);
+    expect(local.isStopHookReopenedOpen(local.peek()[0]!)).toBe(true);
+    expect(local.drainEmittable({ terminalBoundary: true })).toHaveLength(1);
+  });
 });

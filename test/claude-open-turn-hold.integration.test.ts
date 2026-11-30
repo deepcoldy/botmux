@@ -10,7 +10,7 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { SOURCE_WORKER_LOAD_TIMEOUT_MS, spawnLoadedSourceWorker } from './helpers/source-worker-boot.js';
 
 type Row = Record<string, unknown>;
-type ScheduledRow = { delayMs: number; row?: Row; stdout?: string };
+type ScheduledRow = { delayMs: number; row?: Row; rows?: Row[]; stdout?: string };
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
@@ -96,6 +96,7 @@ process.stdin.on('data', chunk => {
     for (const step of SCRIPT) {
       setTimeout(() => {
         if (step.row) put(step.row);
+        if (step.rows) for (const row of step.rows) put(row);
         if (step.stdout) process.stdout.write(step.stdout);
       }, step.delayMs);
     }
@@ -808,5 +809,142 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
       expect.objectContaining({ turnId: 'trg_4034_slow', status: 'completed' }),
     ]);
     expect(w.logs.join('')).not.toContain('local-typed');
+  }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
+
+  it('Stop hook reopen x OSC idle: never emits a visible null chunk before the rewritten terminal', async () => {
+    const osc = (state: string) => `\x1b]7501;state=${state}:app=claude-code\x1b\\`;
+    const w = await startScriptedWorker({
+      script: [
+        { delayMs: 50, row: { type: 'api-request', id: 'req_osc_1', querySource: 'repl_main_thread' } },
+        { delayMs: 100, stdout: osc('working') },
+        {
+          delayMs: 200,
+          row: {
+            type: 'assistant', uuid: 'a_osc_draft', parentUuid: 'u1',
+            message: { id: 'm_osc_draft', role: 'assistant', model: 'claude-test', stop_reason: 'end_turn', usage: { ...zeroUsage, output_tokens: 20 }, content: [{ type: 'text', text: 'Rejected OSC draft.' }] },
+          },
+        },
+        {
+          // One atomic reader batch: reopen, then a visible streaming block
+          // clears transient in-flight proof before the continuation request.
+          delayMs: 500,
+          rows: [
+            { type: 'user', isMeta: true, uuid: 'fb_osc', parentUuid: 'a_osc_draft', message: { role: 'user', content: 'Stop hook feedback:\nRewrite for OSC race.' } },
+            { type: 'system', subtype: 'stop_hook_summary', uuid: 's_osc', parentUuid: 'fb_osc', hookErrors: ['Rewrite for OSC race.'], failedHookErrorIndexes: [], preventedContinuation: false },
+            {
+              type: 'assistant', uuid: 'a_osc_stream', parentUuid: 's_osc',
+              message: { id: 'm_osc_rewrite', role: 'assistant', model: 'claude-test', stop_reason: null, usage: { ...zeroUsage, output_tokens: 5 }, content: [{ type: 'text', text: 'Unfinished OSC rewrite chunk.' }] },
+            },
+          ],
+        },
+        { delayMs: 550, stdout: osc('done') },
+        { delayMs: 5_000, row: { type: 'api-request', id: 'req_osc_2', querySource: 'repl_main_thread' } },
+        {
+          delayMs: 6_000,
+          row: {
+            type: 'assistant', uuid: 'a_osc_tool', parentUuid: 'a_osc_stream',
+            message: { id: 'm_osc_tool', role: 'assistant', model: 'claude-test', stop_reason: 'tool_use', usage: { ...zeroUsage, output_tokens: 5 }, content: [{ type: 'tool_use', id: 'tu_osc', name: 'Bash', input: { command: 'true' } }] },
+          },
+        },
+        {
+          delayMs: 6_100,
+          row: {
+            type: 'user', uuid: 'tr_osc', parentUuid: 'a_osc_tool',
+            message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_osc', content: 'ok' }] },
+          },
+        },
+        { delayMs: 6_200, row: { type: 'api-request', id: 'req_osc_3', querySource: 'repl_main_thread' } },
+        {
+          delayMs: 8_000,
+          row: {
+            type: 'assistant', uuid: 'a_osc_final', parentUuid: 'tr_osc',
+            message: { id: 'm_osc_final', role: 'assistant', model: 'claude-test', stop_reason: 'end_turn', usage: { ...zeroUsage, output_tokens: 20 }, content: [{ type: 'text', text: 'Final OSC rewritten answer.' }] },
+          },
+        },
+        { delayMs: 8_100, row: { type: 'system', subtype: 'turn_duration', uuid: 'd_osc', parentUuid: 'a_osc_final', durationMs: 8_100 } },
+      ],
+    });
+    const turnId = 'om_stop_osc_reopened';
+    const from = w.messages.length;
+    child!.send({ type: 'message', content: 'stop hook osc regression', turnId } satisfies DaemonToWorker);
+
+    // OSC done settles after ~2s. At +4s the old code has already emitted the
+    // visible null chunk, completed the original turn, and released ready.
+    await new Promise(done => setTimeout(done, 4_000));
+    const early = w.messages.slice(from);
+    expect(early.filter(m => m.type === 'final_output'
+      || (m.type === 'turn_terminal' && m.turnId === turnId)
+      || m.type === 'prompt_ready')).toEqual([]);
+
+    await waitUntil(
+      () => w.messages.slice(from).some(m => m.type === 'final_output' && m.turnId === turnId)
+        && w.messages.slice(from).some(m => m.type === 'turn_terminal' && m.turnId === turnId)
+        && w.messages.slice(from).some(m => m.type === 'prompt_ready'),
+      w.logs,
+    );
+    const after = w.messages.slice(from);
+    expect(after.filter(m => m.type === 'final_output')).toEqual([
+      expect.objectContaining({
+        turnId,
+        content: 'Final OSC rewritten answer.',
+        lastUuid: 'a_osc_final',
+      }),
+    ]);
+    expect(after.filter(m => m.type === 'turn_terminal' && m.turnId === turnId)).toEqual([
+      expect.objectContaining({ turnId, status: 'completed' }),
+    ]);
+    expect(after.some(m => m.type === 'final_output' && m.turnId?.startsWith('late-recovery-'))).toBe(false);
+    expect(w.logs.join('')).not.toContain('local-typed');
+  }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
+
+  it('Stop hook reopen x OSC idle: a stalled rewrite retains the bounded-release exit', async () => {
+    const osc = (state: string) => `\x1b]7501;state=${state}:app=claude-code\x1b\\`;
+    const w = await startScriptedWorker({
+      workerEnv: { BOTMUX_TEST_CLAUDE_OPEN_TURN_QUIET_MS: '1000' },
+      script: [
+        { delayMs: 50, row: { type: 'api-request', id: 'req_stall_1', querySource: 'repl_main_thread' } },
+        { delayMs: 100, stdout: osc('working') },
+        {
+          delayMs: 200,
+          row: {
+            type: 'assistant', uuid: 'a_stall_draft', parentUuid: 'u1',
+            message: { id: 'm_stall_draft', role: 'assistant', model: 'claude-test', stop_reason: 'end_turn', usage: { ...zeroUsage, output_tokens: 20 }, content: [{ type: 'text', text: 'Rejected stalled draft.' }] },
+          },
+        },
+        {
+          delayMs: 500,
+          rows: [
+            { type: 'user', isMeta: true, uuid: 'fb_stall', parentUuid: 'a_stall_draft', message: { role: 'user', content: 'Stop hook feedback:\nRewrite before stalling.' } },
+            { type: 'system', subtype: 'stop_hook_summary', uuid: 's_stall', parentUuid: 'fb_stall', hookErrors: ['Rewrite before stalling.'], failedHookErrorIndexes: [], preventedContinuation: false },
+            {
+              type: 'assistant', uuid: 'a_stall_stream', parentUuid: 's_stall',
+              message: { id: 'm_stall_rewrite', role: 'assistant', model: 'claude-test', stop_reason: null, usage: { ...zeroUsage, output_tokens: 5 }, content: [{ type: 'text', text: 'Bounded partial rewrite.' }] },
+            },
+          ],
+        },
+        { delayMs: 550, stdout: osc('done') },
+      ],
+    });
+    const turnId = 'om_stop_osc_stalled';
+    const from = w.messages.length;
+    child!.send({ type: 'message', content: 'stop hook osc bounded stall', turnId } satisfies DaemonToWorker);
+
+    // No further transcript/OSC/screen edge arrives. The sticky worker hold must
+    // still expire its injected 1s quiet bound; onlyTurn then bypasses the sticky
+    // drain gate and settles this exact otherwise-unbounded turn.
+    await waitUntil(
+      () => w.messages.slice(from).some(m => m.type === 'turn_terminal' && m.turnId === turnId)
+        && w.messages.slice(from).some(m => m.type === 'prompt_ready'),
+      w.logs,
+      12_000,
+    );
+    const after = w.messages.slice(from);
+    expect(after.filter(m => m.type === 'final_output')).toEqual([
+      expect.objectContaining({ turnId, content: 'Bounded partial rewrite.', lastUuid: 'a_stall_stream' }),
+    ]);
+    expect(after.filter(m => m.type === 'turn_terminal' && m.turnId === turnId)).toEqual([
+      expect.objectContaining({ turnId, status: 'completed' }),
+    ]);
+    expect(w.logs.join('')).toContain('Claude open-turn bounded fallback releasing turn');
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
 });
