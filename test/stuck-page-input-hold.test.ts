@@ -205,7 +205,10 @@ describe('input hold scope follows the adapter declaration', () => {
   });
 
   it('a CLI without the declaration keeps the hook-review-only hold', () => {
-    const h = harness('claude-code');
+    // claude-code now declares the 'claude' page family (its billing notice);
+    // the legacy hook-review-only fallback is guarded with a real adapter that
+    // still declares no stuckPageFamily.
+    const h = harness('grok');
     h.fn('refreshHookReviewInputHold')(TRAEX_MIGRATION);
     expect(h.scope.hookReviewInputHold).toBe(false);
     h.fn('refreshHookReviewInputHold')(TRAEX_LOCK);
@@ -681,8 +684,9 @@ describe('codex-family hold across transient frames', () => {
     for (const chunk of ['\x1b]0;codex\x07', '\x1b]0;x\x1b\\', '\x1b[2 q', '\x1b(B\x1b[?25l', '\x1b=']) {
       expect(classifyStuckPage(`${CODEX_STARTUP}\n${chunk}`), JSON.stringify(chunk)).toBe('hook review startup');
       // Non-family CLIs still release on any frame without the page, so this
-      // is what keeps their hook-review hold up across such a chunk.
-      const h = harness('claude-code', { screen: CODEX_L2 });
+      // is what keeps their hook-review hold up across such a chunk. grok
+      // declares no stuckPageFamily and exercises that legacy path.
+      const h = harness('grok', { screen: CODEX_L2 });
       h.fn('refreshHookReviewInputHold')(CODEX_L2);
       h.fn('refreshHookReviewInputHold')(`${CODEX_L2}\n${chunk}`);
       expect(h.scope.hookReviewInputHold, JSON.stringify(chunk)).toBe(true);
@@ -777,7 +781,7 @@ describe('codex-family hold across transient frames', () => {
   });
 
   it('a CLI without the declaration still releases on the next frame without the page', () => {
-    const h = harness('claude-code', { screen: CODEX_L2, pending: [{ turnId: 't' }] });
+    const h = harness('grok', { screen: CODEX_L2, pending: [{ turnId: 't' }] });
     h.fn('refreshHookReviewInputHold')(CODEX_L2);
     h.fn('refreshHookReviewInputHold')(CODEX_COMPOSER);
     expect(h.scope.hookReviewInputHold).toBe(false);
