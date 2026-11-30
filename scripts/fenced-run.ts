@@ -73,6 +73,11 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 export const FENCE_DENIED_EXIT = 3;
 
+/** Ports above the base reserved for bot indices and startIpcServer's probe span. */
+export const FENCED_RUN_IPC_HEADROOM_PORTS = 256;
+const MAX_TCP_PORT = 65_535;
+const MAX_IPC_ALLOCATION_ATTEMPTS = 32;
+
 /**
  * Allocate a free loopback port for the fenced child's daemon IPC base. The
  * kernel-assigned port lives in the ephemeral range, so a fenced supervisor
@@ -81,8 +86,12 @@ export const FENCE_DENIED_EXIT = 3;
  * production bot index 0/1 for 2h16m). The socket is closed before the child
  * starts; the race window is negligible for probe workloads and the daemon's
  * probe-fallback scan handles the rare reuse.
+ *
+ * A free base near 65535 is not enough: daemon.ts adds botIndex and the IPC
+ * listener may probe upward, neither of which can recover from an invalid port.
+ * Retry high allocations until the whole reserved span fits in the TCP range.
  */
-function allocateFreeLoopbackPort(): Promise<number> {
+function requestFreeLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer();
     server.on('error', reject);
@@ -92,6 +101,19 @@ function allocateFreeLoopbackPort(): Promise<number> {
       server.close(() => resolve(port));
     });
   });
+}
+
+export async function allocateFreeLoopbackPort(
+  requestPort: () => Promise<number> = requestFreeLoopbackPort,
+): Promise<number> {
+  for (let attempt = 0; attempt < MAX_IPC_ALLOCATION_ATTEMPTS; attempt++) {
+    const port = await requestPort();
+    if (Number.isInteger(port) && port > 1024
+      && port + FENCED_RUN_IPC_HEADROOM_PORTS <= MAX_TCP_PORT) return port;
+  }
+  throw new Error(
+    `could not allocate a loopback IPC base with ${FENCED_RUN_IPC_HEADROOM_PORTS} ports of headroom`,
+  );
 }
 
 export function parseFencedRunArgs(argv: readonly string[]): { keepUserBus: boolean; command: string[] } | { error: string } {

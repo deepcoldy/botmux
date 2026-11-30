@@ -8,8 +8,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fencedRunEnv } from '../scripts/fenced-run.js';
+import {
+  allocateFreeLoopbackPort,
+  FENCED_RUN_IPC_HEADROOM_PORTS,
+  fencedRunEnv,
+} from '../scripts/fenced-run.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
+import { DEFAULT_PROBE_SPAN } from '../src/utils/listen-with-probe.js';
 
 const SCRIPT = resolve(__dirname, '..', 'scripts', 'fenced-run.ts');
 const SESSION_SCOPE = resolve(__dirname, '..', 'src', 'core', 'session-scope.ts');
@@ -109,7 +114,8 @@ describe.skipIf(!bun)('fenced-run', () => {
     expect(seen.base).toBeTruthy();
     expect(seen.base).not.toBe('7950');
     const port = Number(seen.base);
-    expect(Number.isInteger(port) && port > 1024 && port < 65536).toBe(true);
+    expect(Number.isInteger(port) && port > 1024).toBe(true);
+    expect(port + FENCED_RUN_IPC_HEADROOM_PORTS).toBeLessThanOrEqual(65_535);
   });
 
   it('respects an invoker-provided BOTMUX_DAEMON_IPC_BASE_PORT', () => {
@@ -159,6 +165,29 @@ describe.skipIf(!bun)('fenced-run', () => {
     const r = run(['--', 'env', '-u', 'XDG_RUNTIME_DIR', 'hc', 'ls'], invoker);
     expect(r.status).toBe(3);
     expect(r.stderr).toMatch(/refus/i);
+  });
+});
+
+describe('allocateFreeLoopbackPort', () => {
+  it('reserves enough room for the largest known bot index and the IPC probe span', () => {
+    // The shared fleet that motivated this fix has bot indices 0 through 54.
+    expect(FENCED_RUN_IPC_HEADROOM_PORTS).toBeGreaterThanOrEqual(54 + DEFAULT_PROBE_SPAN);
+  });
+
+  it('rejects high bases and retries until the reserved fleet span fits', async () => {
+    const offered = [
+      65_535,
+      65_536 - FENCED_RUN_IPC_HEADROOM_PORTS, // One past the highest safe base.
+      39_123,
+    ];
+    const base = await allocateFreeLoopbackPort(async () => offered.shift() ?? 39_123);
+    expect(base).toBe(39_123);
+    expect(offered).toHaveLength(0);
+    expect(base + FENCED_RUN_IPC_HEADROOM_PORTS).toBeLessThanOrEqual(65_535);
+  });
+
+  it('fails closed instead of returning a base without fleet headroom', async () => {
+    await expect(allocateFreeLoopbackPort(async () => 65_535)).rejects.toThrow(/headroom/);
   });
 });
 
