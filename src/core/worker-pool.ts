@@ -10600,6 +10600,7 @@ export function resolveSessionEnvForSession(
   const composed = { set, unset };
   return {
     composed,
+    lockContext: resolved.lockContext,
     ...(Object.keys(set).length ? { env: set } : {}),
     ...(unset.length ? { envUnset: unset } : {}),
     fingerprint: sessionEnvFingerprint(composed, botCfg.envPolicy),
