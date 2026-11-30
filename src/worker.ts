@@ -205,6 +205,7 @@ import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
+  antigravityRestartTurnOpen,
   claudeInterruptedWork,
   hasInterruptedWork,
   mergeInterruptedWork,
@@ -239,7 +240,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -603,6 +604,7 @@ import {
 } from './services/antigravity-accounts.js';
 import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
+  ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   countAntigravityUserInputMatches,
@@ -612,6 +614,7 @@ import {
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
   drainAntigravityTranscript,
+  drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
   readAntigravitySideAnswer,
   resolveAntigravityCandidateMinByteOffset,
@@ -13671,11 +13674,21 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
       if (!spec || structuredBridgeIs('cursor')) return;
       // A restart rescan must neither borrow live de-duplication claims nor
       // consume unread user boundaries. TraeX exposes an independent probe
-      // for precisely these read-only rescans.
-      const { events } = lastInitConfig?.cliId === 'traex'
-        ? drainTraexRollout(path, from, { adoptMode: false, probe: true, includeHistoryCot: true })
-        : spec.drain(path, from, { adoptMode: false, state: undefined });
-      work = { turnOpen: structuredTurnOpen(events, beforeMs), tasks: [] };
+      // for precisely these read-only rescans; Antigravity flushes a clean
+      // pre-restart trailing PLANNER_RESPONSE (with no pending background work
+      // or unrecovered error) so a completed turn followed by suspend does not
+      // masquerade as an open turn on cold resume.
+      if (lastInitConfig?.cliId === 'antigravity'
+        && typeof drainAntigravityTranscriptForRestartScan === 'function'
+        && typeof antigravityRestartTurnOpen === 'function') {
+        const scan = drainAntigravityTranscriptForRestartScan(path, from, beforeMs);
+        work = { turnOpen: antigravityRestartTurnOpen(scan, beforeMs), tasks: [] };
+      } else {
+        const { events } = lastInitConfig?.cliId === 'traex'
+          ? drainTraexRollout(path, from, { adoptMode: false, probe: true, includeHistoryCot: true })
+          : spec.drain(path, from, { adoptMode: false, state: undefined });
+        work = { turnOpen: structuredTurnOpen(events, beforeMs), tasks: [] };
+      }
     }
   } catch (err) {
     log(`Restart interruption scan failed for ${path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -20245,8 +20258,17 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     }
   }
   if (codexBridgeFallbackActive()) {
-    codexBridgeDrainAndMaybeEmit({ signalIdle: false });
-    if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+    if (typeof codexBridgeIngest === 'function' && codexBridgeRolloutPath && codexBridgeBaselineDone) {
+      // Ingest BEFORE emitting: if background work is still pending in the
+      // transcript (e.g. a folded host running bg_task_2/3/4), emitting here
+      // would prematurely close the host before its final reply is delivered.
+      try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
+      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+      if (typeof emitReadyCodexTurns === 'function') emitReadyCodexTurns();
+    } else {
+      codexBridgeDrainAndMaybeEmit({ signalIdle: false });
+      if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
+    }
     // When the bridge is attached and baselined, its drained state is
     // authoritative (including adopt/retired turn boundaries). Only fall back
     // to a direct disk scan while the bridge has not yet attached/baselined.
@@ -21004,6 +21026,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       structuredBridgeRecoveryAttempted = true;
       log(`Codex bridge baselined (doubao two-file): ${rolloutPath} (trajectoryOffset=${traj.newOffset}, assignmentOffset=${assignmentOffset})`);
     } else {
+    const preRestartBeforeMs = restartInterruptionScanBeforeMs;
     if (!lastInitConfig?.adoptMode) scanRestartInterruption(rolloutPath, 'structured');
     const journalPath = structuredBridgeJournalPath() ?? codexAdoptJournalPath();
     // Cursor's JSONL transcript lacks per-event timestamps and stamps wall-clock Date.now() on drain;
@@ -21030,7 +21053,27 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         skipRecovery(`${recoveryPlan.reason} range=${recoveryPlan.recoveryBytes} max=${recoveryPlan.maxBytes}`);
       } else {
         try {
-          const result = structuredBridgeIngestPath(rolloutPath, recoveryPlan.fromOffset);
+          // On a cold resume where the previous Antigravity process already
+          // exited cleanly (e.g. manual_suspend before the 2-tick quiet flush),
+          // flushing the verified pre-restart trailing PLANNER_RESPONSE closes
+          // the journaled turn instead of letting shouldSynthesizeJournalInterruption
+          // fabricate a false turnOpen=true. Warm reattaches keep the candidate
+          // provisional in driver state.
+          const flushCleanAntigravityColdResume = structuredBridgeIs('antigravity')
+            && restartInterruptionScanEligible
+            && !pendingRestartInterruption
+            && preRestartBeforeMs !== undefined
+            && typeof drainAntigravityTranscriptForRestartScan === 'function'
+            && typeof antigravityRestartTurnOpen === 'function'
+            && !antigravityRestartTurnOpen(
+              drainAntigravityTranscriptForRestartScan(rolloutPath, recoveryPlan.fromOffset, preRestartBeforeMs),
+              preRestartBeforeMs,
+            );
+          const result = structuredBridgeIngestPath(
+            rolloutPath,
+            recoveryPlan.fromOffset,
+            flushCleanAntigravityColdResume ? { flushAntigravityTrailingFinal: true } : {},
+          );
           const minMarkTime = Math.min(...restorable.map(e => e.markTimeMs));
           const cutoff = minMarkTime - 5_000;
           const { history, live, restored } = restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff);
@@ -23416,7 +23459,17 @@ const structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog();
 function structuredMissingFinalTarget(): StructuredMissingFinalTarget | undefined {
   if (replyDeliveryMode() !== 'transcript' && !zeroPromptTerminalSync()) return undefined;
   if (!codexBridgeRolloutPath || !codexBridgeBaselineDone) return undefined;
-  const turn = codexBridgeQueue.peek()[0];
+  const queued = codexBridgeQueue.peek();
+  const head = queued[0];
+  const supersededCode = typeof ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE === 'string'
+    ? ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE
+    : 'antigravity_turn_superseded';
+  const turn = structuredBridgeIs('antigravity')
+    && head?.started
+    && head.terminalStatus === 'ambiguous'
+    && head.terminalErrorCode === supersededCode
+    ? queued.find(candidate => candidate.started && candidate.finalText === undefined && !candidate.isLocal)
+    : head;
   if (!turn?.started || turn.finalText !== undefined || turn.isLocal) return undefined;
   if (!structuredMissingFinalHasLifecycleSignals() || structuredMissingFinalBlockedByPage()) return undefined;
   // task_started-only claims retain their original, much longer corroboration
@@ -23772,9 +23825,40 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       log(`Restored structured turn(s) ${unproven.map(turn => turn.turnId.substring(0, 8)).join(',')} have no observer grant; returning them to ordinary admission`);
     }
   }
+  const terminalAdoptMode = lastInitConfig?.adoptMode === true;
+  const remaining = codexBridgeQueue.peek();
+  // Adopt mode: model is the user's external Codex, no botmux send to
+  // gate against — every assistant turn (Lark-driven OR locally typed)
+  // should reach the thread. Skip marker IO entirely.
+  const markers = terminalAdoptMode || ready.length === 0 ? [] : readSendMarkers();
+  if (!settledQuotaTurns
+    && ready.length > 0
+    && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
+    && shouldDeferAntigravitySupersededHostEmit({
+      cliId: lastInitConfig?.cliId,
+      adoptMode: terminalAdoptMode,
+      endedWithError: (typeof antigravityBridgeState === 'function'
+        && antigravityBridgeState().endedWithError === true)
+        || ready.slice(1).some(turn => !turn.isLocal
+          && (turn.terminalStatus === 'failed'
+            || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
+      ready: ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
+        markTimeMs: turn.markTimeMs,
+        isLocal: turn.isLocal,
+        forwardLocalFinal: zeroPromptTerminalSync(),
+        finalText: turn.finalText,
+        terminalStatus: turn.terminalStatus,
+        terminalErrorCode: turn.terminalErrorCode,
+      }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId)),
+      remaining,
+      markers,
+    })) {
+    codexBridgeQueue.restoreDrained(ready);
+    return;
+  }
   if (!universalOutputHandoff) { checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery(); }
   if (ready.length === 0) return;
-  if (!codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)
+  if (!remaining.some(turn => turn.started && turn.finalText === undefined)
     && !(typeof structuredBridgeIs === 'function' && structuredBridgeIs('traex')
       && !lastInitConfig?.adoptMode && traexNativeContinuation.hasTranscriptContinuation())) {
     armPostTerminalInputFence();
@@ -23787,13 +23871,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
   // that flag to settle completed-with-empty; a bare `completed` terminal (e.g.
   // the RPC-hydration timeout path) must never be read as silence.
   const nothingToSendTurns = new Set<(typeof ready)[number]>();
-  const terminalAdoptMode = lastInitConfig?.adoptMode === true;
   const sharedAppServerBridge = isExistingAppServerSharedBridge();
-  // Adopt mode: model is the user's external Codex, no botmux send to
-  // gate against — every assistant turn (Lark-driven OR locally typed)
-  // should reach the thread. Skip marker IO entirely.
-  const markers = terminalAdoptMode ? [] : readSendMarkers();
-  const remaining = codexBridgeQueue.peek();
   // Only a STARTED pending turn can bound the last ready turn's send window.
   // An unstarted turn hasn't been dequeued yet (its user event hasn't landed),
   // so it has produced no sends to leak backwards — and under type-ahead its
@@ -23806,6 +23884,8 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     ? remaining[0].markTimeMs
     : undefined;
   const supersededFinalDeliveredTurns = new Set<(typeof ready)[number]>();
+  const foldedHostFinalDeliveredTurns = new Set<(typeof ready)[number]>();
+  const erroredSupersededHostTurns = new Set<(typeof ready)[number]>();
   let emitIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -23885,7 +23965,54 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     // outcome to the emit, or even to the gate branch below, therefore misses
     // the most common success path of all. failed/ambiguous stay a no-op via
     // bridgeTurnOutcome, so a limit refusal never reads as success.
-    const turnOutcome = bridgeTurnOutcome(turn);
+    const foldedTailTurns = ready.slice(i + 1).filter(candidate => !candidate.isLocal && candidate.started);
+    const foldedTailErrored = foldedTailTurns.some(candidate =>
+      candidate.terminalStatus === 'failed'
+      || (candidate.terminalStatus === 'ambiguous' && candidate.terminalErrorCode === 'structured_turn_aborted'));
+    const liveTailBelongsToHost = foldedTailTurns.length === 0
+      || foldedTailTurns.every(candidate => candidate.terminalStatus && candidate.terminalStatus !== 'completed');
+    const antigravityTailEndedWithError = foldedTailErrored
+      || (liveTailBelongsToHost
+        && typeof antigravityBridgeState === 'function'
+        && antigravityBridgeState().endedWithError === true);
+    const supersededHostCode = typeof ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE === 'string'
+      ? ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE
+      : 'antigravity_turn_superseded';
+    if (lastInitConfig?.cliId === 'antigravity'
+      && !adoptMode
+      && !turn.isLocal
+      && turn.terminalStatus === 'ambiguous'
+      && turn.terminalErrorCode === supersededHostCode
+      && antigravityTailEndedWithError) {
+      erroredSupersededHostTurns.add(turn);
+    }
+    const foldedHostFinalMarkers = typeof resolveAntigravityFoldedHostDeliveredFinalMarkers === 'function'
+      ? resolveAntigravityFoldedHostDeliveredFinalMarkers({
+          cliId: lastInitConfig?.cliId,
+          adoptMode,
+          endedWithError: antigravityTailEndedWithError,
+          turn: gateInput,
+          markers,
+        })
+      : [];
+    if (foldedHostFinalMarkers.length > 0) {
+      foldedHostFinalDeliveredTurns.add(turn);
+      const tailCollector = [...ready.slice(i + 1), ...remaining]
+        .filter(candidate => !candidate.isLocal
+          && candidate.started
+          && candidate.markTimeMs !== undefined
+          && foldedHostFinalMarkers.some(marker => marker.sentAtMs >= candidate.markTimeMs!))
+        .at(-1);
+      if (tailCollector
+        && !tailCollector.supersededTurns?.some(identity => identity.turnId === turn.turnId
+          && identity.dispatchAttempt === turn.dispatchAttempt)) {
+        tailCollector.supersededTurns = [
+          ...(tailCollector.supersededTurns ?? []),
+          { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
+        ];
+      }
+    }
+    const turnOutcome = foldedHostFinalMarkers.length > 0 ? 'answered' : bridgeTurnOutcome(turn);
     if (turnOutcome === 'answered' && traexModelAccessSwitchNotice) {
       notifyTraexModelAccessSwitchActivity(turn.turnId, false, true, true);
     }
@@ -23899,16 +24026,15 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       ? attributableSupersededFinalMarkers(gateInput, nextBoundaryMs, markers)
       : [];
     if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
-    notifyExplicitRepliesObserved(
-      turn.turnId,
-      supersededFinalMarkers.length > 0
-        ? [...ownExplicitMarkers, ...supersededFinalMarkers]
-        : ownExplicitMarkers,
-    );
-    if (!content || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
+    const observedExplicitMarkers = [...ownExplicitMarkers];
+    for (const marker of [...supersededFinalMarkers, ...foldedHostFinalMarkers]) {
+      if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
+    }
+    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers);
+    if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
     }
-    if (!content || (fallbackKind === 'empty_completed' && requiresReply)) continue;
+    if (!content || foldedHostFinalMarkers.length > 0 || (fallbackKind === 'empty_completed' && requiresReply)) continue;
     if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       log(`Structured bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`
         + (fallbackKind === 'failed' ? `; execution remains failed (${turn.terminalErrorCode ?? 'worker_turn_failed'})` : ''));
@@ -23995,6 +24121,17 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
         ? { dispatchAttempt: turn.dispatchAttempt }
         : {}),
     });
+    if (foldedHostFinalDeliveredTurns.has(turn)) {
+      log(`Settled superseded Antigravity host turn ${turn.turnId.substring(0, 8)} as completed via exact delivered final receipt`);
+      emitTurnTerminal(
+        turn.turnId,
+        'completed',
+        undefined,
+        turn.dispatchAttempt,
+        'explicit_final_delivered',
+      );
+      continue;
+    }
     if (turn.terminalStatus && turn.terminalStatus !== 'completed' && turn.terminalErrorSummary) {
       // The provider's error summary, for the failure record (masked there).
       emitTurnTerminal(
@@ -24011,11 +24148,14 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       && (!turn.terminalStatus || turn.terminalStatus === 'completed')
       ? { supersededFinalDelivered: true as const }
       : undefined;
+    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
+      ? 'structured_turn_aborted'
+      : turn.terminalErrorCode;
     if (supersededFinalMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
-        turn.terminalErrorCode,
+        terminalErrorCode,
         turn.dispatchAttempt,
         outputDisposition,
         undefined,
@@ -24030,7 +24170,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
-        turn.terminalErrorCode,
+        terminalErrorCode,
         turn.dispatchAttempt,
         outputDisposition,
       );
