@@ -349,6 +349,7 @@ async function runDowngrade(
       reply: ds.currentReplyTarget,
       failedTurnRecovery: ds.session.failedTurnRecovery,
       spawnModelOverride: ds.spawnModelOverride,
+      codexCapacityOverride: ds.codexCapacityOverride,
       modelPinCleared: ds.modelPinCleared,
       launch: structuredClone(Object.fromEntries(SWITCHED_SESSION_FIELDS.map(key => [key, ds.session[key]]))),
     };
@@ -386,6 +387,7 @@ async function runDowngrade(
       }
       ds.hasHistory = true;
       ds.spawnModelOverride = previous.spawnModelOverride;
+      ds.codexCapacityOverride = previous.codexCapacityOverride;
       ds.modelPinCleared = previous.modelPinCleared;
     };
     const persistBestEffort = (): void => {
@@ -475,11 +477,17 @@ async function runDowngrade(
         resetCodexModelSelection(ds.session);
         ds.session.modelPin = nextPin;
         ds.spawnModelOverride = undefined;
+        delete ds.codexCapacityOverride;
         delete ds.modelPinCleared;
         if (ds.session.quotaFallback?.cliId === cliId) {
           ds.session.quotaFallback = { ...ds.session.quotaFallback, model: plan.toModel };
         }
       } else {
+        ds.codexCapacityOverride = {
+          model: plan.toModel,
+          previousSpawnModelOverride: ds.codexCapacityOverride && ds.codexCapacityOverride.model === ds.spawnModelOverride
+            ? ds.codexCapacityOverride.previousSpawnModelOverride : ds.spawnModelOverride,
+        };
         ds.spawnModelOverride = plan.toModel;
       }
       ds.hasHistory = true;

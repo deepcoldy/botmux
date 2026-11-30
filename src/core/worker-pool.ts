@@ -10815,6 +10815,14 @@ export function writeSessionModelPin(
     try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
     catch (error) { ds.session.modelPin = before; throw error; }
   }
+  // Persist the explicit choice first. A failed write must leave the running
+  // capacity fallback intact. Trigger/API overrides keep their original priority.
+  if (pin && ds.codexCapacityOverride) {
+    if (ds.spawnModelOverride === ds.codexCapacityOverride.model) {
+      ds.spawnModelOverride = ds.codexCapacityOverride.previousSpawnModelOverride;
+    }
+    delete ds.codexCapacityOverride;
+  }
   if (!pin) ds.modelPinCleared = true;
   else delete ds.modelPinCleared;
   callbacks?.onCodexCapacitySettle?.(ds, 'model_pin_changed');
@@ -19012,6 +19020,7 @@ async function forkFromSource(
       // Explicit per-trigger model override travels with the runtime session, so a
       // fork of a trigger session launches on the same model the caller asked for.
       ...(ds.spawnModelOverride ? { spawnModelOverride: ds.spawnModelOverride } : {}),
+      ...(ds.codexCapacityOverride ? { codexCapacityOverride: { ...ds.codexCapacityOverride } } : {}),
     };
 
     // First owner wins: a concurrent creator (another /resume or /fork copy, an
