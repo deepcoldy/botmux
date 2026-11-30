@@ -8,7 +8,7 @@ import { CONFIG_UNSET } from './card-builder.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, detectModels, mergeModelChoices } from '../../services/model-catalog.js';
-import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
+import { modelCatalogProbeContext, type ModelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
@@ -25,24 +25,18 @@ export interface ModelPickerLoad {
   checkedAt: number | null;
 }
 
-async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession): Promise<ModelPickerLoad> {
-  const unavailable = { loads: null, checkedAt: null };
-  // Only a native local TraeX catalogue advertises load metadata. Do not
-  // substitute a host account for a wrapper/remote/session-selected runtime.
-  if (key !== 'traex' || cfg.wrapperCli || cfg.cliLaunchMode
-    || (session && !sessionModelCatalogueContext(session, cfg).matchesBot)
-    || isRemoteBackendId(session?.session.backendType ?? cfg.backendType ?? 'pty')) return unavailable;
+const unknownLoad: ModelPickerLoad = Object.freeze({ loads: null, checkedAt: null });
+
+async function pickerLoad(probe: ModelCatalogProbeContext, cwd?: string): Promise<ModelPickerLoad> {
   try {
-    const probe = modelCatalogProbeContext(key, cfg, process.env);
-    if (!probe.runtimeContext) return unavailable;
     const loads = await readTraexModelLoads({
       cliBin: createCliAdapterSync('traex', probe.runtimeExecutable).resolvedBin,
       env: probe.probeEnv,
-      cwd: session?.session.workingDir,
+      cwd,
       timeoutMs: 2_500,
     });
     return { loads, checkedAt: loads ? Date.now() : null };
-  } catch { return unavailable; }
+  } catch { return unknownLoad; }
 }
 
 function modelOptionLabel(model: string, load: ModelPickerLoad | undefined, loc: Locale): string {
@@ -104,10 +98,8 @@ export { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN };
  * derived through the same helper as the dashboard endpoint so the menu sees
  * exactly the runtime the session is running.
  */
-async function detectPickerModels(key: string, botConfig: BotConfig | undefined): Promise<readonly string[] | null> {
+async function detectPickerModels(key: string, probe: ModelCatalogProbeContext): Promise<readonly string[] | null> {
   try {
-    const probe = modelCatalogProbeContext(key, botConfig, process.env);
-    if (!probe.canProbe) return null;
     return await detectModels(key, {
       runtimeContext: probe.runtimeContext,
       probeEnv: probe.probeEnv,
@@ -136,48 +128,87 @@ function sessionHasCustomOnlyCatalogue(ds: DaemonSession): boolean {
   }
 }
 
-async function resolvedPickerModels(
-  appId: string, session?: DaemonSession,
-): Promise<readonly string[]> {
-  const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
+function pickerSource(appId: string, session: DaemonSession | undefined, includeLoad: boolean) {
+  const config = getBot(appId).config;
+  const { key, matchesBot, canProbe } = session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
     canProbe: !config.codexProfile && !config.cliConfigDir
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
   };
-  const before = getBot(appId).config;
-  const launch = context(before);
-  const customOnly = before.customModelsOnly && pickerUsesBotModels(before, launch.matchesBot);
-  const live = launch.canProbe && !customOnly
-    ? await detectPickerModels(launch.key, launch.matchesBot ? before : undefined)
-    : null;
-  const config = getBot(appId).config;
-  const current = context(config);
-  const useConfigured = pickerUsesBotModels(config, current.matchesBot);
+  const useConfigured = pickerUsesBotModels(config, matchesBot);
+  const customModelsOnly = useConfigured && config.customModelsOnly === true;
+  const nativeLoad = includeLoad && key === 'traex' && matchesBot && !config.wrapperCli && !config.cliLaunchMode
+    && !isRemoteBackendId(session?.session.backendType ?? config.backendType ?? 'pty');
+  let probe: ModelCatalogProbeContext | undefined;
+  if (canProbe && (!customModelsOnly || nativeLoad)) {
+    try {
+      const context = modelCatalogProbeContext(key, matchesBot ? config : undefined, process.env);
+      if (context.canProbe) probe = context;
+    } catch { /* A failed probe setup leaves the configured/static catalogue available. */ }
+  }
+  const modelProbe = customModelsOnly ? undefined : probe;
+  const loadProbe = nativeLoad && probe?.runtimeContext ? probe : undefined;
+  const cwd = loadProbe ? session?.session.workingDir : undefined;
+  // Only inputs used by the asynchronous queries belong here. The configured
+  // list, active model and pin are read again when assembling the result.
+  const queryKey = JSON.stringify([key, !!modelProbe, !!loadProbe, probe?.runtimeContext, probe?.runtimeExecutable, probe?.fingerprint, cwd]);
+  const choiceKey = JSON.stringify([queryKey, customModelsOnly, useConfigured && config.customModels, useConfigured && config.model]);
+  return { key, config, useConfigured, customModelsOnly, modelProbe, loadProbe, cwd, queryKey, choiceKey };
+}
+
+function pickerModels(
+  source: ReturnType<typeof pickerSource>, live: readonly string[] | null, session?: DaemonSession,
+): readonly string[] {
+  const { config, useConfigured } = source;
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
-  if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
-  const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot && current.canProbe;
-  const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
+  if (source.customModelsOnly) return custom.filter(accepts);
+  const models = mergeModelChoices(staticModelChoices(source.key), live).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
     .filter((model): model is string => !!model && !models.includes(model));
   return [...new Set([...custom, ...fallback, ...models].filter(accepts))];
 }
 
-/** The picker and callback resolve the same session-specific catalogue. */
-export function sessionModelChoices(ds: DaemonSession): Promise<readonly string[]> {
-  return resolvedPickerModels(ds.larkAppId, ds);
+async function resolvePickerData(appId: string, session: DaemonSession | undefined, includeLoad: boolean) {
+  let source = pickerSource(appId, session, includeLoad);
+  let live: readonly string[] | null = null;
+  let load = unknownLoad;
+  let stable = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const previous = source;
+    const [models, metadata] = await Promise.all([
+      previous.modelProbe ? detectPickerModels(previous.key, previous.modelProbe) : null,
+      previous.loadProbe ? pickerLoad(previous.loadProbe, previous.cwd) : unknownLoad,
+    ]);
+    source = pickerSource(appId, session, includeLoad);
+    // The initiating card is bound to its CLI selection. Its caller discards
+    // the card on a CLI switch, so don't launch a probe for a different CLI.
+    if (source.key !== previous.key) break;
+    if (source.queryKey === previous.queryKey) {
+      live = models;
+      load = metadata;
+      stable = true;
+      break;
+    }
+  }
+  // After repeated changes display only the current configured/static choices.
+  // A card callback can wait for the bot mutation gate after this read.
+  const choiceKey = source.choiceKey;
+  const isCurrent = () => pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
+  return {
+    models: pickerModels(source, live, session), load, customModelsOnly: source.customModelsOnly,
+    isCurrent, canApply: () => stable && isCurrent(),
+  };
 }
 
-/** Display metadata must never change which slugs are selectable. */
-export async function sessionModelPickerData(ds: DaemonSession) {
-  const config = getBot(ds.larkAppId).config;
-  const { key } = sessionModelCatalogueContext(ds, config);
-  const [models, load] = await Promise.all([
-    sessionModelChoices(ds), pickerLoad(key, config, ds),
-  ]);
-  return { models, load };
+export async function sessionModelChoices(ds: DaemonSession): Promise<readonly string[]> {
+  return (await resolvePickerData(ds.larkAppId, ds, false)).models;
+}
+
+export function sessionModelPickerData(ds: DaemonSession, { includeLoad = true } = {}) {
+  return resolvePickerData(ds.larkAppId, ds, includeLoad);
 }
 
 type ModelPickerAction = 'reply_model_pick' | 'session_model_pick';
@@ -305,12 +336,19 @@ export function buildSessionModelPickerCard(
 }
 
 export async function deliverSessionModelPicker(
-  ds: DaemonSession, operator: string, render: (privateRecipient?: string) => string,
-  reply: (card: string) => Promise<unknown>,
+  ds: DaemonSession, rootId: string, operator: string, action: ModelPickerAction, loc: Locale,
+  data: Awaited<ReturnType<typeof sessionModelPickerData>>,
+  reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
 ): Promise<void> {
+  const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, data.models,
+    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient);
+  const changed = () => reply(rootId, t('card.models.changed', undefined, loc));
+  if (!data.isCurrent()) { await changed(); return; }
   const privateRecipient = sessionUsesClaudeCode(ds) && ds.scope === 'chat' && ds.chatType !== 'p2p'
     ? operator : undefined;
-  await deliverEphemeralOrReply(ds, operator, render(privateRecipient), 'interactive', () => reply(render()));
+  // A failed private send can yield before the visible fallback is attempted.
+  await deliverEphemeralOrReply(ds, operator, render(privateRecipient), 'interactive',
+    () => data.isCurrent() ? reply(rootId, render(), 'interactive') : changed());
 }
 
 /** Read-only shortcut: a short-lived catalogue helper creates no conversation
@@ -345,10 +383,7 @@ export async function showSessionModelPicker(
     await reply(rootId, t('card.models.changed', undefined, loc));
     return;
   }
-  const models = data.models.filter(model => MODEL_SLUG_PATTERN.test(model));
-  const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, models,
-    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, 'session_model_pick', data.load, recipient);
-  await deliverSessionModelPicker(ds, operatorOpenId, render, card => reply(rootId, card, 'interactive'));
+  await deliverSessionModelPicker(ds, rootId, operatorOpenId, 'session_model_pick', loc, data, reply);
 }
 
 export function defaultModelSelectionKey(appId: string): string {
@@ -356,27 +391,8 @@ export function defaultModelSelectionKey(appId: string): string {
   return selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode);
 }
 
-export function defaultModelChoices(appId: string): Promise<readonly string[]> {
-  return resolvedPickerModels(appId);
-}
-
-export async function defaultModelPickerData(appId: string) {
-  for (;;) {
-    const cfg = getBot(appId).config;
-    const key = defaultModelSelectionKey(appId);
-    const pickerSnapshot = JSON.stringify([
-      cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels,
-    ]);
-    const [models, load] = await Promise.all([
-      defaultModelChoices(appId), pickerLoad(key, cfg),
-    ]);
-    const current = getBot(appId).config;
-    const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    // A strict-to-append flip may have skipped the runtime probe on the first
-    // pass. Never pair choices from one picker configuration with another.
-    if (pickerSnapshot !== JSON.stringify([customModelsOnly, current.customModels])) continue;
-    return { models: customModelsOnly ? current.customModels ?? [] : models, load, customModelsOnly };
-  }
+export function defaultModelPickerData(appId: string) {
+  return resolvePickerData(appId, undefined, true);
 }
 
 export function buildDefaultModelPickerCard(

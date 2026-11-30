@@ -1,42 +1,21 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import * as catalogue from '../src/services/model-catalog.js';
+import { buildSessionModelPickerCard, defaultModelPickerData, sessionModelChoices, sessionModelPickerData, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { deferred } from './helpers/feedback-deferred.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
 const readTraexModelLoadsMock = vi.fn();
-let sharedProbeCanRun = true;
 
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
-}));
-
-vi.mock('../src/services/model-catalog.js', () => ({
-  detectModels: (...args: any[]) => detectModelsMock(...args),
-  staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),
-  mergeModelChoices: (staticChoices: readonly string[], live: readonly string[] | null) => ({
-    models: [...new Set(live && live.length > 0 ? live : staticChoices)],
-    source: live && live.length > 0 ? 'live' : 'static',
-  }),
-}));
-
-vi.mock('../src/dashboard/model-catalog-request.js', () => ({
-  modelCatalogProbeContext: (key: string) => ({
-    cliId: key,
-    runtimeExecutable: undefined,
-    runtimeContext: 'probe-context',
-    probeEnv: {},
-    probeSettingsEnv: {},
-    fingerprint: 'probe-fingerprint',
-    canProbe: sharedProbeCanRun,
-  }),
 }));
 
 const app = 'session-model-catalogue-test';
 let bot: any;
 
 beforeEach(() => {
-  sharedProbeCanRun = true;
   bot = {
     larkAppId: app,
     cliId: 'claude-code',
@@ -50,6 +29,8 @@ beforeEach(() => {
   staticModelChoicesMock.mockReturnValue(['static-model']);
   readTraexModelLoadsMock.mockReset();
   readTraexModelLoadsMock.mockResolvedValue(null);
+  vi.spyOn(catalogue, 'detectModels').mockImplementation(detectModelsMock);
+  vi.spyOn(catalogue, 'staticModelChoices').mockImplementation(staticModelChoicesMock);
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot, resolvedAllowedUsers: ['ou_owner'] }) as any);
 });
 
@@ -88,7 +69,7 @@ it.each(['claude-code', 'cursor'])('offers only configured model IDs in both men
   session.session.modelPin = { model: 'previous-pin' };
 
   expect(await sessionModelChoices(session)).toEqual(['gateway/second', 'gateway/first']);
-  expect(await defaultModelChoices(app)).toEqual(['gateway/second', 'gateway/first']);
+  expect((await defaultModelPickerData(app)).models).toEqual(['gateway/second', 'gateway/first']);
   expect(detectModelsMock).not.toHaveBeenCalled();
 });
 
@@ -129,28 +110,104 @@ it.each(['runtime', 'persisted', 'init-config'] as const)('adopt sessions keep t
   expect(detectModelsMock).not.toHaveBeenCalled();
 });
 
-it('recomputes the default catalogue when strict mode changes during the load query', async () => {
+const pickerScopes = ['session', 'default'] as const;
+
+function pickerData(scope: typeof pickerScopes[number]) {
+  const ds = sessionFixture();
+  ds.session.cliId = bot.cliId;
+  return scope === 'session' ? sessionModelPickerData(ds) : defaultModelPickerData(app);
+}
+
+it.each(pickerScopes)('restores live choices in the %s menu when custom-only mode ends during a load query', async scope => {
   bot.cliId = 'traex';
   bot.customModelsOnly = true;
-  bot.customModels = ['gateway/custom'];
-  let finish!: (loads: Map<string, number>) => void;
-  readTraexModelLoadsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  readTraexModelLoadsMock.mockResolvedValueOnce(new Map());
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
 
-  const pending = defaultModelPickerData(app);
+  const pending = pickerData(scope);
   expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
   bot.customModelsOnly = false;
-  finish(new Map());
+  load.resolve(new Map());
 
-  const result = await pending;
-  expect(result.customModelsOnly).toBe(false);
-  expect(result.models).toEqual(['gateway/custom', 'configured-model', 'live-model']);
+  const { models } = await pending;
+  expect(models).toContain('live-model');
+  expect(models[0]).toBe('gateway/custom');
+});
+
+it.each(pickerScopes)('uses the latest custom list in the %s menu when only the list changes', async scope => {
+  bot.cliId = 'traex';
+  bot.customModelsOnly = true;
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
+
+  const pending = pickerData(scope);
+  bot.customModels = ['gateway/new'];
+  load.resolve(new Map());
+
+  expect((await pending).models).toEqual(['gateway/new']);
+  expect(detectModelsMock).not.toHaveBeenCalled();
+});
+
+it.each(pickerScopes)('discards old %s choices and load when TRAE_HOME changes behind the same CLI', async scope => {
+  bot.cliId = 'traex';
+  bot.env = { TRAE_HOME: '/profiles/first' };
+  const oldLoad = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(oldLoad.promise).mockResolvedValue(new Map([['shared', 7]]));
+  detectModelsMock.mockImplementation((_key, opts) => [opts.probeEnv.TRAE_HOME.split('/').pop(), 'shared']);
+
+  const pending = pickerData(scope);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.env = { TRAE_HOME: '/profiles/second' };
+  oldLoad.resolve(new Map([['shared', 82]]));
+
+  const { models, load } = await pending;
+  expect(models).toContain('second');
+  expect(models).not.toContain('first');
+  expect(load.loads?.get('shared')).toBe(7);
+});
+
+it.each([
+  { cliId: 'claude-code', before: { cliPathOverride: '/launchers/first' }, after: { cliPathOverride: '/launchers/second' } },
+  // A command literally named "default" shares the runtimeContext suffix of the built-in executable.
+  { cliId: 'codex', before: {}, after: { cliRuntime: { id: 'alternate', executable: 'default' } } },
+])('rechecks the $cliId launcher during selection without starting a load query', async ({ cliId, before, after }) => {
+  const ds = sessionFixture();
+  bot.cliId = ds.session.cliId = cliId;
+  ds.session.agentFrozen = false;
+  Object.assign(bot, before);
+  const catalogue = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogue.promise).mockResolvedValueOnce(['replacement-model']);
+
+  const pending = sessionModelChoices(ds);
   expect(detectModelsMock).toHaveBeenCalledTimes(1);
-  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(2);
+  Object.assign(bot, after);
+  catalogue.resolve(['retired-model']);
+
+  const models = await pending;
+  expect(models).toContain('replacement-model');
+  expect(models).not.toContain('retired-model');
+  expect(readTraexModelLoadsMock).not.toHaveBeenCalled();
+});
+
+it('discards both obsolete replies when the retry also overlaps a runtime change', async () => {
+  bot.cliId = 'traex';
+  let revision = 0;
+  detectModelsMock.mockImplementation(() => {
+    const old = revision++;
+    if (old >= 2) return ['third-probe'];
+    bot.env = { TRAE_HOME: `/profiles/${revision}` };
+    bot.customModels = [`configured-${revision}`];
+    return [`live-${old}`];
+  });
+  readTraexModelLoadsMock.mockResolvedValue(new Map([['shared', 75]]));
+
+  const result = await defaultModelPickerData(app);
+  expect(result.models).toEqual(['configured-2', 'configured-model', 'static-model']);
+  expect(result.load).toEqual({ loads: null, checkedAt: null });
 });
 
 it('共享上下文判定数据根已重定向时，会话选择器不调用 live 目录', async () => {
-  sharedProbeCanRun = false;
+  bot.sandbox = 'oncall';
   const models = await sessionModelChoices(sessionFixture());
 
   expect(detectModelsMock).not.toHaveBeenCalled();
