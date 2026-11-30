@@ -139,6 +139,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     sessionId: string;
     bridgePluginId: string;
     text: string;
+    mentionBot: boolean;
     clientRequestId: string;
   } | null>(null);
   const composingRef = useRef(false);
@@ -250,12 +251,14 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setSending(true);
     setErrorText(null);
 
+    const effectiveMention = showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
     const prevPending = pendingRequestRef.current;
     const clientRequestId = (
       prevPending
       && prevPending.sessionId === props.sessionId
       && prevPending.bridgePluginId === selectedBridge.pluginId
       && prevPending.text === trimmed
+      && prevPending.mentionBot === effectiveMention
     )
       ? prevPending.clientRequestId
       : makeClientRequestId();
@@ -263,10 +266,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       sessionId: props.sessionId,
       bridgePluginId: selectedBridge.pluginId,
       text: trimmed,
+      mentionBot: effectiveMention,
       clientRequestId,
     };
-
-    const effectiveMention = showMentionToggle ? mentionBot : Boolean(sessionContext?.requireMention);
 
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/send-as-user`, {

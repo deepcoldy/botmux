@@ -120,6 +120,20 @@ const WORKBENCH_IDENTITY: DashboardRequestIdentity = {
   workbenchOnly: true,
 };
 
+async function awaitWithin<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/sessions/:sessionId/send-as-user)', () => {
   const servers: Server[] = [];
 
@@ -837,15 +851,21 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(sentPayloads).toHaveLength(3);
   });
 
-  it('aborts proxyToDaemon immediately when the browser disconnects mid-send at the Dashboard edge', async () => {
+  it('aborts proxyToDaemon immediately on browser disconnect for both send-as-user and status at the Dashboard edge', async () => {
     const csrfTokens = new ControlCsrfTokens();
     const validCsrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
 
-    let proxySignal: AbortSignal | undefined;
+    let activeSignal: AbortSignal | undefined;
     let proxyStarted!: () => void;
-    const proxyStartedPromise = new Promise<void>(resolve => { proxyStarted = resolve; });
+    let proxyStartedPromise = new Promise<void>(resolve => { proxyStarted = resolve; });
     let proxyAborted!: () => void;
-    const proxyAbortedPromise = new Promise<void>(resolve => { proxyAborted = resolve; });
+    let proxyAbortedPromise = new Promise<void>(resolve => { proxyAborted = resolve; });
+
+    const resetBarriers = () => {
+      activeSignal = undefined;
+      proxyStartedPromise = new Promise<void>(resolve => { proxyStarted = resolve; });
+      proxyAbortedPromise = new Promise<void>(resolve => { proxyAborted = resolve; });
+    };
 
     const dashServer = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -854,15 +874,16 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
         csrfTokens,
         ownerOf: () => 'cli_demo_app',
         proxyToDaemon: (_appId, _path, init) => {
-          proxySignal = init.signal ?? undefined;
+          const signal = init.signal ?? undefined;
+          activeSignal = signal;
           proxyStarted();
           return new Promise<Response>((_resolve, reject) => {
-            if (proxySignal?.aborted) {
+            if (signal?.aborted) {
               proxyAborted();
               reject(new DOMException('aborted', 'AbortError'));
               return;
             }
-            proxySignal?.addEventListener('abort', () => {
+            signal?.addEventListener('abort', () => {
               proxyAborted();
               reject(new DOMException('aborted', 'AbortError'));
             }, { once: true });
@@ -873,8 +894,9 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     servers.push(dashServer);
     const dashPort = await listen(dashServer);
 
+    // 1. POST /api/sessions/:id/send-as-user disconnect must abort well before the 20s timeout.
     const payload = JSON.stringify({ text: 'abort me on disconnect', bridgePluginId: 'bridge-a' });
-    const req = httpRequest({
+    const sendReq = httpRequest({
       host: '127.0.0.1',
       port: dashPort,
       method: 'POST',
@@ -889,17 +911,103 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
       },
       agent: false,
     });
-    req.on('error', () => { /* expected ECONNRESET on client destroy */ });
-    req.end(payload);
+    sendReq.on('error', () => { /* expected ECONNRESET on client destroy */ });
+    sendReq.end(payload);
 
-    await proxyStartedPromise;
-    expect(proxySignal).toBeDefined();
-    expect(proxySignal?.aborted).toBe(false);
+    await awaitWithin(proxyStartedPromise, 1_500, 'send-as-user proxy start');
+    expect(activeSignal).toBeDefined();
+    expect(activeSignal?.aborted).toBe(false);
 
-    // Simulate browser tab close / abort mid-flight.
-    req.destroy();
-    await proxyAbortedPromise;
-    expect(proxySignal?.aborted).toBe(true);
+    sendReq.destroy();
+    await awaitWithin(proxyAbortedPromise, 1_500, 'send-as-user abort on browser disconnect');
+    expect(activeSignal?.aborted).toBe(true);
+
+    // 2. GET /api/im-user-bridge/status?sessionId=... disconnect must abort well before the 8s timeout.
+    resetBarriers();
+    const statusReq = httpRequest({
+      host: '127.0.0.1',
+      port: dashPort,
+      method: 'GET',
+      path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-disconnect',
+      headers: {
+        host: `127.0.0.1:${dashPort}`,
+        origin: `http://127.0.0.1:${dashPort}`,
+        'sec-fetch-site': 'same-origin',
+      },
+      agent: false,
+    });
+    statusReq.on('error', () => { /* expected ECONNRESET on client destroy */ });
+    statusReq.end();
+
+    await awaitWithin(proxyStartedPromise, 1_500, 'status proxy start');
+    expect(activeSignal).toBeDefined();
+    expect(activeSignal?.aborted).toBe(false);
+
+    statusReq.destroy();
+    await awaitWithin(proxyAbortedPromise, 1_500, 'status abort on browser disconnect');
+    expect(activeSignal?.aborted).toBe(true);
+  });
+
+  it('classifies parent-deadline expiry during replyToMessageId verification as 504 even before parentSignal.aborted fires', async () => {
+    const session = makeSession({
+      sessionId: 'sess-race',
+      chatId: 'oc_race',
+      rootMessageId: 'om_race_root',
+      scope: 'thread',
+    });
+
+    let fakeNow = 10_000;
+    let mode: 'throw_at_deadline' | 'exhaust_before_root_thread' = 'throw_at_deadline';
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          findSessionRecord: id => (id === session.sessionId ? session : undefined),
+          resolveEnabledPluginIds: () => [],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'RaceBot', mentionMode: 'always' }),
+          sendDeadlineMs: 5_000,
+          now: () => fakeNow,
+          fetchMessageDetail: async () => {
+            // Advance logical clock right onto parentDeadlineAt while real 5s timer has NOT fired yet.
+            fakeNow += 5_000;
+            if (mode === 'throw_at_deadline') {
+              throw new Error('sub_timeout');
+            }
+            return {
+              items: [{ message_id: 'om_in_thread', chat_id: 'oc_race', thread_id: 'omt_race' }],
+            };
+          },
+          fetchMessageThreadId: async () => 'omt_race',
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    // 1. Sub-call rejects in catch right as parentDeadlineAt is reached (before parentSignal.aborted flips).
+    mode = 'throw_at_deadline';
+    const catchRace = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-race/send-as-user',
+      body: { text: 'race catch', replyToMessageId: 'om_in_thread' },
+    });
+    expect(catchRace.status).toBe(504);
+    expect(catchRace.json.code).toBe('plugin_im_user_bridge_timeout');
+
+    // 2. Detail succeeds right at parentDeadlineAt so rootResolveBudgetMs <= 0 (before parentSignal.aborted flips).
+    mode = 'exhaust_before_root_thread';
+    const budgetExhaustedRace = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-race/send-as-user',
+      body: { text: 'race budget', replyToMessageId: 'om_in_thread' },
+    });
+    expect(budgetExhaustedRace.status).toBe(504);
+    expect(budgetExhaustedRace.json.code).toBe('plugin_im_user_bridge_timeout');
   });
 
   it('enforces end-to-end send deadline: skips anchor when tight, stops before send on expiry, and refuses late send responses', async () => {

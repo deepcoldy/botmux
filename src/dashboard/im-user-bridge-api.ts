@@ -505,19 +505,23 @@ async function verifyReplyTargetInSession(params: {
   scope: 'thread' | 'chat';
   rootMessageId?: string;
   timeoutMs: number;
+  parentDeadlineAt: number;
   parentSignal: AbortSignal;
   now: () => number;
   fetchMessageDetail: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
   fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']>;
 }): Promise<{ ok: true } | { ok: false; kind: 'not_in_session' | 'deadline' }> {
-  if (params.parentSignal.aborted || params.timeoutMs <= 0) {
+  const isParentDeadlineExpired = () =>
+    params.parentSignal.aborted || params.now() >= params.parentDeadlineAt;
+
+  if (isParentDeadlineExpired() || params.timeoutMs <= 0) {
     return { ok: false, kind: 'deadline' };
   }
   if (!params.replyToMessageId.startsWith('om_')) {
     return { ok: false, kind: 'not_in_session' };
   }
 
-  const verifyDeadlineAt = params.now() + params.timeoutMs;
+  const verifyDeadlineAt = Math.min(params.now() + params.timeoutMs, params.parentDeadlineAt);
   const remainingVerifyMs = () => Math.max(0, verifyDeadlineAt - params.now());
   const { controller, cleanup } = createSubDeadlineController(params.timeoutMs, params.parentSignal);
   try {
@@ -529,7 +533,7 @@ async function verifyReplyTargetInSession(params: {
       }),
       controller.signal,
     );
-    if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+    if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
 
     const item = detail?.items?.[0] as {
       message_id?: unknown;
@@ -571,9 +575,11 @@ async function verifyReplyTargetInSession(params: {
         return { ok: false, kind: 'not_in_session' };
       }
 
+      if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
       const rootResolveBudgetMs = remainingVerifyMs();
-      if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
-      if (rootResolveBudgetMs <= 0) return { ok: false, kind: 'not_in_session' };
+      if (rootResolveBudgetMs <= 0) {
+        return { ok: false, kind: isParentDeadlineExpired() ? 'deadline' : 'not_in_session' };
+      }
 
       const rootThreadId = await raceWithSignal(
         params.fetchMessageThreadId(params.appId, params.rootMessageId, {
@@ -582,14 +588,14 @@ async function verifyReplyTargetInSession(params: {
         }),
         controller.signal,
       );
-      if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+      if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
       if (!rootThreadId || !rootThreadId.startsWith('omt_') || targetThreadId !== rootThreadId) {
         return { ok: false, kind: 'not_in_session' };
       }
     }
     return { ok: true };
   } catch {
-    if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+    if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
     return { ok: false, kind: 'not_in_session' };
   } finally {
     cleanup();
@@ -1010,6 +1016,7 @@ export async function handleSendAsUserRequest(
         scope,
         rootMessageId,
         timeoutMs: verifyBudgetMs,
+        parentDeadlineAt: deadlineAt,
         parentSignal: deadlineController.signal,
         now,
         fetchMessageDetail,

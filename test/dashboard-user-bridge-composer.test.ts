@@ -634,7 +634,7 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     expect(api.historyState).toBeNull();
   });
 
-  it('reuses clientRequestId across 504/network retries for the same draft, rotates on draft/bridge change, and refreshes history on uncertain delivery', async () => {
+  it('reuses clientRequestId across 504/network retries for the same draft+mention, rotates on draft/mention/bridge change, and refreshes history on uncertain delivery', async () => {
     const sentBodies: any[] = [];
     let attempt = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -650,10 +650,10 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
           sessionContext: {
             supported: true,
             platform: 'lark',
-            scope: 'thread',
+            scope: 'chat',
             chatType: 'group',
-            chatMode: 'topic',
-            requireMention: false,
+            chatMode: 'group',
+            requireMention: true,
             botName: 'DemoBot',
             canSend: true,
           },
@@ -661,10 +661,10 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
       }
       attempt += 1;
       sentBodies.push(JSON.parse(String(init?.body ?? '{}')));
-      if (attempt <= 2) {
+      if (attempt <= 3) {
         return jsonResponse({ ok: false, code: 'plugin_im_user_bridge_timeout', message: 'timeout' }, 504);
       }
-      if (attempt === 3) {
+      if (attempt === 4) {
         throw new Error('network_reset');
       }
       return jsonResponse({ ok: true, pluginId: sentBodies[sentBodies.length - 1].bridgePluginId, platform: 'lark', messageId: `om_ok_${attempt}` });
@@ -683,6 +683,7 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
 
     const textarea = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' });
     const sendBtn = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' });
+    const mentionToggle = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-mention-toggle' });
 
     await act(async () => {
       textarea().props.onChange({ currentTarget: { value: '需要幂等重试的消息' } });
@@ -696,36 +697,47 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     );
     expect(onRefreshHistory).toHaveBeenCalledTimes(1);
 
-    // Attempt 2 (same session, bridge, draft) -> 504: MUST reuse identical clientRequestId.
+    // Attempt 2 (same session, bridge, draft, mention=true) -> 504: MUST reuse identical clientRequestId.
     await act(async () => { sendBtn().props.onClick(); });
     await flush();
     expect(sentBodies[1].clientRequestId).toBe(sentBodies[0].clientRequestId);
+    expect(sentBodies[1].mentionBot).toBe(true);
     expect(onRefreshHistory).toHaveBeenCalledTimes(2);
 
-    // Attempt 3 (edited draft) -> network error: MUST mint a NEW clientRequestId and refresh history.
+    // Attempt 3 (same draft, toggled @Bot mention=false) -> 504: MUST mint a NEW clientRequestId.
+    await act(async () => {
+      mentionToggle().props.onChange({ currentTarget: { checked: false } });
+    });
+    await act(async () => { sendBtn().props.onClick(); });
+    await flush();
+    expect(sentBodies[2].mentionBot).toBe(false);
+    expect(sentBodies[2].clientRequestId).not.toBe(sentBodies[0].clientRequestId);
+    expect(onRefreshHistory).toHaveBeenCalledTimes(3);
+
+    // Attempt 4 (edited draft) -> network error: MUST mint a NEW clientRequestId and refresh history.
     await act(async () => {
       textarea().props.onChange({ currentTarget: { value: '修改后的草稿内容' } });
     });
     await act(async () => { sendBtn().props.onClick(); });
     await flush();
-    expect(sentBodies[2].clientRequestId).not.toBe(sentBodies[0].clientRequestId);
+    expect(sentBodies[3].clientRequestId).not.toBe(sentBodies[2].clientRequestId);
     expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-error' }))).toBe(
       '发送结果未知，消息可能已送达，请先刷新历史确认',
     );
-    expect(onRefreshHistory).toHaveBeenCalledTimes(3);
+    expect(onRefreshHistory).toHaveBeenCalledTimes(4);
 
-    // Attempt 4 (same edited draft after network error) -> 200: reuses attempt 3's key and clears pending key on success.
+    // Attempt 5 (same edited draft + mention=false after network error) -> 200: reuses attempt 4's key and clears on success.
     await act(async () => { sendBtn().props.onClick(); });
     await flush();
-    expect(sentBodies[3].clientRequestId).toBe(sentBodies[2].clientRequestId);
+    expect(sentBodies[4].clientRequestId).toBe(sentBodies[3].clientRequestId);
 
-    // Attempt 5 (re-typing identical text after previous success) -> MUST mint a fresh key.
+    // Attempt 6 (re-typing identical text after previous success) -> MUST mint a fresh key.
     await act(async () => {
       textarea().props.onChange({ currentTarget: { value: '修改后的草稿内容' } });
     });
     await act(async () => { sendBtn().props.onClick(); });
     await flush();
-    expect(sentBodies[4].clientRequestId).not.toBe(sentBodies[3].clientRequestId);
+    expect(sentBodies[5].clientRequestId).not.toBe(sentBodies[4].clientRequestId);
   });
 
   it('keeps mentionBot:true when requireMention is true even if botName is missing', async () => {
