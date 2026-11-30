@@ -10,7 +10,7 @@ import { homedir, platform } from 'node:os';
 import { basename, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
-import { executableBasename } from '../adapters/cli/runtime.js';
+import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
 import { isZombieProcess } from './session-scope.js';
@@ -18,6 +18,7 @@ import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid, readTraexThreadTitle } from '../services/traex-transcript.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import { herdrExecutable } from '../utils/herdr-executable.js';
+import { defaultWrapperFsIo } from './sandbox-wrapper-launch.js';
 import { herdrPaneGrid } from '../utils/herdr-pane-grid.js';
 import { cleanLiveAdoptTitle } from '../utils/live-title.js';
 import { LSOF_EXEC_OPTIONS } from '../utils/process-open-files.js';
@@ -205,6 +206,21 @@ export function bareShellLaunchGuidance(leafComm: string, expectedShell: string)
     rcFileHint: expectedShell ? `~/.${expectedShell}rc` : 'shell rc file',
     manualTerminalGuard: `[ -z "$BASH_EXECUTION_STRING" ] && [ -t 1 ] && exec ${leafComm}`,
   };
+}
+
+/** Node launch scripts can own a native Codex leaf with a different name.
+ * Adopt discovery and renamed native binaries keep their exact filters. */
+export function managedCodexLeafExecutable(
+  runtime?: Pick<CliRuntimeSnapshot, 'source' | 'executable'>,
+  readHead = defaultWrapperFsIo(() => undefined).readHead,
+): string | undefined {
+  if (runtime?.source !== 'configured') return undefined;
+  const head = readHead(runtime.executable);
+  const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
+  const interpreter = basename(argv[0] ?? '');
+  const command = interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter;
+  if (command === 'node' || command === 'nodejs') return undefined;
+  return runtime.executable;
 }
 
 /** A configured Codex-compatible runtime opts discovery into an exact binary
