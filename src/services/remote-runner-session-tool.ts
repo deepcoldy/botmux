@@ -189,7 +189,7 @@ export function quotedAttachments(
     const path = typeof item.path === 'string' ? item.path : '';
     const name = typeof item.name === 'string' ? basename(item.name).slice(0, 255) : '';
     const type = item.type;
-    if (!path || !name || (type !== 'image' && type !== 'file')) {
+    if (!path || !name || (type !== 'image' && type !== 'file' && type !== 'video')) {
       throw new Error('quoted returned an invalid attachment');
     }
     const info = lstatSync(path);
@@ -207,7 +207,8 @@ export function quotedAttachments(
     transferred.push({
       placeholder,
       name,
-      type,
+      // Send video bytes as a file for existing runners; the quoted message keeps its video type.
+      type: type === 'video' ? 'file' : type,
       ...(typeof item.mimeType === 'string' && item.mimeType.length <= 256
         ? { mimeType: item.mimeType }
         : {}),

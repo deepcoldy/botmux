@@ -8,12 +8,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   remoteRunnerSessionToolArgs,
   runRemoteRunnerSessionTool,
 } from '../src/services/remote-runner-session-tool.js';
+import { materializeRelayedAttachments } from '../src/cli/relay-session-tool.js';
 import { MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES } from '../src/adapters/backend/remote-runner-protocol.js';
 
 const roots: string[] = [];
@@ -23,18 +24,24 @@ afterEach(() => {
 });
 
 describe('remote runner session tool host bridge', () => {
-  it.each([0, 1])('retains the Remote Runner attachment byte boundary with offset %s', async offset => {
+  it.each([0, 1])('relays a quoted video alongside an image within the aggregate byte boundary (offset %s)', async offset => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-limit-'));
     roots.push(root);
     const attachmentDir = join(root, 'attachments');
     mkdirSync(attachmentDir);
     const path = join(attachmentDir, 'image.png');
     const size = MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES + offset;
+    const video = join(attachmentDir, 'demo.mp4');
+    const videoBytes = Buffer.from([0, 1, 255, 0]);
+    writeFileSync(video, videoBytes);
     writeFileSync(path, '');
-    truncateSync(path, size);
+    truncateSync(path, size - videoBytes.length);
     const fixture = join(root, 'fixture.mjs');
     writeFileSync(fixture, `process.stdout.write(${JSON.stringify(JSON.stringify({
-      attachments: [{ path, name: 'image.png', type: 'image' }],
+      attachments: [
+        { path, name: 'image.png', type: 'image' },
+        { path: video, name: 'demo.mp4', type: 'video', mimeType: 'video/mp4' },
+      ],
     }))});`);
     const result = await runRemoteRunnerSessionTool({ tool: 'quoted', messageId: 'om_boundary' }, {
       sessionId: 'session-1', turnId: 'turn-1', chatId: 'oc_current', cliPath: fixture,
@@ -44,9 +51,22 @@ describe('remote runner session tool host bridge', () => {
       expect(result.outcome).toBe('completed');
       if (result.outcome !== 'completed') throw new Error('Expected a successful attachment transfer');
       expect(result.exitCode).toBe(0);
-      expect(Buffer.from(result.attachments![0]!.dataBase64, 'base64').length).toBe(size);
+      expect(result.attachments?.map(item => item.type)).toEqual(['image', 'file']);
+      expect(result.attachments?.[1]?.mimeType).toBe('video/mp4');
+      expect(result.stdout).not.toContain(attachmentDir);
+      const localDir = join(root, 'restored');
+      const restored = JSON.parse(materializeRelayedAttachments(result.stdout, result.attachments, localDir));
+      const [image, clip] = restored.attachments;
+      expect(readFileSync(image.path).length).toBe(size - videoBytes.length);
+      expect(clip).toMatchObject({ type: 'video', name: 'demo.mp4', mimeType: 'video/mp4' });
+      expect(dirname(clip.path)).toBe(localDir);
+      expect(readFileSync(clip.path)).toEqual(videoBytes);
     } else {
-      expect(result).toMatchObject({ outcome: 'rejected', code: 'session_tool_attachment_rejected' });
+      expect(result).toMatchObject({
+        outcome: 'rejected',
+        code: 'session_tool_attachment_rejected',
+        message: expect.stringContaining(`${size} bytes > ${MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES} bytes`),
+      });
     }
   });
 
