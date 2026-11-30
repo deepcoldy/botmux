@@ -205,7 +205,7 @@ describe('Node-to-Bun writer scan protocol', () => {
       };
       const outputs: string[] = [];
       const run = new Function('dlopen', 'ptr', 'process', 'console',
-        NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr } from 'bun:ffi';", ''));
+        NODE_BUN_BRIDGE_SCRIPT.replace(/^import \{[^}]*\} from 'bun:ffi';$/m, ''));
       run(() => ({ symbols }), (buffer: Uint8Array) => buffer, {
         argv: ['node', 'user-images', String(uid), '999'],
         geteuid: () => uid, kill: () => {}, exit: () => { throw new Error('unexpected bridge exit'); },

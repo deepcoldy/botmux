@@ -26,6 +26,7 @@ import {
   DARWIN_SOCKINFO_TCP,
   DARWIN_SZOMB,
   DARWIN_TCPS_ESTABLISHED,
+  darwinListLiveProcessParents,
   darwinReadProcessStartIdentity,
   darwinRunPeerSocketScanPass,
   formatDarwinProcessStartIdentity,
@@ -430,6 +431,208 @@ describe('darwin libproc daemon peer & lineage attestation', () => {
     expect(snapshotProcessIdentities(100)).toBeUndefined();
     fail103 = false;
     expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '103:1003.000030']);
+  });
+
+  it('tolerates unrelated ESRCH/SZOMB exits in strict darwin snapshots while failing closed on EPERM or root disappearance', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [101, makeProc(101, 100, { tvsec: 1001n, tvusec: 20n })],
+      [200, makeProc(200, 1, { tvsec: 2000n, tvusec: 30n })],
+      [201, makeProc(201, 1, { status: DARWIN_SZOMB, tvsec: 2001n, tvusec: 40n })],
+      [202, makeProc(202, 1, { tvsec: 2002n, tvusec: 50n })],
+    ]);
+    let mode202: 'ok' | 'gone' | 'error' = 'ok';
+    let rootState: 'ok' | 'gone' | 'zombie' = 'ok';
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      readProcessParentInfo: (pid) => {
+        if (pid === 100) {
+          if (rootState === 'gone') return 'gone';
+          if (rootState === 'zombie') return { pid: 100, ppid: 1, status: DARWIN_SZOMB };
+        }
+        if (pid === 200) return 'gone';
+        if (pid === 202) {
+          if (mode202 === 'gone') return 'gone';
+          if (mode202 === 'error') return undefined;
+        }
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    // Unrelated ESRCH ('gone') and SZOMB must not invalidate the snapshot.
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '101:1001.000020']);
+    mode202 = 'gone';
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '101:1001.000020']);
+
+    // Non-ESRCH read failure (EPERM/EACCES/truncation -> undefined) must still fail closed.
+    mode202 = 'error';
+    expect(snapshotProcessIdentities(100)).toBeUndefined();
+
+    // Disappearance or zombie state of the session root itself must fail closed.
+    mode202 = 'ok';
+    rootState = 'gone';
+    expect(snapshotProcessIdentities(100)).toBeUndefined();
+    rootState = 'zombie';
+    expect(snapshotProcessIdentities(100)).toBeUndefined();
+  });
+
+  it('tracks orphans reparented to an in-session subreaper vs init on darwin, and fails closed if reparenting stalls', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [300, makeProc(300, 100, { tvsec: 3000n, tvusec: 30n })],
+      [200, makeProc(200, 100, { tvsec: 2000n, tvusec: 20n })],
+      [901, makeProc(901, 1, { tvsec: 9010n, tvusec: 40n })],
+      [900, makeProc(900, 1, { tvsec: 9000n, tvusec: 50n })],
+    ]);
+    let reads300 = 0;
+    let reads901 = 0;
+    let orphan300NewPpid: number | 'error' = 100;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => {
+        reads300 = 0;
+        reads901 = 0;
+        return [100, 300, 200, 901, 900];
+      },
+      readProcessParentInfo: (pid) => {
+        if (pid === 200) return 'gone';
+        if (pid === 900) return { pid: 900, ppid: 1, status: DARWIN_SZOMB };
+        if (pid === 300) {
+          reads300++;
+          if (reads300 === 1) return { pid: 300, ppid: 200, status: 2 };
+          if (orphan300NewPpid === 'error') return undefined;
+          return { pid: 300, ppid: orphan300NewPpid, status: 2 };
+        }
+        if (pid === 901) {
+          reads901++;
+          return reads901 === 1 ? { pid: 901, ppid: 900, status: 2 } : { pid: 901, ppid: 1, status: 2 };
+        }
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    // 300 was read before 200 exited and was reparented to subreaper 100 -> must NOT be dropped.
+    // 901 was read before unrelated 900 became zombie and reparented to init 1 -> excluded cleanly.
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '300:3000.000030']);
+    expect(reads300).toBe(2);
+    expect(reads901).toBe(2);
+
+    // If 300 reparented to init (PID 1), it leaves session lineage without failing the snapshot.
+    reads300 = 0;
+    reads901 = 0;
+    orphan300NewPpid = 1;
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010']);
+
+    // If 300 keeps claiming dead parent 200 or hits EPERM or claims an unknown ppid > 1 -> fail closed.
+    for (const bad of [200, 'error', 7777] as const) {
+      reads300 = 0;
+      reads901 = 0;
+      orphan300NewPpid = bad;
+      expect(snapshotProcessIdentities(100)).toBeUndefined();
+    }
+  });
+
+  it('re-enumerates after an observed exit until the session lineage is stable and captures newly adopted descendants', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [300, makeProc(300, 100, { tvsec: 3000n, tvusec: 30n })],
+    ]);
+    const passes = [[100, 200], [100, 300], [100, 300]];
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => passes[Math.min(enumerations++, passes.length - 1)],
+      readProcessParentInfo: (pid) => {
+        if (pid === 200) return 'gone';
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    // 200 exits after the first listAllPids; its post-enumeration child 300 is
+    // adopted by subreaper 100 and appears only in the second enumeration. A third
+    // pass proves the enlarged session lineage has stabilized.
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '300:3000.000030']);
+    expect(enumerations).toBe(3);
+  });
+
+  it('fails closed after bounded re-enumeration when every pass observes an exit and a new session child', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>(Array.from({ length: 20 }, (_, index) => {
+      const pid = 100 + index;
+      return [pid, makeProc(pid, pid === 100 ? 1 : 100, {
+        tvsec: BigInt(1000 + index), tvusec: 10n,
+      })] as const;
+    }));
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => {
+        const round = enumerations++;
+        return [...Array.from({ length: round + 2 }, (_, index) => 100 + index), 900];
+      },
+      readProcessParentInfo: (pid) => pid === 900 ? 'gone' : procs.get(pid)?.bsd,
+    });
+
+    expect(darwinListLiveProcessParents({ strict: true, roots: [100] })).toBeUndefined();
+    expect(enumerations).toBe(16);
+  });
+
+  it('fails closed when the session root disappears during a later re-enumeration pass', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+    ]);
+    let enumerations = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      listAllPids: () => {
+        enumerations++;
+        return [100, 900];
+      },
+      readProcessParentInfo: (pid) => {
+        if (pid === 900 || enumerations > 1) return 'gone';
+        return procs.get(pid)?.bsd;
+      },
+    });
+
+    expect(darwinListLiveProcessParents({ strict: true, roots: [100] })).toBeUndefined();
+    expect(enumerations).toBe(2);
+  });
+
+  it('rescans cleanly when a short-lived darwin descendant exits between parent enumeration and birth read', () => {
+    setPlatformForTest('darwin');
+    const procs = new Map<number, SyntheticProc>([
+      [100, makeProc(100, 1, { tvsec: 1000n, tvusec: 10n })],
+      [101, makeProc(101, 100, { tvsec: 1001n, tvusec: 20n })],
+      [105, makeProc(105, 101, { tvsec: 1005n, tvusec: 50n })],
+    ]);
+    let parentReads105 = 0;
+    const base = createSyntheticDarwinProvider(procs);
+    __setDarwinLibprocProviderForTest({
+      ...base,
+      readProcessParentInfo: (pid) => {
+        if (pid === 105) {
+          parentReads105++;
+          // Alive during pass 1 enumeration, already exited (ESRCH) by pass 2.
+          return parentReads105 === 1 ? procs.get(105)!.bsd : 'gone';
+        }
+        return procs.get(pid)?.bsd;
+      },
+      readProcessBsdInfo: (pid) => (pid === 105 ? undefined : procs.get(pid)?.bsd),
+    });
+
+    expect(snapshotProcessIdentities(100)).toEqual(['100:1000.000010', '101:1001.000020']);
+    // One read in the first snapshot attempt; the second attempt sees the exit and
+    // performs one more stable-lineage enumeration before returning.
+    expect(parentReads105).toBe(3);
   });
 
   it('rejects same-second CLI root or peer PID replacement across worker publication and daemon attestation', async () => {

@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { _resetForTest, listPendingAsks, registerAsk, setCardDispatcher } from '../src/core/ask-broker.js';
+import { _resetForTest, listPendingAsks, registerAsk, setCardDispatcher, setAskOwnerResolver } from '../src/core/ask-broker.js';
 import { createNativeGatewayAskDispatcher } from '../src/core/native-gateway-ask-dispatch.js';
 import { nativeGatewayAskDecision, nativeGatewayAskSnapshots, type NativeGatewayAskOrigin } from '../src/core/native-gateway-ask-control.js';
 import { buildWecomAskCard, wecomAskCardEvent, type NativeAskState } from '../src/im/wecom/gateway/native-ask.js';
@@ -137,6 +137,18 @@ describe('responder', () => {
     expect(toggle('alice')).toBe('toggled');
     expect(decide({ action: 'submit', askId: pending.askId, nonce: pending.nonce, by: 'bob' })).toBe('unauthorized');
     await expect(stillWaiting(result)).resolves.toBe('still-waiting');
+    expect(decide({ action: 'submit', askId: pending.askId, nonce: pending.nonce, by: 'alice' })).toBe('accepted');
+    await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
+  });
+
+  it('keeps an explicit native gateway ask exact even if a Lark owner resolver admits another person', async () => {
+    setAskOwnerResolver(() => 'bob');
+    const result = ask('explicit-locked', { originKind: 'explicit', answererOpenId: 'alice' });
+    await vi.advanceTimersByTimeAsync(1);
+    const pending = pendingFor();
+    expect(pending.ownerAnswererOpenId).toBeUndefined();
+    expect(decide({ action: 'text', askId: pending.askId, nonce: pending.nonce, by: 'bob', text: 'proceed' })).toBe('unauthorized');
+    expect(decide({ action: 'toggle', askId: pending.askId, nonce: pending.nonce, by: 'alice', questionIndex: 0, key: 'yes' })).toBe('toggled');
     expect(decide({ action: 'submit', askId: pending.askId, nonce: pending.nonce, by: 'alice' })).toBe('accepted');
     await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
   });

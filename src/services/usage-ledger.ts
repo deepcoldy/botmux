@@ -105,6 +105,9 @@ interface SessionBaseline {
   inputTokenSemantics?: InputTokenSemantics;
   recordedAt: string;
   nativeCheckpoint?: string;
+  /** Native conversation identity paired with the checkpoint. AtomCode bucket
+   *  high-water applies only while this identity is unchanged; /new must reset. */
+  cliSessionId?: string;
   /** Bumped on every baseline reset (shrink, explicit anchor) so identical
    *  totals transitions in different epochs get distinct recordIds. */
   epoch?: number;
@@ -236,6 +239,7 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
           ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
           recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
+          ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
           epoch: finiteNum(latest.epoch),
           models: normalizeModelTokenUsage(latest.modelTotals, {
             inputTokens: finiteNum(latest.totalInputTokens), outputTokens: finiteNum(latest.totalOutputTokens),
@@ -385,11 +389,21 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+      ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       epoch: prevEpoch,
       ...(models ? { models } : {}),
     };
 
     if (deltaInput < 0 || deltaOutput < 0 || deltaCacheRead < 0 || deltaCacheCreate < 0) {
+      // AtomCode native totals are monotonic within a session. A lower duplicate
+      // bucket is stale evidence, not /clear: retain the persisted cross-path
+      // high-water so deleting/reselecting it cannot bill the higher copy again.
+      // A regression at the SAME checkpoint or a native /new generation keeps
+      // the ordinary reset semantics.
+      if (args.cliId === 'atomcode' && prev?.nativeCheckpoint && cur.nativeCheckpoint
+        && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
+        && prev.nativeCheckpoint !== cur.nativeCheckpoint) return null;
+
       // Cumulative shrank (/clear, rotation): re-anchor, never write negatives.
       // The epoch bump keeps a later identical totals transition from reusing
       // a pre-reset recordId.
@@ -538,6 +552,7 @@ export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
       inputTokenSemantics: 'uncached',
       recordedAt: now.toISOString(),
       ...(args.usage.nativeCheckpoint ? { nativeCheckpoint: args.usage.nativeCheckpoint } : {}),
+      ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
       // Anchors start a new epoch: transitions after a re-anchor must never
       // collide with recordIds from before it.
       epoch: (prev?.epoch ?? 0) + 1,

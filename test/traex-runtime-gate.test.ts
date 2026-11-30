@@ -12,6 +12,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -57,6 +58,7 @@ import {
   acquireTraexRuntimePeerLease,
   acquireTraexRuntimeOccupancy,
   applyTraexRuntimeOwnershipEnv,
+  assertTraexOpaqueLaunchEntry,
   captureTraexRunningContentIdentity,
   computeTraexInstallSignature,
   precheckTraexRuntime,
@@ -128,6 +130,102 @@ describe('shared runtime gate launch eligibility', () => {
     expect(traexLaunchUsesSharedRuntimeGate({ cliLaunchMode: 'direct' })).toBe(true);
     expect(traexLaunchUsesSharedRuntimeGate({ wrapperCli: 'gateway traex' })).toBe(false);
     expect(traexLaunchUsesSharedRuntimeGate({ cliLaunchMode: 'forge-traex' })).toBe(false);
+  });
+
+  it.each(['#!/bin/sh\nexec ./real-cli "$@"\n', '#!/usr/bin/env node\nrequire("./launch.cjs")\n'])(
+    'does not snapshot a script launcher as if its bytes identified the native runtime',
+    script => {
+      const dir = tempDir('botmux-traex-script-entry-');
+      const entry = join(dir, 'custom traex');
+      const alias = join(dir, 'traex');
+      writeFileSync(entry, script, { mode: 0o755 });
+      symlinkSync(entry, alias);
+      expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(false);
+      expect(traexLaunchUsesSharedRuntimeGate({ cliLaunchMode: 'direct' }, alias)).toBe(false);
+    },
+  );
+
+  it('keeps native, missing, directory and incomplete entries behind the gate', () => {
+    const dir = tempDir('botmux-traex-native-entry-');
+    const entry = join(dir, 'traex');
+    for (const content of [Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), Buffer.from('\x7fELF'), Buffer.from('#'), Buffer.alloc(0)]) {
+      writeFileSync(entry, content);
+      expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(true);
+    }
+    expect(traexLaunchUsesSharedRuntimeGate({}, join(dir, 'missing'))).toBe(true);
+    expect(traexLaunchUsesSharedRuntimeGate({}, dir)).toBe(true);
+    // Eligibility is re-evaluated; a previous script verdict is not cached
+    // after the configured entry has changed to a native executable.
+    writeFileSync(entry, '#!/bin/sh\n');
+    expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(false);
+    writeFileSync(entry, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+    expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(true);
+  });
+
+  it('rejects a native replacement at the final opaque-launch boundary', () => {
+    const dir = tempDir('botmux-traex-final-entry-');
+    const entry = join(dir, 'traex');
+    writeFileSync(entry, '#!/bin/sh\nexec ./real-cli "$@"\n');
+    expect(() => assertTraexOpaqueLaunchEntry(entry)).not.toThrow();
+    writeFileSync(entry, Buffer.from('\x7fELF'));
+    expect(() => assertTraexOpaqueLaunchEntry(entry)).toThrow(/launch-entry-changed/);
+    writeFileSync(entry, '#!/bin/sh\n');
+    const alias = join(dir, 'alias');
+    symlinkSync(entry, alias);
+    expect(() => assertTraexOpaqueLaunchEntry(alias)).not.toThrow();
+    unlinkSync(alias);
+    writeFileSync(alias, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+    expect(() => assertTraexOpaqueLaunchEntry(alias)).toThrow(/launch-entry-changed/);
+  });
+
+  it('refuses the stale native attempt when its entry becomes a script during the wait', async () => {
+    const home = traeHome();
+    const dir = release('candidate');
+    const entry = join(dir, 'traex');
+    const snapshotsRoot = tempDir('botmux-traex-changing-entry-');
+    const resolution = resolveTraexRuntimeDomain(home);
+    expect(resolution.kind).toBe('ready');
+    if (resolution.kind !== 'ready') return;
+    expect((await acquireTraexRuntimeStart(resolution.domain, {
+      occupantId: 'incompatible-old', comboKey: 'old-native', workerPid: process.pid, daemonPid: process.ppid,
+    })).decision).toBe('start');
+    let waits = 0;
+    const result = await acquireTraexRuntimeLease({
+      traeHome: home, releaseDir: dir, entryPath: entry,
+      workerPid: process.pid, daemonPid: process.ppid, snapshotsRoot, waitMs: 1_000, pollMs: 50,
+      onBlocked: () => {
+        waits++;
+        writeFileSync(entry, '#!/bin/sh\nexec ./relative-cli "$@"\n');
+      },
+    });
+    expect(waits).toBe(1);
+    expect(result).toMatchObject({ kind: 'error', reason: 'launch-entry-changed' });
+    expect(readTraexRuntimeOccupants(resolution.domain)?.map(o => o.occupantId)).toEqual(['incompatible-old']);
+    // The next launch can classify the new entry normally, at its original
+    // location. This old native attempt must not mint a "script snapshot".
+    expect(traexLaunchUsesSharedRuntimeGate({}, entry)).toBe(false);
+    const snapshots = readdirSync(snapshotsRoot).filter(name => /^[a-f0-9]{64}$/.test(name));
+    expect(snapshots.every(name => !readFileSync(join(snapshotsRoot, name, 'traex'), 'utf8').startsWith('#!'))).toBe(true);
+  });
+
+  it('does not grant native occupancy if source recapture produced a script snapshot', async () => {
+    const home = traeHome();
+    const dir = release('native-before-copy');
+    let changed = false;
+    const result = await acquireTraexRuntimeLease({
+      traeHome: home, releaseDir: dir, workerPid: process.pid, daemonPid: process.ppid,
+      snapshotsRoot: tempDir('botmux-traex-recapture-'),
+      __testOnly_onCaptured: () => {
+        if (changed) return;
+        changed = true;
+        writeFileSync(join(dir, 'traex'), '#!/bin/sh\nexec ./relative-cli "$@"\n');
+      },
+    });
+    expect(changed).toBe(true);
+    expect(result).toMatchObject({ kind: 'error', reason: 'launch-entry-changed' });
+    const domain = resolveTraexRuntimeDomain(home);
+    expect(domain.kind).toBe('ready');
+    if (domain.kind === 'ready') expect(readTraexRuntimeOccupants(domain.domain)).toEqual([]);
   });
 });
 

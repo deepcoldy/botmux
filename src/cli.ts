@@ -412,6 +412,7 @@ import {
   loadBotMentionIdentityMap,
   mentionedBotAppIds,
   orderedFooterRecipients,
+  dispatcherHasLiveSessionInTopic,
   withoutDispatchDispatcherAddressing,
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
@@ -9454,7 +9455,7 @@ ${SEND_HELP_BODY}
   topic reindex [--rebuild]           同步或重建话题索引
   input-capture register|inspect|revoke|revoke-set --bot <appId> --session <id> ...
   ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON
-  ask buttons --answerer <ou_id>       仅指定答题人可提交（不授予业务批准权）
+  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）
   ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒
   ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡
   ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次
@@ -12751,7 +12752,8 @@ function resolveDispatchDispatcherAppId(input: {
   }
   if (!resolved.ok) return undefined;
   const dispatcherAppId = resolved.binding.targetLarkAppId;
-  return !dispatcherAppId || dispatcherAppId === input.selfAppId ? undefined : dispatcherAppId;
+  if (!dispatcherAppId || dispatcherAppId === input.selfAppId) return undefined;
+  return dispatcherAppId;
 }
 
 async function cmdSend(
@@ -16644,17 +16646,25 @@ async function cmdSend(
     //    this CLI never mints signing authority.
     // The binding is signed per root, so a root that verifies IS this topic: look
     // it up with the root the message actually lands on, never the session's.
-    const dispatchDispatcherAppId = sendTarget.mode === 'thread'
+    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
+    const dispatchDispatcherAppId = dispatchTopicRoot
       && !sendInto && !sendTopLevel && !overrideChatId
-      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: sendTarget.rootMessageId, selfAppId: appId })
+      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
-    if (dispatchDispatcherAppId) {
+    if (dispatchDispatcherAppId && dispatchTopicRoot) {
       const addressedMentions = withoutDispatchDispatcherAddressing({
         dispatcherAppId: dispatchDispatcherAppId,
         entries: botEntries, crossRef, selfAppId: appId,
         mentionIds: mentions.map(mention => mention.open_id),
       });
-      if (addressedMentions.length !== mentions.length) {
+      // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
+      // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
+      // （那份快照读在图片上传等等待之前）
+      if (addressedMentions.length !== mentions.length && !dispatcherHasLiveSessionInTopic({
+        dispatcherAppId: dispatchDispatcherAppId,
+        dispatchRoot: dispatchTopicRoot,
+        sessions: loadSessions().values(),
+      })) {
         mentions = mentions.filter(mention => addressedMentions.includes(mention.open_id));
         console.error(
           'botmux send: 本话题是派单话题，已去掉对派单 Bot 的 @（避免群内循环触发）；botmux send 不会自动向主控交回结果：本轮还没回报的，请在前台执行 `botmux report --status in_progress|completed "<正文>"` 回报原会话；本轮已经回报过的不要重复执行。',
@@ -17053,6 +17063,7 @@ async function cmdSend(
               ...replyCardPresentation(getBot(appId).config, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
               showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
               canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
+              preserveStoredAskFooter: true,
             }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
               phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink }),
             sendOverflow: async (fullText, uuid) => {
