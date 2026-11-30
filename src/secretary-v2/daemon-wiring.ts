@@ -22,6 +22,7 @@ import { mentionAppId, mentionOpenId, parseApiMessage } from '../im/lark/message
 import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import { effectiveBotDisplayName, getBot, getBotOpenId, loadBotConfigsCached } from '../bot-registry.js';
 import { cachedFederationHubRosters } from '../services/federation-hub-roster.js';
+import { listAllFederatedDeployments } from '../services/federation-store.js';
 import { getSessionGroup } from '../services/session-groups-store.js';
 import { secretaryInboundFor, type SecretaryTurnFacts, type SecretaryV2HostDeps } from './host.js';
 
@@ -56,13 +57,13 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
         .filter(cfg => cfg.larkAppId && cfg.larkAppId !== larkAppId && cfg.apiOnly !== true
           && getBotUnionId(dataDir, cfg.larkAppId) === unionId)
         .map(cfg => cfg.larkAppId),
-      rosters: cachedFederationHubRosters(dataDir),
+      rosters: [...cachedFederationHubRosters(dataDir), ...hostedFederationRosters(dataDir)],
     }),
     botNameForAppId: appId => {
       try { return effectiveBotDisplayName(getBot(appId)); } catch { /* 不是本 daemon 的 Bot */ }
       const local = loadBotConfigsCached().find(cfg => cfg.larkAppId === appId);
       if (local?.displayName) return local.displayName;
-      for (const hub of cachedFederationHubRosters(dataDir)) {
+      for (const hub of [...cachedFederationHubRosters(dataDir), ...hostedFederationRosters(dataDir)]) {
         const bot = hub.bots.find(b => b.appId === appId && b.name);
         if (bot?.name) return bot.name;
       }
@@ -93,6 +94,24 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
  * 执行者 Bot 的 appId：本机兄弟与联邦名册的候选合并后必须恰好一个 App；
  * 不同 App 撞同一个 union_id（歧义）或都不认识时返回 undefined（失败关闭）。
  */
+/**
+ * 本机作为 hub 托管的团队成员（别的部署加入本机团队时登记的 bot）。秘书所在机器是 hub 时，
+ * 跨机执行者只出现在这里，不在"本机加入的 hub"名单里；两边一起参与 union_id → appId 判唯一。
+ */
+export function hostedFederationRosters(dataDir: string): Array<{ bots: Array<{ appId: string; unionId?: string; name?: string; stale?: boolean }> }> {
+  try {
+    return listAllFederatedDeployments(dataDir).map(({ deployment }) => ({
+      bots: (deployment.bots ?? []).map(bot => ({
+        appId: bot.larkAppId,
+        ...(bot.botUnionId ? { unionId: bot.botUnionId } : {}),
+        ...(bot.botName ? { name: bot.botName } : {}),
+      })),
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export function uniqueBotAppIdForUnionId(
   unionId: string,
   sources: { local?: string[]; rosters: Array<{ bots: Array<{ appId: string; unionId?: string; stale?: boolean }> }> },

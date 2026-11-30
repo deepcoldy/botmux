@@ -14,7 +14,8 @@ import {
   type SecretaryV2Action,
   type SecretaryV2HostDeps,
 } from '../../src/secretary-v2/host.js';
-import { secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
+import { hostedFederationRosters, secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
+import { registerDeployment } from '../../src/services/federation-store.js';
 import { writeFileSync } from 'node:fs';
 import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
@@ -500,6 +501,29 @@ describe('secretary v2 wiring helpers', () => {
     // 没有活体绑定的根私聊、或会话不是根私聊：仍按原规则拒绝。
     expect(secretaryFactsForLiveTurn(live)).toBeNull();
     expect(secretaryFactsForLiveTurn({ ...live, chatId: OTHER, rootDmChatId: DM })).toBeNull();
+  });
+
+  it('treats bots hosted by this hub deployment as federation candidates for executor identity', () => {
+    const hosted = [{ bots: [{ appId: 'cli_remote', unionId: 'on_remote', name: 'remote-worker' }] }];
+    expect(uniqueBotAppIdForUnionId('on_remote', { local: [], rosters: [] })).toBeUndefined();
+    expect(uniqueBotAppIdForUnionId('on_remote', { local: [], rosters: hosted })).toBe('cli_remote');
+    // 与本机或别的 hub 名单撞同一 union_id 但 appId 不同：不唯一，仍拒绝。
+    expect(uniqueBotAppIdForUnionId('on_remote', { local: ['cli_other'], rosters: hosted })).toBeUndefined();
+  });
+
+  it('reads bots of deployments that joined a team hosted here', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'secv2-hosted-'));
+    try {
+      expect(hostedFederationRosters(dir)).toEqual([]);
+      registerDeployment(dir, 'default', { deploymentId: 'dep_remote', name: 'remote', bots: [
+        { larkAppId: 'cli_remote', botName: 'remote-worker', cliId: 'claude-code', botUnionId: 'on_remote' },
+      ] });
+      const rosters = hostedFederationRosters(dir);
+      expect(rosters).toEqual([{ bots: [{ appId: 'cli_remote', unionId: 'on_remote', name: 'remote-worker' }] }]);
+      expect(uniqueBotAppIdForUnionId('on_remote', { local: [], rosters })).toBe('cli_remote');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('parses CLI arguments and re-validates the body on the daemon side', () => {
