@@ -45993,7 +45993,7 @@ async function spawnCliBody(
     if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
     if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
     if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
-    promptReadyDisplacedTurns.length = 0;
+    if (typeof promptReadyDisplacedTurns !== 'undefined') promptReadyDisplacedTurns.length = 0;
     activeTurnAuthority.clear();
     traexNativeContinuation.reset();
     if (!intentionalRestart && activeRestartAttemptId) {
@@ -46491,7 +46491,7 @@ function killCli(opts: {
   if (typeof backgroundAuthorityHold !== 'undefined') backgroundAuthorityHold.reset();
   if (typeof legacyAgentAckPairer !== 'undefined') legacyAgentAckPairer.reset();
   if (typeof clearBackgroundHoldTimer === 'function') clearBackgroundHoldTimer();
-  promptReadyDisplacedTurns.length = 0;
+  if (typeof promptReadyDisplacedTurns !== 'undefined') promptReadyDisplacedTurns.length = 0;
   activeTurnAuthority.clear();
   traexNativeContinuation.reset();
   currentVcMeetingImTurnOrigin = undefined;
