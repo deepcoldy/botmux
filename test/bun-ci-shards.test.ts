@@ -42,14 +42,17 @@ describe('Bun runner arguments and duration shards', () => {
   });
 
   it('covers the current file list exactly once with missing, stale, or unequal weights', () => {
-    for (const table of [
-      { files: {} },
-      { files: { [names[0]!]: 600, [names[1]!]: 300, 'test/deleted.test.ts': 9000 } },
-    ]) {
-      const slices = [1, 2, 3, 4].map(index => selectBunShard(names, { index, count: 4 }, table));
-      expect(slices.flat()).toHaveLength(names.length);
-      expect(new Set(slices.flat())).toEqual(new Set(names));
-      expect([1, 2, 3, 4].map(index => selectBunShard([...names].reverse(), { index, count: 4 }, table))).toEqual(slices);
+    for (const count of [2, 4]) {
+      const indices = Array.from({ length: count }, (_, i) => i + 1);
+      for (const table of [
+        { files: {} },
+        { files: { [names[0]!]: 600, [names[1]!]: 300, 'test/deleted.test.ts': 9000 } },
+      ]) {
+        const slices = indices.map(index => selectBunShard(names, { index, count }, table));
+        expect(slices.flat()).toHaveLength(names.length);
+        expect(new Set(slices.flat())).toEqual(new Set(names));
+        expect(indices.map(index => selectBunShard([...names].reverse(), { index, count }, table))).toEqual(slices);
+      }
     }
   });
 

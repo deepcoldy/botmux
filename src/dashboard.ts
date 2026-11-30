@@ -221,6 +221,7 @@ import {
 } from './services/model-catalog.js';
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
 import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
+import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
@@ -6605,6 +6606,7 @@ const server = createServer(async (req, res) => {
             available: availability.available,
             availabilityStatus: availability.status,
             command: availability.command,
+            ...(o.wrapperCli ? { wrapperCli: o.wrapperCli } : {}),
             searchTerms: CLI_ALIASES[o.cliId],
             availabilityReason: availability.reason,
             ...(o.cliLaunchMode ? { cliLaunchMode: o.cliLaunchMode } : {}),
@@ -6665,6 +6667,13 @@ const server = createServer(async (req, res) => {
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
+        requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
+        ...(probeContext.wrapperCli && probeContext.canProbe ? {
+          capabilitiesDetector: () => loadCodexServiceTierCatalog({
+            cliBin: probeContext.runtimeExecutable!, env: probeContext.probeEnv,
+            wrapperCli: probeContext.wrapperCli, model: probeContext.model,
+          }),
+        } : {}),
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
         probeSettingsEnv: probeContext.probeSettingsEnv,
@@ -7182,9 +7191,61 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/history${url.search ?? ''}`, { method: 'GET' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史按需表情回应批量拉取（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/reactions$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/reactions${url.search ?? ''}`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史合并转发展开（owner-only）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/([^/]+)\/merge-forward$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history/${encodeURIComponent(mid)}/merge-forward`, { method: 'GET' });
+      res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    // 会话历史媒体资源代理（图片/文件/音视频；owner-only，透传安全响应头并保留二进制流）。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)\/([^/]+)$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const mid = decodeURIComponent(m[2]);
+      const rkey = decodeURIComponent(m[3]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/media/${encodeURIComponent(mid)}/${encodeURIComponent(rkey)}${url.search ?? ''}`,
+        { method: 'GET' },
+      );
+      const body = Buffer.from(await upstream.arrayBuffer());
+      const headers: Record<string, string> = {
+        'content-type': upstream.headers.get('content-type') || 'application/octet-stream',
+        'content-length': String(body.length),
+        'x-content-type-options': upstream.headers.get('x-content-type-options') || 'nosniff',
+      };
+      const disp = upstream.headers.get('content-disposition');
+      if (disp) headers['content-disposition'] = disp;
+      const csp = upstream.headers.get('content-security-policy');
+      if (csp) headers['content-security-policy'] = csp;
+      const cache = upstream.headers.get('cache-control');
+      if (cache) headers['cache-control'] = cache;
+      res.writeHead(upstream.status, headers);
+      res.end(body);
       return;
     }
 

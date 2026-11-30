@@ -231,6 +231,24 @@ describe('resolveMergedCardContent: returns resources aligned with [图片 N]', 
     expect(extractResources('interactive', markdownCard)).toEqual(merged!.resources);
   });
 
+  it('forwards deadline timeout and abort signal to both detail representations', async () => {
+    const controller = new AbortController();
+    const calls: any[] = [];
+    vi.mocked(getMessageDetail).mockImplementation(async (_app: string, _id: string, opts?: any) => {
+      calls.push(opts);
+      return { items: [{ body: { content: opts?.userCardContent === false ? simplifiedA : structuredB } }] };
+    });
+
+    await resolveMergedCardContent('app', 'om_card', undefined, {
+      timeoutMs: 1234,
+      signal: controller.signal,
+    });
+    expect(calls.map(opts => opts.userCardContent)).toEqual([false, true]);
+    for (const opts of calls) {
+      expect(opts).toEqual(expect.objectContaining({ timeoutMs: 1234, signal: controller.signal }));
+    }
+  });
+
   it('returns null when both representations fail', async () => {
     vi.mocked(getMessageDetail).mockRejectedValue(new Error('boom'));
     expect(await resolveMergedCardContent('app', 'om_card')).toBeNull();
