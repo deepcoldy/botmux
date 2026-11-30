@@ -24,10 +24,11 @@ vi.mock('node:child_process', () => ({
 // (Linux reads /proc and is unaffected). The gate has its own tests; here it is
 // a pass-through so parkDiagnosticSession's argv stays the unit under test.
 vi.mock('../src/adapters/backend/tmux-anti-fork.js', () => ({
-  createTmuxBootGate: () => ({ leadingArgs: () => [] }),
+  createTmuxBootGate: vi.fn(() => ({ leadingArgs: () => [] })),
   TmuxCompetingServerBlockedError: class TmuxCompetingServerBlockedError extends Error {},
 }));
 
+import { createTmuxBootGate } from '../src/adapters/backend/tmux-anti-fork.js';
 import { execFileSync, execSync } from 'node:child_process';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 
@@ -92,6 +93,7 @@ describe('TmuxBackend.parkDiagnosticSession', () => {
       });
 
       expect(parked).toBe(true);
+      expect(createTmuxBootGate).toHaveBeenCalledWith(undefined, { env: process.env, cwd: '/tmp' });
       const args = tmuxNewSessionArgs();
       const cIdx = scriptIndex(args);
       const script = args[cIdx + 1] ?? '';
