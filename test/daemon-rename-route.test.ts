@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => {
     sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
     addReaction: vi.fn(async () => 'reaction_received'),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
+    getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
     daemonRequest: vi.fn(async () => ({ status: 200, raw: '', body: { sessions: [] } })),
     resolveSender: vi.fn(async (_appId: string, openId: string | undefined, senderType: string | undefined) => (
@@ -134,6 +135,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     addReaction: mocks.addReaction,
     getChatMode: mocks.getChatMode,
     getChatModeStrict: mocks.getChatMode,
+    getChatName: mocks.getChatName,
     getChatNameAndMode: mocks.getChatNameAndMode,
   };
 });
@@ -5567,5 +5569,202 @@ describe('delegated slash lifecycle guards', () => {
     await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
     expect(mocks.forkWorker.mock.calls[0]![1]).toMatchObject({ content: '/ADOPT  reference-thread:alpha',
       trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) });
+  });
+});
+
+describe('handleThreadReply existing chat-scope session — coalesced forwardSeedData & share_chat', () => {
+  beforeEach(resetRouteTestState);
+  it('merges share_chat (resolved name + chat_id) + <p>继续推进下</p> into ONE worker input without redundant quote hint', async () => {
+    const targetChatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    mocks.getChatName.mockResolvedValueOnce('核心研发群');
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: targetChatId }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_followup',
+        root_id: 'om_share_chat_seed',
+        parent_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>继续推进下</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_share_chat_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain(`[分享群名片: 核心研发群 (${targetChatId})]`);
+    expect(delivered).toContain('<user_request>\n继续推进下\n</user_request>');
+    expect(delivered).not.toContain('<p>');
+    expect(delivered).not.toContain('om_share_chat_seed');
+    // Turn title uses the follow-up request rather than raw <forwarded_context> XML.
+    expect(ds.currentTurnTitle).toBe('继续推进下');
+  });
+
+  it('keeps a distinct quoted parent when the thread root is the coalesced seed', async () => {
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_quote_root_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_quote_root_target', chat_name: '研发群' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_distinct_parent_followup',
+        root_id: 'om_quote_root_seed',
+        parent_id: 'om_other_quoted_parent',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '结合引用继续处理' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_distinct_parent_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain('om_other_quoted_parent');
+  });
+
+  it('degrades share_chat gracefully when getChatName fails and binds file seed resources to seedMessageId', async () => {
+    mocks.getChatName.mockRejectedValueOnce(new Error('forbidden'));
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const shareSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_private_group' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const shareFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_followup',
+        root_id: 'om_share_fail_seed',
+        parent_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '看一下这个群' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(shareFollowup, {
+      chatId: CHAT,
+      messageId: 'om_share_fail_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: shareSeed,
+    });
+
+    const firstInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(firstInputs).toHaveLength(1);
+    expect(String(firstInputs[0].content ?? '')).toContain('[分享群名片 (chat_id: oc_private_group)]');
+
+    // Also verify file forward seed binds its resource download to the seed message_id
+    mocks.downloadResources.mockClear();
+    const fileSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'file_seed_key', file_name: 'design.pdf' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const fileFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_followup_id',
+        root_id: 'om_file_seed_id',
+        parent_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>总结这份 PDF</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(fileFollowup, {
+      chatId: CHAT,
+      messageId: 'om_file_followup_id',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: fileSeed,
+    });
+
+    expect(mocks.downloadResources).toHaveBeenCalledWith(
+      APP,
+      'om_file_followup_id',
+      [expect.objectContaining({ type: 'file', key: 'file_seed_key', name: 'design.pdf', messageId: 'om_file_seed_id' })],
+      OWNER,
+    );
+    const secondInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(secondInputs).toHaveLength(2);
+    expect(String(secondInputs[1].content ?? '')).toContain('[文件 1: design.pdf]');
+    expect(String(secondInputs[1].content ?? '')).toContain('<user_request>\n总结这份 PDF\n</user_request>');
   });
 });
