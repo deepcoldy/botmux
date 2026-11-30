@@ -3,7 +3,7 @@ import { readOncallPresetOptions } from '../../services/oncall-preset-options.js
 import { getBot } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { publicReverseProxyBaseUrl } from '../../platform/binding.js';
-import { hostOncallSidebar, oncallSidebarSource } from '../../services/oncall-sidebar-link.js';
+import { hostOncallSidebar, isNativeOncallSelectionMarker, oncallSidebarSource } from '../../services/oncall-sidebar-link.js';
 import { logger } from '../../utils/logger.js';
 import { OncallGroupStore, oncallSourceEnabled, oncallForwardingPending, pendingOncallMessageIds, type OncallGroupSource } from '../../services/oncall-group-store.js';
 import { nativeFormPolicyMatches, nativeFormPolicyFingerprint, oncallGroupEnabled, oncallPrivateIntakeEnabled, type OncallGroupPolicy, type OncallForwardMode } from '../../services/oncall-group-policy.js';
@@ -20,7 +20,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { withFileLock } from '../../utils/file-lock.js';
 import { join } from 'node:path';
 import { resolveOncallUsername } from './oncall-identity.js';
-import { parseApiMessage } from './message-parser.js';
+import { extractAuthoredMessageText, parseApiMessage, stripBotMentions } from './message-parser.js';
 import { chatAppLink } from './lark-hosts.js';
 import type { CardActionData } from './card-handler.js';
 import { extractLarkBusinessCode, LARK_CODE_FORWARD_RESTRICTED } from './lark-errors.js';
@@ -362,7 +362,7 @@ async function continueOncallInPrivate(source: OncallGroupSource, operator: NonN
       }
       // Rebuild the source from the durable receipt if indexing was interrupted.
       current = { appId: source.appId, sessionId, chatId: binding.chatId, rootId: binding.rootMessageId,
-        messageId: binding.rootMessageId, questionId: binding.rootMessageId, answer: '', cardJson, privateIntake: binding };
+        messageId: binding.rootMessageId, questionId: binding.rootMessageId, publicQuestionId: source.questionId, answer: '', cardJson, privateIntake: binding };
       groups.recordSource(current);
     }
     // This also settles a crash after source indexing but before delivery finish.
@@ -483,10 +483,23 @@ async function openOncallForm(source: OncallGroupSource, operator: NonNullable<C
 
 function recordNativeSubmissionAttempt(draft: OncallFormDraft, href: string, attempt: OncallNativeSubmissionAttempt, publicBase: string | null): string {
   const attempts = draft.nativeSubmission?.attempts ?? [];
-  const duplicate = attempts.find(item => item.sourceLocation === attempt.sourceLocation
+  const page = new URL(attempt.sourceLocation);
+  const marker = page.searchParams.get('bm_form');
+  const sameSelection = (item: OncallNativeSubmissionAttempt) => {
+    if (item.sourceLocation === attempt.sourceLocation) return true;
+    if (!isNativeOncallSelectionMarker(marker) || !URL.canParse(item.sourceLocation)) return false;
+    const previous = new URL(item.sourceLocation);
+    return previous.origin === page.origin && previous.pathname === page.pathname && previous.searchParams.get('bm_form') === marker;
+  };
+  const duplicate = attempts.find(item => sameSelection(item)
     && item.username === attempt.username && item.typeId === attempt.typeId && item.region === attempt.region
     && item.policyFingerprint === attempt.policyFingerprint && item.forwardMode === attempt.forwardMode);
-  if (duplicate?.sidebarLink) return duplicate.sidebarLink.href;
+  if (duplicate?.sidebarLink) {
+    // Old private drafts may carry the empty placeholder in the stored link.
+    // Keep the issued capability when refreshing the prefill for this selection.
+    duplicate.sidebarLink.href = href;
+    return href;
+  }
   const token = randomBytes(16).toString('hex');
   const hostedHref = publicBase ? hostOncallSidebar(href, publicBase, draft, token) : href;
   const hosted = hostedHref !== href;
@@ -515,6 +528,27 @@ function selectedBotmuxForm(policy: OncallGroupPolicy | undefined, draft: Oncall
   return { fields, reason };
 }
 
+/** Only the user's message that led to this answer belongs in the native form. */
+async function nativeQuestionDescription(draft: OncallFormDraft): Promise<string> {
+  const source = draft.source;
+  const intake = source.privateIntake;
+  if (!intake || draft.description) return draft.description;
+  const fromGroup = source.questionId === intake.rootMessageId || source.questionId === intake.groupMessageId;
+  const questionId = fromGroup ? source.publicQuestionId ?? intake.groupMessageId : source.questionId;
+  try {
+    const result = await getMessageDetail(source.appId, questionId, { userCardContent: false, userIdType: 'open_id' });
+    const item = result?.items?.find((message: any) => message.message_id === questionId);
+    if (!item || item.deleted || item.chat_id !== (fromGroup ? intake.groupChatId : source.chatId)
+      || item.sender?.sender_type !== 'user' || item.sender.id !== intake.ownerOpenId) return '';
+    const text = extractAuthoredMessageText(item.msg_type, item.body.content, item.mentions);
+    draft.description = stripBotMentions(text, item.mentions, { larkAppId: source.appId, botOpenId: getBot(source.appId).botOpenId }).trim();
+    return draft.description;
+  } catch {
+    // A recalled/unavailable question must not prevent the user from opening the form.
+    return '';
+  }
+}
+
 /** Resolve the fields or sidebar link for the currently selected category. */
 async function prepareOncallFormSelection(draft: OncallFormDraft, username = draft.oncallUsername,
   loadUsername?: () => Promise<string>): Promise<void> {
@@ -539,7 +573,7 @@ async function prepareOncallFormSelection(draft: OncallFormDraft, username = dra
   if (requiresNative) {
     username = username ?? await loadUsername?.();
     if (!username) throw new Error('无法确认 Oncall 提单人，请重新打开表单');
-    nativeFormLink = await createNativeOncallLink(target, secret, '', draft.description, getBot(draft.appId).config.brand, fetch,
+    nativeFormLink = await createNativeOncallLink(target, secret, '', await nativeQuestionDescription(draft), getBot(draft.appId).config.brand, fetch,
       { region: draft.region, typeId: category.id, priority: draft.priority, formId: nativeSelectionMarker(draft, category.id, username, policyFingerprint, publicBase) });
   }
   if (JSON.stringify(getBot(draft.appId).config.oncallGroup) !== policySnapshot
@@ -789,7 +823,7 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
         } else if (selection.requiresNativeForm) {
           const policyFingerprint = nativeFormPolicyFingerprint(currentPolicy)!;
           const publicBase = publicReverseProxyBaseUrl();
-          const nativeLink = await createNativeOncallLink(target, secret, '', draft.description, bot.brand, fetch,
+          const nativeLink = await createNativeOncallLink(target, secret, '', await nativeQuestionDescription(draft), bot.brand, fetch,
             { region: draft.region, typeId: selection.id, priority: draft.priority, formId: nativeSelectionMarker(draft, selection.id, username, policyFingerprint, publicBase) });
           if (JSON.stringify(getBot(appId).config.oncallGroup) !== currentPolicySnapshot
             || JSON.stringify(loadOncallGroupTarget(config.session.dataDir, appId)) !== JSON.stringify(target)) throw new Error('配置已变更，请重新打开表单');

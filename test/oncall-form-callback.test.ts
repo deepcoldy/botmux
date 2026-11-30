@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   config: { session: { dataDir: '' } },
   identityRequest: vi.fn(),
-  bot: { config: { brand: 'feishu', oncallGroup: {} as any } },
+  bot: { botOpenId: 'ou_bot', config: { brand: 'feishu', oncallGroup: {} as any } },
   userReceipt: vi.fn(), invite: vi.fn(), reply: vi.fn(), update: vi.fn(), withdraw: vi.fn(), membership: vi.fn(), mode: vi.fn(), ephemeral: vi.fn(), remove: vi.fn(), sender: vi.fn(), detail: vi.fn(), forward: vi.fn(), merge: vi.fn(), thread: vi.fn(), chat: vi.fn(),
   sourceMembers: vi.fn(), evaluateTalk: vi.fn(),
 }));
@@ -73,6 +73,17 @@ describe('delivered Oncall cards across intake configuration changes', () => {
     submit.action.form_value = {};
     return submit;
   }
+
+  it('keeps the clicked public question for prefill when the handoff is anchored to a previous turn', async () => {
+    const second = { ...source, messageId: 'om_answer2', questionId: 'om_question2' };
+    const store = new OncallGroupStore(dir);
+    store.registerTurn('app', 'session', second.questionId);
+    store.recordSource(second);
+    const click = event('oncall_group_create');
+    click.context.open_message_id = second.messageId;
+    expect((await handleOncallGroupAction(click, 'app')).toast.type).toBe('info');
+    expect(migratedSource()).toMatchObject({ publicQuestionId: second.questionId, privateIntake: { groupMessageId: source.messageId } });
+  });
 
   it('continues an old public card in the clicker DM without copying or forwarding the old conversation', async () => {
     mocks.bot.config.oncallGroup.forwardMode = 'none';
@@ -257,11 +268,11 @@ describe('delivered Oncall cards across intake configuration changes', () => {
 });
 
 describe('private Oncall intake', () => {
-  function setupPrivateIntake() {
+  function setupPrivateIntake(questionId = 'om_dmquestion') {
     const privateIntake = { appId: 'app', groupChatId: 'oc_source', groupMessageId: 'om_public_question',
       chatId: 'oc_dm', rootMessageId: 'om_dm_root', ownerOpenId: 'ou_owner', createdAtMs: Date.now() };
     const dm: OncallGroupSource = { ...source, chatId: privateIntake.chatId, rootId: privateIntake.rootMessageId,
-      sessionId: 'private_session', messageId: 'om_dmanswer', questionId: 'om_dmquestion', privateIntake };
+      sessionId: 'private_session', messageId: 'om_dmanswer', questionId, privateIntake };
     const groups = new OncallGroupStore(dir);
     groups.recordSource({ ...dm, cardJson: JSON.stringify({ schema: '2.0', body: { elements: [] } }) });
     mocks.bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'], privateIntakeChatIds: ['oc_source'],
@@ -424,8 +435,16 @@ describe('private Oncall intake', () => {
     expect(groups.getRequest(dm)?.forwarding).toBeUndefined();
   });
 
-  it('opens the selected private category with a handoff query and no private transcript', async () => {
-    const { act } = setupPrivateIntake();
+  it.each(['group root', 'DM follow-up', 'missing text', 'different sender'])('prefills only the triggering user question (%s)', async scenario => {
+    const root = scenario === 'group root';
+    const { act } = setupPrivateIntake(root ? 'om_dm_root' : 'om_dmquestion');
+    const id = root ? 'om_public_question' : 'om_dmquestion';
+    const expected = ['missing text', 'different sender'].includes(scenario) ? '' : '报销状态为何未更新？';
+    mocks.detail.mockResolvedValue({ items: [{ message_id: id, chat_id: root ? 'oc_source' : 'oc_dm',
+      sender: { id: scenario === 'different sender' ? 'ou_other' : 'ou_owner', sender_type: 'user' },
+      mentions: [{ id: 'ou_bot', id_type: 'open_id', key: '@_user_1', name: '助手' }], msg_type: 'post',
+      body: { content: JSON.stringify({ content: [[{ tag: 'at', user_name: '助手' },
+        { tag: 'text', text: scenario === 'missing text' ? '' : ' 报销状态为何未更新？' }]] }) } }] });
     const sidebar = new URL('https://oncall.example.test/chat?tenant=12');
     fetcher.mockImplementation(async (url: string) => {
       if (url.includes('lark_dialog_url')) return response({
@@ -438,13 +457,37 @@ describe('private Oncall intake', () => {
     const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
     const [open, cancel] = card.body.elements.at(-1).columns.map((column: any) => column.elements[0].behaviors[0]);
     const page = new URL(new URL(open.default_url).searchParams.get('url')!);
-    expect(page.searchParams.get('query')).toBe('申请人工 Oncall');
-    expect(page.searchParams.get('context')).toBe(JSON.stringify({ trigger_message: '' }));
+    expect(page.searchParams.get('query')).toBe(expected || '申请人工 Oncall');
+    expect(page.searchParams.get('context')).toBe(JSON.stringify({ trigger_message: expected }));
     const attempts = await new OncallFormStore(dir).use('app', cancel.value.draftId, 'ou_owner',
       async draft => draft.nativeSubmission?.attempts);
     expect(attempts).toHaveLength(1);
     expect(attempts?.[0]?.forwardMode).toBe('merge');
-    expect(mocks.detail).not.toHaveBeenCalled();
+    expect(mocks.detail).toHaveBeenCalledExactlyOnceWith('app', id, { userIdType: 'open_id', userCardContent: false });
+  });
+
+  it('refreshes an issued hosted link after the original question becomes available', async () => {
+    vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test');
+    const { act } = setupPrivateIntake('om_dm_root');
+    fetcher.mockImplementation(async (url: string) => {
+      if (url.includes('lark_dialog_url')) return response({ lark_dialog_url:
+        'https://applink.feishu.cn/client/web_url/open?url=' + encodeURIComponent('https://oncall.example.test/chat?context=&tenant=12') });
+      if (url.includes('/workflow/')) return response({ tenant_id: 12, type_id: 34, config: '[{}]' });
+      return response({ region: { cn: [category] } });
+    });
+    const forms = new OncallFormStore(dir);
+    const open = () => handleOncallGroupAction(act('oncall_group_create'), 'app');
+    expect((await open()).toast.type).toBe('info');
+    const first = forms.pendingNativeSubmissions('app')[0]!;
+    const token = first.nativeSubmission!.attempts[0]!.sidebarLink!.token;
+    mocks.detail.mockResolvedValue({ items: [{ message_id: 'om_public_question', chat_id: 'oc_source',
+      sender: { sender_type: 'user', id: 'ou_owner' }, msg_type: 'text', body: { content: '{"text":"发票查询"}' } }] });
+    expect((await open()).toast.type).toBe('info');
+    const current = forms.pendingNativeSubmissions('app')[0]!;
+    expect(current.nativeSubmission!.attempts).toHaveLength(1);
+    const href = forms.readNativeSidebarLink('app', first.id, token, () => mocks.bot.config.oncallGroup)!;
+    const page = new URL(new URL(href).searchParams.get('url')!);
+    expect(JSON.parse(page.searchParams.get('context')!)).toEqual({ trigger_message: '发票查询' });
   });
 
   it('keeps an old DM card usable after returning to public intake while preserving owner isolation', async () => {

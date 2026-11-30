@@ -21,6 +21,8 @@ export interface OncallGroupSource {
   nativeLink?: string;
   dispatchAttempt?: number;
   privateIntake?: OncallPrivateIntake;
+  /** Question behind the public answer that initiated this private handoff. */
+  publicQuestionId?: string;
 }
 
 export function oncallSourceEnabled(policy: OncallGroupPolicy | undefined, source: Pick<OncallGroupSource, 'chatId' | 'privateIntake'>): boolean {
