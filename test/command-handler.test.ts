@@ -239,6 +239,7 @@ vi.mock('../src/services/session-store.js', () => ({
   updateSession: vi.fn(),
   getSession: vi.fn(() => undefined),
   findActiveChatScopeSessionsByChat: vi.fn(() => []),
+  findActiveSessionsByChatStrict: vi.fn(() => []),
   findActiveSessionsByWorkingDir: vi.fn(() => []),
   findActiveSessionsByWorkingDirStrict: vi.fn(() => []),
   getOwnedSession: vi.fn(() => undefined),
@@ -3670,6 +3671,103 @@ describe('handleCommand', () => {
       });
       expect(storedOverrides()).toBeUndefined();
       expect(ds.session.forkChildSessionIds).toBeUndefined();
+    });
+
+    it.each(['empty', 'persisted', 'live', 'unreadable'] as const)(
+      'handles a rejected group fork with %s destination inventory', async inventory => {
+        useBotDefault('new-topic');
+        const groups = await import('../src/services/groups-store.js');
+        const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+        const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+          session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+        const deps = makeDeps(ds);
+        if (inventory === 'unreadable') {
+          vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockImplementationOnce(() => { throw new Error('unreadable'); });
+        }
+        vi.mocked(forkSession).mockImplementationOnce(async () => {
+          if (inventory === 'persisted') {
+            vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockReturnValueOnce([makeSession({ chatId: NEW_CHAT })]);
+          }
+          if (inventory === 'live') {
+            deps.activeSessions.set('other-thread', makeDaemonSession({ chatId: NEW_CHAT }));
+          }
+          throw new Error('fork interrupted');
+        });
+        try {
+          await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+          if (inventory === 'empty') {
+            expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+            expect(storedOverrides()).toBeUndefined();
+            expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('重试');
+          } else {
+            expect(disband).not.toHaveBeenCalled();
+            expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+            expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+          }
+          expect(ds.session.forkChildSessionIds).toBeUndefined();
+        } finally { disband.mockRestore(); }
+      });
+
+    it.each([true, false])('handles partial group creation with a known chat ID: %s', async knownId => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      vi.mocked(createGroupWithBots).mockImplementationOnce(async opts => {
+        if (knownId) await opts.onChatCreated?.(NEW_CHAT);
+        throw new Error('create failed');
+      });
+      try {
+        await forkCreate();
+        if (knownId) expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+        else expect(disband).not.toHaveBeenCalled();
+        expect(forkSession).not.toHaveBeenCalled();
+        expect(storedOverrides()).toBeUndefined();
+      } finally { disband.mockRestore(); }
+    });
+
+    it('waits for a concurrent admission before checking the destination', async () => {
+      useBotDefault('new-topic');
+      const { withBotTurnAdmission } = await import('../src/core/bot-turn-mutation-gate.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const started = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const admission = withBotTurnAdmission(LARK_APP_ID, async () => {
+        await resume.promise;
+        vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockReturnValueOnce([makeSession({ chatId: NEW_CHAT })]);
+      });
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        started.resolve();
+        throw new Error('fork interrupted');
+      });
+      try {
+        const command = forkCreate();
+        await started.promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(sessionStore.findActiveSessionsByChatStrict).not.toHaveBeenCalled();
+        resume.resolve();
+        await Promise.all([admission, command]);
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+      } finally {
+        resume.resolve();
+        disband.mockRestore();
+      }
+    });
+
+    it('preserves a concurrently changed group override after disband fails', async () => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        const { setChatReplyMode } = await import('../src/services/chat-reply-mode-store.js');
+        await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'shared');
+        return { ok: false, error: 'new owner' };
+      });
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'shared' });
+      } finally { disband.mockRestore(); }
     });
 
     it('写群级覆盖抛错时仍照常完成分身', async () => {
