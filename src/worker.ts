@@ -3323,6 +3323,50 @@ let deferredPluginSkillCatalogFingerprint: string | undefined;
  *  prompt (not deferred) and awaiting actual CLI delivery confirmation. */
 let pendingInitialSkillCatalogFingerprint: string | undefined;
 
+// Deferred receipts can finish after a later write has already succeeded. Keep
+// process-local write ordering outside the wire payload so an older receipt may
+// fill an accounting gap, but can never roll back a newer delivered catalog.
+let pluginSkillCatalogWriteSequence = 0;
+let deliveredPluginSkillCatalogWriteSequence = 0;
+const pluginSkillCatalogWriteSequences = new WeakMap<object, number>();
+
+function notePluginSkillCatalogWrite(item: PendingCliInput): void {
+  if (item.skillCatalogFingerprint) {
+    pluginSkillCatalogWriteSequences.set(item, ++pluginSkillCatalogWriteSequence);
+  }
+}
+
+/** Promote exactly the catalog carried by this submitted item. Every caller
+ * supplies its existing generation/backend fence; stale callbacks have no
+ * delivery side effects. Immediate and authoritative deferred success share
+ * this boundary, including Auto Model runtime persistence. */
+function promoteDeliveredPluginSkillCatalog(
+  item: Pick<PendingCliInput, 'skillCatalogFingerprint'>,
+  isCurrent: () => boolean,
+): void {
+  const fingerprint = item.skillCatalogFingerprint;
+  if (!fingerprint || !isCurrent()) return;
+  const writeSequence = pluginSkillCatalogWriteSequences.get(item);
+  if (writeSequence === undefined) return;
+  if (writeSequence < deliveredPluginSkillCatalogWriteSequence) {
+    // A newer catalog is already recorded. Consume this older receipt without
+    // changing either the fingerprint or its persisted runtime snapshot.
+    delete item.skillCatalogFingerprint;
+    return;
+  }
+  deliveredPluginSkillCatalogFingerprint = fingerprint;
+  deliveredPluginSkillCatalogWriteSequence = writeSequence;
+  delete item.skillCatalogFingerprint;
+  if (typeof traexAutoModelRuntimeEligible === 'function'
+    && traexAutoModelRuntimeEligible()
+    && typeof publishActiveRuntime === 'function') {
+    publishActiveRuntime({
+      model: lastInitConfig?.model,
+      reasoningEffort: lastInitConfig?.reasoningEffort,
+    });
+  }
+}
+
 /** A catalog parked as an RPC sidecar travels outside `content`. If the item
  * is later written through a plain-text transport (paste fallback after the
  * app-server went away), fold it back in instead of silently dropping it. */
@@ -32423,7 +32467,7 @@ function scheduleSubmitFailureNotify(
   bridgeTurnId?: string,
   failureReason?: string,
   turnSeq = usageLimitTracker.currentTurn(),
-  turnIdentity?: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt' | 'nativeSessionTitle' | 'queuedActivationToken'>,
+  turnIdentity?: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt' | 'nativeSessionTitle' | 'queuedActivationToken' | 'skillCatalogFingerprint'>,
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
   onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
@@ -32521,6 +32565,11 @@ function scheduleSubmitFailureNotify(
     && backend === backendAtSchedule
     && !cliRestartInProgress
   );
+  const confirmDeferredSkillCatalogDelivery = (): void => {
+    if (turnIdentity?.skillCatalogFingerprint) {
+      promoteDeliveredPluginSkillCatalog(turnIdentity, deferredAttemptIsCurrent);
+    }
+  };
   // Identity-less submit paths still need one cancellable, bounded chain, but
   // must not merge with another unrelated submission in the same generation.
   const chainKey: SubmitFailureChainKey = {
@@ -32629,6 +32678,7 @@ function scheduleSubmitFailureNotify(
           acknowledgeTurnInputCommitted(turnIdentity?.turnId, turnIdentity?.dispatchAttempt);
         }
         queuePostSubmitNativeSessionTitle(turnIdentity?.nativeSessionTitle);
+        const observedCliSessionIdBeforeReceipt = inputDeliveryObservedCliSessionId;
         if (cliSessionId) {
           if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
             const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
@@ -32650,6 +32700,12 @@ function scheduleSubmitFailureNotify(
             turnId: turnIdentity?.turnId, bridgeTurnId, dispatchAttempt: turnIdentity?.dispatchAttempt,
           });
         }
+        // Bare `submitted:true` still has its legacy warning-suppression role,
+        // but shared-history sibling matches must not update this pane's durable
+        // catalog ledger. Accept positive ownership or the already-observed id.
+        const receiptOwnsCurrentSession = settlement.ownershipProven === true
+          || (!!cliSessionId && cliSessionId === observedCliSessionIdBeforeReceipt);
+        if (receiptOwnsCurrentSession) confirmDeferredSkillCatalogDelivery();
         // A late exact history match is the same owned-log evidence as an
         // immediate one; other CLIs' rechecks stay on the terminal fallback.
         const deferredProofKind = settlement.ownershipProven === true || settlement.proveConsumed
@@ -32727,6 +32783,7 @@ function scheduleSubmitFailureNotify(
             // wedged — fall through to surface the unconfirmed notice.
             if (hasActiveWatch) break;
           }
+          confirmDeferredSkillCatalogDelivery();
           onConfirmed?.();
           redriveRejectedStructuredReady();
           log(`Deferred recheck saw ${action.evidence} success evidence — cancelling chain, no warning. preview="${preview}"`);
@@ -33233,6 +33290,8 @@ function observeQueuedActivationReceipt(
   const generation = opts?.generation ?? cliSpawnGeneration;
   const watchTurnId = opts?.turnId ?? item.turnId;
   const receiptBackend = backend;
+  const receiptIsCurrent = (): boolean => cliSpawnGeneration === generation
+    && backend === receiptBackend && !cliRestartInProgress;
   const watched = queuedActivationReceipts.watch(item.queuedActivationToken, {
     ...(recheck ? { recheck } : {}),
     ...(opts?.probeEvidence ? { probeEvidence: opts.probeEvidence } : {}),
@@ -33240,13 +33299,13 @@ function observeQueuedActivationReceipt(
     generation,
     ...(watchTurnId !== undefined ? { turnId: watchTurnId } : {}),
     ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
-    isCurrent: () => cliSpawnGeneration === generation
-      && backend === receiptBackend && !cliRestartInProgress,
+    isCurrent: receiptIsCurrent,
     onSettled: proof => {
       try {
         if (!opts?.skipBookkeepingOnProof?.(proof)) {
           const cliSessionId = proof.cliSessionId;
           const unprovenCliSessionId = proof.unprovenCliSessionId;
+          const observedCliSessionIdBeforeProof = inputDeliveryObservedCliSessionId;
           recordStructuredInput(item.turnId, submittedText, item.structuredSourceTurnIds,
             cliSessionId, !unprovenCliSessionId);
           if (cliSessionId) {
@@ -33258,6 +33317,16 @@ function observeQueuedActivationReceipt(
               if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
             }
             void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
+          }
+          const proofOwnsCurrentSession = proof.ownershipProven === true
+            || proof.source === 'structured-transcript' || proof.source === 'botmux-send'
+            || (!!proof.cliSessionId && proof.cliSessionId === observedCliSessionIdBeforeProof);
+          if (item.skillCatalogFingerprint && proofOwnsCurrentSession) {
+            // Runtime persistence must see the native session id learned from
+            // this same authoritative proof, not the previous init snapshot.
+            // Bare adapter-recheck success remains warning evidence only: its
+            // shared-history match may belong to a sibling pane.
+            promoteDeliveredPluginSkillCatalog(item, receiptIsCurrent);
           }
           opts?.onSettledExtra?.(proof);
           queuePostSubmitNativeSessionTitle(item.nativeSessionTitle);
@@ -34423,6 +34492,10 @@ async function flushPending(): Promise<void> {
         authorizedQueuedActivationReplays.delete(item.queuedActivationToken!);
         log(`Writing operator-authorized unconfirmed activation replay (turn=${item.turnId?.substring(0, 16) ?? '-'})`);
       }
+      const recoveryGateGeneration = cliSpawnGeneration;
+      const recoveryGateBackend = backend;
+      const recoveryGateIsCurrent = (): boolean => cliSpawnGeneration === recoveryGateGeneration
+        && backend === recoveryGateBackend && !cliRestartInProgress && !closeRequested;
       if (workerSessionEventScope && !replayAuthorized && !(continuedExecution && item.turnId
         ? workerSessionEventScope.canSubmitContinuation(item.turnId, continuedExecution)
         : workerSessionEventScope.canSubmit(item.turnId, item.dispatchAttempt))) {
@@ -34442,12 +34515,18 @@ async function flushPending(): Promise<void> {
             `Settled already-submitted queued activation ${item.queuedActivationToken!.substring(0, 8)} `
             + `without re-submitting (phase=${submissionGate?.phase ?? '-'})`,
           );
+          notePluginSkillCatalogWrite(item);
+          promoteDeliveredPluginSkillCatalog(item, recoveryGateIsCurrent);
           acknowledgeQueuedActivation(item);
         } else if (rejectionSettlement === 'observe_only') {
           log(
             `Queued activation requires authoritative submission evidence before ACK `
             + `(turn=${item.turnId?.substring(0, 16) ?? '-'}, phase=${submissionGate?.phase ?? '-'})`,
           );
+          // This recovered item already represents a historical write. Register
+          // it before installing the observer so a later owned proof can promote
+          // its catalog without permitting unordered legacy callbacks.
+          notePluginSkillCatalogWrite(item);
           holdForUnconfirmedActivation = !observeUnconfirmedQueuedActivation(item, {
             recheck: durableArgvActivationRecheck(item),
           });
@@ -34472,6 +34551,7 @@ async function flushPending(): Promise<void> {
         ...(isScheduledWrite ? { scheduledWritePending: true } : {}) };
       inlineParkedTraexSkillCatalog(item);
       attachDeferredPluginSkillCatalog(item);
+      notePluginSkillCatalogWrite(item);
       // Apply the credential snapshot that arrived WITH this turn, immediately
       // before the turn is written. Doing it at IPC-receive time collapsed two
       // queued credential turns (A/B/C ran as A/C/C).
@@ -35686,16 +35766,7 @@ async function flushPending(): Promise<void> {
         });
       }
       if (item.skillCatalogFingerprint && result?.submitted !== false) {
-        deliveredPluginSkillCatalogFingerprint = item.skillCatalogFingerprint;
-        delete item.skillCatalogFingerprint;
-        if (typeof traexAutoModelRuntimeEligible === 'function'
-          && traexAutoModelRuntimeEligible()
-          && typeof publishActiveRuntime === 'function') {
-          publishActiveRuntime({
-            model: lastInitConfig?.model,
-            reasoningEffort: lastInitConfig?.reasoningEffort,
-          });
-        }
+        promoteDeliveredPluginSkillCatalog(item, writeContinuationIsCurrent);
       }
       // Exact owned history match: the model's own log holds this input.
       // Sent after any session id persistence so the daemon resolves the

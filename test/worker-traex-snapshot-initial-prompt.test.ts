@@ -1,4 +1,5 @@
 import { dirname, isAbsolute, join } from 'node:path';
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -6,7 +7,9 @@ import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { shouldQueueInitialPrompt } from '../src/codex-rpc-lifecycle.js';
 import { isOrdinaryImTurnId } from '../src/core/ordinary-im-turn.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
-import { decideDurableArgvReattachSubmission } from '../src/services/queued-activation-reconcile.js';
+import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSettlement } from '../src/services/queued-activation-reconcile.js';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import type { PtyHandle } from '../src/adapters/cli/types.js';
 import {
   inputForcesSerialTurn,
   resolveInitialPromptDelivery,
@@ -902,6 +905,38 @@ describe('init handler downstream consistency and non-regression', () => {
 });
 
 describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerprint delivery lifecycle', () => {
+  function captureRuntimeFingerprintPublications(h: ReturnType<typeof workerSubmitHarness>): {
+    fingerprints: Array<string | undefined>;
+    cliSessionIds: Array<string | undefined>;
+  } {
+    const fingerprints: Array<string | undefined> = [];
+    const cliSessionIds: Array<string | undefined> = [];
+    h.scope.traexAutoModelRuntimeEligible = () => true;
+    h.scope.admitTraexAutoModelPendingInput = () => true;
+    h.scope.traexAutoModelController = {
+      beginTurn: vi.fn(),
+      markInputSubmitted: vi.fn(),
+      observeModelActivity: vi.fn(),
+    };
+    h.scope.persistCliSessionId = vi.fn((id: string) => {
+      h.scope.lastInitConfig.cliSessionId = id;
+    });
+    h.scope.publishActiveRuntime = vi.fn(() => {
+      fingerprints.push(h.scope.deliveredPluginSkillCatalogFingerprint);
+      cliSessionIds.push(h.scope.lastInitConfig.cliSessionId);
+    });
+    h.scope.codexBridgeNotifyCliSessionId = vi.fn();
+    return { fingerprints, cliSessionIds };
+  }
+
+  function useRealCliSessionPersistence(h: ReturnType<typeof workerSubmitHarness>): void {
+    h.scope.lastInitConfig.cliId = 'codex';
+    h.scope.publishCliSessionIdToDaemon = vi.fn(() => true);
+    h.scope.codexBridgeNotifyCliSessionId = vi.fn();
+    h.scope.currentCodexObservedPid = () => undefined;
+    h.scope.persistCliSessionId = loadWorkerFunction('persistCliSessionId', h.scope);
+  }
+
   it('stages pendingInitialSkillCatalogFingerprint at generation time and does not mark delivered until actual submit', () => {
     const prepare = vi.fn(() => ({
       pluginManifest: { pluginIds: ['demo'] },
@@ -1040,6 +1075,425 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     expect(okItem.skillCatalogFingerprint).toBeUndefined();
     expect(okFingerprintsAtPublish.at(-1)).toBe('fp-submit-1');
     expect(okHarness.scope.lastInitConfig.cliSessionId).toBe('native-ok-1');
+  });
+
+  it('promotes the exact item fingerprint when a deferred recheck proves owned submission', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    const published = captureRuntimeFingerprintPublications(h);
+    h.recheck.mockResolvedValue({
+      submitted: true,
+      cliSessionId: 'native-deferred-owned',
+      ownershipProven: true,
+    });
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `hello\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      skillCatalogFingerprint: 'fp-deferred-owned',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(h.settlements[0]).toMatchObject({
+        action: { kind: 'suppress-confirmed' }, lifecycle: 'confirmed',
+      });
+      expect(h.scope.persistCliSessionId).toHaveBeenCalledWith('native-deferred-owned');
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-deferred-owned');
+      expect(item.skillCatalogFingerprint).toBeUndefined();
+      expect(published.fingerprints.at(-1)).toBe('fp-deferred-owned');
+      expect(published.cliSessionIds.at(-1)).toBe('native-deferred-owned');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('promotes on exact-turn structured evidence even when the adapter recheck misses', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    const published = captureRuntimeFingerprintPublications(h);
+    h.scope.lastInitConfig.cliSessionId = 'native-strong-evidence';
+    h.scope.submitActivityEvidenceSince = () => 'structured-transcript';
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `hello\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      skillCatalogFingerprint: 'fp-strong-structured',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(h.settlements[0]).toMatchObject({
+        action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      });
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-strong-structured');
+      expect(item.skillCatalogFingerprint).toBeUndefined();
+      expect(published.fingerprints.at(-1)).toBe('fp-strong-structured');
+      expect(published.cliSessionIds.at(-1)).toBe('native-strong-evidence');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('promotes the exact item fingerprint when queued-activation evidence settles later', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    // Isolate the receipt observer from the fallback warning chain: removing
+    // its onSettled promotion must make this test fail on its own.
+    h.scope.scheduleSubmitFailureNotify = vi.fn();
+    const published = captureRuntimeFingerprintPublications(h);
+    h.recheck.mockResolvedValue({
+      submitted: true,
+      cliSessionId: 'native-activation-owned',
+      ownershipProven: true,
+    });
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `hello\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      queuedActivationToken: 'activation-deferred-1',
+      skillCatalogFingerprint: 'fp-activation-deferred',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      expect(h.scope.observeQueuedActivationReceipt).toHaveBeenCalled();
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'queued_activation_submitted',
+        activationToken: 'activation-deferred-1',
+      }));
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-activation-deferred');
+      expect(item.skillCatalogFingerprint).toBeUndefined();
+      expect(published.fingerprints.at(-1)).toBe('fp-activation-deferred');
+      expect(published.cliSessionIds.at(-1)).toBe('native-activation-owned');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not promote a catalog when only a sibling Claude transcript contains the same input', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-claude-foreign-catalog-'));
+    const project = join(root, 'projects', 'project');
+    mkdirSync(project, { recursive: true });
+    const pinned = join(project, 'pinned.jsonl');
+    const sibling = join(project, 'sibling.jsonl');
+    writeFileSync(pinned, '');
+    writeFileSync(sibling, '');
+    const content = `<user_message>\nhello\n\n${SKILL_CATALOG}\n</user_message>`;
+    const pty: PtyHandle = {
+      write: vi.fn(),
+      sendBracketedPaste: vi.fn(() => true),
+      sendSpecialKeys: vi.fn(() => false),
+      claudeJsonlPath: pinned,
+    };
+    const adapter = createClaudeCodeAdapter();
+    const realWriteInput = adapter.writeInput.bind(adapter);
+    const pendingWrite = realWriteInput(pty, content);
+    await vi.runAllTimersAsync();
+    const foreignWrite = await pendingWrite;
+    const h = workerSubmitHarness();
+    h.scope.lastInitConfig.cliId = 'claude-code';
+    h.scope.cliAdapter = adapter;
+    h.scope.submitActivityEvidenceSince = () => undefined;
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      skillCatalogFingerprint: 'fp-claude-foreign-receipt',
+    };
+    const noteWrite = loadWorkerFunction('notePluginSkillCatalogWrite', h.scope);
+    noteWrite(item);
+    try {
+      expect(foreignWrite.submitted).toBe(false);
+      appendFileSync(sibling, `${JSON.stringify({
+        type: 'user', timestamp: new Date(4_000_000_000_000).toISOString(),
+        message: { role: 'user', content },
+      })}\n`);
+      h.schedule(content, foreignWrite.recheck, 'history', undefined, undefined, 1, item, 'failed', false);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      // The real Claude recheck fans out to sibling JSONLs and returns bare true.
+      // That may still suppress the old warning, but is not THIS pane's delivery.
+      expect(h.settlements[0]).toMatchObject({ action: { kind: 'suppress-confirmed' } });
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+      expect(item.skillCatalogFingerprint).toBe('fp-claude-foreign-receipt');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('records a recovered catalog before ACK when the persisted gate says already accepted', async () => {
+    const h = workerSubmitHarness();
+    const published = captureRuntimeFingerprintPublications(h);
+    h.scope.lastInitConfig.cliSessionId = 'native-already-accepted';
+    h.scope.workerSessionEventScope = {
+      canSubmit: () => false,
+      inspectSubmissionGate: () => ({
+        canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted',
+      }),
+    };
+    h.scope.decideFlushSubmissionRejectionSettlement = decideFlushSubmissionRejectionSettlement;
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `recovered\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      queuedActivationToken: 'activation-already-accepted',
+      skillCatalogFingerprint: 'fp-already-accepted',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+
+    await h.flush();
+
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'queued_activation_submitted', activationToken: 'activation-already-accepted',
+    }));
+    expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-already-accepted');
+    expect(item.skillCatalogFingerprint).toBeUndefined();
+    expect(published.fingerprints.at(-1)).toBe('fp-already-accepted');
+    expect(published.cliSessionIds.at(-1)).toBe('native-already-accepted');
+  });
+
+  it('registers a recovered observe-only opening before delayed owned evidence settles it', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    const published = captureRuntimeFingerprintPublications(h);
+    h.scope.workerSessionEventScope = {
+      canSubmit: () => false,
+      inspectSubmissionGate: () => ({
+        canSubmit: false, reason: 'persisted_non_queued', phase: 'submitting',
+      }),
+    };
+    h.scope.decideFlushSubmissionRejectionSettlement = decideFlushSubmissionRejectionSettlement;
+    h.scope.durableArgvActivationRecheck = () => h.recheck;
+    h.scope.scheduleSubmitFailureNotify = vi.fn();
+    h.recheck.mockResolvedValue({
+      submitted: true,
+      cliSessionId: 'native-recovered-observed',
+      ownershipProven: true,
+    });
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `recovered\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      queuedActivationToken: 'activation-observe-only',
+      skillCatalogFingerprint: 'fp-recovered-opening',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.observeUnconfirmedQueuedActivation).toHaveBeenCalled();
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'queued_activation_submitted', activationToken: 'activation-observe-only',
+      }));
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-recovered-opening');
+      expect(item.skillCatalogFingerprint).toBeUndefined();
+      expect(published.fingerprints.at(-1)).toBe('fp-recovered-opening');
+      expect(published.cliSessionIds.at(-1)).toBe('native-recovered-observed');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not treat a newly persisted foreign session id as previously observed deferred proof', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    useRealCliSessionPersistence(h);
+    h.scope.inputDeliveryObservedCliSessionId = 'native-current-before-recheck';
+    h.recheck.mockResolvedValue({
+      submitted: true,
+      cliSessionId: 'native-foreign-from-history',
+    });
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `hello\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      skillCatalogFingerprint: 'fp-deferred-foreign-id',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      // Real persistence still learns the id, but that write must not make the
+      // receipt look owned retroactively.
+      expect(h.scope.inputDeliveryObservedCliSessionId).toBe('native-foreign-from-history');
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+      expect(item.skillCatalogFingerprint).toBe('fp-deferred-foreign-id');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not use a newly persisted foreign id as ownership in recovered activation observation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    useRealCliSessionPersistence(h);
+    h.scope.inputDeliveryObservedCliSessionId = 'native-current-before-activation';
+    h.scope.workerSessionEventScope = {
+      canSubmit: () => false,
+      inspectSubmissionGate: () => ({
+        canSubmit: false, reason: 'persisted_non_queued', phase: 'submitting',
+      }),
+    };
+    h.scope.decideFlushSubmissionRejectionSettlement = decideFlushSubmissionRejectionSettlement;
+    h.scope.durableArgvActivationRecheck = () => h.recheck;
+    h.scope.scheduleSubmitFailureNotify = vi.fn();
+    h.recheck.mockResolvedValue({
+      submitted: true,
+      cliSessionId: 'native-foreign-activation',
+    });
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const item: PendingCliInput = {
+      content: `recovered\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      queuedActivationToken: 'activation-foreign-id',
+      skillCatalogFingerprint: 'fp-activation-foreign-id',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(h.scope.inputDeliveryObservedCliSessionId).toBe('native-foreign-activation');
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'queued_activation_submitted', activationToken: 'activation-foreign-id',
+      }));
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+      expect(item.skillCatalogFingerprint).toBe('fp-activation-foreign-id');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not promote or consume a fingerprint when an in-flight recheck becomes stale', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let resolveOld!: (value: { submitted: true; cliSessionId: string; ownershipProven: true }) => void;
+    const h = workerSubmitHarness();
+    h.recheck.mockImplementation(() => new Promise(resolve => { resolveOld = resolve; }));
+    h.scope.codexBridgeNotifyCliSessionId = vi.fn();
+    h.scope.deliveredPluginSkillCatalogFingerprint = 'fp-current';
+    const item: PendingCliInput = {
+      content: `hello\n\n${SKILL_CATALOG}`,
+      turnId: 'delivery',
+      dispatchAttempt: 1,
+      skillCatalogFingerprint: 'fp-stale-old',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, item);
+    try {
+      await h.flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.recheck).toHaveBeenCalledTimes(1);
+
+      h.scope.cliSpawnGeneration += 1;
+      h.submitFailureChains.clear();
+      resolveOld({ submitted: true, cliSessionId: 'native-stale-old', ownershipProven: true });
+      await vi.advanceTimersByTimeAsync(40_000);
+
+      const promote = loadWorkerFunction('promoteDeliveredPluginSkillCatalog', h.scope);
+      promote(item, () => false);
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-current');
+      expect(item.skillCatalogFingerprint).toBe('fp-stale-old');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let an older deferred completion overwrite a newer submitted catalog fingerprint', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const h = workerSubmitHarness();
+    h.scope.lastInitConfig.cliId = 'claude-code';
+    h.scope.codexBridgeNotifyCliSessionId = vi.fn();
+    const oldRecheck = vi.fn(async () => ({
+      submitted: true,
+      cliSessionId: 'native-older-deferred',
+      ownershipProven: true,
+    }));
+    h.scope.cliAdapter.writeInput = vi.fn()
+      .mockImplementationOnce(async () => ({ submitted: false, recheck: oldRecheck }))
+      .mockImplementationOnce(async () => ({ submitted: true }));
+    h.scope.deliveredPluginSkillCatalogFingerprint = undefined;
+    const older: PendingCliInput = {
+      content: `older\n\n${SKILL_CATALOG}`,
+      turnId: 'older-deferred',
+      skillCatalogFingerprint: 'fp-older-deferred',
+    };
+    const newer: PendingCliInput = {
+      content: `newer\n\n${SKILL_CATALOG}`,
+      turnId: 'newer-immediate',
+      skillCatalogFingerprint: 'fp-newer-immediate',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, older, newer);
+    try {
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+      // A later ready edge may submit the successor while the older adapter
+      // recheck is still pending; its eventual completion must not roll back
+      // the newer delivery ledger.
+      await h.flush();
+      expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-newer-immediate');
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(oldRecheck).toHaveBeenCalledTimes(1);
+      expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-newer-immediate');
+    } finally {
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      vi.useRealTimers();
+    }
   });
 
   it('keeps unchanged / zero-skill generation recording deliveredPluginSkillCatalogFingerprint immediately', () => {
