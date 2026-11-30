@@ -143,6 +143,11 @@ type ReadResult =
   | { kind: 'corrupt'; detail: string }
   | { kind: 'unreadable'; detail: string };
 
+type SeedResult =
+  | { kind: 'ok' }
+  | { kind: 'corrupt'; detail: string }
+  | { kind: 'unreadable'; detail: string };
+
 function emptyRegistry(): TraexRuntimeRegistryFile {
   return { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: [] };
 }
@@ -244,40 +249,37 @@ function cleanupLegacyMetadata(domain: TraexRuntimeDomain): void {
  * under the lock closes that window.
  *
  * The legacy file is copied raw only after it parses as a version-1 registry
- * with an `occupants` array. A corrupt legacy file is cleaned up and skipped;
- * it never blocks startup because the new path is authoritative from here on.
- * If the copy itself fails, the legacy file is kept for a later attempt.
+ * with an `occupants` array. Any existing legacy file that cannot be read,
+ * parsed, validated or copied makes the acquisition fail closed and is left
+ * untouched for a later retry. Continuing after such a failure would treat the
+ * absent relocated file as an empty registry and could discard live blockers.
  */
-function seedRegistryFromLegacy(domain: TraexRuntimeDomain): void {
+function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   if (existsSync(domain.registryPath)) {
     // Already seeded (or actively used). Only the stale in-skills files remain.
     cleanupLegacyMetadata(domain);
-    return;
+    return { kind: 'ok' };
   }
   if (!existsSync(domain.legacyRegistryPath)) {
     cleanupLegacyMetadata(domain);
-    return;
+    return { kind: 'ok' };
   }
   let raw: string;
   try {
     raw = readFileSync(domain.legacyRegistryPath, 'utf8');
-  } catch {
-    // Unreadable legacy: keep it for a later attempt rather than dropping a
-    // record that may still describe a live writer.
-    return;
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry: ${errorText(err)}` };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
-    cleanupLegacyMetadata(domain);
-    return;
+  } catch (err) {
+    return { kind: 'corrupt', detail: `legacy registry: ${errorText(err)}` };
   }
   if (!parsed || typeof parsed !== 'object'
     || (parsed as { version?: unknown }).version !== TRAEX_RUNTIME_REGISTRY_VERSION
     || !Array.isArray((parsed as { occupants?: unknown }).occupants)) {
-    cleanupLegacyMetadata(domain);
-    return;
+    return { kind: 'corrupt', detail: 'legacy registry is not a version-1 object with an occupants array' };
   }
   try {
     atomicWriteFileSync(domain.registryPath, raw, {
@@ -285,10 +287,11 @@ function seedRegistryFromLegacy(domain: TraexRuntimeDomain): void {
       durable: true,
       followTargetSymlink: false,
     });
-  } catch {
-    return;
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry copy failed: ${errorText(err)}` };
   }
   cleanupLegacyMetadata(domain);
+  return { kind: 'ok' };
 }
 
 export type OccupantLiveness = 'alive' | 'dead' | 'unknown';
@@ -569,7 +572,8 @@ export async function acquireTraexRuntimeStart(
     // Seed the relocated registry before the first read. Inside the flock and
     // before `readRegistry`, so a concurrent seeder cannot overwrite an
     // occupant this critical section is about to observe/register.
-    seedRegistryFromLegacy(domain);
+    const seed = seedRegistryFromLegacy(domain);
+    if (seed.kind !== 'ok') return { kind: 'read-failed', read: seed } as const;
     const read = readRegistry(domain);
     if (read.kind !== 'ok') return { kind: 'read-failed', read } as const;
     const reconciled = reconcileStartingOrphans(read.registry.occupants, now);

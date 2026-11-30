@@ -48,6 +48,7 @@ import {
 } from '../src/services/traex-runtime-registry.js';
 import { readProcessStartIdentity, findProcessesRunningUnder } from '../src/utils/process-identity.js';
 import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
+import * as atomicWrite from '../src/utils/atomic-write.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
 import {
@@ -445,6 +446,87 @@ describe('traex runtime registry', () => {
     // Both legacy files leave the watched skills tree.
     expect(existsSync(domain.legacyRegistryPath)).toBe(false);
     expect(existsSync(domain.legacyLockPath)).toBe(false);
+  });
+
+  it.each([
+    { kind: 'malformed JSON', raw: '{broken' },
+    { kind: 'invalid registry shape', raw: JSON.stringify({ version: 1 }) },
+  ])('fails closed and preserves a legacy registry with $kind', async ({ raw }) => {
+    const domain = domainFor(traeHome());
+    writeFileSync(domain.legacyRegistryPath, raw);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-corrupt' });
+    expect(existsSync(domain.registryPath)).toBe(false);
+    expect(readFileSync(domain.legacyRegistryPath, 'utf8')).toBe(raw);
+  });
+
+  it('fails closed and preserves an unreadable legacy registry', async () => {
+    const domain = domainFor(traeHome());
+    // readFileSync(directory) fails with EISDIR even for privileged test runs.
+    mkdirSync(domain.legacyRegistryPath);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+    expect(existsSync(domain.registryPath)).toBe(false);
+    expect(statSync(domain.legacyRegistryPath).isDirectory()).toBe(true);
+  });
+
+  it('fails closed when legacy copying fails, then retries without losing occupants', async () => {
+    const domain = domainFor(traeHome());
+    const raw = JSON.stringify({
+      version: 1,
+      occupants: [{
+        occupantId: 'legacy-a',
+        comboKey: 'content-a',
+        phase: 'running',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        createdAt: Date.now(),
+        heartbeatAt: Date.now(),
+        leaseUntil: Date.now() + 60_000,
+      }],
+    });
+    writeFileSync(domain.legacyRegistryPath, raw);
+    const copyFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('injected legacy copy failure'), { code: 'EFBIG' });
+    });
+    try {
+      const failed = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+      });
+      expect(failed).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+      expect(existsSync(domain.registryPath)).toBe(false);
+      expect(readFileSync(domain.legacyRegistryPath, 'utf8')).toBe(raw);
+    } finally {
+      copyFailure.mockRestore();
+    }
+
+    // Once the transient fault is gone, the same acquisition must seed first:
+    // different content remains blocked by the live legacy occupant.
+    const blocked = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+    expect(blocked.decision).toBe('blocked');
+    if (blocked.decision === 'blocked') {
+      expect(blocked.blockers.map(blocker => blocker.occupantId)).toEqual(['legacy-a']);
+    }
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId)).toEqual(['legacy-a']);
+
+    // Compatible content may then start, without replacing the migrated row.
+    const started = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-a', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+    expect(started.decision).toBe('start');
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId).sort())
+      .toEqual(['legacy-a', 'new']);
   });
 
   it.skipIf(!bunAvailable())(
