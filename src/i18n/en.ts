@@ -1536,7 +1536,6 @@ export const messages: Record<string, string> = {
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
   'ai.routing.intro': 'You are in a Lark (Feishu) conversation. The user cannot see terminal output — you MUST reply via `botmux send`.',
-  'ai.routing.no_local_addresses': 'Users read replies in their own Lark client and cannot access files or services on the development host. All replies, progress, collaboration notes and cards must omit host absolute paths, file URIs and local service addresses. Name skills without local links, cite source files relative to the repository, and deliver files as attachments or real accessible URLs. If no URL exists, describe the delivery status; never invent one.',
   'card.local_address.internal_file': '[internal file]',
   'card.local_address.unavailable_link': ' (no accessible link provided)',
   'worker.final_output_local_address_rejected': 'The result card contains a local jump target that users cannot access. The full result was not sent; identical retries have stopped.',
@@ -1643,7 +1642,6 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_hook': 'This session is bridged to Lark; users cannot see terminal output. Before ending a request requiring a reply, deliver the result or a concrete blocker with botmux send --response-kind final and verify success. Completed queries and progress sends are not final delivery. Do not resend delivered answers. Only when a message is not for you make the final just the single word BOTMUX_NOTHING_TO_SEND.',
   'ai.followup.reminder_no_resend': 'Before ending a request requiring a reply, deliver the result or a concrete blocker with botmux send --response-kind final and verify success. Completed queries and progress sends are not final delivery. After successful final delivery, an empty terminal answer is normal: do not resend. Reconcile unknown send outcomes first. Only when a message is not for you make the final just the single word BOTMUX_NOTHING_TO_SEND.',
   'ai.followup.feishu_safe_emphasis': 'Prefer plain text for short progress updates. If emphasis is needed, wrap only a short phrase without CJK punctuation; keep punctuation and following prose outside `**`.',
-  'ai.followup.no_local_addresses': 'Keep host paths, file URIs and local service addresses out of replies; deliver files as attachments or accessible URLs.',
   // No-transport follow-up (apiOnly bot / HTTP virtual session): a program-driven
   // request/response turn with no Lark conversation, no sibling bots, and no
   // `botmux send`. The nothing-to-send sentinel appears exactly once, in this

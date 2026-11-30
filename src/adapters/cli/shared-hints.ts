@@ -72,15 +72,9 @@ function feedbackResponseKindHint(locale?: Locale): string {
   return t('ai.routing.feedback_response_kind', undefined, locale);
 }
 
-/** Per-turn Lark presentation rules, shared by inline and hook envelopes. Every
- *  follow-up carries these, so the local-address rule is one sentence here; the
- *  full rule rides once in the system prompt or opening routing hints. Both
- *  appear only for a bot that hides local addresses (BotConfig.hideLocalAddresses). */
-export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false): string {
-  return [
-    t('ai.followup.feishu_safe_emphasis', undefined, locale),
-    ...(hideLocalAddresses ? [t('ai.followup.no_local_addresses', undefined, locale)] : []),
-  ].join('\n');
+/** Per-turn Lark presentation rules shared by inline and hook envelopes. */
+export function feishuReplyPresentationGuidance(locale?: Locale): string {
+  return t('ai.followup.feishu_safe_emphasis', undefined, locale);
 }
 
 /** Multiline/JSON-escaping rule plus a real, copy-pasteable quoted-heredoc
@@ -155,7 +149,7 @@ export function buildBotmuxShellHints(
   noTransport?: boolean,
   replyDelivery?: ReplyDelivery,
   cliId?: CliId,
-  opts: { sessionKind?: WorkflowSessionKind; hideLocalAddresses?: boolean; hasNativeSkillChannel?: boolean } = {},
+  opts: { sessionKind?: WorkflowSessionKind; hasNativeSkillChannel?: boolean } = {},
 ): string[] {
   // No-transport session (apiOnly core-only bot OR HTTP virtual chat): drop the
   // whole send/@/helpers/silence collaboration block — same rationale as the
@@ -224,7 +218,6 @@ export function buildBotmuxShellHints(
       locale,
     )));
   }
-  if (opts.hideLocalAddresses) hints.push(escapeXmlTagLikeTokens(t('ai.routing.no_local_addresses', undefined, locale)));
   return hints;
 }
 
@@ -439,11 +432,6 @@ export function buildBotmuxSystemPromptText(opts: {
   solo?: boolean;
   /** Lead-only chat manager: append the lead-only role block. */
   leadOnly?: boolean;
-  /** BotConfig.hideLocalAddresses frozen for this session: append the full
-   *  local-address rule to the routing block. Required for the same reason as
-   *  `cliId`: a producer that left it out would silently drop the rule for a
-   *  bot that turned it on. */
-  hideLocalAddresses: boolean | undefined;
   /** The adapter building this prompt. Required (not optional) so every
    *  producer states it: CLI-specific lines key off it, and a producer that
    *  left it out would silently lose them. Today only `claude-code` adds one
@@ -451,7 +439,7 @@ export function buildBotmuxSystemPromptText(opts: {
    *  same text as before the field existed. */
   cliId: CliId | undefined;
 }): string {
-  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId, hideLocalAddresses } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
   const unknown = t('ai.identity.unknown', undefined, locale);
   const workflowHint = workflowDiscoveryHint(locale);
@@ -560,7 +548,6 @@ export function buildBotmuxSystemPromptText(opts: {
       hiddenContextDefense(locale),
       ...whiteboardRouting,
     ];
-  if (!noTransport && hideLocalAddresses) routingInner.push(prose('ai.routing.no_local_addresses'));
   // Trigger-user auth: this session acts with ONE person's credentials, and the
   // token store on disk holds everyone else's. Nothing in the OS stops a curious
   // agent from reading those files today, so the boundary is stated here.

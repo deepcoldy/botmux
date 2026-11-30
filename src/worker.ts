@@ -41272,7 +41272,6 @@ async function spawnCliBody(
     promptCacheTtl: cfg.promptCacheTtl,
     solo: cfg.solo,
     leadOnly: cfg.leadOnly,
-    hideLocalAddresses: cfg.hideLocalAddresses === true,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
     modelProviderBaseUrlOverride: codexProtectedProviderBridge
