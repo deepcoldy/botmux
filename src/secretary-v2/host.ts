@@ -29,6 +29,7 @@ import {
   claimDueEscalations,
   markEscalationCrossed,
   claimNudgeSend,
+  markNudgeCrossed,
   clearEscalationsForOwnerActivity,
   confirmNudgeSent,
   createTaskInStore,
@@ -1059,6 +1060,8 @@ export async function executeSecretaryV2Action(
         err('delivery_unknown', `delivery result unknown for ${claim.requestKey} (uuid ${claim.uuid}); check the chat before retrying with a new --request-id`);
       }
       const intent = claim.intent;
+      const claimId = intent.claimId;
+      if (!claimId || !intent.claimedAt) err('secretary_state_corrupt', `claimed nudge ${intent.requestKey} lacks claim identity`);
       const body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;
       // 越过发送边界的标记：beforeWrite 全部通过后才置位；之前的任何异常都说明消息确定没发。
       let crossed = false;
@@ -1073,17 +1076,12 @@ export async function executeSecretaryV2Action(
             // 顺序：先核执行者（身份映射 + 在群），再实时复验主人与秘书在目标群——这是最后一次异步检查。
             await assertRecipientsInChat();
             await run.verifyTargets([node.chatId]);
-            // 最后一次异步检查之后、真正出站之前，同步复验：活体回合与调度授权、绑定 revision、
-            // 以及任务仍是授权时的同一批次、同一落点。
+            // 最后一次异步检查之后，活体回合仍有效；claim 代次、绑定、批次与落点由锁内越界提交统一复核。
             run.host();
-            const liveTask = findActiveTaskInState(loadSecretaryState(run.ctx), task.ref);
-            if (!liveTask || liveTask.task.taskBatchId !== task.taskBatchId || liveTask.node.id !== node.id) {
-              throw new SecretaryV2Error('secretary_task_not_found', `task ${task.ref} changed since authorization`);
-            }
-            const live = getBinding(deps.dataDir, deps.appId);
-            if (!live || live.status !== 'on' || live.revision !== run.token.bindingRevision) {
-              throw new SecretaryV2Error('secretary_binding_revision_changed', 'binding changed before send');
-            }
+            markNudgeCrossed(run.ctx, {
+              requestKey: intent.requestKey, claimId,
+              expectedBindingRevision: run.token.bindingRevision, expectedTaskBatchId: task.taskBatchId,
+            });
             crossed = true;
           },
         });
@@ -1092,16 +1090,16 @@ export async function executeSecretaryV2Action(
           // 没越过发送边界，消息确定没发。出站前重验明确拒绝：记失败；
           // 其余（发送函数在调用 beforeWrite 之前就失败、预检里的查询异常）撤销领取，同一 request-id 可重试。
           if (error instanceof SecretaryV2Error) {
-            failNudgeSend(run.ctx, { requestKey: intent.requestKey, errorCode: error.code });
+            failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: error.code });
             throw error;
           }
-          releaseNudgeClaim(run.ctx, { requestKey: intent.requestKey });
+          releaseNudgeClaim(run.ctx, { requestKey: intent.requestKey, claimId });
           err('nudge_send_failed', `nudge was not sent (failed before reaching Feishu: ${error instanceof Error ? error.message : String(error)}); retry with the same --request-id`);
         }
         // 已越线：只有飞书明确的业务拒绝才记失败；无码（网络/超时）或「正在发送」这类码结果不明，保持 sent_unknown。
         const code = deps.larkErrorCode(error);
         if (code !== undefined && !NUDGE_OUTCOME_UNKNOWN_LARK_CODES.has(code)) {
-          failNudgeSend(run.ctx, { requestKey: intent.requestKey, errorCode: String(code) });
+          failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: String(code) });
           err('nudge_send_failed', `feishu rejected nudge: ${String(code)}`);
         }
         err('delivery_unknown', `delivery result unknown for ${intent.requestKey} (uuid ${intent.uuid}); check the chat before retrying with a new --request-id`);

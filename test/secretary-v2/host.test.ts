@@ -447,6 +447,7 @@ describe('secretary v2 read and nudge', () => {
     const state = loadSecretaryState({ dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION });
     expect(Object.values(state.nudgeOutcomes).some(o => o.outcome === 'failed')).toBe(false);
     expect(state.pendingNudges.map(p => p.state)).toEqual(['sent_unknown']);
+    expect(state.pendingNudges[0]?.crossedAt).toBeTruthy();
   });
 });
 

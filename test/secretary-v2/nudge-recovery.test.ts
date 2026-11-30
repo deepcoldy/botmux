@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,6 +14,8 @@ import {
   failNudgeSend,
   loadArchivedItems,
   loadSecretaryState,
+  markNudgeCrossed,
+  releaseNudgeClaim,
   reopenTaskInStore,
   SecretaryV2Error,
   updateTaskInStore,
@@ -141,6 +143,77 @@ describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r
     expect(recovered.nudgeOutcomes['turn_2:req_confirm_crash']?.feishuMessageId).toBe('om_feishu_B');
     const logs = recovered.nodes['oc_A'].tasks[0].log.filter(l => l.feishuMessageId === 'om_feishu_B');
     expect(logs).toHaveLength(1);
+  });
+
+  it('takes over only a new-format uncrossed claim after a grace window, and never after crossing', () => {
+    const { binding, ctx, task } = setup();
+    const base = {
+      turnId: 'turn_recovery', requestId: 'req_recovery', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'], bodyText: 'recover after process exit', by: 'owner' as const,
+      expectedBindingRevision: binding.revision, expectedTaskBatchId: task.taskBatchId,
+    };
+    const at = '2026-11-26T10:00:00+08:00';
+    const first = claimNudgeSend(ctx, { ...base, now: at });
+    expect(first.action).toBe('send');
+    if (first.action !== 'send') expect.unreachable();
+    const oldClaimId = first.intent.claimId!;
+    expect(first.intent.claimedAt).toBeTruthy();
+    expect(first.intent.crossedAt).toBeUndefined();
+
+    expect(claimNudgeSend(ctx, { ...base, now: '2026-11-26T10:01:00+08:00' }).action).toBe('delivery_unknown');
+    const recovered = claimNudgeSend(ctx, { ...base, now: '2026-11-27T10:00:00+08:00' });
+    expect(recovered.action).toBe('send');
+    if (recovered.action !== 'send') expect.unreachable();
+    expect(recovered.intent.claimId).not.toBe(oldClaimId);
+    expect(recovered.intent.uuid).toBe(first.intent.uuid);
+    expect(recovered.intent.crossedAt).toBeUndefined();
+
+    // A stale callback from the first process cannot release or cross the replacement claim.
+    releaseNudgeClaim(ctx, { requestKey: first.intent.requestKey, claimId: oldClaimId });
+    expect(loadSecretaryState(ctx).pendingNudges[0].state).toBe('sent_unknown');
+    expect(() => markNudgeCrossed(ctx, {
+      requestKey: first.intent.requestKey, claimId: oldClaimId,
+      expectedBindingRevision: binding.revision, expectedTaskBatchId: task.taskBatchId,
+    })).toThrow(expect.objectContaining({ code: 'secretary_turn_stale' }));
+    expect(() => failNudgeSend(ctx, {
+      requestKey: first.intent.requestKey, claimId: oldClaimId, errorCode: 'stale_failure',
+    })).toThrow(expect.objectContaining({ code: 'secretary_turn_stale' }));
+
+    markNudgeCrossed(ctx, {
+      requestKey: first.intent.requestKey, claimId: recovered.intent.claimId!,
+      expectedBindingRevision: binding.revision, expectedTaskBatchId: task.taskBatchId,
+      now: '2026-11-27T10:00:01+08:00',
+    });
+    expect(loadSecretaryState(ctx).pendingNudges[0].crossedAt).toBeTruthy();
+    expect(claimNudgeSend(ctx, { ...base, now: '2026-12-27T10:00:00+08:00' }).action).toBe('delivery_unknown');
+    releaseNudgeClaim(ctx, { requestKey: first.intent.requestKey, claimId: recovered.intent.claimId! });
+    expect(loadSecretaryState(ctx).pendingNudges[0].state).toBe('sent_unknown');
+  });
+
+  it('keeps a legacy sent_unknown without claim provenance fail-closed forever', () => {
+    const { binding, ctx, task } = setup();
+    const first = claimNudgeSend(ctx, {
+      turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
+      now: '2026-11-26T10:00:00+08:00',
+    });
+    expect(first.action).toBe('send');
+    if (first.action !== 'send') expect.unreachable();
+    const state = loadSecretaryState(ctx);
+    const pending = state.pendingNudges[0]!;
+    // Simulate a state file written before claim provenance existed.
+    delete pending.claimId;
+    delete pending.claimedAt;
+    delete pending.crossedAt;
+    const path = join(ctx.dataDir, 'secretary-v2', 'cli_allay', 'on_vogel', 'state.json');
+    writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+
+    const retry = claimNudgeSend(ctx, {
+      turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
+      expectedTaskBatchId: task.taskBatchId, now: '2026-12-26T10:00:00+08:00',
+    });
+    expect(retry.action).toBe('delivery_unknown');
   });
 
   it('late receipt after /secretary off→on (binding revision changed) records the outcome but does not touch the current task log', () => {

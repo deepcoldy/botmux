@@ -225,7 +225,13 @@ export interface PendingNudge {
   bodyDigest: string;
   bodySummary: string;
   by: 'owner' | 'schedule';
+  /** 原始登记时间；接管不重置，便于审计。 */
   createdAt: string;
+  /** 每次领取/接管的代次与本次领取时间；旧状态没有时不得据此自动接管 sent_unknown。 */
+  claimId?: string;
+  claimedAt?: string;
+  /** 最终 beforeWrite 全部通过、即将越过发送边界时在锁内持久化；之后结果不明绝不重发。 */
+  crossedAt?: string;
   state: NudgeIntentState;
   feishuMessageId?: string;
   authSnapshot: NudgeAuthSnapshot;

@@ -1398,6 +1398,9 @@ function nudgeTargetMatchesNode(node: SecretaryNode, targetChatId: string, targe
   return node.chatId === targetChatId && (node.topicId ?? undefined) === (targetTopicId ?? undefined);
 }
 
+/** 新版未越界 claim 的崩溃恢复宽限期；旧格式 sent_unknown 不适用，仍按结果不明处理。 */
+const NUDGE_UNCROSSED_RECOVERY_MS = 10 * 60 * 1000;
+
 /**
  * Step 1 of recoverable nudge: lock, check durable `nudgeOutcomes` + `pendingNudges`,
  * reject conflicting fingerprint, allow authorized takeover of `not_attempted`,
@@ -1421,7 +1424,9 @@ export function claimNudgeSend(
   },
 ): ClaimNudgeResult {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  const nowIso = formatBeijingIso(input.now ?? new Date());
+  const nowDate = input.now !== undefined ? new Date(input.now) : new Date();
+  const nowMs = nowDate.getTime();
+  const nowIso = formatBeijingIso(nowDate);
   const requestKey = buildNudgeRequestKey(input.turnId, input.requestId);
   const bodyDigest = sha256Hex(input.bodyText);
   const bodySummary = trimLogText(input.bodyText);
@@ -1474,16 +1479,19 @@ export function claimNudgeSend(
         );
       }
       if (existingPending.state === 'sent_unknown') {
-        // Concurrent second caller or post-wire retry: NEVER cross wire again.
-        return { action: 'delivery_unknown', requestKey, uuid: existingPending.uuid };
+        const claimedMs = Date.parse(existingPending.claimedAt ?? '');
+        const recoverableUncrossed = existingPending.crossedAt === undefined && !!existingPending.claimId
+          && Number.isFinite(claimedMs) && nowMs - claimedMs >= NUDGE_UNCROSSED_RECOVERY_MS;
+        // 并发/宽限期内、已 crossed、或无法证明未 crossed 的旧格式：一律不得再次过线。
+        if (!recoverableUncrossed) return { action: 'delivery_unknown', requestKey, uuid: existingPending.uuid };
+        // 新版未 crossed 的进程残留超过宽限期：确定没到飞书，落入下方同 key 接管。
       }
       if (existingPending.state === 'confirmed' && existingPending.feishuMessageId) {
         reconcileConfirmedNudgesUnlocked(ctx, boardDir, state, nowIso);
         const settled = state.nudgeOutcomes[requestKey];
         return { action: 'already_confirmed', feishuMessageId: existingPending.feishuMessageId, outcome: settled };
       }
-      // existingPending.state === 'not_attempted':
-      // Crash occurred BEFORE crossing Feishu wire -> authorized live caller takes over cleanly!
+      // not_attempted，或新版超时未 crossed 的 sent_unknown：同 key 活体调用接管并轮换 claim 代次。
       const found = findActiveTaskInState(state, input.ref);
       if (!found || found.task.taskBatchId !== existingPending.taskBatchId
         || (input.expectedTaskBatchId !== undefined && found.task.taskBatchId !== input.expectedTaskBatchId)
@@ -1497,6 +1505,9 @@ export function claimNudgeSend(
         targetChatId: input.targetChatId,
         ...(input.targetTopicId ? { targetTopicId: input.targetTopicId } : {}),
       };
+      existingPending.claimId = newId('nclm', 8);
+      existingPending.claimedAt = nowIso;
+      delete existingPending.crossedAt;
       existingPending.state = 'sent_unknown';
       commitStateUnlocked(boardDir, state, ctx.faults);
       ctx.faults?.onPoint?.('after_sent_unknown_before_confirm');
@@ -1540,6 +1551,8 @@ export function claimNudgeSend(
       bodySummary,
       by: input.by,
       createdAt: nowIso,
+      claimId: newId('nclm', 8),
+      claimedAt: nowIso,
       state: 'not_attempted',
       authSnapshot,
     };
@@ -1553,6 +1566,40 @@ export function claimNudgeSend(
     commitStateUnlocked(boardDir, state, ctx.faults);
     ctx.faults?.onPoint?.('after_sent_unknown_before_confirm');
     return { action: 'send', intent: { ...intent } };
+  });
+}
+
+/**
+ * 最终 beforeWrite 的所有异步检查之后、真正调飞书之前，锁内持久化发送边界。
+ * 只有尚未 crossed 的同代 claim 可以推进；此后的崩溃/网络结果一律按 unknown，不再重发。
+ */
+export function markNudgeCrossed(
+  ctx: StoreContext,
+  input: {
+    requestKey: string;
+    claimId: string;
+    expectedBindingRevision: number;
+    expectedTaskBatchId: string;
+    now?: Date | number | string;
+  },
+): string {
+  const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
+  const nowIso = formatBeijingIso(input.now ?? new Date());
+  return withDirLock(boardDir, () => {
+    assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
+    const state = loadAndRecoverStateUnlocked(ctx, boardDir);
+    const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
+    if (!pending || pending.state !== 'sent_unknown' || pending.claimId !== input.claimId || pending.crossedAt !== undefined) {
+      throw new SecretaryV2Error('secretary_turn_stale', `nudge claim ${input.requestKey} changed before crossing the wire`);
+    }
+    const found = findActiveTaskInState(state, pending.ref);
+    if (!found || found.task.taskBatchId !== pending.taskBatchId || found.task.taskBatchId !== input.expectedTaskBatchId
+      || !nudgeTargetMatchesNode(found.node, pending.targetChatId, pending.targetTopicId)) {
+      throw new SecretaryV2Error('secretary_task_not_found', `nudge task batch or target changed before crossing the wire`);
+    }
+    pending.crossedAt = nowIso;
+    commitStateUnlocked(boardDir, state, ctx.faults);
+    return nowIso;
   });
 }
 
@@ -1595,19 +1642,19 @@ export function confirmNudgeSent(
 
 /**
  * 撤销一次确定没有越过发送边界的领取（`sent_unknown` -> `not_attempted`）：
- * 出站前（`beforeWrite` 放行之前）就失败时消息确定没发，同一 request-id 重试必须还能接管发送，
- * 而不是永久卡在 `sent_unknown`。只有内核外的宿主能证明「没越线」，由它调用。
+ * 出站前（`beforeWrite` 放行之前）就失败时消息确定没发，同一 request-id 重试必须还能接管发送。
+ * 只认仍持有该代次且未 crossed 的 claim；旧回执不能撤销接管后的新代次。
  */
 export function releaseNudgeClaim(
   ctx: StoreContext,
-  input: { requestKey: string },
+  input: { requestKey: string; claimId: string },
 ): void {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   withDirLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     if (state.nudgeOutcomes[input.requestKey]) return;
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
-    if (!pending || pending.state !== 'sent_unknown') return;
+    if (!pending || pending.state !== 'sent_unknown' || pending.claimId !== input.claimId || pending.crossedAt !== undefined) return;
     pending.state = 'not_attempted';
     commitStateUnlocked(boardDir, state, ctx.faults);
   });
@@ -1622,6 +1669,8 @@ export function failNudgeSend(
   input: {
     requestKey: string;
     errorCode: string;
+    /** 宿主领取时的代次；提供时不得结算接管后的另一代。 */
+    claimId?: string;
     now?: Date | number | string;
   },
 ): NudgeOutcomeRecord {
@@ -1636,6 +1685,9 @@ export function failNudgeSend(
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
     if (!pending) {
       throw new SecretaryV2Error('secretary_task_not_found', `pending nudge ${input.requestKey} not found`);
+    }
+    if (input.claimId !== undefined && pending.claimId !== input.claimId) {
+      throw new SecretaryV2Error('secretary_turn_stale', `nudge claim ${input.requestKey} changed before failure settlement`);
     }
 
     const outcome: NudgeOutcomeRecord = {
