@@ -288,7 +288,7 @@ import { isStuckPageType } from './stuck-page-catalog.js';
 import { isKimiCacheExpiryAutoCompactEnabled, supportsKimiCacheExpiryAutoCompact } from './kimi-cache-expiry.js';
 import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMeansUnsent, stuckKeyResultText } from './stuck-warning-card.js';
 
-import { sandboxNamespaceNotice } from './system-bwrap.js';
+import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
