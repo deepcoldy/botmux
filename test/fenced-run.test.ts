@@ -3,7 +3,7 @@
  * configs, which the repo's vitest / bun test fences never reach. Runs the real
  * script as a child process and checks what the probe it launches observes.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,6 +97,26 @@ describe.skipIf(!bun)('fenced-run', () => {
     for (const [key, value] of seen.markers as Array<[string, string | null]>) {
       expect(value, `${key} must be scrubbed`).toBeNull();
     }
+  });
+
+  it('allocates a private daemon IPC base port instead of falling back to the production 7950 segment', () => {
+    const probe = 'console.log(JSON.stringify({base:process.env.BOTMUX_DAEMON_IPC_BASE_PORT??null}))';
+    const env = { ...process.env };
+    delete env.BOTMUX_DAEMON_IPC_BASE_PORT;
+    const r = run(['--', bun!, '-e', probe], env);
+    expect(r.status, r.stderr).toBe(0);
+    const seen = JSON.parse(r.stdout.trim().split('\n').pop()!) as { base: string | null };
+    expect(seen.base).toBeTruthy();
+    expect(seen.base).not.toBe('7950');
+    const port = Number(seen.base);
+    expect(Number.isInteger(port) && port > 1024 && port < 65536).toBe(true);
+  });
+
+  it('respects an invoker-provided BOTMUX_DAEMON_IPC_BASE_PORT', () => {
+    const probe = 'console.log(process.env.BOTMUX_DAEMON_IPC_BASE_PORT ?? "none")';
+    const r = run(['--', bun!, '-e', probe], { ...process.env, BOTMUX_DAEMON_IPC_BASE_PORT: '28123' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe('28123');
   });
 
   it.skipIf(!realTmux)('fails the run when the probe addresses a host tmux socket', () => {
@@ -201,5 +221,34 @@ describe.skipIf(process.platform !== 'linux')('fencedRunEnv user bus', () => {
     const viaPrivateBus = childEnv({ ...outer, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/private-bus' }, true);
     expect(userSystemdBusEnv({ env: viaPrivateBus, isSocket }))
       .toEqual({ XDG_RUNTIME_DIR: outer.XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/private-bus' });
+  });
+});
+
+describe('fencedRunEnv IPC port isolation', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bmx-frb-port-'));
+  const fence = (name: string) => {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    return { root: dir, binDir: null, denyLog: join(dir, 'denied.log') };
+  };
+  const fences = { tmux: fence('tmux'), hc: fence('hc') };
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('assigns the allocated private base when the invoker did not set one', () => {
+    const env = fencedRunEnv({}, join(root, 'home'), fences, { keepUserBus: false, ipcBasePort: 39123 });
+    expect(env.BOTMUX_DAEMON_IPC_BASE_PORT).toBe('39123');
+  });
+
+  it('keeps an explicit invoker base instead of the allocated one', () => {
+    const env = fencedRunEnv(
+      { BOTMUX_DAEMON_IPC_BASE_PORT: '19999' },
+      join(root, 'home-explicit'),
+      fences,
+      { keepUserBus: false, ipcBasePort: 39123 },
+    );
+    expect(env.BOTMUX_DAEMON_IPC_BASE_PORT).toBe('19999');
   });
 });
