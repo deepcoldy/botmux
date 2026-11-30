@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -376,5 +376,35 @@ describe('Secretary v2 bindings, keyspace, tree invariants, and single-commit ar
     const catchUp = runMaintenanceSweep(ctx, { now: '2026-11-28T17:01:00+08:00' });
     expect(catchUp.autoCompletedRefs).toEqual([t1.ref]);
     expect(loadArchivedItems(ctx)[0].task.status).toBe('done');
+  });
+});
+
+describe('Secretary v2 review fixes: persistence failure semantics', () => {
+  function boundCtx() {
+    const dataDir = makeDataDir();
+    enableBinding(dataDir, { secretaryAppId: 'cli_sec', ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: 'oc_dm' });
+    const ctx = { dataDir, secretaryAppId: 'cli_sec', ownerUnionId: 'on_owner' };
+    loadSecretaryState(ctx, { initIfMissing: { dmChatId: 'oc_dm' } });
+    return ctx;
+  }
+
+  it('treats a JSON literal null bindings.json / state.json as corrupt instead of missing', () => {
+    const ctx = boundCtx();
+    const { task } = createTaskInStore(ctx, { nodeId: 'oc_dm', title: 'keep me', assignee: { appId: 'cli_exec', name: 'Exec' } });
+
+    const statePath = stateFilePath(boardDirFor(ctx.dataDir, 'cli_sec', 'on_owner'));
+    writeFileSync(statePath, 'null\n');
+    expect(() => ensureNodeInStore(ctx, { kind: 'group', chatId: 'oc_A', name: 'A' })).toThrowError(/corrupt/);
+    expect(() => loadSecretaryState(ctx, { initIfMissing: { dmChatId: 'oc_dm' } })).toThrowError(/corrupt/);
+    expect(readFileSync(statePath, 'utf8')).toBe('null\n');
+    expect(task.ref).toBeTruthy();
+
+    const bindingsPath = join(ctx.dataDir, 'secretary-v2', 'bindings.json');
+    expect(existsSync(bindingsPath)).toBe(true);
+    writeFileSync(bindingsPath, 'null\n');
+    expect(() => enableBinding(ctx.dataDir, {
+      secretaryAppId: 'cli_sec', ownerUnionId: 'on_intruder', ownerOpenId: 'ou_intruder', dmChatId: 'oc_dm_intruder',
+    })).toThrowError(/corrupt/);
+    expect(readFileSync(bindingsPath, 'utf8')).toBe('null\n');
   });
 });

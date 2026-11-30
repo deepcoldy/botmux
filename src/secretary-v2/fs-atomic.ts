@@ -151,26 +151,33 @@ export function writeJsonAtomic(
 
 /**
  * Fail-closed JSON reader: returns null ONLY on ENOENT; throws `secretary_state_corrupt` on any parse/IO error.
+ * 文件存在但内容是 JSON 字面量 `null` 也按损坏处理——`null` 返回值专属「文件不存在」，
+ * 否则调用方会把损坏的绑定/总账当成空文件重新初始化。
  */
 export function readJsonStrict<T>(filePath: string): T | null {
-  if (!existsSync(filePath)) return null;
   let raw: string;
   try {
     raw = readFileSync(filePath, 'utf8');
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return null;
     throw new SecretaryV2Error(
       'secretary_state_corrupt',
       `failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  let parsed: unknown;
   try {
-    return JSON.parse(raw) as T;
+    parsed = JSON.parse(raw);
   } catch (err) {
     throw new SecretaryV2Error(
       'secretary_state_corrupt',
       `corrupt JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  if (parsed === null) {
+    throw new SecretaryV2Error('secretary_state_corrupt', `corrupt JSON in ${filePath}: literal null`);
+  }
+  return parsed as T;
 }
 
 /** Synchronous exclusive directory lock using atomic mkdir (.lock dir). */
