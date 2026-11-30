@@ -7,6 +7,7 @@ import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
 import type { CliAdapter } from './types.js';
 
 export { atomcodeDataDir } from '../../services/atomcode-models.js';
@@ -76,6 +77,12 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env }) {
+      return atomcodeResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env });
+    },
+    listResumableSessions({ limit, exclude, env }) {
+      return discoverAtomcodeSessions({ limit, exclude, env });
+    },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
       // ACP wire IDs carry an `acp-` prefix; interactive `atomcode resume` expects the bare native ID.

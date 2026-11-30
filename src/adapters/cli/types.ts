@@ -1338,6 +1338,9 @@ export interface CliAdapter {
      *  (claude-family), before parsing — so a host with many live sessions still
      *  surfaces `limit` resumable ones instead of being starved by exclusion. */
     exclude?: ReadonlySet<string>;
+    /** Effective bot env (when the adapter's session store relocates with per-bot
+     *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
+    env?: NodeJS.ProcessEnv;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */

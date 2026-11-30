@@ -91,6 +91,7 @@ vi.mock('../src/core/daemon-ipc-auth.js', async (importOriginal) => {
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readRawGlobalSessionEnv: vi.fn(() => undefined),
   // The empty machine config has no raw secret names to redact. Keep title
   // admission's real isolation checks active instead of failing on a missing mock export.
   configuredProtectedMcpEnvKeys: vi.fn(() => []),
@@ -10056,6 +10057,78 @@ describe('handleCommand', () => {
         expect(forkWorker).not.toHaveBeenCalled();
         expect(ds.session.cliSessionId).toBeUndefined();
         expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('未找到');
+      });
+
+      it('/adopt <bare atomcode id> matches acp-<id> resumable session and rejects already-managed other-topic sessions', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        const botEnv = { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' };
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: botEnv },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          const list = fakeResumeStore([history('acp-768dcd96-0438-470a-a4f8-557d90bf450b', 1)]);
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 768dcd96-0438-470a-a4f8-557d90bf450b'), deps, LARK_APP_ID);
+
+          expect((list.mock.calls[0][0] as { env?: NodeJS.ProcessEnv }).env?.ATOMCODE_HOME).toBe(botEnv.ATOMCODE_HOME);
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-768dcd96-0438-470a-a4f8-557d90bf450b');
+
+          // Bare id already managed in another topic (with cliId, cliLaunchSnapshot, or legacy missing cliId)
+          // must hit managed_other_topic rather than pane_not_found.
+          for (const managedRow of [
+            makeSession({
+              sessionId: 'bm-other-1',
+              rootMessageId: 'om_other_root_1',
+              cliId: 'atomcode',
+              cliSessionId: 'acp-99999999-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+            makeSession({
+              sessionId: 'bm-other-2',
+              rootMessageId: 'om_other_root_2',
+              cliId: 'claude-code',
+              cliLaunchSnapshot: { cliId: 'atomcode', state: 'active' } as any,
+              cliSessionId: 'acp-88888888-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+            makeSession({
+              sessionId: 'bm-other-3',
+              rootMessageId: 'om_other_root_3',
+              cliId: undefined,
+              cliSessionId: 'acp-77777777-0438-470a-a4f8-557d90bf450b',
+              status: 'closed',
+            }),
+          ]) {
+            vi.mocked(forkWorker).mockClear();
+            vi.mocked(sessionStore.listSessions).mockReturnValueOnce([managedRow]);
+            const ds2 = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+            const deps2 = makeDeps(ds2);
+            const bareId = managedRow.cliSessionId!.slice(4);
+            await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${bareId}`), deps2, LARK_APP_ID);
+            expect(forkWorker).not.toHaveBeenCalled();
+            expect((deps2.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain(managedRow.sessionId);
+          }
+
+          // Topic with /cli cliLaunchSnapshot honors skipBotSet so /adopt scans the same env forkWorker uses.
+          const listSnap = fakeResumeStore([history('acp-66666666-0438-470a-a4f8-557d90bf450b', 1)]);
+          const dsSnap = makeDaemonSession({
+            session: makeSession({
+              cliId: 'atomcode',
+              cliLaunchSnapshot: { cliId: 'atomcode', state: 'pending' } as any,
+            }),
+          });
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt 66666666-0438-470a-a4f8-557d90bf450b'), makeDeps(dsSnap), LARK_APP_ID);
+          expect((listSnap.mock.calls[0][0] as { env?: NodeJS.ProcessEnv }).env?.ATOMCODE_HOME).not.toBe(botEnv.ATOMCODE_HOME);
+        } finally {
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
       });
     });
   });

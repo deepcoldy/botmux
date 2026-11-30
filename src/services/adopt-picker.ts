@@ -36,6 +36,9 @@ export const ADOPT_CALLBACK_COLLECT_BUDGET_MS = 2500;
 export interface CollectAdoptCandidatesOptions {
   /** Absolute epoch-ms deadline; bounds the live-name enrichment (see adopt-live-enrich). */
   deadlineMs?: number;
+  /** Effective bot env for adapters whose on-disk session store relocates with
+   *  per-bot env (for example `ATOMCODE_HOME`). */
+  botEnv?: NodeJS.ProcessEnv;
   /** Live-name enrichment, injectable for tests. */
   enrichLive?: (
     sessions: LiveAdoptableSession[],
@@ -65,6 +68,7 @@ export async function collectAdoptCandidates(
     activeSessions: Map<string, DaemonSession>,
     limit?: number,
     extraExclude?: ReadonlySet<string>,
+    botEnv?: NodeJS.ProcessEnv,
   ) => Promise<ResumableSession[]>,
   resumeLimit: number,
   /** Exact live-process identity asserted only by a structured cliRuntime.
@@ -113,7 +117,9 @@ export async function collectAdoptCandidates(
   const enriched = enrichLive(sessions, { deadlineMs: options.deadlineMs });
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
-    ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
+    ? options.botEnv
+      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
+      : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
   return { sessions: await enriched, resumable, resumeLimit };
 }

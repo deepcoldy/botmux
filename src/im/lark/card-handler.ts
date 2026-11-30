@@ -28,6 +28,7 @@ import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { getBot, getAllBots, getOwnerOpenId } from '../../bot-registry.js';
+import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
 import {
@@ -3384,13 +3385,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let candidates = getCachedAdoptCandidates(rootId, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
+      const adoptBotEnv = botCfg.cliId === 'atomcode'
+        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
+        : undefined;
       candidates = await collectAdoptCandidates(
         botCfg.cliId, botCfg.cliPathOverride, activeSessions,
         discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT,
         botCfg.cliRuntime?.executable,
         // Re-collecting inside the callback: keep live-name lookups within
         // Lark's 3 s budget.
-        { deadlineMs: callbackStartedAt + ADOPT_CALLBACK_COLLECT_BUDGET_MS },
+        {
+          deadlineMs: callbackStartedAt + ADOPT_CALLBACK_COLLECT_BUDGET_MS,
+          ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
+        },
       );
       cacheAdoptCandidates(rootId, candidates, Date.now());
     } else if (value.action === 'adopt_pick') {
@@ -3478,8 +3485,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const liveSessionIds = snapshot
         ? new Set(snapshot.sessions.flatMap(s => s.sessionId ? [s.sessionId] : []))
         : undefined;
+      const adoptBotEnv = botCfg.cliId === 'atomcode'
+        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
+        : undefined;
       const resumable = await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds,
+        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
       );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
