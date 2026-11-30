@@ -26661,14 +26661,14 @@ function setupWorkerHandlers(
             schedulePostTerminalStatusSettle(ds, { turnId: terminalTurnId, status: 'completed' });
           }
         }
-        // Only write a tombstone into replyExecutionTerminals when an exact
-        // numeric dispatchAttempt is named: writing a null-attempt tombstone
-        // acts as a legacy wildcard in turn_execution_started and would drop
-        // in-flight numeric retry starts for the same turnId.
+        // Terminal-like attempt-less supersession needs an EXACT tombstone for
+        // late starts, not the legacy null wildcard that also fences numeric
+        // retries by timestamp. Reconfirmable drops write neither kind.
         retireReplyExecutionStarts(ds, workerGeneration, {
           turnId: msg.turnId,
           dispatchAttempt: msg.dispatchAttempt,
-          recordTombstone: rememberTerminal && msg.dispatchAttempt !== undefined,
+          recordTombstone: rememberTerminal,
+          exactAttemptlessTombstone: msg.dispatchAttempt === undefined,
           predicate: (_key, _turnId, executionAttempt) =>
             executionAttempt === (msg.dispatchAttempt ?? null),
         });
@@ -26848,6 +26848,9 @@ function setupWorkerHandlers(
         const previousExecution = starts.get(key);
         /** Exact terminals survive even when their native start has not arrived yet. */
         const exactTerminal = ds.replyExecutionTerminals?.has(JSON.stringify([workerGeneration, msg.turnId, msg.dispatchAttempt ?? null]));
+        /** Terminal-like supersession of the exact attempt-less execution. */
+        const exactAttemptlessSupersession = msg.dispatchAttempt === undefined
+          && ds.replyExecutionAttemptlessSupersessions?.has(JSON.stringify([workerGeneration, msg.turnId]));
         /** A legacy terminal without an attempt also retires starts timestamped before its receipt. */
         const legacyTerminalAt = ds.replyExecutionTerminals?.get(JSON.stringify([workerGeneration, msg.turnId, null]));
         /** A new attempt beginning after a legacy terminal is a fresh execution. */
@@ -26860,7 +26863,7 @@ function setupWorkerHandlers(
         const retiredSameAttempt = previousExecution?.completed === true
           && previousExecution.workerGeneration === workerGeneration
           && (previousExecution.completedByTerminal === true || msg.startedAtMs <= previousExecution.startedAtMs);
-        if (exactTerminal || predatesLegacyTerminal || retiredSameAttempt) {
+        if (exactTerminal || exactAttemptlessSupersession || predatesLegacyTerminal || retiredSameAttempt) {
           break;
         }
         beginCliNotice(msg.turnId, msg.dispatchAttempt);
@@ -34831,6 +34834,23 @@ function recordReplyExecutionTerminal(
   }
 }
 
+function recordReplyExecutionAttemptlessSupersession(
+  ds: DaemonSession,
+  workerGeneration: number,
+  turnId: string,
+  terminalAt: number,
+): void {
+  const terminals = ds.replyExecutionAttemptlessSupersessions ??= new Map<string, number>();
+  const key = JSON.stringify([workerGeneration, turnId]);
+  terminals.delete(key);
+  terminals.set(key, terminalAt);
+  while (terminals.size > 512) {
+    const oldest = terminals.keys().next().value;
+    if (oldest === undefined) break;
+    terminals.delete(oldest);
+  }
+}
+
 /** Mark matching execution clocks completed on `workerGeneration` while keeping
  *  their original start timestamps for reply-timing rendering. When
  *  `recordTombstone` is true (authoritative terminal/supersede/final), also
@@ -34842,6 +34862,9 @@ function retireReplyExecutionStarts(
     turnId?: string;
     dispatchAttempt?: number;
     recordTombstone?: boolean;
+    /** Use a separate exact tombstone for an attempt-less supersession instead
+     *  of the legacy null terminal wildcard. Numeric attempts never consult it. */
+    exactAttemptlessTombstone?: boolean;
     predicate?: (
       executionKey: string,
       executionTurnId: string,
@@ -34851,8 +34874,15 @@ function retireReplyExecutionStarts(
   } = {},
 ): boolean {
   const terminalAt = Date.now();
+  const recordTerminal = (executionTurnId: string, executionAttempt: number | null): void => {
+    if (executionAttempt === null && opts.exactAttemptlessTombstone) {
+      recordReplyExecutionAttemptlessSupersession(ds, workerGeneration, executionTurnId, terminalAt);
+      return;
+    }
+    recordReplyExecutionTerminal(ds, workerGeneration, executionTurnId, executionAttempt, terminalAt);
+  };
   if (opts.recordTombstone && opts.turnId) {
-    recordReplyExecutionTerminal(ds, workerGeneration, opts.turnId, opts.dispatchAttempt ?? null, terminalAt);
+    recordTerminal(opts.turnId, opts.dispatchAttempt ?? null);
   }
   let changed = false;
   for (const [executionKey, execution] of ds.replyExecutionStarts ?? []) {
@@ -34870,7 +34900,7 @@ function retireReplyExecutionStarts(
     }
     if (opts.recordTombstone) {
       execution.completedByTerminal = true;
-      recordReplyExecutionTerminal(ds, workerGeneration, executionTurnId, executionAttempt, terminalAt);
+      recordTerminal(executionTurnId, executionAttempt);
     }
   }
   return changed;

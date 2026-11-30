@@ -1242,6 +1242,48 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     }]);
   });
 
+  it('blocks late starts for terminal-like attempt-less supersession without fencing numeric retries', async () => {
+    for (const withPriorStart of [false, true]) {
+      const turnId = withPriorStart ? 'om_late_after_start' : 'om_late_without_start';
+      const ds = setupDs({ currentTurnId: turnId });
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+      if (withPriorStart) {
+        (ds.worker as any).emit('message', {
+          type: 'turn_execution_started', turnId, startedAtMs: Date.now() - 100,
+        });
+      }
+      (ds.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId, reason: 'bridge_head_of_line_dropped',
+      });
+      (ds.worker as any).emit('message', {
+        type: 'turn_execution_started', turnId, startedAtMs: Date.now(),
+      });
+      await flushMicrotasks();
+      const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, null]));
+      expect(execution === undefined || execution.completedByTerminal === true, `withPriorStart=${withPriorStart}`).toBe(true);
+
+      // The exact attempt-less tombstone is not the legacy null wildcard: an
+      // in-flight numeric retry of the same logical turn must still be recorded.
+      (ds.worker as any).emit('message', {
+        type: 'turn_execution_started', turnId, dispatchAttempt: 1, startedAtMs: Date.now(),
+      });
+      expect(ds.replyExecutionStarts?.has(JSON.stringify([turnId, 1]))).toBe(true);
+      killWorker(ds);
+    }
+
+    const ds = setupDs({ currentTurnId: 'om_reconfirmable_start' });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_reconfirmable_start' });
+    (ds.worker as any).emit('message', {
+      type: 'turn_input_superseded', turnId: 'om_reconfirmable_start', reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+    (ds.worker as any).emit('message', {
+      type: 'turn_execution_started', turnId: 'om_reconfirmable_start', startedAtMs: Date.now(),
+    });
+    await flushMicrotasks();
+    expect(ds.replyExecutionStarts?.has(JSON.stringify(['om_reconfirmable_start', null]))).toBe(true);
+    killWorker(ds);
+  });
+
   it('settles cli_fenced only after teardown acknowledgement succeeds, while retaining failure and settling queued_removed', async () => {
     const ds = setupDs({
       streamCardId: CARD,
