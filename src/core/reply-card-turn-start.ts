@@ -13,3 +13,14 @@ export function noteReplyCardTurnStarted(ds: DaemonSession, turnId: string): voi
   noteNextStepTurnStarted(ds, turnId, nextStepIo);
   noteRecapTurnStarted(ds, turnId);
 }
+
+/** Delayed worker admission can arrive after another turn claimed this session. */
+export function recoveryReplyCardHandoff(ds: DaemonSession, turnId: string): () => void {
+  const previousTurnId = ds.currentTurnId;
+  return () => {
+    if (ds.session.status === 'active' && ds.activeInteractiveTurn?.turnId === turnId
+        && (ds.currentTurnId === previousTurnId || ds.currentTurnId === turnId)) {
+      noteReplyCardTurnStarted(ds, turnId);
+    }
+  };
+}

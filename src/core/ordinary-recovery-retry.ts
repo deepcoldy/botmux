@@ -20,6 +20,7 @@
  *    turn may have half-run (buildRecoveryRetryContent).
  */
 import { randomUUID } from 'node:crypto';
+import { recoveryReplyCardHandoff } from './reply-card-turn-start.js';
 import type { TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -144,6 +145,7 @@ export async function retryOrdinaryRecoveryNotice(
       hookEnvelope: record.retry.hookEnvelope,
       willUseLiveWorker,
     });
+    const handoff = recoveryReplyCardHandoff(ds, turnId);
     let rejected = false;
     // sendWorkerInput reports IPC failure as `false`; forkWorker only throws
     // before spawning (e.g. a deleted working directory). Either way nothing
@@ -157,9 +159,13 @@ export async function retryOrdinaryRecoveryNotice(
         resume: ds.hasHistory, turnId, trustedCaller: recoveredCaller, atMostOnce: true,
       }, {
         deferDuringDeviceIsolation: false,
-        onAdmission: admission => { rejected = admission === 'rejected'; },
+        onAdmission: admission => {
+          rejected = admission === 'rejected';
+          if (admission === 'accepted') handoff();
+        },
       });
     if (!accepted || rejected) throw new Error('worker refused the re-delivery');
+    if (willUseLiveWorker) handoff();
     rememberLastCliInput(ds, userPrompt, replayed, turnId);
     const settled = updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
       if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
