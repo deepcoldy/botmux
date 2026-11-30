@@ -7713,11 +7713,16 @@ function postTerminalSettleAlreadyApplied(ds: DaemonSession, turnId: string | un
     && (receipt.pending || receipt.delivered);
 }
 
+/** Exact inputs retired by the live worker without a turn_terminal. The map is
+ *  generation-scoped and never persisted; a real reconfirmation removes its key. */
+const supersededLiveTurnKeys = new WeakMap<DaemonSession, Map<string, number>>();
+
 /** A turn opened after the last terminal. `currentTurnId` is the newest turn
  *  the daemon admitted (beginNewTurn / re-fork), so a mismatch with the last
  *  terminal means the session is producing again. */
 function sessionHasLiveTurn(ds: DaemonSession): boolean {
-  return !!ds.currentTurnId && ds.currentTurnId !== ds.lastTurnTerminalTurnId;
+  if (!ds.currentTurnId || ds.currentTurnId === ds.lastTurnTerminalTurnId) return false;
+  return !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds));
 }
 
 /**
@@ -8022,7 +8027,8 @@ function settleStaleBusyCardStatus(
     if ((ds.backgroundTaskCount ?? 0) > 0) return false;
     if (ds.streamCardPending || ds.streamCardPendingTurnId) return false;
     if (!isRealStreamingCardId(ds.streamCardId)) return false;
-    if (turnId && ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+    if (turnId && ds.currentTurnId && ds.currentTurnId !== turnId
+      && !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))) return false;
     if (streamingCardDisabled(ds, turnId)) return false;
 
     // Display correction must not manufacture an execution idle edge: the
@@ -8107,7 +8113,8 @@ export function schedulePostTerminalStatusSettle(
   msg: Pick<Extract<WorkerToDaemon, { type: 'turn_terminal' }>, 'turnId' | 'status'>,
 ): void {
   try {
-    if (ds.currentTurnId && ds.currentTurnId !== msg.turnId) return;
+    if (ds.currentTurnId && ds.currentTurnId !== msg.turnId
+      && !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))) return;
     if (msg.status !== 'completed') {
       cancelPostTerminalStatusSettle(ds);
       postTerminalCardSettles.delete(ds);
@@ -13972,6 +13979,34 @@ function acceptedInputTurnKey(turnId: string, dispatchAttempt: number | undefine
   return `${turnId}\0${dispatchAttempt ?? ''}`;
 }
 
+function currentTurnDispatchAttempt(ds: DaemonSession): number | undefined {
+  return ds.currentTurnId && ds.turnDispatchAttemptHighWater?.turnId === ds.currentTurnId
+    ? ds.turnDispatchAttemptHighWater.dispatchAttempt
+    : undefined;
+}
+
+function isSupersededLiveTurn(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
+  return supersededLiveTurnKeys.get(ds)?.get(acceptedInputTurnKey(turnId, dispatchAttempt)) === ds.workerGeneration;
+}
+
+function noteSupersededLiveTurn(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  workerGeneration: number,
+): void {
+  const keys = supersededLiveTurnKeys.get(ds) ?? new Map<string, number>();
+  supersededLiveTurnKeys.set(ds, keys);
+  const key = acceptedInputTurnKey(turnId, dispatchAttempt);
+  keys.delete(key);
+  keys.set(key, workerGeneration);
+  while (keys.size > ACCEPTED_INPUT_SETTLED_LIMIT) {
+    const oldest = keys.keys().next().value;
+    if (oldest === undefined) break;
+    keys.delete(oldest);
+  }
+}
+
 function noteSettledInputTurn(ds: DaemonSession, key: string): void {
   const settled = ds.settledInputTurns ?? (ds.settledInputTurns = new Map());
   // Refresh insertion order so the cap evicts the oldest settled dedupe fact.
@@ -14001,6 +14036,9 @@ function noteAcceptedInputTurn(
   // retry, not new work. Only an EXACT settled key proves that: an older
   // attempt's terminal says nothing about this identity.
   if (ds.settledInputTurns?.has(key)) return;
+  // Only a genuinely re-accepted input revokes its supersession. A duplicate
+  // ACK for a terminal-like drop returned above and cannot reopen live work.
+  supersededLiveTurnKeys.get(ds)?.delete(key);
 
   if (dispatchAttempt !== undefined) {
     // A receipt observed earlier without an attempt belongs to this same
@@ -14092,6 +14130,7 @@ function settleAcceptedInputTurn(
 
 /** The worker generation is ending; its accepted queue dies with it. */
 function clearAcceptedInputTurns(ds: DaemonSession): void {
+  supersededLiveTurnKeys.delete(ds);
   ds.acceptedInputTurns = undefined;
   ds.settledInputTurns = undefined;
   ds.acceptedInputOverflow = undefined;
@@ -26607,6 +26646,19 @@ function setupWorkerHandlers(
         // touching other live turns, cards, durable state, or user notices.
         const rememberTerminal = msg.rememberTerminal !== false;
         settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, rememberTerminal);
+        const supersededCurrent = ds.currentTurnId === msg.turnId
+          && currentTurnDispatchAttempt(ds) === msg.dispatchAttempt;
+        noteSupersededLiveTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        if (supersededCurrent) {
+          // A normal busy frame may have opened a live-work epoch after the
+          // previous terminal. It ends with this drop; an explicit Web Terminal
+          // direct-submit is independent real work and must stay protected.
+          if (!postTerminalDirectSubmitSessions.has(ds)) closePostTerminalLiveWorkEpisode(ds);
+          const terminalTurnId = ds.lastTurnTerminalTurnId;
+          if (ds.lastTurnTerminalStatus === 'completed' && terminalTurnId && terminalTurnId !== msg.turnId) {
+            schedulePostTerminalStatusSettle(ds, { turnId: terminalTurnId, status: 'completed' });
+          }
+        }
         // Only write a tombstone into replyExecutionTerminals when an exact
         // numeric dispatchAttempt is named: writing a null-attempt tombstone
         // acts as a legacy wildcard in turn_execution_started and would drop

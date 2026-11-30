@@ -834,6 +834,72 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     killWorker(ds);
   });
 
+  it('retires a superseded current turn for the post-terminal settle timer', async () => {
+    const ds = setupDs({
+      streamCardId: CARD,
+      currentTurnId: 'om_previous_completed',
+      lastScreenStatus: 'working',
+    });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_previous_completed' });
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: 'om_previous_completed', status: 'completed',
+    });
+    await flushMicrotasks();
+
+    ds.currentTurnId = 'om_current_superseded';
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_current_superseded' });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'current working', status: 'working', turnId: 'om_current_superseded',
+    });
+    await flushMicrotasks();
+    expect(ds.postTerminalLiveWorkAt).toBeDefined();
+
+    (ds.worker as any).emit('message', {
+      type: 'turn_input_superseded', turnId: 'om_current_superseded', reason: 'bridge_rate_limited',
+    });
+    await flushMicrotasks();
+    expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+    expect(ds.postTerminalLiveWorkAt).toBeUndefined();
+
+    vi.mocked(updateMessage).mockClear();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(vi.mocked(updateMessage)).toHaveBeenCalledTimes(1);
+    expect(patchedStatuses()).toEqual(['idle']);
+    killWorker(ds);
+  });
+
+  it('retires an expired current turn for the stale-card sweep before any later terminal', async () => {
+    const ds = setupDs({
+      streamCardId: CARD,
+      currentTurnId: 'om_current_expired',
+      lastScreenStatus: 'working',
+      lastTurnTerminalTurnId: 'om_previous_completed',
+      lastTurnTerminalStatus: 'completed',
+      lastTurnTerminalAt: Date.now(),
+    });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_current_expired' });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'current working', status: 'working', turnId: 'om_current_expired',
+    });
+    await flushMicrotasks();
+    expect(ds.postTerminalLiveWorkAt).toBeDefined();
+
+    (ds.worker as any).emit('message', {
+      type: 'turn_input_superseded', turnId: 'om_current_expired', reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+    await flushMicrotasks();
+    expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+    expect(ds.postTerminalLiveWorkAt).toBeUndefined();
+
+    ds.lastTurnTerminalAt = Date.now() - 120_000;
+    vi.mocked(updateMessage).mockClear();
+    expect(sweepStaleLiveCardStatuses(APP)).toBe(1);
+    await flushMicrotasks();
+    expect(patchedStatuses()).toEqual(['idle']);
+    killWorker(ds);
+  });
+
   it('settles exact (turnId, dispatchAttempt) without touching newer retries, ignores stale worker generations, and tombstones duplicates', async () => {
     const ds = setupDs({
       streamCardId: CARD,
