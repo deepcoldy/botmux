@@ -84,7 +84,7 @@ import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } f
 import type { CliLaunchMode } from './cli-launch-mode.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { clearSessionPreviewTarget } from './session-preview-registry.js';
-import { composeRowFromActive, composeRowFromPersistedActive } from './dashboard-rows.js';
+import { composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import {
   composeSpawnCodexAppContext,
   composeSpawnUserContent,
@@ -3140,6 +3140,7 @@ export async function restoreActiveSessions(
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined } = {},
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
+  for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
   try {
     reconcileClosedSessionTurns(config.session.dataDir,
       new Set(sessions.filter(session => session.status === 'closed').map(session => session.sessionId)));
@@ -4130,6 +4131,17 @@ export async function restoreActiveSessions(
         + `durable row retained and daemon startup continuing: `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
+      if (!runtimeWinnerFor(session.sessionId)) {
+        try {
+          const current = sessionStore.getSessionFresh(session.sessionId);
+          if (current?.status === 'active') {
+            setDashboardRestoreFailure(current.sessionId, true);
+            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current) } });
+          }
+        } catch (readError) {
+          logger.warn(`Could not display restore failure for ${session.sessionId.substring(0, 8)}: ${String(readError)}`);
+        }
+      }
       continue;
     }
   }

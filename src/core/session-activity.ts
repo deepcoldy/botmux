@@ -5,7 +5,7 @@
 // restart, so user-visible activity time must also be persisted on Session.
 import * as sessionStore from '../services/session-store.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from './dashboard-rows.js';
+import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import { buildSessionMessagePreview } from './session-message-preview.js';
 import { holdLastTurnThrough, isMaintenanceTurnId, turnStartedAt } from './turn-outcome.js';
 import type { DaemonSession } from './types.js';
@@ -241,6 +241,7 @@ export function clearAgentAttention(ds: DaemonSession): boolean {
 }
 
 export function announceSessionRow(ds: DaemonSession): void {
+  setDashboardRestoreFailure(ds.session.sessionId, false);
   dashboardEventBus.publish({
     type: 'session.spawned',
     body: { session: composeRowFromActive(ds) },

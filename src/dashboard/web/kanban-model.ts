@@ -22,6 +22,7 @@ export { KANBAN_COLUMN_IDS, normalizeKanbanColumn, type SessionKanbanColumn };
 interface KanbanRowLike extends SessionTaskFacts {
   status?: string;
   queued?: unknown;
+  restoreFailed?: boolean;
   backgroundTaskCount?: unknown;
   kanbanColumn?: unknown;
   kanbanColumnAt?: unknown;
@@ -91,7 +92,7 @@ function hasPendingWork(s: KanbanRowLike, now: number = Date.now()): boolean {
     ? (openTodos as Record<string, unknown>).remaining : undefined;
   // A delivered turn still owns status/column derivation, but it must not hide
   // unfinished TODO evidence from the independent off-board decision.
-  return !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
+  return s.restoreFailed === true || !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
     || (typeof remaining === 'number' && remaining > 0) || awaitingTurnOutcome
     || task.kind === 'unfinished' || task.kind === 'needs_you';
 }

@@ -64,6 +64,7 @@ export function sessionExecutionActivityText(raw: unknown, now: number = Date.no
 
 /** 表格状态列：任务状态短语，休眠会话补一个「休眠」。 */
 export function sessionTaskStatusText(row: Record<string, any>): string {
+  if (row.restoreFailed && row.status !== 'closed') return t('sessions.restoreFailed');
   const status = deriveSessionTaskStatus(row);
   const label = taskStatusLabel(status) + (status.kind === 'working' ? ` · ${sessionExecutionActivityText(row.executionActivity)}` : '');
   return row.status === 'dormant' ? `${label} · ${t('sessions.status.dormant')}` : label;

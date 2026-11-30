@@ -16,6 +16,7 @@ interface LayoutBox {
 }
 
 interface Layout {
+  restoreFailedIds: Array<string | null>;
   children: LayoutBox[];
   pageBottom: number;
   pageClientHeight: number;
@@ -109,6 +110,7 @@ describe('sessions page full-height layout in Chromium', () => {
         const hit = button ? document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) : null;
         const pageBox = root.getBoundingClientRect();
         return {
+          restoreFailedIds: [...stage.querySelectorAll('[data-id]')].filter(el => /本次启动未能恢复此会话|could not be restored on startup/.test(el.textContent ?? '')).map(el => el.getAttribute('data-id')),
           children: inFlow.map(el => {
             const box = el.getBoundingClientRect();
             return { name: el.id || el.className.split(' ')[0], top: box.top, bottom: box.bottom, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };
@@ -164,6 +166,16 @@ describe('sessions page full-height layout in Chromium', () => {
         expect(heightOf(short, name), name).toBeCloseTo(heightOf(full, name), 0);
       }
       expect(Math.abs(short.pageBottom - short.children[short.children.length - 1].bottom)).toBeLessThanOrEqual(1);
+    });
+
+    it(`${view} shows startup failures on otherwise dormant rows and clears the indication on closed rows`, async () => {
+      const fixture = [
+        { ...rows[0], status: 'dormant', restoreFailed: true },
+        { ...rows[1], status: 'dormant' },
+        ...rows.slice(-52, -1),
+        { ...rows[rows.length - 1], restoreFailed: true },
+      ];
+      expect((await measure(view, 'none', fixture)).restoreFailedIds).toEqual([fixture[0].sessionId]);
     });
   }
 });
