@@ -36,6 +36,11 @@ import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
+import {
+  REMOTE_RUNNER_STARTUP_STAGES,
+  type RemoteRunnerTurnTodos,
+} from '../../adapters/backend/remote-runner-protocol.js';
+import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
 
 /** select_static 里代表「清回默认 / 未设置」的哨兵值（model / lang 下拉用）。 */
 export const CONFIG_UNSET = '__unset__';
@@ -640,22 +645,26 @@ export function buildSessionClosedCard(
   runtimeDisplayName?: string,
   resumeStartsFresh?: boolean,
   worktreeCleanup?: ClosedCardWorktreeCleanup,
+  remoteReopen?: RemoteReopenPlace & { retentionSeconds?: number },
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const actionBase = { root_id: rootId, session_id: sessionId, cli_id: cliId ?? 'claude-code' };
-  const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
-  const cmdBlock = cliResumeCommand
-    ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
-    : resumeStartsFresh
-      // The CLI can only resume a precise session id and none was persisted:
-      // resuming reactivates the topic's message route, but the next spawn
-      // starts a FRESH session — say so instead of implying history is back.
-      ? t('card.body.resume_starts_fresh', { cliName: escapeMd(cliName) }, locale)
-      : `${t('card.body.click_resume_only', undefined, locale)}\n${t('card.body.cli_no_cli_resume', { cliName: escapeMd(cliName) }, locale)}`;
-  const body =
-    `**${escapeMd(title || cliName)}**\n` +
-    `${t('card.body.cli_terminated', { cliName: escapeMd(cliName) }, locale)}${cmdBlock}` +
-    dirLine;
+  const body = remoteReopen
+    ? `**${escapeMd(title || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
+    : (() => {
+        const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
+        const cmdBlock = cliResumeCommand
+          ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
+          : resumeStartsFresh
+            // The CLI can only resume a precise session id and none was persisted:
+            // resuming reactivates the topic's message route, but the next spawn
+            // starts a FRESH session — say so instead of implying history is back.
+            ? t('card.body.resume_starts_fresh', { cliName: escapeMd(cliName) }, locale)
+            : `${t('card.body.click_resume_only', undefined, locale)}\n${t('card.body.cli_no_cli_resume', { cliName: escapeMd(cliName) }, locale)}`;
+        return `**${escapeMd(title || cliName)}**\n`
+          + `${t('card.body.cli_terminated', { cliName: escapeMd(cliName) }, locale)}${cmdBlock}`
+          + dirLine;
+      })();
   const resumeButton = callbackButton(
     t('card.btn.resume_session', undefined, locale),
     'primary',
@@ -1009,9 +1018,75 @@ export interface RecoveryWaitCardLabel {
   due?: boolean;
 }
 
-/** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link RecoveryWaitCardLabel}，
- *  或 {@link BackgroundWaitCardLabel}。 */
-export type StreamCardLabel = IdleCardLabel | BackgroundWaitCardLabel | ActivityCardLabel | RecoveryWaitCardLabel;
+/** Remote Runner startup stage while a turn is preparing before busy ack. */
+export interface StartupStageCardLabel {
+  startupStage: string;
+  elapsedMs?: number;
+  previous?: { stage: string; ms: number };
+  todos?: RemoteRunnerTurnTodos;
+}
+
+/** Remote Runner elapsed timer and turn hints once accepted (busy). */
+export interface WorkingElapsedCardLabel {
+  workingElapsedMs: number;
+  notice?: 'model_slow' | 'model_retrying';
+  followUpQueued?: true;
+  remoteActivity?: { kind: string; agoMs: number };
+  todos?: RemoteRunnerTurnTodos;
+}
+
+/** Idle card label with an optional Remote Runner plan/TODO snapshot. */
+export interface IdleTodosCardLabel {
+  idleLabel?: IdleCardLabel;
+  todos: RemoteRunnerTurnTodos;
+}
+
+/** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link IdleTodosCardLabel}、
+ *  {@link RecoveryWaitCardLabel}、{@link BackgroundWaitCardLabel}、
+ *  {@link ActivityCardLabel}、{@link StartupStageCardLabel} 或 {@link WorkingElapsedCardLabel}。 */
+export type StreamCardLabel =
+  | IdleCardLabel
+  | IdleTodosCardLabel
+  | BackgroundWaitCardLabel
+  | ActivityCardLabel
+  | RecoveryWaitCardLabel
+  | StartupStageCardLabel
+  | WorkingElapsedCardLabel;
+
+const KNOWN_STARTUP_STAGES: ReadonlySet<string> = new Set(REMOTE_RUNNER_STARTUP_STAGES);
+
+function formatRemoteElapsed(ms: number | undefined, locale?: Locale): string | undefined {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 5_000) return undefined;
+  const totalSec = Math.floor(ms / 1_000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (locale === 'en') {
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  }
+  return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`;
+}
+
+function remoteTurnTodos(label: boolean | StreamCardLabel | undefined): RemoteRunnerTurnTodos | undefined {
+  if (!label || typeof label !== 'object' || !('todos' in label)) return undefined;
+  return label.todos;
+}
+
+function renderRemoteTurnTodosMarkdown(
+  todos: RemoteRunnerTurnTodos,
+  status: StreamStatus,
+  locale?: Locale,
+): string {
+  if (status === 'idle' && todos.remaining === 0) {
+    return `<font color='grey'>${t('card.turn_todos.all_done', { done: todos.done, total: todos.total }, locale)}</font>`;
+  }
+  const header = `**${t('card.turn_todos.title', { done: todos.done, total: todos.total }, locale)}**`;
+  const lines = todos.items.map(item => {
+    const icon = item.status === 'completed' ? '✅' : item.status === 'in_progress' ? '🔄' : '⏳';
+    const safe = escapeMd(item.text).replace(/<at\b[^>]*>/gi, '@').replace(/<\/?[^>]+>/g, '');
+    return `${icon} ${safe}`;
+  });
+  return [header, ...lines].join('\n');
+}
 
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
@@ -1023,6 +1098,7 @@ function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabe
 function normalizeIdleLabel(v: boolean | StreamCardLabel | undefined): IdleCardLabel | undefined {
   if (v === true) return 'silent';
   if (v === 'silent' || v === 'completed' || v === 'failed') return v;
+  if (v && typeof v === 'object' && 'idleLabel' in v) return v.idleLabel;
   return undefined;
 }
 
@@ -1053,6 +1129,21 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
   if (status === 'working' && idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel) {
     if (idleLabel.activity === 'model_queue') return t('card.status.model_queue', undefined, locale);
     if (idleLabel.activity === 'tool') return t('card.status.tool_running', undefined, locale);
+  }
+  if ((status === 'starting' || status === 'working')
+      && idleLabel && typeof idleLabel === 'object' && 'startupStage' in idleLabel) {
+    const stageText = KNOWN_STARTUP_STAGES.has(idleLabel.startupStage)
+      ? t(`card.startup_stage.${idleLabel.startupStage}` as any, undefined, locale)
+      : t('card.status.starting', undefined, locale);
+    const elapsed = formatRemoteElapsed(idleLabel.elapsedMs, locale);
+    return elapsed ? `${stageText} · ${elapsed}` : stageText;
+  }
+  if (status === 'working' && idleLabel && typeof idleLabel === 'object' && 'workingElapsedMs' in idleLabel) {
+    const base = idleLabel.notice
+      ? t(`card.turn_notice.${idleLabel.notice}`, undefined, locale)
+      : t('card.status.working', undefined, locale);
+    const elapsed = formatRemoteElapsed(idleLabel.workingElapsedMs, locale);
+    return elapsed ? `${base} · ${elapsed}` : base;
   }
   switch (status) {
     case 'starting': return t('card.status.starting', undefined, locale);
@@ -1099,6 +1190,14 @@ function pushStreamBody(
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
       content: `<font color='grey'>${elapsed}${progress}</font>` });
+  }
+  const todos = remoteTurnTodos(activity);
+  if (todos) {
+    elements.push({
+      tag: 'markdown',
+      element_id: 'botmux_remote_turn_todos',
+      content: renderRemoteTurnTodosMarkdown(todos, status, locale),
+    });
   }
   if (status === 'limited' && usageLimit) {
     elements.push({

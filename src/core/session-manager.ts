@@ -4501,14 +4501,18 @@ export type DurableActiveSessionTakeoverResult =
       activeSessionId?: string;
     };
 
-function activeCanonicalTakeoverUnsupportedReason(session: Session): string | undefined {
+function activeCanonicalTakeoverUnsupportedReason(
+  session: Session,
+  options?: { remoteResumeMode?: 'reattach' | 'close-control' | 'orphan-reconcile' },
+): string | undefined {
   if (session.status !== 'active') return 'canonical Session is not active';
   if (!session.larkAppId) return 'canonical Session has no Lark application identity';
   if (session.backendType !== 'remote-runner' && session.cliId !== 'remote-runner') {
     return 'canonical Session does not use the Remote Runner backend';
   }
   const remote = normalizeRemoteRunnerBackendState(session.remoteBackendState);
-  if (!remote?.remoteSessionId) {
+  const allowUnrecordedReattach = options?.remoteResumeMode === 'reattach' && session.remoteBackendState == null;
+  if (!remote?.remoteSessionId && !allowUnrecordedReattach) {
     return 'canonical Session has no resumable Remote Runner state';
   }
   let requiredCapabilities: readonly string[] | undefined;
@@ -4517,8 +4521,13 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
   } catch {
     return 'canonical Session application is not configured on this replica';
   }
-  if (!requiredCapabilities?.includes('turn_recovery')) {
+  if (options?.remoteResumeMode !== 'orphan-reconcile'
+      && !requiredCapabilities?.includes('turn_recovery')) {
     return 'Remote Runner turn_recovery is not required on this replica';
+  }
+  if (options?.remoteResumeMode === 'orphan-reconcile'
+      && !requiredCapabilities?.includes('orphan_reconciliation')) {
+    return 'Remote Runner orphan_reconciliation is not required on this replica';
   }
   if (session.title?.startsWith('Adopt:') || session.adoptedFrom) {
     return 'adopted Sessions do not support active takeover';
@@ -4543,8 +4552,9 @@ function activeCanonicalTakeoverUnsupportedReason(session: Session): string | un
 export async function takeOverDurableActiveRemoteSession(
   canonical: Session,
   activeSessions: Map<string, DaemonSession>,
+  options?: { remoteResumeMode?: 'reattach' | 'close-control' | 'orphan-reconcile' },
 ): Promise<DurableActiveSessionTakeoverResult> {
-  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical);
+  const unsupported = activeCanonicalTakeoverUnsupportedReason(canonical, options);
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
@@ -4674,7 +4684,9 @@ export async function takeOverDurableActiveRemoteSession(
     let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'reattach' }, {
+      const resumeMode = options?.remoteResumeMode ?? 'reattach';
+      started = forkWorker(ds, '', { resume: true }, {
+        remoteResumeMode: resumeMode,
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
       });

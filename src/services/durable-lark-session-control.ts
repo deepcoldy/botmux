@@ -7,10 +7,15 @@ import {
 
 export const DURABLE_LARK_SESSION_CONTROL_VERSION = 1 as const;
 
-export type DurableLarkSessionControlAction = 'close' | 'resume' | 'toggle_display';
+export type DurableLarkSessionControlAction =
+  | 'close'
+  | 'resume'
+  | 'toggle_display'
+  | 'handoff'
+  | 'terminalize_orphan';
 export type DurableLifecycleSessionControlAction = Extract<
   DurableLarkSessionControlAction,
-  'close' | 'resume'
+  'close' | 'resume' | 'handoff' | 'terminalize_orphan'
 >;
 export type DurableSessionControlSource = 'lark-card' | 'lark-command' | 'trusted-host';
 
@@ -44,6 +49,7 @@ export interface DurableLarkSessionControlClaim {
   rootId: string;
   operatorOpenId: string;
   cardMessageId: string;
+  retiringOwnerId?: string;
   attempts: number;
   data: DurableJson;
 }
@@ -59,6 +65,7 @@ interface DurableDirectSessionControlEnvelope {
   rootId: string;
   operatorOpenId: string;
   cardMessageId: string;
+  retiringOwnerId?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -143,6 +150,14 @@ export function durableLarkSessionControlPartition(larkAppId: string, sessionId:
   return `${durableLarkSessionControlPartitionPrefix(larkAppId)}${bounded(sessionId, 'sessionId', 256)}`;
 }
 
+/** Background orphan proofs can back off for a long time. Keep their FIFO
+ * partition separate from explicit card/command lifecycle controls so an
+ * inconclusive proof never head-of-line blocks a later user-authorized close.
+ * The canonical Session lease still serializes both partitions' mutations. */
+export function durableRemoteOrphanControlPartition(larkAppId: string, sessionId: string): string {
+  return `${durableLarkSessionControlPartitionPrefix(larkAppId)}orphan:${bounded(sessionId, 'sessionId', 256)}`;
+}
+
 /** Application-scoped fallback discovery prefix for controls whose prior
  * runtime owner disappeared during a rolling replacement. */
 export function durableLarkSessionControlPartitionPrefix(larkAppId: string): string {
@@ -203,6 +218,7 @@ export function durableDirectSessionControlEvent(input: {
   rootId: string;
   operatorOpenId?: string;
   cardMessageId?: string;
+  retiringOwnerId?: string;
   now?: number;
 }): DurableInboxEvent {
   const now = input.now ?? Date.now();
@@ -228,6 +244,13 @@ export function durableDirectSessionControlEvent(input: {
   const cardMessageId = input.cardMessageId
     ? bounded(input.cardMessageId, 'cardMessageId', 256)
     : 'none';
+  const retiringOwnerId = input.action === 'handoff'
+    ? bounded(input.retiringOwnerId, 'retiringOwnerId', 256)
+    : undefined;
+  if ((input.action === 'handoff' || input.action === 'terminalize_orphan')
+      && input.source !== 'trusted-host') {
+    throw new Error(`durable ${input.action} requires a trusted host source`);
+  }
   const payload: DurableDirectSessionControlEnvelope = {
     version: DURABLE_LARK_SESSION_CONTROL_VERSION,
     type: 'botmux.session.control',
@@ -239,11 +262,14 @@ export function durableDirectSessionControlEvent(input: {
     rootId,
     operatorOpenId,
     cardMessageId,
+    ...(retiringOwnerId ? { retiringOwnerId } : {}),
   };
   const event: DurableInboxEvent = {
     eventId: operationId,
     lane: DURABLE_INBOX_LANE_SESSION_CONTROL,
-    partitionKey: durableLarkSessionControlPartition(larkAppId, sessionId),
+    partitionKey: input.action === 'terminalize_orphan'
+      ? durableRemoteOrphanControlPartition(larkAppId, sessionId)
+      : durableLarkSessionControlPartition(larkAppId, sessionId),
     payload: payload as unknown as DurableJson,
     visibleAt: now,
     createdAt: now,
@@ -277,18 +303,28 @@ export function parseDurableSessionControlClaim(
   const larkAppId = bounded(payload.larkAppId, 'larkAppId', 256);
   const operationId = bounded(payload.operationId, 'operationId', 1_024);
   const action = payload.action;
-  if (!larkAppId.startsWith('cli_') || (action !== 'close' && action !== 'resume')) {
+  if (!larkAppId.startsWith('cli_')
+      || (action !== 'close' && action !== 'resume' && action !== 'handoff'
+        && action !== 'terminalize_orphan')) {
     throw new Error(`durable session control ${claim.event.eventId} has an invalid identity`);
   }
   const sessionId = bounded(payload.sessionId, 'sessionId', 256);
   const rootId = bounded(payload.rootId, 'rootId', 512);
   const operatorOpenId = bounded(payload.operatorOpenId, 'operatorOpenId', 256);
   const cardMessageId = bounded(payload.cardMessageId, 'cardMessageId', 256);
+  const retiringOwnerId = action === 'handoff'
+    ? bounded(payload.retiringOwnerId, 'retiringOwnerId', 256)
+    : undefined;
+  const ordinaryPartition = durableLarkSessionControlPartition(larkAppId, sessionId);
+  const expectedPartitions = action === 'terminalize_orphan'
+    ? [durableRemoteOrphanControlPartition(larkAppId, sessionId), ordinaryPartition]
+    : [ordinaryPartition];
   if ((!rootId.startsWith('om_') && !rootId.startsWith('oc_'))
       || (source === 'lark-command' && !operatorOpenId.startsWith('ou_'))
       || (source === 'trusted-host' && operatorOpenId !== 'trusted-host')
+      || ((action === 'handoff' || action === 'terminalize_orphan') && source !== 'trusted-host')
       || claim.event.eventId !== operationId
-      || claim.event.partitionKey !== durableLarkSessionControlPartition(larkAppId, sessionId)) {
+      || !expectedPartitions.includes(claim.event.partitionKey)) {
     throw new Error(`durable session control ${claim.event.eventId} has a mismatched identity`);
   }
   return {
@@ -301,6 +337,7 @@ export function parseDurableSessionControlClaim(
     rootId,
     operatorOpenId,
     cardMessageId,
+    ...(retiringOwnerId ? { retiringOwnerId } : {}),
     attempts: claim.attempts,
     data: payload as unknown as DurableJson,
   };

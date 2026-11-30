@@ -38,6 +38,10 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  /** Explicit Remote Runner in-turn steer authorization. */
+  activeTurnSteer?: true;
+  /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
+  steerSenderOpenId?: string;
   queuedActivationToken?: string;
   vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin;
   trustedCaller?: TrustedCaller;
@@ -408,9 +412,13 @@ export function shouldStopPendingBatch(
 }
 
 /** A durable attempt is a hard head-of-line barrier even if screen detection
- * says the CLI looks idle. Only its exact terminal may release the queue. */
-export function pendingInputMayFlush(durableTurnInFlight: boolean): boolean {
-  return !durableTurnInFlight;
+ * says the CLI looks idle. Only its exact terminal may release the queue,
+ * unless the head item is an explicitly authorized active-turn steer. */
+export function pendingInputMayFlush(
+  durableTurnInFlight: boolean,
+  nextItem?: Pick<PendingCliInput, 'activeTurnSteer'>,
+): boolean {
+  return !durableTurnInFlight || nextItem?.activeTurnSteer === true;
 }
 
 export function terminalReleasesDurableTurn(

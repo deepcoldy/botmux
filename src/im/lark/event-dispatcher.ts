@@ -4451,6 +4451,7 @@ async function dispatchHumanMessageViaHandlers(
       durablePrimaryDispatch: !!payload.ctx.durablePrimaryDispatch,
       handlerCompleted: completed,
       admitted: payload.ctx.ingressAdmission?.admitted === true,
+      retryPending: !!payload.ctx.ingressAdmission?.retryReason,
     })) {
       markMessageTriggered(appId, messageId);
     }

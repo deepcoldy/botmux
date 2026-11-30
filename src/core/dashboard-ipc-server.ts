@@ -131,6 +131,11 @@ import {
   isConfigurableReasoningCliId,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
+import {
+  formatClearedRemoteRunnerOptions,
+  unsupportedRemoteRunnerModelOptions,
+  type RemoteRunnerModelOptions,
+} from '../services/remote-runner-model-options.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
@@ -13670,6 +13675,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       nextNativeSubagentRuntimeState?: NativeSubagentRuntimeConfigState;
       nextTraexAutoModel?: BotConfig['traexAutoModel'];
       nextCodexRpcInput?: boolean;
+      remoteCleared?: RemoteRunnerModelOptions;
     }>(larkAppId, async (entry) => {
       const runtimeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'cliRuntime');
       const currentSelectionKey = selectionKeyForBot(entry.cliId, entry.wrapperCli, entry.cliLaunchMode);
@@ -13815,12 +13821,12 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         ? entry.modelBackendVariant
         : undefined;
       const entryUsesBackendVariantCli = isBackendVariantCliId(entry.cliId);
-      const nextModelBackendVariant = supportsModelBackendVariant
+      let nextModelBackendVariant = supportsModelBackendVariant
         ? (modelBackendVariantFieldPresent
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
-      const nextReasoningEffort = supportsReasoningEffort
+      let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
       let fixedTraexEfforts: string[] | undefined;
@@ -13856,6 +13862,20 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }
+      const remoteCleared = selected.cliId === 'remote-runner'
+        ? unsupportedRemoteRunnerModelOptions(model || undefined, {
+            modelBackendVariant: nextModelBackendVariant,
+            reasoningEffort: nextReasoningEffort,
+          })
+        : {};
+      if (remoteCleared.modelBackendVariant && modelBackendVariantFieldPresent) {
+        return { write: false, result: { error: 'model_backend_variant_not_supported_by_model' } };
+      }
+      if (remoteCleared.reasoningEffort && reasoningEffortFieldPresent && reasoningEffort) {
+        return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
+      }
+      if (remoteCleared.modelBackendVariant) nextModelBackendVariant = undefined;
+      if (remoteCleared.reasoningEffort) nextReasoningEffort = undefined;
       const nextServiceTier = supportsServiceTier
         ? (serviceTierFieldPresent ? serviceTier ?? undefined : entry.serviceTier)
         : undefined;
@@ -13902,6 +13922,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (reasoningEffort) entry.reasoningEffort = reasoningEffort;
         else delete entry.reasoningEffort;
       }
+      if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
+      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
@@ -13961,7 +13983,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // turn）。手动的 pty/tmux/herdr/zellij override 不受影响（它们不是远端后端）。
         delete entry.backendType;
       }
-      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput } };
+      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
     if (r.result.error) {
@@ -13978,7 +14000,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         error: r.result.error,
         message: r.result.message ?? (r.result.error === 'reasoning_effort_not_supported_by_model'
           ? `模型 ${model || '（Agent 默认模型）'} 不支持当前思考强度`
-          : r.result.error),
+          : r.result.error === 'model_backend_variant_not_supported_by_model'
+            ? `模型 ${model || '（Agent 默认模型）'} 不支持所选后端档位`
+            : r.result.error),
       });
     }
 
@@ -14048,6 +14072,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       model: model || null,
       modelBackendVariant: supportsModelBackendVariant ? bot.config.modelBackendVariant ?? null : null,
       reasoningEffort: supportsReasoningEffort ? bot.config.reasoningEffort ?? null : null,
+      ...(formatClearedRemoteRunnerOptions(r.result.remoteCleared) ? { cleared: r.result.remoteCleared } : {}),
       codexProfile: bot.config.codexProfile ?? null,
       serviceTier: supportsServiceTier ? bot.config.serviceTier ?? null : null,
       nativeSubagentRuntime: bot.config.nativeSubagentRuntime ?? null,

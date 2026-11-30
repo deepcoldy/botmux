@@ -24,6 +24,7 @@ import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
+import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
 import { getIdentity } from '../im/lark/identity-cache.js';
 import { safeSessionPreviewTarget, type SessionPreviewTarget } from './session-preview.js';
 import {
@@ -305,6 +306,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
 }
 
 function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+  const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
+  if (remotePersisted) return remotePersisted;
   return readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,

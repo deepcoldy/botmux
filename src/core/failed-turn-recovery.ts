@@ -296,7 +296,7 @@ export function clearLimitedFailedTurn(
  * active turn; a late terminal must not erase an already-claimed receipt. */
 export function recordFailedTurnTerminal(
   ds: DaemonSession,
-  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
+  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; recoveredRemoteTurn?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
   context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean },
 ): void {
   const pendingRecordRetry = limitedFailedTurnRecordRetries.get(ds);
@@ -327,6 +327,7 @@ export function recordFailedTurnTerminal(
   // Where its answer was to go is known only now (HTTP and suppression state
   // is dropped once the terminal settles): freeze it for the rewind decision.
   if (record?.directFailure && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
+  if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) { ds.session.lastFailedTurn = record; store.updateSession(ds.session); }
 }

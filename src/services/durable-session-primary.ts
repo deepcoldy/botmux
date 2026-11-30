@@ -165,7 +165,8 @@ function parseControl(
     throw new Error(`durable primary Session ${recordSessionKey} has an invalid control commit`);
   }
   const action = raw.action;
-  if (action !== 'close' && action !== 'resume' && action !== 'toggle_display') {
+  if (action !== 'close' && action !== 'resume' && action !== 'toggle_display'
+      && action !== 'handoff' && action !== 'terminalize_orphan') {
     throw new Error(`durable primary Session ${recordSessionKey} has an invalid control action`);
   }
   const result = raw.result;
@@ -475,6 +476,87 @@ export async function commitDurableLarkSessionControl(input: {
     throw new Error('durable control canonical Session commit was unexpectedly coalesced');
   }
   return { kind: 'committed', lease: written.lease, record: written.record };
+}
+
+class DurableRemoteSnapshotNotApplicable extends Error {}
+
+export type DurableLarkRemoteSnapshotResult =
+  | { kind: 'committed'; record: DurableSessionRecord }
+  | { kind: 'unchanged'; record: DurableSessionRecord }
+  | { kind: 'not_applicable'; reason: string }
+  | Exclude<DurableSessionFacadeWriteResult, { kind: 'written' | 'unchanged' }>;
+
+/**
+ * Commit this owner's remote backend lineage (`remoteBackendState`,
+ * `remoteRunnerUsage`, `openTodos`, and `activeTurnOwners`) to the canonical
+ * record before the route lease is released or handed off. Worker lineage
+ * reports only reach the replica-local store; turn admissions and lifecycle
+ * controls are the only canonical writers, so whoever takes the Session over
+ * next would otherwise resume from a lagging generation. Every other canonical
+ * field is preserved, and the lineage never moves backwards.
+ */
+export async function commitDurableLarkRemoteSnapshot(input: {
+  facade: DurableSessionFacade;
+  session: Session;
+}): Promise<DurableLarkRemoteSnapshotResult> {
+  if (input.session.status !== 'active') {
+    return { kind: 'not_applicable', reason: 'local Session is not active' };
+  }
+  const identity = primarySessionIdentity(input.session);
+  const local = cloneSession(input.session) as unknown as Session;
+  let written: DurableSessionFacadeWriteResult;
+  try {
+    written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
+      if (!current) throw new DurableRemoteSnapshotNotApplicable('canonical Session is missing');
+      const parsed = parseDurablePrimarySessionRecord(current);
+      if (parsed.session.sessionId !== input.session.sessionId) {
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session was replaced');
+      }
+      if (parsed.session.status !== 'active') {
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session is not active');
+      }
+      const prior = parsed.session.remoteBackendState?.generation;
+      const next = local.remoteBackendState?.generation;
+      if (typeof prior === 'number' && (typeof next !== 'number' || next < prior)) {
+        throw new DurableRemoteSnapshotNotApplicable('local remote lineage is behind the canonical record');
+      }
+      const session: Session = { ...preserveContractCheckpoint(parsed.session, parsed.session) };
+      if (local.remoteBackendState) session.remoteBackendState = local.remoteBackendState;
+      if (local.remoteRunnerUsage) session.remoteRunnerUsage = local.remoteRunnerUsage;
+      else delete session.remoteRunnerUsage;
+      if (local.openTodos) session.openTodos = local.openTodos;
+      else delete session.openTodos;
+      if (local.lastFailedTurn?.recoveredRemoteTurn) {
+        session.lastFailedTurn = local.lastFailedTurn;
+      }
+      if (local.activeTurnOwners && local.activeTurnOwners.length > 0) {
+        const localIds = new Set(local.activeTurnOwners.map(entry => entry.turnId));
+        session.activeTurnOwners = [
+          ...(parsed.session.activeTurnOwners ?? []).filter(entry => !localIds.has(entry.turnId)),
+          ...local.activeTurnOwners,
+        ].slice(-16);
+      }
+      const projection: DurablePrimarySessionProjection = {
+        version: DURABLE_PRIMARY_SESSION_VERSION,
+        type: 'botmux.session.primary',
+        session: session as unknown as DurableJson,
+        admission: parsed.admission,
+        admissions: parsed.admissions,
+        ...(parsed.controls.length > 0
+          ? { control: parsed.controls[parsed.controls.length - 1], controls: parsed.controls }
+          : {}),
+      };
+      return projection as unknown as DurableJson;
+    });
+  } catch (error) {
+    if (error instanceof DurableRemoteSnapshotNotApplicable) {
+      return { kind: 'not_applicable', reason: error.message };
+    }
+    throw error;
+  }
+  if (written.kind === 'written') return { kind: 'committed', record: written.record };
+  if (written.kind === 'unchanged') return { kind: 'unchanged', record: written.record };
+  return written;
 }
 
 /**
