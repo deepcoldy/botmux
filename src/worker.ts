@@ -8508,6 +8508,9 @@ let currentBotmuxCallerOpenId: string | undefined;
  * captured under so the daemon can match them to an exact identity. */
 let captureRevision = 0;
 let captureIdentityAnnounced = false;
+/** A scheduled identity already proven residual by an unowned write candidate.
+ *  Keep it out of STOP target selection until the capture tuple really rotates. */
+let stopResidualCaptureIdentity: { turnId: string; dispatchAttempt?: number } | undefined;
 
 /** The ONLY writer of the screenshot capture identity. Called at real CLI
  * write/activation points (IM/HTTP flush, raw input, adopt, opening argv,
@@ -8521,6 +8524,7 @@ function setCaptureIdentity(
   forceAnnouncement = false,
 ): void {
   const changed = turnId !== currentBotmuxTurnId || dispatchAttempt !== currentBotmuxDispatchAttempt;
+  if (changed) stopResidualCaptureIdentity = undefined;
   if (changed) {
     currentPromotedFromTurnId = currentBotmuxTurnId;
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
@@ -13614,6 +13618,70 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
 
 const scheduledInputReceipts = new Map<string, (decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission) => void>();
 
+type ScheduledAdmissionDecision = import('./core/scheduled-input-admission.js').ScheduledInputAdmission;
+type ScheduledAdmissionOwnership = {
+  item: PendingCliInput;
+  backend: SessionBackend | null;
+  generation: number;
+  turnId: string | undefined;
+  webSubmitGeneration: number;
+  rawInputGeneration: number;
+  adopt: boolean;
+  stopRequested: boolean;
+  settled?: boolean;
+  suspendedOutcome?: Promise<void>;
+};
+/** The head gate and adopt writes can await admission before an in-flight or
+ *  held writer exists. Keep that exact item as a STOP candidate until the host
+ *  answers, including a dequeued adopt write. */
+const scheduledAdmissionWrites = new Set<ScheduledAdmissionOwnership>();
+/** STOP is terminal for this exact queue object, even if its late answer arrives
+ *  after a CLI replacement. Unlike the active record, this tombstone survives
+ *  long enough for every caller's stale/retain settlement to observe it. */
+const stoppedScheduledAdmissionItems = new WeakSet<PendingCliInput>();
+/** A literal writer non-terminally revokes this admission. Unlike STOP, this is
+ *  cleared when the same queued object begins a genuinely new admission. */
+const literalInvalidatedScheduledAdmissionItems = new WeakSet<PendingCliInput>();
+
+function scheduledAdmissionWasStopped(item: PendingCliInput): boolean {
+  return stoppedScheduledAdmissionItems.has(item);
+}
+
+function scheduledAdmissionWasLiteralInvalidated(item: PendingCliInput): boolean {
+  return literalInvalidatedScheduledAdmissionItems.has(item);
+}
+
+async function requestScheduledWriteAdmission(item: PendingCliInput): Promise<ScheduledAdmissionDecision> {
+  const admission: ScheduledAdmissionOwnership = {
+    item, backend, generation: cliSpawnGeneration, turnId: currentBotmuxTurnId,
+    webSubmitGeneration: webTerminalSubmitGeneration, rawInputGeneration: rawInputWriteGeneration,
+    adopt: lastInitConfig?.adoptMode === true, stopRequested: false, settled: false,
+  };
+  literalInvalidatedScheduledAdmissionItems.delete(item);
+  scheduledAdmissionWrites.add(admission);
+  // The candidate itself proves that this scheduled capture identity is no
+  // longer backed by a live authority. Retain that proof until identity rotation
+  // so STOP cannot fall back to it after this admission settles or loses the CLI.
+  if (typeof activeTurnAuthority?.snapshot === 'function' && !activeTurnAuthority.snapshot()
+    && currentBotmuxTurnId && parseScheduledTurnId(currentBotmuxTurnId)) {
+    stopResidualCaptureIdentity = {
+      turnId: currentBotmuxTurnId,
+      dispatchAttempt: currentBotmuxDispatchAttempt,
+    };
+  }
+  try {
+    const decision = await requestScheduledInputAdmission(item);
+    // A suspended admission must not settle around the literal outcome. The
+    // restore/invalidate path resolves this promise after choosing whether the
+    // provisional STOP latch becomes terminal or the write merely retains.
+    if (admission.suspendedOutcome) await admission.suspendedOutcome;
+    return scheduledAdmissionWasStopped(item) ? 'reject' : decision;
+  } finally {
+    admission.settled = true;
+    scheduledAdmissionWrites.delete(admission);
+  }
+}
+
 let scheduledAdmissionRetry: {
   item: PendingCliInput;
   backend: SessionBackend;
@@ -13699,25 +13767,43 @@ type HeldScheduledWrite = {
 };
 let heldScheduledWrite: HeldScheduledWrite | undefined;
 
-/** A held write temporarily displaced while a literal command-line write (a
- *  non-keepalive injection) is in flight. It is restored when that write is
- *  proven not to have reached the CLI; `stopRequested` latches a STOP that
- *  arrived during the window so the restored write is retired on settlement.
+/** Held and actively admitting writes temporarily displaced while a literal
+ *  command-line write (a non-keepalive injection or a TUI text submission) is
+ *  in flight. They are restored only when that write is proven not to have
+ *  reached the CLI; stop intent is latched per exact owner during the window.
  *  `id` is the ownership token returned to the writer that suspended it: only
  *  that writer may settle this slot, so two concurrent literal writers cannot
  *  restore/clear a slot they do not own. */
-let suspendedHeldWrite: { id: number; held: HeldScheduledWrite; stopRequested: boolean } | undefined;
+let suspendedHeldWrite: {
+  id: number;
+  held: HeldScheduledWrite | undefined;
+  admissions: ScheduledAdmissionOwnership[];
+  stopRequested: boolean;
+  outcome: Promise<void>;
+  resolveOutcome: () => void;
+} | undefined;
 let suspendedWriteSeq = 0;
 
-/** Move the held writer into the suspended slot for the duration of a literal
- *  write (a non-keepalive injection or a TUI text submission) that bypasses
- *  noteCliInputWritten. Returns an ownership token, or undefined when nothing
- *  was held (including when another writer already suspended it). The caller
+/** Move held/admitting writers into the suspended slot for the duration of a
+ *  literal write (a non-keepalive injection or a TUI text submission) that
+ *  bypasses noteCliInputWritten. Returns an ownership token, or undefined when
+ *  nothing is owned (including when another writer already suspended the slot). The caller
  *  settles ONLY its own token via restore/clear; a foreign token is a no-op. */
 function suspendHeldForLiteralWrite(): number | undefined {
-  if (!heldScheduledWrite) return undefined;
+  if (suspendedHeldWrite) return undefined;
+  const admissions = [...scheduledAdmissionWrites].filter(admission => !admission.settled);
+  if (!heldScheduledWrite && admissions.length === 0) return undefined;
   const id = ++suspendedWriteSeq;
-  suspendedHeldWrite = { id, held: heldScheduledWrite, stopRequested: false };
+  let resolveOutcome!: () => void;
+  const outcome = new Promise<void>(resolve => { resolveOutcome = resolve; });
+  for (const admission of admissions) {
+    admission.suspendedOutcome = outcome;
+    scheduledAdmissionWrites.delete(admission);
+  }
+  suspendedHeldWrite = {
+    id, held: heldScheduledWrite, admissions, stopRequested: false,
+    outcome, resolveOutcome,
+  };
   heldScheduledWrite = undefined;
   return id;
 }
@@ -13730,8 +13816,22 @@ function suspendHeldForLiteralWrite(): number | undefined {
  *  the CLI even when the settling writer never suspended the slot itself (e.g.
  *  a TUI submit that started while an injection already held the suspended slot). */
 function invalidateHeldForLiteralWrite(): void {
+  const suspended = suspendedHeldWrite;
+  // Active and suspended admissions lose STOP ownership together with held
+  // writes. Their callers still settle the host response, but a later STOP must
+  // not mistake them for the writer that took the CLI.
+  for (const admission of scheduledAdmissionWrites) {
+    literalInvalidatedScheduledAdmissionItems.add(admission.item);
+  }
+  for (const admission of suspended?.admissions ?? []) {
+    // A suspended STOP was provisional until this literal outcome was known.
+    admission.stopRequested = false;
+    literalInvalidatedScheduledAdmissionItems.add(admission.item);
+  }
+  scheduledAdmissionWrites.clear();
   heldScheduledWrite = undefined;
   suspendedHeldWrite = undefined;
+  suspended?.resolveOutcome();
 }
 
 /** A literal write proven not to have reached the CLI (framed runner's
@@ -13745,16 +13845,36 @@ function restoreSuspendedHeldWrite(token: number | undefined): void {
   if (token === undefined || suspendedHeldWrite?.id !== token) return;
   const suspended = suspendedHeldWrite;
   suspendedHeldWrite = undefined;
-  if (!suspended) return;
-  heldScheduledWrite = suspended.held;
-  if (!suspended.stopRequested) return;
-  const writing = cliSubmissionInFlight;
-  // Re-validate at settlement: the CLI may have changed again while the write
-  // was in flight. Only the exact suspended item is ever retired here.
-  if (!heldScheduledWriteIsCurrent(suspended.held, writing)) return;
-  const targetTask = automaticScheduledInputTask(suspended.held.item)
-    ?? scheduledRecoveryInputTask(suspended.held.item);
-  if (targetTask) retireScheduledTaskItem(targetTask, writing);
+  try {
+    if (suspended.held) heldScheduledWrite = suspended.held;
+    for (const admission of suspended.admissions) {
+      // The host answer may have arrived while the literal write was in flight;
+      // such a settled record must never re-enter the active candidate set.
+      if (!admission.settled) scheduledAdmissionWrites.add(admission);
+    }
+    const writing = cliSubmissionInFlight;
+    // Re-validate at settlement: the CLI may have changed again while the write
+    // was in flight. Only exact suspended items are ever retired here.
+    if (suspended.stopRequested && suspended.held
+      && heldScheduledWriteIsCurrent(suspended.held, writing)) {
+      const targetTask = automaticScheduledInputTask(suspended.held.item)
+        ?? scheduledRecoveryInputTask(suspended.held.item);
+      if (targetTask) retireScheduledTaskItem(targetTask, writing);
+    }
+    for (const admission of suspended.admissions) {
+      if (!admission.stopRequested || admission.settled
+        || !scheduledAdmissionIsCurrent(admission, writing)) continue;
+      // Only untouched settlement turns the provisional latch into a terminal
+      // STOP. The outcome wait above keeps ordinary admissions unsettled until
+      // this point; an exceptional settled caller retains its own failure path.
+      stoppedScheduledAdmissionItems.add(admission.item);
+      const targetTask = automaticScheduledInputTask(admission.item)
+        ?? scheduledRecoveryInputTask(admission.item);
+      if (targetTask) retireScheduledTaskItem(targetTask, writing);
+    }
+  } finally {
+    suspended.resolveOutcome();
+  }
 }
 
 /** The seven conditions under which a held/suspended write is still the writer
@@ -13771,12 +13891,48 @@ function heldScheduledWriteIsCurrent(
     && rawInputWriteGeneration === held.rawInputGeneration;
 }
 
+/** Admission owns a write only while its backend, CLI generation, capture
+ *  identity and operator-input generations still match. The normal head gate
+ *  keeps its item queued; an active adopt record proves its item was dequeued.
+ *  A stopped admission remains a candidate until settlement so another STOP
+ *  cannot fall back to the residual identity while its answer is pending. */
+function scheduledAdmissionIsCurrent(
+  admission: ScheduledAdmissionOwnership,
+  writing: typeof cliSubmissionInFlight,
+): boolean {
+  const queued = pendingMessages.includes(admission.item) || pendingAdoptMessages.includes(admission.item);
+  const ownsWriting = writing?.item === admission.item;
+  const activeOutsideQueue = !writing && (admission.adopt || admission.stopRequested);
+  return admission.backend === backend && admission.generation === cliSpawnGeneration
+    && (queued || ownsWriting || activeOutsideQueue) && (!writing || ownsWriting)
+    && (currentBotmuxTurnId === undefined || currentBotmuxTurnId === admission.turnId)
+    && webTerminalSubmitGeneration === admission.webSubmitGeneration
+    && rawInputWriteGeneration === admission.rawInputGeneration;
+}
+
+function scheduledAdmissionCandidate(
+  writing: typeof cliSubmissionInFlight,
+): ScheduledAdmissionOwnership | undefined {
+  // flushPending and the adopt serial queue each permit only one active writer.
+  for (const admission of scheduledAdmissionWrites) {
+    if (scheduledAdmissionIsCurrent(admission, writing)) return admission;
+  }
+  return undefined;
+}
+
 /** Retire every queued item carrying this exact scheduled/recovery task, once,
  *  cancelling its admission retry and emitting the single rejection receipt. */
 function retireScheduledTaskItem(
   targetTask: string,
   writing: typeof cliSubmissionInFlight,
 ): void {
+  for (const admission of scheduledAdmissionWrites) {
+    const taskId = automaticScheduledInputTask(admission.item) ?? scheduledRecoveryInputTask(admission.item);
+    if (taskId === targetTask) {
+      admission.stopRequested = true;
+      stoppedScheduledAdmissionItems.add(admission.item);
+    }
+  }
   if (writing && (automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item)) === targetTask) {
     writing.scheduledWriteCancelled = true;
   }
@@ -13820,8 +13976,12 @@ async function runScheduledCliInputWrite<T>(
   requireQueueOwner = true,
 ): Promise<T> {
   if (item.turnId && parseScheduledTurnId(item.turnId)) {
-    const decision = await requestScheduledInputAdmission(item);
-    const held = scheduledCliInputWriteHold(item, isCurrent, requireQueueOwner) ?? decision;
+    const decision = await requestScheduledWriteAdmission(item);
+    // STOP is terminal. A literal writer only revokes this attempt: retain the
+    // exact item for a later admission instead of letting a late allow write it.
+    const held = scheduledAdmissionWasStopped(item) ? 'reject'
+      : scheduledAdmissionWasLiteralInvalidated(item) ? 'retain'
+      : scheduledCliInputWriteHold(item, isCurrent, requireQueueOwner) ?? decision;
     if (held !== 'allow') {
       settleScheduledCliInputHold(item, held, onHold);
       throw new Error(`scheduled_input_${held}`);
@@ -15259,7 +15419,14 @@ function saveUnsentInputsForSuccessor(reason: string): void {
   }
 }
 
+const discardedUnwrittenScheduledInputs = new WeakSet<PendingCliInput>();
+
 function discardUnwrittenScheduledInput(item: PendingCliInput): void {
+  // A queue-owned admission may be settled by STOP before its late reject reaches
+  // the caller. Object identity makes that second settlement a no-op without
+  // suppressing a receipt for any later run.
+  if (discardedUnwrittenScheduledInputs.has(item)) return;
+  discardedUnwrittenScheduledInputs.add(item);
   if (heldScheduledWrite?.item === item) heldScheduledWrite = undefined;
   if (item.turnId) send({ type: 'turn_input_rejected', turnId: item.turnId,
     ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
@@ -15283,29 +15450,60 @@ function discardScheduledBacklogForStop(): void {
   const writingTask = writing?.scheduledWritePending
     ? automaticScheduledInputTask(writing.item) ?? scheduledRecoveryInputTask(writing.item) : undefined;
   // A finished turn's capture identity stays until the next write. While a
-  // scheduled writer is in flight, or a held (or suspended) write is still
-  // current under that very identity, and no turn holds the active-turn
+  // scheduled writer is in flight, admitting, awaiting retry, or held (or
+  // suspended) under that very identity, and no turn holds the active-turn
   // authority, the identity is that finished turn's residual, not STOP's
   // target; a turn still holding authority keeps it.
+  const admissionCandidate = scheduledAdmissionCandidate(writing);
+  const admissionTask = admissionCandidate
+    ? automaticScheduledInputTask(admissionCandidate.item) ?? scheduledRecoveryInputTask(admissionCandidate.item)
+    : undefined;
   const heldCandidate = heldScheduledWrite ?? suspendedHeldWrite?.held;
-  const residualIdentity = (writingTask !== undefined
-    || (!!heldCandidate && heldScheduledWriteIsCurrent(heldCandidate, writing)))
-    && typeof activeTurnAuthority?.snapshot === 'function' && !activeTurnAuthority.snapshot();
+  // A retained head between attempts has not become the writer: keep it queued
+  // on STOP. The residual tombstone recorded when its admission began still
+  // prevents that head from exposing the finished turn's unrelated backlog.
+  const noActiveTurnAuthority = typeof activeTurnAuthority?.snapshot === 'function'
+    && !activeTurnAuthority.snapshot();
+  const residualEvidence = writingTask !== undefined || admissionTask !== undefined
+    || (!!heldCandidate && heldScheduledWriteIsCurrent(heldCandidate, writing));
+  const residualTombstoneMatches = !!currentBotmuxTurnId
+    && stopResidualCaptureIdentity?.turnId === currentBotmuxTurnId
+    && stopResidualCaptureIdentity.dispatchAttempt === currentBotmuxDispatchAttempt;
+  const residualIdentity = noActiveTurnAuthority && (residualEvidence || residualTombstoneMatches);
+  if (residualIdentity && currentBotmuxTurnId && parseScheduledTurnId(currentBotmuxTurnId)) {
+    stopResidualCaptureIdentity = {
+      turnId: currentBotmuxTurnId,
+      dispatchAttempt: currentBotmuxDispatchAttempt,
+    };
+  }
   const activeTask = currentBotmuxTurnId && !residualIdentity ? parseScheduledTurnId(currentBotmuxTurnId) : null;
   // A write this CLI held back into the queue is still that writer between
   // edges, unless another input has since taken (or is taking) the CLI.
   const held = activeTask || writingTask ? undefined : heldScheduledWrite;
   const heldTask = held && heldScheduledWriteIsCurrent(held, writing)
     ? automaticScheduledInputTask(held.item) ?? scheduledRecoveryInputTask(held.item) : undefined;
-  const targetTask = activeTask ?? writingTask ?? heldTask;
+  const targetTask = activeTask ?? writingTask ?? admissionTask ?? heldTask;
   // A literal injection may have suspended the held write at its write edge.
   // Latch the stop intent ONLY when no active scheduled turn or in-flight writer
   // owns this STOP and the suspended write itself is still a valid target.
   // Latching unconditionally here would replay a STOP that actually targeted
   // another turn onto the suspended write once the injection settles.
-  if (!targetTask && suspendedHeldWrite && heldScheduledWriteIsCurrent(suspendedHeldWrite.held, writing)) {
-    suspendedHeldWrite.stopRequested = true;
-    return;
+  if (!targetTask && suspendedHeldWrite) {
+    // Prefer an active admission over a held record if both were displaced by
+    // the same literal write; normally they are two views of the same item.
+    const admission = suspendedHeldWrite.admissions.find(candidate =>
+      !candidate.settled && scheduledAdmissionIsCurrent(candidate, writing));
+    if (admission) {
+      // Provisional only: success/ambiguous clears this intent; untouched turns
+      // it into the terminal tombstone during restore.
+      admission.stopRequested = true;
+      return;
+    }
+    if (suspendedHeldWrite.held
+      && heldScheduledWriteIsCurrent(suspendedHeldWrite.held, writing)) {
+      suspendedHeldWrite.stopRequested = true;
+      return;
+    }
   }
   // STOP belongs to a human/non-scheduled turn unless a scheduled writer proves
   // otherwise. Never turn that absence into a wildcard over every queued task.
@@ -25269,7 +25467,9 @@ async function writeAdoptMessage(
   const isScheduledWrite = !!(turnId && parseScheduledTurnId(turnId));
   let lateScheduledHold: 'reject' | 'retain' | undefined;
   const recordScheduledHold = (decision: 'reject' | 'retain') => {
-    lateScheduledHold = cliInterruptGeneration !== adoptInterruptGeneration && automaticScheduledInputTask(scheduledItem) ? 'reject' : decision;
+    lateScheduledHold = cliInterruptGeneration !== adoptInterruptGeneration
+      && automaticScheduledInputTask(scheduledItem)
+      && !scheduledAdmissionWasLiteralInvalidated(scheduledItem) ? 'reject' : decision;
   };
   const scheduledWriteIsCurrent = () => adoptWriteFenceIsCurrent(executionFence)
     && cliInterruptGeneration === adoptInterruptGeneration;
@@ -25282,7 +25482,13 @@ async function writeAdoptMessage(
   if (turnId && parseScheduledTurnId(turnId)) {
     const item = scheduledItem;
     if (automaticScheduledInputTask(item) && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return 'stale-before-write';
-    const decision = await requestScheduledInputAdmission(item);
+    const decision = await requestScheduledWriteAdmission(item);
+    if (scheduledAdmissionWasStopped(item)) {
+      cancelScheduledAdmissionRetry(item);
+      discardUnwrittenScheduledInput(item);
+      return 'admission-rejected';
+    }
+    if (scheduledAdmissionWasLiteralInvalidated(item)) return 'stale-before-write';
     if (!adoptWriteFenceIsCurrent(executionFence)) return 'stale-before-write';
     if (decision === 'reject') {
       cancelScheduledAdmissionRetry(item);
@@ -33891,7 +34097,11 @@ async function flushPending(): Promise<void> {
         const gateGeneration = cliSpawnGeneration;
         const gateRevision = promptReadinessRevision;
         const gateWebGeneration = webTerminalInputGeneration;
-        const decision = await requestScheduledInputAdmission(scheduledHead);
+        const decision = await requestScheduledWriteAdmission(scheduledHead);
+        if (scheduledAdmissionWasLiteralInvalidated(scheduledHead)) {
+          keepPromptReadyAfterHold();
+          break;
+        }
         if (backend !== gateBackend || cliSpawnGeneration !== gateGeneration || cliRestartInProgress
           || promptReadinessRevision !== gateRevision || webTerminalInputGeneration !== gateWebGeneration
           || webTerminalInputWireDirty()) { keepPromptReadyAfterHold(); break; }
