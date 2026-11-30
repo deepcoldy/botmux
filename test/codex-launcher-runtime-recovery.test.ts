@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SessionController } from '../src/core/session-controller.js';
@@ -22,7 +22,10 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it.skipIf(process.platform !== 'linux')('recovers a surviving custom-codex launcher by kernel ancestry without replaying its execution', async () => {
+it.skipIf(process.platform !== 'linux').each([
+  { shape: 'direct shebang exec', direct: true },
+  { shape: 'explicit node argv', direct: false },
+])('recovers a surviving custom-codex launcher by kernel ancestry without replaying its execution ($shape)', async ({ direct }) => {
 
   const root = mkdtempSync('/tmp/bmx-recover-'); roots.push(root);
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
@@ -31,15 +34,20 @@ it.skipIf(process.platform !== 'linux')('recovers a surviving custom-codex launc
   const native = join(root, 'codex'); copyFileSync('/bin/sleep', native);
   const pidFile = join(root, 'leaf.json');
   const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
+  const node = resolveNodeExecutable()!;
   symlinkSync(script, executable);
-  writeFileSync(script, `
+  writeFileSync(script, `#!${node}
 const fs = require('node:fs'); const {spawn} = require('node:child_process');
 const fd = fs.openSync(${JSON.stringify(rollout)}, 'r');
 const child = spawn(${JSON.stringify(native)}, ['120'], {stdio:['ignore','ignore','ignore',fd]});
 fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({pid:child.pid}));
 child.on('exit', () => process.exit());
 `);
-  const launcher = spawn(resolveNodeExecutable()!, [script], { stdio: 'ignore' }); children.push(launcher);
+  chmodSync(script, 0o755);
+  const launcher = direct
+    ? spawn(executable, [], { stdio: 'ignore' })
+    : spawn(node, [script], { stdio: 'ignore' });
+  children.push(launcher);
   for (let i = 0; i < 200; i++) {
     try { if (JSON.parse(readFileSync(pidFile, 'utf8')).pid) break; } catch {}
     await new Promise(resolve => setTimeout(resolve, 10));

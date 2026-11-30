@@ -4,7 +4,7 @@ import type { CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import type { RuntimeIdentity } from '../services/session-contract.js';
 import { readCodexLiveSessionId } from '../services/codex-transcript.js';
 import { readProcessStartIdentity } from '../utils/process-identity.js';
-import { CODEX_LEAF_SEARCH_DEPTH, findLaunchedCliPid, processExecutableArgvSlots, readCmdline, readComm } from './session-discovery.js';
+import { CODEX_LEAF_SEARCH_DEPTH, findLaunchedCliPid, processExecutableArgvSlots, readCmdline } from './session-discovery.js';
 
 /** Upgrade only a surviving configured Node launcher's observation, not a
  * restarted conversation that merely reuses its native session id. */
@@ -27,11 +27,15 @@ export function survivingConfiguredCodexLeaf(
     && readProcessStartIdentity(native) === next[2];
   try {
     const workerStart = readProcessStartIdentity(workerPid);
-    if (!stable() || !workerStart || BigInt(next[2]) >= BigInt(workerStart)
-      || !['node', 'nodejs'].includes(readComm(root) ?? '')
+    if (!stable() || !workerStart || BigInt(next[2]) >= BigInt(workerStart)) return false;
+    // A directly exec'd shebang script owns comm on older Node, while newer
+    // Node may use MainThread. Only the kernel executable image identifies the
+    // interpreter consistently; comm must not decide which argv slots we trust.
+    const rootInterpreter = basename(readlinkSync(`/proc/${root}/exe`));
+    if (!['node', 'nodejs'].includes(rootInterpreter)
       || basename(readlinkSync(`/proc/${native}/exe`)) !== 'codex') return false;
     const configured = realpathSync(runtime.executable);
-    const scriptOwned = processExecutableArgvSlots(readComm(root), readCmdline(root, { exact: true }))
+    const scriptOwned = processExecutableArgvSlots(rootInterpreter, readCmdline(root, { exact: true }))
       .some(path => { try { return realpathSync(path) === configured; } catch { return false; } });
     return scriptOwned && findLaunchedCliPid(root, 'codex', CODEX_LEAF_SEARCH_DEPTH) === native
       && readCodexLiveSessionId(native) === leaf.nativeSessionId && stable();

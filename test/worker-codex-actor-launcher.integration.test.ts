@@ -1,9 +1,8 @@
 import type { ChildProcess } from 'node:child_process';
 import { killPrivateTmuxServer } from '../scripts/test-process-reaper.mjs';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { resolveDaemonCurrentActor, snapshotProcessIdentities } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
@@ -187,7 +186,13 @@ const timer = setInterval(() => {
     const initial = attestations().find(m => !!m.cliPid)!;
     await waitFor(() => existsSync(shellPidFile) && Number(readFileSync(shellPidFile, 'utf8')) > 1);
     const shellPid = Number(readFileSync(shellPidFile, 'utf8'));
-    expect(readComm(shellPid)).toBe(variant.key === 'custom-codex' ? 'node' : 'sh');
+    if (variant.key === 'custom-codex') {
+      // Direct shebang exec gives the script's comm on Node <=22 and MainThread
+      // on Node 24. The kernel image is the stable interpreter identity.
+      expect(basename(readlinkSync(`/proc/${shellPid}/exe`))).toBe(basename(node));
+    } else {
+      expect(readComm(shellPid)).toBe('sh');
+    }
     expect(snapshotProcessIdentities(initial.cliPid!)).toContain(`${shellPid}:${readProcessStartIdentity(shellPid)}`);
     // Beyond the former six-second discovery budget, with no rollout/history.
     if (startupDelayMs) await new Promise(r => setTimeout(r, startupDelayMs));
