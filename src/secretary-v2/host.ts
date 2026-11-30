@@ -7,7 +7,7 @@
  * 成员查询）都经 `SecretaryV2HostDeps` 注入，便于测试，也保证这里不直接依赖 daemon 全局。
  */
 
-import { isTraeLoginCallbackEvent } from '../services/trae-login-message.js';
+import { containsTraeLoginSecret } from '../services/trae-login-message.js';
 import { randomUUID } from 'node:crypto';
 import { disableBinding, enableBinding, getBinding } from './bindings.js';
 import { nodeIdFor } from './fs-atomic.js';
@@ -802,9 +802,10 @@ function formatReadMessages(deps: SecretaryV2HostDeps, messages: any[]): string 
     const at = Number.isFinite(ms) ? new Date(ms).toISOString() : '?';
     const senderType = message?.sender?.sender_type ?? 'unknown';
     const sender = senderType === 'app' || senderType === 'bot' ? `bot:${message?.sender?.id ?? '?'}` : `${senderType}:${message?.sender?.id ?? '?'}`;
-    // A TRAE login callback carries a credential: never hand it to the model.
-    const text = isTraeLoginCallbackEvent({ message })
-      ? '[已隐藏：TRAE 登录回调]'
+    // TRAE login material (callback command, daemon challenge, bare callback URL,
+    // code_block) carries a credential: never hand it to the model.
+    const text = containsTraeLoginSecret({ message })
+      ? '[已隐藏：TRAE 登录敏感内容]'
       : escapeUntrustedText(deps.messageText(message) || `[${message?.msg_type ?? 'message'}]`, 500);
     return `[${at}] ${sender}: ${text}`;
   });

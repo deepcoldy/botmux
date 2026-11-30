@@ -17,6 +17,7 @@ import {
 import { secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
 import { legacyOwnerUnionResolver, runSecretaryV2MigrateCommand } from '../../src/secretary-v2/migrate-cli.js';
 import { writeFileSync } from 'node:fs';
+import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
 import { getBinding, loadSecretaryState, loadArchivedItems } from '../../src/secretary-v2/index.js';
 
@@ -315,7 +316,32 @@ describe('secretary v2 read and nudge', () => {
     ];
     const out = await run(world, ownerFacts(DM), { action: 'read', target: String(created.data?.ref) });
     expect(out.text).not.toContain(secret);
-    expect(out.text).toContain('已隐藏：TRAE 登录回调');
+    expect(out.text).toContain('已隐藏：TRAE 登录敏感内容');
+    expect(out.text).toContain('ordinary');
+  });
+
+  it('hides TRAE challenge, bare callback and code_block secrets that are not login commands', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const callback = 'http://127.0.0.1:43210/authorize';
+    const challenge = t('trae_login.challenge', { id: 'req-1', url: 'https://console.enterprise.trae.cn/authorization?state=CHALLENGE_SECRET&auth_callback_url='
+      + encodeURIComponent(callback) }, 'zh');
+    const bare = `${callback}?code=BARE_CALLBACK_SECRET&state=s`;
+    const post = JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'code_block', language: 'PLAIN_TEXT',
+      text: `/dashboard trae-login complete req-1 ${callback}?token=CODE_BLOCK_SECRET` }]] } });
+    world.groupMessages = [
+      { message_id: 'om_c', msg_type: 'text', body: { content: JSON.stringify({ text: challenge }) }, text: challenge,
+        sender: { sender_type: 'app', id: 'cli_x' }, create_time: '1' },
+      { message_id: 'om_b', msg_type: 'text', body: { content: JSON.stringify({ text: bare }) }, text: bare,
+        sender: { sender_type: 'user', id: 'ou_x' }, create_time: '2' },
+      { message_id: 'om_p', msg_type: 'post', body: { content: post }, text: 'CODE_BLOCK_SECRET',
+        sender: { sender_type: 'user', id: 'ou_x' }, create_time: '3' },
+      { message_id: 'om_o', text: 'ordinary', sender: { sender_type: 'user', id: 'ou_x' }, create_time: '4' },
+    ];
+    const out = await run(world, ownerFacts(DM), { action: 'read', target: String(created.data?.ref) });
+    expect(out.text).not.toMatch(/_SECRET|console\.enterprise\.trae\.cn/);
+    expect(out.text.match(/已隐藏：TRAE 登录敏感内容/g)).toHaveLength(3);
     expect(out.text).toContain('ordinary');
   });
 
