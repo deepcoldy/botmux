@@ -24,6 +24,7 @@ import type { TrustedCaller } from '../types.js';
 import { parseBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operation-policy.js';
 import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
+import { validGitPushHost } from './git-push-operation.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
@@ -71,6 +72,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   const identityTurn = execution.identityTurnId ?? execution.turnId;
   const policy = deps.policy(ds), policyKey = stable(policy);
   if (!bytecloudBrokerEnabled(policy)) return fail('broker_disabled');
+  if (operation.execution === 'host-git' && !validGitPushHost(policy?.gitHost ?? '')) return fail('git_host_required');
   let globalSnapshot: BytedcliHostOperationPolicySnapshot;
   let operationPolicy: BytedcliFrozenAuthority['operationPolicy'];
   let executionIdentity: BytedcliFrozenAuthority['executionIdentity'];
@@ -175,5 +177,6 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     turnId:execution.turnId,identityTurnId:identityTurn,workerGeneration:execution.workerGeneration,
     // Authenticated sentinel: ordinary topics do not have dispatch attempts.
     dispatchAttempt:execution.dispatchAttempt ?? 0,policyFingerprint:fingerprint,
-    ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),recheck,current:synchronousCheck})};
+    ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),
+    ...(operation.execution === 'host-git' ? { gitHost: policy!.gitHost!.toLowerCase() } : {}),recheck,current:synchronousCheck})};
 }

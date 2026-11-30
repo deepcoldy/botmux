@@ -1,5 +1,6 @@
 import { createSkillMcpRunner } from './bytedcli-skill-mcp.js';
 import { createBytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
+import { createGitPushHostRunner } from './git-push-host.js';
 import { createBytedcliGdprLeaseResolver } from './bytedcli-gdpr-lease.js';
 import { runBytedcliSafeCommand } from './bytedcli-safe-commands.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -249,7 +250,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
       catch { return async () => { throw new BytedcliBrokerError('executor_unavailable'); }; }
     })();
     const mcpApi = createSkillMcpRunner(layout.mcpRuntime,layout.networkEnv);
-    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.id === 'skill-api.oncall.knowledge.search' ? mcpApi(input) : httpApi(input),audit:new BytedcliBrokerAudit(layout.auditRoot),networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
+    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.id === 'skill-api.oncall.knowledge.search' ? mcpApi(input) : httpApi(input),hostGit:createGitPushHostRunner({git:layout.gitRuntime,networkEnv:layout.networkEnv}),audit:new BytedcliBrokerAudit(layout.auditRoot),networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
     if(closed)await executor.close();return executor;
   })();
   return new BytedcliBroker({discoverCommand: (path, signal) => discoverBytedcliCommand(path, {

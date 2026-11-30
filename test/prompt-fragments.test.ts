@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { feishuReplyPresentationGuidance } from '../src/adapters/cli/shared-hints.js';
+import { buildCredentialBoundaryBlock, feishuReplyPresentationGuidance } from '../src/adapters/cli/shared-hints.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import {
   PROMPT_FRAGMENTS,
   PROMPT_FRAGMENT_CATALOG,
@@ -81,14 +82,20 @@ describe('prompt fragment catalog', () => {
   });
 
   it('lists exactly the credential lines the block can render', () => {
-    expect(PROMPT_FRAGMENTS.filter((f) => f.block === 'credentials').map((f) => f.key)).toEqual([
-      'ai.credentials.never_read_others',
-      'ai.credentials.never_forward',
-      'ai.credentials.on_auth_failure',
-      'ai.credentials.on_auth_link',
-      'ai.credentials.turn_speakers',
-      'ai.credentials.on_missing_scope',
-    ]);
+    // Compare the customization catalog with the real renderer, so adding or
+    // removing a runtime line cannot silently orphan its customization entry.
+    setPromptOverrideResolver(key => key.startsWith('ai.credentials.') ? key : undefined);
+    try {
+      const rendered = new Set<string>();
+      for (const bytecloudExecution of ['trigger-user', 'read-machine-write-actor'] as const) {
+        const policy = parseTriggerUserAuthConfig({ enabled:true,
+          capabilities:['lark-user','bytecloud'], bytecloudExecution });
+        const block = buildCredentialBoundaryBlock(policy, 'en', true, [{openId:'ou_a'}, {openId:'ou_b'}]);
+        for (const key of block.match(/ai\.credentials\.[a-z_]+/g) ?? []) rendered.add(key);
+      }
+      expect(PROMPT_FRAGMENTS.filter(f => f.block === 'credentials').map(f => f.key).sort())
+        .toEqual([...rendered].sort());
+    } finally { setPromptOverrideResolver(undefined); }
   });
 
   it('fragmentStages lists primary + extra stages without duplicates', () => {

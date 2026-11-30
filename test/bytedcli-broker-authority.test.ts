@@ -24,6 +24,16 @@ const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
 describe('frozen peer business authority',()=>{
+  it('freezes the administrator Git host and fences missing or changed host configuration', async () => {
+    const f=setup(), push=parseBytedcliOperation(['botmux-git','push','--repo','ecom/mix','--branch','topic/test','--commit','a'.repeat(40)]);
+    expect(await resolve(f,push)).toMatchObject({ok:false,errorCode:'git_host_required'});
+    let policy={...f.deps.policy(f.ds)!,gitHost:'code.example.com'};
+    const deps={...f.deps,policy:()=>policy};
+    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},push);
+    expect(result).toMatchObject({ok:true,authority:{gitHost:'code.example.com',executionIdentity:'actor'}});
+    policy={...policy,gitHost:'another.example.com'};
+    if(result.ok)expect(await result.authority.recheck()).toBe('policy_changed');
+  });
   it('unknown requires a verified personal actor and follows authority revocation',async()=>{
     const unknown=parseBytedcliOperation(['unreviewed','mutate']);
     const f=setup();const result=await resolve(f,unknown);expect(result.ok).toBe(true);
