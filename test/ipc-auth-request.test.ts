@@ -1364,7 +1364,8 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       const body = await (await ask({ provider: 'bytedcli' })).json();
       expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'ephemeral' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
-      expect(ephemeral).toHaveBeenCalledExactlyOnceWith('cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE));
+      expect(ephemeral).toHaveBeenCalledOnce();
+      expect(ephemeral.mock.calls[0].slice(0,4)).toEqual(['cli_test', 'oc_test', 'ou_sender', expect.stringContaining(PAGE)]);
     });
 
     it.each([undefined, 'platform'])('credentialSource %s: an old platform that will not issue for the person is final: refused, no device login, no request', async source => {

@@ -10,6 +10,21 @@ let server:Server|undefined;const roots:string[]=[];
 afterEach(async()=>{server?.closeAllConnections();await new Promise<void>(resolve=>server?server.close(()=>resolve()):resolve());server=undefined;for(const dir of roots.splice(0))rmSync(dir,{recursive:true,force:true});});
 async function host(handler:Parameters<typeof createServer>[0]){server=createServer(handler as any);await new Promise<void>(r=>server!.listen(0,'127.0.0.1',r));return (server.address() as any).port;}
 describe('sandbox broker client',()=>{
+  it.each([
+    ['codebase', 'repo', 'branch', 'create', '--help'],
+    ['codebase', 'repo', 'branch', 'get', '--help'],
+    ['auth', 'get-codebase-jwt-token'],
+  ])('reports unsupported operations before contacting the broker: %j', async (...argv) => {
+    let calls = 0, stdout = '', stderr = '';
+    const port = await host((_req:any, res:any) => { calls++; res.end(); });
+    const code = await runBytedcliExecClient({ sessionId:'s', port, argv,
+      stdout:b => stdout += b, stderr:b => stderr += b });
+    expect(code).toBe(77);
+    expect(calls).toBe(0);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('unsupported_operation');
+    expect(stderr).not.toContain('broker_request_failed');
+  });
   it.each(['read','write'] as const)('verifies a host manual %s declaration against the submitted argv',async effect=>{
     const argv=['new-business','inspect','--id','3','--check-only=false'],op=parseBytedcliOperation(argv);
     const declarations=[{path:['new-business','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1},
