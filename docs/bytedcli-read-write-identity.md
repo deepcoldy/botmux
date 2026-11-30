@@ -145,6 +145,18 @@ Bot 使用同一种版本化对象，例如：
 
 同一执行轮的已派发写入，以及手动声明的已派发读取 request ID 不因策略修改、修复、删除或缓存清理再次执行，也不重新取票。修改读写声明不会使同一请求再次执行；历史写入结果未知不会被后来的 read 声明降级。新的显式执行轮或 worker 代次遵循原退休合同，才能作为新的执行处理。客户端没有自动重试；结果未知时保留 request ID 和审计，先核对上游结果，再由真人决定是否发起新操作。
 
+## 混合模式 Git 推送
+
+混合模式现在支持 `git push`、`git push -u origin 分支` 和 `git push -u origin HEAD:目标分支`。使用会话 PATH 中的 Git wrapper，不需要切换身份模式。`gitCommitIdentity` 仍单独控制本地 author/committer；远端推送始终需要本轮已核验真人的授权。目录里的 `git.push` 允许继承、actor、deny，不能配置机器身份例外。
+
+先设置本 Bot 的 `triggerUserAuth.gitHost`（例如 `code.example.com`）；本地 remote 的 HTTPS/SCP/SSH 域名必须与它一致。未配置或不匹配时，在推送前拒绝。该域名由 daemon 从 Bot 配置冻结，不接受客户端上传的宿主地址；排队或推送期间配置变化会使旧授权失效。
+
+客户端固定仓库、源提交 SHA 和目标分支，再将相对该远端 tracking refs 的增量 bundle 送给宿主。宿主在新的空裸仓库中校验前置提交和 bundle，并用该人的 Codebase 授权推送。工作区路径、Git 配置、hooks、远端 credential helper 和可执行程序均不进入宿主。ByteCloud/Codebase JWT 只存在于宿主的隔离请求中，不通过 SSH、askpass 或认证导出交给 Agent。
+
+目前限配置域名上的普通分支、单 ref、SHA-1 仓库和 2 MiB 增量提交包；force、delete、mirror、tags、任意 URL、Git 全局 `-c` 配置覆盖和自定义 push refspec 均拒绝。目标存在且非快进时返回明确失败；已经开始推送后无法确认远端结果时，返回 `write_outcome_unknown`，客户端退出码为 75，先检查目标分支再决定是否发起新的推送。确认成功后才更新本地 tracking ref；`-u` 的本地更新失败会说明远端已成功，不能据此再次推送。
+
+这个适配器只接管普通 Git push。原生凭据导出、独立 Codebase/Bits 命令以及 MR create 的 `--push` 等工作流仍受原边界限制。macOS、remote、adopt 和其他不满足严格会话前提的组合没有因此获得新的凭据路径。
+
 ## 支持条件
 
 当前只支持 Linux、本地受管 PTY/Tmux、proven 执行身份、真实 allowlist 文件隔离和独立 PID namespace、宿主 loopback 或受管且验签的精确 loopback 代理，以及新的冷启动进程。模型认证支持 Claude Code 的实际私有凭据副本，或 Codex isolated auth / isolated instance。

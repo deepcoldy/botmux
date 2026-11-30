@@ -283,6 +283,10 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
     label: '凭证：不得转发 / 落盘', gateLabel: '仅 trigger-user 鉴权会话',
   },
   {
+    key: 'ai.credentials.bytecloud_mixed_mode', block: 'credentials', stage: 'new', kind: 'editable',
+    label: '凭证：ByteCloud 混合模式 Git 推送', gateLabel: '仅 ByteCloud 混合模式会话',
+  },
+  {
     key: 'ai.credentials.on_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
     label: '凭证：飞书鉴权失败处理流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内、且会话未启用飞书托管绑定时注入',
   },
