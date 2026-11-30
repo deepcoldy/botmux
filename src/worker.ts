@@ -2752,7 +2752,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   if ((msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_turn_dropped'
-    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted') {
+    || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
+    || msg.type === 'turn_input_superseded') {
     delete context.scope.execution;
     delete context.scope.runtime;
     delete context.scope.operationId;
@@ -18445,6 +18446,16 @@ function bridgeIngest(): void {
   for (const t of expired) {
     if (t.contentFingerprint) bridgeFingerprintScanLastMs.delete(t.contentFingerprint);
     journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
+    // Only settle ordinary (non-durable) turns here: durable attempts keep
+    // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
+    if (!t.isLocal && t.turnId && t.dispatchAttempt === undefined && typeof send === 'function') {
+      send({
+        type: 'turn_input_superseded',
+        turnId: t.turnId,
+        reason: 'bridge_mark_expired',
+        rememberTerminal: false,
+      });
+    }
     log(`Bridge mark expired (${Math.round(BRIDGE_PENDING_TURN_TTL_MS / 1000)}s without a matching jsonl user line, or held past the queue cap) (turnId=${t.turnId}) — dropped to prevent rotation-fallback scan loop.`);
   }
   // Drain secondary paths first so any trailing assistant text on an old
@@ -19008,6 +19019,16 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (dropped.absorbedIntoTurnId && typeof dropQueuedTurnRecord === 'function'
       && dropQueuedTurnRecord(dropped.turnId, dropped.dispatchAttempt, { tombstone: dropped.dispatchAttempt === undefined })) {
       droppedAbsorbedFromQueue = true;
+    }
+    // Only settle ordinary (non-durable) turns here: durable attempts are
+    // owned by turn_terminal / durable_expiry_ready and must not release their
+    // acceptedInputTurns guard while durableTurnInFlight / lease recovery runs.
+    if (!dropped.isLocal && dropped.turnId && dropped.dispatchAttempt === undefined && typeof send === 'function') {
+      send({
+        type: 'turn_input_superseded',
+        turnId: dropped.turnId,
+        reason: 'bridge_head_of_line_dropped',
+      });
     }
     log(`Bridge journal cleared for head-of-line dropped turn ${dropped.turnId.substring(0, 8)} `
       + `— it produced no assistant text and a newer turn started`);
@@ -19616,6 +19637,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         && dropQueuedTurnRecord(turn.turnId, turn.dispatchAttempt, { tombstone: turn.dispatchAttempt === undefined })
         && typeof writeCliPidMarker === 'function') {
         writeCliPidMarker();
+      }
+      if (!turn.isLocal && turn.turnId && turn.dispatchAttempt === undefined && typeof send === 'function') {
+        send({
+          type: 'turn_input_superseded',
+          turnId: turn.turnId,
+          reason: 'bridge_rate_limited',
+        });
       }
       continue;
     }
@@ -23653,10 +23681,20 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
             turn.dispatchAttempt,
           );
           settledByTerminal.add(turn);
-        } else if (!turn.isLocal && turn.turnId.startsWith('om_')) {
-          // A prior submit notice may suppress another notification, but must
-          // never suppress closure of an eagerly published thinking display.
-          displayRetirements.push(turn);
+        } else if (!turn.isLocal && turn.turnId) {
+          if (typeof send === 'function') {
+            send({
+              type: 'turn_input_superseded',
+              turnId: turn.turnId,
+              reason: 'structured_pre_start_expired',
+              rememberTerminal: false,
+            });
+          }
+          if (turn.turnId.startsWith('om_')) {
+            // A prior submit notice may suppress another notification, but must
+            // never suppress closure of an eagerly published thinking display.
+            displayRetirements.push(turn);
+          }
         }
         // Publish/retire N before a synchronous immediate restart can clear the
         // current exact identity in killCli(). The callback still installs the
@@ -32319,6 +32357,22 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number): 
     // it in the same explicit mutation path; leaving completion production to
     // a later transcript event can strand fallback output indefinitely.
     emitReadyCodexTurns();
+  }
+  // Durable attempts (dispatchAttempt !== undefined) are settled by
+  // emitDurableTerminal -> turn_terminal. Ordinary (non-durable) turns only
+  // surface user_notify/stuck_warning on submit failure, which does not clear
+  // ds.acceptedInputTurns — settle their exact entry here so a dropped submit
+  // cannot poison hasUnsettledAcceptedInput for the rest of this generation.
+  if (dispatchAttempt === undefined
+    && (dropped || droppedStructured)
+    && !(dropped?.isLocal ?? droppedStructured?.isLocal)
+    && typeof send === 'function') {
+    send({
+      type: 'turn_input_superseded',
+      turnId: bridgeTurnId,
+      reason: 'submit_failed_bridge_mark_dropped',
+      rememberTerminal: false,
+    });
   }
 }
 
