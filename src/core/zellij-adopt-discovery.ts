@@ -56,10 +56,6 @@ function canonPath(p: string | undefined): string | undefined {
   return out.length > 1 && out.endsWith('/') ? out.slice(0, -1) : out;
 }
 
-function cliIdForProc(pid: number, filterCliId?: CliId, filterExecutable?: string): CliId | undefined {
-  return cliIdFromCommArgv(readComm(pid), readCmdline(pid), filterCliId, filterExecutable);
-}
-
 /** BFS the process tree under rootPid collecting every known CLI process with
  *  its cwd, for matching against dump-layout panes. Interpreter-wrapper chains
  *  (e.g. an fnm shim `node …/bin/codex` whose child is the native `codex`
@@ -74,13 +70,19 @@ function findAllClisUnder(
   filterExecutable?: string,
 ): Array<{ pid: number; cliId: CliId; cwd?: string }> {
   const found: Array<{ pid: number; cliId: CliId; cwd?: string }> = [];
+  const nativeTraeRoots = new Set<number>();
+  const unresolvedTraeTitles: number[] = [];
   const parentOf = new Map<number, number>();
   let current = [rootPid];
   for (let depth = 0; depth <= maxDepth && current.length > 0; depth++) {
     const next: number[] = [];
     for (const pid of current) {
-      const cliId = cliIdForProc(pid, filterCliId, filterExecutable);
+      const comm = readComm(pid);
+      const cliId = cliIdFromCommArgv(comm, readCmdline(pid), filterCliId, filterExecutable);
       if (cliId) found.push({ pid, cliId, cwd: canonPath(readCwd(pid)) });
+      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex')) nativeTraeRoots.add(pid);
+      // readComm resolves this CoCo/TRAE alias using the loaded executable when possible.
+      if (comm === 'traecli' || comm === '.traecli') unresolvedTraeTitles.push(pid);
       for (const ch of getChildPids(pid)) { parentOf.set(ch, pid); next.push(ch); }
     }
     current = next;
@@ -92,7 +94,14 @@ function findAllClisUnder(
     while (p !== undefined && parentOf.has(p)) { p = parentOf.get(p); if (p === anc) return true; }
     return false;
   };
-  return found.filter(m => !found.some(n => n.pid !== m.pid && n.cliId === m.cliId && isAncestor(m.pid, n.pid)));
+  // A native TRAE process owns the pane; its nested TRAE instances are
+  // subagents. An unresolved alias proves neither its shim nor its children
+  // are the interactive TRAE root. Keep other CLI families independent.
+  const roots = found.filter(m => m.cliId !== 'traex' || (
+    !found.some(n => nativeTraeRoots.has(n.pid) && isAncestor(n.pid, m.pid))
+    && !unresolvedTraeTitles.some(pid => isAncestor(pid, m.pid) || (!nativeTraeRoots.has(m.pid) && isAncestor(m.pid, pid)))
+  ));
+  return roots.filter(m => !roots.some(n => n.cliId === m.cliId && isAncestor(m.pid, n.pid)));
 }
 
 /** comm values that are never a pane process — transient scan/client tooling
