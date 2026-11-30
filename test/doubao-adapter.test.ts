@@ -25,19 +25,30 @@ vi.mock('node:child_process', () => {
   const actual = require('node:child_process') as typeof import('node:child_process');
   return {
     ...actual,
-    execFile: (...rawArgs: unknown[]) => {
+    spawn: (...rawArgs: unknown[]) => {
       if (!execFileHandler) {
-        return (actual.execFile as (...args: unknown[]) => unknown)(...rawArgs);
+        return (actual.spawn as (...args: unknown[]) => unknown)(...rawArgs);
       }
-      const [file, args, opts, cb] = rawArgs as [
+      const [file, args, opts] = rawArgs as [
         string,
         string[],
         ExecFileOpts,
-        (err: Error | null, stdout: string, stderr: string) => void,
       ];
       execFileCalls.push({ file, args, opts });
-      execFileHandler(file, args, opts, cb);
-      return undefined;
+      const { EventEmitter } = require('node:events') as typeof import('node:events');
+      const { PassThrough } = require('node:stream') as typeof import('node:stream');
+      const child = new EventEmitter() as import('node:child_process').ChildProcess;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      execFileHandler(file, args, opts, (err, stdout, stderr) => {
+        queueMicrotask(() => {
+          child.stdout!.emit('data', Buffer.from(stdout));
+          child.stderr!.emit('data', Buffer.from(stderr));
+          child.emit('close', err ? 1 : 0, null);
+        });
+      });
+      return child;
     },
   };
 });
