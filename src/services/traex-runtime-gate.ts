@@ -436,8 +436,11 @@ export async function acquireTraexRuntimeLease(
           domain: {
             domainKey: 'private',
             skillsDir: '',
+            coordinationRoot: '',
             registryPath: 'private',
             lockPath: '',
+            legacyLockPath: '',
+            legacyRegistryPath: '',
           },
           snapshot,
           occupancyOnly: false,
@@ -578,7 +581,15 @@ export interface TraexRuntimeOccupancyInput {
 function privateOccupancyLease(releaseDir: string): TraexRuntimeLease {
   return {
     occupantId: '',
-    domain: { domainKey: 'private', skillsDir: '', registryPath: '', lockPath: '' },
+    domain: {
+      domainKey: 'private',
+      skillsDir: '',
+      coordinationRoot: '',
+      registryPath: '',
+      lockPath: '',
+      legacyLockPath: '',
+      legacyRegistryPath: '',
+    },
     snapshot: { comboKey: '', dir: '', traexPath: releaseDir, reused: false, snapshot: false },
     occupancyOnly: true,
     async markRunning() { /* private cache: nothing to record */ },
@@ -782,6 +793,10 @@ export function precheckTraexRuntime(input: {
   if (resolution.kind !== 'ready') {
     return { state: 'unknown', detail: `${resolution.reason}${resolution.detail ? `: ${resolution.detail}` : ''}` };
   }
+  // Advisory only: this deliberately does NOT seed the relocated registry from
+  // the legacy in-skills file. The authoritative seed runs under the new
+  // domain's flock inside acquireTraexRuntimeStart, so a scheduler precheck can
+  // never race a worker's registration and clobber it.
   const occupants = readTraexRuntimeOccupants(resolution.domain);
   if (!occupants) return { state: 'unknown', detail: 'registry unreadable' };
   const now = input.now ?? Date.now();
