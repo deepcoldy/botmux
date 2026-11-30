@@ -55,7 +55,7 @@ import {
 } from '../../src/services/antigravity-transcript.js';
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
-import { inputForcesSerialTurn } from '../../src/utils/pending-input-queue.js';
+import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
@@ -310,6 +310,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'settledAbsorbedTurnsByKey') return (scope.settledAbsorbedTurnsByKey ??= new Map());
   if (key === 'absorbedMarkerWrittenAtMsByKey') return (scope.absorbedMarkerWrittenAtMsByKey ??= new Map());
   if (key === 'resolveAbsorbedTurnCoverage') return resolveAbsorbedTurnCoverage;
+  if (key === 'resolveInitEffectivePrompt') return resolveInitEffectivePrompt;
   if (key === 'compatibleAuthorityPrincipal') return compatibleAuthorityPrincipal;
   if (key === 'bytecloudBrokerEnabled') return bytecloudBrokerEnabled;
   if (key === 'attributableSupersededFinalMarkers') return attributableSupersededFinalMarkers;

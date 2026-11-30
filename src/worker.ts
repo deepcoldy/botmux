@@ -310,6 +310,7 @@ import {
   promoteInteractiveInputPastQuotaSchedules,
   pendingInputAllowsTypeAhead,
   resolveInitialPromptDelivery,
+  resolveInitEffectivePrompt,
   shouldArmSpawnArgvInitialPromptBusy,
   shouldTrackArgvBakedFirstPrompt,
   shouldDeferArgsBakedDurablePrompt,
@@ -317,6 +318,7 @@ import {
   shouldStopPendingBatch,
   terminalReleasesDurableTurn,
   type PendingCliInput,
+  type SpawnEffectiveInitialPrompt,
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
 } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
@@ -2348,6 +2350,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       // and the deferred catalog untouched: a not-sent/failed engagement falls
       // back to paste, which must still write the self-contained prompt.
       const firstTurnCatalog = cfg.cliId === 'traex' ? deferredPluginSkillCatalog : null;
+      const firstTurnPendingFingerprint = pendingInitialSkillCatalogFingerprint;
       const initialTraexContext = cfg.cliId === 'traex'
         ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt)
         : undefined;
@@ -2372,11 +2375,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const first = await engine.sendFirstTurn(firstTurnPrompt, firstIdentity,
         (tid) => codexRolloutProbe(cfg.cliId, tid, firstTurnPrompt, 12_000));
       freshDeliveryOwned = first.outcome !== 'not-sent';
-      if (freshDeliveryOwned && firstTurnCatalog && deferredPluginSkillCatalog === firstTurnCatalog) {
-        // The frame left with the catalog inside it; never attach it again.
-        deferredPluginSkillCatalog = null;
-        deferredPluginSkillCatalogDigest = undefined;
-      }
       // restart/close may have settled this exact attempt as ambiguous while the
       // rollout probe was pending. Fence before ANY durable/bridge/global engine
       // mutation; a superseded delivery is never pasted or re-queued.
@@ -2390,6 +2388,19 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         log('Codex RPC fresh first turn: frame not dispatched → falling back to paste (safe, single execution)');
         clearRpcEnginePidMarker();
         return 'not-engaged';
+      }
+      if (firstTurnCatalog && deferredPluginSkillCatalog === firstTurnCatalog) {
+        // The frame left with the catalog inside it; never attach it again.
+        if (deferredPluginSkillCatalogFingerprint !== undefined) {
+          deliveredPluginSkillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+        }
+        deferredPluginSkillCatalog = null;
+        deferredPluginSkillCatalogDigest = undefined;
+        deferredPluginSkillCatalogFingerprint = undefined;
+      } else if (firstTurnPendingFingerprint !== undefined
+        && pendingInitialSkillCatalogFingerprint === firstTurnPendingFingerprint) {
+        deliveredPluginSkillCatalogFingerprint = firstTurnPendingFingerprint;
+        pendingInitialSkillCatalogFingerprint = undefined;
       }
       if (first.outcome === 'accepted') {
         // Acknowledged (or rollout-evidenced) first turn on the fresh thread.
@@ -3308,6 +3319,9 @@ let deferredPluginSkillCatalog: string | null = null;
 let deferredPluginSkillCatalogDigest: string | undefined;
 let deliveredPluginSkillCatalogFingerprint: string | undefined;
 let deferredPluginSkillCatalogFingerprint: string | undefined;
+/** Fingerprint of a plugin Skill catalog embedded directly into the opening
+ *  prompt (not deferred) and awaiting actual CLI delivery confirmation. */
+let pendingInitialSkillCatalogFingerprint: string | undefined;
 
 /** A catalog parked as an RPC sidecar travels outside `content`. If the item
  * is later written through a plain-text transport (paste fallback after the
@@ -3357,7 +3371,14 @@ function attachDeferredPluginSkillCatalog(item: PendingCliInput): void {
     item.codexAppInput = withCodexAppContext(item.codexAppInput,
       'botmux_plugin_skills', deferredPluginSkillCatalog, 'application');
   }
-  deliveredPluginSkillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+  // Stage the refreshed catalog fingerprint on the item itself so flushPending
+  // promotes it only after submission succeeds (and any older opening-prompt
+  // fingerprint already on `item` cannot clobber this newer catalog).
+  if (deferredPluginSkillCatalogFingerprint !== undefined) {
+    item.skillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+  } else {
+    delete item.skillCatalogFingerprint;
+  }
   deferredPluginSkillCatalog = null;
   deferredPluginSkillCatalogDigest = undefined;
   deferredPluginSkillCatalogFingerprint = undefined;
@@ -3469,7 +3490,17 @@ function refreshCliPluginGeneration(
   deferredPluginSkillCatalog = generation.deferredSkillCatalog ?? null;
   deferredPluginSkillCatalogDigest = generation.skillCatalogDigest;
   deferredPluginSkillCatalogFingerprint = generation.deferredSkillCatalog ? generation.skillCatalogFingerprint : undefined;
-  if (!generation.deferredSkillCatalog) deliveredPluginSkillCatalogFingerprint = generation.skillCatalogFingerprint;
+  if (generation.deferredSkillCatalog) {
+    pendingInitialSkillCatalogFingerprint = undefined;
+  } else if (generation.skillCatalog) {
+    // Embedded into cfg.prompt; only promote to deliveredPluginSkillCatalogFingerprint
+    // once this opening prompt crosses an actual delivery boundary (flushPending
+    // submit, argv spawn, or non-not-sent RPC), never merely at generation time.
+    pendingInitialSkillCatalogFingerprint = generation.skillCatalogFingerprint;
+  } else {
+    pendingInitialSkillCatalogFingerprint = undefined;
+    deliveredPluginSkillCatalogFingerprint = generation.skillCatalogFingerprint;
+  }
   log(`Plugin generation refreshed: ${generation.pluginManifest.pluginIds.join(', ') || '(none)'}`);
 }
 
@@ -3956,6 +3987,9 @@ let argvDurableInitialPromptCompletion: {
 let lastSpawnQueuedInitialPrompt: string | undefined;
 let lastSpawnStructuredArgvPrompt: string | undefined;
 let lastSpawnQueuedInitialPromptLogicalContent: string | undefined;
+let lastSpawnEffectiveInitialPrompt: string | undefined;
+let lastSpawnEffectivePromptCodexAppInput: CodexAppTurnInput | undefined;
+let lastSpawnInitialSkillCatalogFingerprint: string | undefined;
 
 function watchArgvDurableInitialPromptCompletion(opts: {
   baseline: number;
@@ -35651,6 +35685,18 @@ async function flushPending(): Promise<void> {
           turnId: item.turnId, bridgeTurnId, dispatchAttempt: item.dispatchAttempt,
         });
       }
+      if (item.skillCatalogFingerprint && result?.submitted !== false) {
+        deliveredPluginSkillCatalogFingerprint = item.skillCatalogFingerprint;
+        delete item.skillCatalogFingerprint;
+        if (typeof traexAutoModelRuntimeEligible === 'function'
+          && traexAutoModelRuntimeEligible()
+          && typeof publishActiveRuntime === 'function') {
+          publishActiveRuntime({
+            model: lastInitConfig?.model,
+            reasoningEffort: lastInitConfig?.reasoningEffort,
+          });
+        }
+      }
       // Exact owned history match: the model's own log holds this input.
       // Sent after any session id persistence so the daemon resolves the
       // same native conversation that the match was attributed to.
@@ -37852,7 +37898,7 @@ async function spawnCli(
      *  the module-global callback installed by a newer generation. */
     traexSpawnAbandonRef?: { current?: () => Promise<void> };
   } = {},
-): Promise<void> {
+): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
   if (closeRequested) throw new CliSpawnSupersededError();
   const traexSpawnAbandonRef: { current?: () => Promise<void> } = {};
   const bodyOpts = { ...opts, traexSpawnAbandonRef };
@@ -37893,6 +37939,7 @@ async function spawnCli(
     // authoritative reattach probe and the post-spawn receipt observer can decide.
     if (rejectionSettlement !== 'observe_only') {
       cfg.prompt = '';
+      pendingInitialSkillCatalogFingerprint = undefined;
       initialInputOwnershipPending = false;
     }
   }
@@ -37938,11 +37985,12 @@ async function spawnCli(
       if (outcome === 'refused') log(`Daemon refused runtime reservation ${binding.bindingId}; the lifecycle operation that owns the session takes over`);
       throw new CliSpawnSupersededError();
     }
+    let spawnOutcome: SpawnEffectiveInitialPrompt<CodexAppTurnInput>;
     try {
       // Every reserved runtime needs its own snapshot: a failed predecessor
       // may have lost its deferred announcement when its binding was aborted.
       setCaptureIdentity(currentBotmuxTurnId, currentBotmuxDispatchAttempt, currentBotmuxCallerOpenId, true);
-      await spawnCliBody(cfg, bodyOpts);
+      spawnOutcome = await spawnCliBody(cfg, bodyOpts);
     }
     catch (error) {
       const abandon = traexSpawnAbandonRef.current;
@@ -37959,6 +38007,7 @@ async function spawnCli(
       throw error;
     }
     await publishRuntimeContract(binding);
+    return spawnOutcome;
   }, execution);
 }
 
@@ -38032,7 +38081,7 @@ function settleAdoptedTraexRuntime(
 async function spawnCliBody(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: Parameters<typeof spawnCli>[1] = {},
-): Promise<void> {
+): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -38059,6 +38108,10 @@ async function spawnCliBody(
   remoteRunnerRecoveredTurnInFlight = false;
   remoteRunnerRecoveredTurnIdentity = undefined;
   lastSpawnPersistentReattach = false;
+  lastSpawnEffectiveInitialPrompt = cfg.prompt;
+  lastSpawnEffectivePromptCodexAppInput = cfg.promptCodexAppInput;
+  if (!opts.pluginGenerationPrepared) pendingInitialSkillCatalogFingerprint = undefined;
+  lastSpawnInitialSkillCatalogFingerprint = pendingInitialSkillCatalogFingerprint;
   // Probed once at the early gate and reused at the final child-env gate so a
   // launch runs --version/--help only once; profile FILES are re-read at both
   // gates (the late scan still catches a deletion mid-setup).
@@ -38310,7 +38363,11 @@ async function spawnCliBody(
     renderer?.markNewTurn();
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (orca): observing ${cfg.adoptOrcaIdentity.terminalHandle}`);
-    return;
+    return {
+      effectiveInitialPrompt: cfg.prompt,
+      effectivePromptCodexAppInput: cfg.promptCodexAppInput,
+      effectiveInitialSkillCatalogFingerprint: undefined,
+    };
   }
 
   if (cfg.adoptMode && cfg.adoptSource === 'herdr' && cfg.adoptHerdrSessionName && (cfg.adoptHerdrPaneId || cfg.adoptHerdrTarget)) {
@@ -38377,7 +38434,11 @@ async function spawnCliBody(
     renderer?.markNewTurn();
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (herdr): observing ${cfg.adoptHerdrSessionName}:${target} (${cols}x${rows})`);
-    return;
+    return {
+      effectiveInitialPrompt: cfg.prompt,
+      effectivePromptCodexAppInput: cfg.promptCodexAppInput,
+      effectiveInitialSkillCatalogFingerprint: undefined,
+    };
   }
 
   // ── Adopt mode: pipe-pane the user's existing tmux pane (no attach) ──
@@ -38444,7 +38505,11 @@ async function spawnCliBody(
     const target = cfg.adoptZellijPaneId ? `${cfg.adoptZellijSession}/${cfg.adoptZellijPaneId}` : cfg.adoptTmuxTarget;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (${effectiveBackendType}): observing ${target} (${cols}x${rows})`);
-    return;
+    return {
+      effectiveInitialPrompt: cfg.prompt,
+      effectivePromptCodexAppInput: cfg.promptCodexAppInput,
+      effectiveInitialSkillCatalogFingerprint: undefined,
+    };
   }
 
   // An adopt generation owns only an observer. Missing/corrupt terminal
@@ -38486,7 +38551,12 @@ async function spawnCliBody(
   if (agyTransport === 'acp' && ['riff', 'mojo', 'remote-runner', 'orca'].includes(cfg.backendType)) {
     throw new Error('Antigravity ACP requires a local process backend.');
   }
-  const createAdapter = () => createCliAdapterSync(effectiveCliId, cfg.cliPathOverride, {
+  // Keep launch-local executable overrides (e.g. a frozen TraeX snapshot/viewer
+  // binary) in this local variable instead of cloning `cfg`: replacing `cfg`
+  // silently forked plugin-generation mutations away from `msg`/`lastInitConfig`
+  // and made `codexRpcEligible(cfg)` misread the snapshot as a legacy path.
+  let effectiveCliPathOverride = cfg.cliPathOverride;
+  const createAdapter = () => createCliAdapterSync(effectiveCliId, effectiveCliPathOverride, {
     configDir: cfg.cliConfigDir, antigravityTransport: agyTransport,
   });
   cliAdapter = createAdapter();
@@ -40363,7 +40433,7 @@ async function spawnCliBody(
     traexSpawnLeaseContext = viewer.context;
     traexRuntimeLeaseContext = viewer.context;
     setLocalTraexSpawnAbandon(viewer.context.abandon);
-    cfg = { ...cfg, cliPathOverride: viewer.cliPathOverride };
+    effectiveCliPathOverride = viewer.cliPathOverride;
     cliAdapter = createAdapter();
     traexConfiguredEntryAtSpawn = {
       generation: cliSpawnGeneration,
@@ -40529,8 +40599,8 @@ async function spawnCliBody(
       if (gate.lease.snapshot.snapshot) {
         // Exec the verified private copy instead of the mutable install entry.
         // For a pinned runtime the operator's config is not rewritten; only
-        // this process's launch object is overridden.
-        cfg = { ...cfg, cliPathOverride: gate.lease.snapshot.traexPath };
+        // this process's launch executable override is updated locally.
+        effectiveCliPathOverride = gate.lease.snapshot.traexPath;
         cliAdapter = createAdapter();
       }
       log(
@@ -40591,6 +40661,9 @@ async function spawnCliBody(
     await preTrustCliWorkspace(cfg, cliAdapter);
   }
   if (spawnGeneration !== cliSpawnGeneration) throw new CliSpawnSupersededError();
+  lastSpawnEffectiveInitialPrompt = cfg.prompt;
+  lastSpawnEffectivePromptCodexAppInput = cfg.promptCodexAppInput;
+  lastSpawnInitialSkillCatalogFingerprint = willReattachPersistent ? undefined : pendingInitialSkillCatalogFingerprint;
   promptReadyEdgesAtFreshCliStart = willReattachPersistent ? -1 : promptReadyEdges;
 
   // Re-arm the startup-commands one-shot ONLY for a genuinely fresh CLI process.
@@ -40727,7 +40800,7 @@ async function spawnCliBody(
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
         BOTMUX_SESSION_ID: cfg.sessionId,
       },
-      { botmuxSessionProfile: basename(cfg.cliPathOverride ?? '') === 'hermes-botmux-session' },
+      { botmuxSessionProfile: basename(effectiveCliPathOverride ?? '') === 'hermes-botmux-session' },
     )
     : undefined;
   // Exact native identities survive worker/CLI replacement. No latest-session guessing.
@@ -40981,6 +41054,7 @@ async function spawnCliBody(
     preparedDeferredContent: preparedDeferredInput?.content,
     defer: deferInitialPrompt,
     willReattachPersistent,
+    passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
   });
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
@@ -41165,7 +41239,7 @@ async function spawnCliBody(
       && !cfg.adoptMode && !willReattachPersistent && !codexAppResume
     ? await codexLaunchReasoningEffort(
       cfg,
-      cfg.cliId === 'codex' ? cliAdapter.resolvedBin : resolveCommandReal(cfg.cliPathOverride ?? 'codex'),
+      cfg.cliId === 'codex' ? cliAdapter.resolvedBin : resolveCommandReal(effectiveCliPathOverride ?? 'codex'),
       // Same CODEX_HOME the child gets below (read-isolation home, then the
       // instance-pool binding): the catalogue depends on its config.toml.
       codexLaunchCatalogEnv({
@@ -41847,7 +41921,7 @@ async function spawnCliBody(
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
-  const hermesUsesBotmuxSessionProfile = basename(cfg.cliPathOverride ?? '') === 'hermes-botmux-session';
+  const hermesUsesBotmuxSessionProfile = basename(effectiveCliPathOverride ?? '') === 'hermes-botmux-session';
   hermesBridgeDbPath = cfg.cliId === 'hermes'
     ? resolveHermesStateDbPath(
       { ...childEnv, ...perBotInjectEnv },
@@ -43361,7 +43435,7 @@ async function spawnCliBody(
   if (isCodexFamilyCliId(cfg.cliId)
       && cfg.serviceTier && cfg.serviceTier !== 'default' && !remoteWsUrl) {
     const tierCheck = await validateCodexServiceTier({
-      cliBin: cfg.cliId === 'codex' ? cliAdapter.resolvedBin : resolveCommandReal(cfg.cliPathOverride ?? 'codex'),
+      cliBin: cfg.cliId === 'codex' ? cliAdapter.resolvedBin : resolveCommandReal(effectiveCliPathOverride ?? 'codex'),
       env: buildEffectiveChildEnv({ base: childEnv, botEnv: perBotInjectEnv }),
       model: cfg.model,
       serviceTier: cfg.serviceTier,
@@ -46211,6 +46285,11 @@ async function spawnCliBody(
     restoreMojoLivePatchAfterRespawn();
     markPromptReady();
   }
+  return {
+    effectiveInitialPrompt: cfg.prompt,
+    effectivePromptCodexAppInput: cfg.promptCodexAppInput,
+    effectiveInitialSkillCatalogFingerprint: lastSpawnInitialSkillCatalogFingerprint,
+  };
 }
 
 /**
@@ -52359,7 +52438,21 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           throw new Error('codex RPC resume: could not replace stale --remote pane; aborting init');
         }
         spawnCliReconciledActivationToken = undefined;
-        await spawnCli(msg, { pluginGenerationPrepared: rpcPluginGenerationPrepared, retryPaneAgentStart: !msg.restartAttemptId });
+        const spawnResult = await spawnCli(msg, { pluginGenerationPrepared: rpcPluginGenerationPrepared, retryPaneAgentStart: !msg.restartAttemptId });
+        const {
+          effectiveInitialPrompt,
+          effectivePromptCodexAppInput,
+          effectiveInitialSkillCatalogFingerprint,
+        } = resolveInitEffectivePrompt({
+          spawnResult,
+          lastSpawnEffectiveInitialPrompt,
+          lastSpawnEffectivePromptCodexAppInput,
+          lastSpawnInitialSkillCatalogFingerprint,
+          fallbackPrompt: msg.prompt,
+          fallbackPromptCodexAppInput: msg.promptCodexAppInput,
+          fallbackPendingSkillCatalogFingerprint: pendingInitialSkillCatalogFingerprint,
+        });
+        pendingInitialSkillCatalogFingerprint = undefined;
         if (traexAutoModelRuntimeEligible()) publishActiveRuntime({ model: msg.model, reasoningEffort: msg.reasoningEffort });
         await prepareCodexNativeTitleGeneration(msg, codexRpcEngine);
         if (codexRpcEngine) armRpcStartupDialogDismiss(); // boundary #4: keep the --remote pane from freezing on a startup dialog
@@ -52445,7 +52538,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const deferInitialPrompt = lastSpawnDeferInitialPrompt;
         const argvEvidenceStartedAtMs = Date.now();
         let argvBridgeTurnId: string | undefined;
-        if (msg.prompt && cliAdapter?.passesInitialPromptViaArgs && !deferInitialPrompt && codexBridgeFallbackActive()) {
+        if (effectiveInitialPrompt && cliAdapter?.passesInitialPromptViaArgs && !deferInitialPrompt && codexBridgeFallbackActive()) {
           // Arm inputDeliveryEvidence BEFORE codexBridgeMarkPendingTurn so any
           // bufferedUnmatched transcript record replayed inside mark() is not
           // overwritten by a later start() call.
@@ -52462,7 +52555,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // Mark it here before the CLI starts processing; late-attach is fine
           // because CodexBridgeQueue is path-agnostic until ingest discovers the
           // transcript file.
-          argvBridgeTurnId = codexBridgeMarkPendingTurn(msg.prompt, preArgvTurnId, msg.dispatchAttempt);
+          argvBridgeTurnId = codexBridgeMarkPendingTurn(effectiveInitialPrompt, preArgvTurnId, msg.dispatchAttempt);
           if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):
@@ -52528,19 +52621,19 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           !initialTurnCancelled
           && lastSpawnPersistentReattach
           && !msg.resume
-          && msg.prompt
+          && effectiveInitialPrompt
           && !codexRpcEngine
           && cliAdapter?.durableInitialPromptViaArgs === true
           && cliAdapter.findInitialPromptArgSubmission
         ) {
-          const probeResult = cliAdapter.findInitialPromptArgSubmission(0, msg.prompt);
+          const probeResult = cliAdapter.findInitialPromptArgSubmission(0, effectiveInitialPrompt);
           const resumeCmd = cliAdapter.buildResumeCommand?.({ sessionId, cliSessionId: undefined });
           const ownedCliSessionId = resumeCmd?.match(/(?:^|\s)-s\s+(\S+)/)?.[1];
           const reattachDecision = decideDurableArgvReattachSubmission({
             probeResult,
             expectedCliSessionId: msg.cliSessionId,
             ownedCliSessionId,
-            promptContainsSessionId: Boolean(sessionId && msg.prompt.includes(sessionId)),
+            promptContainsSessionId: Boolean(sessionId && effectiveInitialPrompt.includes(sessionId)),
           });
           if (reattachDecision.action === 'already_submitted') {
             durableArgvReattachSettled = true;
@@ -52565,7 +52658,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               durableTurnInFlight = true;
               const completion = {
                 baseline: 0,
-                content: msg.prompt,
+                content: effectiveInitialPrompt,
                 cliSessionId: reattachDecision.cliSessionId,
                 turnId: msg.turnId,
                 dispatchAttempt: msg.dispatchAttempt,
@@ -52587,7 +52680,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             && activeTurnAuthority.snapshot()?.turnId !== msg.turnId)
         );
         if (!initialTurnCancelled && !remoteRunnerRecoveredInitTurn && !durableArgvReattachSettled && shouldQueueInitialPrompt({
-          hasPrompt: !!msg.prompt,
+          hasPrompt: !!effectiveInitialPrompt,
           rpcEngineActive: !!codexRpcEngine,
           queuePrompt: rpcDecision.queuePrompt,
           passesInitialPromptViaArgs: cliAdapter?.passesInitialPromptViaArgs === true,
@@ -52602,9 +52695,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // predecessors stay preloaded in the exact final FIFO above.
           pendingMessages.unshift(...recoveredAcceptedInputs, ...predecessorUnsentInputs.splice(0), {
             scheduledRun: msg.scheduledRun,
-            content: lastSpawnQueuedInitialPrompt ?? msg.prompt,
+            content: lastSpawnQueuedInitialPrompt ?? effectiveInitialPrompt,
             ...(lastSpawnQueuedInitialPromptLogicalContent
               ? { logicalContent: lastSpawnQueuedInitialPromptLogicalContent }
+              : {}),
+            ...(effectiveInitialSkillCatalogFingerprint
+              ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint }
               : {}),
             ...(reattachQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             turnId: msg.turnId,
@@ -52619,7 +52715,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             trustedController: msg.trustedController,
             ...((!!(msg.turnId && parseScheduledTurnId(msg.turnId)) || inputForcesSerialTurn({ trustedCaller: msg.trustedCaller }))
               ? { queueAfterActiveTurn: true as const } : {}),
-            codexAppInput: msg.promptCodexAppInput,
+            codexAppInput: effectivePromptCodexAppInput,
             // Thread the root's steer authorization so ordered pre-final steer can
             // fold follow-ups into THIS turn (the runner's canSteer requires the
             // group root — accepted[0] — to be steerable). Without this the first
@@ -52638,21 +52734,24 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           initialInputQueued = true;
         } else if (!initialTurnCancelled && isCodexAppCliId(msg.cliId)) {
           pendingMessages.unshift(...recoveredAcceptedInputs);
-        } else if (!initialTurnCancelled && !remoteRunnerRecoveredInitTurn && !durableArgvReattachSettled && msg.prompt) {
+        } else if (!initialTurnCancelled && !remoteRunnerRecoveredInitTurn && !durableArgvReattachSettled && effectiveInitialPrompt) {
           // A successful spawn with a non-queued prompt means the adapter baked
           // it into argv or the RPC engine already accepted it. Cold-start argv
           // execution start is published via pendingTurnExecutionStart once the
           // daemon assigns the live runtime (runtime_contract_assigned).
           initialInputCommitted = true;
-          if (!codexRpcEngine) recordStructuredInput(msg.turnId, lastSpawnStructuredArgvPrompt ?? msg.prompt);
+          if (!codexRpcEngine) recordStructuredInput(msg.turnId, lastSpawnStructuredArgvPrompt ?? effectiveInitialPrompt);
           // An argv-baked prompt is input the CLI has not consumed until its
           // turn runs. Track it like a typed input: if the CLI dies first (10-21:
           // tmux panes gone seconds after a cold start), the restart re-delivers
           // it instead of coming up empty, and the turn's end retires it. RPC
           // engines own an accepted turn themselves (same exclusion as flushPending).
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
+            if (effectiveInitialSkillCatalogFingerprint) {
+              deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
+            }
             const argvInput: PendingCliInput = {
-              content: msg.prompt,
+              content: effectiveInitialPrompt,
               ...(msg.turnId ? { turnId: msg.turnId } : {}),
               ...(msg.replyTurnId ? { replyTurnId: msg.replyTurnId } : {}),
               ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
