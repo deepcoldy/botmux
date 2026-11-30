@@ -24,6 +24,7 @@ import {
   parseInlineTextParts,
   parsePostParts,
   resetSessionHistoryMediaCache,
+  trimTrailingUrlPunctuation,
   verifySessionMessageAccess,
   type SessionHistoryRouteDeps,
   type SessionHistorySessionRecord,
@@ -114,6 +115,33 @@ describe('session history structured AST & mention parsing', () => {
       { type: 'br' },
       { type: 'text', text: '顺便检查 ' },
       { type: 'mention', name: '所有人', id: 'all', isAll: true },
+    ]);
+  });
+
+  it('trims trailing URL punctuation linearly while keeping balanced parentheses', () => {
+    // Balanced parentheses are part of the URL and must survive.
+    expect(trimTrailingUrlPunctuation('https://en.wikipedia.org/wiki/Foo_(bar)'))
+      .toBe('https://en.wikipedia.org/wiki/Foo_(bar)');
+    // Prose wrapping leaves an unmatched closing paren that must be stripped.
+    expect(trimTrailingUrlPunctuation('https://a.com/path)')).toBe('https://a.com/path');
+    // Only the unmatched trailing close is removed; the balanced one stays.
+    expect(trimTrailingUrlPunctuation('https://a.com/x(y))')).toBe('https://a.com/x(y)');
+    expect(trimTrailingUrlPunctuation('https://a.com/).')).toBe('https://a.com/');
+    expect(trimTrailingUrlPunctuation('https://a.com/p,')).toBe('https://a.com/p');
+    expect(trimTrailingUrlPunctuation('https://a.com/clean')).toBe('https://a.com/clean');
+
+    // A long run of unmatched closing parens must be fully removed without
+    // quadratic re-scanning (regression guard for the O(n²) tail-trim loop);
+    // assert the behavior, not wall-clock time, so CI load cannot flake it.
+    // The stripped parens sit outside the URL and survive as prose text, which
+    // is the same boundary the old per-character loop produced.
+    const longUrl = 'https://a/' + ')'.repeat(100_000);
+    const longParts = parseInlineTextParts(longUrl, [], undefined, true);
+    expect(longParts.filter(p => p.type === 'link')).toEqual([
+      { type: 'link', text: 'https://a/', href: 'https://a/' },
+    ]);
+    expect(longParts.filter(p => p.type === 'text')).toEqual([
+      { type: 'text', text: ')'.repeat(100_000) },
     ]);
   });
 

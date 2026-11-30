@@ -460,6 +460,41 @@ export function extractHistoryMentions(rawMsg: any): HistoryMention[] {
   return out;
 }
 
+const URL_TRAILING_PUNCT = new Set([
+  '.', ',', ';', ':', '!', '?', ')', ']', '}', "'", '"',
+  '。', '，', '；', '！', '？', '）', '》', '」', '』',
+]);
+
+/**
+ * Remove trailing punctuation that belongs to surrounding prose rather than the
+ * URL. Linear in `href` length: parenthesis counts are precomputed once instead
+ * of running two full-string regexes per stripped character (the previous
+ * per-character loop was O(n²) and blocked the event loop on long ')' runs).
+ */
+export function trimTrailingUrlPunctuation(href: string): string {
+  let openParens = 0;
+  let closeParens = 0;
+  for (let i = 0; i < href.length; i++) {
+    if (href[i] === '(') openParens++;
+    else if (href[i] === ')') closeParens++;
+  }
+  let end = href.length;
+  let strippedCloses = 0;
+  while (end > 0) {
+    const ch = href[end - 1]!;
+    if (!URL_TRAILING_PUNCT.has(ch)) break;
+    if (ch === ')') {
+      // ')' count inside the remaining prefix href[0:end). '(' is never in the
+      // trailing punct set, so openParens already equals the prefix open count.
+      const closeInPrefix = closeParens - strippedCloses;
+      if (openParens >= closeInPrefix) break;
+      strippedCloses++;
+    }
+    end--;
+  }
+  return end === href.length ? href : href.slice(0, end);
+}
+
 function pushTextWithLinksAndBreaks(
   target: HistoryMessagePart[],
   raw: string,
@@ -470,7 +505,7 @@ function pushTextWithLinksAndBreaks(
   const lines = raw.split('\n');
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     if (lineIdx > 0) target.push({ type: 'br' });
-    const line = lines[lineIdx];
+    const line = lines[lineIdx]!;
     if (!line) continue;
     if (!linkify || (style && style.includes('code'))) {
       target.push({ type: 'text', text: line, ...(style ? { style } : {}) });
@@ -480,13 +515,8 @@ function pushTextWithLinksAndBreaks(
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = URL_IN_TEXT_RE.exec(line)) !== null) {
-      let href = m[0];
       // Trim common trailing punctuation that isn't part of the URL.
-      while (/[.,;:!?)\]}'"。，；！？）》」』]+$/.test(href)) {
-        const ch = href[href.length - 1];
-        if (ch === ')' && (href.match(/\(/g)?.length ?? 0) >= (href.match(/\)/g)?.length ?? 0)) break;
-        href = href.slice(0, -1);
-      }
+      const href = trimTrailingUrlPunctuation(m[0]);
       if (m.index > last) {
         target.push({ type: 'text', text: line.slice(last, m.index), ...(style ? { style } : {}) });
       }
