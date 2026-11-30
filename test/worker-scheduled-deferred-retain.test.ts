@@ -2138,6 +2138,31 @@ describe('STOP after a finished scheduled turn left its capture identity behind'
     expect(rejections(runA.turnId)).toBe(0);
     expect(rejections(turnT2)).toBe(1);
   });
+
+  it('a head-gate admission recorded under a replaced CLI generation is not retired by STOP', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA);
+    const flushA = h.flush();
+    await edge.asked;
+    // A is awaiting its head-gate admission, still queue-owned with no in-flight slot.
+    expect(h.scope.cliSubmissionInFlight).toBeNull();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    const generationBefore = h.scope.cliSpawnGeneration;
+    // CLI replacement bumps the generation only: same backend, capture identity
+    // not rotated, and the obsolete admission's item stays queued.
+    h.scope.cliSpawnGeneration = generationBefore + 1;
+
+    await stopCli(h.scope);
+    // The dead CLI's admission is no longer a current STOP candidate: its item
+    // is neither retired nor sent a rejection receipt.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    edge.settle('allow');
+    await flushA;
+    expect(rejections(runA.turnId)).toBe(0);
+  });
 });
 
 describe('STOP during adopt scheduled admission with a residual capture identity', () => {
