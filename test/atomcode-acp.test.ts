@@ -903,4 +903,314 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
       await session.close(false);
     }
   });
+
+  it('announces settled ACP runtime model and reasoning effort without leaking pre-config defaults or off', async () => {
+    const f = createFixture();
+    const defaultRuntimes: unknown[] = [];
+    const defaultEfforts: unknown[] = [];
+    const defaultSession = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => defaultRuntimes.push(r),
+      onReasoningEffort: e => defaultEfforts.push(e),
+    });
+    await defaultSession.runTurn({ content: 'default-turn', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(defaultRuntimes).toEqual([{ model: 'demo-default' }]);
+    expect(defaultEfforts).toEqual([null]);
+
+    const configuredRuntimes: unknown[] = [];
+    const configuredEfforts: unknown[] = [];
+    const configuredSession = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      model: 'codingplan/glm-5',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 60_000,
+      onRuntime: r => configuredRuntimes.push(r),
+      onReasoningEffort: e => configuredEfforts.push(e),
+    });
+    try {
+      // Turn 1 settles on the configured values once without emitting pre-config defaults first.
+      await configuredSession.runTurn({ content: 'turn-1', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(configuredRuntimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
+      expect(configuredEfforts).toEqual(['high']);
+
+      // Turn 2 reuses the warm connection: runTurn first replays the settled
+      // snapshot once (so a replacement worker reattaching to this surviving
+      // runner recovers state; the same worker's publish dedupe absorbs the
+      // duplicate), then observes mid-turn config_option_update changes,
+      // including clearing effort back to null when ACP switches to off.
+      await configuredSession.runTurn({ content: 'runtime-update', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(configuredRuntimes).toEqual([
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+        { model: 'codingplan/glm-5', reasoningEffort: 'max' },
+        { model: 'codingplan/glm-5' },
+      ]);
+      expect(configuredEfforts).toEqual(['high', 'high', 'max', null]);
+    } finally {
+      await configuredSession.close(true);
+    }
+  });
+
+  it('re-announces the settled snapshot on a cold resume after idle release even when values are unchanged', async () => {
+    // Review R3 shape: idleTimeoutMs=0 closes the ACP connection after turn 1;
+    // turn 2 opens a fresh connection and resumes the same native session. The
+    // outer AtomcodeAcpSession keeps announcedRuntime across reconnects, so the
+    // unchanged settle snapshot is deduped away today -- a replacement worker
+    // that cleared daemon state at its generation bind would never recover the
+    // card. The settle announcement must force through the session dedupe once
+    // per connection; the same worker's publish dedupe absorbs the duplicate.
+    const f = createFixture();
+    const runtimes: unknown[] = [];
+    const efforts: unknown[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      model: 'codingplan/glm-5',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => runtimes.push(r),
+      onReasoningEffort: e => efforts.push(e),
+    });
+    try {
+      await session.runTurn({ content: 'cold-replay-one', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(runtimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
+      expect(efforts).toEqual(['high']);
+
+      await session.runTurn({ content: 'cold-replay-two', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(runtimes).toEqual([
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+      ]);
+      expect(efforts).toEqual(['high', 'high']);
+    } finally {
+      await session.close(true);
+    }
+  });
+
+  it('uses server-acknowledged effort, handles coalesced early updates, ignores failed handshakes, and keeps callbacks cosmetic', async () => {
+    // 1. Server clamps requested 'max' to 'high' -> report acknowledged 'high', not requested 'max'.
+    const clamp = createFixture({ ATOMCODE_ACP_SCENARIO: 'server-clamp-effort' });
+    const clampedRuntimes: unknown[] = [];
+    const clampedEfforts: unknown[] = [];
+    const clampSession = new AtomcodeAcpSession({
+      executable: clamp.bin,
+      cwd: clamp.root,
+      env: clamp.env,
+      effort: 'max',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => clampedRuntimes.push(r),
+      onReasoningEffort: e => clampedEfforts.push(e),
+    });
+    await clampSession.runTurn({ content: 'clamped', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(clampedRuntimes).toEqual([{ model: 'demo-default', reasoningEffort: 'high' }]);
+    expect(clampedEfforts).toEqual(['high']);
+
+    // 2. Coalesced early config_option_update in same stdout chunk as session/new applies matching session only.
+    const early = createFixture({ ATOMCODE_ACP_SCENARIO: 'early-runtime' });
+    const earlyRuntimes: unknown[] = [];
+    const earlyEfforts: unknown[] = [];
+    const earlySession = new AtomcodeAcpSession({
+      executable: early.bin,
+      cwd: early.root,
+      env: early.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => earlyRuntimes.push(r),
+      onReasoningEffort: e => earlyEfforts.push(e),
+    });
+    await earlySession.runTurn({ content: 'early', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(earlyRuntimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
+    expect(earlyEfforts).toEqual(['high']);
+
+    // 3. Failed configure() must never emit pre-config runtime/effort.
+    const failed = createFixture();
+    const failedRuntimes: unknown[] = [];
+    const failedEfforts: unknown[] = [];
+    const failedSession = new AtomcodeAcpSession({
+      executable: failed.bin,
+      cwd: failed.root,
+      env: failed.env,
+      model: 'nonexistent-model',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => failedRuntimes.push(r),
+      onReasoningEffort: e => failedEfforts.push(e),
+    });
+    await expect(failedSession.runTurn({ content: 'fail', onUserInput: async () => ({}) }, new AbortController().signal))
+      .rejects.toThrow(/不支持配置 model=nonexistent-model/);
+    expect(failedRuntimes).toEqual([]);
+    expect(failedEfforts).toEqual([]);
+
+    // 4. Config without model option skips empty onRuntime({}) while still reporting effort=null.
+    const noModel = createFixture({ ATOMCODE_ACP_SCENARIO: 'no-model-config' });
+    const noModelRuntimes: unknown[] = [];
+    const noModelEfforts: unknown[] = [];
+    const noModelSession = new AtomcodeAcpSession({
+      executable: noModel.bin,
+      cwd: noModel.root,
+      env: noModel.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => noModelRuntimes.push(r),
+      onReasoningEffort: e => noModelEfforts.push(e),
+    });
+    await noModelSession.runTurn({ content: 'no-model', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(noModelRuntimes).toEqual([]);
+    expect(noModelEfforts).toEqual([null]);
+
+    // 5. Throwing display observers must never abort the turn.
+    const throwing = createFixture();
+    const throwingSession = new AtomcodeAcpSession({
+      executable: throwing.bin,
+      cwd: throwing.root,
+      env: throwing.env,
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: () => { throw new Error('cosmetic runtime observer failure'); },
+      onReasoningEffort: () => { throw new Error('cosmetic effort observer failure'); },
+    });
+    const res = await throwingSession.runTurn({ content: 'still-works', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(res.content).toContain('echo:still-works');
+  });
+
+  it('preserves wire order across coalesced resume/set_config_option/pre-response updates, honors early updates in configure(), clears stale state across reconnects, and handles category/edge/close boundaries', async () => {
+    // P1-1: session/resume + post-response config_option_update in same stdout chunk.
+    const resumeCoalesced = createFixture({ ATOMCODE_ACP_SCENARIO: 'resume-coalesced-update' });
+    const resumeRuntimes: unknown[] = [];
+    const resumeEfforts: unknown[] = [];
+    const resumeSession = new AtomcodeAcpSession({
+      executable: resumeCoalesced.bin,
+      cwd: resumeCoalesced.root,
+      env: resumeCoalesced.env,
+      nativeSessionId: 'acp-existing-1',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => resumeRuntimes.push(r),
+      onReasoningEffort: e => resumeEfforts.push(e),
+    });
+    await resumeSession.runTurn({ content: 'resumed', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(resumeRuntimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
+    expect(resumeEfforts).toEqual(['high']);
+
+    // P1-2: session/set_config_option + post-response config_option_update in same chunk (and `{}` mode ack).
+    const setPost = createFixture({ ATOMCODE_ACP_SCENARIO: 'set-option-post-update' });
+    const setPostRuntimes: unknown[] = [];
+    const setPostEfforts: unknown[] = [];
+    const setPostSession = new AtomcodeAcpSession({
+      executable: setPost.bin,
+      cwd: setPost.root,
+      env: setPost.env,
+      model: 'codingplan/glm-5',
+      effort: 'high',
+      permission: 'smart',
+      idleTimeoutMs: 0,
+      onRuntime: r => setPostRuntimes.push(r),
+      onReasoningEffort: e => setPostEfforts.push(e),
+    });
+    await setPostSession.runTurn({ content: 'set-post', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(setPostRuntimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'max' }]);
+    expect(setPostEfforts).toEqual(['max']);
+
+    // P1-3: early config_option_update shifts model away from session/new's value; configure() must still apply requested model!
+    const earlyOverride = createFixture({ ATOMCODE_ACP_SCENARIO: 'early-runtime' });
+    const earlyOverrideRuntimes: unknown[] = [];
+    const earlyOverrideSession = new AtomcodeAcpSession({
+      executable: earlyOverride.bin,
+      cwd: earlyOverride.root,
+      env: earlyOverride.env,
+      model: 'demo-default',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => earlyOverrideRuntimes.push(r),
+    });
+    const earlyOverrideRes = await earlyOverrideSession.runTurn({ content: 'check-model', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(earlyOverrideRes.content).toContain('model=demo-default');
+    expect(earlyOverrideRuntimes).toEqual([{ model: 'demo-default', reasoningEffort: 'high' }]);
+    expect(earlyOverride.readLog().some(e => e.message?.method === 'session/set_config_option' && e.message?.params?.configId === 'model' && e.message?.params?.value === 'demo-default')).toBe(true);
+
+    // P2-2: pre-response config_option_update before session/new response must not overwrite newer response.
+    const preResp = createFixture({ ATOMCODE_ACP_SCENARIO: 'pre-response-early-update' });
+    const preRespRuntimes: unknown[] = [];
+    const preRespEfforts: unknown[] = [];
+    const preRespSession = new AtomcodeAcpSession({
+      executable: preResp.bin,
+      cwd: preResp.root,
+      env: preResp.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => preRespRuntimes.push(r),
+      onReasoningEffort: e => preRespEfforts.push(e),
+    });
+    await preRespSession.runTurn({ content: 'pre-resp', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(preRespRuntimes).toEqual([{ model: 'demo-default' }]);
+    expect(preRespEfforts).toEqual([null]);
+
+    // P1-4: reconnect after idle/single-turn release onto a connection omitting model & effort clears stale session state.
+    const clearReconnect = createFixture({ ATOMCODE_ACP_SCENARIO: 'resume-clears-runtime' });
+    const clearRuntimes: unknown[] = [];
+    const clearEfforts: unknown[] = [];
+    const clearSession = new AtomcodeAcpSession({
+      executable: clearReconnect.bin,
+      cwd: clearReconnect.root,
+      env: clearReconnect.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => clearRuntimes.push(r),
+      onReasoningEffort: e => clearEfforts.push(e),
+    });
+    // Turn 1: session/new reports model=demo-default and reasoning_effort=high.
+    await clearSession.runTurn({ content: 'turn-1', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(clearRuntimes).toEqual([{ model: 'demo-default', reasoningEffort: 'high' }]);
+    expect(clearEfforts).toEqual(['high']);
+    // Turn 2: session/resume omits both model & reasoning_effort -> must emit clearing `{}` and `null`!
+    await clearSession.runTurn({ content: 'after-clear', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(clearRuntimes).toEqual([{ model: 'demo-default', reasoningEffort: 'high' }, {}]);
+    expect(clearEfforts).toEqual(['high', null]);
+
+    // Category fallback + oversized/empty model clearing + late config_option_update during close suppressed.
+    const cat = createFixture({ ATOMCODE_ACP_SCENARIO: 'category-fallback' });
+    const catRuntimes: unknown[] = [];
+    const catEfforts: unknown[] = [];
+    const catSession = new AtomcodeAcpSession({
+      executable: cat.bin,
+      cwd: cat.root,
+      env: cat.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => catRuntimes.push(r),
+      onReasoningEffort: e => catEfforts.push(e),
+    });
+    await catSession.runTurn({ content: 'runtime-edge-values', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(catRuntimes).toEqual([
+      { model: 'demo-default', reasoningEffort: 'high' },
+      {},
+      { model: 'codingplan/glm-5' },
+      {},
+    ]);
+    expect(catEfforts).toEqual(['high', null]);
+
+    const lateClose = createFixture({ ATOMCODE_ACP_SCENARIO: 'close-late-update' });
+    const lateCloseRuntimes: unknown[] = [];
+    const lateCloseSession = new AtomcodeAcpSession({
+      executable: lateClose.bin,
+      cwd: lateClose.root,
+      env: lateClose.env,
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => lateCloseRuntimes.push(r),
+    });
+    await lateCloseSession.runTurn({ content: 'close-check', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(lateCloseRuntimes).toEqual([{ model: 'demo-default' }]);
+  });
 });

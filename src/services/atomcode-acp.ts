@@ -1,7 +1,12 @@
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
+import { isNativeReasoningEffort } from './native-reasoning-observation.js';
+import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
 
 type Json = Record<string, any>;
+
+const MAX_EARLY_CONFIG_UPDATES = 32;
+const MAX_RUNTIME_MODEL_CHARS = 256;
 
 export const ATOMCODE_FINAL_MAX_BYTES = 8_000_000;
 // Per-line NDJSON cap measured on the WIRE bytes of one JSON-RPC message. The
@@ -54,6 +59,11 @@ export interface AtomcodeAcpTurnOptions {
   onInteractionPending?: (waiting: boolean) => void;
 }
 
+export interface AtomcodeAcpRuntime {
+  model?: string;
+  reasoningEffort?: CodexReasoningEffort;
+}
+
 export interface AtomcodeAcpSessionOptions {
   executable: string;
   cwd: string;
@@ -66,6 +76,10 @@ export interface AtomcodeAcpSessionOptions {
    *  Defaults to 120_000ms; 0 closes after every turn. */
   idleTimeoutMs?: number;
   onSession?: (sessionId: string) => void;
+  /** Server-acknowledged runtime model/effort, emitted only after handshake configuration settles. */
+  onRuntime?: (runtime: AtomcodeAcpRuntime) => void;
+  /** Server-acknowledged reasoning effort (`null` when ACP reports `off` or an unrecognised value). */
+  onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
 }
 
 export interface AtomcodeAcpResult {
@@ -75,6 +89,11 @@ export interface AtomcodeAcpResult {
 
 const isObject = (value: unknown): value is Json =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+
+function atomcodeAcpConfigOption(options: readonly Json[], id: string, category: string): Json | undefined {
+  return options.find(option => option.id === id)
+    ?? options.find(option => option.category === category);
+}
 
 /** Parse an optional --idle-timeout-ms value: 0 disables reuse, positive ints
  *  set the idle lease-release window in ms. */
@@ -113,6 +132,7 @@ interface PendingRpc {
   method: string;
   resolve: (value: Json) => void;
   reject: (error: Error) => void;
+  onResult?: (value: Json) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -146,6 +166,7 @@ interface OpenConnectionOptions {
   effort?: string;
   permission: 'full' | 'smart';
   onSession?: (sessionId: string) => void;
+  onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
   onDisconnected?: () => void;
 }
 
@@ -211,7 +232,9 @@ class AtomcodeAcpConnection {
   private readonly lifetime = new AbortController();
   private readonly pending = new Map<number, PendingRpc>();
   private readonly exited: Promise<void>;
+  private readonly onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
   private readonly onDisconnected?: () => void;
+  private readonly earlyConfigUpdates: Json[] = [];
 
   private sessionId = '';
   private canClose = false;
@@ -228,6 +251,13 @@ class AtomcodeAcpConnection {
   private cancelGraceWait?: () => void;
   private activeTurn?: ActiveTurnState;
   private closedPromise?: Promise<void>;
+  // Latest server-acknowledged configOptions kept in exact wire arrival order.
+  private configOptions: Json[] = [];
+  private runtime: AtomcodeAcpRuntime = {};
+  private latestReasoningEffort: CodexReasoningEffort | null | undefined;
+  // Hold runtime announcements until open() finishes all configure() RPCs so
+  // pre-config defaults or failed handshakes never flicker onto the card.
+  private runtimeSettled = false;
 
   private constructor(opts: OpenConnectionOptions) {
     const env = { ...opts.env };
@@ -240,6 +270,7 @@ class AtomcodeAcpConnection {
       'acp',
     ];
     this.child = spawnOwnedModelProcess(opts.executable, cliArgs, { cwd: opts.cwd, env });
+    this.onRuntimeState = opts.onRuntimeState;
     this.onDisconnected = opts.onDisconnected;
     let markExited!: () => void;
     this.exited = new Promise<void>(resolve => {
@@ -347,43 +378,54 @@ class AtomcodeAcpConnection {
       if (init.protocolVersion !== 1) throw new Error('atomcode_acp_version_unsupported');
       conn.canClose = isObject(init.agentCapabilities?.sessionCapabilities?.close);
 
-      let control: Json;
       if (opts.nativeSessionId) {
         conn.sessionId = opts.nativeSessionId;
         const canResume = isObject(init.agentCapabilities?.sessionCapabilities?.resume);
         const canLoad = init.agentCapabilities?.loadSession === true;
         if (!canResume && !canLoad) throw new Error('atomcode_acp_resume_unsupported');
         const method = canResume ? 'session/resume' : 'session/load';
-        control = await conn.resumeWithLeaseWait(method, {
+        const control = await conn.resumeWithLeaseWait(method, {
           sessionId: conn.sessionId,
           cwd: opts.cwd,
           mcpServers: [],
-        }, signal);
+        }, signal, result => {
+          // Observe synchronously inside handleMessage so coalesced post-response
+          // config_option_update frames in the same stdout chunk apply in wire order.
+          if (result.sessionId === undefined || result.sessionId === conn.sessionId) {
+            conn.observeConfigState(result);
+          }
+        });
         if (control.sessionId !== undefined && control.sessionId !== conn.sessionId) {
           throw new Error('atomcode_acp_resume_mismatch');
         }
       } else {
-        control = await conn.request('session/new', { cwd: opts.cwd, mcpServers: [] });
+        const control = await conn.request('session/new', { cwd: opts.cwd, mcpServers: [] }, REQUEST_TIMEOUT_MS, result => {
+          if (typeof result.sessionId === 'string' && result.sessionId) {
+            conn.sessionId = result.sessionId;
+            // Pre-response notifications belong before the response in wire order;
+            // binding sessionId here ensures post-response notifications in the same
+            // stdout chunk apply right after this response.
+            conn.drainEarlyConfigUpdates();
+            conn.observeConfigState(result);
+          }
+        });
         if (typeof control.sessionId !== 'string' || !control.sessionId) {
           throw new Error('atomcode_acp_session_invalid');
         }
-        conn.sessionId = control.sessionId;
       }
       opts.onSession?.(conn.sessionId);
 
       const configure = async (configId: string, value: string) => {
-        const option = Array.isArray(control.configOptions)
-          ? control.configOptions.find((entry: Json) => entry.id === configId)
-          : undefined;
+        const option = conn.configOptions.find((entry: Json) => entry.id === configId);
         if (!option || !Array.isArray(option.options) || !option.options.some((entry: Json) => entry.value === value)) {
           throw new Error(`atomcode ACP 不支持配置 ${configId}=${value}`);
         }
         if (option.currentValue !== value) {
-          control = await conn.request('session/set_config_option', {
+          await conn.request('session/set_config_option', {
             sessionId: conn.sessionId,
             configId,
             value,
-          });
+          }, REQUEST_TIMEOUT_MS, result => conn.observeConfigState(result));
         }
       };
 
@@ -395,6 +437,7 @@ class AtomcodeAcpConnection {
       if (opts.effort?.trim()) {
         await configure('reasoning_effort', opts.effort.trim());
       }
+      conn.settleRuntime();
       return conn;
     } catch (error) {
       await conn.close(false);
@@ -640,12 +683,13 @@ class AtomcodeAcpConnection {
     method: 'session/resume' | 'session/load',
     params: Json,
     signal: AbortSignal,
+    onResult?: (result: Json) => void,
   ): Promise<Json> {
     const deadline = Date.now() + RESUME_LEASE_WAIT_MS;
     const waitSignal = AbortSignal.any([signal, this.lifetime.signal]);
     while (true) {
       try {
-        return await this.request(method, params);
+        return await this.request(method, params, REQUEST_TIMEOUT_MS, onResult);
       } catch (error) {
         const remaining = deadline - Date.now();
         if (!isResumeLeaseBusyError(error) || remaining <= 0 || waitSignal.aborted) {
@@ -704,19 +748,75 @@ class AtomcodeAcpConnection {
     method: string,
     params: Json,
     timeoutMs: number | false = REQUEST_TIMEOUT_MS,
+    onResult?: (result: Json) => void,
   ): Promise<Json> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       const timer = timeoutMs === false
         ? undefined
         : setTimeout(() => this.fail(new Error(`atomcode ACP ${method} 超时`)), timeoutMs);
-      this.pending.set(id, { method, resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, onResult, timer });
       try {
         this.write({ id, method, params });
       } catch (error) {
         this.fail(error instanceof Error ? error : new Error('atomcode_acp_write_failed'));
       }
     });
+  }
+
+  private observeConfigState(state: Json): void {
+    if (!Array.isArray(state.configOptions)) return;
+    const options = state.configOptions.filter(isObject);
+    this.configOptions = options;
+    const next: AtomcodeAcpRuntime = { ...this.runtime };
+    const modelOpt = atomcodeAcpConfigOption(options, 'model', 'model');
+    if (modelOpt && Object.hasOwn(modelOpt, 'currentValue')) {
+      const trimmed = typeof modelOpt.currentValue === 'string' ? modelOpt.currentValue.trim() : '';
+      if (trimmed && trimmed.length <= MAX_RUNTIME_MODEL_CHARS) next.model = trimmed;
+      else delete next.model;
+    }
+    const effortOpt = atomcodeAcpConfigOption(options, 'reasoning_effort', 'thought_level');
+    if (effortOpt && Object.hasOwn(effortOpt, 'currentValue')) {
+      if (isNativeReasoningEffort(effortOpt.currentValue)) {
+        next.reasoningEffort = effortOpt.currentValue;
+        this.latestReasoningEffort = effortOpt.currentValue;
+      } else {
+        delete next.reasoningEffort;
+        this.latestReasoningEffort = null;
+      }
+    }
+    this.runtime = next;
+    this.announceRuntime();
+  }
+
+  private announceRuntime(force = false): void {
+    if (!this.runtimeSettled || this.closingRequested || this.wireClosed || this.failure) return;
+    try {
+      this.onRuntimeState?.({ ...this.runtime }, this.latestReasoningEffort, force);
+    } catch { /* cosmetic metadata must not break execution */ }
+  }
+
+  /** The handshake-settled snapshot is announced once per connection. Force it
+   *  through the outer session's change dedupe: a replacement worker may have
+   *  cleared its daemon runtime state while this runner survived, and the
+   *  worker-side publish dedupe absorbs the duplicate for the same worker. */
+  private settleRuntime(): void {
+    this.runtimeSettled = true;
+    this.announceRuntime(true);
+  }
+
+  /** Last server-acknowledged runtime snapshot for a forced replay to a
+   *  replacement worker that reattached to this surviving runner. */
+  snapshotRuntimeState(): { runtime: AtomcodeAcpRuntime; reasoningEffort: CodexReasoningEffort | null | undefined } {
+    return { runtime: { ...this.runtime }, reasoningEffort: this.latestReasoningEffort };
+  }
+
+  private drainEarlyConfigUpdates(): void {
+    for (const params of this.earlyConfigUpdates.splice(0)) {
+      if (params.sessionId === this.sessionId && isObject(params.update)) {
+        this.observeConfigState(params.update);
+      }
+    }
   }
 
   private handleMessage(message: unknown): void {
@@ -775,15 +875,26 @@ class AtomcodeAcpConnection {
         return;
       }
       if (message.method !== 'session/update') return;
-      const turn = this.activeTurn;
       const params = message.params;
+      if (!this.sessionId) {
+        // A response and notification can share one stdout chunk before open() binds sessionId.
+        if (isObject(params) && isObject(params.update) && params.update.sessionUpdate === 'config_option_update') {
+          if (this.earlyConfigUpdates.length >= MAX_EARLY_CONFIG_UPDATES) this.earlyConfigUpdates.shift();
+          this.earlyConfigUpdates.push(params);
+        }
+        return;
+      }
+      const turn = this.activeTurn;
       if (!isObject(params) || params.sessionId !== this.sessionId || !isObject(params.update)) {
         // Ignore pre-prompt replay or trailing updates while idle; reject session mismatches mid-turn.
         if (!turn) return;
         throw new Error('atomcode_acp_update_session_mismatch');
       }
-      if (!turn || turn.closed) return;
       const update = params.update;
+      if (update.sessionUpdate === 'config_option_update') {
+        this.observeConfigState(update);
+      }
+      if (!turn || turn.closed) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         if (update.content?.type !== 'text' || typeof update.content.text !== 'string') {
           throw new Error('atomcode_acp_message_invalid');
@@ -823,6 +934,7 @@ class AtomcodeAcpConnection {
         message.error.data,
       ));
     } else if (isObject(message.result)) {
+      entry.onResult?.(message.result);
       entry.resolve(message.result);
     } else {
       entry.reject(new Error('atomcode_acp_result_invalid'));
@@ -846,6 +958,11 @@ export class AtomcodeAcpSession {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private busy = false;
   private disposed = false;
+  // Track last-announced runtime across persistent reconnects so a resumed
+  // connection that drops model or effort clears stale values downstream.
+  private announcedRuntime?: AtomcodeAcpRuntime;
+  private announcedReasoningEffort: CodexReasoningEffort | null | undefined;
+  private hasAnnouncedReasoningEffort = false;
 
   constructor(private readonly opts: AtomcodeAcpSessionOptions) {
     this.nativeSessionId = opts.nativeSessionId;
@@ -882,6 +999,15 @@ export class AtomcodeAcpSession {
       const existing = this.connection;
       if (existing && existing.isReusable()) {
         conn = existing;
+        // A replacement worker on a persistent backend (tmux/zellij/herdr/zmx)
+        // can attach to this same surviving runner and its warm ACP connection.
+        // That worker's marker dedupe starts empty and the daemon cleared runtime
+        // state when it bound the new worker generation, while change-deduped
+        // announcements from earlier turns are never re-sent. Re-emit the last
+        // settled snapshot at the start of this warm turn so the replacement
+        // worker recovers the card; the originating worker's publish dedupe
+        // suppresses unchanged frames on the ordinary path.
+        this.replayWarmRuntime(conn);
       } else {
         if (existing) {
           await awaitWithAbort(this.detachAndClose(existing, false), turnSignal);
@@ -907,6 +1033,10 @@ export class AtomcodeAcpSession {
             onSession: sessionId => {
               this.nativeSessionId = sessionId;
               this.opts.onSession?.(sessionId);
+            },
+            onRuntimeState: (runtime, effort, force) => {
+              if (this.disposed || (opened && this.connection !== opened)) return;
+              this.publishRuntimeState(runtime, effort, force === true);
             },
             onDisconnected: () => {
               if (opened && this.connection === opened) {
@@ -974,6 +1104,42 @@ export class AtomcodeAcpSession {
     }
     if (this.teardownPromise) {
       await this.teardownPromise.catch(() => {});
+    }
+  }
+
+  /** Re-emit the last acknowledged runtime/effort through the observers without
+   *  the change dedupe in {@link publishRuntimeState}. The runner turns these
+   *  into markers; the worker-side publish dedupe (and the daemon generation
+   *  binding) decide whether the IPC reaches the card. */
+  private replayWarmRuntime(conn: AtomcodeAcpConnection): void {
+    const snapshot = conn.snapshotRuntimeState();
+    try { this.opts.onRuntime?.({ ...snapshot.runtime }); } catch { /* cosmetic metadata must not break execution */ }
+    if (snapshot.reasoningEffort !== undefined) {
+      try { this.opts.onReasoningEffort?.(snapshot.reasoningEffort); } catch { /* cosmetic metadata must not break execution */ }
+    }
+  }
+
+  private publishRuntimeState(
+    runtime: AtomcodeAcpRuntime,
+    effort: CodexReasoningEffort | null | undefined,
+    force = false,
+  ): void {
+    const hasRuntimeFields = runtime.model !== undefined || runtime.reasoningEffort !== undefined;
+    if ((hasRuntimeFields || this.announcedRuntime !== undefined)
+      && (force
+        || this.announcedRuntime?.model !== runtime.model
+        || this.announcedRuntime?.reasoningEffort !== runtime.reasoningEffort)) {
+      this.announcedRuntime = { ...runtime };
+      try { this.opts.onRuntime?.({ ...runtime }); } catch { /* cosmetic metadata must not break execution */ }
+    }
+    const effectiveEffort = effort !== undefined ? effort : (this.hasAnnouncedReasoningEffort ? null : undefined);
+    if (effectiveEffort !== undefined
+      && (force
+        || !this.hasAnnouncedReasoningEffort
+        || this.announcedReasoningEffort !== effectiveEffort)) {
+      this.hasAnnouncedReasoningEffort = true;
+      this.announcedReasoningEffort = effectiveEffort;
+      try { this.opts.onReasoningEffort?.(effectiveEffort); } catch { /* cosmetic metadata must not break execution */ }
     }
   }
 
