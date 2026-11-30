@@ -13988,7 +13988,8 @@ function currentTurnDispatchAttempt(ds: DaemonSession): number | undefined {
 }
 
 function isSupersededLiveTurn(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
-  return supersededLiveTurnKeys.get(ds)?.get(acceptedInputTurnKey(turnId, dispatchAttempt)) === ds.workerGeneration;
+  const generation = supersededLiveTurnKeys.get(ds)?.get(acceptedInputTurnKey(turnId, dispatchAttempt));
+  return generation !== undefined && generation === ds.workerGeneration;
 }
 
 function noteSupersededLiveTurn(
