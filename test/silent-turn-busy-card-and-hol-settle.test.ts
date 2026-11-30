@@ -172,6 +172,8 @@ const CARD = 'om_card_visible_1';
 let dataDir: string;
 let previousDataDir: string;
 let sessionReplyMock: ReturnType<typeof vi.fn>;
+let durableExpiryReadyMock: ReturnType<typeof vi.fn>;
+let durableExpiryAcknowledged = false;
 
 function makeFakeWorker() {
   const w = new EventEmitter() as any;
@@ -248,8 +250,11 @@ beforeEach(() => {
   vi.mocked(updateMessage).mockReset();
   vi.mocked(updateMessage).mockResolvedValue(undefined as any);
   sessionReplyMock = vi.fn(async () => CARD);
+  durableExpiryAcknowledged = false;
+  durableExpiryReadyMock = vi.fn(() => durableExpiryAcknowledged);
   initWorkerPool({
     sessionReply: sessionReplyMock as any,
+    onDurableExpiryReady: durableExpiryReadyMock as any,
     getSessionWorkingDir: () => '/tmp',
     getActiveCount: () => 1,
     closeSession: vi.fn(),
@@ -1150,26 +1155,40 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     }]);
   });
 
-  it('settles acceptedInputTurns on durable_expiry_ready only for queued_removed (not cli_fenced before teardown proof)', async () => {
+  it('settles cli_fenced only after teardown acknowledgement succeeds, while retaining failure and settling queued_removed', async () => {
     const ds = setupDs({
       streamCardId: CARD,
       currentTurnId: 'om_live_after_expiry',
       lastScreenStatus: 'working',
     });
     (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'dur_queued', dispatchAttempt: 1 });
-    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'dur_fenced', dispatchAttempt: 2 });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'dur_fenced_ok', dispatchAttempt: 2 });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'dur_fenced_failed', dispatchAttempt: 3 });
     expect(hasUnsettledAcceptedInput(ds)).toBe(true);
 
+    durableExpiryAcknowledged = true;
     (ds.worker as any).emit('message', {
       type: 'durable_expiry_ready',
       sessionId: SESSION,
-      turnId: 'dur_fenced',
+      turnId: 'dur_fenced_ok',
       dispatchAttempt: 2,
       disposition: 'cli_fenced',
     });
     await flushMicrotasks();
-    // cli_fenced must keep acceptedInputTurns armed until teardown probe confirms exit.
-    expect(ds.acceptedInputTurns?.has('dur_fenced\u00002')).toBe(true);
+    expect(durableExpiryReadyMock).toHaveReturnedWith(true);
+    expect(ds.acceptedInputTurns?.has('dur_fenced_ok\u00002')).toBe(false);
+
+    durableExpiryAcknowledged = false;
+    (ds.worker as any).emit('message', {
+      type: 'durable_expiry_ready',
+      sessionId: SESSION,
+      turnId: 'dur_fenced_failed',
+      dispatchAttempt: 3,
+      disposition: 'cli_fenced',
+    });
+    await flushMicrotasks();
+    expect(durableExpiryReadyMock).toHaveReturnedWith(false);
+    expect(ds.acceptedInputTurns?.has('dur_fenced_failed\u00003')).toBe(true);
 
     (ds.worker as any).emit('message', {
       type: 'durable_expiry_ready',
@@ -1180,7 +1199,7 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     });
     await flushMicrotasks();
     expect(ds.acceptedInputTurns?.has('dur_queued\u00001')).toBe(false);
-    expect(ds.acceptedInputTurns?.has('dur_fenced\u00002')).toBe(true);
+    expect(ds.acceptedInputTurns?.has('dur_fenced_failed\u00003')).toBe(true);
     killWorker(ds);
   });
 

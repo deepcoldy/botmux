@@ -1727,7 +1727,7 @@ export interface WorkerPoolCallbacks {
       workerGeneration: number;
       disposition: 'queued_removed' | 'cli_fenced';
     },
-  ) => void;
+  ) => boolean;
   /** Called only after a durable ledger mutation was persisted and its worker
    * ACK was attempted. Runtime CLI-mismatch cleanup may now close the old
    * generation without abandoning a FIFO entry. */
@@ -32783,17 +32783,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Dropped durable_expiry_ready with mismatched sessionId`);
           break;
         }
-        if (
-          msg.disposition === 'queued_removed'
-          && ds.worker === worker
+        const ownsExpiredGeneration = ds.worker === worker
           && ds.workerGeneration === workerGeneration
-          && ds.session.workerGeneration === workerGeneration
-        ) {
-          // A queued_removed durable attempt was evicted from pendingMessages
-          // before entering the CLI and will never emit turn_terminal; release
-          // its exact acceptedInputTurns & execution-start entries here.
-          // For cli_fenced, defer to onDurableExpiryReady's teardown probe so
-          // acceptedInputTurns stays armed if persistent-backend kill failed.
+          && ds.session.workerGeneration === workerGeneration;
+        const settleExpiredAttempt = (): void => {
           settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, true);
           retireReplyExecutionStarts(ds, workerGeneration, {
             turnId: msg.turnId,
@@ -32802,14 +32795,22 @@ function setupWorkerHandlers(
             predicate: (_key, _turnId, executionAttempt) =>
               executionAttempt === (msg.dispatchAttempt ?? null),
           });
-        }
-        cb.onDurableExpiryReady?.(ds, {
+        };
+        // A queued_removed durable attempt was evicted from pendingMessages
+        // before entering the CLI and will never emit turn_terminal.
+        if (msg.disposition === 'queued_removed' && ownsExpiredGeneration) settleExpiredAttempt();
+        // cli_fenced stays armed until the daemon's exact backend teardown probe
+        // succeeds. A failed/late ACK must never release the old attempt.
+        const acknowledged = cb.onDurableExpiryReady?.(ds, {
           sessionId: msg.sessionId,
           turnId: msg.turnId,
           dispatchAttempt: msg.dispatchAttempt,
           workerGeneration,
           disposition: msg.disposition,
         });
+        if (msg.disposition === 'cli_fenced' && ownsExpiredGeneration && acknowledged === true) {
+          settleExpiredAttempt();
+        }
         break;
       }
 
