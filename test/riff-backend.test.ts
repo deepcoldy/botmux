@@ -2719,20 +2719,21 @@ describe('Riff task-cancel envelope contract (#3396)', () => {
     expect(JSON.parse(String(cancelCalls()[0]!.init!.body))).toEqual({ id: 'task-x' });
   });
 
-  it('cancelRiffTaskById accepts a success envelope and fails closed on a non-JSON 200', async () => {
-    // The beforeEach default mock records calls and answers task-cancel with
-    // a well-formed success envelope.
+  it('cancelRiffTaskById accepts a success envelope', async () => {
     await expect(cancelRiffTaskById({ baseUrl: BASE, jwt: 'test-jwt' }, 'task-ok')).resolves.toBe(true);
     expect(cancelCalls()).toHaveLength(1);
+  });
 
+  it('cancelRiffTaskById fails closed on a non-JSON 200 after exactly one retry', async () => {
     fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
       const u = String(url);
       calls.push({ url: u, init });
       if (u.includes('/api/task-cancel')) return new Response('gateway html', { status: 200 });
       return Response.json({ success: true, data: {} });
     });
+
     await expect(cancelRiffTaskById({ baseUrl: BASE, jwt: 'test-jwt' }, 'task-bad')).resolves.toBe(false);
-    expect(cancelCalls().length).toBeGreaterThanOrEqual(2);
+    expect(cancelCalls()).toHaveLength(2);
   });
 
   it('RiffBackend.cancelTaskWithRetry records failure when the cancel envelope is rejected', async () => {
@@ -2751,6 +2752,7 @@ describe('Riff task-cancel envelope contract (#3396)', () => {
     expect(ok).toBe(false);
     expect((be as any).closeFailureTaskId).toBe('task-y');
     expect(String((be as any).closeFailureError)).toContain('task-cancel rejected');
+    expect(String((be as any).closeFailureError)).toContain('legacy runner is read-only');
     expect(cancelCalls()).toHaveLength(2);
   });
 
@@ -2774,5 +2776,118 @@ describe('Riff task-cancel envelope contract (#3396)', () => {
     expect(ok).toBe(true);
     expect(cancelCalls()).toHaveLength(2);
     expect((be as any).closeFailureTaskId).toBeNull();
+  });
+
+  describe('destroySession arbitrates a rejected duplicate cancel', () => {
+    function mockDuplicateCancel(
+      task: { id: string; threadId: string; status: string },
+      visible: () => boolean = () => true,
+      extraNodes: () => Array<{ id: string; threadId: string; status: string }> = () => [],
+    ) {
+      let attempts = 0;
+      fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        calls.push({ url: u, init });
+        if (u.includes('/api/task-cancel')) {
+          attempts += 1;
+          if (attempts === 1) {
+            task.status = 'cancelled';
+            return Response.json({ success: true, data: {} });
+          }
+          return Response.json({ success: false, error: 'Task not found' });
+        }
+        if (u.includes('/api/tasks?')) {
+          return Response.json({ success: true, data: visible() ? [task, ...extraNodes()] : [] });
+        }
+        return Response.json({ success: true, data: {} });
+      });
+    }
+
+    const threadCalls = () => calls.filter(c => c.url.includes('/api/tasks?'));
+    const makeCloseBackend = () => new RiffBackend({
+      baseUrl: BASE, jwt: 'test-jwt', resumeParentTaskId: 'task-riff',
+    } as any, 'session-1');
+
+    it('accepts a terminal thread proof after a successful cancel and aborted local commit', async () => {
+      const task = { id: 'task-riff', threadId: 'session-1', status: 'running' };
+      mockDuplicateCancel(task);
+      const be = makeCloseBackend();
+
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+      await be.abortDestroySession();
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+
+      expect(cancelCalls()).toHaveLength(3);
+      expect(threadCalls()).toHaveLength(1);
+      expect((be as any).closeFailureTaskId).toBeNull();
+      expect((be as any).closeFailureError).toBeNull();
+    });
+
+    it('fails closed when the duplicate cancel is rejected but the task is still running', async () => {
+      const task = { id: 'task-riff', threadId: 'session-1', status: 'running' };
+      mockDuplicateCancel(task);
+      const be = makeCloseBackend();
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+      await be.abortDestroySession();
+      task.status = 'running';
+
+      expect(await be.destroySession()).toMatchObject({
+        ok: false,
+        taskId: 'task-riff',
+        error: 'task-cancel rejected: Task not found',
+      });
+      expect(threadCalls()).toHaveLength(1);
+      expect((be as any).closePrepared).toBe(false);
+    });
+
+    it('does not let a terminal parent hide an unrecorded running child', async () => {
+      const task = { id: 'task-riff', threadId: 'session-1', status: 'running' };
+      const lateChild = { id: 'task-late', threadId: 'session-1', status: 'running' };
+      mockDuplicateCancel(task, () => true, () => [lateChild]);
+      const be = makeCloseBackend();
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+      await be.abortDestroySession();
+
+      expect(await be.destroySession()).toMatchObject({
+        ok: false,
+        taskId: 'task-riff',
+        error: 'task-cancel rejected: Task not found',
+      });
+      expect((be as any).closePrepared).toBe(false);
+    });
+
+    it('fails closed on duplicate lineage ids even when every copy is terminal', async () => {
+      const task = { id: 'task-riff', threadId: 'session-1', status: 'running' };
+      const duplicate = { id: 'task-riff', threadId: 'session-1', status: 'completed' };
+      mockDuplicateCancel(task, () => true, () => [duplicate]);
+      const be = makeCloseBackend();
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+      await be.abortDestroySession();
+
+      expect(await be.destroySession()).toMatchObject({
+        ok: false,
+        taskId: 'task-riff',
+        error: 'task-cancel rejected: Task not found',
+      });
+      expect((be as any).closePrepared).toBe(false);
+    });
+
+    it('does not treat an empty owner-scoped listing as proof of the known lineage', async () => {
+      const task = { id: 'task-riff', threadId: 'session-1', status: 'running' };
+      let visible = true;
+      mockDuplicateCancel(task, () => visible);
+      const be = makeCloseBackend();
+      expect(await be.destroySession()).toEqual({ ok: true, taskId: 'task-riff' });
+      await be.abortDestroySession();
+      visible = false;
+
+      expect(await be.destroySession()).toMatchObject({
+        ok: false,
+        taskId: 'task-riff',
+        error: 'task-cancel rejected: Task not found',
+      });
+      expect(threadCalls()).toHaveLength(1);
+      expect((be as any).closePrepared).toBe(false);
+    });
   });
 });
