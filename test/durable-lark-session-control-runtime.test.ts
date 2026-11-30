@@ -114,14 +114,14 @@ function displayControl(target: 'hidden' | 'screenshot' = 'screenshot') {
   return { data, claim, control: parseDurableLarkSessionControlClaim(claim) };
 }
 
-function directControl(source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close') {
+function directControl(source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close', rootId = 'om_root') {
   const event = durableDirectSessionControlEvent({
     source,
     larkAppId: 'cli_test',
     operationId: `${source}.session-control:cli_test:session-1:1:${action}`,
     action,
     sessionId: 'session-1',
-    rootId: 'om_root',
+    rootId,
     ...(source === 'lark-command' ? { operatorOpenId: 'ou_operator' } : {}),
     cardMessageId: 'om_card',
     now: 2,
@@ -294,6 +294,106 @@ describe('durable Lark session control runtime', () => {
       signal: new AbortController().signal,
     })).rejects.toThrow(/could not be taken over/);
     await facade.stop();
+  });
+
+  it.each([
+    { kind: 'public topic', confirm: true },
+    { kind: 'already closed topic', confirm: true },
+    { kind: 'missing old card', confirm: true },
+    { kind: 'deferred routing anchor', confirm: false },
+    { kind: 'interrupted after patch enqueue', confirm: true },
+    { kind: 'private card', confirm: false },
+    { kind: 'continuous chat', confirm: false },
+    { kind: 'direct message', confirm: false },
+    { kind: 'card button', confirm: false },
+    { kind: 'trusted host', confirm: false },
+    { kind: 'residual', confirm: false },
+  ])('routes a durable close from a $kind', async ({ kind, confirm }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-command-close-feedback-'));
+    tempDirs.push(dir);
+    const openStore = () => new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    let store = openStore();
+    let facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    let persisted = session({
+      status: kind === 'already closed topic' ? 'closed' : 'active',
+      chatType: kind === 'direct message' ? 'p2p' : 'group',
+      scope: kind === 'continuous chat' ? 'chat' : 'thread',
+      streamCardId: kind === 'missing old card' ? undefined : 'om_card',
+      ...(kind === 'deferred routing anchor' ? {
+        deferredScheduleRun: { taskId: 'task', turnId: 'turn', routingAnchor: 'om_deferred', createdAt: '2026-10-09T00:00:00Z' },
+      } : {}),
+    });
+    let live: DaemonSession | undefined = persisted.status === 'closed' ? undefined : {
+      session: persisted, larkAppId: 'cli_test', chatId: persisted.chatId, streamCardId: persisted.streamCardId,
+    } as DaemonSession;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    const closeSession = vi.fn(async () => {
+      persisted = { ...persisted, status: 'closed' };
+      live = undefined;
+      return kind === 'residual' ? { ok: true, outcome: 'closed_with_residual' as const, residual: { reason: 'remaining' } }
+        : { ok: true, outcome: 'closed' as const };
+    });
+    const createRuntime = () => createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: kind === 'private card', store, facade: () => facade,
+      listActiveSessions: () => live ? [live] : [], findActiveSession: () => live,
+      listPersistedSessions: () => [persisted], getPersistedSession: () => persisted,
+      materializeClosedSession: value => value, canOperate: () => true, closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed card', buildActiveCard: () => 'active card',
+      closeResidualText: () => 'residual warning', closeRefusedText: () => 'refused', resumeRefusedText: () => 'refused',
+      now: () => 10,
+    });
+    const input = kind === 'card button' ? control()
+      : directControl(kind === 'trusted host' ? 'trusted-host' : 'lark-command', 'close',
+        persisted.deferredScheduleRun?.routingAnchor ?? (persisted.scope === 'chat' ? persisted.chatId : persisted.rootMessageId));
+    const createDispatch = () => createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: createRuntime().resolve,
+    });
+    let dispatch = createDispatch();
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    try {
+      const deliver = () => dispatch(input.control, { claim: input.claim, signal: new AbortController().signal });
+      if (kind === 'interrupted after patch enqueue') {
+        const enqueue = store.enqueueOutbox.bind(store);
+        const interrupted = vi.spyOn(store, 'enqueueOutbox').mockImplementation(input => {
+          if (input.message.messageId === 'control_notice_' + digest) throw new Error('control interrupted');
+          return enqueue(input);
+        });
+        await expect(deliver()).rejects.toThrow('control interrupted');
+        expect(await store.readOutbox('control_update_' + digest)).toBeDefined();
+        expect(await store.readOutbox('control_notice_' + digest)).toBeUndefined();
+        interrupted.mockRestore();
+        await facade.stop();
+        await store.close();
+        store = openStore();
+        facade = createDurableSessionFacade({ store, ownerId: 'replacement-owner' });
+        dispatch = createDispatch();
+      }
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      expect(closeSession).toHaveBeenCalledTimes(kind === 'already closed topic' ? 0 : 1);
+      const notice = await store.readOutbox('control_notice_' + digest);
+      if (confirm || kind === 'residual') {
+        expect(notice).toBeDefined();
+        expect(parseDurableLarkOutboxRecord(notice!)).toMatchObject({
+          msgType: 'text', target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
+          content: kind === 'residual' ? 'residual warning' : '🛑 会话已关闭',
+        });
+      } else {
+        expect(notice).toBeUndefined();
+      }
+      const patch = await store.readOutbox('control_update_' + digest);
+      if (kind === 'missing old card' || kind === 'private card' || kind === 'residual') {
+        expect(patch).toBeUndefined();
+      } else {
+        expect(parseDurableLarkOutboxRecord(patch!)).toMatchObject({
+          target: { kind: 'update', messageId: 'om_card' }, content: 'closed card',
+        });
+      }
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
   });
 
   it('closes one owned Session, commits canonical state, and enqueues an idempotent card update', async () => {

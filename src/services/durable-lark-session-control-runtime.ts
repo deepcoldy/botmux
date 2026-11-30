@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import type { DaemonSession } from '../core/types.js';
 import { sessionKey } from '../core/types.js';
@@ -372,6 +373,12 @@ export function createDurableLarkSessionControlRuntime(
       sessionId: control.sessionId,
       status,
       ...(cardJson ? { cardJson } : {}),
+      // Reply at the end of the public topic even if the old card cannot be updated.
+      ...(source === 'lark-command' && control.action === 'close' && status === 'closed'
+        && !options.privateCard && session.chatType === 'group' && session.scope !== 'chat'
+        && control.rootId === session.rootMessageId && control.rootId.startsWith('om_')
+        ? { noticeText: t('card.status.session_closed', undefined, localeForBot(options.larkAppId)) }
+        : {}),
       ...extra,
     }) as unknown as DurableJson;
 
