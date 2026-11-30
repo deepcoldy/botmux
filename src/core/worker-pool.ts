@@ -29693,6 +29693,11 @@ function setupWorkerHandlers(
           // newer state.
           if (ds.worker === worker && ds.workerGeneration === workerGeneration && ds.stuckWarningNonce === nonce) {
             clearStuckWarningAuthority(ds);
+            // The nonce feeds the row's tuiPromptActive projection; publish the
+            // derived patch so a refused POST does not leave the board stuck on
+            // the prompt signal (the retained agentAttention still keeps it in
+            // needs-you while the runtime is actually blocked).
+            publishAttentionPatch(ds);
           }
         }
         break;
@@ -29712,6 +29717,9 @@ function setupWorkerHandlers(
             logger.debug(`[${t}] Failed to update stuck-warning card on expired: ${err}`),
           );
           clearStuckWarningAuthority(ds);
+          // ACK cleared the nonce that backs tuiPromptActive; push the derived
+          // patch so open dashboards leave the needs-you prompt state.
+          publishAttentionPatch(ds);
         }
         break;
       }
@@ -29740,6 +29748,9 @@ function setupWorkerHandlers(
             logger.debug(`[${t}] Failed to resolve stuck-warning card on delivered: ${err}`),
           );
           clearStuckWarningAuthority(ds);
+          // ACK cleared the nonce that backs tuiPromptActive; push the derived
+          // patch so open dashboards leave the needs-you prompt state.
+          publishAttentionPatch(ds);
         }
         break;
       }

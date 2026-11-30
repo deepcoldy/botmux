@@ -57,6 +57,7 @@ const AGY_PERMISSION = page('agy-1.5.12-permission-run-command.txt');
 const AGY_PERMISSION_NARROW = page('agy-1.5.12-permission-run-command-44x30.txt');
 const AGY_HOOK_WAITING = page('agy-1.5.12-hook-waiting.txt');
 const AGY_COMPOSER = page('agy-1.5.12-composer-after-skip-all.txt');
+const CLAUDE_BILLING = page('claude-auto-mode-billing.snap');
 /** What a frame looks like while codex repaints its startup menu (rows cleared
  *  and redrawn): the heading is there, the options are not yet. */
 const GROK_LOGIN = readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers/grok-1.0.70-login.txt'), 'utf-8');
@@ -617,6 +618,19 @@ describe('a held message raises the stuck card', () => {
     expect(h.sent[0].type).toBe('user_notify');
     expect(h.sent[0].message).toContain('缓存过期');
     expect(h.sent[0].message).not.toContain('Hook');
+  });
+
+  it('a Claude billing hold on a non-authoritative screen names the billing notice, not the Hook menu', () => {
+    const h = harness('claude-code', { screen: CLAUDE_BILLING, authoritative: false, pending: [{ turnId: 't' }] });
+    h.fn('refreshHookReviewInputHold')(CLAUDE_BILLING);
+    expect(h.scope.hookReviewInputHold).toBe(true);
+    h.fn('notifyHookReviewInputHold')();
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0].type).toBe('user_notify');
+    expect(h.sent[0].message).toContain('计费');
+    expect(h.sent[0].message).toContain('Enter to continue');
+    expect(h.sent[0].message).not.toContain('Hook');
+    expect(h.sent[0].message).not.toContain('Trust all');
   });
 
   it('a CLI without the declaration never gets a key card', () => {

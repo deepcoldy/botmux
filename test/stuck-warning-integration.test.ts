@@ -26,6 +26,7 @@ import {
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { botLocale, localeForBot, t as tr } from '../src/i18n/index.js';
 import { stuckCardFallbackText, stuckKeyResultText } from '../src/core/stuck-warning-card.js';
 import { config } from '../src/config.js';
@@ -168,6 +169,17 @@ function flush(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 0));
 }
 
+/** Latest SSE attention patch carrying tuiPromptActive (the dashboard's
+ *  derived "a terminal prompt/stuck card is open" signal). */
+function lastTuiPromptActivePatch(): boolean | undefined {
+  const calls = vi.mocked(dashboardEventBus.publish).mock.calls;
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const patch = (calls[i]?.[0] as { body?: { patch?: Record<string, unknown> } } | undefined)?.body?.patch;
+    if (patch && typeof patch.tuiPromptActive === 'boolean') return patch.tuiPromptActive as boolean;
+  }
+  return undefined;
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 describe('stuck-warning state machine (integration)', () => {
@@ -283,6 +295,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(ds.stuckWarningNonce).toBeUndefined();
     // Counter preserved
     expect(ds.stuckWarningNonceCounter).toBe(1);
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('stuck_warning_expired with matching nonce resolves card and clears authority', async () => {
@@ -313,6 +327,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(updateMessageMock).toHaveBeenCalledTimes(1);
     expect(ds.stuckWarningCardId).toBeUndefined();
     expect(ds.stuckWarningNonce).toBeUndefined();
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('backend delivery failure renders a failure state and clears stuck-card authority', async () => {
