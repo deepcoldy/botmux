@@ -56,6 +56,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `doubao` | Doubao CLI（见 [Doubao 使用指南](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.md)） | `doubao` | 本地进程 | ✅ |
 | `nca` | NCA | `nca` | 本地进程 | ✅ |
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
+| `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -292,7 +293,7 @@ Remote Runner 通过 JSONL 协议接任意远端 Agent 平台。botmux 起一个
 
 ### 新接入的 CLI 怎么用 {#new-clis}
 
-Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao、NCA、AtomCode 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
+Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniMax Code（mcode）、MiMoCode、CodeM、ZCode、Doubao、NCA、AtomCode、CodeBuddy Code 都是内置适配器，不用额外开关。启用步骤和换别的 CLI 一样（见上文[怎么给机器人换 CLI](#怎么给机器人换-cli)）：先在 daemon 的系统用户下装好对应命令并登录，然后把 Bot 的 `cliId` 设成下表的值。
 
 | CLI | `cliId` | 默认命令 |
 |---|---|---|
@@ -307,6 +308,7 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | Doubao | `doubao` | `doubao` |
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
+| CodeBuddy Code | `codebuddy` | `codebuddy` |
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。
 
@@ -430,6 +432,16 @@ MIRCLI_AUTO_START_MIRAMCP=0 botmux start
 - **模型与思考强度**：自动从 `~/.atomcode/config.toml`（或 `ATOMCODE_HOME/config.toml`）探测 `[models.*]` / `[providers.*]` 逻辑模型；思考强度支持 ACP 的 `high` / `max`（留空则沿用 AtomCode 默认）。
 - **权限审批与表单提问**：关闭自动放行（`disableCliBypass: true`）时，工具审批（`session/request_permission`）与结构化提问（`elicitation/create`）自动桥接至飞书交互卡片；真人等待期间单轮总预算暂停计时。
 - **卡片压缩与工作流**：支持飞书卡片 `/compact` 上下文压缩按钮，并已接入 `workflows/v3` 节点执行。
+
+### CodeBuddy Code {#codebuddy}
+
+先用运行 BotMux daemon 的同一账号安装 CodeBuddy Code（`npm i -g @tencent-ai/codebuddy-code`），在终端里运行一次 `codebuddy` 完成登录（或按 CodeBuddy 文档给 daemon 环境配置 `CODEBUDDY_API_KEY`），再在 Setup 选择 CodeBuddy（序号 `38`）或设置 `cliId: "codebuddy"`。飞书里也可以用 `/cli codebuddy` 或 `/cli cbc` 给还没启动的会话切换。已验证 CodeBuddy Code 2.188.0 的 PTY 和 tmux 会话。
+
+- **会话与恢复**：新会话用 `--session-id` 把 CodeBuddy 的会话 ID 固定成 botmux 会话 ID，恢复时用 `--resume` 精确恢复同一条会话；本地终端恢复命令是 `codebuddy --resume <id>`。会话记录在 `~/.codebuddy/projects/` 下（设置了 `CODEBUDDY_CONFIG_DIR` 时在该目录下）。
+- **启动参数**：默认带 `--dangerously-skip-permissions` 免审批；`disableCliBypass: true` 时改为保留审批，只预先放行 `botmux send`。botmux 还会通过进程级 `--settings` 信任当前工作目录（跳过「是否信任此目录」对话框，不改你的用户设置）、关闭输入框里的「下一句建议」，并打开回合耗时记录（`showTurnDuration`，botmux 靠它判断回合结束）。
+- **模型与思考强度**：`model` 填 `codebuddy --help` 里列出的模型 ID，或 `default-model` / `deep-model` 等档位别名；`reasoningEffort` 支持 `low` / `medium` / `high` / `xhigh` / `max`。
+- **回复与打断**：botmux 读取 CodeBuddy 的会话记录取最终回答。默认仍由模型执行 `botmux send` 回复，忘记发送时用会话记录里的最终回答补发；也支持「自动转发最终回复」（`replyDelivery: "transcript"`），企业微信、HTTP 接口这类没有飞书通道的会话同样从会话记录取回答。卡片上的停止按钮发送 Esc 打断当前回合（CodeBuddy 里 Ctrl+C 不会中断回合）。CLI 忙碌时收到的新消息由 botmux 排队，等当前回合结束再写入。
+- **Skill 与文件沙盒**：botmux 内置 skill 可按 `skillInjection` 装进 `~/.codebuddy/skills`；开启文件沙盒时会把整个 CodeBuddy 数据目录绑定到宿主，登录态和会话记录都能保留。
 
 ### NCA
 
