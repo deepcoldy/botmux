@@ -15,12 +15,20 @@ import {
 const MAX_FIELD_CHARS = 240;
 const MAX_ARCHIVED_CHILD_SUMMARIES = 10;
 
+// Every host delimiter, opening or closing, with any spacing/case/attributes.
+// An unterminated head (`<secretary_rules` …) is neutralized too.
+const SECRETARY_TAG = /<\s*\/?\s*(secretary_(?:board|data|rules))(?![\w-])(?:[^<>]{0,64}>)?/gi;
+const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/g;
+
+/** Neutralize host delimiter tags so untrusted text cannot open/close a block. */
+export function neutralizeSecretaryTags(text: string): string {
+  return text.replace(SECRETARY_TAG, (_tag, name: string) => `[${name.toLowerCase()}]`);
+}
+
 /** Escape delimiter tags & flatten newlines for untrusted data embedded in prompts. */
 export function escapeUntrustedText(text: string, maxChars = MAX_FIELD_CHARS): string {
-  const flat = text
-    .replace(/<\/?secretary_board>/gi, '[secretary_board]')
-    .replace(/<\/?secretary_data>/gi, '[secretary_data]')
-    .replace(/\r?\n+/g, ' ')
+  const flat = neutralizeSecretaryTags(text)
+    .replace(LINE_BREAKS, ' ')
     .trim();
   if (flat.length <= maxChars) return flat;
   return `${flat.slice(0, maxChars - 1)}…`;
@@ -51,17 +59,20 @@ function formatTaskLines(task: SecretaryTask): string[] {
   return lines;
 }
 
+/** Truncate whole lines; the host's closing tag (last line) always survives. */
 function truncateByWholeLine(lines: string[], maxChars: number): string {
   const notice = '\n[...已按 6000 字符上限整行截断；更多请用 botmux secretary node show / find 查询]';
+  const closing = lines[lines.length - 1] ?? '';
+  const budget = maxChars - notice.length - closing.length - 1;
   let out = '';
-  for (const line of lines) {
+  for (const line of lines.slice(0, -1)) {
     const next = out ? `${out}\n${line}` : line;
-    if (next.length > maxChars - notice.length) {
-      return `${out}${notice}`;
+    if (next.length > budget) {
+      return `${out}${notice}\n${closing}`;
     }
     out = next;
   }
-  return out;
+  return `${out}\n${closing}`;
 }
 
 /** Pure derived `board.md` view of `state.json` (for human/host inspection). */
