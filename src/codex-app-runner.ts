@@ -56,6 +56,7 @@ import { CodexAppCotCollector, prepareCodexAppCotMarker } from './services/codex
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { parseCodexAsyncQuestions, parseCodexAsyncUserInput, codexAsyncSteerTargetMatches } from './services/codex-async-user-input.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { isBootstrapDisplayTitle, sessionTitleInput } from './core/session-title-content.js';
 import { titleBootstrapDigest } from './core/session-title-digest.js';
@@ -3007,6 +3008,7 @@ async function initializeAppServer(deadlineAtMs: number): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   const testTimeout = process.env.NODE_ENV === 'test'
     ? Number(process.env.BOTMUX_TEST_CODEX_APP_STARTUP_TIMEOUT_MS)
     : Number.NaN;

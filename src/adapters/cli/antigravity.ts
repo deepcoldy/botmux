@@ -145,7 +145,9 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
  *    2. agy is Go and its writer uses encoding/json's default
  *       SetEscapeHTML(true), so `<` / `>` / `&` land as `\u003c` /
  *       `\u003e` / `\u0026` on disk — JS's JSON.stringify does NOT
- *       emit those escapes, so we patch them in manually. Without this,
+ *       emit those escapes, so we patch them in manually. Go also always
+ *       escapes U+2028/U+2029, including when SetEscapeHTML is false. Without
+ *       these patches,
  *       botmux prompts (which always wrap user text in `<user_message>`
  *       and `<botmux_routing>` tags) would NEVER match and the worker
  *       would always show a spurious "submit not confirmed" warning,
@@ -163,7 +165,9 @@ function historyMarker(content: string): string {
     .slice(1, -1)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
+    .replace(/&/g, '\\u0026')
+    .replaceAll(String.fromCodePoint(0x2028), '\\u2028')
+    .replaceAll(String.fromCodePoint(0x2029), '\\u2029');
 }
 
 function historyDeltaContains(path: string, fromByte: number, marker: string): boolean {

@@ -2155,18 +2155,16 @@ export function findTraexSessionIdByBotmuxSessionId(
     if (!hasFirst && !hasPreview) return undefined;
     const select = `SELECT id, ${hasFirst ? 'first_user_message AS firstMessage' : 'NULL AS firstMessage'}, ${hasPreview ? 'preview AS preview' : 'NULL AS preview'} FROM threads ORDER BY created_at DESC LIMIT 200`;
     const rows = db.prepare(select).all() as { id?: string; firstMessage?: string | null; preview?: string | null }[];
-    // Prefer immutable `preview` (TraeX 0.208+/0.210+ keeps the original
-    // opening prompt there even after follow-ups overwrite `first_user_message`),
-    // then fall back to `first_user_message` for older schemas / empty preview.
+    // Preserve newest-first across columns: prefer immutable `preview` WITHIN
+    // each row (TraeX 0.208+/0.210+ keeps the original opening prompt there even
+    // after follow-ups overwrite `first_user_message`), then fall back to the
+    // same row's `first_user_message` for older schemas / empty preview. A
+    // column-wide first pass could return an older preview match ahead of a
+    // newer first-message match.
     for (const r of rows) {
-      if (typeof r.id === 'string' && typeof r.preview === 'string' && r.preview.includes(botmuxSessionId)) {
-        return r.id;
-      }
-    }
-    for (const r of rows) {
-      if (typeof r.id === 'string' && typeof r.firstMessage === 'string' && r.firstMessage.includes(botmuxSessionId)) {
-        return r.id;
-      }
+      if (typeof r.id !== 'string') continue;
+      if (typeof r.preview === 'string' && r.preview.includes(botmuxSessionId)) return r.id;
+      if (typeof r.firstMessage === 'string' && r.firstMessage.includes(botmuxSessionId)) return r.id;
     }
     return undefined;
   }, dbPath) ?? undefined;

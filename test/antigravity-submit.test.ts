@@ -299,6 +299,24 @@ describe('antigravity writeInput — single-Enter submit', () => {
     expect(res?.recheck?.()).toBeTruthy();
   });
 
+  it('matches Go-escaped U+2028/U+2029 beyond the legacy 40-character prefix window', async () => {
+    resetHistory();
+    const prefix = 'x'.repeat(60);
+    const content = `${prefix}before middle after`;
+    // Explicit bytes produced by Go encoding/json, not the JS encoder above:
+    // Go escapes these two codepoints even though JSON.stringify leaves them
+    // literal. Keeping them after 60 ASCII chars proves the old 40-char prefix
+    // matched while a full-content needle without these escapes does not.
+    const goDisplay = `"${prefix}before\\u2028middle\\u2029after"`;
+    const fake = makePty();
+    fake.pty.write = () => {
+      appendFileSync(HISTORY_PATH, `{"display":${goDisplay},"timestamp":1,"workspace":"/x"}\n`);
+      return true;
+    };
+    const result = await adapterForVersion('1.5.4').writeInput(fake.pty, content);
+    expect(result?.submitted ?? true).toBe(true);
+  });
+
   it('keeps version selection local to each launch and resets it on unknown launches', async () => {
     resetHistory();
     const content = 'one\ntwo';

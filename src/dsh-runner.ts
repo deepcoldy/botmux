@@ -35,6 +35,7 @@ import { randomUUID } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
 import { errorMessage } from './utils/error-message.js';
@@ -856,6 +857,7 @@ function handleInput(data: Buffer): void {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   const profileName = args.dshProfile?.trim() || DEFAULT_DSH_PROFILE;
   ensureProfileDir(profileName, args.dshBin);
   // Sessions live under the native dsh home (~/.dsh/sessions/botmux/<id>),

@@ -2732,7 +2732,7 @@ function finalizeCliTurnInput(
 }
 
 /** Follow-up counterpart of buildNewTopicCliInput. */
-export function buildFollowUpCliInput(
+function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
@@ -2838,6 +2838,14 @@ export function buildFollowUpCliInput(
       attachments: opts.attachments,
     }),
   }, content, opts);
+}
+
+export function buildFollowUpCliInput(
+  content: string,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): CliTurnPayload {
+  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
 }
 
 /**
@@ -3015,6 +3023,95 @@ export function buildReforkCliInput(
   });
 }
 
+function insertReforkDeclarations(content: string, declarations: readonly string[]): string {
+  if (declarations.length === 0) return content;
+  const rendered = declarations.join('\n\n');
+  // Keep stable role context first, matching buildFollowUpBlocks. All other
+  // existing blocks and the user body remain byte-identical and in place.
+  const roleClose = content.startsWith('<role') ? content.indexOf('</role>') : -1;
+  if (roleClose >= 0) {
+    const end = roleClose + '</role>'.length;
+    return `${content.slice(0, end)}\n\n${rendered}${content.slice(end)}`;
+  }
+  return `${rendered}\n\n${content}`;
+}
+
+/**
+ * Restore the once-per-process declarations on a persisted follow-up only when
+ * it is actually cold-forked. The live payload stays slim. This covers both a
+ * native resume and a fresh start of an existing/empty-started session.
+ *
+ * This boundary deliberately accepts the whole CliTurnPayload instead of
+ * rebuilding from the raw user text: queued activation, XPI and recovery records
+ * retain attachments, structured Codex input, hook envelopes and caller metadata
+ * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
+ * native commands; registry-only provider input is exact provider control text.
+ */
+export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
+  if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
+  const bot = getBot(ds.larkAppId);
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+  if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
+  const effectiveCliId = cliId === 'dsh'
+    ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
+    : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride);
+  if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
+
+  const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
+  const sessionMarker = `<session_id>${xmlEscape(ds.session.sessionId)}</session_id>`;
+  const userEnvelopeAt = input.content.indexOf('<user_message>');
+  const leading = userEnvelopeAt >= 0 ? input.content.slice(0, userEnvelopeAt) : input.content;
+  // A refork builder emits session_id first or directly after role. Restrict the
+  // idempotence check to that structural position so bare user prose quoting the
+  // same UUID cannot suppress the real declaration.
+  const hasSessionMarker = input.content.startsWith(sessionMarker)
+    || (input.content.startsWith('<role') && leading.includes(sessionMarker));
+  const formatting = followUpFormattingBlock({
+    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
+  }, { noTransport, injectsSessionContext: false });
+  const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
+  const formattingMatch = formattingPattern.exec(input.content);
+  // Only the structured header may be rewritten. Bare turns have no reliable
+  // user-body delimiter, so conservatively leave any existing formatting-shaped
+  // text untouched and prepend the full declaration when it is absent.
+  const hasHeaderFormatting = formattingMatch !== null
+    && userEnvelopeAt >= 0 && formattingMatch.index < userEnvelopeAt;
+  const hasFullFormatting = !!formatting && (userEnvelopeAt >= 0
+    ? leading.includes(formatting)
+    : input.content.includes(formatting));
+  const declarations = [
+    ...(!hasSessionMarker ? [sessionMarker] : []),
+    ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
+  ];
+  let content = insertReforkDeclarations(input.content, declarations);
+  // A non-bare live payload may carry the one-line hideLocalAddresses reminder
+  // in its structured header. Cold-fork replaces that header block with the
+  // complete declaration, never a same-shaped block inside the user body.
+  if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
+  if (content === input.content) return input;
+
+  const upgraded = { ...input, content };
+  if (ds.lastCliInput === input.content) ds.lastCliInput = content;
+  let sessionChanged = false;
+  if (ds.session.lastCliInput === input.content) {
+    ds.session.lastCliInput = content;
+    sessionChanged = true;
+  }
+  if (ds.session.queuedActivationInput === input) {
+    ds.session.queuedActivationInput = upgraded;
+    sessionChanged = true;
+  }
+  for (const entry of ds.session.queuedActivationTail ?? []) {
+    if (entry.cliInput === input) {
+      entry.cliInput = upgraded;
+      sessionChanged = true;
+    }
+  }
+  if (sessionChanged) sessionStore.updateSession(ds.session);
+  return upgraded;
+}
+
 /**
  * Copy current streaming-card fields from `ds` into the persisted Session and save.
  * Lets the existing card be PATCHed on next screen_update after a daemon restart,
@@ -3087,7 +3184,13 @@ export function rememberLastCliInput(
   ds.suppressRecoveryCard = undefined;
   ds.lastUserPrompt = userPrompt;
   const normalized = typeof cliInput === 'string' ? { content: cliInput } : cliInput;
+  const dsInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.lastCliInput === normalized.content && ds.lastCliInputIsFollowUp === true);
+  const sessionInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.session.lastCliInput === normalized.content && ds.session.lastCliInputIsFollowUp === true);
   ds.lastCliInput = normalized.content;
+  if (dsInputIsFollowUp) ds.lastCliInputIsFollowUp = true;
+  else delete ds.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.lastHookEnvelope;
   ds.lastCliInputTurnId = inputTurnId;
@@ -3111,6 +3214,8 @@ export function rememberLastCliInput(
   else delete ds.lastCodexAppInput;
   ds.session.lastUserPrompt = userPrompt;
   ds.session.lastCliInput = normalized.content;
+  if (sessionInputIsFollowUp) ds.session.lastCliInputIsFollowUp = true;
+  else delete ds.session.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.session.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.session.lastHookEnvelope;
   ds.session.lastCliInputTurnId = inputTurnId;

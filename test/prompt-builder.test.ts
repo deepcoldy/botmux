@@ -117,7 +117,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 
 // ─── Imports ──────────────────────────────────────────────────────────────
 
-import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
+import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
 import { validateMentionDecision } from '../src/services/send-policy.js';
 import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
@@ -1444,6 +1444,110 @@ describe('replyDelivery=transcript envelope', () => {
       expect(dshTuiFollow).not.toContain('<botmux_formatting>');
     } finally {
       delete mockBotConfig.dshRuntime;
+    }
+  });
+
+  it('cold-fork 边界统一补齐续轮声明，保留 live 瘦身、持久化引用与精确输入边界', () => {
+    mockBotConfig.replyDelivery = 'send';
+    const sid = 'sid-central-refork';
+    const live = buildFollowUpCliInput('继续', sid, { ...base, cliId: 'codex' });
+    expect(live.isFollowUp).toBe(true);
+    expect(live.content).not.toContain('<session_id>');
+    expect(live.content).not.toContain('<botmux_formatting>');
+
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', hasHistory: true,
+      lastCliInput: live.content,
+      session: {
+        sessionId: sid, chatId: 'oc_1', status: 'active', cliId: 'codex', backendType: 'pty',
+        lastCliInput: live.content, queuedActivationInput: live,
+      },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, live);
+    expect(cold.content).toContain(`<session_id>${sid}</session_id>`);
+    expect(cold.content).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    expect(cold.content).toContain('继续');
+    expect(live.content).not.toContain('<session_id>');
+    expect(ds.lastCliInput).toBe(cold.content);
+    expect(ds.session.lastCliInput).toBe(cold.content);
+    expect(ds.session.queuedActivationInput).toBe(cold);
+    expect(prepareFollowUpReforkInput(ds, cold)).toBe(cold);
+
+    const claude = buildFollowUpCliInput('继续', 'sid-claude-central', { ...base, cliId: 'claude-code' });
+    const claudeDs = {
+      ...ds,
+      session: { ...ds.session, sessionId: 'sid-claude-central', cliId: 'claude-code' },
+    } as DaemonSession;
+    expect(prepareFollowUpReforkInput(claudeDs, claude)).toBe(claude);
+    const serviceUser = buildFollowUpCliInput('诊断', 'sid-service-user', { ...base, cliId: 'ebsd' });
+    const serviceUserDs = {
+      ...ds,
+      session: { ...ds.session, sessionId: 'sid-service-user', cliId: 'ebsd' },
+    } as DaemonSession;
+    expect(prepareFollowUpReforkInput(serviceUserDs, serviceUser)).toBe(serviceUser);
+    const opening = buildNewTopicCliInput('开场', sid, 'codex');
+    expect(opening.isFollowUp).toBeUndefined();
+    expect(prepareFollowUpReforkInput(ds, opening)).toBe(opening);
+    const exactProvider = {
+      content: 'PROVIDER_CONTROL_MUST_STAY_EXACT', isFollowUp: true as const,
+      linkRefs: { mode: 'enabled' as const, presentation: 'registry-only' as const, sources: [] },
+    };
+    expect(prepareFollowUpReforkInput(ds, exactProvider)).toBe(exactProvider);
+
+    // bare 正文即使引用同名 session 标签，也不能冒充结构声明、挡住补偿。
+    mockBotConfig.replyDelivery = 'transcript';
+    const quotedMarker = `<session_id>${sid}</session_id>`;
+    const bare = buildFollowUpCliInput(`请解释 ${quotedMarker}`, sid, { ...base, cliId: 'codex', solo: true });
+    const bareCold = prepareFollowUpReforkInput(ds, bare);
+    expect(bareCold.content.startsWith(quotedMarker)).toBe(true);
+    expect(bareCold.content).toContain(`请解释 ${quotedMarker}`);
+
+    const userFormatting = '<botmux_formatting>用户正文自己的示例</botmux_formatting>';
+    const bareFormatting = buildFollowUpCliInput(`请解释 ${userFormatting}`, sid, { ...base, cliId: 'codex', solo: true });
+    const bareFormattingCold = prepareFollowUpReforkInput(ds, bareFormatting);
+    expect(bareFormattingCold.content).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+    expect(bareFormattingCold.content.match(/用户正文自己的示例/g)).toHaveLength(1);
+    expect(bareFormattingCold.content).toContain(`请解释 ${userFormatting}`);
+  });
+
+  it('rememberLastCliInput 持久化 follow-up 来源，同内容重建不清除、不同输入才清除', () => {
+    const live = buildFollowUpCliInput('继续', 'sid-remember-provenance', { ...base, cliId: 'codex' });
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1',
+      session: { sessionId: 'sid-remember-provenance', chatId: 'oc_1', status: 'active', cliId: 'codex' },
+    } as unknown as DaemonSession;
+    rememberLastCliInput(ds, '继续', live, 'turn-1');
+    expect(ds.lastCliInputIsFollowUp).toBe(true);
+    expect(ds.session.lastCliInputIsFollowUp).toBe(true);
+
+    // A legacy envelope-only reconstruction of the SAME content must not erase
+    // provenance needed by a later failed-turn retry.
+    rememberLastCliInput(ds, '继续', { content: live.content }, 'turn-1');
+    expect(ds.lastCliInputIsFollowUp).toBe(true);
+    expect(ds.session.lastCliInputIsFollowUp).toBe(true);
+
+    rememberLastCliInput(ds, '新的原始输入', { content: '新的原始输入' }, 'turn-2');
+    expect(ds.lastCliInputIsFollowUp).toBeUndefined();
+    expect(ds.session.lastCliInputIsFollowUp).toBeUndefined();
+  });
+
+  it('cold-fork 将 live 的 hideLocalAddresses 短提醒升级为完整格式声明', () => {
+    mockBotConfig.replyDelivery = 'send';
+    const restore = setHideLocalAddressesResolver(app => app === 'app_test');
+    try {
+      const live = buildFollowUpCliInput('继续', 'sid-hide-refork', { ...base, cliId: 'codex' });
+      expect(live.content).toContain(t('ai.followup.no_local_addresses', undefined, 'zh'));
+      expect(live.content).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+      const ds = {
+        larkAppId: 'app_test', chatId: 'oc_1',
+        session: { sessionId: 'sid-hide-refork', chatId: 'oc_1', status: 'active', cliId: 'codex' },
+      } as unknown as DaemonSession;
+      const cold = prepareFollowUpReforkInput(ds, live);
+      expect(cold.content.match(/<botmux_formatting>/g)).toHaveLength(1);
+      expect(cold.content).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+      expect(cold.content).toContain(t('ai.followup.no_local_addresses', undefined, 'zh'));
+    } finally {
+      restore();
     }
   });
 

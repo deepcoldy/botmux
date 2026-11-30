@@ -4557,6 +4557,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = {
         content: replayed.content,
+        ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
         ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
       };
@@ -4774,6 +4775,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = editedInput ?? {
         content: replayed?.content ?? submittedContent,
+        ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
         ...(replayed?.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(!continueMode && failedTurn.attachments ? { attachments: structuredClone(failedTurn.attachments) } : {}),
         ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),

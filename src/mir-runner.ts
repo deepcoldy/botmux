@@ -38,6 +38,7 @@ import { normalizeMircliPrompt } from './mir-prompt.js';
 import { resolveMirRunnerTimeoutMs } from './mir-runner-config.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { errorMessage } from './utils/error-message.js';
 import { createRunnerTerminal, parseRunnerFlags } from './runner-common.js';
@@ -369,6 +370,7 @@ function handleInput(data: Buffer): void {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   await client.ensureSession();
   writeLine('Mir CLI runner ready.');
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
