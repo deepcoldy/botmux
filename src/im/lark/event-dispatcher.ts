@@ -14,7 +14,7 @@ import { startLarkConnection, type LarkConnection } from './transport/connection
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import { getChatInfo, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
@@ -2599,6 +2599,59 @@ function substituteTargetMatchesMention(target: {
 // 在话题外回复）。这类消息一律不触发替身，避免转发误触发。
 const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
 
+function shouldSilenceSubstituteMention(larkAppId: string, data: any): boolean {
+  const bot = getBot(larkAppId);
+  const cfg = bot.config.substituteMode;
+  if (!cfg?.enabled || (!cfg.ignoreMentionsBetweenTargets && !cfg.ignoredSenderOpenIds?.length)) return false;
+  const { sender, message } = data;
+  if (message.chat_type !== 'group' || sender?.sender_type !== 'user'
+      || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+      || !isSubstituteAllowedChat(cfg, message.chat_id)
+      || messageMentionsBot(message, larkAppId, bot.botOpenId)) return false;
+
+  const id = sender.sender_id;
+  const author = { openId: id?.open_id, userId: id?.user_id, unionId: id?.union_id };
+  const isListedSender = author.openId && cfg.ignoredSenderOpenIds?.includes(author.openId);
+  const matchesAuthor = (target: SubstituteModeConfig['targets'][number]) =>
+    !target.appId && substituteTargetMatchesMention(target, author);
+  const isMutualSender = cfg.ignoreMentionsBetweenTargets && cfg.targets.some(matchesAuthor);
+  if (!isListedSender && !isMutualSender) return false;
+
+  const text = extractMessageTextForRouting(message);
+  if (text && stripLeadingMentions(text.trim(), message.mentions ?? []).trim().startsWith('/')) return false;
+  const mentions = substituteMentionIdentities(message);
+  if (isListedSender && mentions.some(mention => cfg.targets.some(target => substituteTargetMatchesMention(target, mention)))) {
+    return true;
+  }
+  if (!isMutualSender || !mentions.length) return false;
+  const peers = cfg.targets.filter(target => !target.appId && !matchesAuthor(target));
+  return mentions.every(mention => peers.some(peer => substituteTargetMatchesMention(peer, mention)));
+}
+
+export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, chatId: string, message: any): Promise<boolean> {
+  const bot = getBot(larkAppId);
+  const cfg = bot.config.substituteMode;
+  if (!cfg?.enabled || (!cfg.ignoreMentionsBetweenTargets && !cfg.ignoredSenderOpenIds?.length)) return false;
+  const data = larkReceiveEventFromHistoryMessage(message, chatId);
+  if (data.sender.sender_type !== 'user' || !isSubstituteAllowedChat(cfg, chatId)
+      || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(data.message.message_type)
+      || messageMentionsBot(data.message, larkAppId, bot.botOpenId)) return false;
+  const mentions = substituteMentionIdentities(data.message);
+  if (!mentions.length) return false;
+  // History normally supplies only the sender's Open ID. Hand-written targets
+  // may have only a Union ID; read the sender of this exact message in that case.
+  if (cfg.ignoreMentionsBetweenTargets && cfg.targets.some(t => !t.openId && t.unionId)
+      && !cfg.targets.some(t => t.openId && t.openId === data.sender.sender_id.open_id)
+      && mentions.some(m => cfg.targets.some(t => !t.appId && substituteTargetMatchesMention(t, m)))) {
+    data.sender.sender_id.union_id = await resolveMessageSenderUnionId(larkAppId, data.message.message_id);
+  }
+  // A listed sender may mention an app target by its observer-scoped Open ID in history.
+  if (cfg.ignoredSenderOpenIds?.includes(data.sender.sender_id.open_id) && cfg.targets.some(target => target.appId)) {
+    data.message = await resolveSubstituteAppMentions(larkAppId, data.message);
+  }
+  return shouldSilenceSubstituteMention(larkAppId, data);
+}
+
 export function resolveSubstituteTrigger(
   larkAppId: string,
   message: any,
@@ -4631,6 +4684,7 @@ async function pollMessageListenersOnce(
       const createdAt = messageCreateTimeMs(message);
       if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) continue;
 
+      if (await shouldSilenceSubstituteHistoryMessage(larkAppId, chatId, message)) continue;
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
@@ -6208,8 +6262,6 @@ export function createLarkEventDispatcherRuntime(
       // 编辑事件走 processMessageUpdatedEvent 时已按「确认过的群类型」采集过（或判定不采集），
       // 这里不再二次处理，避免用回落猜测的 chat_type 把查不到群类型的编辑也收进去。
       if (chatType === 'group' && !data.__groupContextHandled) ingestGroupContextEvent(larkAppId, data);
-      // 群秘书旁听（/secretary on 的群）：只喂判定引擎，不改变下面的唤醒 / 权限判定，永不抛出。
-      if (chatType === 'group') observeGroupSecretaryMessage(data);
 
       // Bot-originated messages — bots historically only post inside threads
       // (their own thread replies). With chat-scope sessions a bot can also
@@ -6238,6 +6290,10 @@ export function createLarkEventDispatcherRuntime(
         message = await resolveSubstituteAppMentions(larkAppId, message);
         data = { ...data, message };
       }
+      if (shouldSilenceSubstituteMention(larkAppId, data)) return;
+      // 群秘书旁听（/secretary on 的群）：只喂判定引擎，不改变下面的唤醒 / 权限判定，永不抛出。
+      if (chatType === 'group') observeGroupSecretaryMessage(data);
+
       if (isBotSenderType) {
         const senderOpenId = sender.sender_id?.open_id ?? sender.sender_id?.app_id;
         // When Feishu gave us only an app_id (no open_id), this bot sender's

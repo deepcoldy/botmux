@@ -1328,6 +1328,8 @@ export interface SubstituteTarget {
 }
 
 export interface SubstituteModeConfig {
+  ignoreMentionsBetweenTargets?: boolean;
+  ignoredSenderOpenIds?: string[];
   enabled: boolean;
   targets: SubstituteTarget[];
   /** Optional case-insensitive body substrings; any match qualifies an @target.

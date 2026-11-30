@@ -474,6 +474,8 @@ export type BotSubstituteTarget = {
 };
 
 export type BotSubstituteMode = {
+  ignoreMentionsBetweenTargets?: boolean;
+  ignoredSenderOpenIds?: string[];
   enabled: boolean;
   targets: BotSubstituteTarget[];
   keywords?: string[];

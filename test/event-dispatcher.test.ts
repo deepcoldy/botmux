@@ -180,6 +180,7 @@ const mockListChatMessages = vi.fn(async () => [] as any[]);
 const mockListChatMessagesUntil = vi.fn(async () => [] as any[]);
 const mockListThreadMessages = vi.fn(async () => [] as any[]);
 const mockGetMessageDetail = vi.fn(async () => ({ items: [] as any[] }));
+const mockResolveMessageSenderUnionId = vi.hoisted(() => vi.fn(async (_app: string, _message: string): Promise<string | null> => null));
 const mockResolveUnionIdFromOpenId = vi.fn(async () => null as string | null);
 const mockResolveUnionIdFromOpenIdStrict = vi.fn(async () => ({ status: 'unavailable' as const }));
 // 默认所有 open_id 都判为「非真人」（bot）→ 保持既有用例「全部登记」的预期；
@@ -211,6 +212,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: (...args: any[]) => mockUpdateMessage(...args),
   updateInteractiveCardByToken: (...args: any[]) => mockUpdateInteractiveCardByToken(...args),
   getMessageDetail: (...args: any[]) => mockGetMessageDetail(...args),
+  resolveMessageSenderUnionId: mockResolveMessageSenderUnionId,
   resolveUnionIdFromOpenId: (...args: any[]) => mockResolveUnionIdFromOpenId(...args),
   resolveUnionIdFromOpenIdStrict: (...args: any[]) => mockResolveUnionIdFromOpenIdStrict(...args),
   isHumanOpenId: (...args: any[]) => mockIsHumanOpenId(...args),
@@ -1024,6 +1026,8 @@ function setupBotState(opts?: {
 	  substituteMode?: {
 	    enabled: boolean;
 	    targets: Array<{ appId?: string; openId?: string; userId?: string; unionId?: string; name?: string }>;
+	    ignoreMentionsBetweenTargets?: boolean;
+	    ignoredSenderOpenIds?: string[];
 	    keywords?: string[];
 	    disclosure?: 'prefix' | 'none';
 	    chats?: string[];
@@ -4617,6 +4621,43 @@ describe('message listener polling backfill', () => {
     }
   });
 
+  it('skips a rich-post handoff on poll, while still delivering an outsider message to the listener', async () => {
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ openId: USER_OPEN_ID }, { openId: 'ou_peer' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch', senderPolicy: { includeSenderTypes: ['user'] } } },
+    });
+    const history = [USER_OPEN_ID, 'ou_outside'].map(senderOpenId => ({
+      ...makeHistoryMessage({ senderOpenId, messageId: 'msg-' + senderOpenId, chatId: 'chat_listener',
+        messageType: 'post', content: JSON.stringify({ title: '', content: [[{ tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' help' }]] }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_peer', id_type: 'open_id' }],
+    }));
+    mockListChatMessagesUntil.mockResolvedValueOnce(history);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+    expect(handlers.handleNewTopic.mock.calls.map(call => call[1].messageId)).toEqual(['msg-ou_outside']);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('recovers a union-only substitute sender from the original message during backfill', async () => {
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ unionId: 'on_peer' }, { openId: 'ou_recipient' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch' } },
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_peer');
+    mockListChatMessagesUntil.mockResolvedValueOnce([{
+      ...makeHistoryMessage({ senderOpenId: USER_OPEN_ID, messageId: 'om_union_peer', chatId: 'chat_listener',
+        content: JSON.stringify({ text: '@_user_1 help' }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_recipient', id_type: 'open_id' }],
+    }]);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_peer');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('routes a recent top-level Argos interactive card found in chat history', async () => {
     const card = makeHistoryMessage({
       senderAppId: OTHER_BOT_APP_ID,
@@ -7574,6 +7615,33 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       }
     }
   }
+
+  it.each([
+    { label: 'one peer', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub'], silent: true },
+    { label: 'two peers', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', 'ou_second'], silent: true },
+    { label: 'mixed recipients', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', 'ou_outside'], silent: false },
+    { label: 'default off', sender: USER_OPEN_ID, to: ['ou_sub'], silent: false },
+    { label: 'outside sender', mutual: true, sender: 'ou_outside', to: ['ou_sub'], silent: false },
+    { label: 'self only', mutual: true, sender: USER_OPEN_ID, to: [USER_OPEN_ID], silent: false },
+    { label: 'direct bot mention', mutual: true, sender: USER_OPEN_ID, to: ['ou_sub', MY_OPEN_ID], silent: false },
+    { label: 'listed non-target', sender: 'ou_listed', to: ['ou_sub', 'ou_outside'], silent: true },
+    { label: 'listed sender addresses the bot', sender: 'ou_listed', to: ['ou_sub', MY_OPEN_ID], silent: false },
+  ])('substituteMode: $label in an active group', async ({ mutual, sender, to, silent }) => {
+    setupBotState({ allowedUsers: [sender], regularGroupMentionMode: 'never', substituteMode: {
+      enabled: true, targets: [USER_OPEN_ID, 'ou_sub', 'ou_second'].map(openId => ({ openId })),
+      ignoreMentionsBetweenTargets: mutual, ignoredSenderOpenIds: ['ou_listed'],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const mentions = to.map((open_id, i) => ({ key: '@_user_' + i, name: open_id, id: { open_id } }));
+    const event = makeUserMessageEvent({ senderOpenId: sender, mentions,
+      content: JSON.stringify({ text: mentions.map(m => m.key).join(' ') + ' help' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls).toHaveLength(silent ? 0 : 1);
+  });
 
   it('substituteMode: direct @bot still answers when @target misses keywords', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
