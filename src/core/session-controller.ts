@@ -40,7 +40,7 @@ export class SessionController {
   private readonly abortedBindings = new Set<string>();
   private readonly continuationFailureEffects = new Map<string, Promise<void>>();
   private readonly appliedContinuationFailureEffects = new Set<string>();
-  constructor(readonly ds: DaemonSession, store?: SessionContractStore) {
+  constructor(readonly ds: DaemonSession, store?: SessionContractStore, opts?: { admitContinuedPromptReady?: boolean }) {
     this.ref = { appId: ds.larkAppId, sessionId: ds.session.sessionId };
     this.store = store ?? sessionContractStore(config.session.dataDir, ds.larkAppId);
     if (ds.session.sessionRuntimeContract && sessionContractPrimary(ds.larkAppId)) {
@@ -48,7 +48,7 @@ export class SessionController {
       this.primaryRevision = ds.session.sessionRuntimeContract.session.revision;
     }
     this.store.ensure(this.ref, { closed: ds.session.status === 'closed', suspended: ds.session.suspendedColdResume, readinessSequence: ds.cliReadyGeneration });
-    this.gateway = new SessionEventGateway(this.store, this.ref);
+    this.gateway = new SessionEventGateway(this.store, this.ref, opts?.admitContinuedPromptReady);
     for (const key of ['workerReady', 'cliReady', 'cliReadyGeneration'] as const) {
       Object.defineProperty(ds, key, { enumerable: true, configurable: true, get: () => contractReadiness(this.store.read(this.ref)!, this.store.runtime(this.ref))[key], set: () => {} });
     }
