@@ -4371,6 +4371,51 @@ describe('handleCommand', () => {
   });
 
   describe('/close', () => {
+    it.each([
+      ['same thread, old card frozen', 'thread', ROOT_ID, true, 'text'],
+      ['same thread, old card withdrawn', 'thread', ROOT_ID, false, 'interactive'],
+      ['the old card lives in another thread', 'thread', 'om_other', true, 'interactive'],
+      ['old card predates routing keys', 'thread', undefined, true, 'interactive'],
+      ['continuous group session', 'chat', ROOT_ID, true, 'interactive'],
+    ] as const)('confirms at the command location: %s', async (_case, scope, oldRoot, delivered, type) => {
+      const ds = makeDaemonSession({ scope, streamCardId: 'om_old',
+        streamCardReplyTargetKey: oldRoot ? `thread:${oldRoot}` : undefined });
+      const deps = makeDeps(ds);
+      vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+        options?.onClosedCardQueued?.(Promise.resolve(delivered), ds.streamCardReplyTargetKey);
+        return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+      });
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+      if (type === 'text') {
+        expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, '🛑 会话已关闭', 'text', LARK_APP_ID, 'msg_001');
+        expect(deliverEphemeralOrReply).not.toHaveBeenCalled();
+      } else {
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      }
+    });
+
+    it('keeps resume available at the command if the old card is still unconfirmed at the deadline', async () => {
+      vi.useFakeTimers();
+      try {
+        const ds = makeDaemonSession({ scope: 'thread', streamCardId: 'om_old', streamCardReplyTargetKey: `thread:${ROOT_ID}` });
+        const deps = makeDeps(ds);
+        let confirm!: (success: boolean) => void;
+        vi.mocked(closeSession).mockImplementationOnce(async (_id, options) => {
+          options?.onClosedCardQueued?.(new Promise(resolve => { confirm = resolve; }), ds.streamCardReplyTargetKey);
+          return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+        });
+        const closing = handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_500);
+        await closing;
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+        confirm(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+      } finally { vi.useRealTimers(); }
+    });
+
     it.each(['/close', '/close wt', '/close wt --yes --state=unsafe'])('%s fails closed in durable primary before local close or worktree cleanup', async content => {
       process.env.BOTMUX_COORDINATION_MODE = 'primary';
       try {
