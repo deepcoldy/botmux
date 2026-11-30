@@ -683,6 +683,11 @@ describe('Scenario A: silent scheduled host absorbing visible turn settles card 
     });
     await flushMicrotasks();
     expect(ds.postTerminalLiveWorkAt).toBeUndefined();
+    // The host-mismatch branch in frameMatchesCompletedTurn must classify this
+    // residual host frame as stale: it must not bind the screen-turn identity
+    // (which feeds silent-schedule dashboard state and the status bridge).
+    expect(ds.lastScreenTurnId).toBeUndefined();
+    expect(ds.lastScreenTurnGeneration).toBeUndefined();
 
     // 2s fallback still fires cleanly and heals the card to idle.
     await vi.advanceTimersByTimeAsync(2_000);
