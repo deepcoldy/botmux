@@ -460,6 +460,10 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
       'https://cdn.example.com/a.png?user[authToken]=nested999',
       'https://cdn.example.com/a.png?x.auth.sig=dot000',
       'https://cdn.example.com/a.png#authToken=frag123',
+      'https://cdn.example.com/a.png#authToken%3Dsecret',
+      'https://cdn.example.com/a.png#access_token%3Dsecret',
+      'https://cdn.example.com/a.png#authToken%3Dsecret%26idToken%3Dother',
+      'https://cdn.example.com/a.png#section%3D1%26session_token%3Dabc',
     ];
     for (const url of blockedUrls) {
       const parsed = parseImUserBridgeStatusResponse(
@@ -476,18 +480,24 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
       expect(parsed.user?.avatarUrl, `expected avatarUrl stripped for ${url}`).toBeUndefined();
     }
 
-    const safeUrl = 'https://cdn.example.com/avatar.png?size=240&dpr=2&format=webp&author=alice&theme=dark&avatarId=42';
-    const parsedSafe = parseImUserBridgeStatusResponse(
-      {
-        ok: true,
-        platform: 'lark',
-        ready: true,
-        authenticated: true,
-        user: { id: 'u_1', name: 'Alice', avatarUrl: safeUrl },
-      },
-      'lark',
-      ['status', 'send'],
-    );
-    expect(parsedSafe.user?.avatarUrl).toBe(safeUrl);
+    const safeUrls = [
+      'https://cdn.example.com/avatar.png?size=240&dpr=2&format=webp&author=alice&theme=dark&avatarId=42',
+      'https://cdn.example.com/avatar.png#section/photo',
+      'https://cdn.example.com/avatar.png#photo',
+    ];
+    for (const safeUrl of safeUrls) {
+      const parsedSafe = parseImUserBridgeStatusResponse(
+        {
+          ok: true,
+          platform: 'lark',
+          ready: true,
+          authenticated: true,
+          user: { id: 'u_1', name: 'Alice', avatarUrl: safeUrl },
+        },
+        'lark',
+        ['status', 'send'],
+      );
+      expect(parsedSafe.user?.avatarUrl, `expected safe avatarUrl kept for ${safeUrl}`).toBe(safeUrl);
+    }
   });
 });

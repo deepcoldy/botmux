@@ -172,11 +172,24 @@ function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []
         return undefined;
       }
     }
-    if (parsed.hash && parsed.hash.includes('=')) {
-      const hashParams = new URLSearchParams(parsed.hash.slice(1));
-      for (const [paramName, paramValue] of hashParams.entries()) {
-        if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
-          return undefined;
+    if (parsed.hash.length > 1) {
+      const rawFragment = parsed.hash.slice(1);
+      let decodedFragment = rawFragment;
+      try {
+        decodedFragment = decodeURIComponent(rawFragment);
+      } catch {
+        // Malformed percent encoding: fall back to raw fragment so checks still run safely.
+      }
+      if (containsSecretValue(decodedFragment, secretsToRedact)) {
+        return undefined;
+      }
+      const candidates = decodedFragment === rawFragment ? [rawFragment] : [rawFragment, decodedFragment];
+      for (const candidate of candidates) {
+        const hashParams = new URLSearchParams(candidate);
+        for (const [paramName, paramValue] of hashParams.entries()) {
+          if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+            return undefined;
+          }
         }
       }
     }
