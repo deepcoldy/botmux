@@ -1,3 +1,5 @@
+import type { StreamStatus } from '../types.js';
+
 export const SESSION_WAIT_REASONS = [
   'host_memory', 'activation', 'previous_turn', 'cli_start', 'workspace',
   'repository', 'model_capacity', 'model_limit', 'tool', 'user_input',
@@ -9,6 +11,18 @@ export interface SessionWaiting {
   sinceMs: number;
   observedAtMs: number;
   elapsedSeconds: number;
+}
+
+/** Keep the scheduler's eligibility identical to the card's contradiction gate. */
+export function sessionWaitingMatchesCardStatus(
+  reason: SessionWaitReason,
+  status: StreamStatus,
+): boolean {
+  if (status === 'interrupted' || status === 'stalled') return false;
+  if ((reason === 'tool' || reason === 'model_capacity') && status !== 'working') return false;
+  if (reason === 'cli_start' && status !== 'starting') return false;
+  if (reason === 'model_limit' && status !== 'limited') return false;
+  return true;
 }
 
 /** Cross-process input: validate the evidence and derive durations ourselves. */

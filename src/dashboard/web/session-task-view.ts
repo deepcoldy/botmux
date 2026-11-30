@@ -69,9 +69,9 @@ export function sessionWaitingText(raw: unknown, now = Date.now()): string | und
 }
 
 /** 表格状态列：任务状态短语，休眠会话补一个「休眠」。 */
-export function sessionTaskStatusText(row: Record<string, any>): string {
+export function sessionTaskStatusText(row: Record<string, any>, now?: number): string {
   const status = deriveSessionTaskStatus(row);
-  const waiting = row.status === 'closed' ? undefined : sessionWaitingText(row.waiting);
+  const waiting = row.status === 'closed' ? undefined : sessionWaitingText(row.waiting, now);
   const label = waiting ?? (taskStatusLabel(status) + (status.kind === 'working' ? ` · ${sessionExecutionActivityText(row.executionActivity)}` : ''));
   return row.status === 'dormant' ? `${label} · ${t('sessions.status.dormant')}` : label;
 }

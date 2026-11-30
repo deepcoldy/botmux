@@ -1,4 +1,4 @@
-import { normalizeSessionWaiting, type SessionWaiting } from '../../core/session-wait-state.js';
+import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -1018,11 +1018,7 @@ export type StreamCardLabel = IdleCardLabel | BackgroundWaitCardLabel | Activity
 function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): SessionWaiting | undefined {
   if (!label || typeof label !== 'object' || !('waiting' in label)) return undefined;
   const waiting = normalizeSessionWaiting(label.waiting);
-  if (!waiting) return undefined;
-  if ((waiting.reason === 'tool' || waiting.reason === 'model_capacity') && status !== 'working') return undefined;
-  if (waiting.reason === 'cli_start' && status !== 'starting') return undefined;
-  if (waiting.reason === 'model_limit' && status !== 'limited') return undefined;
-  if (status === 'interrupted' || status === 'stalled') return undefined;
+  if (!waiting || !sessionWaitingMatchesCardStatus(waiting.reason, status)) return undefined;
   return waiting;
 }
 

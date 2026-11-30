@@ -42,7 +42,7 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
   else if (liveWorker && target?.mode === 'waiting-exact-turn' && capture?.turnId
     && capture.turnId !== target.turnId && ds.lastScreenStatus === 'working') reason = 'previous_turn';
   else if (liveWorker && ds.lastScreenStatus === 'limited' && !ds.usageLimit?.retryReady) reason = 'model_limit';
-  else if (liveWorker && (!ds.cliReady || ds.cliReadyGeneration !== ds.workerGeneration)
+  else if (liveWorker && !ds.cliReady
     && (ds.lastScreenStatus === 'starting' || (!ds.lastScreenStatus && !ds.workerReady))) reason = 'cli_start';
   else if (activity?.phase === 'tool') reason = 'tool';
   else if (activity?.phase === 'model_queue') reason = 'model_capacity';
@@ -54,4 +54,3 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
   observed.set(ds, { scope, reason, sinceMs });
   return { reason, sinceMs, observedAtMs: nowMs, elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000) };
 }
-

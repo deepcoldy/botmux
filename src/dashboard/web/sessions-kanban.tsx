@@ -1,4 +1,5 @@
 import { isWecomSource, sessionSupports } from './providers/registry.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
 import type React from 'react';
@@ -534,7 +535,8 @@ function KanbanCardBase(props: {
   const chatTitle = chatDisplayTitle(row);
   const repo = repoBasename(row.workingDir);
   const taskStatus = deriveSessionTaskStatus(row);
-  const taskLine = sessionTaskCardLine(taskStatus, Date.now(), row.executionActivity, row.waiting);
+  const waitingNow = useSessionWaitingNow(taskStatus.kind !== 'closed' && row.waiting != null);
+  const taskLine = sessionTaskCardLine(taskStatus, waitingNow ?? Date.now(), row.executionActivity, row.waiting);
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
@@ -676,7 +678,7 @@ function KanbanCardBase(props: {
             className="kanban-card-dot"
             data-status={cssToken(status)}
             data-task={taskTone(taskStatus)}
-            title={sessionTaskStatusText(row)}
+            title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
         {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (

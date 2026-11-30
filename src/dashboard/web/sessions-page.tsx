@@ -1,4 +1,5 @@
 import { useProviderRoster } from './provider-roster.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
@@ -202,8 +203,9 @@ function windowStorage(): Storage | undefined {
 }
 
 function StatusBadge(props: { row: any }): React.JSX.Element {
+  const waitingNow = useSessionWaitingNow(props.row.status !== 'closed' && props.row.waiting != null);
   const tone = taskTone(deriveSessionTaskStatus(props.row));
-  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row)}</span>;
+  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row, waitingNow)}</span>;
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人

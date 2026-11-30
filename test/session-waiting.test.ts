@@ -50,8 +50,11 @@ describe('observed session waiting', () => {
   });
 
   it('does not let a previous worker readiness hide current startup', () => {
-    expect(sessionWaiting(session({ lastScreenStatus: 'starting', cliReadyGeneration: 1 }), 1000)?.reason).toBe('cli_start');
-    expect(sessionWaiting(session({ lastScreenStatus: 'starting', cliReadyGeneration: 2 }), 1000)).toBeUndefined();
+    const ds = session({ lastScreenStatus: 'starting', cliReady: false, cliReadyGeneration: 1 });
+    expect(sessionWaiting(ds, 1000)?.reason).toBe('cli_start');
+    // cliReadyGeneration counts prompt_ready events, not worker generations.
+    ds.cliReady = true;
+    expect(sessionWaiting(ds, 2000)).toBeUndefined();
   });
 
   it('does not confuse a parked task with an automatic resource queue', () => {

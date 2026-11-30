@@ -25,6 +25,8 @@ TRAE 模型容量排队的卡片展示仍受 `dashboard.modelQueueNotify` 开关
 `waiting` 包含 `reason`、`sinceMs`、`observedAtMs` 和 `elapsedSeconds`。
 `sinceMs` 是本轮首次观察到当前原因的时间，界面显示“已等待至少 N 秒”，不把整轮运行时间当作当前等待时间。
 新轮次、worker generation 或派发尝试变化会重新计时。原因变化、执行恢复和会话关闭会撤销旧等待。
+Dashboard 的已挂载等待行共享一个秒级视图时钟，没有新会话事件也会推进，最后一行卸载后停止。
+飞书卡片对 usage 与 waiting 分别判断刷新资格，但共享既有 12 秒有界 PATCH 调度槽；等待专用刷新复用用量缓存，不强制读取 transcript。
 这些记录仅用于展示，不写入持久 Session，不改变调度、权限、重试或恢复行为。重启后没有旧时间证据时重新观察。
 
 `botmux observe --session <id>` 的 `waiting` 字段只有在 daemon 返回已知实时状态时才出现。

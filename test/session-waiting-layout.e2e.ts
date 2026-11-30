@@ -50,6 +50,24 @@ describe('waiting reasons in the real table', () => {
       }
       expect(statuses.every(text => text.includes('已等待至少'))).toBe(true);
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT) await page.screenshot({ path: process.env.BOTMUX_SCREENSHOT_OUTPUT, fullPage: true });
+
+      // No session event follows this snapshot: the mounted view itself must tick.
+      const hostRow = page.locator('#sessions-table tbody tr').filter({ hasText: '等待主机资源' });
+      const initialText = await hostRow.textContent();
+      const initialSeconds = Number(initialText?.match(/已等待至少 (\d+) 秒/)?.[1]);
+      expect(Number.isFinite(initialSeconds)).toBe(true);
+      await expect.poll(async () => Number((await hostRow.textContent())?.match(/已等待至少 (\d+) 秒/)?.[1]),
+        { timeout: 6000 }).toBeGreaterThan(initialSeconds);
+
+      // Table → kanban replaces every subscribed row without stopping the clock.
+      await page.locator('button[data-view="kanban"]').click();
+      const toolCard = page.locator('.kanban-card').filter({ hasText: '等待工具执行完成' }).first();
+      await toolCard.waitFor();
+      const cardText = await toolCard.textContent();
+      const cardSeconds = Number(cardText?.match(/已等待至少 (\d+) 秒/)?.[1]);
+      expect(Number.isFinite(cardSeconds)).toBe(true);
+      await expect.poll(async () => Number((await toolCard.textContent())?.match(/已等待至少 (\d+) 秒/)?.[1]),
+        { timeout: 6000 }).toBeGreaterThan(cardSeconds);
       await context.close();
     } finally { await browser.close(); }
   });
