@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { killPrivateTmuxServer } from '../scripts/test-process-reaper.mjs';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { resolveDaemonCurrentActor, snapshotProcessIdentities } from '../src/core/current-actor-attestation.js';
@@ -205,6 +205,11 @@ const timer = setInterval(() => {
       expect(ds?.localProcessAttestation?.cliPid, logs.join('\n')).toBe(cliPids!.native);
     }
     const attestation = attestations().at(-1)!;
+    if (variant.key === 'custom-codex') {
+      const bindings = messages.filter((message): message is Extract<WorkerToDaemon, { type: 'runtime_binding' }> => message.type === 'runtime_binding');
+      expect(bindings.some(message => message.identity.configuredExecutable?.resolved === realpathSync(fakeCodex))).toBe(true);
+      expect(bindings.at(-1)?.identity.configuredExecutable).toEqual({ entry: fakeCodex, resolved: realpathSync(fakeCodex) });
+    }
     ds ??= {
       session: { sessionId, status: 'active' },
       worker,

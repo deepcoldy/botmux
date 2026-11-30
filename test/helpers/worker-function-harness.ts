@@ -307,6 +307,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
     return (scope[key] ??= new Map());
   }
   if (key === 'deferredSessionReady') return (scope.deferredSessionReady ??= []);
+  if (key === 'holdDeferredSessionReadyForAuthorization') return loadWorkerFunction(key, scope);
   if (key === 'settledAbsorbedTurnsByKey') return (scope.settledAbsorbedTurnsByKey ??= new Map());
   if (key === 'absorbedMarkerWrittenAtMsByKey') return (scope.absorbedMarkerWrittenAtMsByKey ??= new Map());
   if (key === 'resolveAbsorbedTurnCoverage') return resolveAbsorbedTurnCoverage;

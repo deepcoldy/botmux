@@ -51,6 +51,8 @@ export interface RuntimeIdentity {
   physicalId: string;
   nativeSessionId?: string;
   nativeGeneration?: string;
+  /** Configured entry and its authenticated path before a managed spawn. */
+  configuredExecutable?: { entry: string; resolved: string };
   proof: 'process_start' | 'native_generation' | 'persistent_lineage' | 'opaque';
 }
 export type SessionLifecycle = 'active' | 'suspending' | 'suspended' | 'resuming' | 'closing' | 'closed';

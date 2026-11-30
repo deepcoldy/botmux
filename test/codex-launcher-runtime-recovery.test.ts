@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SessionController } from '../src/core/session-controller.js';
 import { survivingConfiguredCodexLeaf } from '../src/core/codex-launcher-runtime-recovery.js';
+import { captureConfiguredCodexExecutable } from '../src/core/session-discovery.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
@@ -23,9 +24,14 @@ afterEach(async () => {
 });
 
 it.skipIf(process.platform !== 'linux').each([
-  { shape: 'direct shebang exec', direct: true },
-  { shape: 'explicit node argv', direct: false },
-])('recovers a surviving custom-codex launcher by kernel ancestry without replaying its execution ($shape)', async ({ direct }) => {
+  { shape: 'direct shebang exec', direct: true, bare: false, flags: false, deleted: false },
+  { shape: 'explicit node argv', direct: false, bare: false, flags: false, deleted: false },
+  { shape: 'direct bare command', direct: true, bare: true, flags: false, deleted: false },
+  { shape: 'explicit relative node argv', direct: false, bare: true, flags: false, deleted: false },
+  { shape: 'direct env -S flags', direct: true, bare: false, flags: true, deleted: false },
+  { shape: 'explicit flags', direct: false, bare: true, flags: true, deleted: false },
+  { shape: 'deleted live binaries', direct: true, bare: true, flags: false, deleted: true },
+])('recovers a surviving custom-codex launcher by kernel ancestry without replaying its execution ($shape)', async ({ direct, bare, flags, deleted }) => {
 
   const root = mkdtempSync('/tmp/bmx-recover-'); roots.push(root);
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
@@ -34,9 +40,10 @@ it.skipIf(process.platform !== 'linux').each([
   const native = join(root, 'codex'); copyFileSync('/bin/sleep', native);
   const pidFile = join(root, 'leaf.json');
   const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
-  const node = resolveNodeExecutable()!;
+  let node = resolveNodeExecutable()!;
+  if (deleted) { const copied = join(root, 'node'); copyFileSync(node, copied); node = copied; }
   symlinkSync(script, executable);
-  writeFileSync(script, `#!${node}
+  writeFileSync(script, `${flags ? '#!/usr/bin/env -S ' + node + ' --no-warnings' : '#!' + node}
 const fs = require('node:fs'); const {spawn} = require('node:child_process');
 const fd = fs.openSync(${JSON.stringify(rollout)}, 'r');
 const child = spawn(${JSON.stringify(native)}, ['120'], {stdio:['ignore','ignore','ignore',fd]});
@@ -44,9 +51,15 @@ fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({pid:child.pid}));
 child.on('exit', () => process.exit());
 `);
   chmodSync(script, 0o755);
+  const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const,
+    executable: bare ? 'custom-codex' : executable, update: { provider: 'none' as const } };
+  const configuredExecutable = captureConfiguredCodexExecutable(runtime, executable);
+  expect(configuredExecutable).toEqual({ entry: runtime.executable, resolved: realpathSync(script) });
+  const launchOptions = { stdio: 'ignore' as const, cwd: root,
+    env: { ...process.env, PATH: `${root}:${process.env.PATH}` } };
   const launcher = direct
-    ? spawn(executable, [], { stdio: 'ignore' })
-    : spawn(node, [script], { stdio: 'ignore' });
+    ? spawn(runtime.executable, [], launchOptions)
+    : spawn(node, [...(flags ? ['--no-warnings'] : []), bare ? 'custom-codex' : script], launchOptions);
   children.push(launcher);
   for (let i = 0; i < 200; i++) {
     try { if (JSON.parse(readFileSync(pidFile, 'utf8')).pid) break; } catch {}
@@ -55,13 +68,18 @@ child.on('exit', () => process.exit());
   const leafPid = JSON.parse(readFileSync(pidFile, 'utf8')).pid as number;
   await new Promise(resolve => setTimeout(resolve, 30));
   const workerProcess = spawn('/bin/sleep', ['120'], { stdio: 'ignore' }); children.push(workerProcess);
-  const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const, executable, update: { provider: 'none' as const } };
-  const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`, proof: 'process_start' as const, nativeSessionId: sid };
+  const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`,
+    proof: 'process_start' as const, nativeSessionId: sid, configuredExecutable };
   const leafIdentity = { ...oldIdentity, physicalId: `${leafPid}:${readProcessStartIdentity(leafPid)}` };
+  if (deleted) { unlinkSync(node); unlinkSync(native); }
   expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, leafIdentity, workerProcess.pid)).toBe(true);
   expect(survivingConfiguredCodexLeaf(runtime, { ...oldIdentity, physicalId: `${launcher.pid}:1` }, leafIdentity, workerProcess.pid)).toBe(false);
   expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, { ...leafIdentity, physicalId: `${leafPid}:1` }, workerProcess.pid)).toBe(false);
   expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, { ...leafIdentity, nativeSessionId: randomUUID() }, workerProcess.pid)).toBe(false);
+  const claimedSid = randomUUID();
+  expect(survivingConfiguredCodexLeaf(runtime, { ...oldIdentity, nativeSessionId: claimedSid },
+    { ...leafIdentity, nativeSessionId: claimedSid }, workerProcess.pid)).toBe(false);
+  expect(survivingConfiguredCodexLeaf({ ...runtime, executable: 'changed-entry' }, oldIdentity, leafIdentity, workerProcess.pid)).toBe(false);
   expect(survivingConfiguredCodexLeaf({ ...runtime, id: 'another-launcher' }, oldIdentity, leafIdentity, workerProcess.pid)).toBe(true);
   expect(survivingConfiguredCodexLeaf({ ...runtime, source: 'legacy-path' }, oldIdentity, leafIdentity, workerProcess.pid)).toBe(false);
   expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, leafIdentity, launcher.pid)).toBe(false);
@@ -97,6 +115,7 @@ child.on('exit', () => process.exit());
   const oldBinding = observerScope.bindingForRuntime(oldRuntime)!;
   const emitted = vi.fn();
   const env: any = {
+    lastInitConfig: { cliId: 'codex', cliRuntime: runtime },
     workerSessionEventScope: observerScope, workerIpcPayload: (message: any) => message,
     process: { send: emitted, env: {} }, isWorkflowWorker: () => false,
     readProcessStartIdentity, effectiveBackendType: 'tmux', currentCliCredentialIsolated: false, cliSpawnGeneration: 2,
@@ -129,6 +148,42 @@ child.on('exit', () => process.exit());
   const scope = new WorkerSessionEventScope(ref, newWorker);
   scope.noteAdmission({ ref: execution, runtime: oldRuntime, phase: 'reconciling' });
   expect(scope.canSubmit(execution.turnId)).toBe(false);
+});
+
+it('publishes the frozen configured entry and carries it across the launcher-to-leaf binding', async () => {
+  const root = mkdtempSync('/tmp/bmx-launch-entry-'); roots.push(root);
+  const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
+  writeFileSync(script, '#!/usr/bin/env node\n'); symlinkSync(script, executable);
+  const runtime = { source: 'configured' as const, executable: 'custom-codex' };
+  const configuredExecutable = captureConfiguredCodexExecutable(runtime, executable);
+  expect(configuredExecutable).toEqual({ entry: 'custom-codex', resolved: realpathSync(script) });
+  const scope = new WorkerSessionEventScope({ appId: 'cli_entry', sessionId: 'entry' }, { workerId: 'worker', generation: 1 });
+  const binding = scope.beginRuntime(undefined, 'same-cli'); binding.configuredExecutable = configuredExecutable;
+  const send = vi.fn(); const backend = { cliPid: 100 };
+  const env: any = { workerSessionEventScope: scope, backend, effectiveBackendType: 'pty', send,
+    lastInitConfig: { cliId: 'codex' }, readProcessStartIdentity: (pid: number) => String(pid * 10),
+    readCodexLiveSessionId: () => 'native', findCodexRolloutSetByPid: () => undefined };
+  env.runtimeIdentityForContract = loadWorkerFunction('runtimeIdentityForContract', env);
+  const publish = loadWorkerFunction<(binding: any) => Promise<void>>('publishRuntimeContract', env);
+  await publish(binding);
+  expect(send.mock.calls.at(-1)![0].identity.configuredExecutable).toEqual(configuredExecutable);
+  const originalRuntime = { runtimeId: 'launcher', epoch: 1 };
+  scope.assign(binding.bindingId, originalRuntime);
+  const handle = loadWorkerMessageHandler('runtime_contract_assigned', { workerSessionEventScope: scope, flushPending: vi.fn() });
+  await handle({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime: originalRuntime,
+    mayExecute: true, physicalOnly: true });
+  backend.cliPid = 200;
+  await publish(binding);
+  expect(scope.currentBinding()?.bindingId).not.toBe(binding.bindingId);
+  expect(scope.currentBinding()?.configuredExecutable).toEqual(configuredExecutable);
+  expect(scope.canSubmit('new-input')).toBe(false);
+  expect(send.mock.calls.at(-1)![0].identity).toMatchObject({ physicalId: '200:2000', configuredExecutable });
+  const next = scope.currentBinding()!;
+  await handle({ type: 'runtime_contract_assigned', bindingId: next.bindingId,
+    runtime: { runtimeId: 'native', epoch: 2 }, mayExecute: true });
+  expect(scope.canSubmit('new-input')).toBe(true);
+  scope.beginRuntime(undefined, 'fresh-cli');
+  expect(scope.canSubmit('new-input')).toBe(true);
 });
 
 it('republishes a pre-bind capability only after the exact host execution grant', async () => {

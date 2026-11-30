@@ -2388,6 +2388,8 @@ describe('configured Codex launch script discovery', () => {
   it.each([
     ['#!/usr/bin/env node\n', undefined],
     ['#!/usr/bin/env -S node --no-warnings\n', undefined],
+    ['#!/usr/bin/env /usr/bin/node\n', undefined],
+    ['#!/usr/bin/env -S /usr/bin/node --no-warnings\n', undefined],
     ['#!/opt/node/bin/nodejs\n', undefined],
     ['#!/bin/sh\n', '/opt/test/alias-cdx'],
     ['#!/usr/bin/env node-wrapper\n', '/opt/test/alias-cdx'],
@@ -2396,4 +2398,13 @@ describe('configured Codex launch script discovery', () => {
     const runtime = { id: 'arbitrary-distribution', source: 'configured' as const, executable: '/opt/test/alias-cdx' };
     expect(managedCodexLeafExecutable(runtime, () => head)).toBe(expected);
   });
+});
+
+it('keeps Node flag parsing constrained to its executable script slot', () => {
+  expect(processExecutableArgvSlots('node', ['node', '--no-warnings', '/opt/launcher.js', '/opt/other.js']))
+    .toEqual(['node', '/opt/launcher.js']);
+  expect(processExecutableArgvSlots('node', ['node', '--require', '/opt/preload.js', '/opt/launcher.js']))
+    .toEqual(['node']);
+  expect(processExecutableArgvSlots('python', ['python', '--no-warnings', '/opt/launcher.py']))
+    .toEqual(['python']);
 });
