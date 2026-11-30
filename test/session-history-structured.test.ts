@@ -403,6 +403,34 @@ describe('media proxy MIME sniffing, anti-XSS headers, and anti-IDOR checks', ()
     });
     expect(crossChat).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
 
+    // Chat-scoped session: thread membership checks are skipped, so the chatId guard
+    // is the ONLY boundary. The foreign message really carries the requested key,
+    // proving the chat match (not the resource matcher) blocks the IDOR.
+    const chatScopeSession: SessionHistorySessionRecord = {
+      sessionId: 'sess-chat-scope',
+      chatId: 'oc_chat_a',
+      scope: 'chat',
+      larkAppId: 'cli_a',
+    };
+    const crossChatInChatScope = await verifySessionMessageAccess(
+      chatScopeSession,
+      'cli_a',
+      'om_foreign_chat',
+      'img_foreign_key',
+      {
+        accessRegistry: new SessionHistoryAccessRegistry(),
+        getMessageDetail: vi.fn(async () => ({
+          items: [{
+            message_id: 'om_foreign_chat',
+            chat_id: 'oc_chat_b',
+            msg_type: 'image',
+            body: { content: '{"image_key":"img_foreign_key"}' },
+          }],
+        })),
+      },
+    );
+    expect(crossChatInChatScope).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
+
     // Same chat, DIFFERENT thread -> 403
     const crossThread = await verifySessionMessageAccess(session, 'cli_a', 'om_other_topic', 'img_topic_b', {
       accessRegistry: registry,
