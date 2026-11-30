@@ -1,3 +1,4 @@
+import { normalizeSessionWaiting, type SessionWaiting } from '../../core/session-wait-state.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -996,6 +997,7 @@ export interface BackgroundWaitCardLabel {
 }
 
 export interface ActivityCardLabel {
+  waiting?: SessionWaiting;
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
@@ -1011,7 +1013,18 @@ export interface RecoveryWaitCardLabel {
 
 /** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link RecoveryWaitCardLabel}，
  *  或 {@link BackgroundWaitCardLabel}。 */
-export type StreamCardLabel = IdleCardLabel | BackgroundWaitCardLabel | ActivityCardLabel | RecoveryWaitCardLabel;
+export type StreamCardLabel = IdleCardLabel | BackgroundWaitCardLabel | ActivityCardLabel | RecoveryWaitCardLabel | { waiting: SessionWaiting };
+
+function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): SessionWaiting | undefined {
+  if (!label || typeof label !== 'object' || !('waiting' in label)) return undefined;
+  const waiting = normalizeSessionWaiting(label.waiting);
+  if (!waiting) return undefined;
+  if ((waiting.reason === 'tool' || waiting.reason === 'model_capacity') && status !== 'working') return undefined;
+  if (waiting.reason === 'cli_start' && status !== 'starting') return undefined;
+  if (waiting.reason === 'model_limit' && status !== 'limited') return undefined;
+  if (status === 'interrupted' || status === 'stalled') return undefined;
+  return waiting;
+}
 
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
@@ -1042,6 +1055,11 @@ export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: bo
 /** Header status label for a streaming/snapshot card. Shared by the live card
  *  and the private snapshot so the two never drift. */
 function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState | undefined, locale?: Locale, idleLabel?: boolean | StreamCardLabel): string {
+  const waiting = waitingCardLabel(status, idleLabel);
+  if (waiting && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
+    && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
+    return t(`card.wait.${waiting.reason}`, undefined, locale);
+  }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
   const recoveryWait = recoveryWaitLabel(status, idleLabel);
@@ -1093,6 +1111,9 @@ function pushStreamBody(
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
+  const waiting = waitingCardLabel(status, activity);
+  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''

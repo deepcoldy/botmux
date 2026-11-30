@@ -229,7 +229,7 @@ describe('activity-triggered refresh boundaries', () => {
   });
 
   it.each([
-    ['codex', 'streaming', 0], ['codex', 'footer', 0], ['codex', 'off', 0],
+    ['codex', 'streaming', 1], ['codex', 'footer', 1], ['codex', 'off', 1],
     ['traex', 'streaming', 1], ['traex', 'footer', 1], ['traex', 'off', 1],
   ] as const)('%s with usage %s adds %s stage-change PATCH', async (cliId, usageDisplay, patches) => {
     await withActivityClock(async () => {
@@ -237,10 +237,18 @@ describe('activity-triggered refresh boundaries', () => {
       await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(mocks.patch).toHaveBeenCalledTimes(patches);
+      const waitingCard = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(waitingCard.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(true);
+      expect(streamCardLabel(ds)).toMatchObject({ waiting: { reason: 'tool' } });
       if (cliId === 'traex') {
         const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
         expect(content.elements.some((element: any) => element.element_id === 'botmux_stream_activity')).toBe(true);
       }
+      await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_returned' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const resumed = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(resumed.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(false);
+      if (cliId === 'codex' && usageDisplay !== 'streaming') expect(ds.usageRefreshTimer).toBeUndefined();
     });
   });
 
