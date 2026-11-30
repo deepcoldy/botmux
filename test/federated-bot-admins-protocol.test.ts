@@ -200,7 +200,7 @@ describe('independent positive-admin dispatch protocol', () => {
     }
   });
 
-  it.each([[], null, ['on_owner', 'ou_invalid'], 'on_owner'])('does not fall back when a new positive field is empty or malformed (%j)', async value => {
+  it.each([[[]], [null], [['on_owner', 'ou_invalid']], ['on_owner']])('does not fall back when a new positive field is empty or malformed (%j)', async value => {
     await updateBot({ adminUnionIds: ['on_owner'], dispatchAdminUnionIds: value });
     expect(storedSender()).toMatchObject({ dispatchAdminUnionIds: [] });
     const rosters = await refreshFederationHubRosters(viewer, wire);

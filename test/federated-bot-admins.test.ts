@@ -159,10 +159,10 @@ describe('advertisedBotAdminUnions permission boundaries', () => {
   });
 
   it.each([
-    ['ou_owner'],
-    ['ou_other', 'ou_owner'],
-    ['ou_replacement'],
-    [],
+    [['ou_owner']],
+    [['ou_other', 'ou_owner']],
+    [['ou_replacement']],
+    [[]],
   ])('withdraws the old snapshot after allowedUsers changes to %j', async allowedUsers => {
     await publish(sender, { ou_owner: 'on_owner', ou_other: 'on_owner' });
     state.configs = [{ ...sender, allowedUsers }];

@@ -9902,7 +9902,7 @@ function adoptActiveTurnWhenIsolationOff(identity: TurnAuthorityIdentity): boole
   if (!activeTurnAuthority.adoptEnvelopePreservingPrincipal(identity)) return false;
   if (active?.started && active.turnId
     && (active.turnId !== identity.turnId || active.dispatchAttempt !== identity.dispatchAttempt)) {
-    notePromptReadyDisplacedTurn(active.turnId, active.dispatchAttempt);
+    if (typeof notePromptReadyDisplacedTurn === 'function') notePromptReadyDisplacedTurn(active.turnId, active.dispatchAttempt);
   }
   log(
     `Adopted turn ${identity.turnId?.slice(0, 12) ?? '-'} over turn `
@@ -31895,18 +31895,24 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // `BOTMUX_SANDBOX=scratch` as well as per-bot config). The daemon trusts
   // `prompt_ready.settledTurn` / `displacedTurns` from this live generation
   // instead of re-guessing runtime mode from `initConfig`.
+  // Guarded like the other optional worker state here: function-level harnesses
+  // load markPromptReady without the full module scope.
+  const displacedTurnsTracked = typeof promptReadyDisplacedTurns !== 'undefined';
   const cliEmitsExplicitTurnTerminal = lastInitConfig?.cliId === 'claude-code'
-    || isCodexAppCliId(lastInitConfig?.cliId)
-    || isExistingAppServerSharedBridge()
-    || codexBridgeFallbackActive()
-    || !!codexRpcEngine
-    || !!cliAdapter?.runnerFramedInput
-    || durableTurnInFlight;
-  if (cliEmitsExplicitTurnTerminal) {
+    || (typeof isCodexAppCliId === 'function' && isCodexAppCliId(lastInitConfig?.cliId))
+    || (typeof isExistingAppServerSharedBridge === 'function' && isExistingAppServerSharedBridge())
+    || (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive())
+    || (typeof codexRpcEngine !== 'undefined' && !!codexRpcEngine)
+    || (typeof cliAdapter !== 'undefined' && !!cliAdapter?.runnerFramedInput)
+    || (typeof durableTurnInFlight !== 'undefined' && !!durableTurnInFlight);
+  if (cliEmitsExplicitTurnTerminal && displacedTurnsTracked) {
     promptReadyDisplacedTurns.length = 0;
   }
   if (beforeMarkerSync.releaseActiveTurnAuthority && !readyContinuesTurn && !holdKeepsAuthority) {
-    const activeBeforeRelease = activeTurnAuthority.snapshot();
+    const activeBeforeRelease = typeof activeTurnAuthority !== 'undefined'
+      && typeof activeTurnAuthority?.snapshot === 'function'
+      ? activeTurnAuthority.snapshot()
+      : undefined;
     if (releaseActiveTurnAuthority('prompt_ready')
       && !wasAwaitingFirstPrompt
       && activeBeforeRelease?.started
@@ -31918,9 +31924,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
           ? { dispatchAttempt: activeBeforeRelease.dispatchAttempt }
           : {}),
       };
-      displacedPromptTurns = promptReadyDisplacedTurns.splice(0).filter(entry =>
+      const queuedTurns = typeof queuedTypeAheadTurns !== 'undefined' ? queuedTypeAheadTurns : [];
+      displacedPromptTurns = (displacedTurnsTracked ? promptReadyDisplacedTurns.splice(0) : []).filter(entry =>
         !(entry.turnId === settledPromptTurn!.turnId && entry.dispatchAttempt === settledPromptTurn!.dispatchAttempt)
-        && !queuedTypeAheadTurns.some(q => q.turnId === entry.turnId && q.dispatchAttempt === entry.dispatchAttempt));
+        && !queuedTurns.some(q => q.turnId === entry.turnId && q.dispatchAttempt === entry.dispatchAttempt));
     }
   }
   // A ready published without the detector's own idle (first-prompt timeout
