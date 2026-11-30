@@ -10417,11 +10417,18 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   if (!ds || ds.larkAppId !== selfDaemonLarkAppId || ds.session.vcMeetingReceiver) {
     return jsonRes(res, 403, { ok: false, error: 'secretary_origin_unproven' });
   }
+  // 在首个 await 前冻结本回合 origin（拷贝，防原地改写）：证明与后续 liveFacts 只认这份快照，
+  // 血缘核验期间回合若已轮换，旧请求不得顶着新回合身份执行。
+  const frozenOrigin = ds.managedTurnOrigin ? { ...ds.managedTurnOrigin } : undefined;
+  if (!frozenOrigin?.capability) return jsonRes(res, 403, { ok: false, error: 'secretary_origin_unproven' });
+  const sameTurnAsFrozen = (origin: { capability?: string; turnId?: string; identityTurnId?: string; dispatchAttempt?: number } | undefined) =>
+    !!origin && origin.capability === frozenOrigin.capability && origin.dispatchAttempt === frozenOrigin.dispatchAttempt
+      && (origin.identityTurnId ?? origin.turnId) === (frozenOrigin.identityTurnId ?? frozenOrigin.turnId);
   // 宿主 HMAC 只证明「来自宿主」，不证明「属于这一回合」。秘书命令必须二选一证明本回合：
   // 本回合轮换的 capability，或调用进程属于本回合 CLI 进程树的 loopback 血缘证明。
   const claimProof = authorizeSessionScopedIpc({
     trustedHost: false, sessionExists: true, receiverSession: false,
-    allowReceiver: false, sessionId, liveOrigin: ds.managedTurnOrigin, claimedCapability: body?.originCapability,
+    allowReceiver: false, sessionId, liveOrigin: frozenOrigin, claimedCapability: body?.originCapability,
     claimedTurnId: body?.originTurnId, claimedDispatchAttempt: body?.originDispatchAttempt,
   }).ok;
   let lineageProof = false;
@@ -10429,10 +10436,14 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
     const peer = await resolveLoopbackPeerProcesses({
       remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
     });
-    lineageProof = peer.ok && !!attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId });
+    if (findActiveBySessionId(sessionId) !== ds || !sameTurnAsFrozen(ds.managedTurnOrigin)) {
+      return jsonRes(res, 409, { ok: false, error: 'secretary_turn_rotated', message: 'turn changed during lineage verification; retry from the current turn' });
+    }
+    const attested = peer.ok ? attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
+    lineageProof = !!attested && attested.ds === ds && attested.capability === frozenOrigin.capability
+      && attested.turnId === frozenOrigin.turnId && attested.dispatchAttempt === frozenOrigin.dispatchAttempt;
   }
-  const frozenOrigin = ds.managedTurnOrigin;
-  if ((!claimProof && !lineageProof) || !frozenOrigin?.capability) {
+  if (!claimProof && !lineageProof) {
     return jsonRes(res, 403, { ok: false, error: 'secretary_origin_unproven' });
   }
   const hostFields = new Set(['sessionId', 'originCapability', 'originTurnId', 'originDispatchAttempt']);
@@ -10447,9 +10458,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
     const current = findActiveBySessionId(sessionId);
     if (current !== liveDs || current.larkAppId !== selfDaemonLarkAppId) return null;
     // 绑定到证明时的那一次尝试：capability 每回合/每次尝试轮换，变了就是另一个回合。
-    const origin = current.managedTurnOrigin;
-    if (!origin || origin.capability !== frozenOrigin.capability || origin.dispatchAttempt !== frozenOrigin.dispatchAttempt
-      || (origin.identityTurnId ?? origin.turnId) !== (frozenOrigin.identityTurnId ?? frozenOrigin.turnId)) return null;
+    if (!sameTurnAsFrozen(current.managedTurnOrigin)) return null;
     return secretaryFactsForLiveTurn({
       larkAppId: current.larkAppId,
       sessionId,
