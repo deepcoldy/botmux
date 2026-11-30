@@ -28,7 +28,10 @@ if(mode === 'overlap' || mode === 'broker-pre-admission') {
   const procStart=readProcessStartIdentity(process.pid)!;
   const ds:any={session:{sessionId:'s',status:'active',backendType:'pty'},larkAppId:'cli_probe',chatId:'oc_probe',workerGeneration:1,worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:1,cliPid:process.pid,cliProcStart:procStart},managedTurnOrigin:{capability:'ca'.repeat(32),turnId:'A',identityTurnId:'A',trustedCaller:{senderType:'user',requestUserOpenId:'ou_A'},preexistingProcessIdentities:[`${process.pid}:${procStart}`]}};
   let epoch=0;
-  const authorityDeps:any={daemonBootId:'boot',dataDir:root,findSession:()=>ds,policy:()=>({enabled:true,tools:['bytedcli'],bytecloudExecution:'read-machine-write-actor',credentialSource:'local'}),contains:()=>true,canTalk:()=>true,identity:async(_app:string,id:string)=>({openId:id,type:'user',email:id==='ou_A'?'a@example.test':'b@example.test'}),unionIdentity:async()=>({openId:'ou_A',email:'a@example.test'}),schedule:()=>undefined,authEpoch:()=>epoch,bindingKey:()=>undefined};
+  // Stable reference like the registry's cached config: the authority recheck
+  // compares object identity, so the fixture must return the same object per read.
+  const triggerUserAuth={enabled:true,tools:['bytedcli'],bytecloudExecution:'read-machine-write-actor',credentialSource:'local'};
+  const authorityDeps:any={daemonBootId:'boot',dataDir:root,findSession:()=>ds,policy:()=>triggerUserAuth,contains:()=>true,canTalk:()=>true,identity:async(_app:string,id:string)=>({openId:id,type:'user',email:id==='ou_A'?'a@example.test':'b@example.test'}),unionIdentity:async()=>({openId:'ou_A',email:'a@example.test'}),schedule:()=>undefined,authEpoch:()=>epoch,bindingKey:()=>undefined};
   const operation={...parseBytedcliOperation(['codebase','mr','close','42','--repo','org/repo']),timeoutMs:10_000};
   const proof=()=>resolveBytedcliAuthority(authorityDeps,'s',{pid:process.pid,procStart},operation);
   const gate=deferred();let mints=0,dispatches=0;const accounts:string[]=[];

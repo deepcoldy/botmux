@@ -1,3 +1,13 @@
+.history-modal-footer:empty {
+  display: none;
+}
+
+.history-modal-footer:has(> .user-bridge-composer),
+.history-modal-footer:has(> .user-bridge-notice) {
+  padding: 0;
+  border-top: 0;
+}
+
 .user-bridge-composer {
   flex: none;
   display: flex;

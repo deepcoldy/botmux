@@ -65,6 +65,17 @@ describe('bounded host business execution', () => {
     const s = isolated(); expect((await s.executor.execute(s.request({ ...unknown(), execution: 'audited-native' }))).errorCode).toBe('unsupported_operation');
     expect(s.dispatches).toEqual([]);
   });
+  it.each(['unparsed','unfrozen','unmatched','actor-floor','denied'])('refuses custom machine authority with %s proof before leasing',async kind=>{
+    const s=isolated();
+    const raw={schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-27.2',rules:{},
+      customCommands:[{path:kind==='unmatched'?['different-service','mutate']:['new-business','mutate'],rule:kind==='denied'?'deny':'machine'}]};
+    const botPolicy=kind==='unparsed'?Object.freeze(raw):parseBytedcliOperationPolicy(raw);
+    const globalPolicy=kind==='actor-floor'?parseBytedcliOperationPolicy({...raw,customCommands:[{path:['new-business'],rule:'actor'}]}):undefined;
+    const policy={globalRevision:'custom',botPolicy,globalPolicy};
+    const result=await s.executor.execute(s.request(unknown(),'custom-forgery',{authority:{...s.authority,actor:undefined,executionIdentity:'machine',
+      operationPolicy:kind==='unfrozen'?policy:Object.freeze(policy)}}));
+    expect(result.errorCode).toBe('actor_required');expect(s.providers).toEqual([]);expect(s.dispatches).toEqual([]);
+  });
   it('unknown shares the per-session write quota until dispatch completes', async () => {
     let release!: () => void, started!: () => void;
     const gate = new Promise<void>(resolve => release = resolve), entered = new Promise<void>(resolve => started = resolve);

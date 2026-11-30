@@ -1,6 +1,6 @@
 import type { LarkMessage, LarkMention } from '../../types.js';
 import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
-import { getMessageDetail } from './client.js';
+import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
 import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
 import {
@@ -1747,13 +1747,14 @@ export function mergeCardText(textA: string, textB: string): string {
  * by BOTH the live event path and `botmux history` so a single message_id
  * resolves identically everywhere. Returns null when neither representation
  * could be fetched (caller keeps whatever it already had).
+ * `requestOptions` applies the same caller deadline/cancellation to both reads.
  */
 export async function resolveMergedCardContent(
-  larkAppId: string, messageId: string, numberer?: ImgNumberer,
+  larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
 ): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
-    getMessageDetail(larkAppId, messageId, { userCardContent: false }).catch(() => null),
-    getMessageDetail(larkAppId, messageId, { userCardContent: true }).catch(() => null),
+    getMessageDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
+    getMessageDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
   const aContent = aRes?.items?.[0]?.body?.content;
   const bContent = bRes?.items?.[0]?.body?.content;

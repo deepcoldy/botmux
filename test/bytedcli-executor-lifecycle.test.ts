@@ -15,7 +15,12 @@ const write = () => parseBytedcliOperation(['codebase', 'mr', 'close', '1', '--r
 const empty = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 };
 function setup(leases: any, run: any = async () => empty) {
   const root = mkdtempSync(join(tmpdir(), 'broker-lifecycle-')); roots.push(root);
-  const executor = new BytedcliExecutor({ privateRoot: root, leases, run,
+  // The durability barrier on the private root is pure filesystem cost here:
+  // this file asserts the broker ownership state machine (fence retention,
+  // successor admission), never crash recovery. Real fsync on a slow runner
+  // costs ~6 per execute and pushed the 4096-iteration bound case over its
+  // wall clock; a no-op keeps the assertions while dropping that I/O.
+  const executor = new BytedcliExecutor({ privateRoot: root, leases, run, sync: () => undefined,
     trustedCli: async () => ({ executable: '/trusted/node', prefixArgs: ['/trusted/cli.js'], path: '/usr/bin:/bin', version: '0.199.0', stillCurrent: () => true }),
     audit: { append: async () => undefined } });
   const authority = { daemonBootId: 'boot', botAppId: 'app', sessionId: 'session', turnId: 'turn', workerGeneration: 1,

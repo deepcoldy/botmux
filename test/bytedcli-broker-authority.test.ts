@@ -118,7 +118,10 @@ it('help does not resolve personal contact identity',async()=>{
 
 describe('configured business execution identity', () => {
  const configured = (rules: Record<string,string>) => parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v1',cliVersion:'0.199.0',catalogVersion:'2026-11-26.1',rules});
- const actorRead = (f:ReturnType<typeof setup>) => ({...f.deps,policy:()=>({...f.deps.policy(f.ds)!,bytedcliOperationPolicy:configured({'codebase.repo.list':'actor'})})});
+ const actorRead = (f:ReturnType<typeof setup>) => {
+  const policy={...f.deps.policy(f.ds)!,bytedcliOperationPolicy:configured({'codebase.repo.list':'actor'})};
+  return {...f.deps,policy:()=>policy};
+ };
  it('verifies actor-read and binds its identity while retaining the audited read effect', async () => {
   const f=setup(); const result=await resolveBytedcliAuthority(actorRead(f),'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},read);
   expect(read.effect).toBe('read'); expect(result.ok).toBe(true); if(!result.ok)return;

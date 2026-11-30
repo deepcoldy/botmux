@@ -29,7 +29,7 @@ it('compiled actual catalog, configuration and parser execute after every source
   // 非文本断言：将真实模块复制进私有编译夹具，删除它们后验证实际二进制结果；不钉源码文本。
   for (const rel of ['core/bytedcli-operation-catalog.ts', 'core/bytedcli-operation-catalog.json',
     'core/bytedcli-skill-api.ts', 'core/bytedcli-skill-api-services.ts',
-    'core/bytedcli-business-command-catalog.ts', 'core/bytedcli-fallback-operation.ts',
+    'core/bytedcli-business-command-catalog.ts', 'core/bytedcli-fallback-operation.ts', 'core/bytedcli-custom-commands.ts', 'core/bytedcli-command-declaration.ts', 'core/bytedcli-command-path.ts',
     'core/bytedcli-operation-policy-config.ts', 'core/bytedcli-operation-policy.ts', 'cli/bytedcli-exec-protocol.ts']) {
     const target = join(root, 'src', rel); mkdirSync(resolve(target, '..'), { recursive: true }); cpSync(resolve('src', rel), target);
   }
@@ -53,6 +53,7 @@ it('compiled actual catalog, configuration and parser execute after every source
     effectiveRead: { operationId: 'codebase.mr.get', effect: 'read', enabled: true, identity: 'actor' },
     effectiveWrite: { operationId: 'codebase.mr.close', effect: 'write', enabled: false, identity: 'actor' },
     invalidWriteRefused: true, unknown: { effect: 'unknown', execution: 'isolated-native', identity: 'actor' },
+    effectiveCustom: {effect: 'unknown', identity: 'machine', enabled: true},
     debug: { id: 'api-test.rpc-call.picko-size', effect: 'read', execution: 'isolated-native' }, badDebugRefused: true,
   });
 }, 90_000);

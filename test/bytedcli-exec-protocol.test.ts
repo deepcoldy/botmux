@@ -10,7 +10,8 @@ describe('ByteCloud broker wire validation', () => {
     expect(protocol.parseBytedcliExecResponse(response)).not.toHaveProperty('operationEffect');
     expect(protocol.parseBytedcliExecResponse({ ...response, operationEffect: 'read' }).operationEffect).toBe('read');
     expect(protocol.parseBytedcliExecResponse({ ...response, operationEffect: 'unknown', effectiveIdentity: { kind: 'actor' } }).operationEffect).toBe('unknown');
-    for (const extra of [{ operationEffect: 'arbitrary' }, { operationEffect: 'unknown' }, { operationEffect: 'auth' },
+    expect(protocol.parseBytedcliExecResponse({ ...response, operationEffect: 'unknown' })).toMatchObject({operationEffect:'unknown',effectiveIdentity:{kind:'machine'}});
+    for (const extra of [{ operationEffect: 'arbitrary' }, { operationEffect: 'auth' },
       { operationEffect: 'read', outcome: 'write_outcome_unknown', errorCode: 'write_outcome_unknown', exitCode: 77 }]) {
       expect(() => protocol.parseBytedcliExecResponse({ ...response, ...extra })).toThrow();
     }
