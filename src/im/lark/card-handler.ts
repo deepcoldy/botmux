@@ -2825,11 +2825,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     // ttadk 网关 bot 用 ttadk 网关模型候选（glm-5.1…），非底层适配器的 opus/gpt-5
     // （否则被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
-    const modelChoices = (() => {
-      const ttadkChoices = ttadkConfigModelChoices(cbot.config.wrapperCli);
+    const modelChoicesFor = (bot: ReturnType<typeof getBot>) => {
+      const ttadkChoices = ttadkConfigModelChoices(bot.config.wrapperCli);
       if (ttadkChoices !== null) return ttadkChoices;
-      try { return createCliAdapterSync(cbot.config.cliId, cbot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
-    })();
+      try { return createCliAdapterSync(bot.config.cliId, bot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
+    };
+    const modelChoices = modelChoicesFor(cbot);
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
@@ -2840,7 +2841,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
       }
-      const d = getConfigCardData(larkAppId, modelChoices);
+      const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
     };
     // 「文本设置」子卡：点主卡按钮 → **私信新发**一张含输入框的子卡（v1 form 须新发、
@@ -2986,10 +2987,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     if (!r.ok) {
       if (r.reason === 'model_not_in_custom_picker') {
-        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) }, ...(await reRender()) };
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_not_in_custom_picker', undefined, loc) }, ...(await reRender()) };
       }
-      if (defaultPicker && r.reason === 'config_selection_changed') {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      if (r.reason === 'config_selection_changed') {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) }, ...(defaultPicker ? {} : await reRender()) };
       }
       if (defaultPicker && r.reason === 'reasoning_effort_not_supported_by_model') {
         return { toast: { type: 'warning', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.models.effort_incompatible', undefined, loc) }, ...(await reRender()) };
@@ -5842,18 +5843,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               || pickerDs.worker !== pickerWorker || pickerDs.workerGeneration !== pickerGeneration
               || (pickerDs.worker?.killed && !(claude && pickerDs.session.suspendedColdResume))
               || (claude && !supportsClaudeSessionSettings(pickerDs)) || isSessionTransferring(pickerDs)) return;
-            const render = (recipient?: string) => models.length > 0
-              ? buildSessionModelPickerCard(
-                pickerDs,
-                rootId,
-                models,
-                pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
-                loc,
-                'reply_model_pick',
-                load,
-                recipient,
-              )
-              : menuNoticeCard(t('card.reply_actions.model_empty', undefined, loc));
+            const render = (recipient?: string) => buildSessionModelPickerCard(
+              pickerDs,
+              rootId,
+              models,
+              pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
+              loc,
+              'reply_model_pick',
+              load,
+              recipient,
+            );
             await deliverSessionModelPicker(pickerDs, operatorOpenId, render,
               card => sessionReply(rootId, card, 'interactive'));
           },

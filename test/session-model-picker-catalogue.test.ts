@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { buildSessionModelPickerCard, defaultModelChoices, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
+const readTraexModelLoadsMock = vi.fn();
 let sharedProbeCanRun = true;
+
+vi.mock('../src/services/traex-model-load.js', () => ({
+  readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
+}));
 
 vi.mock('../src/services/model-catalog.js', () => ({
   detectModels: (...args: any[]) => detectModelsMock(...args),
@@ -43,6 +48,8 @@ beforeEach(() => {
   detectModelsMock.mockResolvedValue(['live-model']);
   staticModelChoicesMock.mockReset();
   staticModelChoicesMock.mockReturnValue(['static-model']);
+  readTraexModelLoadsMock.mockReset();
+  readTraexModelLoadsMock.mockResolvedValue(null);
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot, resolvedAllowedUsers: ['ou_owner'] }) as any);
 });
 
@@ -106,6 +113,40 @@ it('keeps the default clear action and omits an empty session dropdown in strict
   expect(select.options.map((option: any) => option.value)).toEqual(['__unset__']);
   expect(select.placeholder.content).toBe('configured-model');
   expect(select.initial_option).toBeUndefined();
+});
+
+it.each(['runtime', 'persisted', 'init-config'] as const)('adopt sessions keep their own catalogue instead of the bot strict list: %s', async marker => {
+  bot.cliId = 'codex';
+  bot.customModelsOnly = true;
+  bot.customModels = ['gateway/custom'];
+  const ds = sessionFixture();
+  ds.session.cliId = 'codex';
+  if (marker === 'runtime') ds.adoptedFrom = { cliId: 'codex' };
+  if (marker === 'persisted') ds.session.adoptedFrom = { cliId: 'codex' };
+  if (marker === 'init-config') ds.initConfig = { adoptMode: true };
+
+  expect(await sessionModelChoices(ds)).toEqual(['observed-model', 'static-model']);
+  expect(detectModelsMock).not.toHaveBeenCalled();
+});
+
+it('recomputes the default catalogue when strict mode changes during the load query', async () => {
+  bot.cliId = 'traex';
+  bot.customModelsOnly = true;
+  bot.customModels = ['gateway/custom'];
+  let finish!: (loads: Map<string, number>) => void;
+  readTraexModelLoadsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  readTraexModelLoadsMock.mockResolvedValueOnce(new Map());
+
+  const pending = defaultModelPickerData(app);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.customModelsOnly = false;
+  finish(new Map());
+
+  const result = await pending;
+  expect(result.customModelsOnly).toBe(false);
+  expect(result.models).toEqual(['gateway/custom', 'configured-model', 'live-model']);
+  expect(detectModelsMock).toHaveBeenCalledTimes(1);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(2);
 });
 
 it('共享上下文判定数据根已重定向时，会话选择器不调用 live 目录', async () => {

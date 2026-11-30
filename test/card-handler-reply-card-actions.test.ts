@@ -792,6 +792,29 @@ describe('/models shortcut', () => {
     expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['shortcut', 'reply-menu'] as const)('keeps unpin available through the %s entry when the strict catalogue is empty', async entry => {
+    const cliId = entry === 'shortcut' ? 'claude-code' : 'codex';
+    enableMenu(cliId);
+    const bot = getBot(LARK_APP_ID);
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = undefined;
+    const pin = { model: 'previous-model', source: 'command', setBy: OWNER, setAt: '2026-11-30T00:00:00Z' } as const;
+    const ds = makeDs({ activeModel: pin.model, sessionOverrides: { cliId, model: pin.model, modelPin: pin } as any });
+    if (entry === 'shortcut') {
+      await showSessionModelPicker(ds, ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
+    } else {
+      const opened = await handleCardAction(menuData('model'), depsWith(ds), LARK_APP_ID);
+      await opened.afterAck();
+    }
+
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const actions = card.elements.flatMap((element: any) => element.actions ?? []);
+    const pickerAction = entry === 'shortcut' ? 'session_model_pick' : 'reply_model_pick';
+    expect(actions.some((action: any) => action.value?.action === pickerAction)).toBe(false);
+    expect(actions.find((action: any) => action.value?.action === 'session_model_unpin')?.value)
+      .toMatchObject({ expected_pin_set_at: pin.setAt });
+  });
+
   it('shows a notice instead of an empty select when no usable model slugs exist', async () => {
     detectModelsMock.mockResolvedValue(['bad model', 'bad\nmodel']);
     await showSessionModelPicker(makeDs(), ROOT, OWNER, undefined, vi.fn(async () => 'om_reply'), 'zh');
