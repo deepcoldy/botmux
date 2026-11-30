@@ -2329,6 +2329,33 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     };
   }
 
+  it.each([true, false])('uses the frozen launcher classification, not the changed bot default (script=%s)', async script => {
+    const isolated = mkdtempSync(join(tmpdir(), 'traex-frozen-launcher-'));
+    const home = join(isolated, 'home');
+    const selectedPath = join(isolated, 'selected');
+    const botPath = join(isolated, 'new-default');
+    mkdirSync(join(home, 'skills'), { recursive: true });
+    writeFileSync(join(home, 'skills', '.botmux-traex-runtime.json'), '{broken');
+    writeFileSync(selectedPath, script ? '#!/bin/sh\nexec ./cli "$@"\n' : 'native');
+    writeFileSync(botPath, script ? 'native' : '#!/bin/sh\n');
+    const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
+    try {
+      BOT.config.cliId = 'traex';
+      BOT.config.cliPathOverride = botPath;
+      (BOT.config as any).env = { TRAE_HOME: home };
+      const existing = retainedSession(selectedPath, false);
+      const active = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), existing]]);
+      const outcome = await executeScheduledTask(
+        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }), active, refreshCliVersion,
+      );
+      expect(outcome).toBe(script ? 'dispatched' : 'deferred');
+      expect(forkWorkerMock).toHaveBeenCalledTimes(script ? 1 : 0);
+    } finally {
+      Object.assign(BOT.config, prior);
+      rmSync(isolated, { recursive: true, force: true });
+    }
+  });
+
   it.each([true, false])('disarms a silent continuation when durable admission is refused (live=%s)', async live => {
     const existing = retainedSession('/bin/true', live);
     existing.session.cliId = 'claude-code';

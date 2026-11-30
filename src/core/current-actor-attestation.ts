@@ -3,7 +3,10 @@ import { basename, dirname, join } from 'node:path';
 
 import { CURRENT_ACTOR_SCHEMA, normalizeActorEmail, type CurrentActorDocument } from '../cli/current-actor.js';
 import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
-import { collectSessionLineagePids } from './preview-port-owner.js';
+import {
+  collectProcfsSessionLineageStartTimes,
+  collectSessionLineagePids,
+} from './preview-port-owner.js';
 import type { DaemonSession } from './types.js';
 import { larkToolIdentityEnabled } from './lark-tool-binding.js';
 import type { CliExecutionMode } from './cli-execution-mode.js';
@@ -56,14 +59,27 @@ function readProcStart(pid: number, procRoot: string): string | undefined {
   }
 }
 
+const SNAPSHOT_MAX_ATTEMPTS = 5;
+
 export function snapshotProcessIdentities(
   cliPid: number,
   procRoot = '/proc',
 ): string[] | undefined {
   if (!supportsKernelProcessInspection(procRoot)) return undefined;
+  if (!Number.isSafeInteger(cliPid) || cliPid <= 1) return undefined;
   // Enumeration and birth reads are one all-or-nothing operation. Immediate
-  // rescans absorb ordinary process-exit races without accepting a partial tree.
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // rescans absorb genuine in-session races (e.g. a Darwin descendant exiting
+  // between parent enumeration and birth read, or chained reparenting) without
+  // accepting a partial tree.
+  const darwinMode = usesDarwinLibproc(procRoot);
+  for (let attempt = 0; attempt < SNAPSHOT_MAX_ATTEMPTS; attempt++) {
+    if (!darwinMode) {
+      // On procfs, ppid and starttime come from the same `/proc/<pid>/stat` read,
+      // eliminating the second-read race on short-lived descendants.
+      const startTimes = collectProcfsSessionLineageStartTimes(procRoot, [cliPid], { strict: true });
+      if (!startTimes || startTimes.size === 0 || !startTimes.has(cliPid)) continue;
+      return [...startTimes.entries()].map(([pid, raw]) => `${pid}:${raw}`).sort();
+    }
     const lineage = collectSessionLineagePids(procRoot, [cliPid], { strict: true });
     if (!lineage || lineage.size === 0) continue;
     const identities: string[] = [];
