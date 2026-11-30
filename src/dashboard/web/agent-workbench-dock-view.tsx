@@ -155,7 +155,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
                 : wantsViewToken
                   ? (viewLink.phase === 'failed'
                     ? <button type="button" onClick={viewLink.retry}>终端重试</button>
-                    : <span aria-disabled="true">终端准备中…</span>)
+                    : <span aria-disabled="true">{viewLink.phase === 'suspended' ? '会话已挂起' : '终端准备中…'}</span>)
                   : <span aria-disabled="true">无终端</span>}
               {previewLink ? <a href={previewLink} target="_blank" rel="noopener noreferrer">网页链接</a> : <span aria-disabled="true">无网页预览</span>}
             </div>
