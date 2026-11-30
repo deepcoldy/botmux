@@ -118,6 +118,14 @@ export const DAEMON_ENV_KEYS = [
   // The CLI, which is the side that spawns merlin-cli, has no dotenv step at
   // all and reads the key straight from ~/.botmux/.env instead.
   'BOTMUX_DEVBOX_AUTO_EXPORT',
+  // Opt-in preview-card action handler and session-close cleanup hooks
+  // (src/features/preview-card/). Both values are absolute, non-secret
+  // executable paths consumed inside the bot daemons. Without this entry an
+  // edited path in ~/.botmux/.env is ignored by a restart issued from inside a
+  // session (the pane wrapper inherits the old env and the dotenv load never
+  // overrides inherited keys), and deleting the key cannot restore unset.
+  'BOTMUX_PREVIEW_ACTION_HOOK',
+  'BOTMUX_ON_SESSION_CLOSE_HOOK',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

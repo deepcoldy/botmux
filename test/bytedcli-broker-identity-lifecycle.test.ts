@@ -29,7 +29,10 @@ it.each(['retire','close','http-timeout'] as const)('joins the actual delegated 
   managedTurnOrigin:{capability:'ca'.repeat(32),turnId:'owned-turn',trustedCaller:{senderType:'bot'},preexistingProcessIdentities:[`${process.pid}:${procStart}`]}};
  rememberLarkToolDelegation(root,'s-owned','owned-turn',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_owned',tools:['bytedcli'],dispatchRoot:'root'});
  let writes=0;
- const deps:any={daemonBootId:'boot',dataDir:root,findSession:()=>ds,policy:()=>({enabled:true,tools:['bytedcli'],bytecloudExecution:'read-machine-write-actor',credentialSource:'local'}),contains:()=>true,canTalk:()=>true,
+ // Stable reference like the registry's cached config: the authority recheck
+ // compares object identity, so the fixture must not mint a fresh object per read.
+ const triggerUserAuth={enabled:true,tools:['bytedcli'],bytecloudExecution:'read-machine-write-actor',credentialSource:'local'};
+ const deps:any={daemonBootId:'boot',dataDir:root,findSession:()=>ds,policy:()=>triggerUserAuth,contains:()=>true,canTalk:()=>true,
   identity:(app:string,id:string,options:any)=>resolveVerifiedUserIdentity(app,id,{...options,timeoutMs:20}),unionIdentity:(app:string,id:string,options:any)=>resolveVerifiedUserIdentityByUnionId(app,id,{...options,timeoutMs:20}),schedule:()=>undefined,authEpoch:()=>0,bindingKey:()=> 'binding'};
  broker=new BytedcliBroker({deadlineMs:1000,currentWorkerGeneration:()=>1,authority:(sid,peer,operation,context)=>resolveBytedcliAuthority(deps,sid,peer,operation,context),
   executor:{execute:async r=>{writes++;return {schema:'botmux.bytedcli-exec.v1',requestId:r.requestId,operationId:r.operation.id,effectiveIdentity:{kind:'actor'},outcome:'completed',stdoutBase64:'',stderrBase64:'',exitCode:0};},retireSession:async()=>{},close:async()=>{}}});

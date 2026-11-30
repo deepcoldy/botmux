@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
@@ -52,6 +52,35 @@ async function waitFor(check: () => boolean) {
     if (Date.now() > deadline) throw new Error('atomcode runner did not reach expected state');
     await new Promise(r => setTimeout(r, 20));
   }
+}
+
+/** Whether the ACP child has terminated and therefore released its fd / kernel flock.
+ *  ESRCH means it is fully reaped. A zombie still answers kill(pid, 0), but it is
+ *  already dead: only its exit status remains until a parent wait()s, so every fd
+ *  (and any flock) is closed. In a container or under a subreaper that does not reap
+ *  adopted orphans the fake ACP can stay Z indefinitely, so accepting Z keeps the
+ *  assertion independent of external reaping. Linux reads /proc; macOS has no /proc. */
+function isAtomcodeChildDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return true;
+    throw err;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 2 (comm) is parenthesised and may itself contain spaces or ')';
+      // count from the last ')' so fields[0] is field 3 (state).
+      return stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[0] === 'Z';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw err;
+    }
+  }
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  if (ps.status !== 0) return true; // ps found no such process
+  return ps.stdout.trim().startsWith('Z');
 }
 
 function startRunner(
@@ -263,15 +292,28 @@ describe('atomcode-runner', () => {
 
     r.send('stream-then-slow-cancel', 'turn-epipe');
     await waitFor(() => r.h.stdout.includes('chunk1'));
+    expect(existsSync(leaseFile)).toBe(true);
 
     // Tear down stdout reader (simulating PTY/pipe close) and send SIGHUP mid-stream:
-    // runner must not crash with uncaught EPIPE before releasing the session lease.
+    // runner must not crash with uncaught EPIPE before tearing down the ACP process.
     r.h.child.stdout.destroy();
     r.h.child.kill('SIGHUP');
     const exit = await r.h.closed;
     expect(exit.code).toBe(0);
     expect(r.h.stderr).not.toContain('EPIPE');
-    expect(existsSync(leaseFile)).toBe(false);
+
+    // Mid-turn abort tears down via close(false): once the OWNER_GUARD shell leader
+    // exits on SIGTERM, performClose escalates to killGroup('SIGKILL'). A real kernel
+    // flock `.lease` is released by the OS on process death, whereas the fake path file
+    // relies on a JS SIGTERM handler that SIGKILL can legitimately preempt. Assert the
+    // real invariant: cooperative cancel was sent and the ACP child is dead — either
+    // fully reaped (ESRCH) or an unreaped zombie (state Z); both mean its fd and any
+    // kernel flock are already released, so no external reaping is required.
+    const calls = readCalls(shared.log);
+    expect(calls.some(e => e.event === 'cancel_received')).toBe(true);
+    const acpPid = calls.find(e => Array.isArray(e.args))?.pid as number | undefined;
+    expect(typeof acpPid).toBe('number');
+    await waitFor(() => isAtomcodeChildDead(acpPid!));
   });
 
   it('emits structured cot markers for thinking, interim text, tools, and plan before final without leaking final reply', async () => {
