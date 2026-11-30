@@ -64,6 +64,8 @@ export interface ImUserBridgeProbeEntry {
   ready: boolean;
   authenticated: boolean;
   capabilities: PluginImUserBridgeCapability[];
+  /** Confirmed `#/plugins/...` route only when the plugin declares a dashboard entry. */
+  dashboardRoute?: string;
   reason?: string | null;
   detail?: string;
   user?: ImUserBridgeUserInfo;
@@ -137,6 +139,46 @@ const mapUpstreamErrorStatus = (upstreamStatus: number): number => {
 const displayNameFor = (record: InstalledPluginRecord): string =>
   record.manifest.displayName?.trim() || record.id;
 
+const dashboardRouteFor = (record: InstalledPluginRecord): string | undefined => {
+  const entries = record.contributions?.dashboard;
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  const expected = `#/plugins/${record.id}`;
+  const exact = entries.find(entry => typeof entry?.route === 'string' && entry.route === expected);
+  if (exact) return exact.route;
+  const fallback = entries.find(
+    entry => typeof entry?.route === 'string' && entry.route.startsWith('#/plugins/'),
+  );
+  return fallback?.route;
+};
+
+function createLinkedDeadlineController(
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason ?? new DOMException('aborted', 'AbortError'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      return { controller, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('timeout', 'AbortError'));
+  }, Math.max(1, timeoutMs));
+  timer.unref?.();
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = {}) {
   const readRegistry = options.readRegistry ?? readPluginRegistry;
   const resolveTarget = options.resolveTarget ?? ((pluginId: string) => resolveRunningPluginServiceTarget(pluginId, {
@@ -170,6 +212,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES,
     PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES,
   );
+  const now = options.now ?? Date.now;
 
   const listCandidates = (
     platform: string,
@@ -203,16 +246,34 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
   const probeOne = async (
     platform: string,
     candidate: ImUserBridgeCandidate,
+    probeOpts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<ImUserBridgeProbeEntry> => {
     const pluginId = candidate.record.id;
     const displayName = displayNameFor(candidate.record);
+    const dashboardRoute = dashboardRouteFor(candidate.record);
     const declaredCaps = candidate.contribution.capabilities;
+    const baseEntry = {
+      pluginId,
+      displayName,
+      platform,
+      ...(dashboardRoute ? { dashboardRoute } : {}),
+    };
+    const effectiveTimeoutMs = probeOpts.timeoutMs !== undefined
+      ? Math.min(statusTimeoutMs, Math.max(0, Math.floor(probeOpts.timeoutMs)))
+      : statusTimeoutMs;
+    if (probeOpts.signal?.aborted || effectiveTimeoutMs <= 0) {
+      return {
+        ...baseEntry,
+        ready: false,
+        authenticated: false,
+        capabilities: declaredCaps,
+        reason: 'plugin_im_user_bridge_timeout',
+      };
+    }
     const target = resolveTarget(pluginId);
     if (!target.ok) {
       return {
-        pluginId,
-        displayName,
-        platform,
+        ...baseEntry,
         ready: false,
         authenticated: false,
         capabilities: declaredCaps,
@@ -220,8 +281,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), statusTimeoutMs);
+    const { controller, cleanup } = createLinkedDeadlineController(effectiveTimeoutMs, probeOpts.signal);
     const secrets = [target.token];
     try {
       const url = `http://127.0.0.1:${target.port}${candidate.contribution.endpoints.status}`
@@ -235,12 +295,20 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         },
         signal: controller.signal,
       });
+      if (controller.signal.aborted) {
+        await response.body?.cancel().catch(() => {});
+        return {
+          ...baseEntry,
+          ready: false,
+          authenticated: false,
+          capabilities: declaredCaps,
+          reason: 'plugin_im_user_bridge_timeout',
+        };
+      }
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
         return {
-          pluginId,
-          displayName,
-          platform,
+          ...baseEntry,
           ready: false,
           authenticated: false,
           capabilities: declaredCaps,
@@ -253,9 +321,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         parsedJson = JSON.parse(rawBody);
       } catch {
         return {
-          pluginId,
-          displayName,
-          platform,
+          ...baseEntry,
           ready: false,
           authenticated: false,
           capabilities: declaredCaps,
@@ -272,9 +338,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           secrets,
         );
         return {
-          pluginId,
-          displayName,
-          platform,
+          ...baseEntry,
           ready: false,
           authenticated: false,
           capabilities: declaredCaps,
@@ -284,8 +348,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       }
       const status = parseImUserBridgeStatusResponse(parsedJson, platform, declaredCaps, secrets);
       return {
-        pluginId,
-        displayName,
+        ...baseEntry,
         platform: status.platform,
         ready: status.ready,
         authenticated: status.authenticated,
@@ -296,16 +359,14 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     } catch (error) {
       return {
-        pluginId,
-        displayName,
-        platform,
+        ...baseEntry,
         ready: false,
         authenticated: false,
         capabilities: declaredCaps,
         reason: safeErrorCode(error, 'plugin_im_user_bridge_probe_failed'),
       };
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   };
 
@@ -333,6 +394,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     enabledPluginIds: readonly string[],
     bridgePluginId?: string,
     requiredCapability?: PluginImUserBridgeCapability,
+    probeOpts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<
     | { ok: true; candidate: ImUserBridgeCandidate }
     | { ok: false; status: number; code: string; message: string; candidates?: string[] }
@@ -360,7 +422,25 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         message: '未找到已启用的用户身份桥接插件',
       };
     }
-    const probed = await Promise.all(candidates.map(candidate => probeOne(platform, candidate)));
+    if (probeOpts.signal?.aborted) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件探测已超时',
+      };
+    }
+    const probed = await Promise.all(
+      candidates.map(candidate => probeOne(platform, candidate, probeOpts)),
+    );
+    if (probeOpts.signal?.aborted) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件探测已超时',
+      };
+    }
     const readyEntries = probed.filter(entry => (
       entry.ready
       && entry.authenticated
@@ -390,13 +470,47 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
   const send = async (
     platform: string,
     payload: ImUserBridgeSendRequest,
-    opts: { enabledPluginIds: readonly string[]; bridgePluginId?: string },
+    opts: {
+      enabledPluginIds: readonly string[];
+      bridgePluginId?: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ): Promise<ImUserBridgeSendOutcome> => {
-    const selection = await selectCandidate(platform, opts.enabledPluginIds, opts.bridgePluginId, 'send');
+    const budgetMs = opts.timeoutMs !== undefined
+      ? Math.min(sendTimeoutMs, Math.max(0, Math.floor(opts.timeoutMs)))
+      : sendTimeoutMs;
+    const deadlineAt = now() + budgetMs;
+    const remainingMs = () => Math.max(0, deadlineAt - now());
+
+    if (opts.signal?.aborted || remainingMs() <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件发送消息超时',
+      };
+    }
+
+    const selection = await selectCandidate(platform, opts.enabledPluginIds, opts.bridgePluginId, 'send', {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
     if (!selection.ok) return selection;
 
     const { record, contribution } = selection.candidate;
     const pluginId = record.id;
+
+    if (opts.signal?.aborted || remainingMs() <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件发送消息超时',
+        pluginId,
+      };
+    }
+
     const target = resolveTarget(pluginId);
     if (!target.ok) {
       return {
@@ -420,8 +534,18 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), sendTimeoutMs);
+    const sendBudgetMs = remainingMs();
+    if (opts.signal?.aborted || sendBudgetMs <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件发送消息超时',
+        pluginId,
+      };
+    }
+
+    const { controller, cleanup } = createLinkedDeadlineController(sendBudgetMs, opts.signal);
     const secrets = [target.token];
     try {
       const response = await request(`http://127.0.0.1:${target.port}${contribution.endpoints.send}`, {
@@ -437,6 +561,17 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         signal: controller.signal,
       });
 
+      if (controller.signal.aborted || opts.signal?.aborted) {
+        await response.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 504,
+          code: 'plugin_im_user_bridge_timeout',
+          message: '桥接插件发送消息超时',
+          pluginId,
+        };
+      }
+
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
         return {
@@ -449,6 +584,15 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       }
 
       const rawBody = await readResponseBodyLimited(response, responseMaxBytes);
+      if (controller.signal.aborted || opts.signal?.aborted) {
+        return {
+          ok: false,
+          status: 504,
+          code: 'plugin_im_user_bridge_timeout',
+          message: '桥接插件发送消息超时',
+          pluginId,
+        };
+      }
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(rawBody);
@@ -488,7 +632,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         result,
       };
     } catch (error) {
-      const code = safeErrorCode(error, 'plugin_im_user_bridge_send_failed');
+      const code = (controller.signal.aborted || opts.signal?.aborted)
+        ? 'plugin_im_user_bridge_timeout'
+        : safeErrorCode(error, 'plugin_im_user_bridge_send_failed');
       const timedOut = code === 'plugin_im_user_bridge_timeout';
       log.warn(`[im-user-bridge] send plugin=${pluginId} platform=${platform} error=${code}`);
       return {
@@ -499,16 +645,39 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         pluginId,
       };
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   };
 
   const react = async (
     platform: string,
     payload: ImUserBridgeReactRequest,
-    opts: { enabledPluginIds: readonly string[]; bridgePluginId?: string },
+    opts: {
+      enabledPluginIds: readonly string[];
+      bridgePluginId?: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ): Promise<ImUserBridgeReactOutcome> => {
-    const selection = await selectCandidate(platform, opts.enabledPluginIds, opts.bridgePluginId, 'react');
+    const budgetMs = opts.timeoutMs !== undefined
+      ? Math.min(reactTimeoutMs, Math.max(0, Math.floor(opts.timeoutMs)))
+      : reactTimeoutMs;
+    const deadlineAt = now() + budgetMs;
+    const remainingMs = () => Math.max(0, deadlineAt - now());
+
+    if (opts.signal?.aborted || remainingMs() <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件响应超时',
+      };
+    }
+
+    const selection = await selectCandidate(platform, opts.enabledPluginIds, opts.bridgePluginId, 'react', {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
     if (!selection.ok) return selection;
 
     const { record, contribution } = selection.candidate;
@@ -520,6 +689,16 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         status: 400,
         code: 'plugin_im_user_bridge_react_unsupported',
         message: '该桥接插件未声明表情回应能力',
+        pluginId,
+      };
+    }
+
+    if (opts.signal?.aborted || remainingMs() <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件响应超时',
         pluginId,
       };
     }
@@ -547,8 +726,18 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), reactTimeoutMs);
+    const reactBudgetMs = remainingMs();
+    if (opts.signal?.aborted || reactBudgetMs <= 0) {
+      return {
+        ok: false,
+        status: 504,
+        code: 'plugin_im_user_bridge_timeout',
+        message: '桥接插件响应超时',
+        pluginId,
+      };
+    }
+
+    const { controller, cleanup } = createLinkedDeadlineController(reactBudgetMs, opts.signal);
     const secrets = [target.token];
     try {
       const response = await request(`http://127.0.0.1:${target.port}${reactEndpoint}`, {
@@ -564,6 +753,17 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         signal: controller.signal,
       });
 
+      if (controller.signal.aborted || opts.signal?.aborted) {
+        await response.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 504,
+          code: 'plugin_im_user_bridge_timeout',
+          message: '桥接插件响应超时',
+          pluginId,
+        };
+      }
+
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
         return {
@@ -576,6 +776,15 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       }
 
       const rawBody = await readResponseBodyLimited(response, responseMaxBytes);
+      if (controller.signal.aborted || opts.signal?.aborted) {
+        return {
+          ok: false,
+          status: 504,
+          code: 'plugin_im_user_bridge_timeout',
+          message: '桥接插件响应超时',
+          pluginId,
+        };
+      }
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(rawBody);
@@ -610,7 +819,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       parseImUserBridgeReactResponse(parsedJson);
       return { ok: true, status: 200, pluginId };
     } catch (error) {
-      const code = safeErrorCode(error, 'plugin_im_user_bridge_react_failed');
+      const code = (controller.signal.aborted || opts.signal?.aborted)
+        ? 'plugin_im_user_bridge_timeout'
+        : safeErrorCode(error, 'plugin_im_user_bridge_react_failed');
       const timedOut = code === 'plugin_im_user_bridge_timeout';
       return {
         ok: false,
@@ -620,7 +831,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         pluginId,
       };
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   };
 

@@ -758,6 +758,7 @@ export async function getUserProfileStrict(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
 ): Promise<UserProfileLookup> {
   const key = `${larkAppId}:${idType}:${userId}`;
   const hit = userProfileCache.get(key);
@@ -767,7 +768,7 @@ export async function getUserProfileStrict(
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(userId)}`, {
       user_id_type: idType,
-    });
+    }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
       out = { status: 'ok', profile: { name: String(u.name), avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined } };
@@ -803,8 +804,9 @@ export async function getUserProfile(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
 ): Promise<{ name: string; avatarUrl?: string } | null> {
-  const r = await getUserProfileStrict(larkAppId, userId, idType);
+  const r = await getUserProfileStrict(larkAppId, userId, idType, requestOptions);
   return r.status === 'ok' ? r.profile : null;
 }
 

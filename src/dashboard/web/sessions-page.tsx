@@ -144,6 +144,110 @@ type HistoryState = {
   staleHint?: { running: string; disk: string };
 };
 
+/**
+ * Shared state controller for `HistoryModal`. A single monotonic generation ref
+ * guards both initial loads and post-send background refreshes so an older slow
+ * response can never overwrite newer messages or a reopened modal.
+ */
+export function useSessionHistoryState() {
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const requestGenRef = useRef(0);
+
+  const closeHistoryModal = useCallback((): void => {
+    requestGenRef.current += 1;
+    setHistoryState(null);
+  }, []);
+
+  const openHistoryModal = useCallback((row: any): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const gen = ++requestGenRef.current;
+    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
+        if (requestGenRef.current !== gen) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== gen) return;
+        if (!r.ok || body?.ok === false) {
+          const errCode = String(body?.error ?? r.status);
+          let staleHint: HistoryState['staleHint'];
+          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
+            try {
+              // `diskVersion` is absent when the server cannot tell what is on
+              // disk (compiled binary): then no stale hint, never an inverted one.
+              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
+                diskVersion?: string;
+                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
+              };
+              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
+              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
+                staleHint = {
+                  running: stripBotmuxVersionPrefix(running!),
+                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
+                };
+              }
+            } catch { /* raw not_found only */ }
+          }
+          if (requestGenRef.current !== gen) return;
+          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
+          return;
+        }
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
+          ownerOpenId: body.ownerOpenId,
+        } : prev);
+      } catch (e) {
+        if (requestGenRef.current !== gen) return;
+        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
+      }
+    })();
+  }, []);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    const gen = ++requestGenRef.current;
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
+      if (requestGenRef.current !== gen) return;
+      const body = await r.json().catch(() => ({}));
+      if (requestGenRef.current !== gen) return;
+      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId) return prev;
+        return {
+          ...prev,
+          loading: false,
+          error: undefined,
+          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+          messages: mergeOptimisticHistoryMessages(body.messages, prev.messages),
+        };
+      });
+    } catch { /* silent background refresh */ }
+  }, []);
+
+  return {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  };
+}
+
 type TerminalState = {
   sessionId: string;
   url: string | null;
@@ -2077,7 +2181,13 @@ export function SessionsPage(): React.JSX.Element {
     catch { toast(t('sessions.historyLoadError')); }
     finally { setHistoryLoading(false); }
   };
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  } = useSessionHistoryState();
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -2467,78 +2577,6 @@ export function SessionsPage(): React.JSX.Element {
     } finally {
       if (button) button.disabled = false;
     }
-  }, []);
-  const openHistoryModal = useCallback((row: any): void => {
-    if (!sessionSupports(row, 'history')) return;
-    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
-    void (async () => {
-      try {
-        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok || body?.ok === false) {
-          const errCode = String(body?.error ?? r.status);
-          let staleHint: HistoryState['staleHint'];
-          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
-            try {
-              // `diskVersion` is absent when the server cannot tell what is on
-              // disk (compiled binary): then no stale hint, never an inverted one.
-              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
-                diskVersion?: string;
-                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
-              };
-              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
-              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
-                staleHint = {
-                  running: stripBotmuxVersionPrefix(running!),
-                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
-                };
-              }
-            } catch { /* raw not_found only */ }
-          }
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
-          return;
-        }
-        const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
-          sessionId: row.sessionId,
-          loading: false,
-          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
-          ownerOpenId: body.ownerOpenId,
-        } : prev);
-      } catch (e) {
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
-      }
-    })();
-  }, []);
-
-  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
-    setHistoryState(prev => {
-      if (!prev || prev.sessionId !== sessionId) return prev;
-      return {
-        ...prev,
-        loading: false,
-        error: undefined,
-        messages: appendOptimisticHistoryMessage(prev.messages, message),
-      };
-    });
-  }, []);
-
-  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
-    try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
-      setHistoryState(prev => {
-        if (!prev || prev.sessionId !== sessionId) return prev;
-        return {
-          ...prev,
-          loading: false,
-          error: undefined,
-          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
-          messages: mergeOptimisticHistoryMessages(body.messages, prev.messages),
-        };
-      });
-    } catch { /* silent background refresh */ }
   }, []);
 
   const openTerminalModal = useCallback((row: any): void => {
@@ -3024,7 +3062,7 @@ export function SessionsPage(): React.JSX.Element {
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
         state={historyState}
-        onClose={() => setHistoryState(null)}
+        onClose={closeHistoryModal}
         onAppendOptimisticMessage={appendHistoryOptimisticMessage}
         onRefreshHistory={refreshHistoryModal}
       />

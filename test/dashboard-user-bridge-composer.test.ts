@@ -7,6 +7,7 @@ import {
   UserBridgeComposer,
   type UserBridgeOptimisticMessage,
 } from '../src/dashboard/web/session-history/UserBridgeComposer.js';
+import { useSessionHistoryState } from '../src/dashboard/web/sessions-page.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -116,32 +117,54 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     expect(renderer!.toJSON()).toBeNull();
   });
 
-  it('renders a non-blocking bottom notice bar linking to #/plugins/<pluginId> when installed but not ready', async () => {
+  it('renders a non-blocking bottom notice bar linking to dashboardRoute when confirmed, or #/plugins fallback when absent', async () => {
     const onNavigatePlugin = vi.fn();
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
-      ok: true,
-      available: true,
-      bridges: [{
-        pluginId: 'lark-user-bridge',
-        displayName: 'Lark Bridge',
-        platform: 'lark',
-        ready: false,
-        authenticated: false,
-        reason: 'not_logged_in',
-      }],
-      sessionContext: {
-        supported: true,
-        platform: 'lark',
-        scope: 'thread',
-        requireMention: false,
-        botName: 'DemoBot',
-        canSend: false,
-      },
-    })));
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        available: true,
+        bridges: [{
+          pluginId: 'lark-user-bridge',
+          displayName: 'Lark Bridge',
+          platform: 'lark',
+          ready: false,
+          authenticated: false,
+          dashboardRoute: '#/plugins/lark-user-bridge',
+          reason: 'not_logged_in',
+        }],
+        sessionContext: {
+          supported: true,
+          platform: 'lark',
+          scope: 'thread',
+          requireMention: false,
+          botName: 'DemoBot',
+          canSend: false,
+        },
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        available: true,
+        bridges: [{
+          pluginId: 'headless-bridge',
+          displayName: 'Headless Bridge',
+          platform: 'lark',
+          ready: false,
+          authenticated: false,
+          reason: 'not_logged_in',
+        }],
+        sessionContext: {
+          supported: true,
+          platform: 'lark',
+          scope: 'thread',
+          requireMention: false,
+          botName: 'DemoBot',
+          canSend: false,
+        },
+      })));
 
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
-        sessionId: 'sess-unready',
+        sessionId: 'sess-unready-with-dash',
         open: true,
         onNavigatePlugin,
       }));
@@ -154,6 +177,17 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     expect(link.props.href).toBe('#/plugins/lark-user-bridge');
     await act(async () => { link.props.onClick(); });
     expect(onNavigatePlugin).toHaveBeenCalledTimes(1);
+
+    // Without a confirmed dashboard entry, fall back to `#/plugins` list instead of 404.
+    await act(async () => {
+      renderer!.update(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-unready-no-dash',
+        open: true,
+        onNavigatePlugin,
+      }));
+    });
+    await flush();
+    expect(renderer!.root.findByType('a').props.href).toBe('#/plugins');
   });
 
   it('handles identity display, multi-bridge selection, @Bot toggle, IME guard, double-submit lock, optimistic bubble, and bounded history refresh', async () => {
@@ -511,5 +545,92 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
       4000,
     );
     expect(settledMerge.map(m => m.messageId)).toEqual(['om_old', 'om_opt_1', 'om_bot_reply']);
+  });
+
+  it('drops out-of-order stale history responses across initial load, refreshes, and modal close', async () => {
+    const resolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      resolvers.push(resolve);
+    })));
+
+    let api!: ReturnType<typeof useSessionHistoryState>;
+    function Harness(): null {
+      api = useSessionHistoryState();
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Harness));
+    });
+
+    // 1. Start initial load (gen 1) and a background refresh (gen 2) before gen 1 finishes.
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-order', capabilities: { history: true } });
+    });
+    await act(async () => {
+      void api.refreshHistoryModal('sess-order');
+    });
+    expect(resolvers).toHaveLength(2);
+
+    // Resolve gen 2 FIRST with newer messages.
+    await act(async () => {
+      resolvers[1](jsonResponse({
+        ok: true,
+        messages: [{ messageId: 'm1' }, { messageId: 'm2' }, { messageId: 'm3' }],
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m1', 'm2', 'm3']);
+
+    // Resolve stale gen 1 LATER with older messages -> must be dropped.
+    await act(async () => {
+      resolvers[0](jsonResponse({
+        ok: true,
+        messages: [{ messageId: 'm1' }],
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m1', 'm2', 'm3']);
+
+    // 2. Concurrent refreshes: gen 3 (slow) vs gen 4 (fast).
+    await act(async () => {
+      void api.refreshHistoryModal('sess-order');
+      void api.refreshHistoryModal('sess-order');
+    });
+    expect(resolvers).toHaveLength(4);
+
+    await act(async () => {
+      resolvers[3](jsonResponse({
+        ok: true,
+        messages: [{ messageId: 'm1' }, { messageId: 'm2' }, { messageId: 'm3' }, { messageId: 'm4' }],
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m1', 'm2', 'm3', 'm4']);
+
+    await act(async () => {
+      resolvers[2](jsonResponse({
+        ok: true,
+        messages: [{ messageId: 'm1' }, { messageId: 'm2' }],
+      }));
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m1', 'm2', 'm3', 'm4']);
+
+    // 3. Closing modal invalidates in-flight gen 5.
+    await act(async () => {
+      void api.refreshHistoryModal('sess-order');
+    });
+    await act(async () => {
+      api.closeHistoryModal();
+    });
+    await act(async () => {
+      resolvers[4](jsonResponse({
+        ok: true,
+        messages: [{ messageId: 'm_stale_after_close' }],
+      }));
+    });
+    await flush();
+    expect(api.historyState).toBeNull();
   });
 });

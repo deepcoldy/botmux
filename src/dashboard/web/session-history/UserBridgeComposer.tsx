@@ -9,6 +9,8 @@ export interface UserBridgeInfo {
   ready: boolean;
   authenticated: boolean;
   capabilities?: string[];
+  /** Confirmed `#/plugins/...` route only when the plugin provides a dashboard entry. */
+  dashboardRoute?: string;
   reason?: string | null;
   detail?: string;
   user?: {
@@ -317,7 +319,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   if (readyBridges.length === 0) {
     const first = status.bridges[0];
     const pluginLabel = first.displayName || first.pluginId;
-    const configHref = `#/plugins/${encodeURIComponent(first.pluginId)}`;
+    const configHref = typeof first.dashboardRoute === 'string' && first.dashboardRoute.startsWith('#/plugins/')
+      ? first.dashboardRoute
+      : '#/plugins';
     return (
       <div className="user-bridge-notice" data-testid="user-bridge-notice">
         <span className="user-bridge-notice-text">

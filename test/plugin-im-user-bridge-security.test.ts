@@ -158,10 +158,16 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
     const registry: PluginRegistryFile = {
       schemaVersion: 1,
       plugins: {
-        'good-bridge': makeBridgeRecord('good-bridge', {
-          status: '/botmux/im-user-bridge/status',
-          send: '/botmux/im-user-bridge/send',
-        }),
+        'good-bridge': makeBridgeRecord(
+          'good-bridge',
+          {
+            status: '/botmux/im-user-bridge/status',
+            send: '/botmux/im-user-bridge/send',
+          },
+          {
+            dashboard: [{ id: 'good-bridge', route: '#/plugins/good-bridge', entry: 'dashboard/index.js' }],
+          },
+        ),
         'slow-bridge': makeBridgeRecord('slow-bridge', {
           status: '/botmux/im-user-bridge/status',
           send: '/botmux/im-user-bridge/send',
@@ -207,10 +213,12 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
     const good = snapshot.bridges.find(b => b.pluginId === 'good-bridge')!;
     expect(good.ready).toBe(true);
     expect(good.authenticated).toBe(true);
+    expect(good.dashboardRoute).toBe('#/plugins/good-bridge');
     expect(good.user).toEqual({ id: 'u_1', name: 'Alice', avatarUrl: 'https://example.com/a.png' });
 
     const slow = snapshot.bridges.find(b => b.pluginId === 'slow-bridge')!;
     expect(slow.ready).toBe(false);
+    expect(slow.dashboardRoute).toBeUndefined();
     expect(slow.reason).toBe('plugin_im_user_bridge_timeout');
 
     const redirect = snapshot.bridges.find(b => b.pluginId === 'redirect-bridge')!;

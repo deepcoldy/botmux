@@ -47,6 +47,10 @@ const MAX_SEND_BODY_BYTES = 32 * 1024;
 const ROOT_ANCHOR_CACHE_TTL_MS = 5 * 60_000;
 const ROOT_ANCHOR_CACHE_MAX_ENTRIES = 256;
 const ROOT_ANCHOR_FETCH_TIMEOUT_MS = 2_500;
+const REPLY_TARGET_VERIFY_TIMEOUT_MS = 2_500;
+const SEND_AS_USER_TOTAL_DEADLINE_MS = 18_000;
+const MIN_SEND_RESERVE_FOR_ANCHOR_MS = 3_000;
+const MIN_USER_PROFILE_BUDGET_MS = 200;
 const CHAT_MODE_FETCH_TIMEOUT_MS = 2_000;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -107,10 +111,18 @@ export interface ImUserBridgeApiDeps {
     chatId: string,
     options?: { allowNetwork?: boolean },
   ) => Promise<'group' | 'topic' | 'p2p' | 'unknown'>;
+  fetchMessageDetail?: (
+    larkAppId: string,
+    messageId: string,
+    options?: { userCardContent?: boolean; timeoutMs?: number; signal?: AbortSignal },
+  ) => Promise<any>;
   fetchRootMessageAnchor?: (
     larkAppId: string,
     rootMessageId: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ) => Promise<ImUserBridgeMessageAnchor | undefined>;
+  /** End-to-end deadline for `POST /api/sessions/:id/send-as-user` (default 18s, below Dashboard's 20s proxy timeout). */
+  sendDeadlineMs?: number;
   readBody?: (req: IncomingMessage, maxBytes: number) => Promise<unknown>;
   forbiddenPorts?: () => ReadonlySet<number>;
   log?: {
@@ -419,10 +431,128 @@ async function defaultResolveChatMode(
   }
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function createSubDeadlineController(
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason ?? new DOMException('aborted', 'AbortError'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      return { controller, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('timeout', 'AbortError'));
+  }, Math.max(1, timeoutMs));
+  timer.unref?.();
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function verifyReplyTargetInSession(params: {
+  appId: string;
+  replyToMessageId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  rootMessageId?: string;
+  timeoutMs: number;
+  parentSignal: AbortSignal;
+  fetchMessageDetail: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
+}): Promise<{ ok: true } | { ok: false; kind: 'not_in_session' | 'deadline' }> {
+  if (params.parentSignal.aborted || params.timeoutMs <= 0) {
+    return { ok: false, kind: 'deadline' };
+  }
+  if (!params.replyToMessageId.startsWith('om_')) {
+    return { ok: false, kind: 'not_in_session' };
+  }
+
+  const { controller, cleanup } = createSubDeadlineController(params.timeoutMs, params.parentSignal);
+  try {
+    const detail = await raceWithSignal(
+      params.fetchMessageDetail(params.appId, params.replyToMessageId, {
+        userCardContent: false,
+        timeoutMs: params.timeoutMs,
+        signal: controller.signal,
+      }),
+      controller.signal,
+    );
+    if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+
+    const item = detail?.items?.[0] as {
+      message_id?: unknown;
+      chat_id?: unknown;
+      root_id?: unknown;
+      thread_id?: unknown;
+      deleted?: unknown;
+    } | undefined;
+    if (!item || item.deleted === true) {
+      return { ok: false, kind: 'not_in_session' };
+    }
+    if (typeof item.message_id === 'string' && item.message_id !== params.replyToMessageId) {
+      return { ok: false, kind: 'not_in_session' };
+    }
+    if (typeof item.chat_id !== 'string' || item.chat_id !== params.chatId) {
+      return { ok: false, kind: 'not_in_session' };
+    }
+    if (params.scope === 'thread') {
+      const rootId = typeof item.root_id === 'string' && item.root_id ? item.root_id : undefined;
+      const threadId = typeof item.thread_id === 'string' && item.thread_id ? item.thread_id : undefined;
+      const isRootMessageItself = params.replyToMessageId === params.rootMessageId
+        && (!rootId || rootId === params.rootMessageId);
+      const belongsToThread = isRootMessageItself || (rootId || threadId) === params.rootMessageId;
+      if (!belongsToThread) {
+        return { ok: false, kind: 'not_in_session' };
+      }
+    }
+    return { ok: true };
+  } catch {
+    if (params.parentSignal.aborted) return { ok: false, kind: 'deadline' };
+    return { ok: false, kind: 'not_in_session' };
+  } finally {
+    cleanup();
+  }
+}
+
 async function defaultFetchRootMessageAnchor(
   larkAppId: string,
   rootMessageId: string,
   nowFn: () => number,
+  options: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    fetchMessageDetail?: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
+  },
 ): Promise<ImUserBridgeMessageAnchor | undefined> {
   if (!larkAppId || !rootMessageId || !rootMessageId.startsWith('om_')) return undefined;
   const cacheKey = `${larkAppId}:${rootMessageId}`;
@@ -432,12 +562,21 @@ async function defaultFetchRootMessageAnchor(
     return cached.value;
   }
   if (cached) rootAnchorCache.delete(cacheKey);
+  if (options.signal?.aborted || options.timeoutMs <= 0) return undefined;
+
+  const anchorDeadlineAt = now + options.timeoutMs;
+  const fetchDetail = options.fetchMessageDetail ?? getMessageDetail;
 
   try {
-    const detail = await getMessageDetail(larkAppId, rootMessageId, {
-      userCardContent: false,
-      timeoutMs: ROOT_ANCHOR_FETCH_TIMEOUT_MS,
-    });
+    const detail = await raceWithSignal(
+      fetchDetail(larkAppId, rootMessageId, {
+        userCardContent: false,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+      }),
+      options.signal,
+    );
+    if (options.signal?.aborted) return undefined;
     const item = detail?.items?.[0];
     if (!item) return undefined;
     const parsed = parseApiMessage(item);
@@ -447,8 +586,17 @@ async function defaultFetchRootMessageAnchor(
       : undefined;
     let senderName = sanitizeBridgeText(parsed.senderName, 128);
     if (!senderName && parsed.senderType === 'user' && parsed.senderId) {
-      const profile = await getUserProfile(larkAppId, parsed.senderId).catch(() => null);
-      senderName = sanitizeBridgeText(profile?.name, 128);
+      const profileBudgetMs = Math.max(0, anchorDeadlineAt - nowFn());
+      if (!options.signal?.aborted && profileBudgetMs >= MIN_USER_PROFILE_BUDGET_MS) {
+        const profile = await raceWithSignal(
+          getUserProfile(larkAppId, parsed.senderId, 'open_id', {
+            timeoutMs: profileBudgetMs,
+            signal: options.signal,
+          }),
+          options.signal,
+        ).catch(() => null);
+        senderName = sanitizeBridgeText(profile?.name, 128);
+      }
     }
     const collapsed = typeof parsed.content === 'string'
       ? parsed.content.replace(/\s+/g, ' ').trim()
@@ -464,7 +612,7 @@ async function defaultFetchRootMessageAnchor(
       const oldestKey = rootAnchorCache.keys().next().value;
       if (oldestKey !== undefined) rootAnchorCache.delete(oldestKey);
     }
-    rootAnchorCache.set(cacheKey, { value: anchor, expiresAt: now + ROOT_ANCHOR_CACHE_TTL_MS });
+    rootAnchorCache.set(cacheKey, { value: anchor, expiresAt: nowFn() + ROOT_ANCHOR_CACHE_TTL_MS });
     return anchor;
   } catch {
     return undefined;
@@ -698,120 +846,235 @@ export async function handleSendAsUserRequest(
   const log = deps.log ?? logger;
   const now = deps.now ?? Date.now;
   const startedAt = now();
+  const totalDeadlineMs = typeof deps.sendDeadlineMs === 'number'
+    && Number.isFinite(deps.sendDeadlineMs)
+    && deps.sendDeadlineMs > 0
+    ? Math.min(SEND_AS_USER_TOTAL_DEADLINE_MS, Math.floor(deps.sendDeadlineMs))
+    : SEND_AS_USER_TOTAL_DEADLINE_MS;
+  const deadlineAt = startedAt + totalDeadlineMs;
+  const remainingBudgetMs = () => Math.max(0, deadlineAt - now());
 
-  let rawBody: unknown;
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
+  }, totalDeadlineMs);
+  deadlineTimer.unref?.();
+  const onClientDisconnect = () => {
+    if (!res.writableEnded) {
+      deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+    }
+  };
+  res.on('close', onClientDisconnect);
+
   try {
-    const readBody = deps.readBody ?? readBoundedJsonBody;
-    rawBody = await readBody(req, MAX_SEND_BODY_BYTES);
-  } catch (error) {
-    if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-      writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+    let rawBody: unknown;
+    try {
+      const readBody = deps.readBody ?? readBoundedJsonBody;
+      rawBody = await readBody(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        return;
+      }
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
       return;
     }
-    writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
-    return;
-  }
 
-  const parsedInput = parseSendAsUserClientBody(rawBody);
-  if (!parsedInput.ok) {
-    writeJson(res, parsedInput.status, {
-      ok: false,
-      code: parsedInput.code,
-      error: parsedInput.code,
-      message: parsedInput.message,
+    const parsedInput = parseSendAsUserClientBody(rawBody);
+    if (!parsedInput.ok) {
+      writeJson(res, parsedInput.status, {
+        ok: false,
+        code: parsedInput.code,
+        error: parsedInput.code,
+        message: parsedInput.message,
+      });
+      return;
+    }
+
+    const target = await resolveSessionTarget(sessionId, DEFAULT_PLATFORM, deps, {
+      allowChatModeNetwork: false,
     });
-    return;
-  }
+    if (!target.supported) {
+      const status = target.reason === 'session_not_found' ? 404 : 422;
+      const code = target.reason ?? 'session_not_supported';
+      writeJson(res, status, {
+        ok: false,
+        code,
+        error: code,
+        message: status === 404 ? '会话不存在' : '当前会话不支持以真人身份发送飞书消息',
+      });
+      return;
+    }
 
-  const target = await resolveSessionTarget(sessionId, DEFAULT_PLATFORM, deps, {
-    allowChatModeNetwork: false,
-  });
-  if (!target.supported) {
-    const status = target.reason === 'session_not_found' ? 404 : 422;
-    const code = target.reason ?? 'session_not_supported';
-    writeJson(res, status, {
-      ok: false,
-      code,
-      error: code,
-      message: status === 404 ? '会话不存在' : '当前会话不支持以真人身份发送飞书消息',
+    const appId = target.appId!;
+    const chatId = target.chatId!;
+    const scope = target.scope;
+    const rootMessageId = target.rootMessageId;
+    const textLength = Array.from(parsedInput.value.text).length;
+    const fetchMessageDetail = deps.fetchMessageDetail ?? getMessageDetail;
+
+    const failDeadline = (pluginId?: string) => {
+      const durationMs = Math.max(0, now() - startedAt);
+      log.warn(
+        `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} appId=${appId} `
+        + `chatId=${chatId} scope=${scope} pluginId=${pluginId ?? '-'} mentionBot=${parsedInput.value.mentionBot === true} `
+        + `textLength=${textLength} code=plugin_im_user_bridge_timeout httpStatus=504 durationMs=${durationMs}`,
+      );
+      writeJson(res, 504, {
+        ok: false,
+        code: 'plugin_im_user_bridge_timeout',
+        error: 'plugin_im_user_bridge_timeout',
+        message: '发送超时，已中止本次请求',
+      });
+    };
+
+    if (deadlineController.signal.aborted || remainingBudgetMs() <= 0) {
+      failDeadline();
+      return;
+    }
+
+    if (parsedInput.value.replyToMessageId) {
+      const verifyBudgetMs = Math.min(REPLY_TARGET_VERIFY_TIMEOUT_MS, remainingBudgetMs());
+      const verified = await verifyReplyTargetInSession({
+        appId,
+        replyToMessageId: parsedInput.value.replyToMessageId,
+        chatId,
+        scope,
+        rootMessageId,
+        timeoutMs: verifyBudgetMs,
+        parentSignal: deadlineController.signal,
+        fetchMessageDetail,
+      });
+      if (!verified.ok) {
+        if (verified.kind === 'deadline') {
+          failDeadline();
+          return;
+        }
+        writeJson(res, 400, {
+          ok: false,
+          code: 'reply_target_not_in_session',
+          error: 'reply_target_not_in_session',
+          message: '指定的回复目标消息不属于当前会话或无法校验',
+        });
+        return;
+      }
+    }
+
+    if (deadlineController.signal.aborted || remainingBudgetMs() <= 0) {
+      failDeadline();
+      return;
+    }
+
+    // Best-effort rootMessageAnchor enrichment: skip when remaining budget is tight
+    // so decorative anchor resolution never starves the actual plugin send call.
+    let rootMessageAnchor: ImUserBridgeMessageAnchor | undefined;
+    const remainingBeforeAnchor = remainingBudgetMs();
+    if (scope === 'thread' && rootMessageId && remainingBeforeAnchor > MIN_SEND_RESERVE_FOR_ANCHOR_MS) {
+      const anchorBudgetMs = Math.min(
+        ROOT_ANCHOR_FETCH_TIMEOUT_MS,
+        remainingBeforeAnchor - MIN_SEND_RESERVE_FOR_ANCHOR_MS,
+      );
+      const { controller: anchorController, cleanup: cleanupAnchor } = createSubDeadlineController(
+        anchorBudgetMs,
+        deadlineController.signal,
+      );
+      try {
+        const fetchAnchor = deps.fetchRootMessageAnchor
+          ?? ((a, id, opts) => defaultFetchRootMessageAnchor(a, id, now, {
+            timeoutMs: opts?.timeoutMs ?? anchorBudgetMs,
+            signal: opts?.signal,
+            fetchMessageDetail,
+          }));
+        rootMessageAnchor = await raceWithSignal(
+          fetchAnchor(appId, rootMessageId, {
+            timeoutMs: anchorBudgetMs,
+            signal: anchorController.signal,
+          }),
+          anchorController.signal,
+        ).catch(() => undefined);
+      } finally {
+        cleanupAnchor();
+      }
+    }
+
+    const sendBudgetMs = remainingBudgetMs();
+    if (deadlineController.signal.aborted || sendBudgetMs <= 0) {
+      failDeadline();
+      return;
+    }
+
+    const mentionBot: ImUserBridgeMentionBot = {
+      enabled: parsedInput.value.mentionBot === true,
+      ...(target.botName ? { botName: target.botName } : {}),
+      ...(target.botOpenId ? { botOpenId: target.botOpenId } : {}),
+      appId,
+    };
+
+    const sendPayload: ImUserBridgeSendRequest = {
+      platform: DEFAULT_PLATFORM,
+      sessionId,
+      chatId,
+      scope,
+      ...(scope === 'thread' && rootMessageId ? { rootMessageId } : {}),
+      ...(rootMessageAnchor ? { rootMessageAnchor } : {}),
+      ...(parsedInput.value.replyToMessageId ? { replyToMessageId: parsedInput.value.replyToMessageId } : {}),
+      ...(parsedInput.value.replyToAnchor ? { replyToAnchor: parsedInput.value.replyToAnchor } : {}),
+      text: parsedInput.value.text,
+      mentionBot,
+      ...(parsedInput.value.clientRequestId ? { clientRequestId: parsedInput.value.clientRequestId } : {}),
+    };
+
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const enabledPluginIds = resolveEnabled(appId);
+    const gateway = getGateway(deps);
+    const outcome = await gateway.send(DEFAULT_PLATFORM, sendPayload, {
+      enabledPluginIds,
+      bridgePluginId: parsedInput.value.bridgePluginId,
+      signal: deadlineController.signal,
+      timeoutMs: sendBudgetMs,
     });
-    return;
-  }
 
-  const appId = target.appId!;
-  const chatId = target.chatId!;
-  const scope = target.scope;
-  const rootMessageId = target.rootMessageId;
+    if (deadlineController.signal.aborted) {
+      failDeadline(outcome.pluginId);
+      return;
+    }
 
-  let rootMessageAnchor: ImUserBridgeMessageAnchor | undefined;
-  if (scope === 'thread' && rootMessageId) {
-    const fetchAnchor = deps.fetchRootMessageAnchor
-      ?? ((a, id) => defaultFetchRootMessageAnchor(a, id, now));
-    rootMessageAnchor = await fetchAnchor(appId, rootMessageId).catch(() => undefined);
-  }
+    const durationMs = Math.max(0, now() - startedAt);
+    // Audit log intentionally omits message text and every credential/token.
+    if (outcome.ok) {
+      log.info(
+        `[im-user-bridge] action=send-as-user status=ok sessionId=${sessionId} appId=${appId} `
+        + `chatId=${chatId} scope=${scope} pluginId=${outcome.pluginId} mentionBot=${mentionBot.enabled} `
+        + `textLength=${textLength} messageId=${outcome.result.messageId} durationMs=${durationMs}`,
+      );
+      writeJson(res, 200, {
+        ok: true,
+        pluginId: outcome.pluginId,
+        platform: outcome.result.platform,
+        messageId: outcome.result.messageId,
+        ...(outcome.result.openMessageId ? { openMessageId: outcome.result.openMessageId } : {}),
+        ...(outcome.result.senderName ? { senderName: outcome.result.senderName } : {}),
+        ...(outcome.result.sentAt !== undefined ? { sentAt: outcome.result.sentAt } : {}),
+      });
+      return;
+    }
 
-  const mentionBot: ImUserBridgeMentionBot = {
-    enabled: parsedInput.value.mentionBot === true,
-    ...(target.botName ? { botName: target.botName } : {}),
-    ...(target.botOpenId ? { botOpenId: target.botOpenId } : {}),
-    appId,
-  };
-
-  const sendPayload: ImUserBridgeSendRequest = {
-    platform: DEFAULT_PLATFORM,
-    sessionId,
-    chatId,
-    scope,
-    ...(scope === 'thread' && rootMessageId ? { rootMessageId } : {}),
-    ...(rootMessageAnchor ? { rootMessageAnchor } : {}),
-    ...(parsedInput.value.replyToMessageId ? { replyToMessageId: parsedInput.value.replyToMessageId } : {}),
-    ...(parsedInput.value.replyToAnchor ? { replyToAnchor: parsedInput.value.replyToAnchor } : {}),
-    text: parsedInput.value.text,
-    mentionBot,
-    ...(parsedInput.value.clientRequestId ? { clientRequestId: parsedInput.value.clientRequestId } : {}),
-  };
-
-  const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
-  const enabledPluginIds = resolveEnabled(appId);
-  const gateway = getGateway(deps);
-  const outcome = await gateway.send(DEFAULT_PLATFORM, sendPayload, {
-    enabledPluginIds,
-    bridgePluginId: parsedInput.value.bridgePluginId,
-  });
-
-  const durationMs = Math.max(0, now() - startedAt);
-  const textLength = Array.from(parsedInput.value.text).length;
-  // Audit log intentionally omits message text and every credential/token.
-  if (outcome.ok) {
-    log.info(
-      `[im-user-bridge] action=send-as-user status=ok sessionId=${sessionId} appId=${appId} `
-      + `chatId=${chatId} scope=${scope} pluginId=${outcome.pluginId} mentionBot=${mentionBot.enabled} `
-      + `textLength=${textLength} messageId=${outcome.result.messageId} durationMs=${durationMs}`,
+    log.warn(
+      `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} appId=${appId} `
+      + `chatId=${chatId} scope=${scope} pluginId=${outcome.pluginId ?? '-'} mentionBot=${mentionBot.enabled} `
+      + `textLength=${textLength} code=${outcome.code} httpStatus=${outcome.status} durationMs=${durationMs}`,
     );
-    writeJson(res, 200, {
-      ok: true,
-      pluginId: outcome.pluginId,
-      platform: outcome.result.platform,
-      messageId: outcome.result.messageId,
-      ...(outcome.result.openMessageId ? { openMessageId: outcome.result.openMessageId } : {}),
-      ...(outcome.result.senderName ? { senderName: outcome.result.senderName } : {}),
-      ...(outcome.result.sentAt !== undefined ? { sentAt: outcome.result.sentAt } : {}),
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
     });
-    return;
+  } finally {
+    clearTimeout(deadlineTimer);
+    res.off('close', onClientDisconnect);
   }
-
-  log.warn(
-    `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} appId=${appId} `
-    + `chatId=${chatId} scope=${scope} pluginId=${outcome.pluginId ?? '-'} mentionBot=${mentionBot.enabled} `
-    + `textLength=${textLength} code=${outcome.code} httpStatus=${outcome.status} durationMs=${durationMs}`,
-  );
-  writeJson(res, outcome.status, {
-    ok: false,
-    code: outcome.code,
-    error: outcome.code,
-    message: outcome.message,
-    ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
-  });
 }
 
 export interface DashboardImUserBridgeHttpDeps {

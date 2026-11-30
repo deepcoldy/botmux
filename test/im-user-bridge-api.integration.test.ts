@@ -281,6 +281,18 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
         mentionMode: 'always',
       }),
       resolveChatMode: async () => 'topic',
+      fetchMessageDetail: async (_appId, messageId) => {
+        if (messageId === 'om_reply_target') {
+          return {
+            items: [{
+              message_id: 'om_reply_target',
+              chat_id: 'oc_authoritative_chat',
+              root_id: 'om_authoritative_root',
+            }],
+          };
+        }
+        return { items: [] };
+      },
       fetchRootMessageAnchor: fetchAnchor,
       log: {
         info: msg => auditLogs.push(msg),
@@ -658,5 +670,253 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
       expect(outcome.message).not.toContain(leakedToken);
       expect(outcome.message).not.toContain('OtherSecretToken999');
     }
+  });
+
+  it('enforces fail-closed session binding on replyToMessageId (rejects cross-chat, cross-thread, missing/timeout; allows same-session)', async () => {
+    const bridgeToken = 'reply_bind_bridge_token_0123456789abcdefghij';
+    const sentPayloads: any[] = [];
+    const bridgeServer = createServer(async (req, res) => {
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        sentPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: `om_ok_${sentPayloads.length}` }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true }));
+    });
+    servers.push(bridgeServer);
+    const bridgePort = await listen(bridgeServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: bridgePort,
+        token: bridgeToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const threadSession = makeSession({
+      sessionId: 'sess-thread-bind',
+      chatId: 'oc_chat_1',
+      rootMessageId: 'om_root_1',
+      scope: 'thread',
+    });
+    const chatSession = makeSession({
+      sessionId: 'sess-chat-bind',
+      chatId: 'oc_chat_2',
+      rootMessageId: 'om_chat_seed',
+      scope: 'chat',
+    });
+
+    const messageTable: Record<string, any> = {
+      om_same_thread: { message_id: 'om_same_thread', chat_id: 'oc_chat_1', root_id: 'om_root_1' },
+      om_root_1: { message_id: 'om_root_1', chat_id: 'oc_chat_1', thread_id: 'omt_1' },
+      om_other_chat: { message_id: 'om_other_chat', chat_id: 'oc_foreign_chat', root_id: 'om_root_1' },
+      om_other_thread: { message_id: 'om_other_thread', chat_id: 'oc_chat_1', root_id: 'om_root_other' },
+      om_top_level_outside_thread: { message_id: 'om_top_level_outside_thread', chat_id: 'oc_chat_1' },
+      om_deleted: { message_id: 'om_deleted', chat_id: 'oc_chat_1', root_id: 'om_root_1', deleted: true },
+      om_same_chat_2: { message_id: 'om_same_chat_2', chat_id: 'oc_chat_2' },
+    };
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        const sid = decodeURIComponent(m[1]);
+        await handleSendAsUserRequest(req, res, sid, {
+          gateway,
+          findSessionRecord: id => (id === threadSession.sessionId ? threadSession : id === chatSession.sessionId ? chatSession : undefined),
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'BindBot', mentionMode: 'always' }),
+          fetchRootMessageAnchor: async () => undefined,
+          fetchMessageDetail: async (_appId, messageId) => {
+            if (messageId === 'om_lookup_error') throw new Error('lark_timeout');
+            const item = messageTable[messageId];
+            return { items: item ? [item] : [] };
+          },
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    // Rejected cases (fail closed with 400 reply_target_not_in_session, zero plugin sends).
+    for (const badId of [
+      'om_other_chat',
+      'om_other_thread',
+      'om_top_level_outside_thread',
+      'om_deleted',
+      'om_nonexistent',
+      'om_lookup_error',
+      'not_om_prefix',
+    ]) {
+      const rejected = await httpJson(ipcPort, {
+        method: 'POST',
+        path: '/api/sessions/sess-thread-bind/send-as-user',
+        body: { text: 'bad reply', replyToMessageId: badId, bridgePluginId: 'bridge-a' },
+      });
+      expect(rejected.status, `expected 400 for replyToMessageId=${badId}`).toBe(400);
+      expect(rejected.json.code).toBe('reply_target_not_in_session');
+    }
+    expect(sentPayloads).toHaveLength(0);
+
+    // Allowed: reply inside same thread.
+    const okThreadReply = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-thread-bind/send-as-user',
+      body: { text: 'same thread', replyToMessageId: 'om_same_thread', bridgePluginId: 'bridge-a' },
+    });
+    expect(okThreadReply.status).toBe(200);
+
+    // Allowed: replying directly to the thread's own root message.
+    const okThreadRoot = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-thread-bind/send-as-user',
+      body: { text: 'reply to root', replyToMessageId: 'om_root_1', bridgePluginId: 'bridge-a' },
+    });
+    expect(okThreadRoot.status).toBe(200);
+
+    // Allowed: chat-scope session replying to a message in the same chat; cross-chat rejected.
+    const okChatReply = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-chat-bind/send-as-user',
+      body: { text: 'same chat', replyToMessageId: 'om_same_chat_2', bridgePluginId: 'bridge-a' },
+    });
+    expect(okChatReply.status).toBe(200);
+
+    const badChatReply = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-chat-bind/send-as-user',
+      body: { text: 'other chat', replyToMessageId: 'om_same_thread', bridgePluginId: 'bridge-a' },
+    });
+    expect(badChatReply.status).toBe(400);
+    expect(badChatReply.json.code).toBe('reply_target_not_in_session');
+    expect(sentPayloads).toHaveLength(3);
+  });
+
+  it('enforces end-to-end send deadline: skips anchor when tight, stops before send on expiry, and refuses late send responses', async () => {
+    const bridgeToken = 'deadline_bridge_token_0123456789abcdefghijk';
+    let pluginSendHits = 0;
+    let pluginDelayMs = 0;
+
+    const bridgeServer = createServer(async (req, res) => {
+      if (req.method === 'POST') {
+        pluginSendHits += 1;
+        if (pluginDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, pluginDelayMs));
+        }
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: `om_deadline_${pluginSendHits}` }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true }));
+    });
+    servers.push(bridgeServer);
+    const bridgePort = await listen(bridgeServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: bridgePort,
+        token: bridgeToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const session = makeSession({
+      sessionId: 'sess-deadline',
+      chatId: 'oc_deadline',
+      rootMessageId: 'om_deadline_root',
+      scope: 'thread',
+    });
+
+    const fetchAnchorMock = vi.fn(async () => ({
+      createTimeMs: 1795980000000,
+      senderName: 'Starter',
+      textSnippet: 'Hello',
+    }));
+    let detailDelayMs = 0;
+    let currentDeadlineMs = 1200;
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: id => (id === session.sessionId ? session : undefined),
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'DeadlineBot', mentionMode: 'always' }),
+          fetchRootMessageAnchor: fetchAnchorMock,
+          fetchMessageDetail: async () => {
+            if (detailDelayMs > 0) {
+              await new Promise(resolve => setTimeout(resolve, detailDelayMs));
+            }
+            return { items: [{ message_id: 'om_reply_slow', chat_id: 'oc_deadline', root_id: 'om_deadline_root' }] };
+          },
+          sendDeadlineMs: currentDeadlineMs,
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    // 1. Tight budget (<= 3000ms): skips decorative anchor enrichment and reserves budget for plugin send.
+    currentDeadlineMs = 1200;
+    detailDelayMs = 0;
+    pluginDelayMs = 0;
+    const tightRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-deadline/send-as-user',
+      body: { text: 'tight budget ok', bridgePluginId: 'bridge-a' },
+    });
+    expect(tightRes.status).toBe(200);
+    expect(fetchAnchorMock).not.toHaveBeenCalled();
+    expect(pluginSendHits).toBe(1);
+
+    // 2. Total deadline expires during pre-send check: returns 504 and NEVER invokes plugin send.
+    currentDeadlineMs = 80;
+    detailDelayMs = 220;
+    pluginDelayMs = 0;
+    const preExpiredRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-deadline/send-as-user',
+      body: { text: 'expired before send', replyToMessageId: 'om_reply_slow', bridgePluginId: 'bridge-a' },
+    });
+    expect(preExpiredRes.status).toBe(504);
+    expect(preExpiredRes.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(pluginSendHits).toBe(1);
+
+    // 3. Total deadline expires while plugin POST /send is in-flight: aborts & returns 504, never accepts late 200.
+    currentDeadlineMs = 80;
+    detailDelayMs = 0;
+    pluginDelayMs = 300;
+    const inflightExpiredRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-deadline/send-as-user',
+      body: { text: 'expired during send', bridgePluginId: 'bridge-a' },
+    });
+    expect(inflightExpiredRes.status).toBe(504);
+    expect(inflightExpiredRes.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(inflightExpiredRes.json.ok).toBe(false);
+    expect(pluginSendHits).toBe(2);
   });
 });
