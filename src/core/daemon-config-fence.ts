@@ -27,33 +27,57 @@ export function reloadExactDaemonBotConfig(
 }
 
 /**
- * Decide whether the CAS reload watcher may treat `inspectedAtBoot` as already
- * applied in memory. When the initial bounded prime for `global` (or `bots`)
- * did not reach `'ready'` (e.g. transient shared-volume read failure or startup
- * timeout), return `undefined` so the watcher's first tick runs `apply` to
- * populate the in-memory snapshot instead of staying uninitialized.
+ * Validate the first CAS observation and decide what the watcher may regard as
+ * already applied. Boot inspection is never proof of the in-memory document:
+ * another replica may commit after bots/global/group-context were loaded. An
+ * in_sync generation therefore always starts with `initialApplied=undefined`,
+ * forcing one idempotent apply. A prepared/drifting file must not be served
+ * while the daemon continues startup with an uncommitted snapshot.
  */
-export function resolveInitialAppliedConfigInspection(
+export function initialAppliedForDurableConfigStartup(
   scope: DurableConfigScope,
   inspectedAtBoot: DurableConfigInspection,
-  readiness: {
-    botsSnapshotState?: ConfigSnapshotFreshness['state'];
-    globalFreshness?: ConfigSnapshotFreshness;
-    groupContextSnapshotState?: ConfigSnapshotFreshness['state'];
-  },
 ): DurableConfigInspection | undefined {
-  if (scope === 'global' && readiness.globalFreshness?.state !== 'ready') {
-    return undefined;
+  if (inspectedAtBoot.status !== 'in_sync' && inspectedAtBoot.status !== 'uninitialized') {
+    throw new Error(
+      `durable config ${scope} startup is blocked by ${inspectedAtBoot.status}; `
+      + 'finish or recover the authoritative CAS mutation before starting this replica',
+    );
   }
-  if (scope === 'bots' && readiness.botsSnapshotState !== undefined && readiness.botsSnapshotState !== 'ready') {
-    return undefined;
+  return undefined;
+}
+
+/** Bound one startup read without allowing its late result to publish state. */
+export async function readWithConfigStartupBudget<T>(
+  read: () => Promise<T>,
+  budgetMs: number = DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
+  onTimeout?: (budgetMs: number) => void,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(() => {
+          onTimeout?.(budgetMs);
+          resolve(undefined);
+        }, budgetMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (scope === 'group-context'
-      && readiness.groupContextSnapshotState !== undefined
-      && readiness.groupContextSnapshotState !== 'ready') {
-    return undefined;
-  }
-  return inspectedAtBoot;
+}
+
+/** A reload cannot mark an inspection applied when its read times out. */
+export async function readRequiredConfigWithBudget<T>(
+  read: () => Promise<T>,
+  budgetMs: number = DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
+): Promise<T> {
+  const value = await readWithConfigStartupBudget(read, budgetMs);
+  if (value === undefined) throw new Error('durable config reload timed out');
+  return value;
 }
 
 export interface DaemonGlobalConfigSnapshotController {

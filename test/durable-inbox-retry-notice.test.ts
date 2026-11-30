@@ -1,20 +1,24 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  durableInboxCanonicalInputCommitEvidence,
   durableInboxExhaustedNotice,
+  durableInboxLocalInputCommitEvidence,
   durableInboxRetryNotice,
   enqueueDurableInboxExhaustedNotice,
   enqueueDurableInboxRetryNotice,
   MESSAGE_DELIVERY_UNCONFIRMED_NOTICE_ZH,
   MESSAGE_DROPPED_NOTICE_ZH,
-  MESSAGE_LOGICAL_SESSION_BUSY_NOTICE_ZH,
+  MESSAGE_EXECUTION_STATE_UNKNOWN_NOTICE_ZH,
   MESSAGE_QUOTA_INFRASTRUCTURE_RETRY,
   MESSAGE_QUOTA_RETRY_NOTICE_ZH,
 } from '../src/services/durable-inbox-retry-notice.js';
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import { admitDurableLarkSession } from '../src/services/durable-session-primary.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -84,7 +88,7 @@ describe('durable Inbox retry notice', () => {
     await store.close();
   });
 
-  it('enqueues one exhausted notice and distinguishes executed, busy, and dropped states', async () => {
+  it('enqueues one exhausted notice and distinguishes executed and dropped states', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-dropped-notice-'));
     tempDirs.push(directory);
     const store = new SqliteDurableCoordinationStore(join(directory, 'coordination.db'), {
@@ -98,16 +102,46 @@ describe('durable Inbox retry notice', () => {
     }
     const dropped = durableInboxExhaustedNotice(message)!;
     const delivered = durableInboxExhaustedNotice(message, { inputReachedWorker: true })!;
-    const busy = durableInboxExhaustedNotice(message, { logicalSessionBusy: true })!;
     expect(dropped.providerUuid).toMatch(/^drop_[0-9a-f]{40}$/);
     expect(dropped.content).toBe(MESSAGE_DROPPED_NOTICE_ZH);
     expect(delivered.content).toBe(MESSAGE_DELIVERY_UNCONFIRMED_NOTICE_ZH);
-    expect(busy.content).toBe(MESSAGE_LOGICAL_SESSION_BUSY_NOTICE_ZH);
+    expect(durableInboxExhaustedNotice(message, { inputEvidenceUnknown: true })!.content)
+      .toBe(MESSAGE_EXECUTION_STATE_UNKNOWN_NOTICE_ZH);
     expect(delivered.providerUuid).toBe(dropped.providerUuid);
-    expect(busy.providerUuid).toBe(dropped.providerUuid);
-    expect(durableInboxExhaustedNotice(message, { logicalSessionBusy: true, inputReachedWorker: true })!.content)
-      .toBe(MESSAGE_DELIVERY_UNCONFIRMED_NOTICE_ZH);
     expect(durableInboxExhaustedNotice(claim('lark.im.message.updated_v1'))).toBeUndefined();
+    await store.close();
+  });
+
+  it('recovers worker-acceptance evidence from local commits and canonical admission', async () => {
+    const message = claim();
+    expect(durableInboxLocalInputCommitEvidence(message, [{
+      larkAppId: 'cli_demo',
+      durablePrimaryInputCommits: [{ turnId: 'om_demo', committedAt: 'now', workerGeneration: 1, version: 1 }],
+    }])).toBe(true);
+    expect(durableInboxLocalInputCommitEvidence(message, [{
+      larkAppId: 'cli_demo',
+      durablePrimaryInputCommits: [{ turnId: 'om_other', committedAt: 'now', workerGeneration: 1, version: 1 }],
+    }])).toBe(false);
+
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-canonical-input-evidence-'));
+    tempDirs.push(directory);
+    const store = new SqliteDurableCoordinationStore(join(directory, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'canonical-evidence' });
+    await admitDurableLarkSession({
+      facade,
+      message,
+      session: {
+        sessionId: 'session-demo', chatId: 'oc_demo', chatType: 'group', rootMessageId: 'om_demo',
+        scope: 'thread', title: 'demo', status: 'active', createdAt: '2026-10-01T00:00:00.000Z',
+        larkAppId: 'cli_demo',
+      },
+    });
+    await expect(durableInboxCanonicalInputCommitEvidence(message, store)).resolves.toBe('present');
+    await expect(durableInboxCanonicalInputCommitEvidence({ ...message, messageId: 'om_missing' }, store))
+      .resolves.toBe('absent');
+    vi.spyOn(store, 'readSession').mockRejectedValueOnce(new Error('temporary canonical read failure'));
+    await expect(durableInboxCanonicalInputCommitEvidence(message, store)).resolves.toBe('unknown');
+    await facade.stop();
     await store.close();
   });
 });

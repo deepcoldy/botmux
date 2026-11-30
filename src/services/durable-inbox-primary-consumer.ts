@@ -12,6 +12,12 @@ import {
   parseDurableLarkAdmissionReceipt,
   type DurableLarkAdmissionReceipt,
 } from './durable-lark-admission.js';
+import {
+  readDurableInboxWorkerAccepted,
+  recordDurableInboxDispatchStarted,
+  recordDurableInboxWorkerAccepted,
+  type DurableInboxAdmissionEvidenceStore,
+} from './durable-inbox-admission-evidence.js';
 
 export type DurableInboxPrimaryDispatchResult =
   | { kind: 'committed'; receipt: DurableLarkAdmissionReceipt }
@@ -21,30 +27,23 @@ export type DurableInboxPrimaryDispatchResult =
    * live worker generation). Consecutive retries carrying the same token settle
    * as ignored after `maxStalledRetries` so a stuck state cannot block its
    * partition forever.
-   * `wakeKey`: the event waits for a condition this process can observe (e.g.
-   * one Session finishing its turn). It is redelivered as soon as
-   * {@link DurableInboxPrimaryConsumer.wakeRetry} names that key, and no later
-   * than the ordinary retry delay.
-   * `retryAfterMs`: an earlier, bounded redelivery hint for retries that some
-   * other live replica is expected to resolve by claiming the event itself (for
-   * example the Session owner). Never later than the ordinary delay. This
-   * consumer then yields claiming briefly so the peer replica can win the row.
    */
   | {
       kind: 'retry';
       reason: string;
       progressToken?: string;
-      wakeKey?: string;
-      retryAfterMs?: number;
-      /** The input never got through (e.g. provider submit receipt timed out):
-       *  spend the failure budget like an error instead of waiting up to the
-       *  age ceiling behind a Session that cannot start. */
-      countsAsFailure?: true;
     };
+
+export interface DurableInboxPrimaryAdmissionEvidence {
+  /** Set only when a worker accepted the input; durable queueing alone does not count. */
+  inputReachedWorker: boolean;
+}
 
 export interface DurableInboxPrimaryDispatchContext {
   claim: InboxClaim;
   signal: AbortSignal;
+  /** Mutable only during this dispatch; included if the row later exhausts. */
+  admissionEvidence?: DurableInboxPrimaryAdmissionEvidence;
 }
 
 export interface DurableInboxPrimaryCommit {
@@ -60,6 +59,9 @@ export interface DurableInboxPrimaryRetry {
 export interface DurableInboxPrimaryExhausted {
   message: DurableLarkMessageClaim;
   attempts: number;
+  inputReachedWorker: boolean;
+  /** Durable evidence could not be read or written; never equate this with not executed. */
+  inputEvidenceUnknown: boolean;
 }
 
 export interface DurableInboxPrimaryStopResult {
@@ -73,11 +75,8 @@ export interface DurableInboxPrimaryConsumer {
   /** Claim now instead of on the next poll tick (e.g. right after this process
    * enqueued an event). Same claim path, fencing, and FIFO as the tick. */
   wake(): void;
-  /** Redeliver retried events that are waiting on `wakeKey` now instead of at
-   * their retry delay. Unknown keys are a no-op. */
-  wakeRetry(wakeKey: string): void;
-  /** Start no new claims while in-flight and parked ones run their course, so
-   * live peers take the rows this process would have claimed (shutdown began). */
+  /** Start no new claims while in-flight ones run their course, so live peers
+   * take the rows this process would have claimed (shutdown began). */
   pauseClaims(): void;
   /** Undo {@link pauseClaims} when the shutdown was refused and the process stays online. */
   resumeClaims(): void;
@@ -142,25 +141,6 @@ interface Slot {
   running?: Promise<void>;
 }
 
-/** A retried claim that waits for its wake key. It stays claimed — and so keeps
- * its partition blocked exactly like a queued, not-yet-visible retry — until it
- * is handed back to the queue by a wake, its retry deadline, or shutdown. */
-interface ParkedRetry {
-  claim: InboxClaim;
-  message: DurableLarkMessageClaim;
-  result: Extract<DurableInboxPrimaryDispatchResult, { kind: 'retry' }>;
-  wakeKey: string;
-  /** When the ordinary retry would have become visible. */
-  deadline: number;
-  /** Resolves once the claim lease was cut to the retry window. */
-  leased: Promise<'applied' | 'stale' | 'unknown'>;
-  timer?: NodeJS.Timeout;
-  released?: Promise<void>;
-}
-
-/** Slack between a parked retry's deadline and its shortened claim lease, so a
- * slightly late hand-back still owns the claim. */
-const PARKED_RETRY_LEASE_SLACK_MS = 2_000;
 /** A failing row this old is completed even when no process saw `maxAttempts`
  * failures in a row (e.g. restarts in between). Measured in time, not claims:
  * every explicit retry is also a claim, and a follow-up may legitimately wait
@@ -168,11 +148,6 @@ const PARKED_RETRY_LEASE_SLACK_MS = 2_000;
 const FAILING_ROW_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 /** Bound for the per-event failure streaks this process remembers. */
 const FAILURE_STREAK_LIMIT = 4_096;
-/** Floor for a dispatch-provided early retry hint, so a hint cannot spin the queue. */
-const MIN_RETRY_HINT_MS = 100;
-/** Margin past the peer's next poll before this consumer claims again, so the
- * peer replica has a clear window to claim a handed-back row. */
-const PEER_CLAIM_YIELD_SLACK_MS = 200;
 
 function boundedInteger(value: number, name: string, minimum: number, maximum: number): number {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
@@ -246,20 +221,25 @@ export function startDurableInboxPrimaryConsumer(
   const now = options.now ?? Date.now;
   const slots: Slot[] = Array.from({ length: concurrency }, (_, index) => ({ index }));
   const controllers = new Set<AbortController>();
-  const parked = new Map<string, ParkedRetry>();
-  // A crash while parked must not hide the row much longer than the retry it
-  // replaces: cut the claim lease to the retry window (plus slack). A retry
-  // delay that does not fit in one lease keeps the plain queued retry.
-  const parkedLeaseMs = retryDelayMs + PARKED_RETRY_LEASE_SLACK_MS;
-  const canParkRetries = parkedLeaseMs <= leaseDurationMs;
   let stopped = false;
   let claimsPaused = false;
-  let claimsYieldUntil = 0;
   // Consecutive dispatch failures per event on this process. `claim.attempts`
   // also counts every explicit retry (busy Session, peer owner, pending
   // receipt), so only consecutive failures spend the retry budget; any explicit
   // non-failure result resets it.
   const failureStreaks = new Map<string, number>();
+  const acceptedEvents = new Set<string>();
+  const dispatchIntents = new Set<string>();
+  const unknownEvidenceEvents = new Set<string>();
+  const evidenceWrites = new Map<string, Promise<void>>();
+  const evidenceStore = options.store as DurableInboxStore & Partial<DurableInboxAdmissionEvidenceStore>;
+  const hasEvidenceStore = typeof evidenceStore.acquireSessionLease === 'function'
+    && typeof evidenceStore.releaseSessionLease === 'function'
+    && typeof evidenceStore.readAuxiliaryState === 'function'
+    && typeof evidenceStore.writeAuxiliaryState === 'function';
+  const sharedEvidenceStore = hasEvidenceStore
+    ? evidenceStore as DurableInboxAdmissionEvidenceStore
+    : undefined;
   let timer: NodeJS.Timeout | undefined;
   let stopPromise: Promise<DurableInboxPrimaryStopResult> | undefined;
   // Resolved by the next successful claim, so an idle tick's single probe can
@@ -284,6 +264,62 @@ export function startDurableInboxPrimaryConsumer(
     try { options.onError?.(error); } catch { /* observers cannot alter claim state */ }
   };
 
+  const readWorkerAccepted = async (eventId: string): Promise<'present' | 'absent' | 'unknown'> => {
+    if (acceptedEvents.has(eventId)) return 'present';
+    if (!sharedEvidenceStore) return 'absent';
+    const evidence = await readDurableInboxWorkerAccepted(sharedEvidenceStore, eventId);
+    if (evidence === 'present') {
+      acceptedEvents.add(eventId);
+      unknownEvidenceEvents.delete(eventId);
+    } else if (evidence === 'unknown') {
+      unknownEvidenceEvents.add(eventId);
+    } else {
+      unknownEvidenceEvents.delete(eventId);
+    }
+    return evidence;
+  };
+
+  const ensureDispatchStarted = async (claim: InboxClaim): Promise<void> => {
+    const eventId = claim.event.eventId;
+    if (acceptedEvents.has(eventId) || dispatchIntents.has(eventId)) return;
+    if (sharedEvidenceStore) {
+      // This await is intentionally before dispatch: a failed intent write means
+      // no worker can be touched, which is the only safe "not executed" proof.
+      await recordDurableInboxDispatchStarted({
+        store: sharedEvidenceStore,
+        eventId,
+        ownerId: workerId,
+        now: now(),
+      });
+    }
+    dispatchIntents.add(eventId);
+  };
+
+  const noteWorkerAccepted = async (
+    claim: InboxClaim,
+    evidence: DurableInboxPrimaryAdmissionEvidence,
+  ): Promise<void> => {
+    if (!evidence.inputReachedWorker) return;
+    const eventId = claim.event.eventId;
+    acceptedEvents.add(eventId);
+    if (!sharedEvidenceStore) return;
+    let pending = evidenceWrites.get(eventId);
+    if (!pending) {
+      pending = recordDurableInboxWorkerAccepted({
+        store: sharedEvidenceStore,
+        eventId,
+        ownerId: workerId,
+        now: now(),
+      }).catch(error => {
+        unknownEvidenceEvents.add(eventId);
+        evidenceWrites.delete(eventId);
+        reportError(error);
+      });
+      evidenceWrites.set(eventId, pending);
+    }
+    await pending;
+  };
+
   /** Count one failure for this row; true once it should be settled for good. */
   const recordFailure = (claim: InboxClaim): boolean => {
     const eventId = claim.event.eventId;
@@ -304,6 +340,8 @@ export function startDurableInboxPrimaryConsumer(
   const exhaustClaim = async (
     claim: InboxClaim,
     message: DurableLarkMessageClaim | undefined,
+    admissionEvidence: DurableInboxPrimaryAdmissionEvidence,
+    stalledReason?: string,
   ): Promise<void> => {
     stalls.delete(claim.event.eventId);
     const completed = await options.store.completeInboxClaim(claim);
@@ -312,11 +350,18 @@ export function startDurableInboxPrimaryConsumer(
       return;
     }
     reportError(new Error(
-      `durable inbox primary retry limit reached for ${claim.event.eventId} after ${claim.attempts} attempts`,
+      stalledReason
+        ?? `durable inbox primary retry limit reached for ${claim.event.eventId} after ${claim.attempts} attempts`,
     ));
     if (message) {
+      const evidence = await readWorkerAccepted(claim.event.eventId);
       try {
-        await options.onExhausted?.({ message, attempts: claim.attempts });
+        await options.onExhausted?.({
+          message,
+          attempts: claim.attempts,
+          inputReachedWorker: evidence === 'present',
+          inputEvidenceUnknown: evidence === 'unknown' || unknownEvidenceEvents.has(claim.event.eventId),
+        });
       } catch (observerError) {
         reportError(new Error(
           `durable inbox primary exhausted observer failed for ${claim.event.eventId}: `
@@ -328,7 +373,7 @@ export function startDurableInboxPrimaryConsumer(
           message,
           result: {
             kind: 'ignored',
-            reason: 'durable primary retry limit reached',
+            reason: stalledReason ?? 'durable primary retry limit reached',
           },
         });
       } catch (observerError) {
@@ -377,20 +422,19 @@ export function startDurableInboxPrimaryConsumer(
     renewalTimer.unref?.();
 
     let message: DurableLarkMessageClaim | undefined;
+    const priorEvidence = await readWorkerAccepted(claim.event.eventId);
+    const admissionEvidence: DurableInboxPrimaryAdmissionEvidence = {
+      inputReachedWorker: priorEvidence === 'present',
+    };
     try {
       message = parseDurableLarkMessageClaim(claim);
-      const result = await options.dispatch(message, { claim, signal: controller.signal });
+      await ensureDispatchStarted(claim);
+      const result = await options.dispatch(message, { claim, signal: controller.signal, admissionEvidence });
+      await noteWorkerAccepted(claim, admissionEvidence);
       clearInterval(renewalTimer);
       if (renewing) await renewing;
       if (ownershipLost || controller.signal.aborted) return;
-      if (result.kind === 'retry' && result.countsAsFailure) {
-        if (recordFailure(claim)) {
-          await exhaustClaim(claim, message);
-          return;
-        }
-      } else {
-        failureStreaks.delete(claim.event.eventId);
-      }
+      failureStreaks.delete(claim.event.eventId);
       if (result.kind !== 'committed' && result.kind !== 'ignored' && result.kind !== 'retry') {
         throw new Error('durable inbox primary dispatch returned an invalid receipt');
       }
@@ -410,25 +454,12 @@ export function startDurableInboxPrimaryConsumer(
           const count = previous?.token === token ? previous.count + 1 : 1;
           stalls.delete(eventId);
           if (count >= maxStalledRetries) {
-            const completed = await options.store.completeInboxClaim(claim);
-            if (completed.kind === 'stale') {
-              loseOwnership(new Error(`durable inbox primary stalled retry lost claim ${eventId}`));
-              return;
-            }
-            reportError(new Error(
-              `durable inbox primary gave up on ${eventId} after ${count} retries without progress: ${reason}`,
-            ));
-            try {
-              options.onCommitted?.({
-                message,
-                result: { kind: 'ignored', reason: `durable primary retry made no progress: ${reason}` },
-              });
-            } catch (error) {
-              reportError(new Error(
-                `durable inbox primary commit observer failed for ${eventId}: `
-                + `${error instanceof Error ? error.message : String(error)}`,
-              ));
-            }
+            await exhaustClaim(
+              claim,
+              message,
+              admissionEvidence,
+              `durable primary retry made no progress: ${reason}`,
+            );
             return;
           }
           stalls.set(eventId, { token, count });
@@ -437,36 +468,13 @@ export function startDurableInboxPrimaryConsumer(
             if (oldest !== undefined) stalls.delete(oldest);
           }
         }
-        if (result.wakeKey !== undefined) {
-          const wakeKey = result.wakeKey.trim();
-          if (!wakeKey || wakeKey.length > 512) {
-            throw new Error('durable inbox primary retry wakeKey must be bounded');
-          }
-          if (!stopped && canParkRetries) {
-            parkRetry(claim, message, { ...result, wakeKey }, wakeKey);
-            return;
-          }
-        }
-        if (result.retryAfterMs !== undefined
-            && (!Number.isFinite(result.retryAfterMs) || result.retryAfterMs <= 0)) {
-          throw new Error('durable inbox primary retryAfterMs must be a positive finite number');
-        }
-        const retryAfterMs = result.retryAfterMs === undefined
-          ? retryDelayMs
-          : Math.min(retryDelayMs, Math.max(MIN_RETRY_HINT_MS, Math.trunc(result.retryAfterMs)));
         const retried = await options.store.retryInboxClaim({
           claim,
-          visibleAt: now() + retryAfterMs,
+          visibleAt: now() + retryDelayMs,
         });
         if (retried.kind === 'stale') {
           loseOwnership(new Error(`durable inbox primary retry lost claim ${claim.event.eventId}`));
           return;
-        }
-        if (result.retryAfterMs !== undefined) {
-          claimsYieldUntil = Math.max(
-            claimsYieldUntil,
-            now() + retryAfterMs + intervalMs + PEER_CLAIM_YIELD_SLACK_MS,
-          );
         }
         try {
           await options.onRetried?.({ message, result });
@@ -513,9 +521,10 @@ export function startDurableInboxPrimaryConsumer(
       clearInterval(renewalTimer);
       if (renewing) await renewing;
       if (ownershipLost || controller.signal.aborted) return;
+      await noteWorkerAccepted(claim, admissionEvidence);
       reportError(error);
       if (recordFailure(claim)) {
-        await exhaustClaim(claim, message);
+        await exhaustClaim(claim, message, admissionEvidence);
         return;
       }
       const retried = await options.store.retryInboxClaim({
@@ -531,74 +540,10 @@ export function startDurableInboxPrimaryConsumer(
     }
   };
 
-  /** Hand a parked claim back to the queue, visible at `visibleAt`. */
-  const releaseParked = (entry: ParkedRetry, visibleAt: number): Promise<void> => {
-    if (entry.released) return entry.released;
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = undefined;
-    entry.released = (async () => {
-      try {
-        const leased = await entry.leased;
-        if (leased === 'stale') return;
-        const retried = await options.store.retryInboxClaim({ claim: entry.claim, visibleAt });
-        if (retried.kind === 'stale') {
-          reportError(new Error(`durable inbox primary retry lost claim ${entry.claim.event.eventId}`));
-          return;
-        }
-        try {
-          await options.onRetried?.({ message: entry.message, result: entry.result });
-        } catch (error) {
-          reportError(new Error(
-            `durable inbox primary retry observer failed for ${entry.claim.event.eventId}: `
-            + `${error instanceof Error ? error.message : String(error)}`,
-          ));
-        }
-      } catch (error) {
-        reportError(error);
-      } finally {
-        if (parked.get(entry.claim.event.eventId) === entry) parked.delete(entry.claim.event.eventId);
-      }
-    })();
-    return entry.released;
-  };
-
-  const parkRetry = (
-    claim: InboxClaim,
-    message: DurableLarkMessageClaim,
-    result: Extract<DurableInboxPrimaryDispatchResult, { kind: 'retry' }>,
-    wakeKey: string,
-  ): void => {
-    const deadline = now() + retryDelayMs;
-    const entry: ParkedRetry = {
-      claim,
-      message,
-      result,
-      wakeKey,
-      deadline,
-      leased: options.store.renewInboxClaim({ claim, leaseDurationMs: parkedLeaseMs }).then(
-        renewed => {
-          if (renewed.kind !== 'stale') return 'applied' as const;
-          reportError(new Error(`durable inbox primary retry lost claim ${claim.event.eventId}`));
-          return 'stale' as const;
-        },
-        error => {
-          // The claim keeps its previous lease; the hand-back is still owned.
-          reportError(error);
-          return 'unknown' as const;
-        },
-      ),
-    };
-    parked.set(claim.event.eventId, entry);
-    entry.timer = setTimeout(() => {
-      void releaseParked(entry, now()).then(() => tick()).catch(reportError);
-    }, retryDelayMs);
-    entry.timer.unref?.();
-  };
-
   const drainSlot = async (slot: Slot): Promise<void> => {
     const slotWorkerId = `${workerId}:${slot.index}`;
     for (let index = 0; index < batchSize && !stopped; index++) {
-      if (claimsPaused || now() < claimsYieldUntil) return;
+      if (claimsPaused) return;
       let claim: InboxClaim | undefined;
       try {
         claim = await options.store.claimNextInbox({
@@ -668,25 +613,10 @@ export function startDurableInboxPrimaryConsumer(
     void tick().catch(reportError);
   };
 
-  const wakeRetry = (wakeKey: string): void => {
-    if (stopped) return;
-    for (const entry of [...parked.values()]) {
-      if (entry.wakeKey !== wakeKey || entry.released) continue;
-      void releaseParked(entry, now()).then(() => tick()).catch(reportError);
-    }
-  };
-
   const terminate = (): void => {
     stopped = true;
     if (timer) clearInterval(timer);
     timer = undefined;
-    // Parked claims keep their shortened lease and become claimable when it
-    // expires, like a retry whose visibility time passed.
-    for (const entry of parked.values()) {
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.timer = undefined;
-    }
-    parked.clear();
     for (const controller of controllers) {
       controller.abort(new Error('durable inbox primary consumer terminated'));
     }
@@ -696,7 +626,6 @@ export function startDurableInboxPrimaryConsumer(
     workerId,
     ready,
     wake,
-    wakeRetry,
     pauseClaims: () => { claimsPaused = true; },
     resumeClaims: () => {
       if (!claimsPaused) return;
@@ -710,13 +639,8 @@ export function startDurableInboxPrimaryConsumer(
       if (timer) clearInterval(timer);
       timer = undefined;
       const budget = boundedInteger(timeoutMs, 'timeoutMs', 0, 300_000);
-      // Parked retries go back to the queue visible at their original deadline.
-      const handedBack = [...parked.values()].map(entry => releaseParked(entry, entry.deadline));
       stopPromise = (async () => {
-        const running = [
-          ...slots.flatMap(slot => slot.running ? [slot.running] : []),
-          ...handedBack,
-        ];
+        const running = slots.flatMap(slot => slot.running ? [slot.running] : []);
         if (running.length === 0) return { kind: 'stopped', inFlight: 0 };
         if (budget === 0) {
           for (const controller of controllers) {

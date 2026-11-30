@@ -3,7 +3,6 @@ import {
   isValidConfigActor,
   type ConfigActor,
   type DurableConfigCoordinator,
-  type DurableConfigHistory,
   type DurableConfigInspection,
   type DurableConfigScope,
 } from './durable-config-coordinator.js';
@@ -61,12 +60,6 @@ export function inspectDurableConfig(input: {
   path: string;
 }): Promise<DurableConfigInspection> {
   return requireCoordinator().inspect(input);
-}
-
-export function inspectDurableConfigHistory(input: {
-  scope: DurableConfigScope;
-}): Promise<DurableConfigHistory> {
-  return requireCoordinator().history(input);
 }
 
 export function reconcileDurableConfig(input: {

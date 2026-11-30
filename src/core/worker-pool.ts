@@ -34114,6 +34114,8 @@ export interface DurableBridgeFinalOutputRequest {
   replyFileDigest?: string;
   daemonSession: DaemonSession;
   turnId: string;
+  /** Captured synchronously from managedTurnOrigin when this final arrived. */
+  frozenScheduledTurnId?: string;
   content: string;
   msgType: string;
   providerUuid: string;
@@ -34845,7 +34847,11 @@ function deliverFinalOutput(
   imageFallback: ReplyImageState & { replyFile?: PreparedReplyFile } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
+  frozenScheduledTurnId?: string,
 ): void {
+  const scheduledTurnAuthority = attempt === 0
+    ? (ds.managedTurnOrigin?.turnId === msg.turnId ? msg.turnId : undefined)
+    : frozenScheduledTurnId;
   if (!isStillOwned()) {
     onComplete?.(false);
     return;
@@ -34904,6 +34910,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
+        scheduledTurnAuthority,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -35704,6 +35711,7 @@ function deliverFinalOutput(
         ? await durableBridgeFinalOutputHandler({
             daemonSession: ds,
             turnId: msg.turnId,
+            ...(scheduledTurnAuthority ? { frozenScheduledTurnId: scheduledTurnAuthority } : {}),
             ...(sendReplyFile ? { replyFileDigest: imageFallback.replyFile!.digest } : {}),
             content: providerOutput.content,
             msgType: providerOutput.msgType,
@@ -35983,7 +35991,7 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority);
     }
   }, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
 }

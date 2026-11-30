@@ -305,7 +305,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 // ─── Imports (must be after mocks) ──────────────────────────────────────────
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
-import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
 import { writeGroupCollaborationMode } from '../src/services/group-collaboration-mode-store.js';
@@ -1236,6 +1236,18 @@ describe('startLarkEventDispatcher — connection wiring', () => {
     client.close();
     expect(capturedHandlers['im.message.receive_v1']).toBeTypeOf('function');
     expect(capturedHandlers['card.action.trigger']).toBeTypeOf('function');
+  });
+});
+
+describe('durable primary recovery scope', () => {
+  it.each([
+    [undefined, 'all'],
+    ['', 'all'],
+    ['all', 'all'],
+    ['unexpected', 'all'],
+    ['recent', 'recent'],
+  ] as const)('maps env %s to %s so only explicit recent narrows durable recovery', (value, expected) => {
+    expect(primaryIngressRecoveryScope(value)).toBe(expected);
   });
 });
 

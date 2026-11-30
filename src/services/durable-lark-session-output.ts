@@ -52,6 +52,7 @@ export async function enqueueDurableLarkSessionOutput(input: {
     facade: input.facade,
     message: input.inbound,
     session: input.session,
+    requireProvenSuccessor: true,
   });
   if (admitted.kind !== 'committed') {
     return { kind: 'session_unavailable', reason: admitted.kind };

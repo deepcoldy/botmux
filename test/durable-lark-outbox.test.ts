@@ -458,7 +458,7 @@ it('reuses the first enqueued file key only for identical answer bytes on takeov
   expect(await durableReplyFileContent(store, prior.messageId, 'original', retry)).toBe(retry);
 });
 
-describe('ambiguous outbox reconciliation and terminal update fallback', () => {
+describe('ambiguous outbox reconciliation', () => {
   it('requeues ambiguous sends inside the UUID dedupe window and abandons expired ones', () => {
     const sendRow = row({ createdAt: 1_000 });
     expect(reconcileAmbiguousLarkOutbox(sendRow, 1_000 + 60_000)).toEqual({ kind: 'retry' });
@@ -473,33 +473,6 @@ describe('ambiguous outbox reconciliation and terminal update fallback', () => {
     expect(reconcileAmbiguousLarkOutbox(plainUpdate, 1_000 + 60_000)).toEqual({ kind: 'retry' });
     expect(reconcileAmbiguousLarkOutbox(plainUpdate, 1_000 + LARK_OUTBOX_IDEMPOTENCY_TTL_MS))
       .toMatchObject({ kind: 'abandon' });
-  });
-
-  it('falls back from a withdrawn/expired terminal update to a reply with its own provider UUID', async () => {
-    const updateRow = row({
-      target: { kind: 'update', messageId: 'om_old_card' },
-      terminalUpdateFallback: {
-        target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
-        providerUuid: 'fallback_uuid_1',
-      },
-    });
-    const transport = deps();
-    transport.updateMessage.mockRejectedValueOnce(new MessageUpdateExpiredError('om_old_card'));
-    transport.replyMessage.mockResolvedValueOnce('om_fallback_sent');
-    const result = await deliverDurableLarkOutbox(updateRow, context(updateRow), transport);
-    expect(result).toEqual({
-      kind: 'delivered',
-      receipt: {
-        provider: 'lark',
-        providerMessageId: 'om_fallback_sent',
-        providerUuid: 'fallback_uuid_1',
-        operation: 'reply',
-        targetId: 'om_root',
-        disposition: 'fallback',
-        reason: 'message_update_expired',
-        replacedTargetId: 'om_old_card',
-      },
-    });
   });
 
   it('classifies deterministic side-effect-free refusals and formats discarded receipts', () => {

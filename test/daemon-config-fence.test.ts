@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createDaemonGlobalConfigSnapshotController,
   reloadExactDaemonBotConfig,
-  resolveInitialAppliedConfigInspection,
+  initialAppliedForDurableConfigStartup,
+  readWithConfigStartupBudget,
+  readRequiredConfigWithBudget,
 } from '../src/core/daemon-config-fence.js';
 import type { DurableConfigInspection } from '../src/services/durable-config-coordinator.js';
 
@@ -66,10 +68,8 @@ describe('daemon global config snapshot controller', () => {
       currentPathSha256: 'b'.repeat(64),
       pathMatches: true,
     };
-    // Because prime did not reach 'ready', watcher must NOT skip initial apply.
-    expect(resolveInitialAppliedConfigInspection('global', bootInspection, {
-      globalFreshness: controller.readFreshness(),
-    })).toBeUndefined();
+    // Even a ready prime cannot prove that it loaded this exact generation.
+    expect(initialAppliedForDurableConfigStartup('global', bootInspection)).toBeUndefined();
 
     // Watcher applies a newer generation; late startup prime must NOT roll it back.
     clock = 2_000;
@@ -84,9 +84,7 @@ describe('daemon global config snapshot controller', () => {
     clock = 3_500;
     controller.onWatcherStatus({ state: 'in_sync' });
     expect(controller.readFreshness()).toEqual({ state: 'ready', lastGoodAt: 3_500 });
-    expect(resolveInitialAppliedConfigInspection('global', bootInspection, {
-      globalFreshness: controller.readFreshness(),
-    })).toBe(bootInspection);
+    expect(initialAppliedForDurableConfigStartup('global', bootInspection)).toBeUndefined();
   });
 
   it('transitions to failed when startup prime errors before any ready snapshot', async () => {
@@ -112,12 +110,7 @@ describe('daemon global config snapshot controller', () => {
       currentPathSha256: 'b'.repeat(64),
       pathMatches: true,
     };
-    expect(resolveInitialAppliedConfigInspection('group-context', bootInspection, {
-      groupContextSnapshotState: 'failed',
-    })).toBeUndefined();
-    expect(resolveInitialAppliedConfigInspection('group-context', bootInspection, {
-      groupContextSnapshotState: 'ready',
-    })).toBe(bootInspection);
+    expect(initialAppliedForDurableConfigStartup('group-context', bootInspection)).toBeUndefined();
 
     let resolveReload!: (value: { raw: Record<string, unknown>; config: { lang?: 'en' | 'zh' } }) => void;
     const controller = createDaemonGlobalConfigSnapshotController({
@@ -130,5 +123,51 @@ describe('daemon global config snapshot controller', () => {
     const returned = await reloading;
     expect(returned.lang).toBe('en');
     expect(controller.snapshotHooks.read().lang).toBe('en');
+  });
+});
+
+describe('durable config startup gate', () => {
+  const inspection = (status: DurableConfigInspection['status']): DurableConfigInspection => ({
+    scope: 'global',
+    status,
+    fileSha256: 'a'.repeat(64),
+    recordRevision: 2,
+    recordVersion: 3,
+    phase: status === 'prepared' ? 'prepared' : 'committed',
+    committedSha256: 'a'.repeat(64),
+    currentPathSha256: 'b'.repeat(64),
+    pathMatches: status !== 'path_mismatch',
+  });
+
+  it.each(['prepared', 'content_drift', 'path_mismatch', 'legacy'] as const)(
+    'refuses to continue startup with an uncommitted or inconsistent %s snapshot',
+    status => {
+      expect(() => initialAppliedForDurableConfigStartup('global', inspection(status)))
+        .toThrow(`durable config global startup is blocked by ${status}`);
+    },
+  );
+
+  it('forces an initial apply for in_sync and permits first-time uninitialized bootstrap', () => {
+    expect(initialAppliedForDurableConfigStartup('bots', inspection('in_sync'))).toBeUndefined();
+    expect(initialAppliedForDurableConfigStartup('bots', inspection('uninitialized'))).toBeUndefined();
+  });
+
+  it('bounds a hung group-context startup read and lets the late read become inert', async () => {
+    let finish!: (value: { schemaVersion: 1; configs: Record<string, never> }) => void;
+    const onTimeout = vi.fn();
+    const pending = readWithConfigStartupBudget(
+      () => new Promise(resolve => { finish = resolve; }),
+      5,
+      onTimeout,
+    );
+    await expect(pending).resolves.toBeUndefined();
+    expect(onTimeout).toHaveBeenCalledExactlyOnceWith(5);
+    finish({ schemaVersion: 1, configs: {} });
+    await Promise.resolve();
+  });
+
+  it('rejects a hung first-apply read instead of marking the generation applied', async () => {
+    await expect(readRequiredConfigWithBudget(() => new Promise(() => undefined), 5))
+      .rejects.toThrow('durable config reload timed out');
   });
 });

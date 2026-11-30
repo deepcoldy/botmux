@@ -113,6 +113,11 @@ function jsonInput(value: unknown): DurableJson {
   return JSON.parse(JSON.stringify(value ?? null)) as DurableJson;
 }
 
+function safeProviderError(error: Error): Error {
+  const message = redactProviderStderrLine(error.message).slice(0, 512) || 'unknown provider error';
+  return error.message === message ? error : new Error(message);
+}
+
 export class ExternalDurableCoordinationProviderError extends Error {
   override readonly name = 'ExternalDurableCoordinationProviderError';
 
@@ -121,7 +126,7 @@ export class ExternalDurableCoordinationProviderError extends Error {
     message: string,
     readonly retryable: boolean,
   ) {
-    super(message);
+    super(redactProviderStderrLine(message).slice(0, 512) || 'unknown provider error');
   }
 }
 
@@ -306,7 +311,7 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
       this.initialConnectDone = true;
     } catch (error) {
       this.fail(error instanceof Error ? error : new Error(String(error)), child);
-      throw error;
+      throw this.failure ?? safeProviderError(error instanceof Error ? error : new Error(String(error)));
     }
   }
 
@@ -437,7 +442,7 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
         if (!pending) return;
         this.pending.delete(request.requestId);
         clearTimeout(pending.timer);
-        pending.reject(new Error(`durable coordination provider write failed: ${error.message}`));
+        pending.reject(safeProviderError(new Error(`durable coordination provider write failed: ${error.message}`)));
       });
     });
   }
@@ -465,11 +470,12 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
 
   private fail(error: Error, child: ChildProcessWithoutNullStreams): void {
     if (this.failure || this.closed || this.child !== child) return;
-    this.failure = error;
+    const safeError = safeProviderError(error);
+    this.failure = safeError;
     this.connected = false;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
-      pending.reject(error);
+      pending.reject(safeError);
     }
     this.pending.clear();
     this.timedOutRequestIds.clear();

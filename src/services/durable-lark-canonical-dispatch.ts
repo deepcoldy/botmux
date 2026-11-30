@@ -34,9 +34,6 @@ export type DurableLarkCanonicalHandlerResult =
       kind: 'retry';
       reason: string;
       progressToken?: string;
-      wakeKey?: string;
-      retryAfterMs?: number;
-      countsAsFailure?: true;
     };
 
 export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryDispatchContext {
@@ -60,14 +57,6 @@ export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryD
   queuePostAdmissionOutput(output: DurableLarkPostAdmissionOutput): void;
   /** 仅在本轮 canonical admission 提交后排入生命周期请求。 */
   queuePostAdmissionControl(event: DurableInboxEvent): void;
-  /**
-   * Write this message's canonical Session admission before the handler returns.
-   * A new topic's opening turn may wait for a slow startup receipt; persisting
-   * early ensures a replica replaying the message after failover can take over
-   * the same logical Session instead of creating a duplicate. The final
-   * admission merges idempotently.
-   */
-  admitSessionEarly(session: Session): Promise<void>;
 }
 
 export interface DurableLarkCanonicalDispatchOptions {
@@ -186,13 +175,6 @@ export function createDurableLarkCanonicalDispatch(
           }
           outputs.push(JSON.parse(JSON.stringify(output)) as DurableLarkPostAdmissionOutput);
         },
-        async admitSessionEarly(session) {
-          if (context.signal.aborted) throw abortError(context.signal);
-          const admitted = await admitDurableLarkSession({ facade: options.facade, message, session });
-          if (admitted.kind !== 'committed') {
-            throw new Error(`durable canonical early admission failed: ${admitted.kind}`);
-          }
-        },
         queuePostAdmissionControl(event) {
           if (!acceptingOutputs) {
             throw new Error('durable canonical post-admission control was queued after handler completion');
@@ -234,23 +216,12 @@ export function createDurableLarkCanonicalDispatch(
       if (!reason || reason.length > 512) {
         throw new Error('durable canonical retry result requires a bounded reason');
       }
-      const wakeKey = result.wakeKey?.trim();
-      if (wakeKey !== undefined && (!wakeKey || wakeKey.length > 512)) {
-        throw new Error('durable canonical retry wakeKey must be bounded');
-      }
-      const retryAfterMs = result.retryAfterMs;
-      if (retryAfterMs !== undefined && (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0)) {
-        throw new Error('durable canonical retryAfterMs must be a positive finite number');
-      }
       return {
         kind: 'retry',
         reason,
         ...(typeof result.progressToken === 'string' && result.progressToken
           ? { progressToken: result.progressToken.slice(0, 256) }
           : {}),
-        ...(wakeKey ? { wakeKey } : {}),
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-        ...(result.countsAsFailure ? { countsAsFailure: true as const } : {}),
       };
     }
     if (result.kind === 'ignored') {

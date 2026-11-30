@@ -3799,7 +3799,11 @@ export interface RoutingContext {
     retryProgressToken?: string;
   };
   /** Ephemeral durable-primary claim identity; never persisted in Session. */
-  durablePrimaryDispatch?: { attempt: number; signal: AbortSignal };
+  durablePrimaryDispatch?: {
+    attempt: number;
+    signal: AbortSignal;
+    admissionEvidence?: { inputReachedWorker: boolean };
+  };
   /** Preserve confirmed command state while its task remains in the Inbox. */
   checkpointPreAdmissionSession?: (session: Session, isCurrent?: () => boolean) => Promise<void>;
   /** Durable-primary only: queue one provider effect behind fenced Session admission. */
@@ -3808,8 +3812,6 @@ export interface RoutingContext {
   queuePostAdmissionControl?: (event: DurableInboxEvent) => void;
   /** Durable-primary only: read the canonical Session before creating a local row. */
   readPrimarySession?: (sessionKey: string) => Promise<Session | undefined>;
-  /** Durable-primary only: write canonical admission early before slow startup completes. */
-  admitSessionEarly?: (session: Session) => Promise<void>;
 }
 
 interface PendingForwardTopicPayload {
@@ -4203,8 +4205,14 @@ const PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS = Math.max(
   PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS + 5_000,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS) || 120_000,
 );
-const PRIMARY_INGRESS_RECOVERY_SCOPE: 'recent' | 'all' =
-  process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_SCOPE?.trim() === 'all' ? 'all' : 'recent';
+export function primaryIngressRecoveryScope(value: string | undefined): 'recent' | 'all' {
+  // Full chat enumeration is the durable default: a first-contact chat has no
+  // canonical Session and therefore cannot be discovered by recent-only scans.
+  return value?.trim() === 'recent' ? 'recent' : 'all';
+}
+const PRIMARY_INGRESS_RECOVERY_SCOPE = primaryIngressRecoveryScope(
+  process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_SCOPE,
+);
 const PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS = Math.max(
   PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS) || 120_000,
@@ -6242,8 +6250,8 @@ export function createLarkEventDispatcherRuntime(
     if (typeof primary.context.checkpointPreAdmissionSession === 'function') {
       ctx.checkpointPreAdmissionSession = primary.context.checkpointPreAdmissionSession;
     }
-    if (typeof primary.context.admitSessionEarly === 'function') {
-      ctx.admitSessionEarly = primary.context.admitSessionEarly;
+    if (primary.context.admissionEvidence) {
+      ctx.durablePrimaryDispatch.admissionEvidence = primary.context.admissionEvidence;
     }
     if (runtimeOptions.readPrimarySession) {
       ctx.readPrimarySession = runtimeOptions.readPrimarySession;

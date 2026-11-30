@@ -95,6 +95,16 @@ lines.on('line', line => {
     send({ ...base, type: 'result', result: null }, true);
     return;
   }
+  if (request.method === 'readSession' && request.input === 'provider-error-secret') {
+    send({
+      ...base,
+      type: 'error',
+      code: 'fixture_failure',
+      message: 'tenant_access_token=provider-fixture-secret',
+      retryable: true,
+    });
+    return;
+  }
   if (request.method === 'readSession' && request.input === 'provider-error') {
     send({ ...base, type: 'error', code: 'fixture_failure', message: 'fixture failed', retryable: true });
     return;

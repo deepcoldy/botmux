@@ -121,8 +121,10 @@ import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
   createDaemonGlobalConfigSnapshotController,
   DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
+  initialAppliedForDurableConfigStartup,
+  readWithConfigStartupBudget,
+  readRequiredConfigWithBudget,
   reloadExactDaemonBotConfig,
-  resolveInitialAppliedConfigInspection,
 } from './core/daemon-config-fence.js';
 import { writeHeartbeat } from './core/daemon-heartbeat.js';
 import { botmuxWrapperFiles, resolveBotmuxWrapperBinDir } from './core/botmux-wrapper.js';
@@ -245,6 +247,8 @@ import {
   resolveLarkUpdatedOrderingWithin,
 } from './services/durable-inbox-ordering.js';
 import {
+  durableInboxCanonicalInputCommitEvidence,
+  durableInboxLocalInputCommitEvidence,
   enqueueDurableInboxExhaustedNotice,
   enqueueDurableInboxRetryNotice,
 } from './services/durable-inbox-retry-notice.js';
@@ -262,7 +266,6 @@ import {
   commitDurableLarkBackgroundClose,
   listValidDurablePrimarySessions,
 } from './services/durable-session-primary.js';
-import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { deferLocalCreateWhileCanonicalActive } from './core/durable-primary-local-create.js';
 import { createDurableLarkSessionControlRuntime } from './services/durable-lark-session-control-runtime.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
@@ -28354,6 +28357,12 @@ function markIngressAdmitted(ctx: RoutingContext): void {
   else ctx.ingressAdmission = { admitted: true };
 }
 
+function markDurablePrimaryInputReachedWorker(ctx: RoutingContext): void {
+  if (ctx.durablePrimaryDispatch?.admissionEvidence) {
+    ctx.durablePrimaryDispatch.admissionEvidence.inputReachedWorker = true;
+  }
+}
+
 const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
 const DURABLE_PRIMARY_INPUT_COMMIT_TIMEOUT_MS = 60_000;
 type DurablePrimaryInputCommitWaiter = {
@@ -28382,14 +28391,12 @@ function retryDurablePrimaryIngress(
   /** Identity of the state this retry waits on; see
    *  DurableInboxPrimaryDispatchResult.progressToken. Omit for wait-states. */
   progressToken?: string,
-  waitFor?: DaemonSession,
 ): boolean {
   if (!ctx.durablePrimaryDispatch) return false;
   ctx.ingressAdmission ??= { admitted: false };
   ctx.ingressAdmission.retryReason = reason;
   if (progressToken) ctx.ingressAdmission.retryProgressToken = progressToken;
   else delete ctx.ingressAdmission.retryProgressToken;
-  if (waitFor) noteDurableIngressWaiting(waitFor);
   return true;
 }
 
@@ -29830,10 +29837,11 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
     // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
+    if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
     markIngressAdmitted(ctx);
     const reason = oncallEntry
       ? `oncall-bound chat ${chatId}`
@@ -29914,9 +29922,10 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
+    if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
     logger.info(`Session ${session.sessionId} ready (no projects to select), total active: ${getActiveCount()}`);
   }
 }
@@ -33232,10 +33241,11 @@ async function handleThreadReplyAdmitted(
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
+      const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
+      if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
       markIngressAdmitted(ctx);
       const reason = oncallEntry
         ? `oncall-bound chat ${autoCreateChatId}`
@@ -33300,9 +33310,10 @@ async function handleThreadReplyAdmitted(
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
+      const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
+      if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
     }
 
     return;
@@ -33585,6 +33596,7 @@ async function handleThreadReplyAdmitted(
       // and wrongly `--resume` a CLI that never took a real turn.
       if (accepted) {
         // 消息已实际送入 live worker——之后的收尾失败不得再诱导重发。
+        markDurablePrimaryInputReachedWorker(ctx);
         markIngressAdmitted(ctx);
         if (ctx.effortTaskReentry && ctx.durablePrimaryDispatch && !hasDurablePrimaryInputCommit(ds, parsed.messageId)) {
           retryDurablePrimaryIngress(ctx, 'attached task provider submit receipt is still pending');
@@ -34122,6 +34134,7 @@ async function handleThreadReplyAdmitted(
       if (openingTurn) releaseInitialUserTurn(ds);
       return;
     }
+    markDurablePrimaryInputReachedWorker(ctx);
     markIngressAdmitted(ctx);
     if (reforkAccepted && reforkTrustedCaller) {
       setActiveInteractiveTurn(
@@ -36047,18 +36060,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     });
     await globalController.primeAtStartup(scopePaths.global);
     installGlobalConfigReadSnapshot(globalController.snapshotHooks);
-    let groupContextStartupReady = true;
     let groupContextGeneration = 0;
-    let groupContextRegistry: GroupContextSettingsRegistry = await readGroupContextSettingsDocument(
-      scopePaths['group-context'],
+    let groupContextRegistry: GroupContextSettingsRegistry = await readWithConfigStartupBudget(
+      () => readGroupContextSettingsDocument(scopePaths['group-context']),
+      DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
+      budgetMs => {
+        logger.warn(
+          `[durable-config:${cfg.larkAppId}] group-context settings startup read exceeded ${budgetMs}ms; continuing in uninitialized state`,
+        );
+      },
     ).catch(error => {
-      groupContextStartupReady = false;
       logger.warn(
         `[durable-config:${cfg.larkAppId}] group-context settings are unreadable at startup; sharing disabled: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-      return { schemaVersion: 1 as const, configs: {} };
-    });
+      return undefined;
+    }) ?? { schemaVersion: 1 as const, configs: {} };
     installGroupContextSettingsReadSnapshot({
       path: scopePaths['group-context'],
       read: () => groupContextRegistry,
@@ -36119,10 +36136,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const path = scopePaths[scope];
       if (!path) continue;
       const inspectedAtBoot = await durableConfigCoordinator.inspect({ scope, path });
-      const initialApplied = resolveInitialAppliedConfigInspection(scope, inspectedAtBoot, {
-        globalFreshness: globalController.readFreshness(),
-        groupContextSnapshotState: groupContextStartupReady ? 'ready' : 'failed',
-      });
+      const initialApplied = initialAppliedForDurableConfigStartup(scope, inspectedAtBoot);
       const watcher = startDurableConfigReloadWatcher({
         initialApplied,
         intervalMs: 500,
@@ -36180,7 +36194,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             }
             case 'group-context': {
               const observedGeneration = groupContextGeneration;
-              const loaded = await readGroupContextSettingsDocument(path);
+              const loaded = await readRequiredConfigWithBudget(
+                () => readGroupContextSettingsDocument(path),
+                DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
+              );
               if (groupContextGeneration === observedGeneration) {
                 groupContextGeneration += 1;
                 groupContextRegistry = loaded;
@@ -38488,12 +38505,28 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 );
               }
             },
-            onInboxExhausted: async ({ message, attempts }) => {
+            onInboxExhausted: async ({ message, attempts, inputReachedWorker, inputEvidenceUnknown }) => {
               try {
+                let reachedWorker = inputReachedWorker;
+                let evidenceUnknown = inputEvidenceUnknown;
+                if (!reachedWorker) {
+                  if (durableInboxLocalInputCommitEvidence(message, sessionStore.listSessions())) {
+                    reachedWorker = true;
+                  } else {
+                    const canonicalEvidence = await durableInboxCanonicalInputCommitEvidence(
+                      message,
+                      durableCoordinationRuntime.store,
+                    );
+                    reachedWorker = canonicalEvidence === 'present';
+                    evidenceUnknown ||= canonicalEvidence === 'unknown';
+                  }
+                }
                 await enqueueDurableInboxExhaustedNotice({
                   store: durableCoordinationRuntime.store,
                   message,
                   ownerId: `retry-notice:${getDaemonBootId()}`,
+                  inputReachedWorker: reachedWorker,
+                  inputEvidenceUnknown: evidenceUnknown,
                 });
               } catch (error) {
                 logger.warn(
@@ -38758,6 +38791,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         current,
         turnId: request.turnId,
         daemonSession: request.daemonSession,
+        ...(request.frozenScheduledTurnId
+          ? { frozenScheduledTurnId: request.frozenScheduledTurnId }
+          : {}),
         authority: scheduledTaskId
           ? scheduleAuthorityStore?.getRecord(request.daemonSession.larkAppId, scheduledTaskId)
           : undefined,

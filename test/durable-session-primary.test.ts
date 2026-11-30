@@ -759,4 +759,54 @@ describe('durable primary Session admission', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('releases a pre-held lane when a late background close finds a successor canonical Session', async () => {
+    const tempBase = join(homedir(), 'temp');
+    mkdirSync(tempBase, { recursive: true });
+    const dir = mkdtempSync(join(tempBase, 'botmux-bg-close-replaced-'));
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const makeFacade = (ownerId: string) => createDurableSessionFacade({
+      store,
+      ownerId,
+      leaseDurationMs: 1_000,
+      keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+    });
+    const a = makeFacade('bg-close-old-owner');
+    const b = makeFacade('bg-close-successor-owner');
+    try {
+      const old = session({ sessionId: 'session-old' });
+      await admitDurableLarkSession({ facade: a, message: message('om_old'), session: old });
+      expect(a.ownsLease('om_root::cli_test')).toBe(true);
+
+      // A is suspended past its lease expiry while B closes the old row, admits
+      // a successor, and releases the lane. A's in-memory lane still remembers
+      // its old lease when the late local close finally runs.
+      now = 5_000;
+      const closedOld = { ...old, status: 'closed' as const, closedAt: '2026-10-05T00:05:00.000Z' };
+      expect(await commitDurableLarkBackgroundClose({ facade: b, session: closedOld, reason: 'takeover' }))
+        .toMatchObject({ kind: 'committed' });
+      await admitDurableLarkSession({
+        facade: b,
+        message: message('om_successor'),
+        session: session({ sessionId: 'session-successor' }),
+      });
+      expect(await b.releaseLease('om_root::cli_test')).toBe(true);
+
+      expect(await commitDurableLarkBackgroundClose({ facade: a, session: closedOld, reason: 'late-close' }))
+        .toEqual({ kind: 'not_applicable', reason: 'canonical Session was replaced' });
+      expect(a.ownsLease('om_root::cli_test')).toBe(false);
+      expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+      const acquired = await store.acquireSessionLease({
+        sessionKey: 'om_root::cli_test', ownerId: 'bg-close-third-owner', leaseDurationMs: 1_000,
+      });
+      expect(acquired.kind).toBe('acquired');
+      if (acquired.kind === 'acquired') await store.releaseSessionLease(acquired.lease);
+    } finally {
+      a.terminate();
+      b.terminate();
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

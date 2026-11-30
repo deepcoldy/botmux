@@ -163,11 +163,39 @@ describe('durable primary output claim', () => {
     });
   });
 
-  it('allows replacing a closed prior logical Session for scheduled output but rejects active foreign Sessions', () => {
+  it('accepts the exact scheduled authority frozen before terminal revoked the live origin', () => {
+    const revoked = daemonSession();
+    revoked.managedTurnOrigin = undefined;
+    expect(() => resolveDurablePrimaryOutputClaim({
+      current: current(), turnId: scheduledTurn, daemonSession: revoked, authority: authority(),
+    })).toThrow(DurableScheduledOutputUnauthorizedError);
     expect(resolveDurablePrimaryOutputClaim({
-      current: current('om_input', { sessionId: 'closed-session', status: 'closed' }),
+      current: current(),
+      turnId: scheduledTurn,
+      daemonSession: revoked,
+      authority: authority(),
+      frozenScheduledTurnId: scheduledTurn,
+    })).toMatchObject({ messageId: scheduledTurn });
+  });
+
+  it('requires exact predecessor proof before replacing a foreign closed Session', () => {
+    const closed = current('om_input', { sessionId: 'closed-session', status: 'closed' });
+    expect(() => resolveDurablePrimaryOutputClaim({
+      current: closed,
       turnId: scheduledTurn,
       daemonSession: daemonSession(),
+      authority: authority({
+        state: 'completed',
+        task: task({ enabled: false, disabledReason: 'once_completed' }),
+      }),
+    })).toThrow(DurablePrimaryOutputForeignSessionError);
+
+    const proven = daemonSession();
+    proven.session.durablePrimaryPredecessor = { sessionId: 'closed-session', contractRevision: 0 };
+    expect(resolveDurablePrimaryOutputClaim({
+      current: closed,
+      turnId: scheduledTurn,
+      daemonSession: proven,
       authority: authority({
         state: 'completed',
         task: task({ enabled: false, disabledReason: 'once_completed' }),

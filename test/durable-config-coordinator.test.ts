@@ -10,7 +10,6 @@ import {
 } from '../src/services/durable-config-coordinator.js';
 import {
   assertDurableConfigMutationAllowed,
-  inspectDurableConfigHistory,
   runDurableConfigMutation,
   setDurableConfigCoordinator,
   withConfigActor,
@@ -282,7 +281,7 @@ describe('durable config coordinator', () => {
     await store.close();
   });
 
-  it('reconciles external content drift only with both exact hashes and records actor attribution in history', async () => {
+  it('reconciles external content drift only with both exact hashes and records actor attribution in the audit record', async () => {
     const { path, store, coordinator } = fixture();
     setDurableConfigCoordinator(coordinator);
     await withConfigActor({ via: 'dashboard', id: 'ou_admin1' }, () => runDurableConfigMutation({
@@ -315,8 +314,9 @@ describe('durable config coordinator', () => {
     });
     expect(reconciled).toMatchObject({ status: 'in_sync', committedSha256: driftedSha });
 
-    const history = await inspectDurableConfigHistory({ scope: 'global' });
-    expect(history.audit.map(entry => ({ outcome: entry.outcome, actor: entry.actor }))).toEqual([
+    const record = await store.readAuxiliaryState('auxiliary::config-cas::global');
+    const audit = (record?.value as { audit?: Array<{ outcome: string; writerId: string }> } | undefined)?.audit ?? [];
+    expect(audit.map(entry => ({ outcome: entry.outcome, actor: parseAttributedWriterId(entry.writerId).actor }))).toEqual([
       { outcome: 'committed', actor: { via: 'dashboard', id: 'ou_admin1' } },
       { outcome: 'reconciled_external', actor: { via: 'config-repair', id: 'ops@example.com' } },
     ]);

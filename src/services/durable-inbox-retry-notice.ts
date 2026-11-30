@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
+import { sessionKey } from '../core/types.js';
+import type { Session } from '../types.js';
 import type { DurableInboxPrimaryDispatchResult } from './durable-inbox-primary-consumer.js';
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
-import type { DurableCoordinationStore } from './durable-coordination.js';
+import type { DurableCoordinationStore, DurableSessionRecord } from './durable-coordination.js';
+import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
+import type { DurableInboxAdmissionEvidence } from './durable-inbox-admission-evidence.js';
 import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
 
 export const MESSAGE_QUOTA_INFRASTRUCTURE_RETRY = 'message_quota_infrastructure_unavailable';
@@ -40,16 +44,16 @@ export const MESSAGE_DELIVERY_UNCONFIRMED_NOTICE_ZH =
   '⚠️ 这条消息已经交给 Agent 执行，但之后的确认多次失败，已停止重试，结论可能没有发到话题里。'
   + '请勿重复发送；可以打开 Web 终端查看本轮输出，或稍后在话题里追问结论。';
 
-/** 这条消息一直撞上同一个群里另一个活跃会话占用的执行环境，持有方迟迟未释放。 */
-export const MESSAGE_LOGICAL_SESSION_BUSY_NOTICE_ZH =
-  '这个群里机器人已经有一轮在跑了，你这句话没接上，等它跑完再发一次。';
+export const MESSAGE_EXECUTION_STATE_UNKNOWN_NOTICE_ZH =
+  '⚠️ 这条消息的处理状态暂时无法确认，可能已经交给 Agent 执行。请勿重复发送；'
+  + '可以打开 Web 终端查看本轮输出，或稍后在话题里追问处理状态。';
 
 /** The notice for a message row that was completed at the retry limit. A row
  * whose input already reached the worker was executed: telling the user it
  * was not would invite a duplicate run. */
 export function durableInboxExhaustedNotice(
   message: DurableLarkMessageClaim,
-  opts: { inputReachedWorker?: boolean; logicalSessionBusy?: boolean } = {},
+  opts: { inputReachedWorker?: boolean; inputEvidenceUnknown?: boolean } = {},
 ): DurableInboxRetryNotice | undefined {
   if (message.eventType !== 'lark.im.message.receive_v1') return undefined;
   const digest = createHash('sha256').update(message.eventId).digest('hex');
@@ -57,11 +61,51 @@ export function durableInboxExhaustedNotice(
     anchor: message.messageId,
     content: opts.inputReachedWorker
       ? MESSAGE_DELIVERY_UNCONFIRMED_NOTICE_ZH
-      : opts.logicalSessionBusy
-        ? MESSAGE_LOGICAL_SESSION_BUSY_NOTICE_ZH
+      : opts.inputEvidenceUnknown
+        ? MESSAGE_EXECUTION_STATE_UNKNOWN_NOTICE_ZH
         : MESSAGE_DROPPED_NOTICE_ZH,
     providerUuid: `drop_${digest.slice(0, 40)}`,
   };
+}
+
+export function durableInboxLocalInputCommitEvidence(
+  message: DurableLarkMessageClaim,
+  sessions: readonly Pick<Session, 'larkAppId' | 'durablePrimaryInputCommits'>[],
+): boolean {
+  return sessions.some(session => session.larkAppId === message.larkAppId
+    && session.durablePrimaryInputCommits?.some(entry => entry.turnId === message.messageId));
+}
+
+/** Canonical admission is durable evidence that the worker accepted this turn,
+ * even when a restart has dropped the local Session and the in-flight evidence. */
+export async function durableInboxCanonicalInputCommitEvidence(
+  message: DurableLarkMessageClaim,
+  store: Pick<DurableCoordinationStore, 'readSession'>,
+): Promise<DurableInboxAdmissionEvidence> {
+  const data = message.data as { message?: Record<string, unknown>; event?: { message?: Record<string, unknown> } } | undefined;
+  const raw = data?.message ?? data?.event?.message;
+  const anchors = new Set<string>();
+  for (const value of [raw?.root_id, message.messageId, raw?.chat_id]) {
+    if (typeof value === 'string' && value) anchors.add(value);
+  }
+  let unknown = false;
+  for (const anchor of anchors) {
+    let record: DurableSessionRecord | undefined;
+    try {
+      record = await store.readSession(sessionKey(anchor, message.larkAppId));
+    } catch {
+      unknown = true;
+      continue;
+    }
+    if (!record) continue;
+    try {
+      if (parseDurablePrimarySessionRecord(record).admissions
+        .some(entry => entry.messageId === message.messageId)) return 'present';
+    } catch {
+      unknown = true;
+    }
+  }
+  return unknown ? 'unknown' : 'absent';
 }
 
 export async function enqueueDurableInboxRetryNotice(input: {
@@ -82,14 +126,14 @@ export async function enqueueDurableInboxExhaustedNotice(input: {
   message: DurableLarkMessageClaim;
   ownerId: string;
   inputReachedWorker?: boolean;
-  logicalSessionBusy?: boolean;
+  inputEvidenceUnknown?: boolean;
   now?: number;
 }): Promise<'ignored' | 'busy' | 'accepted'> {
   return enqueueDurableInboxNotice({
     ...input,
     notice: durableInboxExhaustedNotice(input.message, {
       inputReachedWorker: input.inputReachedWorker,
-      logicalSessionBusy: input.logicalSessionBusy,
+      inputEvidenceUnknown: input.inputEvidenceUnknown,
     }),
   });
 }

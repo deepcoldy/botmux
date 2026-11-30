@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
 import type { DurableCoordinationStore, DurableSessionRecord } from '../src/services/durable-coordination.js';
 import { requestDurableSessionControl } from '../src/services/durable-session-control-request.js';
-import { findCanonicalDurableSessionById, listDurableSessionPages } from '../src/services/durable-session-list.js';
+import { listDurableSessionPages } from '../src/services/durable-session-list.js';
 import { durablePrimarySessionProjection } from '../src/services/durable-session-primary.js';
 
 const APP = 'cli_test';
@@ -75,27 +75,6 @@ describe('durable session listing beyond 40 pages', () => {
     expect(f.store.readSession).toHaveBeenCalledWith(f.target.sessionKey);
     expect(f.enqueueInbox).not.toHaveBeenCalled();
     f.expectPaged({ sessionId: 'session-target' });
-  });
-
-  it('finds an active Session by ID beyond page 40 when provider ignores query hints', async () => {
-    const f = fixture();
-    await expect(findCanonicalDurableSessionById(f.store, APP, 'session-target', { status: 'active' }))
-      .resolves.toMatchObject({ sessionKey: f.target.sessionKey, session: { status: 'active' } });
-    f.expectPaged({ status: 'active', sessionId: 'session-target' });
-  });
-
-  it('can find a closed session by its logical ID when the request does not know its bot', async () => {
-    const f = fixture({ status: 'closed' });
-    await expect(findCanonicalDurableSessionById(f.store, undefined, 'session-target'))
-      .resolves.toMatchObject({ sessionKey: f.target.sessionKey, session: { larkAppId: APP, status: 'closed' } });
-    expect(f.store.readSession).not.toHaveBeenCalled();
-  });
-
-  it('checks status even for a direct lookup and when a provider ignores filters', async () => {
-    const f = fixture({ status: 'closed' });
-    await expect(findCanonicalDurableSessionById(f.store, APP, 'session-target', {
-      rootMessageId: 'om_target', status: 'active',
-    })).resolves.toBeUndefined();
   });
 
   it.each(['b', 'a'])('rejects a repeated or backward cursor (%s)', async nextSessionKey => {

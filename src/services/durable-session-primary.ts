@@ -552,7 +552,8 @@ export async function commitDurableLarkBackgroundClose(input: {
   } catch (error) {
     if (error instanceof DurableBackgroundCloseNotApplicable) {
       if (error.message === 'canonical Session is missing'
-          || error.message === 'canonical Session is already closed') {
+          || error.message === 'canonical Session is already closed'
+          || error.message === 'canonical Session was replaced') {
         await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
       }
       return { kind: 'not_applicable', reason: error.message };
@@ -634,6 +635,9 @@ export async function admitDurableLarkSession(input: {
   facade: DurableSessionFacade;
   message: DurableLarkMessageClaim;
   session: Session;
+  /** Scheduled/output paths may replace a foreign closed row only with exact
+   * predecessor proof; revalidated inside this final fenced CAS builder. */
+  requireProvenSuccessor?: boolean;
 }): Promise<DurableLarkSessionAdmissionResult> {
   const confirmation = input.session.codexEffortTaskConfirmations?.find(item => item.messageId === input.message.messageId);
   const snapshot = confirmation ? { ...input.session, codexEffortTaskConfirmations:
@@ -642,7 +646,16 @@ export async function admitDurableLarkSession(input: {
   const next = projection.value as unknown as DurablePrimarySessionProjection;
   const written = await input.facade.writeExactFromCurrent(
     projection.sessionKey,
-    current => mergePrimaryProjection(current, next),
+    current => {
+      if (input.requireProvenSuccessor && current) {
+        const currentSession = parseDurablePrimarySessionRecord(current).session;
+        if (currentSession.sessionId !== snapshot.sessionId
+            && successorPrimarySessionValue(current, snapshot) === undefined) {
+          throw new Error('durable output cannot replace a foreign Session without exact predecessor proof');
+        }
+      }
+      return mergePrimaryProjection(current, next);
+    },
   );
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;
   if (written.coalescedCount !== 1) {

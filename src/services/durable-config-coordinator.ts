@@ -82,35 +82,11 @@ export interface ConfigActor {
   id: string;
 }
 
-export interface DurableConfigAuditView {
-  operationId: string;
-  writerId: string;
-  /** Parsed from `writerId` when the write was attributed; absent for anonymous writers. */
-  actor?: ConfigActor;
-  outcome: ConfigAuditEntry['outcome'];
-  baseSha256: string;
-  contentSha256: string;
-  changedPaths: string[];
-  committedAt: number;
-}
-
-export interface DurableConfigHistory {
-  scope: DurableConfigScope;
-  recordRevision?: number;
-  phase?: 'prepared' | 'committed';
-  committedSha256?: string;
-  /** Oldest first, capped at the record's audit ring size. */
-  audit: DurableConfigAuditView[];
-}
-
 export interface DurableConfigCoordinator {
   inspect(input: {
     scope: DurableConfigScope;
     path: string;
   }): Promise<DurableConfigInspection>;
-  history(input: {
-    scope: DurableConfigScope;
-  }): Promise<DurableConfigHistory>;
   /** Coordination store only: the committed revision and digest, never the file. */
   readCommitted(input: {
     scope: DurableConfigScope;
@@ -500,7 +476,7 @@ export function createDurableConfigCoordinator(input: {
     }
   }
 
-  /** The one coordination-store read behind `history` and `readCommitted`. Never touches the file. */
+  /** The one coordination-store read behind `readCommitted`. Never touches the file. */
   async function readCasRecord(scope: DurableConfigScope): Promise<{
     record?: DurableAuxiliaryStateRecord;
     current?: ParsedDurableConfigCasValue;
@@ -531,30 +507,6 @@ export function createDurableConfigCoordinator(input: {
       const record = await input.store.readAuxiliaryState(stateKey(scope));
       const current = record ? parseRecord(record, scope) : undefined;
       return inspection(scope, file.sha256, record, current, pathSha256);
-    },
-
-    async history({ scope }): Promise<DurableConfigHistory> {
-      const { record, current } = await readCasRecord(scope);
-      if (!record || !current) return { scope, audit: [] };
-      return {
-        scope,
-        recordRevision: record.revision,
-        phase: current.phase,
-        committedSha256: current.contentSha256,
-        audit: current.audit.map(entry => {
-          const { actor } = parseAttributedWriterId(entry.writerId);
-          return {
-            operationId: entry.operationId,
-            writerId: entry.writerId,
-            ...(actor ? { actor } : {}),
-            outcome: entry.outcome,
-            baseSha256: entry.baseSha256,
-            contentSha256: entry.contentSha256,
-            changedPaths: [...entry.changedPaths],
-            committedAt: entry.committedAt,
-          };
-        }),
-      };
     },
 
     async readCommitted({ scope }): Promise<DurableConfigCommitted> {

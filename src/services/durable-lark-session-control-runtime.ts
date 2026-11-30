@@ -9,15 +9,12 @@ import {
   type DurableLarkOutboxFallbackTarget,
 } from './durable-lark-outbox.js';
 import {
-  durableDirectSessionControlEvent,
   durableInteractiveSessionControlPartition,
   durableLarkSessionControlPartition,
-  parseDurableSessionControlClaim,
 } from './durable-lark-session-control.js';
-import {
-  createDurableSessionControlDispatch,
-  type DurableSessionControlDispatchOptions,
-  type DurableSessionControlReconcileResult,
+import type {
+  DurableSessionControlDispatchOptions,
+  DurableSessionControlReconcileResult,
 } from './durable-session-control-dispatch.js';
 import {
   DurableActiveTakeoverUnsupportedError,
@@ -115,16 +112,6 @@ export interface DurableLarkSessionControlRuntime {
   authorizeBeforeAck(data: unknown): Promise<boolean>;
   pendingCardBeforeAck(data: unknown): Promise<Record<string, unknown> | undefined>;
   resolve: DurableSessionControlDispatchOptions['resolve'];
-  /** Execute a daemon-authenticated resume on this replica without racing the
-   * shared Inbox consumer. The same durable Session lease, control operation,
-   * reconciliation and canonical commit are still used; only the transport
-   * into that state machine is direct. */
-  resumeTrustedDirect(input: {
-    operationId: string;
-    sessionId: string;
-    rootId: string;
-    signal?: AbortSignal;
-  }): Promise<void>;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -958,54 +945,10 @@ export function createDurableLarkSessionControlRuntime(
     };
   };
 
-  const resumeTrustedDirect: DurableLarkSessionControlRuntime['resumeTrustedDirect'] = async input => {
-    const live = options.findActiveSession(input.sessionId);
-    if (live?.session.status === 'active'
-        && live.larkAppId === options.larkAppId
-        && sessionAnchorId(live) === input.rootId) {
-      const canonicalSession = canonicalPrimarySession(
-        await options.store.readSession(sessionKey(input.rootId, options.larkAppId)),
-      );
-      if (canonicalSession?.sessionId === input.sessionId
-          && canonicalSession.status === 'active') return;
-    }
-    const createdAt = now();
-    const event = durableDirectSessionControlEvent({
-      source: 'trusted-host',
-      larkAppId: options.larkAppId,
-      operationId: input.operationId,
-      action: 'resume',
-      sessionId: input.sessionId,
-      rootId: input.rootId,
-      now: createdAt,
-    });
-    const claim = {
-      event,
-      workerId: `trusted-direct:${options.facade().ownerId}`,
-      claimEpoch: 1,
-      claimUntil: createdAt + 60_000,
-      attempts: 1,
-    };
-    const control = parseDurableSessionControlClaim(claim);
-    const dispatch = createDurableSessionControlDispatch({
-      store: options.store,
-      sessionOwnerId: options.facade().ownerId,
-      ownsSessionLease: sessionKey => options.facade().ownsLease(sessionKey),
-      resolve,
-    });
-    const controller = input.signal ? undefined : new AbortController();
-    const signal = input.signal ?? controller!.signal;
-    const result = await dispatch(control, { claim, signal });
-    if (result.kind === 'ignored') {
-      throw new Error(`trusted bound Session resume was ignored: ${result.reason}`);
-    }
-  };
-
   return {
     ownedPartitionKeys,
     authorizeBeforeAck,
     pendingCardBeforeAck,
     resolve,
-    resumeTrustedDirect,
   };
 }

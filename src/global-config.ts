@@ -1153,10 +1153,6 @@ export function installGlobalConfigReadSnapshot(provider: GlobalConfigReadSnapsh
   };
 }
 
-export function hasGlobalConfigReadSnapshot(): boolean {
-  return processReadSnapshot !== null;
-}
-
 export function configuredProtectedMcpEnvKeys(): string[] {
   if (processReadSnapshot?.readRaw) {
     return protectedMcpConfiguredEnvKeys(processReadSnapshot.readRaw().protectedMcpCapabilities);

@@ -163,6 +163,16 @@ describe('external durable coordination provider', () => {
     await store.close();
   });
 
+  it('redacts provider protocol errors before exposing them to daemon callers', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand());
+    const error = await store.readSession('provider-error-secret').catch(value => value);
+    expect(error).toBeInstanceOf(ExternalDurableCoordinationProviderError);
+    expect(error).toMatchObject({ code: 'fixture_failure', retryable: true });
+    expect(error.message).not.toContain('provider-fixture-secret');
+    expect(error.message).toBe('tenant_access_token=[redacted]');
+    await store.close();
+  });
+
   it('fails closed on a malformed method result', async () => {
     const store = await ExternalDurableCoordinationStore.connect(providerCommand());
     await expect(store.readSession('invalid-result'))

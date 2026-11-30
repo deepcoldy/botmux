@@ -41,11 +41,6 @@ export type DurableLarkOutboxTarget =
 
 export type DurableLarkOutboxFallbackTarget = Exclude<DurableLarkOutboxTarget, { kind: 'update' }>;
 
-export interface DurableLarkOutboxTerminalUpdateFallback {
-  target: DurableLarkOutboxFallbackTarget;
-  providerUuid: string;
-}
-
 export interface DurableLarkOutboxEnvelope {
   version: typeof DURABLE_LARK_OUTBOX_VERSION;
   type: 'botmux.lark.outbound';
@@ -55,7 +50,6 @@ export interface DurableLarkOutboxEnvelope {
   content: string;
   msgType: string;
   providerUuid: string;
-  terminalUpdateFallback?: DurableLarkOutboxTerminalUpdateFallback;
   hookContext?: { [key: string]: DurableJson };
 }
 
@@ -67,7 +61,6 @@ export interface DurableLarkOutboxInput {
   content: string;
   msgType?: string;
   providerUuid: string;
-  terminalUpdateFallback?: DurableLarkOutboxTerminalUpdateFallback;
   hookContext?: Record<string, unknown>;
   visibleAt?: number;
   createdAt?: number;
@@ -166,26 +159,6 @@ function target(value: unknown): DurableLarkOutboxTarget {
   throw new Error('durable Lark outbox target is invalid');
 }
 
-function terminalUpdateFallback(
-  value: unknown,
-  primaryTarget: DurableLarkOutboxTarget,
-): DurableLarkOutboxTerminalUpdateFallback | undefined {
-  if (value === undefined) return undefined;
-  if (primaryTarget.kind !== 'update') {
-    throw new Error('durable Lark terminal update fallback requires an update target');
-  }
-  const item = record(value);
-  if (!item) throw new Error('durable Lark terminal update fallback is invalid');
-  const fallbackTarget = target(item.target);
-  if (fallbackTarget.kind === 'update') {
-    throw new Error('durable Lark terminal update fallback must send or reply');
-  }
-  return {
-    target: fallbackTarget,
-    providerUuid: providerUuid(item.providerUuid),
-  };
-}
-
 function envelope(value: unknown): DurableLarkOutboxEnvelope {
   const item = record(value);
   if (item?.version !== DURABLE_LARK_OUTBOX_VERSION || item.type !== 'botmux.lark.outbound') {
@@ -196,7 +169,6 @@ function envelope(value: unknown): DurableLarkOutboxEnvelope {
   if (!larkAppId.startsWith('cli_')) throw new Error('durable Lark app id is invalid');
   const msgType = nonempty(item.msgType, 'durable Lark message type', 64);
   const parsedTarget = target(item.target);
-  const fallback = terminalUpdateFallback(item.terminalUpdateFallback, parsedTarget);
   return {
     version: DURABLE_LARK_OUTBOX_VERSION,
     type: 'botmux.lark.outbound',
@@ -206,7 +178,6 @@ function envelope(value: unknown): DurableLarkOutboxEnvelope {
     content: content(item.content),
     msgType,
     providerUuid: providerUuid(item.providerUuid),
-    ...(fallback ? { terminalUpdateFallback: fallback } : {}),
     ...(item.hookContext === undefined
       ? {}
       : { hookContext: durableObject(item.hookContext, 'durable Lark hookContext', MAX_HOOK_CONTEXT_BYTES) }),
@@ -225,9 +196,6 @@ export function durableLarkOutboxMessage(input: DurableLarkOutboxInput): Durable
     content: input.content,
     msgType: input.msgType ?? 'text',
     providerUuid: input.providerUuid,
-    ...(input.terminalUpdateFallback
-      ? { terminalUpdateFallback: input.terminalUpdateFallback }
-      : {}),
     ...(input.hookContext ? { hookContext: input.hookContext } : {}),
   });
   return {
@@ -276,9 +244,9 @@ function retryAt(
 /**
  * Decide how to reconcile a row that stayed ambiguous at the head of its
  * Session. Re-attempting is safe only while Lark still dedupes its provider
- * UUID (send / reply, and the fallback send of a terminal update); a plain card
- * PATCH is idempotent and may always be re-applied. Past the window the
- * outcome can never be learned, so the row is abandoned to release the FIFO.
+ * UUID. A plain card PATCH is idempotent and may always be re-applied. Past
+ * the bounded retry window the outcome can never be learned, so the row is
+ * abandoned to release the FIFO.
  */
 export function reconcileAmbiguousLarkOutbox(
   record: DurableOutboxRecord,
@@ -293,7 +261,7 @@ export function reconcileAmbiguousLarkOutbox(
       reason: `invalid durable Lark payload: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  if (parsed.target.kind === 'update' && !parsed.terminalUpdateFallback) {
+  if (parsed.target.kind === 'update') {
     return now < record.createdAt + LARK_OUTBOX_IDEMPOTENCY_TTL_MS - IDEMPOTENCY_EXPIRY_GUARD_MS
       ? { kind: 'retry' }
       : { kind: 'abandon', reason: 'card update retry window is exhausted; abandoning to unblock session FIFO' };
@@ -537,88 +505,6 @@ export async function deliverDurableLarkOutbox(
     }
     const refusal = classifyDeterministicLarkOutboxRefusal(error, parsed.target.kind);
     if (refusal !== undefined) {
-      const updateTargetId = parsed.target.kind === 'update' ? parsed.target.messageId : undefined;
-      const fallback = updateTargetId !== undefined
-        && (refusal.reason === 'message_withdrawn' || refusal.reason === 'message_update_expired')
-        ? parsed.terminalUpdateFallback
-        : undefined;
-      if (fallback && updateTargetId !== undefined) {
-        try {
-          const providerMessageId = fallback.target.kind === 'send'
-            ? await deps.sendMessage(
-              parsed.larkAppId,
-              fallback.target.chatId,
-              parsed.content,
-              parsed.msgType,
-              fallback.providerUuid,
-              hookContext,
-              { suppressHook: true },
-            )
-            : await deps.replyMessage(
-              parsed.larkAppId,
-              fallback.target.messageId,
-              parsed.content,
-              parsed.msgType,
-              fallback.target.replyInThread,
-              fallback.providerUuid,
-              hookContext,
-              { suppressHook: true },
-            );
-          return {
-            kind: 'delivered',
-            receipt: {
-              provider: 'lark',
-              providerMessageId,
-              providerUuid: fallback.providerUuid,
-              operation: fallback.target.kind,
-              targetId: fallback.target.kind === 'send'
-                ? fallback.target.chatId
-                : fallback.target.messageId,
-              disposition: 'fallback',
-              reason: refusal.reason,
-              replacedTargetId: updateTargetId,
-            },
-          };
-        } catch (fallbackError) {
-          const fallbackDetail = describeSendFailure(fallbackError);
-          if (fallbackError instanceof TopicSendError
-              && fallbackError.code === 'TOPIC_SEND_CHECK_FAILED') {
-            return safeRetry(
-              `terminal update ${refusal.reason}; fallback unavailable: ${fallbackDetail}`,
-              'no_side_effect',
-            );
-          }
-          const fallbackRefusal = classifyDeterministicLarkOutboxRefusal(fallbackError, fallback.target.kind);
-          if (fallbackRefusal !== undefined) {
-            return {
-              kind: 'delivered',
-              receipt: {
-                provider: 'lark',
-                providerUuid: fallback.providerUuid,
-                operation: fallback.target.kind,
-                targetId: fallback.target.kind === 'send'
-                  ? fallback.target.chatId
-                  : fallback.target.messageId,
-                disposition: 'discarded',
-                reason: fallbackRefusal.reason,
-                replacedTargetId: updateTargetId,
-                ...(fallbackRefusal.larkCode !== undefined ? { larkCode: fallbackRefusal.larkCode } : {}),
-              },
-            };
-          }
-          const fallbackClassification = classifyFeishuError(fallbackError);
-          if (fallbackClassification?.errorClass === 'retryable') {
-            return safeRetry(
-              `terminal update ${refusal.reason}; fallback failed: ${fallbackDetail}`,
-              'stable_target_idempotency',
-            );
-          }
-          return {
-            kind: 'ambiguous',
-            error: `terminal update ${refusal.reason}; fallback failed: ${fallbackDetail}`,
-          };
-        }
-      }
       return {
         kind: 'delivered',
         receipt: {

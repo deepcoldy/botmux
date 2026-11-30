@@ -6,6 +6,7 @@ import type { DurableSessionRecord } from './durable-coordination.js';
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import {
   parseDurablePrimarySessionRecord,
+  successorPrimarySessionValue,
   type DurablePrimarySessionAdmission,
 } from './durable-session-primary.js';
 
@@ -78,9 +79,6 @@ export function resolveDurablePrimaryOutputClaim(input: {
    * already revoked the live origin. The worker pool freezes the exact origin
    * while handling the final_output IPC of the same worker generation. */
   frozenScheduledTurnId?: string;
-  /** An authorized continuation has no Lark message of its own: its output is
-   * recorded under the admission of the turn it continues. */
-  continuationOfTurnId?: string;
 }): DurableLarkMessageClaim {
   const taskId = parseScheduledTurnId(input.turnId);
   if (input.current) {
@@ -88,15 +86,13 @@ export function resolveDurablePrimaryOutputClaim(input: {
     if (parsed.session.sessionId !== input.daemonSession.session.sessionId) {
       const scheduledSuccessor = !!taskId
         && !!input.authority
-        && input.authority.task.id === taskId;
+        && input.authority.task.id === taskId
+        && successorPrimarySessionValue(input.current, input.daemonSession.session) !== undefined;
       if (parsed.session.status !== 'closed' || !scheduledSuccessor) {
         throw new DurablePrimaryOutputForeignSessionError('durable primary Session snapshot belongs to another logical Session');
       }
     } else {
-      const exact = parsed.admissions.find(entry => entry.messageId === input.turnId)
-        ?? (input.continuationOfTurnId
-          ? parsed.admissions.find(entry => entry.messageId === input.continuationOfTurnId)
-          : undefined);
+      const exact = parsed.admissions.find(entry => entry.messageId === input.turnId);
       if (exact) return claimFromAdmission(exact);
     }
   }
