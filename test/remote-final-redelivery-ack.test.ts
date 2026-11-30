@@ -29,4 +29,30 @@ describe('remote final redelivery ack tracker', () => {
     settle();
     expect(ds.remoteFinalRedeliveryAcks).toBeUndefined();
   });
+
+  it('keeps the newest same-turn entry reachable when a second re-delivery replaces the first', async () => {
+    const ds = {} as DaemonSession;
+    beginRemoteFinalRedeliveryAck(ds, 'turn-1');
+    beginRemoteFinalRedeliveryAck(ds, 'turn-1');
+    // The replacement must keep the tracker map attached to the session with
+    // exactly the newest entry for the turn.
+    expect(ds.remoteFinalRedeliveryAcks?.size).toBe(1);
+    expect(ds.remoteFinalRedeliveryAcks?.get('turn-1')).toBeDefined();
+
+    let settled = false;
+    const waiting = waitForRemoteFinalRedeliveryAcks(ds, Date.now() + 1_000).then(ok => {
+      settled = true;
+      return ok;
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    // The newest hand-off's final_ack has not been reported yet: the wait must
+    // still be outstanding rather than resolving against an orphaned Map.
+    expect(settled).toBe(false);
+
+    // The worker's remote_final_acknowledged IPC settles the newest entry.
+    settleRemoteFinalRedeliveryAck(ds, 'turn-1');
+    expect(await waiting).toBe(true);
+    expect(settled).toBe(true);
+    expect(ds.remoteFinalRedeliveryAcks).toBeUndefined();
+  });
 });

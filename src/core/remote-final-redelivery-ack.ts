@@ -18,9 +18,7 @@ export function beginRemoteFinalRedeliveryAck(ds: DaemonSession, turnId: string)
   let resolve!: () => void;
   const settled = new Promise<void>(done => { resolve = done; });
   const pending = ds.remoteFinalRedeliveryAcks ??= new Map();
-  // A second re-delivery of the same turn replaces the first: only the newest
-  // hand-off can still produce an acknowledgement from this worker.
-  pending.get(turnId)?.settle();
+  const previous = pending.get(turnId);
   const entry = {
     settled,
     settle: () => {
@@ -29,7 +27,17 @@ export function beginRemoteFinalRedeliveryAck(ds: DaemonSession, turnId: string)
       resolve();
     },
   };
+  // Install the newest entry before superseding the previous one. The old
+  // entry's settle() runs identity-based map cleanup; with the key already
+  // pointing at `entry` it neither deletes the key nor detaches the map from
+  // `ds`. Otherwise the replacement's forced settle would empty the map and
+  // delete `ds.remoteFinalRedeliveryAcks`, leaving the newest entry on an
+  // orphan Map: the worker's later `remote_final_acknowledged` IPC could not
+  // settle it and waitForRemoteFinalRedeliveryAcks() returned immediately,
+  // retiring the proof owner while the provider still held the final copy.
+  // The superseded waiter itself is released right away.
   pending.set(turnId, entry);
+  previous?.settle();
   return entry.settle;
 }
 
