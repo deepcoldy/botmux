@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DaemonSession } from './types.js';
+import type { WorkerToDaemon } from '../types.js';
 import { config } from '../config.js';
 import { sessionContractStore, type SessionContractStore } from '../services/session-contract-store.js';
 import {
@@ -136,6 +137,10 @@ export class SessionController {
       return runtime;
     });
     this.refresh(); return value;
+  }
+  /** Both hosts pass the admitted IPC event intact, with the worker from its channel. */
+  bindReportedRuntime(event: Extract<WorkerToDaemon, { type: 'runtime_binding' }>, worker: WorkerRef): RuntimeContract {
+    return this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId);
   }
   bindRuntime(bindingId: string, worker: WorkerRef, identity: RuntimeIdentity, operationId?: string, continuesBindingId?: string): RuntimeContract {
     if (this.abortedBindings.has(bindingId)) throw new Error('runtime_reservation_abandoned');

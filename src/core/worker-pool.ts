@@ -33198,7 +33198,7 @@ function setupWorkerHandlers(
           await replayDeferredPhysicalExits();
         }
         else {
-          const runtime = sessionController.bindRuntime(msg.bindingId, contractWorker, msg.identity, msg.operationId, msg.continuesBindingId);
+          const runtime = sessionController.bindReportedRuntime(msg, contractWorker);
           const observedExecutions: NonNullable<Extract<DaemonToWorker, { type: 'runtime_contract_assigned' }>['observedExecutions']> = [];
           // A native-identified binding is the host's one observer decision for
           // it; the worker releases restored turns this decision did not grant.

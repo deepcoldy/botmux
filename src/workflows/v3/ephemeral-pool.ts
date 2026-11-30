@@ -717,7 +717,7 @@ async function runNodeWithLogs(
             worker.send({ type: 'runtime_contract_reserved', bindingId: event.bindingId, runtime: controller.store.binding(controller.ref, event.bindingId)?.ref, mayStart: !['closed', 'closing'].includes(controller.store.read(controller.ref)!.lifecycle) });
           }
           else {
-            const runtime = controller.bindRuntime(event.bindingId, bootstrap.worker, event.identity, event.operationId, event.continuesBindingId);
+            const runtime = controller.bindReportedRuntime(event, bootstrap.worker);
             worker.send({ type: 'runtime_contract_assigned', bindingId: event.bindingId, runtime: runtime.ref, mayExecute: runtime.phase !== 'retiring',
               executions: controller.store.executions(controller.ref).filter(execution => execution.runtime?.runtimeId === runtime.ref.runtimeId).map(execution => execution.ref),
               admissionStates: controller.store.executions(controller.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) });
