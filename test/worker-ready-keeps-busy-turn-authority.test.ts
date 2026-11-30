@@ -10,6 +10,7 @@ import {
   isAntigravityInterruptedScreen,
   parseAntigravityFooterBackgroundTasks,
   parseAntigravityFooterCounts,
+  parseAntigravityFooterEvidence,
   parseAntigravityFooterSubagents,
 } from '../src/adapters/cli/antigravity.js';
 import {
@@ -247,6 +248,7 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     h.isAntigravityInterruptedScreen = isAntigravityInterruptedScreen;
     h.parseAntigravityFooterBackgroundTasks = parseAntigravityFooterBackgroundTasks;
     h.parseAntigravityFooterCounts = parseAntigravityFooterCounts;
+    h.parseAntigravityFooterEvidence = parseAntigravityFooterEvidence;
     h.parseAntigravityFooterSubagents = parseAntigravityFooterSubagents;
     h.antigravityFooterBackgroundTasks = 0;
     h.antigravityFooterSubagents = 0;
@@ -625,6 +627,137 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
   });
 
+  it.each([
+    {
+      name: 'active footer above a permission overlay',
+      screen: [
+        '────────',
+        '? for shortcuts · 1 subagent(s)',
+        'Allow this command?',
+        '1. Yes',
+        '2. No',
+      ].join('\n'),
+      expectedLive: true,
+    },
+    {
+      name: 'wrapped active footer with a plain custom status line',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        '2 subagent(s)',
+        'STATUSLINE_PROBE_ROW · ctx 42%',
+      ].join('\n'),
+      expectedLive: true,
+    },
+    {
+      name: 'ambiguous custom continuation containing a count',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        'Gemini 4 Neon · xhigh ·',
+        'release · 3 subagent(s)',
+      ].join('\n'),
+      expectedLive: false,
+    },
+    {
+      name: 'native-shaped rows after an ambiguous custom count',
+      screen: [
+        '────────',
+        '? for shortcuts ·',
+        'Gemini 4 Neon · xhigh ·',
+        'release · 3 subagent(s)',
+        '4 task(s)',
+      ].join('\n'),
+      expectedLive: false,
+    },
+  ])('uses bounded native evidence without accepting ambiguous custom counts: $name', ({ screen, expectedLive }) => {
+    const { h } = sendModeHarness({
+      screen,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(expectedLive);
+    // Inconclusive evidence may hold a live turn, never rewrite display totals.
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  it('latches first-observation occluded subagent evidence until a fresh zero footer', () => {
+    const activeOverlay = [
+      '────────',
+      '? for shortcuts · 1 subagent(s)',
+      'Allow this command?',
+      '1. Yes',
+      '2. No',
+    ].join('\n');
+    let currentScreen = activeOverlay;
+    const { h } = sendModeHarness({
+      screen: activeOverlay,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待审查 subagent 返回。' },
+      ],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.captureAntigravityFooterScreen = () => currentScreen;
+
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterSubagents).toBe(1);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+
+    currentScreen = 'Allow this command?\n1. Yes\n2. No';
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityHeldForFooterSubagents).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    currentScreen = '────────\n>\n────────\n? for shortcuts';
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterSubagents).toBe(0);
+    expect(h.antigravityHeldForFooterSubagents).toBe(false);
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+  });
+
+  it('does not advance the task baseline from an inconclusive visible count', () => {
+    const authoritativeTwoTasks = '────────\n>\n────────\n? for shortcuts · 2 task(s)';
+    const { h } = sendModeHarness({
+      screen: authoritativeTwoTasks,
+      records: [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n复审\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待常驻任务。' },
+      ],
+    });
+    const active = h.activeTurnAuthority.snapshot();
+    h.antigravityFooterTurnBaseline = {
+      cliSpawnGeneration: h.cliSpawnGeneration,
+      turnId: active.turnId,
+      dispatchAttempt: active.dispatchAttempt,
+      count: 2,
+      lastCount: 2,
+      observedCurrentPending: false,
+      sawIncrease: false,
+    };
+
+    expect(h.hasLiveAntigravityPendingTasks(authoritativeTwoTasks)).toBe(false);
+    const occludedOneTask = [
+      '────────',
+      '? for shortcuts · 1 task(s)',
+      'Allow this command?',
+      '1. Yes',
+      '2. No',
+    ].join('\n');
+    expect(h.hasLiveAntigravityPendingTasks(occludedOneTask)).toBe(true);
+    expect(h.antigravityFooterBackgroundTasks).toBe(2);
+    expect(h.antigravityFooterTurnBaseline.lastCount).toBe(2);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+
+    expect(h.hasLiveAntigravityPendingTasks(authoritativeTwoTasks)).toBe(false);
+    expect(h.antigravityFooterTurnBaseline.sawIncrease).toBe(false);
+  });
+
   it('fails closed on a transient unreadable footer frame while a subagent is already active and uses a single capture in markPromptReady', () => {
     const subagentRunningScreen = [
       '等待审查 subagent 返回。',
@@ -688,8 +821,8 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
   });
 
-  it('refuses to flush an Antigravity provisional final on quiet tick while subagents are active or footer is unreadable non-composer', () => {
-    const makeQuietHarness = (screen: string, prevSubagents = 0) => {
+  it('gates quiet-final flushing on current or latched subagent evidence while preserving bare-ready delivery', () => {
+    const makeQuietHarness = (screen: string, prevSubagents = 0, heldForSubagents = false) => {
       const scope: Record<string, any> = {
         structuredBridgeIs: (id: string) => id === 'antigravity',
         antigravityPendingRebind: false,
@@ -721,9 +854,11 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
         isAntigravityInterruptedScreen,
         parseAntigravityFooterBackgroundTasks,
         parseAntigravityFooterCounts,
+        parseAntigravityFooterEvidence,
         parseAntigravityFooterSubagents,
         isAntigravityIdleComposerScreen,
         antigravityFooterSubagents: prevSubagents,
+        antigravityHeldForFooterSubagents: heldForSubagents,
         codexBridgeIngest: vi.fn(),
         lastInitConfig: { cliId: 'antigravity', adoptMode: false },
         emitReadyCodexTurns: vi.fn(),
@@ -734,38 +869,124 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     };
 
     // Active `1 subagent(s)` footer -> must NOT flush provisional final.
-    const activeFooter = makeQuietHarness([
+    const activeFooterScreen = [
       '────────',
       '>',
       '────────',
       '● Agent(research: Reviewer) · 12s',
       '────────',
       '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
-    ].join('\n'));
+    ].join('\n');
+    const activeFooter = makeQuietHarness(activeFooterScreen);
     activeFooter.maybeFlushAntigravityTrailingFinalOnQuietTick();
     expect(activeFooter.codexBridgeIngest).not.toHaveBeenCalled();
 
-    // Unparseable footer (`? for shortcuts` quoted in body without valid composer/separator) -> must fail closed.
-    const quotedFooter = makeQuietHarness('Here is a footer quote:\n? for shortcuts   auto\n');
-    quotedFooter.maybeFlushAntigravityTrailingFinalOnQuietTick();
-    expect(quotedFooter.codexBridgeIngest).not.toHaveBeenCalled();
+    // The quiet observer itself must retain active evidence across later ticks;
+    // startScreenUpdates is not involved in this harness.
+    let sequenceScreen = activeFooterScreen;
+    const sequence = makeQuietHarness(activeFooterScreen);
+    sequence.antigravityQuietCandidateKey = undefined;
+    sequence.antigravityQuietCandidateCompleteOffset = undefined;
+    sequence.captureAntigravityFooterScreen = () => sequenceScreen;
+    sequence.captureBackendScreen = () => sequenceScreen;
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // arm
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // observe + hold
+    sequenceScreen = `${activeFooterScreen}\nAllow this command?\n1. Yes\n2. No`;
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // re-arm under overlay
+    sequence.maybeFlushAntigravityTrailingFinalOnQuietTick(); // still held
+    expect(sequence.antigravityFooterSubagents).toBe(1);
+    expect(sequence.antigravityHeldForFooterSubagents).toBe(true);
+    expect(sequence.codexBridgeIngest).not.toHaveBeenCalled();
 
-    // Transient unreadable frame when prevSubagents was 1 -> must fail closed even if idle composer text appears.
+    // Even first-observation active+overlay evidence is enough to hold. A later
+    // frame that hides the footer entirely cannot erase the latched evidence.
+    const firstOverlay = makeQuietHarness(`${activeFooterScreen}\nAllow this command?\n1. Yes\n2. No`);
+    firstOverlay.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(firstOverlay.antigravityHeldForFooterSubagents).toBe(true);
+    firstOverlay.captureAntigravityFooterScreen = () => 'Allow this command?\n1. Yes\n2. No';
+    firstOverlay.antigravityQuietCandidateKey = 'u-1';
+    firstOverlay.antigravityQuietCandidateCompleteOffset = 100;
+    firstOverlay.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(firstOverlay.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // No current or historical subagent evidence: preserve the legacy readyPattern
+    // contract even when the stricter footer parser has no structural evidence.
+    const bareReady = makeQuietHarness('? for shortcuts\n');
+    bareReady.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(bareReady.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      flushAntigravityTrailingFinal: true,
+    }));
+
+    // Transient unreadable frame when prevSubagents was 1 -> must fail closed.
     const transientWithPrev = makeQuietHarness('prose\n? for shortcuts\n', 1);
     transientWithPrev.maybeFlushAntigravityTrailingFinalOnQuietTick();
     expect(transientWithPrev.codexBridgeIngest).not.toHaveBeenCalled();
 
-    // Genuine idle footer with 0 subagents -> flushes provisional final cleanly.
+    // The level latch preserves the same fail-closed behavior after a 1→0 edge
+    // could not yet settle; a later unobstructed zero-count footer may flush.
+    const transientHeld = makeQuietHarness('prose\n? for shortcuts\n', 0, true);
+    transientHeld.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(transientHeld.codexBridgeIngest).not.toHaveBeenCalled();
+
+    // Genuine idle footer with 0 subagents overrides stale history/latch state.
     const realIdle = makeQuietHarness([
       '────────',
       '>',
       '────────',
       '? for shortcuts   auto · Gemini 4 Neon · xhigh',
-    ].join('\n'));
+    ].join('\n'), 1, true);
     realIdle.maybeFlushAntigravityTrailingFinalOnQuietTick();
     expect(realIdle.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
       flushAntigravityTrailingFinal: true,
       expectedAntigravityTrailingFinal: { uuid: 'u-1', offset: 100 },
+    }));
+    expect(realIdle.antigravityFooterSubagents).toBe(0);
+    expect(realIdle.antigravityHeldForFooterSubagents).toBe(false);
+
+    // A successor candidate must not inherit the settled episode's latch.
+    realIdle.antigravityBridgeState = () => ({ provisionalFinal: { uuid: 'u-2', text: 'next turn' } });
+    realIdle.captureAntigravityFooterScreen = () => '? for shortcuts';
+    realIdle.captureBackendScreen = () => '? for shortcuts';
+    realIdle.antigravityQuietCandidateKey = 'u-2';
+    realIdle.antigravityQuietCandidateCompleteOffset = 100;
+    realIdle.codexBridgeIngest.mockClear();
+    realIdle.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(realIdle.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      expectedAntigravityTrailingFinal: { uuid: 'u-2', offset: 100 },
+    }));
+
+    // An explicit interrupted terminal also settles the old subagent episode.
+    const interruptedScreen = [
+      '⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────',
+      '>',
+      '────────',
+      '? for shortcuts',
+    ].join('\n');
+    const interrupted = makeQuietHarness(interruptedScreen, 1, true);
+    const owner = {
+      turnId: 'om_initial', dispatchAttempt: 0, started: true, finalText: undefined,
+      sourceTurnId: 'native-turn', restoredFromJournal: false,
+    };
+    interrupted.codexBridgeQueue.peek = () => [owner];
+    interrupted.codexBridgeQueue.ingest = vi.fn();
+    interrupted.antigravityObservedWorkingOwner = owner;
+    interrupted.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(interrupted.codexBridgeQueue.ingest).toHaveBeenCalledWith([
+      expect.objectContaining({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_interrupted' }),
+    ]);
+    expect(interrupted.antigravityFooterSubagents).toBe(0);
+    expect(interrupted.antigravityHeldForFooterSubagents).toBe(false);
+
+    interrupted.codexBridgeQueue.peek = () => [];
+    interrupted.antigravityBridgeState = () => ({ provisionalFinal: { uuid: 'u-next', text: 'after interrupt' } });
+    interrupted.captureAntigravityFooterScreen = () => '? for shortcuts';
+    interrupted.captureBackendScreen = () => '? for shortcuts';
+    interrupted.antigravityQuietCandidateKey = 'u-next';
+    interrupted.antigravityQuietCandidateCompleteOffset = 100;
+    interrupted.maybeFlushAntigravityTrailingFinalOnQuietTick();
+    expect(interrupted.codexBridgeIngest).toHaveBeenCalledWith(expect.objectContaining({
+      expectedAntigravityTrailingFinal: { uuid: 'u-next', offset: 100 },
     }));
   });
 });

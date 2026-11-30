@@ -600,7 +600,7 @@ import {
   type AntigravityAccountStoreOptions,
   type ReconcileAntigravityTokenResult,
 } from './services/antigravity-accounts.js';
-import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
+import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
@@ -19972,8 +19972,19 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     let footerTasksOnly: number | undefined;
     let footerTotal: number | undefined;
     let parsedSubagents: number | undefined;
+    let inconclusiveFooterCounts: { tasks: number; subagents: number } | undefined;
     if (screen) {
-      if (typeof parseAntigravityFooterCounts === 'function') {
+      if (typeof parseAntigravityFooterEvidence === 'function') {
+        const evidence = parseAntigravityFooterEvidence(screen);
+        const counts = evidence.counts;
+        if (counts) {
+          footerTasksOnly = counts.tasks;
+          footerTotal = counts.tasks + counts.subagents;
+          parsedSubagents = counts.subagents;
+        } else {
+          inconclusiveFooterCounts = evidence.visibleCounts;
+        }
+      } else if (typeof parseAntigravityFooterCounts === 'function') {
         const counts = parseAntigravityFooterCounts(screen);
         if (counts) {
           footerTasksOnly = counts.tasks;
@@ -19996,10 +20007,23 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       }
       antigravityFooterBackgroundTasks = footerTotal;
     }
+    // An overlay can make the tail inconclusive without erasing the bounded
+    // native footer evidence. Never rewrite display totals or task baselines
+    // from this hint; it is a temporary fail-closed hold only.
+    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    if (activeTurnStarted && inconclusiveFooterCounts) {
+      if (inconclusiveFooterCounts.subagents > 0) {
+        antigravityFooterSubagents = Math.max(prevSubagents, inconclusiveFooterCounts.subagents);
+        antigravityHeldForFooterSubagents = true;
+        return true;
+      }
+      if (inconclusiveFooterCounts.tasks > 0) return true;
+    }
     // Active subagents only appear while running (unlike standing daemon tasks),
     // and fail closed across transient unreadable frames when already observed.
-    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
     if (activeTurnStarted && (parsedSubagents ?? prevSubagents) > 0) return true;
+    if (activeTurnStarted && parsedSubagents === undefined
+      && (prevSubagents > 0 || antigravityHeldForFooterSubagents)) return true;
     // The cached task count is for display and survives unparseable frames.
     // Only the current viewport's task count may veto this ready edge.
     if (activeTurnStarted && (footerTasksOnly ?? 0) > 0
@@ -22492,6 +22516,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     structuredBridgeDriverState = ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {};
     antigravityObservedWorkingOwner = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
+    // The explicit interrupted terminal ends this subagent episode. Do not let
+    // its latch suppress a successor turn's provisional final on a bare prompt.
+    antigravityFooterSubagents = 0;
+    antigravityHeldForFooterSubagents = false;
     codexBridgeQueue.ingest([{
       uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:antigravity_interrupted`,
       timestampMs: Date.now(),
@@ -22528,27 +22556,53 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateFirstSeenAtMs = now;
     return;
   }
-  const footerCounts = screen && typeof parseAntigravityFooterCounts === 'function'
-    ? parseAntigravityFooterCounts(screen)
+  const footerEvidence = screen && typeof parseAntigravityFooterEvidence === 'function'
+    ? parseAntigravityFooterEvidence(screen)
     : undefined;
+  const footerCounts = footerEvidence
+    ? footerEvidence.counts
+    : (screen && typeof parseAntigravityFooterCounts === 'function'
+      ? parseAntigravityFooterCounts(screen)
+      : undefined);
   const footerTotal = footerCounts
     ? footerCounts.tasks + footerCounts.subagents
-    : (screen ? parseAntigravityFooterBackgroundTasks(screen) : undefined);
+    : (!footerEvidence && screen ? parseAntigravityFooterBackgroundTasks(screen) : undefined);
   const parsedSubagents = footerCounts
     ? footerCounts.subagents
-    : (screen && typeof parseAntigravityFooterSubagents === 'function' ? parseAntigravityFooterSubagents(screen) : undefined);
+    : (!footerEvidence && screen && typeof parseAntigravityFooterSubagents === 'function'
+      ? parseAntigravityFooterSubagents(screen)
+      : undefined);
+  const inconclusiveVisibleCounts = footerEvidence && !footerCounts
+    ? footerEvidence.visibleCounts
+    : undefined;
   const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
-  const blockedBySubagentOrUnreadableFooter = !!screen && (
+  const visibleSubagents = parsedSubagents ?? inconclusiveVisibleCounts?.subagents ?? 0;
+  if (parsedSubagents !== undefined) {
+    // A fresh authoritative zero settles this episode; leaving the latch set
+    // would incorrectly block a successor turn's bare-ready provisional final.
+    antigravityFooterSubagents = parsedSubagents;
+    antigravityHeldForFooterSubagents = parsedSubagents > 0;
+  } else if (visibleSubagents > 0) {
+    // Quiet ticks are an independent observer: do not rely on startScreenUpdates
+    // winning a race to preserve the evidence across the next occluded frame.
+    antigravityHeldForFooterSubagents = true;
+  }
+  const hasSubagentHold = antigravityFooterSubagents > 0 || antigravityHeldForFooterSubagents;
+  const hasVisibleActiveWork = !!inconclusiveVisibleCounts
+    && inconclusiveVisibleCounts.tasks + inconclusiveVisibleCounts.subagents > 0;
+  // With no current, bounded or latched work evidence, retain the legacy
+  // readyPattern quiet-flush contract (including a bare ready viewport). Any
+  // active native footer evidence stays fail-closed until a fresh zero footer.
+  const blockedByFooterWorkEvidence = !!screen && (
     (parsedSubagents ?? prevSubagents) > 0
-    || (parsedSubagents === undefined
-      && typeof isAntigravityIdleComposerScreen === 'function'
-      && !isAntigravityIdleComposerScreen(screen))
+    || (parsedSubagents === undefined && hasSubagentHold)
+    || hasVisibleActiveWork
   );
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))
     || (footerTotal ?? 0) > 0
-    || blockedBySubagentOrUnreadableFooter) {
-    if (blockedBySubagentOrUnreadableFooter) {
+    || blockedByFooterWorkEvidence) {
+    if (blockedByFooterWorkEvidence) {
       antigravityQuietCandidateKey = undefined;
       antigravityQuietCandidateCompleteOffset = undefined;
       antigravityQuietCandidateFirstSeenAtMs = undefined;

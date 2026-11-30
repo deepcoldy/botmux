@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   parseAntigravityFooterBackgroundTasks,
   parseAntigravityFooterCounts,
+  parseAntigravityFooterEvidence,
   parseAntigravityFooterSubagents,
 } from '../src/adapters/cli/antigravity.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -101,6 +102,33 @@ describe('parseAntigravityFooterBackgroundTasks', () => {
       'subagent(s)',
     ].join('\n');
     expect(parseAntigravityFooterSubagents(wrappedWordSplit)).toBe(2);
+
+    const wrappedTaskWordSplit = [
+      '────────',
+      '? for shortcuts   auto · Gemini 4 Neon · 3',
+      'task(s) · /tasks',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(wrappedTaskWordSplit)).toEqual({ tasks: 3, subagents: 0 });
+  });
+
+  it('fully consumes bounded native footer continuations before extracting counts', () => {
+    const threeRows = [
+      '────────',
+      '? for shortcuts ·',
+      'Gemini 4 Neon · xhigh ·',
+      '2 subagent(s)',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(threeRows)).toEqual({ tasks: 0, subagents: 2 });
+
+    const modelAndCountOnSameContinuation = [
+      '────────',
+      '? for shortcuts ·',
+      'Gemini 4 Neon · xhigh · 2 subagent(s)',
+    ].join('\n');
+    expect(parseAntigravityFooterEvidence(modelAndCountOnSameContinuation)).toEqual({
+      counts: { tasks: 0, subagents: 2 },
+      visibleCounts: { tasks: 0, subagents: 2 },
+    });
   });
 
   it('skips custom statusLine rows below the native footer without false-negative or false-positive counts', () => {
@@ -134,6 +162,52 @@ describe('parseAntigravityFooterBackgroundTasks', () => {
       '● main · ctx 42%',
     ].join('\n');
     expect(parseAntigravityFooterCounts(wrappedWithStatusLine)).toEqual({ tasks: 0, subagents: 2 });
+  });
+
+  it('returns undefined instead of counting a footer with an unconsumed or unclassifiable tail', () => {
+    const stackedCustomRows = [
+      '────────',
+      '? for shortcuts ·',
+      'release · 3 subagent(s)',
+      'ctx 42%',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(stackedCustomRows)).toBeUndefined();
+    expect(parseAntigravityFooterCounts(stackedCustomRows.replace('ctx 42%', '● main · ctx 42%'))).toBeUndefined();
+    expect(parseAntigravityFooterEvidence(stackedCustomRows).visibleCounts).toEqual({ tasks: 0, subagents: 0 });
+
+    for (const customRows of [
+      ['release · 3 subagent(s)'],
+      ['Gemini 4 Neon · xhigh ·', 'release · 3 subagent(s)'],
+      ['Gemini 4 Neon · xhigh ·', 'release · 3 subagent(s)', '4 task(s)'],
+    ]) {
+      const ambiguousCustomCounts = ['────────', '? for shortcuts ·', ...customRows].join('\n');
+      expect(parseAntigravityFooterCounts(ambiguousCustomCounts)).toBeUndefined();
+      expect(parseAntigravityFooterEvidence(ambiguousCustomCounts).visibleCounts).toEqual({ tasks: 0, subagents: 0 });
+    }
+
+    const footerAbovePermissionOverlay = [
+      '────────',
+      '? for shortcuts · 1 subagent(s)',
+      'Allow this command?',
+      '1. Yes',
+      '2. No',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(footerAbovePermissionOverlay)).toBeUndefined();
+    expect(parseAntigravityFooterEvidence(footerAbovePermissionOverlay)).toEqual({
+      counts: undefined,
+      visibleCounts: { tasks: 0, subagents: 1 },
+    });
+
+    const wrappedActiveFooterWithPlainStatus = [
+      '────────',
+      '? for shortcuts ·',
+      '2 subagent(s)',
+      'STATUSLINE_PROBE_ROW · ctx 42%',
+    ].join('\n');
+    expect(parseAntigravityFooterEvidence(wrappedActiveFooterWithPlainStatus)).toEqual({
+      counts: undefined,
+      visibleCounts: { tasks: 0, subagents: 2 },
+    });
   });
 
   it('returns 0 when the real footer is visible without task(s) or subagent(s)', () => {

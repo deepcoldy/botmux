@@ -274,7 +274,8 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
 const ANTIGRAVITY_FOOTER_START_RE = /^(?:\? for shortcuts|esc to cancel)(?:\s|$)/i;
 const ANTIGRAVITY_FOOTER_TASKS_RE = /(?:^|·|\s)(\d+)\s+task\(s\)(?:\s|$|·)/i;
 const ANTIGRAVITY_FOOTER_SUBAGENTS_RE = /(?:^|·|\s)(\d+)\s+subagent(?:\(s\)|s)?(?:\s|$|·)/i;
-const ANTIGRAVITY_FOOTER_WRAP_CONT_RE = /^(?:·|\/(?:tasks|artifact)\b|\d+\s+(?:task\(s\)|subagent(?:\(s\)|s)?)\b|(?:task\(s\)|subagent(?:\(s\)|s)?)\b)/i;
+const ANTIGRAVITY_FOOTER_WRAP_CONT_RE = /^(?:·|\/(?:tasks|artifact)\b|\d+\s+(?:task\(s\)|subagent(?:\(s\)|s)?)(?=\s|$|·)|(?:task\(s\)|subagent(?:\(s\)|s)?)(?=\s|$|·))/i;
+const ANTIGRAVITY_FOOTER_WRAP_TEXT_RE = /^(?:gemini\b|auto\b|accept-edits\b|plan\b|best-of-n\b|(?:low|medium|high|xhigh)(?=\s|$|·))/i;
 const MAX_FOOTER_STATUS_STRIP_ROWS = 6;
 const MAX_FOOTER_TAIL_SCAN_ROWS = 4;
 
@@ -299,18 +300,43 @@ function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: numbe
   return stripStart;
 }
 
-/** 从 Antigravity 当前视口底部的原生页脚同时解析仍在运行的后台 task 数与活跃 subagent 数。
- *  仅认视口末尾带分隔线边界（或无分隔线时具空输入框正向证据）的真实 `? for shortcuts` / `esc to cancel` 页脚，
- *  跳过其下方可能由 `statusLine.stack_with_default: true` 渲染的用户自定义状态行，避免正文引用或自定义 statusLine 误报。 */
-export function parseAntigravityFooterCounts(screen: string): { tasks: number; subagents: number } | undefined {
-  if (!screen) return undefined;
+export interface AntigravityFooterCounts {
+  tasks: number;
+  subagents: number;
+}
+
+export interface AntigravityFooterEvidence {
+  /** 尾部完整可分类时的权威计数；只有它可以清零显示或释放工作态。 */
+  counts?: AntigravityFooterCounts;
+  /** 有界原生页脚中可见的计数。遮挡帧只能用于 fail-closed，不能用于清零。 */
+  visibleCounts?: AntigravityFooterCounts;
+}
+
+function extractAntigravityFooterCountFields(footerRows: readonly string[]): AntigravityFooterCounts {
+  const spacedText = footerRows.join(' ');
+  const compactText = footerRows.length > 1 ? footerRows.join('') : spacedText;
+  const taskMatch = ANTIGRAVITY_FOOTER_TASKS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_TASKS_RE.exec(compactText);
+  const subagentMatch = ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(compactText);
+  const rawTasks = taskMatch ? Number(taskMatch[1]) : 0;
+  const rawSubagents = subagentMatch ? Number(subagentMatch[1]) : 0;
+  return {
+    tasks: Number.isSafeInteger(rawTasks) && rawTasks >= 0 ? rawTasks : 0,
+    subagents: Number.isSafeInteger(rawSubagents) && rawSubagents >= 0 ? rawSubagents : 0,
+  };
+}
+
+/** 同时返回可安全清零的权威计数与遮挡时仅供 fail-closed 的原生页脚证据。
+ *  仅认带分隔线边界（或无分隔线时具空输入框正向证据）的真实页脚；任意无法
+ *  完整分类的尾部都令 `counts` 保持 undefined，但不丢弃其中有界的活跃工作证据。 */
+export function parseAntigravityFooterEvidence(screen: string): AntigravityFooterEvidence {
+  if (!screen) return {};
   const rows = stripAnsiScreenText(screen)
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(row => row.trim());
   let end = rows.length;
   while (end > 0 && rows[end - 1] === '') end--;
-  if (end === 0) return undefined;
+  if (end === 0) return {};
 
   const hasValidFooterBoundary = (idx: number): boolean => {
     if (idx <= 0) return false;
@@ -330,30 +356,53 @@ export function parseAntigravityFooterCounts(screen: string): { tasks: number; s
       break;
     }
   }
-  if (footerIdx <= 0) return undefined;
+  if (footerIdx <= 0) return {};
 
-  // 仅拼接真正属于窄终端折行的原生页脚续行（上一行以 `·` 结尾或续行以原生页脚字段起头），
-  // 绝不把下方 `stack_with_default: true` 的用户自定义 statusLine 拼进页脚文本。
+  // 在既有 4 行窗口内完整消费原生折行。续行必须以明确的计数字段、/tasks、
+  // Gemini 模型或 reasoning/mode 字段起头；不能再仅凭上一行 `·` 接收任意文本。
+  // 一旦遇到自定义计数，本续行组即终止，后续原生形状行也不能恢复可信证据。
   const footerRows = [rows[footerIdx]!];
-  if (footerIdx + 1 < end) {
-    const nextRow = rows[footerIdx + 1]!;
-    const prevEndsWithSep = /·\s*$/.test(rows[footerIdx]!);
-    const isNativeContinuation = !/^[─━]+$/.test(nextRow)
-      && !/^[>●⎿]/.test(nextRow)
-      && (prevEndsWithSep || ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow));
-    if (isNativeContinuation) footerRows.push(nextRow);
+  let nextIdx = footerIdx + 1;
+  let prevEndsWithSep = /·\s*$/.test(rows[footerIdx]!);
+  let sawTextContinuation = false;
+  let stoppedAtAmbiguousCount = false;
+  while (nextIdx < end) {
+    const nextRow = rows[nextIdx]!;
+    if (/^[─━]+$/.test(nextRow) || /^[>●⎿]/.test(nextRow)) break;
+    const startsWithNativeField = ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow);
+    const startsWithNativeText = ANTIGRAVITY_FOOTER_WRAP_TEXT_RE.test(nextRow);
+    const nextCounts = extractAntigravityFooterCountFields([nextRow]);
+    const hasActiveCount = nextCounts.tasks + nextCounts.subagents > 0;
+    if (!startsWithNativeField && !startsWithNativeText) {
+      stoppedAtAmbiguousCount = prevEndsWithSep && hasActiveCount;
+      break;
+    }
+    footerRows.push(nextRow);
+    sawTextContinuation ||= !startsWithNativeField;
+    prevEndsWithSep = /·\s*$/.test(nextRow);
+    nextIdx++;
+  }
+  const visibleCounts = extractAntigravityFooterCountFields(footerRows);
+  if (stoppedAtAmbiguousCount) return { visibleCounts };
+
+  // 单行自定义 statusLine 是既有支持形状；原生折行后也允许一个明确的 `●`
+  // 状态行。其余未消费尾行无法与正文/弹层可靠区分，必须保持 inconclusive。
+  const trailingRows = rows.slice(nextIdx, end);
+  if (trailingRows.length > 1) return { visibleCounts };
+  if (trailingRows.length === 1) {
+    const trailing = trailingRows[0]!;
+    if (/^[─━]*$/.test(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
+    if (footerRows.length > 1
+      && (sawTextContinuation || !/^●\s+\S/.test(trailing))) return { visibleCounts };
   }
 
-  const spacedText = footerRows.join(' ');
-  const compactText = footerRows.length > 1 ? footerRows.join('') : spacedText;
-  const taskMatch = ANTIGRAVITY_FOOTER_TASKS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_TASKS_RE.exec(compactText);
-  const subagentMatch = ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(spacedText) ?? ANTIGRAVITY_FOOTER_SUBAGENTS_RE.exec(compactText);
-  const rawTasks = taskMatch ? Number(taskMatch[1]) : 0;
-  const rawSubagents = subagentMatch ? Number(subagentMatch[1]) : 0;
-  return {
-    tasks: Number.isSafeInteger(rawTasks) && rawTasks >= 0 ? rawTasks : 0,
-    subagents: Number.isSafeInteger(rawSubagents) && rawSubagents >= 0 ? rawSubagents : 0,
-  };
+  return { counts: extractAntigravityFooterCountFields(footerRows), visibleCounts };
+}
+
+/** 从 Antigravity 当前视口底部的原生页脚同时解析仍在运行的后台 task 数与活跃 subagent 数。
+ *  尾部不完整或无法分类时返回 undefined，调用方不得据此清零。 */
+export function parseAntigravityFooterCounts(screen: string): AntigravityFooterCounts | undefined {
+  return parseAntigravityFooterEvidence(screen).counts;
 }
 
 /** 从 Antigravity 当前视口底部的原生页脚解析仍在运行的后台任务与子代理总数。
