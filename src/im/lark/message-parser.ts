@@ -374,9 +374,9 @@ function extractInlineShareChatName(parsed: any): string {
 function formatShareChatContent(rawContent: string): string {
   try {
     const parsed = JSON.parse(rawContent);
-    const chatId = typeof parsed?.chat_id === 'string' ? parsed.chat_id.trim() : '';
+    const chatId = extractShareChatId(rawContent);
     const chatName = extractInlineShareChatName(parsed);
-    return formatShareChatPlaceholder(chatId || null, chatName || null);
+    return formatShareChatPlaceholder(chatId, chatName || null);
   } catch {
     return '[分享群名片]';
   }
@@ -386,13 +386,14 @@ function formatShareChatContent(rawContent: string): string {
  *  Never throws and never blocks delivery if the bot cannot read the target chat. */
 async function resolveEventShareChat(data: RawEventData, larkAppId: string): Promise<void> {
   if (data.message.message_type !== 'share_chat') return;
+  const rawContent = data.message.content ?? '';
   let parsed: any;
   try {
-    parsed = JSON.parse(data.message.content ?? '');
+    parsed = JSON.parse(rawContent);
   } catch {
     return;
   }
-  const chatId = typeof parsed?.chat_id === 'string' ? parsed.chat_id.trim() : '';
+  const chatId = extractShareChatId(rawContent);
   if (!chatId) return;
   if (extractInlineShareChatName(parsed)) {
     return;

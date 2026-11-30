@@ -5956,12 +5956,14 @@ export function createLarkEventDispatcherRuntime(
   // was already marked ready (e.g. tests or a restart within the same process),
   // resolve immediately.
   let sessionsRestored = sessionsReadyApps.has(larkAppId);
-  const startupDeferredAnchors = new Set<string>();
+  // Per-anchor tails stay visible after sessionsReady resolves until the
+  // corresponding flush has finished. A Set cleared by markReady cannot cover
+  // a message that is still crossing its own async routing awaits.
+  const startupDeferredAnchors = new Map<string, Promise<void>>();
   let resolveSessionsReady!: () => void;
   const sessionsReady = new Promise<void>(resolve => {
     resolveSessionsReady = () => {
       sessionsRestored = true;
-      startupDeferredAnchors.clear();
       resolve();
     };
   });
@@ -5975,15 +5977,35 @@ export function createLarkEventDispatcherRuntime(
     // message-listener) keeps serializeByAnchor's default cap.
     await dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
   };
+  const queueStartupDeferredAnchor = (anchor: string, task: () => Promise<void>): Promise<void> => {
+    const previous = startupDeferredAnchors.get(anchor) ?? Promise.resolve();
+    const run = previous.then(task);
+    // A failed flush is logged by its caller but must not cancel later work on
+    // this anchor. Keep a resolved-on-failure tail solely for FIFO sequencing.
+    const tail = run.catch(() => undefined);
+    startupDeferredAnchors.set(anchor, tail);
+    void tail.then(() => {
+      if (startupDeferredAnchors.get(anchor) === tail) startupDeferredAnchors.delete(anchor);
+    });
+    return run;
+  };
   const dispatchPersistedForwardFollowup = async (
     seedMessageId: string,
     payload: PendingForwardTopicPayload,
   ): Promise<void> => {
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
-    await sessionsReady;
-    await dispatchHumanMessage(payload);
-    removeForwardFollowup(larkAppId, seedMessageId);
+    const dispatch = async () => {
+      await sessionsReady;
+      await dispatchHumanMessage(payload);
+      removeForwardFollowup(larkAppId, seedMessageId);
+    };
+    // Register synchronously, before the first await. Join an existing tail even
+    // when readiness was published while this message was crossing other awaits.
+    if (!sessionsRestored || startupDeferredAnchors.has(payload.ctx.anchor)) {
+      return queueStartupDeferredAnchor(payload.ctx.anchor, dispatch);
+    }
+    return dispatch();
   };
   // Load persisted seeds into the buffer immediately so root-linked
   // clarifications can pair with them while the WS is already receiving
@@ -7688,15 +7710,7 @@ export function createLarkEventDispatcherRuntime(
       };
       if (explicitlyMentionedThisBot && !crossChatFollowUp) {
         const before = await handlers.beforeSessionTurn?.(data, ctx, { senderOpenId, explicitlyMentionedThisBot });
-        if (before?.block) {
-          if (pairedForwardSeed) {
-            const seedToFlush = pairedForwardSeed;
-            pairedForwardSeedDispatched = true;
-            void dispatchPersistedForwardFollowup(seedToFlush.messageId, seedToFlush.payload)
-              .catch(err => logger.warn(`[forward-followup] failed to flush blocked paired seed=${seedToFlush.messageId.substring(0, 12)}: ${err}`));
-          }
-          return;
-        }
+        if (before?.block) return;
         if (before?.anchorOverride) ctx.anchor = before.anchorOverride;
         ownsSession = handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? ownsSession;
       }
@@ -7792,7 +7806,6 @@ export function createLarkEventDispatcherRuntime(
             flush: delayedPayload => dispatchPersistedForwardFollowup(messageId, delayedPayload),
           }, holdWaitMs)) {
             for (const prior of priorChatForwardSeeds) {
-              if (!sessionsRestored) startupDeferredAnchors.add(ctx.anchor);
               void dispatchPersistedForwardFollowup(prior.messageId, prior.payload)
                 .catch(err => logger.warn(
                   `[forward-followup] failed to flush prior chat-forward seed=${prior.messageId.substring(0, 12)}: ${err}`,
@@ -7828,7 +7841,6 @@ export function createLarkEventDispatcherRuntime(
           logger.warn(`[forward-followup] failed to persist paired payload before dispatch: ${err}`);
         }
         pairedForwardSeedDispatched = true;
-        if (!sessionsRestored) startupDeferredAnchors.add(ctx.anchor);
         void dispatchPersistedForwardFollowup(pairedForwardSeed.messageId, pairedPayload)
           .catch(err => logger.error(`Error handling paired message event: ${err}`));
         return;
@@ -7859,12 +7871,13 @@ export function createLarkEventDispatcherRuntime(
         // pending seeds ahead of the current message once session restoration
         // is complete. All calls append synchronously to the same canonical
         // FIFO; their handler completion is deliberately not awaited by the raw lane.
-        if (sessionsRestored) {
-          enqueuePendingThenCurrent();
+        if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
+          void queueStartupDeferredAnchor(ctx.anchor, async () => {
+            await sessionsReady;
+            enqueuePendingThenCurrent();
+          }).catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
         } else {
-          startupDeferredAnchors.add(ctx.anchor);
-          void sessionsReady.then(enqueuePendingThenCurrent)
-            .catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
+          enqueuePendingThenCurrent();
         }
         return;
       }
@@ -7883,32 +7896,38 @@ export function createLarkEventDispatcherRuntime(
         await dispatchHumanMessage(payload);
         return primaryResult(ctx, primary);
       }
-      if (!sessionsRestored && startupDeferredAnchors.has(ctx.anchor)) {
-        void sessionsReady.then(() => {
-          void dispatchHumanMessage(payload)
-            .catch(err => logger.error(`Error handling message event: ${err}`));
-        }).catch(err => logger.error(`Error awaiting restored sessions for message event: ${err}`));
+      // Join the per-anchor tail even after sessionsRestored flips true: the
+      // restored flush may still be running, and this message may have crossed
+      // its own async gates while readiness was published.
+      const startupDeferred = startupDeferredAnchors.get(ctx.anchor);
+      if (startupDeferred) {
+        void startupDeferred.then(() => dispatchHumanMessage(payload))
+          .catch(err => logger.error(`Error handling message event: ${err}`));
         return;
       }
       void dispatchHumanMessage(payload)
         .catch(err => logger.error(`Error handling message event: ${err}`));
     } catch (err) {
       logger.error(`Error handling message event: ${err}`);
-      // If a held seed was already removed from the in-memory buffer before a
-      // later async gate threw, flush the original unpaired seed so it is never
-      // stranded on disk until the next restart.
+      if (primary) throw err;
+    } finally {
+      // Taking a paired/stale candidate clears its only in-memory timer. Any
+      // return or throw before the canonical dispatch was enqueued must flush
+      // the original unpaired payload here, not just the catch/blocked paths.
+      // Successful paths set the dispatched flag before enqueueing; setting it
+      // here before the async attempt also gives each taken seed one rescue.
       if (!primary && pairedForwardSeed && !pairedForwardSeedDispatched) {
+        pairedForwardSeedDispatched = true;
         const seedToRescue = pairedForwardSeed;
         void dispatchPersistedForwardFollowup(seedToRescue.messageId, seedToRescue.payload)
           .catch(flushErr => logger.warn(`[forward-followup] failed to rescue paired seed=${seedToRescue.messageId.substring(0, 12)}: ${flushErr}`));
       }
       if (!primary && stalePendingSeed && !stalePendingSeedDispatched) {
+        stalePendingSeedDispatched = true;
         const staleToRescue = stalePendingSeed;
         void dispatchPersistedForwardFollowup(staleToRescue.messageId, staleToRescue.payload)
           .catch(flushErr => logger.warn(`[forward-followup] failed to rescue stale seed=${staleToRescue.messageId.substring(0, 12)}: ${flushErr}`));
       }
-      if (primary) throw err;
-    } finally {
       seedRoutingGate?.complete();
     }
   }

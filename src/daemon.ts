@@ -28822,7 +28822,9 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     && anchor === messageId
     // 「话题内发送 + 同时发送到会话」的消息 root_id 为空但带 thread_id——
     // 语境属于既有话题，绝不当全新会话建群（回退 thread 旧行为）。
-    && !data?.message?.thread_id
+    // 已配对的 forwardSeedData 则来自先前准入的顶层种子；dispatcher 已为
+    // p2pMode=group 把锚点改成附言 messageId，不能再因其 thread_id 挡回 DM。
+    && (!data?.message?.thread_id || !!ctx.forwardSeedData)
     // 斜杠命令判定必须**早于扣费**：/help、/login、/close 本来就不进 CLI，既不该
     // 被预扣一次额度，也不该在额度耗尽时被这道闸静默丢掉（下面的 return 会让命令
     // 根本执行不到）。maybeBirthSessionGroup 对同一条消息本就返回 null（命令不建
@@ -31791,11 +31793,11 @@ async function handleThreadReplyAdmitted(
   // `let` (not const): the v3 grill gate below may replace this with a
   // skill-trigger prompt when the user sends `/workflow [new] <目标>` mid-thread.
   // A coalesced forward already carries the seed inline in `<forwarded_context>`,
-  // so do not prepend a redundant `[用户引用了消息 ...]` hint pointing at that seed.
+  // so suppress only a quote whose actual parent is that seed. rootId may equal
+  // the seed while parentId quotes a different message; that context must stay.
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
-      || parsed.parentId === ctx.forwardSeedData.message?.message_id
-      || parsed.rootId === ctx.forwardSeedData.message?.message_id);
+      || parsed.parentId === ctx.forwardSeedData.message?.message_id);
   const baseQuoteAndBotContext = zeroInjection ? ''
     : (suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
         parsed,

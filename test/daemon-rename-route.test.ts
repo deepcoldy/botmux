@@ -5573,6 +5573,7 @@ describe('delegated slash lifecycle guards', () => {
 });
 
 describe('handleThreadReply existing chat-scope session — coalesced forwardSeedData & share_chat', () => {
+  beforeEach(resetRouteTestState);
   it('merges share_chat (resolved name + chat_id) + <p>继续推进下</p> into ONE worker input without redundant quote hint', async () => {
     const targetChatId = 'oc_7fe75f3febb0561368395d896a1c6816';
     mocks.getChatName.mockResolvedValueOnce('核心研发群');
@@ -5625,6 +5626,52 @@ describe('handleThreadReply existing chat-scope session — coalesced forwardSee
     expect(delivered).not.toContain('om_share_chat_seed');
     // Turn title uses the follow-up request rather than raw <forwarded_context> XML.
     expect(ds.currentTurnTitle).toBe('继续推进下');
+  });
+
+  it('keeps a distinct quoted parent when the thread root is the coalesced seed', async () => {
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_quote_root_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_quote_root_target', chat_name: '研发群' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_distinct_parent_followup',
+        root_id: 'om_quote_root_seed',
+        parent_id: 'om_other_quoted_parent',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '结合引用继续处理' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_distinct_parent_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain('om_other_quoted_parent');
   });
 
   it('degrades share_chat gracefully when getChatName fails and binds file seed resources to seedMessageId', async () => {
