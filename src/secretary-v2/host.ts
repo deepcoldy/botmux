@@ -927,6 +927,7 @@ export async function executeSecretaryV2Action(
         ...(action.artifacts ? { artifacts: action.artifacts } : {}),
         turnId, requestId: action.requestId ?? randomUUID(),
         expectedBindingRevision: run.token.bindingRevision,
+        expectedTaskBatchId: task.taskBatchId,
       });
       const closed = result.archivedItem ? `，已归档到 ${result.archivedItem.week}` : '';
       return { text: `${result.duplicate ? '（重复请求）' : '已更新'} ${result.task.ref} [${result.task.status}]${closed}` };

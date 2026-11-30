@@ -739,6 +739,52 @@ describe('secretary v2 review r3 (Alex): nudge final checks, batch binding, loca
   });
 });
 
+describe('secretary v2 review: task batch compare-and-swap', () => {
+  it('rejects a delayed executor update that lands after the owner closed and reopened the task', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const ref = String(created.data?.ref);
+    const { updateTaskInStore, reopenTaskInStore, loadArchivedItems: archived } = await import('../../src/secretary-v2/index.js');
+    const ctx = { dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION };
+    const before = loadSecretaryState(ctx).nodes[`${GROUP}/${TOPIC}`]!.tasks[0]!.taskBatchId;
+    const facts = execFacts(GROUP, TOPIC);
+    let calls = 0;
+    const late = () => {
+      // 第 3 次（最后一次异步复验之后、落盘之前）：主人关单并重开，ref 不变、批次已换。
+      if (++calls === 3) {
+        updateTaskInStore(ctx, { ref, actorKind: 'owner', by: 'owner', status: 'done' });
+        const batch = archived(ctx).find(i => i.ref === ref)!;
+        reopenTaskInStore(ctx, { ref, completionId: batch.completionId, week: batch.week });
+      }
+      return facts;
+    };
+    expect(await codeOf(run(world, late, { action: 'task.update', ref, status: 'delivered', note: 'late' })))
+      .toBe('secretary_task_batch_changed');
+    expect(calls).toBe(3);
+    const live = loadSecretaryState(ctx).nodes[`${GROUP}/${TOPIC}`]!.tasks[0]!;
+    expect(live.taskBatchId).not.toBe(before);
+    expect(live.status).toBe('doing');
+    expect(live.log.some(l => l.text === 'late')).toBe(false);
+  });
+
+  it('still lets a same-request replay return its original result across close/reopen', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
+    const ref = String(created.data?.ref);
+    const facts = ownerFacts(DM);
+    expect((await run(world, facts, { action: 'task.update', ref, note: 'n', requestId: 'u1' })).text).toContain('已更新');
+    const { updateTaskInStore, reopenTaskInStore, loadArchivedItems: archived } = await import('../../src/secretary-v2/index.js');
+    const ctx = { dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION };
+    updateTaskInStore(ctx, { ref, actorKind: 'owner', by: 'owner', status: 'done' });
+    const batch = archived(ctx).find(i => i.ref === ref)!;
+    reopenTaskInStore(ctx, { ref, completionId: batch.completionId, week: batch.week });
+    expect((await run(world, facts, { action: 'task.update', ref, note: 'n', requestId: 'u1' })).text).toContain('重复请求');
+    expect(loadSecretaryState(ctx).nodes[GROUP]!.tasks[0]!.log.filter(l => l.text === 'n')).toHaveLength(1);
+  });
+});
+
 describe('secretary v2 review r4 (Alex): pre-send ordering and executor identity re-check', () => {
   async function setup() {
     const world = makeWorld(makeDataDir());

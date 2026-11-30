@@ -982,6 +982,8 @@ export function updateTaskInStore(
     turnId?: string;
     requestId?: string;
     expectedBindingRevision?: number;
+    /** 授权时看到的任务批次；锁内必须仍是同一批次（防关单重开后旧请求改到新批次）。 */
+    expectedTaskBatchId?: string;
     now?: Date | number | string;
   },
 ): { task: SecretaryTask | ClosedTaskSnapshot; archivedItem?: ArchivedTaskItem; duplicate: boolean } {
@@ -1012,6 +1014,14 @@ export function updateTaskInStore(
       throw new SecretaryV2Error('secretary_task_not_found', `active task ${input.ref} not found`);
     }
     const { node, task } = found;
+    // 锁内 compare-and-swap：同 (turnId, requestId) 的合法重放已在上面返回；走到这里的是新写入，
+    // 若任务在授权后被关单重开（ref 不变、批次已换），这是跨批次的迟到请求，拒绝而不是改到新批次上。
+    if (input.expectedTaskBatchId !== undefined && task.taskBatchId !== input.expectedTaskBatchId) {
+      throw new SecretaryV2Error(
+        'secretary_task_batch_changed',
+        `task ${input.ref} was closed and reopened since authorization (batch ${input.expectedTaskBatchId} -> ${task.taskBatchId}); late request rejected`,
+      );
+    }
 
     // Validate status transitions against actor role & delivered timer lock.
     if (input.status !== undefined) {

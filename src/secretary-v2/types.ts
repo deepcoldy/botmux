@@ -357,6 +357,7 @@ export type SecretaryV2ErrorCode =
   | 'secretary_topic_cannot_have_children'
   | 'secretary_node_not_found'
   | 'secretary_task_not_found'
+  | 'secretary_task_batch_changed'
   | 'secretary_archive_batch_not_found'
   | 'secretary_task_already_active'
   | 'secretary_invalid_status'
