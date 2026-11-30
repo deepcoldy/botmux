@@ -137,7 +137,7 @@ class FeishuDedupeSimulator {
   readonly deletes: string[] = [];
 
   /** Per-attempt error injector for create/reply: '500_commit' commits server-side THEN throws HTTP 500 code=2200. */
-  nextPostMode: () => 'ok' | '500_commit' | '400_fail' | 'withdrawn' = () => 'ok';
+  nextPostMode: (uuid: string, cardNonce?: string) => 'ok' | '500_commit' | '400_fail' | 'withdrawn' = () => 'ok';
   nextPatchMode: (messageId: string) => 'ok' | '500_fail' | 'withdrawn' | 'expired' = () => 'ok';
   withdrawnTargets = new Set<string>();
 
@@ -150,7 +150,7 @@ class FeishuDedupeSimulator {
     const content = String(data?.content ?? '');
     const replyInThread = data?.reply_in_thread;
     const cardNonce = extractCardNonce(content);
-    const mode = this.nextPostMode();
+    const mode = this.nextPostMode(uuid, cardNonce);
 
     if (mode === 'withdrawn' || this.withdrawnTargets.has(destination)) {
       this.wireAttempts.push({ endpoint, destination, replyInThread, uuid, content, cardNonce, outcome: 'withdrawn' });
@@ -556,6 +556,178 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(bAttempts[0].uuid).toMatch(/^sc_t_[0-9a-f]{32}$/);
     expect(bAttempts[1].uuid).toMatch(/^sc_f_[0-9a-f]{32}$/);
     expect(bAttempts[1].uuid).not.toBe(bAttempts[0].uuid);
+  });
+
+  it('keeps one static ready card after an unknown fallback commit and rotates on the next turn', async () => {
+    const ds = makeDs({ scope: 'thread', rootMessageId: 'om_fallback' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    ds.workerGeneration = 1;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+
+    let recovered = false;
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : recovered ? 'ok' : '500_commit';
+    const ready = (turnId?: string) => worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    ready();
+    await flush();
+    const firstId = sim.wireAttempts.find(a => a.uuid.startsWith('sc_f_'))?.messageId;
+    expect(firstId).toBeTruthy();
+    recovered = true;
+    ready('om_first');
+    await flush();
+    const staticAttempts = () => sim.wireAttempts.filter(a => a.uuid.startsWith('sc_f_'));
+    expect(staticAttempts().at(-1)).toMatchObject({ outcome: 'dedup_ok', messageId: firstId });
+    expect(sim.byId.size).toBe(1);
+    // Once om_first is learned, a conflicting nonempty ID must rotate even if
+    // the producer has not yet advanced the generation.
+    ready('om_second');
+    await flush();
+    expect(staticAttempts().at(-1)).toMatchObject({ outcome: 'ok' });
+    expect(sim.byId.size).toBe(2);
+  });
+
+  it.each(['ready', 'screen_update', 'starting'] as const)('promotes the unknown static receipt through %s without duplicating the card', async (entry) => {
+    const ds = makeDs({ rootMessageId: 'om_promote_static' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : '500_commit';
+    const ready = () => worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_first' });
+    ready();
+    await flush();
+    const staticCard = sim.wireAttempts.find(attempt => attempt.uuid.startsWith('sc_f_'))!;
+    expect(staticCard.messageId).toBeTruthy();
+    sim.nextPostMode = () => 'ok';
+    if (entry === 'ready') ready();
+    if (entry === 'screen_update') worker.emit('message', { type: 'screen_update', content: 'hello', status: 'working', turnId: 'om_first' });
+    if (entry === 'starting') {
+      ds.streamCardPending = true;
+      ds.streamCardPendingTurnId = 'om_first';
+      await postTurnStartingCard(ds, sessionReply, 'om_first');
+    }
+    await flush();
+    expect(sim.byId.size).toBe(1);
+    expect(ds.streamCardId).toBe(staticCard.messageId);
+    expect(sim.wireAttempts.at(-1)).toMatchObject({ uuid: staticCard.uuid, outcome: 'dedup_ok' });
+    expect(extractCardNonce(sim.byId.get(ds.streamCardId!)!.content)).toBe(ds.streamCardNonce);
+    expect(ds.streamCardNonce).toBeTruthy();
+    expect(sim.deletes).toEqual([]);
+  });
+
+  it('coalesces concurrent ready and preserves the static delivery promoted before its first receipt', async () => {
+    const ds = makeDs({ rootMessageId: 'om_slow_static' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    let release!: () => void;
+    const pendingReceipt = new Promise<void>(resolve => { release = resolve; });
+    let arrived!: () => void;
+    const staticEntered = new Promise<void>(resolve => { arrived = resolve; });
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+    mocks.reply.mockImplementation(async (req: any) => {
+      const response = await sim.handlePost('reply', req.path.message_id, req.data);
+      if (!extractCardNonce(req.data.content)) { arrived(); await pendingReceipt; }
+      return response;
+    });
+    const ready = () => worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    ready();
+    await staticEntered;
+    ready();
+    await flush();
+    expect(sim.wireAttempts).toHaveLength(2);
+    sim.nextPostMode = () => 'ok';
+    worker.emit('message', { type: 'screen_update', content: 'live', status: 'working' });
+    await flush();
+    const id = ds.streamCardId;
+    expect(id).toBe(sim.wireAttempts[1].messageId);
+    release();
+    await flush();
+    expect(sim.liveMessages().map(message => message.messageId)).toEqual([id]);
+    expect(sim.deletes).toEqual([]);
+    expect(extractCardNonce(sim.byId.get(id!)!.content)).toBe(ds.streamCardNonce);
+  });
+
+  it('promotes an acknowledged static ID after the server expires its UUID cache', async () => {
+    const ds = makeDs({ rootMessageId: 'om_expired_uuid' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+    const ready = () => worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    ready();
+    await flush();
+    const id = sim.wireAttempts.at(-1)!.messageId!;
+    sim.byUuid.clear();
+    sim.nextPostMode = () => 'ok';
+    ready();
+    await flush();
+    expect(ds.streamCardId).toBe(id);
+    expect(sim.wireAttempts).toHaveLength(2);
+    expect(extractCardNonce(sim.byId.get(id)!.content)).toBe(ds.streamCardNonce);
+  });
+
+  it.each(['withdrawn', 'expired'] as const)('releases the acknowledged fallback if promotion finds it %s', async reason => {
+    const ds = makeDs({ rootMessageId: 'om_uneditable_static' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const ready = () => worker.emit('message', { type: 'ready', port: 9120, token: 'tok' });
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+    ready();
+    await flush();
+    const fallback = sim.wireAttempts.at(-1)!;
+    sim.nextPatchMode = () => reason;
+    sim.nextPostMode = () => 'ok';
+    ready();
+    await flush();
+    expect(ds.streamCardId).toBeUndefined();
+    expect(sim.wireAttempts).toHaveLength(2);
+    sim.nextPatchMode = () => 'ok';
+    worker.emit('message', { type: 'screen_update', content: 'resumed', status: 'working' });
+    await flush();
+    const successor = sim.wireAttempts.at(-1)!;
+    expect(successor.uuid).not.toBe(fallback.uuid);
+    expect(successor.messageId).not.toBe(fallback.messageId);
+    expect(ds.streamCardId).toBe(successor.messageId);
+  });
+
+  it.each(['turn', 'target'] as const)('isolates a superseding %s from late static delivery', async boundary => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: 'om_switch' });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    let release!: () => void;
+    const pendingReceipt = new Promise<void>(resolve => { release = resolve; });
+    let arrived!: () => void;
+    const staticEntered = new Promise<void>(resolve => { arrived = resolve; });
+    mocks.reply.mockImplementation(async (req: any) => {
+      const response = await sim.handlePost('reply', req.path.message_id, req.data);
+      if (!extractCardNonce(req.data.content)) { arrived(); await pendingReceipt; }
+      return response;
+    });
+    const ready = (turnId: string) => worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+    ds.currentReplyTarget = { mode: 'thread', turnId: 'om_a', rootMessageId: 'om_a' };
+    ds.session.currentReplyTarget = ds.currentReplyTarget;
+    sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+    ready('om_a');
+    await staticEntered;
+    const old = sim.wireAttempts.at(-1)!;
+    if (boundary === 'target') {
+      ds.currentReplyTarget = { mode: 'thread', turnId: 'om_b', rootMessageId: 'om_b' };
+      ds.session.currentReplyTarget = ds.currentReplyTarget;
+    } else {
+      ds.streamCardTurnGeneration!++;
+    }
+    sim.nextPostMode = () => 'ok';
+    ready(boundary === 'target' ? 'om_b' : 'om_a');
+    await flush();
+    const fresh = sim.wireAttempts.at(-1)!;
+    expect(fresh.uuid).not.toBe(old.uuid);
+    expect(ds.streamCardId).toBe(fresh.messageId);
+    release();
+    await flush();
+    expect(sim.deletes).toEqual([old.messageId]);
+    expect(sim.liveMessages().map(message => message.messageId)).toEqual([fresh.messageId]);
   });
 
   it('propagates caller uuid through both sendMessage (plain chat-scope) and replyMessage (thread/quote) and rotates uuid when replyTargetKey changes', async () => {
