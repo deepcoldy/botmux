@@ -45,6 +45,9 @@ export interface BytedcliExecutorDependencies {
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
   readonly hostApi?: BytedcliHostApiRunner;
+  /** Crash barrier for the private root. Tests inject a no-op to keep the
+   *  broker state-machine assertions free of filesystem durability cost. */
+  readonly sync?: (fd: number) => void;
   readonly hostGit?: GitPushHostRunner;
 }
 export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly string[]): Buffer {
@@ -411,7 +414,7 @@ export class BytedcliExecutor {
       if (trustedCli) assertBytedcliAuditedRelease(trustedCli.version);
       const cli = dbRuntime || pythonRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime,
         stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent()) }) : trustedCli;
-      ensureBytedcliPrivateDirectory(this.deps.privateRoot); root = mkdtempSync(join(this.deps.privateRoot, 'request-'));
+      ensureBytedcliPrivateDirectory(this.deps.privateRoot, this.deps.sync); root = mkdtempSync(join(this.deps.privateRoot, 'request-'));
       const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
       const stage = (name: string, bytes: Buffer) => {
         const path = join(root!, name); const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);

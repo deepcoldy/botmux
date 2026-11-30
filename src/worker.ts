@@ -472,6 +472,7 @@ import { readPlatformBinding } from './platform/binding.js';
 import { buildPlatformDashboardLoginUrl } from './core/dashboard-url.js';
 import { loadDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { InflightInputTracker } from './core/inflight-input-tracker.js';
+import { MissingBackendRecovery, type MissingBackendRecoveryResult, type MissingBackendSnapshot } from './core/missing-backend-recovery.js';
 import { InputTurnDeduper } from './core/input-turn-dedupe.js';
 import { isOrdinaryImTurnId } from './core/ordinary-im-turn.js';
 import {
@@ -600,7 +601,7 @@ import {
   type AntigravityAccountStoreOptions,
   type ReconcileAntigravityTokenResult,
 } from './services/antigravity-accounts.js';
-import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
+import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
@@ -11245,7 +11246,9 @@ function hasAntigravityFoldedLiveHoldEvidence(): boolean {
   if (!backend || typeof backendScreenEvidenceIsAuthoritativeForMutation !== 'function'
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
   try {
-    const screen = captureBackendScreen(backend);
+    const screen = typeof captureAntigravityFooterScreen === 'function'
+      ? captureAntigravityFooterScreen(backend)
+      : captureBackendScreen(backend);
     observeAntigravityFooterBackgroundTasks(screen);
     // Background footers can report zero while a newer foreground turn is busy.
     // Overlays/capture failures are inconclusive, never permission to settle.
@@ -11356,6 +11359,9 @@ function tryReconcilePendingAntigravityFoldedTurns(reason: string): boolean {
       && !durableTurnInFlight
     ) {
       if (hasAntigravityFoldedLiveHoldEvidence()) {
+        if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+          antigravityHeldForFooterSubagents = true;
+        }
         armAntigravityFoldedBackgroundHold(pending, promotedTurnId);
         return true;
       }
@@ -13143,7 +13149,7 @@ let daemonCotHoldMayBeActive = false;
 /** Tracks whether underlying background tasks are live for sibling-transcript
  *  stop scanning, independent of display flags cleared by `beginCliWriteCycle`. */
 let backgroundTasksTrackedForSiblings = false;
-/** Antigravity 常规模式原生页脚报告的后台任务/计时器数；与前台 activeTurnAuthority 解耦，
+/** Antigravity 常规模式原生页脚报告的后台任务/子代理总数；与前台 activeTurnAuthority 解耦，
  *  仅经 refreshBackgroundWait 汇入 screen_update.backgroundTasks。 */
 interface AntigravityFooterTurnBaseline {
   cliSpawnGeneration: number;
@@ -13160,6 +13166,23 @@ interface AntigravityFooterTurnBaseline {
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
+/** Antigravity 原生页脚报告的活跃子代理数；配合电平保持标记用于检测活跃子代理静默结束。 */
+let antigravityFooterSubagents = 0;
+/** 本轮因 Antigravity 页脚活跃子代理保持为非就绪/working；在真正回到空闲或会话切换前持续有效，
+ *  防止 `isFlushing`、二次截屏竞态或 settle 中止丢掉单次 `>0 → 0` 边沿。 */
+let antigravityHeldForFooterSubagents = false;
+
+/** 采集保留盒画分隔线（`────`）的 Antigravity 原生页脚视口，消除 tmux/PTY 剥离框线导致的不对称。 */
+function captureAntigravityFooterScreen(be: Pick<SessionBackend, 'captureCurrentScreen' | 'captureViewport'> | null = backend): string {
+  if (be) {
+    const direct = be.captureViewport?.() ?? be.captureCurrentScreen?.();
+    if (direct) return direct;
+  }
+  const formatted = renderer?.rawSnapshot?.({ preserveFormatting: true });
+  if (formatted) return formatted;
+  if (be && typeof captureBackendScreen === 'function') return captureBackendScreen(be);
+  return renderer?.rawSnapshot?.() ?? '';
+}
 
 function baselineAntigravityFooterTasksForActiveTurn(): void {
   if (lastInitConfig?.cliId !== 'antigravity') return;
@@ -13178,12 +13201,27 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     antigravityFooterTurnBaseline = undefined;
     return;
   }
-  let count = antigravityFooterBackgroundTasks;
+  let count = Math.max(0, antigravityFooterBackgroundTasks - (typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0));
+  let totalCount = antigravityFooterBackgroundTasks;
   if (backend && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
     && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try {
-      const parsed = parseAntigravityFooterBackgroundTasks(captureBackendScreen(backend));
-      if (parsed !== undefined) count = parsed;
+      const footerScreen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : captureBackendScreen(backend);
+      if (typeof parseAntigravityFooterCounts === 'function') {
+        const counts = parseAntigravityFooterCounts(footerScreen);
+        if (counts) {
+          count = counts.tasks;
+          totalCount = counts.tasks + counts.subagents;
+        }
+      } else {
+        const parsed = parseAntigravityFooterBackgroundTasks(footerScreen);
+        if (parsed !== undefined) {
+          count = parsed;
+          totalCount = parsed;
+        }
+      }
     } catch { /* Use the latest display count when a one-shot capture fails. */ }
   }
   let transcriptPath: string | undefined;
@@ -13200,7 +13238,7 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       transcriptIno = stat?.ino;
     }
   } catch { /* Discovery may lag the write; absence of an anchor stays conservative. */ }
-  antigravityFooterBackgroundTasks = count;
+  antigravityFooterBackgroundTasks = totalCount;
   antigravityFooterTurnBaseline = {
     cliSpawnGeneration,
     turnId: active.turnId,
@@ -13246,11 +13284,46 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
   if (lastInitConfig?.cliId !== 'antigravity' || !screen) return;
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
-  const parsed = parseAntigravityFooterBackgroundTasks(screen);
-  if (parsed === undefined) return;
-  noteAntigravityFooterTaskObservation(parsed);
-  antigravityFooterBackgroundTasks = parsed;
-  const hold = parsed === 0 ? antigravityFoldedBackgroundHold : undefined;
+  let tasksOnly: number | undefined;
+  let tasksAndSubagents: number | undefined;
+  let parsedSubagents: number | undefined;
+  if (typeof parseAntigravityFooterCounts === 'function') {
+    const counts = parseAntigravityFooterCounts(screen);
+    if (!counts) return;
+    tasksOnly = counts.tasks;
+    tasksAndSubagents = counts.tasks + counts.subagents;
+    parsedSubagents = counts.subagents;
+  } else {
+    tasksAndSubagents = parseAntigravityFooterBackgroundTasks(screen);
+    if (tasksAndSubagents === undefined) return;
+    if (typeof parseAntigravityFooterSubagents === 'function') {
+      parsedSubagents = parseAntigravityFooterSubagents(screen);
+    }
+    tasksOnly = Math.max(0, tasksAndSubagents - (parsedSubagents ?? 0));
+  }
+  if (typeof noteAntigravityFooterTaskObservation === 'function') {
+    noteAntigravityFooterTaskObservation(tasksOnly);
+  }
+  antigravityFooterBackgroundTasks = tasksAndSubagents;
+  let subagentCleared = false;
+  if (parsedSubagents !== undefined) {
+    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    antigravityFooterSubagents = parsedSubagents;
+    subagentCleared = prevSubagents > 0 && parsedSubagents === 0;
+    const heldForSubagents = typeof antigravityHeldForFooterSubagents === 'boolean' && antigravityHeldForFooterSubagents;
+    const turnTracked = (typeof activeTurnAuthority !== 'undefined' && activeTurnAuthority?.snapshot()?.started === true)
+      || (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive());
+    const probeIdleArmed = typeof busyPatternIdleProbeTimer !== 'undefined' && busyPatternIdleProbeTimer !== null;
+    if ((prevSubagents > 0 || heldForSubagents) && parsedSubagents === 0
+      && !isPromptReady && !isFlushing && backend && turnTracked && !probeIdleArmed
+      && typeof scheduleBusyPatternIdleProbe === 'function') {
+      scheduleBusyPatternIdleProbe(`${cliName()} subagent-idle`);
+    }
+  }
+  const hold = (tasksAndSubagents === 0 || subagentCleared)
+    && typeof antigravityFoldedBackgroundHold !== 'undefined'
+    ? antigravityFoldedBackgroundHold
+    : undefined;
   if (!hold || hold.clearTimer) return;
   // A footer clear need not write either transcript. Re-drive outside the
   // sampler stack; all normal generation/turn fences run when the timer fires.
@@ -20083,11 +20156,12 @@ function reanchorAntigravityTurnBaseline(
   }
 }
 
-/** Whether the live Antigravity turn still has background work. A fresh
- *  native footer can show running commands missing from the transcript.
- *  Never hold an explicitly interrupted turn or use the footer to hold a
- *  cold/resumed idle startup with no started turn. */
-function hasLiveAntigravityPendingTasks(): boolean {
+/** Whether the live Antigravity turn has pending background command task(s) or
+ *  subagent(s). A fresh native footer can show running commands or active
+ *  subagents (including `send_message`-reused subagents) missing from the
+ *  transcript. Never holds an explicitly interrupted turn or a cold/resumed
+ *  idle startup with no started turn. */
+function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
   if (!structuredBridgeIs('antigravity') || cliAdapter?.runnerFramedInput) return false;
   const activeTurnStarted = activeTurnAuthority.snapshot()?.started === true;
   // In ordinary send mode disk pending state is meaningful only while this
@@ -20095,19 +20169,79 @@ function hasLiveAntigravityPendingTasks(): boolean {
   // later idle edge back to working after the first ready exemption has passed.
   if (!activeTurnStarted && !codexBridgeFallbackActive()) return false;
   if (awaitingFirstPrompt && !activeTurnStarted) return false;
-  if (backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
+  let screen: string | undefined = preCapturedScreen;
+  const activeBackend = backend;
+  const authoritativeScreen = !!activeBackend && backendScreenEvidenceIsAuthoritativeForMutation();
+  if (screen === undefined && authoritativeScreen && activeBackend) {
     try {
-      const screen = captureBackendScreen(backend);
-      if (screen && isAntigravityInterruptedScreen(screen)) return false;
-      // The cached footer count is for display and survives unparseable
-      // frames. Only the current viewport may veto this ready edge.
-      const footerTasks = parseAntigravityFooterBackgroundTasks(screen);
-      if (footerTasks !== undefined) {
-        noteAntigravityFooterTaskObservation(footerTasks);
-        antigravityFooterBackgroundTasks = footerTasks;
-      }
-      if (activeTurnStarted && (footerTasks ?? 0) > 0 && antigravityFooterTaskEvidenceForActiveTurn()) return true;
+      screen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(activeBackend)
+        : captureBackendScreen(activeBackend);
     } catch { /* Missing viewport is not interruption evidence. */ }
+  }
+  if (screen && isAntigravityInterruptedScreen(screen)) return false;
+  if (authoritativeScreen) {
+    let footerTasksOnly: number | undefined;
+    let footerTotal: number | undefined;
+    let parsedSubagents: number | undefined;
+    let inconclusiveFooterCounts: { tasks: number; subagents: number } | undefined;
+    if (screen) {
+      if (typeof parseAntigravityFooterEvidence === 'function') {
+        const evidence = parseAntigravityFooterEvidence(screen);
+        const counts = evidence.counts;
+        if (counts) {
+          footerTasksOnly = counts.tasks;
+          footerTotal = counts.tasks + counts.subagents;
+          parsedSubagents = counts.subagents;
+        } else {
+          inconclusiveFooterCounts = evidence.visibleCounts;
+        }
+      } else if (typeof parseAntigravityFooterCounts === 'function') {
+        const counts = parseAntigravityFooterCounts(screen);
+        if (counts) {
+          footerTasksOnly = counts.tasks;
+          footerTotal = counts.tasks + counts.subagents;
+          parsedSubagents = counts.subagents;
+        }
+      } else {
+        footerTotal = parseAntigravityFooterBackgroundTasks(screen);
+        if (typeof parseAntigravityFooterSubagents === 'function') {
+          parsedSubagents = parseAntigravityFooterSubagents(screen);
+        }
+        if (footerTotal !== undefined) {
+          footerTasksOnly = Math.max(0, footerTotal - (parsedSubagents ?? 0));
+        }
+      }
+    }
+    if (footerTotal !== undefined) {
+      if (footerTasksOnly !== undefined && typeof noteAntigravityFooterTaskObservation === 'function') {
+        noteAntigravityFooterTaskObservation(footerTasksOnly);
+      }
+      antigravityFooterBackgroundTasks = footerTotal;
+    }
+    // An overlay can make the tail inconclusive without erasing the bounded
+    // native footer evidence. Never rewrite display totals or task baselines
+    // from this hint; it is a temporary fail-closed hold only.
+    const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+    if (activeTurnStarted && inconclusiveFooterCounts) {
+      if (inconclusiveFooterCounts.subagents > 0) {
+        antigravityFooterSubagents = Math.max(prevSubagents, inconclusiveFooterCounts.subagents);
+        antigravityHeldForFooterSubagents = true;
+        return true;
+      }
+      if (inconclusiveFooterCounts.tasks > 0) return true;
+    }
+    // Active subagents only appear while running (unlike standing daemon tasks),
+    // and fail closed across transient unreadable frames when already observed.
+    if (activeTurnStarted && (parsedSubagents ?? prevSubagents) > 0) return true;
+    if (activeTurnStarted && parsedSubagents === undefined
+      && (prevSubagents > 0 || antigravityHeldForFooterSubagents)) return true;
+    // The cached task count is for display and survives unparseable frames.
+    // Only the current viewport's task count may veto this ready edge.
+    if (activeTurnStarted && (footerTasksOnly ?? 0) > 0
+      && (typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function' || antigravityFooterTaskEvidenceForActiveTurn())) {
+      return true;
+    }
   }
   if (codexBridgeFallbackActive()) {
     codexBridgeDrainAndMaybeEmit({ signalIdle: false });
@@ -22553,8 +22687,11 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   let screen: string | undefined;
   if ((candidate || owner) && backend && backendScreenEvidenceIsAuthoritativeForMutation()
     && cliAdapter?.busyPattern && cliAdapter.readyPattern) {
-    try { screen = captureBackendScreen(backend); }
-    catch (err: any) { log(`Antigravity quiet-final viewport capture failed: ${err.message}`); }
+    try {
+      screen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : captureBackendScreen(backend);
+    } catch (err: any) { log(`Antigravity quiet-final viewport capture failed: ${err.message}`); }
   }
   const busy = !!screen && cliAdapter?.busyPattern?.test(busyProbeRegion(screen));
   if (busy && owner) noteAntigravityWorkingOwner();
@@ -22591,6 +22728,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     structuredBridgeDriverState = ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {};
     antigravityObservedWorkingOwner = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
+    // The explicit interrupted terminal ends this subagent episode. Do not let
+    // its latch suppress a successor turn's provisional final on a bare prompt.
+    antigravityFooterSubagents = 0;
+    antigravityHeldForFooterSubagents = false;
     codexBridgeQueue.ingest([{
       uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:antigravity_interrupted`,
       timestampMs: Date.now(),
@@ -22627,18 +22768,69 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateFirstSeenAtMs = now;
     return;
   }
+  const footerEvidence = screen && typeof parseAntigravityFooterEvidence === 'function'
+    ? parseAntigravityFooterEvidence(screen)
+    : undefined;
+  const footerCounts = footerEvidence
+    ? footerEvidence.counts
+    : (screen && typeof parseAntigravityFooterCounts === 'function'
+      ? parseAntigravityFooterCounts(screen)
+      : undefined);
+  const footerTotal = footerCounts
+    ? footerCounts.tasks + footerCounts.subagents
+    : (!footerEvidence && screen ? parseAntigravityFooterBackgroundTasks(screen) : undefined);
+  const parsedSubagents = footerCounts
+    ? footerCounts.subagents
+    : (!footerEvidence && screen && typeof parseAntigravityFooterSubagents === 'function'
+      ? parseAntigravityFooterSubagents(screen)
+      : undefined);
+  const inconclusiveVisibleCounts = footerEvidence && !footerCounts
+    ? footerEvidence.visibleCounts
+    : undefined;
+  const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+  const visibleSubagents = parsedSubagents ?? inconclusiveVisibleCounts?.subagents ?? 0;
+  if (parsedSubagents !== undefined) {
+    // A fresh authoritative zero settles this episode; leaving the latch set
+    // would incorrectly block a successor turn's bare-ready provisional final.
+    antigravityFooterSubagents = parsedSubagents;
+    antigravityHeldForFooterSubagents = parsedSubagents > 0;
+  } else if (visibleSubagents > 0) {
+    // Quiet ticks are an independent observer: do not rely on startScreenUpdates
+    // winning a race to preserve the evidence across the next occluded frame.
+    antigravityHeldForFooterSubagents = true;
+  }
+  const hasSubagentHold = antigravityFooterSubagents > 0 || antigravityHeldForFooterSubagents;
+  const hasVisibleActiveWork = !!inconclusiveVisibleCounts
+    && inconclusiveVisibleCounts.tasks + inconclusiveVisibleCounts.subagents > 0;
+  // With no current, bounded or latched work evidence, retain the legacy
+  // readyPattern quiet-flush contract (including a bare ready viewport). Any
+  // active native footer evidence stays fail-closed until a fresh zero footer.
+  const blockedByFooterWorkEvidence = !!screen && (
+    (parsedSubagents ?? prevSubagents) > 0
+    || (parsedSubagents === undefined && hasSubagentHold)
+    || hasVisibleActiveWork
+  );
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))
-    || (parseAntigravityFooterBackgroundTasks(screen) ?? 0) > 0) return;
-  if (shouldDeferAntigravityQuietFinalForProgramStatus({
-    blocked: !!idleDetector?.programStatusBlock(),
-    heldWorking: idleDetector?.programStatusHeldWorking() === true,
-    programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
-    candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
-      ? now - antigravityQuietCandidateFirstSeenAtMs
-      : 0,
-    staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
-  })) {
+    || (footerTotal ?? 0) > 0
+    || blockedByFooterWorkEvidence) {
+    if (blockedByFooterWorkEvidence) {
+      antigravityQuietCandidateKey = undefined;
+      antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
+    return;
+  }
+  if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
+    && shouldDeferAntigravityQuietFinalForProgramStatus({
+      blocked: !!idleDetector?.programStatusBlock(),
+      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
+      candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
+        ? now - antigravityQuietCandidateFirstSeenAtMs
+        : 0,
+      staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
+    })) {
     return;
   }
   antigravityQuietCandidateKey = undefined;
@@ -31618,13 +31810,23 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     && !lastInitConfig?.adoptMode && typeof bridgeIngest === 'function') {
     try { bridgeIngest(); } catch { /* best-effort */ }
   }
-  // Check Antigravity's transcript before evaluating readyContinuesTurn so a
-  // running background command or subagent is reflected before this ready edge
-  // can revoke turn authority — in both zero-prompt/adopt mode (via bridge
-  // drain) and ordinary `replyDelivery: 'send'` mode (via direct tail scan).
+  // Check Antigravity's transcript and live footer once before evaluating
+  // readyContinuesTurn so a running background command or subagent is reflected
+  // consistently before this ready edge can revoke turn authority (no TOCTOU
+  // between the hold decision and footer count observation).
+  let antigravityReadyFooterScreen: string | undefined;
+  if (lastInitConfig?.cliId === 'antigravity' && backend
+    && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
+    && backendScreenEvidenceIsAuthoritativeForMutation()) {
+    try {
+      antigravityReadyFooterScreen = typeof captureAntigravityFooterScreen === 'function'
+        ? captureAntigravityFooterScreen(backend)
+        : (typeof captureBackendScreen === 'function' ? captureBackendScreen(backend) : undefined);
+    } catch { /* fall back to renderer snapshot */ }
+  }
   let antigravityPendingTasks = false;
   if (typeof hasLiveAntigravityPendingTasks === 'function') {
-    antigravityPendingTasks = hasLiveAntigravityPendingTasks();
+    antigravityPendingTasks = hasLiveAntigravityPendingTasks(antigravityReadyFooterScreen);
   } else if (typeof structuredBridgeIs === 'function' && structuredBridgeIs('antigravity')) {
     if (typeof codexBridgeDrainAndMaybeEmit === 'function') {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
@@ -31790,7 +31992,9 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // 「工作中→等待输入→工作中」 flicker on the open card). The busy arm below owns the
   // correct 'working' publish for these paths, so this idle must not escape first.
   if (typeof observeAntigravityFooterBackgroundTasks === 'function') {
-    observeAntigravityFooterBackgroundTasks(renderer?.rawSnapshot() || lastAnalyzerSnapshot);
+    observeAntigravityFooterBackgroundTasks(
+      antigravityReadyFooterScreen || renderer?.rawSnapshot?.({ preserveFormatting: true }) || renderer?.rawSnapshot?.() || lastAnalyzerSnapshot,
+    );
   }
   refreshBackgroundWait();
   if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
@@ -31849,21 +32053,28 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       // re-wakes the turn. Stay non-ready + re-arm the detector (mirrors the
       // spawn-argv branch above) so the genuine end-of-turn idle after the
       // background work settles is still a real, re-fireable edge.
+      if (antigravityPendingTasks && typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+        antigravityHeldForFooterSubagents = true;
+      }
       revokePromptReadiness();
       idleDetector?.reset();
       publishScreenStatus('working');
       log(backgroundTaskTracker.pendingTurnAgents() > 0
         ? `Idle prompt while ${backgroundTaskTracker.pendingTurnAgents()} background agent(s) pending — reporting working until their completion notification arrives`
         : 'Idle prompt while Antigravity background task(s)/subagent(s) pending — reporting working until completion notification arrives');
-    } else if (!advancedQueuedTurn) {
-      // A promoted folded successor owns the next working episode; never attach
-      // the predecessor's idle completion frame to its new turn identity.
-      publishScreenStatus('idle');
+    } else {
+      antigravityHeldForFooterSubagents = false;
+      if (!advancedQueuedTurn) {
+        // A promoted folded successor owns the next working episode; never attach
+        // the predecessor's idle completion frame to its new turn identity.
+        publishScreenStatus('idle');
+      }
     }
   } else if (hasPendingWork) {
     // Queued path will flip busy via flushPending; drop argv seed flags.
     spawnArgvInitialPromptBusy = false;
     spawnArgvNeedsWorkingSeed = false;
+    antigravityHeldForFooterSubagents = false;
   }
   // barrier 注入必须先于本次 pending 用户消息落地（现存发送方均 barrier=false，
   // 该分支目前不触发；机制保留见 pendingInjections 声明处注释）。跳过本次
@@ -31887,7 +32098,9 @@ function persistCliSessionId(cliSessionId: string): void {
   inputDeliveryObservedCliSessionId = cliSessionId;
   if (lastInitConfig?.cliId === 'antigravity' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
     antigravityFooterBackgroundTasks = 0;
-  antigravityFooterTurnBaseline = undefined;
+    antigravityFooterTurnBaseline = undefined;
+    antigravityFooterSubagents = 0;
+    antigravityHeldForFooterSubagents = false;
     refreshBackgroundWait();
   }
   const published = publishCliSessionIdToDaemon({
@@ -33440,6 +33653,9 @@ function promotePendingHumanInterruption(): boolean {
 }
 
 async function flushPending(): Promise<void> {
+  // Fatal error delivery may await an IPC ACK before process exit. This
+  // generation must not submit another accepted input during that window.
+  if (fatalWorkerErrorPending) return;
   // Settlement is bookkeeping, not a CLI write; dirty must not strand it.
   settleFailedTurnRewindOffQueue('left the queue before it reached the CLI', false);
   if (webTerminalInputWireDirty()) return;
@@ -33475,7 +33691,11 @@ async function flushPending(): Promise<void> {
   // input outside the runner until this connection's state is authenticated.
   if (isCodexAppCliId(lastInitConfig?.cliId) && !codexAppRuntimeTypeAheadReady()) return;
   if (isFlushing) return;  // while loop in active flush will pick up new messages
-  if (!backend || !cliAdapter) return;
+  if (!backend) {
+    requestMissingBackendRecovery();
+    return;
+  }
+  if (!cliAdapter) return;
   if (putBackStoppedRewindCutBeforeWrites()) return;
   if (pendingMessages[0]?.traexAutoModelContinuation) armTraexContinuationGrantWait();
   if (
@@ -35839,6 +36059,88 @@ function locateOnEffectiveChildPath(
   return null;
 }
 
+function missingBackendRecoverySnapshot(): MissingBackendSnapshot {
+  return {
+    generation: cliSpawnGeneration,
+    restartEpoch: cliRestartEpoch,
+    backendPresent: backend !== null,
+    inputPending: pendingMessages.length > 0,
+    initializing: !initPromptMaterialized || initialInputOwnershipPending,
+    restarting: cliRestartInProgress || replacementSpawnInProgress || !!tmuxRestartTimer
+      || !!codexAutoUpgrade || !!activeRestartAttemptId,
+    retiring: closeRequested || fatalWorkerErrorPending || !!parentExitShutdown,
+  };
+}
+
+const missingBackendRecovery = new MissingBackendRecovery({
+  snapshot: missingBackendRecoverySnapshot,
+  recover: recoverMissingBackend,
+  unavailable: () => {
+    const head = pendingMessages[0];
+    log('Missing CLI backend could not be safely recovered; queued inputs remain unsubmitted');
+    send({
+      type: 'user_notify',
+      kind: 'input_not_submitted',
+      message: 'CLI backend is unavailable and automatic recovery could not be confirmed. Queued inputs have not been submitted; restart this session to reconcile them.',
+      ...(head?.turnId ? { turnId: head.turnId } : {}),
+      ...(head?.dispatchAttempt !== undefined ? { dispatchAttempt: head.dispatchAttempt } : {}),
+    });
+  },
+});
+
+function requestMissingBackendRecovery(): void {
+  missingBackendRecovery.request();
+}
+
+async function recoverMissingBackend(
+  generation: number,
+  onOwnedRestartEpoch: (restartEpoch: number) => void,
+): Promise<MissingBackendRecoveryResult> {
+  const cfg = lastInitConfig;
+  const epoch = cliRestartEpoch;
+  const superseded = () => closeRequested || fatalWorkerErrorPending || backend !== null
+    || !!parentExitShutdown || cliRestartEpoch !== epoch
+    || cliSpawnGeneration !== generation || cliRestartInProgress || replacementSpawnInProgress
+    || !!tmuxRestartTimer || !!codexAutoUpgrade || !!activeRestartAttemptId;
+  if (superseded()) return 'superseded';
+  // Only an owned tmux target has a proven hot-reattach path. Never turn a
+  // provider/adopted task or an unconfirmed write into a second CLI execution.
+  const target = cfg?.persistentBackendTarget;
+  if (!cfg || cfg.adoptMode || cfg.existingAppServerEndpoint || effectiveBackendType !== 'tmux'
+    || isWorkflowWorker() || isCodexAppCliId(cfg.cliId) || codexRpcEngine || durableTurnInFlight
+    // killCli's normal restart cleanup retires a sandbox/credential view.
+    // With no backend handle its surviving pane cannot be torn down first;
+    // leave those views intact and surface unavailability instead.
+    || sandboxEnabled() || sandboxTreeOutlivesWorker || currentCliCredentialIsolated
+    || inflightInputs.hasUnacked() || (currentBotmuxTurnId && inflightInputs.hasLiveTurn(currentBotmuxTurnId))
+    || cliSubmissionInFlight || isFlushing
+    || queuedActivationReceipts.size() > 0
+    || pendingMessages.some(item => item.dispatchAttempt !== undefined || item.durablePrimaryInbox)
+    || target?.backendType !== 'tmux' || target.sessionName !== TmuxBackend.sessionName(cfg.sessionId)) {
+    return 'unavailable';
+  }
+  const probe = probePersistentBackendTarget(target);
+  if (superseded()) return 'superseded';
+  if (probe === 'unknown') return 'retry';
+  log(`Recovering missing CLI backend (generation=${generation}, persistent pane=${probe})`);
+  return new Promise(resolve => {
+    void restartCliProcess('missing backend handle', {
+      preservePending: true,
+      preserveUnwrittenInputsOnFailure: true,
+      skipRestartBudget: probe === 'exists',
+      ...(probe === 'exists' && cfg.cliSessionId && (cfg.cliId === 'traex' || cfg.cliId === 'claude-code')
+        ? { exactResumeSessionId: cfg.cliSessionId } : {}),
+      onOwnedRestartEpoch,
+      onRespawnSettled: result => {
+        resolve(result === 'spawned' ? 'recovered' : result === 'superseded' ? 'superseded' : 'unavailable');
+      },
+    }).catch(error => {
+      log(`Missing backend recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+      resolve('unavailable');
+    });
+  });
+}
+
 function sendToPty(
   content: string,
   turnId?: string,
@@ -35870,6 +36172,7 @@ function sendToPty(
     taskContinuation?: import('./types.js').TaskContinuationDispatchMarker;
   } = {},
 ): boolean {
+  if (fatalWorkerErrorPending) return false;
   rememberTurnLinkRefMode(turnId, opts.dispatchAttempt, opts.linkRefMode);
   // A followed cross-chat bot reply is a separate source-turn principal even
   // when another reply from the same peer bot currently owns the CLI. Keep it
@@ -35926,10 +36229,17 @@ function sendToPty(
   // backend is rebuilt. Preserve incoming attempt N+1 in the worker queue; the
   // old early-return silently dropped it after receiver had already persisted
   // DISPATCHED.
-  if (cliRestartInProgress || !backend) {
+  if (cliRestartInProgress) {
     freshnessInputQueue.enqueueNormal(next);
     coalescePendingScheduledInputs();
     log(`Queued message while CLI backend is restarting (${pendingMessages.length} pending)`);
+    return true;
+  }
+  if (!backend) {
+    freshnessInputQueue.enqueueNormal(next);
+    coalescePendingScheduledInputs();
+    log(`Queued message while CLI backend is unavailable (${pendingMessages.length} pending)`);
+    requestMissingBackendRecovery();
     return true;
   }
   if (!cliAdapter) return false;
@@ -36180,6 +36490,7 @@ function startScreenUpdates(): void {
         let changed = false;
         let refreshed = false;
         let nativeScreen: string | undefined;
+        let footerScreen: string | undefined;
         let commitCapture: (() => void) | undefined;
         const observedAtMs = Date.now();
 
@@ -36242,12 +36553,14 @@ function startScreenUpdates(): void {
               }
             }
             nativeScreen = analyzerSnapshot;
+            footerScreen = pipeText.ansi;
           } else if (renderer) {
             const currentRenderer = renderer;
             const snap = currentRenderer.snapshot();
             content = snap.content;
             changed = snap.changed;
             nativeScreen = currentRenderer.rawSnapshot();
+            footerScreen = currentRenderer.rawSnapshot({ preserveFormatting: true });
             if (suggestionReader) {
               const cells = currentRenderer.viewportCells();
               observeSuggestion = () => promptSuggestions.observe(suggestionReader(cells), screenTurn);
@@ -36267,7 +36580,7 @@ function startScreenUpdates(): void {
           };
         }
 
-        return { content, changed, refreshed, nativeScreen, observedAtMs, commitCapture };
+        return { content, changed, refreshed, nativeScreen, footerScreen, observedAtMs, commitCapture };
       }, projectedRuntimeScreenStatus).finally(() => {
         if (captureAttempt && generalCaptureAttempt === captureAttempt) generalCaptureAttempt = undefined;
       });
@@ -36290,13 +36603,25 @@ function startScreenUpdates(): void {
 
       if (backend === capacityBackend && cliSpawnGeneration === capacityGeneration) {
         observeTraexAutoModelCapacity(lastAnalyzerSnapshot || renderer?.rawSnapshot() || snapshot.content);
-        if (snapshot.refreshed && snapshot.nativeScreen) {
+        if (snapshot.refreshed && (snapshot.footerScreen || snapshot.nativeScreen)) {
           if (typeof observeAntigravityFooterBackgroundTasks === 'function') {
-            observeAntigravityFooterBackgroundTasks(snapshot.nativeScreen);
+            observeAntigravityFooterBackgroundTasks(snapshot.footerScreen ?? snapshot.nativeScreen);
           }
-          if (status === 'idle') {
+          if (status === 'idle' && snapshot.nativeScreen) {
             publishNativeReasoningFooter(snapshot.nativeScreen, snapshot.observedAtMs);
           }
+        } else if (
+          lastInitConfig?.cliId === 'antigravity'
+          && antigravityHeldForFooterSubagents
+          && antigravityFooterSubagents === 0
+          && !isPromptReady
+          && !isFlushing
+          && !busyPatternIdleProbeTimer
+          && backendScreenEvidenceIsAuthoritativeForMutation()
+          && ((activeTurnAuthority.snapshot()?.started === true) || codexBridgeFallbackActive())
+          && typeof scheduleBusyPatternIdleProbe === 'function'
+        ) {
+          scheduleBusyPatternIdleProbe(`${cliName()} subagent-idle`);
         }
       }
       // Kimi paints its cache-expiry menu once and then sits still: the
@@ -36433,6 +36758,8 @@ function stopScreenUpdates(): void {
   lastAnalyzerSnapshot = '';
   antigravityFooterBackgroundTasks = 0;
   antigravityFooterTurnBaseline = undefined;
+  antigravityFooterSubagents = 0;
+  antigravityHeldForFooterSubagents = false;
   cancelAntigravityFoldedReconcilePending();
 }
 
@@ -37802,6 +38129,8 @@ async function spawnCliBody(
   backgroundTasksTrackedForSiblings = false;
   antigravityFooterBackgroundTasks = 0;
   antigravityFooterTurnBaseline = undefined;
+  antigravityFooterSubagents = 0;
+  antigravityHeldForFooterSubagents = false;
   bridgeQueue?.resetBackgroundTasks?.();
   const isolationRuntimeDataDir = process.env.SESSION_DATA_DIR
     ?? join(homedir(), '.botmux', 'data');
@@ -46174,6 +46503,9 @@ async function restartCliProcess(
   opts: {
     immediate?: boolean;
     preservePending?: boolean;
+    /** Keep definitely-unwritten ordinary inputs across every failed launch
+     *  in this owned recovery chain, including convergence/follow-up restarts. */
+    preserveUnwrittenInputsOnFailure?: boolean;
     /** Explicit user restart may retry unconfirmed activations once in the new generation. */
     allowUnconfirmedActivationReplay?: boolean;
     skipRestartBudget?: boolean;
@@ -46184,9 +46516,15 @@ async function restartCliProcess(
     beforeRespawn?: (retiring: { pid?: number; processScope: number[] }) => Promise<void>;
     /** Keep the Linux scratch view for the respawn (see killCli). */
     preserveScratchTreeForRespawn?: boolean;
+    /** Missing-backend recovery only: witness every restart owned by this
+     *  recovery chain. Its settlement is deferred across internal follow-ups;
+     *  external successors do not carry this callback and retire the episode. */
+    onOwnedRestartEpoch?: (restartEpoch: number) => void;
     /** Called exactly once with how this restart ended, including when it never
      *  got as far as a spawn. 'spawned' runs while input is still queued for
-     *  the replacement. A failed spawn exits the worker right after. */
+     *  the replacement. With onOwnedRestartEpoch it covers the final follow-up;
+     *  otherwise it describes the first replacement. A failed spawn exits the
+     *  worker right after. */
     onRespawnSettled?: (result: 'spawned' | 'failed' | 'superseded') => void;
   } = {},
 ): Promise<void> {
@@ -46201,6 +46539,10 @@ async function restartCliProcess(
     } catch (err) {
       log(`onRespawnSettled failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+  const failRestart = async (error: unknown): Promise<void> => {
+    if (opts.preserveUnwrittenInputsOnFailure) saveUnsentInputsForSuccessor('owned backend recovery launch failed');
+    await sendFatalWorkerErrorAndExit(error);
   };
   if (codexAutoUpgrade) {
     // This restart is abandoned; the server-loss marker must not survive to be
@@ -46224,12 +46566,17 @@ async function restartCliProcess(
     queuedActivationReceipts.clear();
     log(`In-worker CLI restart (${reason}) has an unsettled queued activation receipt; retiring worker for daemon journal recovery`);
     settleRespawn('failed');
-    void sendFatalWorkerErrorAndExit(
+    void failRestart(
       new Error(`In-worker CLI restart (${reason}) requires daemon journal recovery for unsettled queued activation`),
     );
     return;
   }
   restartEpoch = ++cliRestartEpoch;
+  try {
+    opts.onOwnedRestartEpoch?.(restartEpoch);
+  } catch (err) {
+    log(`onOwnedRestartEpoch failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
   cancelPendingCliRestart = () => settleRespawn('superseded');
   // Invalidate queued/deferred callbacks before async teardown begins. Waiting
   // until killCli/spawnCli would leave a window where an old timer can mutate
@@ -46347,7 +46694,7 @@ async function restartCliProcess(
         // cliRestartInProgress / rawInputRestartGate deliberately stay armed so no
         // input is accepted while the outcome is unknown.
         settleRespawn('failed');
-        await sendFatalWorkerErrorAndExit(new Error(
+        await failRestart(new Error(
           `restart teardown not proven: ${teardownVerdict.reason ?? 'unknown'}`,
         ));
         return;
@@ -46421,14 +46768,16 @@ async function restartCliProcess(
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             replacementSpawnInProgress = false;
             if (codexRpcEngine) armRpcStartupDialogDismiss();
-            settleRespawn('spawned');
+            // Recovery keeps its deadline and settlement across an internal
+            // follow-up. Other callers retain the first-replacement contract.
+            if (!opts.onOwnedRestartEpoch) settleRespawn('spawned');
           } catch (err) {
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             replacementSpawnInProgress = false;
             cliRestartInProgress = false;
             settleRespawn(err instanceof CliSpawnSupersededError ? 'superseded' : 'failed');
             if (err instanceof CliSpawnSupersededError) return;
-            await sendFatalWorkerErrorAndExit(err);
+            await failRestart(err);
             return;
           }
         } else {
@@ -46477,9 +46826,19 @@ async function restartCliProcess(
           // The follow-up builds from the latest settings: the pending folded
           // request owns its receipt (the stale replacement never settles it).
           adoptPendingLaunchConvergence();
-          void restartCliProcess(reason, { preservePending: true, skipRestartBudget: followup.skipRestartBudget });
+          void restartCliProcess(reason, {
+            preservePending: true, skipRestartBudget: followup.skipRestartBudget,
+            ...(opts.preserveUnwrittenInputsOnFailure ? { preserveUnwrittenInputsOnFailure: true } : {}),
+            ...(opts.onOwnedRestartEpoch ? {
+              onOwnedRestartEpoch: opts.onOwnedRestartEpoch,
+              onRespawnSettled: opts.onRespawnSettled,
+            } : {}),
+          });
           return;
         }
+        // The owned recovery chain ends only when no internal follow-up remains.
+        // Its original deadline stayed armed across every witnessed epoch.
+        if (opts.onOwnedRestartEpoch) settleRespawn('spawned');
         // A request folded in after the snapshot whose settings this
         // replacement already runs (by value) needs no respawn: it settles here.
         adoptPendingLaunchConvergence();
@@ -46508,7 +46867,7 @@ async function restartCliProcess(
       cliRestartInProgress = false;
       settleRespawn('failed');
       try {
-        await sendFatalWorkerErrorAndExit(err);
+        await failRestart(err);
       } catch { /* sendFatalWorkerErrorAndExit is already best-effort */ }
     }
   };
@@ -52708,6 +53067,27 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'message': {
+      if (fatalWorkerErrorPending) {
+        // Preserve prior admission facts: a retry of an already accepted
+        // input must not become a new "never admitted" rejection.
+        const prior = msg.turnId && msg.dispatchAttempt === undefined && !lastInitConfig?.adoptMode
+          ? ordinaryImTurnDedupe.state(msg.turnId) : undefined;
+        if (prior === 'committed') {
+          acknowledgeTurnInputCommitted(msg.turnId);
+          break;
+        }
+        if (prior === 'inflight' || (msg.turnId && (
+          pendingMessages.some(item => item.turnId === msg.turnId && item.dispatchAttempt === msg.dispatchAttempt)
+          || pendingAdoptMessages.some(item => item.turnId === msg.turnId && item.dispatchAttempt === msg.dispatchAttempt)
+          || inflightInputs.hasLiveTurn(msg.turnId)
+        ))) break;
+        if (msg.turnId) send({
+          type: 'turn_input_rejected', turnId: msg.turnId,
+          ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+          reason: 'cli_input_unavailable', rejectedBeforeAdmission: true,
+        });
+        break;
+      }
       if (lastInitConfig?.deploymentContinuation || restoredDeploymentTurnId) discardDeploymentContinuation();
       // 每轮消息都捎带 daemon 侧当前解析出的模型，覆盖 respawn 快照——理由与
       // restart 那条通道相同，但这里管的是**崩溃 park 后由消息触发的恢复重启**：
@@ -54440,6 +54820,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // The journal handoff has a new owner from this point. Retire any owned
+      // recovery before asynchronous teardown so its old deadline cannot report
+      // a false input failure while suspend is still completing.
+      missingBackendRecovery.dispose();
       // Inputs not written to the CLI yet go to the session's next worker, as
       // on a shutdown exit.
       saveUnsentInputsForSuccessor('suspend');
@@ -54586,6 +54970,7 @@ grokRuntimePollTimer.unref?.();
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
 
 function cleanup(): void {
+  missingBackendRecovery.dispose();
   clearDeferredSessionReady();
   if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
@@ -54638,6 +55023,9 @@ function shutdownWorkerForParentExit(reason: string, exitCode = 0): void {
 }
 
 async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Promise<void> {
+  // Dispose before RPC teardown yields: a missing-handle timer must never
+  // revive the CLI generation that this worker is already retiring.
+  missingBackendRecovery.dispose();
   // Retirement starts before the first await. A title/plugin/teardown continuation
   // may otherwise respawn a replacement while RPC shutdown is still waiting,
   // reviving the generation this process is supposed to retire.
