@@ -152,6 +152,17 @@ describe('BotAgentSection Codex reasoning levels from the live catalogue', () =>
     };
   }
 
+  it('restores a catalogue-only effort when a model reset is undone before saving', async () => {
+    const view = await renderWithCatalog({ model: FUTURE, reasoningEffort: 'ultra' });
+    try {
+      await view.answer({ models: [FUTURE], source: 'live', reasoningEffortsByModel: { [FUTURE]: SIX } });
+      view.pickModel('');
+      expect(view.effort().value).toBe('');
+      view.pickModel(FUTURE);
+      expect(view.effort().value).toBe('ultra');
+    } finally { view.done(); }
+  });
+
   it('keeps a saved catalogue-only level while the catalogue loads, then offers it', async () => {
     const view = await renderWithCatalog({ model: FUTURE, reasoningEffort: 'max' });
     try {
@@ -279,7 +290,7 @@ describe('BotAgentSection 主模型选择器', () => {
         bot: { ...bot, agentSelectionKey: bot.cliId } as BotDefaultsRow,
         sessionFallback: bot.cliId!,
         cliState: {
-          options: [{ id: 'codex', label: 'Codex', modelChoices: ['static-model'] }],
+          options: [{ id: bot.cliId!, label: bot.cliId!, modelChoices: ['static-model'] }],
           ttadkModelDefault: '',
           ttadkModelSuggestions: [],
         },
@@ -292,12 +303,20 @@ describe('BotAgentSection 主模型选择器', () => {
     return renderer!.root.findByProps({ id: 'bd-menu-agentModel' });
   }
 
-  it('固定过模型的 Bot 能从下拉顶部选回「跟随 CLI 默认」，保存清掉 model，重新加载仍显示跟随默认', async () => {
+  it.each([
+    { cliId: 'codex', serviceTier: 'priority', effort: 'high', savedTier: undefined, savedEffort: 'high' },
+    { cliId: 'codex-app', serviceTier: 'ultrafast', effort: 'high', savedTier: undefined, savedEffort: 'high' },
+    { cliId: 'codex', serviceTier: 'default', effort: 'high', savedTier: 'default', savedEffort: 'high' },
+    { cliId: 'traex', serviceTier: undefined, effort: 'xhigh', savedTier: undefined, savedEffort: undefined },
+    { cliId: 'traex', serviceTier: undefined, effort: 'high', savedTier: undefined, savedEffort: 'high' },
+  ])('$cliId 重选「跟随 CLI 默认」并保存，仅清除模型专属设置 ($serviceTier / $effort)', async ({
+    cliId, serviceTier, effort, savedTier, savedEffort,
+  }) => {
     dir = mkdtempSync(join(tmpdir(), 'dashboard-model-default-'));
     configPath = join(dir, 'bots.json');
     vi.stubEnv('BOTS_CONFIG', configPath);
     writeFileSync(configPath, JSON.stringify([
-      { larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex', model: PINNED_MODEL },
+      { larkAppId: appId, larkAppSecret: 'fixture', cliId, model: PINNED_MODEL, serviceTier, reasoningEffort: effort },
     ]));
     loadBotConfigs().forEach(registerBot);
     setLarkAppId(appId);
@@ -328,6 +347,7 @@ describe('BotAgentSection 主模型选择器', () => {
     expect(pinnedMenu.props.options[0]).toEqual({ value: '', label: FOLLOW_CLI_DEFAULT });
     expect(pinnedMenu.props.options.map((option: MenuOption) => option.value).slice(1, 3)).toEqual(LIVE_MODELS);
 
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBe(effort);
     act(() => pinnedMenu.props.onChange(''));
     expect(modelMenu().props.label).toBe(FOLLOW_CLI_DEFAULT);
 
@@ -337,8 +357,10 @@ describe('BotAgentSection 主模型选择器', () => {
       expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
     });
     expect(agentSaveBodies).toHaveLength(1);
-    expect(agentSaveBodies[0]).toMatchObject({ cliId: 'codex', model: '' });
+    expect(agentSaveBodies[0]).toMatchObject({ cliId, model: '' });
     expect(stored()).not.toHaveProperty('model');
+    expect(stored().serviceTier).toBe(savedTier);
+    expect(stored().reasoningEffort).toBe(savedEffort);
     expect(loadBotConfigs()[0]!.model).toBeUndefined();
 
     await renderStored();
