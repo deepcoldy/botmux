@@ -48,6 +48,11 @@ import {
   userToolResultIds,
   isMainThreadApiRequestEvent,
   isIntraTurnAttachmentEvent,
+  isClaudeStopHookFeedbackEvent,
+  isClaudeStopHookContinuationAttachment,
+  isClaudeStopHookNonBlockingErrorAttachment,
+  isClaudeStopHookBlockingSummary,
+  isClaudeStopHookStoppedContinuationEvent,
   eventTimeMs,
   hasTranscriptRole,
   backgroundTaskLaunches,
@@ -652,6 +657,11 @@ interface ClaudeTurnLiveState {
   pendingToolUseIds: Set<string>;
   apiRequestInFlight: boolean;
   awaitingPostToolAssistant: boolean;
+  /** True while a Stop-family hook reopened a provisional `end_turn` for
+   *  same-turn continuation before the model's continuation request/reply lands.
+   *  Cleared when a sibling hook halts continuation (`preventedContinuation: true`
+   *  or `hook_stopped_continuation`) or when the next model request/reply arrives. */
+  stopHookContinuationPending?: boolean;
   /** True between a manual `compact_boundary` (`trigger:"manual"`) and its
    *  paired `isCompactSummary` record so manual `/compact` does not upgrade
    *  the watchdog to `in_flight_model`. */
@@ -830,6 +840,45 @@ export class BridgeTurnQueue {
     }
     if (ev.parentUuid !== undefined) state.sawParentUuid = true;
     return state;
+  }
+
+  /** True when `turn` is held solely on a provisional assistant `stop_reason`
+   *  (not yet closed by `turn_duration`, API error, interrupt, or rate limit)
+   *  and may therefore be reopened by a Stop-hook block or same-turn continuation. */
+  private canReopenProvisionalTerminal(turn: BridgePendingTurn | null): turn is BridgePendingTurn {
+    return !!turn
+      && turn.awaitingDurationMarker === true
+      && !turn.closedByDurationMarker
+      && !turn.rateLimited
+      && (turn.terminalOutcome === undefined || turn.terminalOutcome.status === 'completed');
+  }
+
+  /** Undo provisional terminal flags from a pre-Stop-hook `end_turn` so the
+   *  same turn keeps collecting across a Stop-hook block rewrite. */
+  private reopenProvisionalTerminal(turn: BridgePendingTurn): void {
+    turn.terminalObserved = false;
+    turn.awaitingDurationMarker = false;
+    if (turn.terminalOutcome?.status === 'completed') {
+      delete turn.terminalOutcome;
+    }
+    const live = this.liveStates.get(turn);
+    if (live) live.hasTrailingVisibleText = false;
+  }
+
+  /** Re-apply provisional terminal state when a sibling Stop hook halts
+   *  continuation (`preventedContinuation: true` / `hook_stopped_continuation`)
+   *  after an earlier Stop hook in the same batch wrote blocking feedback. */
+  private restoreProvisionalTerminalFromStoppedContinuation(turn: BridgePendingTurn): void {
+    const live = this.liveStates.get(turn);
+    if (!live?.stopHookContinuationPending) return;
+    live.stopHookContinuationPending = false;
+    live.awaitingPostToolAssistant = false;
+    live.apiRequestInFlight = false;
+    live.hasTrailingVisibleText = turn.assistantUuids.length > 0;
+    live.activitySeq++;
+    turn.terminalObserved = true;
+    turn.awaitingDurationMarker = true;
+    turn.terminalOutcome ??= { status: 'completed' };
   }
 
   private extendRecentUnobservedChain(uuid: string, ev: TranscriptEvent, isProgress = false): void {
@@ -1336,12 +1385,18 @@ export class BridgeTurnQueue {
         if (!apiKey || (seen && (hasStableId || !batchMadeUuidProgress))) continue;
         if (!seen) addBoundedKey(this.seenApiRequestKeys, apiKey, MAX_SEEN_API_REQUEST_KEYS);
         this.apiRequestObservedInGeneration = true;
-        if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
-          const live = this.liveStateFor(this.collecting);
-          live.apiRequestInFlight = true;
-          live.awaitingPostToolAssistant = false;
-          live.manualCompactPending = false;
-          live.activitySeq++;
+        if (this.collecting && !this.collecting.closedByDurationMarker) {
+          if (this.canReopenProvisionalTerminal(this.collecting) && this.pendingBackgroundWake === undefined) {
+            this.reopenProvisionalTerminal(this.collecting);
+          }
+          if (!this.collecting.terminalObserved) {
+            const live = this.liveStateFor(this.collecting);
+            live.apiRequestInFlight = true;
+            live.awaitingPostToolAssistant = false;
+            live.stopHookContinuationPending = false;
+            live.manualCompactPending = false;
+            live.activitySeq++;
+          }
         }
         continue;
       }
@@ -1396,6 +1451,7 @@ export class BridgeTurnQueue {
             live.pendingToolUseIds.clear();
             live.apiRequestInFlight = false;
             live.awaitingPostToolAssistant = false;
+            live.stopHookContinuationPending = false;
             live.activitySeq++;
             this.collecting.terminalObserved = true;
             this.collecting.awaitingDurationMarker = false;
@@ -1444,7 +1500,24 @@ export class BridgeTurnQueue {
               }
             }
           } else {
-            if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
+            if (isClaudeStopHookFeedbackEvent(ev)) {
+              // Stop hook returned `{"decision":"block"}` (or blocking exit 2):
+              // Claude injects an `isMeta:true` user record ("Stop hook feedback:...")
+              // and continues the SAME turn instead of closing it at the draft's
+              // provisional `end_turn`.
+              if (this.collecting && !this.collecting.closedByDurationMarker) {
+                if (this.canReopenProvisionalTerminal(this.collecting)) {
+                  this.reopenProvisionalTerminal(this.collecting);
+                }
+                if (!this.collecting.terminalObserved) {
+                  const live = this.recordChainUuid(this.collecting, uuid, ev);
+                  live.awaitingPostToolAssistant = true;
+                  live.stopHookContinuationPending = true;
+                  live.manualCompactPending = false;
+                  live.activitySeq++;
+                }
+              }
+            } else if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
               if ((ev as any).isCompactSummary === true) {
                 const live = this.recordChainUuid(this.collecting, uuid, ev);
                 if (!live.manualCompactPending) {
@@ -1517,7 +1590,29 @@ export class BridgeTurnQueue {
         this.clearPendingBackgroundWake(pendingWakeObserver);
         this.handleTurnStart(uuid, ev, sourceJsonlPath);
       } else if (isIntraTurnAttachmentEvent(ev)) {
-        if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
+        if (isClaudeStopHookStoppedContinuationEvent(ev)) {
+          if (this.collecting && !this.collecting.closedByDurationMarker) {
+            this.recordChainUuid(this.collecting, uuid, ev);
+            this.restoreProvisionalTerminalFromStoppedContinuation(this.collecting);
+          }
+        } else if (isClaudeStopHookNonBlockingErrorAttachment(ev)) {
+          if (this.collecting && !this.collecting.closedByDurationMarker) {
+            this.recordChainUuid(this.collecting, uuid, ev);
+          }
+        } else if (isClaudeStopHookContinuationAttachment(ev)) {
+          if (this.collecting && !this.collecting.closedByDurationMarker) {
+            if (this.canReopenProvisionalTerminal(this.collecting)) {
+              this.reopenProvisionalTerminal(this.collecting);
+            }
+            if (!this.collecting.terminalObserved) {
+              const live = this.recordChainUuid(this.collecting, uuid, ev);
+              live.awaitingPostToolAssistant = true;
+              live.stopHookContinuationPending = true;
+              live.manualCompactPending = false;
+              live.activitySeq++;
+            }
+          }
+        } else if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
           const live = this.recordChainUuid(this.collecting, uuid, ev);
           live.awaitingPostToolAssistant = true;
           live.manualCompactPending = false;
@@ -1590,6 +1685,7 @@ export class BridgeTurnQueue {
               live.pendingToolUseIds.clear();
               live.apiRequestInFlight = false;
               live.awaitingPostToolAssistant = false;
+              live.stopHookContinuationPending = false;
             }
           }
           continue;
@@ -1616,6 +1712,7 @@ export class BridgeTurnQueue {
               live.pendingToolUseIds.clear();
               live.apiRequestInFlight = false;
               live.awaitingPostToolAssistant = false;
+              live.stopHookContinuationPending = false;
             }
           }
           if (this.collecting && terminalOutcome?.status !== 'rate_limited') {
@@ -1759,8 +1856,13 @@ export class BridgeTurnQueue {
           this.collecting.hasAssistantActivity = true;
           this.collecting.attributedActivitySeq
             = (this.collecting.attributedActivitySeq ?? 0) + 1;
-          const live = this.recordChainUuid(this.collecting, uuid, ev);
           const toolIds = assistantToolUseIds(ev);
+          if (this.canReopenProvisionalTerminal(this.collecting)
+            && this.pendingBackgroundWake === undefined
+            && (toolIds.length > 0 || ev.message?.stop_reason === 'pause_turn')) {
+            this.reopenProvisionalTerminal(this.collecting);
+          }
+          const live = this.recordChainUuid(this.collecting, uuid, ev);
           // Preserve `apiRequestInFlight` across intermediate streaming blocks
           // (`stop_reason: null`) so a thinking-only or narration block before a
           // large `Write`/`Edit` `tool_use` does not collapse the watchdog tier
@@ -1771,6 +1873,7 @@ export class BridgeTurnQueue {
             live.apiRequestInFlight = false;
           }
           live.awaitingPostToolAssistant = false;
+          live.stopHookContinuationPending = false;
           live.manualCompactPending = false;
           live.activitySeq++;
           for (const toolId of toolIds) live.pendingToolUseIds.add(toolId);
@@ -1826,6 +1929,7 @@ export class BridgeTurnQueue {
           live.pendingToolUseIds.clear();
           live.apiRequestInFlight = false;
           live.awaitingPostToolAssistant = false;
+          live.stopHookContinuationPending = false;
           live.activitySeq++;
           this.collecting.terminalObserved = true;
           this.collecting.awaitingDurationMarker = false;
@@ -1855,6 +1959,26 @@ export class BridgeTurnQueue {
           }
         } else if (ev.subtype === 'local_command') {
           this.recentUnobservedTurn = null;
+        } else if (ev.subtype === 'stop_hook_summary') {
+          if (this.collecting && !this.collecting.closedByDurationMarker) {
+            const live = this.recordChainUuid(this.collecting, uuid, ev);
+            if (ev.preventedContinuation === true) {
+              this.restoreProvisionalTerminalFromStoppedContinuation(this.collecting);
+            } else if (isClaudeStopHookBlockingSummary(ev)) {
+              if (this.canReopenProvisionalTerminal(this.collecting)) {
+                this.reopenProvisionalTerminal(this.collecting);
+              }
+              if (!this.collecting.terminalObserved) {
+                live.awaitingPostToolAssistant = true;
+                live.stopHookContinuationPending = true;
+                live.manualCompactPending = false;
+                live.activitySeq++;
+              }
+            }
+          } else if (!this.collecting && this.recentUnobservedTurn
+            && matchesRecentUnobservedLineage(ev, sourceJsonlPath, this.recentUnobservedTurn, Date.now())) {
+            this.extendRecentUnobservedChain(uuid, ev);
+          }
         } else if (ev.subtype !== 'away_summary') {
           if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
             this.recordChainUuid(this.collecting, uuid, ev);
