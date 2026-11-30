@@ -19353,18 +19353,27 @@ function rollbackAcceptedCodexAppDispatch(
  * @throws when the authoritative async truth is unreadable, or the retirement
  *  cannot be durably persisted — the caller (forkWorker) must abort this fork.
  */
-/** 已删除的旧秘书通知唤醒回合的 turnId 前缀，只用于升级时退役遗留账本条目。 */
-const LEGACY_SECRETARY_NOTIFICATION_TURN_PREFIX = 'secretary-notification:';
+/**
+ * 已删除的旧秘书运行时生成的 turnId 前缀，只用于升级时退役遗留账本条目：
+ * - `secretary:`：旧群秘书摘要回合 `secretary:<appId>:<chatId>:<ts>:<seq>`；
+ * - `secretary:patrol:`：旧群秘书巡查回合（同属 `secretary:` 前缀，单列便于核对）；
+ * - `secretary-notification:`：旧秘书通知唤醒回合（兼容保留）。
+ * 秘书 v2 不再生成这些前缀的回合。
+ */
+const LEGACY_SECRETARY_TURN_PREFIXES = ['secretary:', 'secretary:patrol:', 'secretary-notification:'] as const;
+function isLegacySecretaryTurnId(turnId: string): boolean {
+  return LEGACY_SECRETARY_TURN_PREFIXES.some(prefix => turnId.startsWith(prefix));
+}
 function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): void {
   const ledger = ds.session.codexAppDispatchLedger;
   if (!ledger || ledger.length === 0) return;
   const ownerLarkAppId = ds.larkAppId;
   const toRetire = ledger.filter(entry =>
     entry.state === 'accepted'
-    // 升级兼容栅栏：旧版秘书的通知唤醒回合（turnId 前缀 `secretary-notification:`）以 atMostOnce
-    // 投递，生产方已删除，但升级前留在会话账本里的 accepted 条目不能在恢复时当普通输入重放。
-    // 只按这个旧前缀 + accepted 精确退役；prepared 与普通回合不受影响。
-    && (entry.turnId.startsWith(LEGACY_SECRETARY_NOTIFICATION_TURN_PREFIX)
+    // 升级兼容栅栏：旧版秘书回合（群秘书摘要 `secretary:`、巡查 `secretary:patrol:`、通知唤醒
+    // `secretary-notification:`）的生产方已删除，但升级前留在会话账本里的 accepted 条目不能在恢复时
+    // 当普通输入重放。只按这些旧前缀 + accepted 精确退役；prepared 与普通回合不受影响。
+    && (isLegacySecretaryTurnId(entry.turnId)
     || (() => {
       // STRICT read: a present-but-unreadable / corrupt terminal file THROWS
       // (fail-closed) instead of folding into "no record" and replaying. ONLY
@@ -19420,7 +19429,7 @@ function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): 
     for (const turnId of retiredTurnIds) {
       logger.warn(
         `[${ds.session.sessionId.slice(0, 8)}] Recovery fence retired at-most-once `
-        + `Codex App dispatch turn=${turnId.slice(0, 12)} (legacy secretary notification or durable failed:dispatch_unknown; not replayed)`,
+        + `Codex App dispatch turn=${turnId.slice(0, 12)} (legacy secretary turn or durable failed:dispatch_unknown; not replayed)`,
       );
     }
     if (!hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)) {
