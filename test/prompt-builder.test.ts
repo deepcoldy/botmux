@@ -123,6 +123,7 @@ import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { BOTMUX_SHELL_HINTS, buildBotmuxShellHints, buildBotmuxSystemPromptText, feishuReplyPresentationGuidance } from '../src/adapters/cli/shared-hints.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { rmSync } from 'node:fs';
@@ -508,22 +509,25 @@ describe('local-address prompt rule removed', () => {
     en: ['cannot access files or services on the development host', 'Keep host paths, file URIs and local service addresses out of replies'],
   };
   it.each(['zh', 'en'] as const)('injects no local-address rule anywhere (%s)', locale => {
-    const fragments = OLD_RULE_FRAGMENTS[locale];
-    const systemPrompt = buildBotmuxSystemPromptText({ locale, cliId: 'claude-code' });
-    const shellHints = buildBotmuxShellHints(locale).join('\n');
-    const opening = buildNewTopicPrompt('hello', 'sid-rule', 'codex', undefined, undefined, undefined, undefined, undefined,
-      undefined, locale, undefined, { larkAppId: 'app_hides' });
-    const followUp = buildFollowUpContent('hello', 'sid-rule', { locale, larkAppId: 'app_hides' });
-    const guidance = feishuReplyPresentationGuidance(locale);
-    for (const fragment of fragments) {
-      expect(systemPrompt).not.toContain(fragment);
-      expect(shellHints).not.toContain(fragment);
-      expect(opening).not.toContain(fragment);
-      expect(followUp).not.toContain(fragment);
-      expect(guidance).not.toContain(fragment);
-    }
-    // The per-turn formatting guidance keeps its remaining safe-emphasis line.
-    expect(guidance).toBe(t('ai.followup.feishu_safe_emphasis', undefined, locale));
+    const restore = setHideLocalAddressesResolver(app => app === 'app_hides');
+    try {
+      const fragments = OLD_RULE_FRAGMENTS[locale];
+      const systemPrompt = buildBotmuxSystemPromptText({ locale, cliId: 'claude-code' });
+      const shellHints = buildBotmuxShellHints(locale).join('\n');
+      const opening = buildNewTopicPrompt('hello', 'sid-rule', 'codex', undefined, undefined, undefined, undefined, undefined,
+        undefined, locale, undefined, { larkAppId: 'app_hides' });
+      const followUp = buildFollowUpContent('hello', 'sid-rule', { locale, larkAppId: 'app_hides' });
+      const guidance = feishuReplyPresentationGuidance(locale);
+      for (const fragment of fragments) {
+        expect(systemPrompt).not.toContain(fragment);
+        expect(shellHints).not.toContain(fragment);
+        expect(opening).not.toContain(fragment);
+        expect(followUp).not.toContain(fragment);
+        expect(guidance).not.toContain(fragment);
+      }
+      // The per-turn formatting guidance keeps its remaining safe-emphasis line.
+      expect(guidance).toBe(t('ai.followup.feishu_safe_emphasis', undefined, locale));
+    } finally { restore(); }
   });
 });
 

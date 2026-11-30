@@ -17711,7 +17711,9 @@ async function cmdCard(rest: string[]): Promise<void> {
             input.uuid,
             input.messageId,
           ),
-        });
+        },
+          label => sanitizeLocalAddressText(label, localAddressContextForBot(larkAppId, session.workingDir)),
+        );
         const authority = { sessionId: sid, larkAppId, chatId: session.chatId };
         if (runtimeParsed.operation === 'bind-runtime') {
           await runtimeBridge.bind({
@@ -17772,10 +17774,6 @@ async function cmdCard(rest: string[]): Promise<void> {
           { mode: linkRefMode, sessionId: sid, appId: larkAppId },
         );
         contentInput!.content = resolved.text ?? contentInput!.content;
-        if (contentInput!.content.length > 30_000) {
-          console.error('botmux card stream: 展开 LinkRef 后内容超过 30000 字符');
-          process.exit(2);
-        }
       } else if ('summary' in parsed && parsed.summary !== undefined) {
         const linkRefPayload = { text: parsed.summary };
         const linkRefMode = await attestCardLinkRefMode(sid, linkRefPayload);
@@ -17784,14 +17782,32 @@ async function cmdCard(rest: string[]): Promise<void> {
           { mode: linkRefMode, sessionId: sid, appId: larkAppId },
         );
         parsed.summary = resolved.text ?? parsed.summary;
+      }
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
+      console.error(`botmux card stream refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+      process.exit(2);
+    }
+    // This command is a model output entry, unlike host-written CardKit prose.
+    // Sanitize only after LinkRef expansion so an expanded local target cannot
+    // bypass the policy; the shared Lark transport keeps its link-only contract.
+    try {
+      const localContext = localAddressContextForBot(larkAppId, session.workingDir);
+      if (parsed.operation === 'write') {
+        contentInput!.content = sanitizeLocalAddressText(contentInput!.content, localContext);
+        if (contentInput!.content.length > 30_000) {
+          console.error('botmux card stream: 展开 LinkRef 后内容超过 30000 字符');
+          process.exit(2);
+        }
+      } else if ('summary' in parsed && parsed.summary !== undefined) {
+        parsed.summary = sanitizeLocalAddressText(parsed.summary, localContext);
         if (parsed.summary.length > 50) {
           console.error('botmux card stream: 展开 LinkRef 后 --summary 超过 50 字符');
           process.exit(2);
         }
       }
     } catch (error) {
-      const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
-      console.error(`botmux card stream refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+      console.error('botmux card stream refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
       process.exit(2);
     }
     const store = new CardStreamStore(resolveDataDir());
@@ -17840,7 +17856,9 @@ async function cmdCard(rest: string[]): Promise<void> {
         input.uuid,
         input.messageId,
       ),
-    });
+    },
+      label => sanitizeLocalAddressText(label, localAddressContextForBot(larkAppId, session.workingDir)),
+    );
     const deps = {
       store,
       getMessageRoute: async (appId: string, messageId: string) =>
@@ -17975,6 +17993,7 @@ async function cmdCard(rest: string[]): Promise<void> {
   }
 
   let rawCard = input.rawCard;
+  let expandedCard: Record<string, unknown>;
   try {
     const normalized = normalizeInteractiveCardInput(rawCard);
     if (!normalized.ok) {
@@ -17987,10 +18006,20 @@ async function cmdCard(rest: string[]): Promise<void> {
       linkRefPayload,
       { mode: linkRefMode, sessionId: sid, appId: larkAppId },
     );
-    rawCard = JSON.stringify(resolved.card ?? normalized.card);
+    expandedCard = resolved.card ?? normalized.card;
   } catch (error) {
     const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
     console.error(`botmux card patch refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+    process.exit(2);
+  }
+  // As with botmux send, patch is a model output entry: process the expanded
+  // card before updateMessage. The transport still checks only link fields so
+  // host-written updates keep their existing prose behavior.
+  try {
+    const localContext = localAddressContextForBot(larkAppId, session.workingDir);
+    rawCard = JSON.stringify(sanitizeLocalAddressNode(expandedCard, localContext));
+  } catch (error) {
+    console.error('botmux card patch refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
     process.exit(2);
   }
   const { updateMessage } = await import('./im/lark/client.js');
