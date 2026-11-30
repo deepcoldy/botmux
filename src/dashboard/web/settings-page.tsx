@@ -37,7 +37,7 @@ import {
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
-interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean }
+interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
 
 interface DashboardSettings {
   groupNamePrefix: string;
@@ -991,6 +991,11 @@ export function SettingsBody(props: {
       s => ({ ...s, scheduleBotGrants: { ...s.scheduleBotGrants, ...patch } }),
     );
   };
+  const builtinSource = settings.maintenance.builtinCodexUpdateSource ?? 'internal';
+  const builtinSources = [
+    { value: 'internal' as const, label: tr('settings.builtinCodexOfficial') },
+    { value: 'none' as const, label: tr('botDefaults.runtimeProviderNone') },
+  ];
   const repoModeOptions = useMemo(() => [
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
@@ -1522,6 +1527,23 @@ export function SettingsBody(props: {
               }));
             }}
           />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.builtinCodexUpdateSourceHelp')}>{tr('settings.builtinCodexUpdateSource')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.builtinCodexUpdateSource')}
+              disabled={!canWrite || savingKey === 'builtinCodexUpdateSource'}
+              value={builtinSource}
+              label={dropdownLabel(builtinSources, builtinSource)}
+              options={builtinSources}
+              onChange={value => {
+                void props.onSave('builtinCodexUpdateSource', { maintenance: { builtinCodexUpdateSource: value } }, s => ({
+                  ...s,
+                  maintenance: { ...s.maintenance, builtinCodexUpdateSource: value },
+                }));
+              }}
+            />
+          </div>
           <HttpProxyRow
             value={settings.httpProxy}
             disabled={!canWrite || savingKey === 'httpProxy'}

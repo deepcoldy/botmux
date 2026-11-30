@@ -797,6 +797,79 @@ describe('probeCodexRuntimeUpdate', () => {
 });
 
 describe('runCliRuntimeUpdateAudit', () => {
+  it('prunes disabled built-in results, checks independent providers, and resumes after opt-in', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+    const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const probe = vi.fn(async (_target: CliRuntimeUpdateTarget) => ({
+      current: '1.0.0', latest: '2.0.0', managed: true, updateCommand: null,
+    }));
+    const notify = vi.fn();
+    const deps = {
+      now: () => 1000, targets: () => [builtin, custom],
+      readStore: () => store, writeStore: vi.fn(), probe, notify,
+      builtinCodexUpdateSource: () => source,
+    };
+    await runCliRuntimeUpdateAudit({ ...deps, targets: () => [builtin] });
+    expect(Object.values(store.entries)).toHaveLength(1);
+    probe.mockClear();
+    notify.mockClear();
+    source = 'none';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0].provider).toBe('self');
+    expect(Object.values(store.entries).map(entry => entry.provider)).toEqual(['self']);
+    source = 'internal';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.provider)).toEqual(['self', 'internal']);
+  });
+
+  it('removes a still-fresh built-in cache when disabled during the previous runtime check', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+    const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const result = { current: '1.0.0', latest: null, managed: true, updateCommand: null };
+    const deps = {
+      now: () => 1000, targets: () => [builtin], readStore: () => store, writeStore: vi.fn(),
+      builtinCodexUpdateSource: () => source, probe: async () => result,
+    };
+    await runCliRuntimeUpdateAudit(deps);
+    expect(Object.values(store.entries)).toHaveLength(1);
+    const probe = vi.fn(async (target: CliRuntimeUpdateTarget) => {
+      await Promise.resolve();
+      source = 'none';
+      return result;
+    });
+    await runCliRuntimeUpdateAudit({ ...deps, targets: () => [custom, builtin], probe });
+    expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+    expect(Object.values(store.entries).map(entry => entry.runtimeId)).toEqual(['vendor']);
+  });
+
+  it.each(['success', 'failure'])('drops a pending built-in probe after opt-out (%s)', async outcome => {
+    let source: 'internal' | 'none' = 'internal';
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const notify = vi.fn();
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const audit = runCliRuntimeUpdateAudit({
+      now: () => 1, targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+      readStore: () => store, writeStore: vi.fn(), builtinCodexUpdateSource: () => source, notify,
+      probe: async () => {
+        await gate;
+        if (outcome === 'failure') throw new Error('probe failed');
+        return { managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null };
+      },
+    });
+    source = 'none';
+    finish();
+    await audit;
+    expect(notify).not.toHaveBeenCalled();
+    expect(store.entries).toEqual({});
+  });
+
   it('deduplicates runtime targets, honors TTL, and notifies once per latest', async () => {
     let now = 1_000_000;
     let store: CliRuntimeUpdateStore = { entries: {} };

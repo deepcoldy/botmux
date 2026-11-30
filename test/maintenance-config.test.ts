@@ -46,6 +46,17 @@ describe('maintenance global config', () => {
     expect(readGlobalConfig().maintenance).toBeUndefined();
   });
 
+  it('round-trips the built-in Codex source independently of botmux notifications', () => {
+    mergeMaintenanceConfig({ notifyOnNewVersion: true });
+    for (const builtinCodexUpdateSource of ['none', 'internal'] as const) {
+      const parsed = parseMaintenancePatch({ builtinCodexUpdateSource });
+      expect(parsed).toEqual({ ok: true, patch: { builtinCodexUpdateSource } });
+      if (parsed.ok) mergeMaintenanceConfig(parsed.patch);
+      expect(readGlobalConfig().maintenance).toEqual({ notifyOnNewVersion: true, builtinCodexUpdateSource });
+    }
+    expect(parseMaintenancePatch({ builtinCodexUpdateSource: 'npm', notifyOnNewVersion: false }).ok).toBe(false);
+  });
+
   it('reads autoUpdate, autoRestart, and notifyOnRestart', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       maintenance: {
