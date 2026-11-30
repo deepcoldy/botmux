@@ -166,7 +166,7 @@ interface OpenConnectionOptions {
   effort?: string;
   permission: 'full' | 'smart';
   onSession?: (sessionId: string) => void;
-  onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined) => void;
+  onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
   onDisconnected?: () => void;
 }
 
@@ -789,16 +789,20 @@ class AtomcodeAcpConnection {
     this.announceRuntime();
   }
 
-  private announceRuntime(): void {
+  private announceRuntime(force = false): void {
     if (!this.runtimeSettled || this.closingRequested || this.wireClosed || this.failure) return;
     try {
-      this.onRuntimeState?.({ ...this.runtime }, this.latestReasoningEffort);
+      this.onRuntimeState?.({ ...this.runtime }, this.latestReasoningEffort, force);
     } catch { /* cosmetic metadata must not break execution */ }
   }
 
+  /** The handshake-settled snapshot is announced once per connection. Force it
+   *  through the outer session's change dedupe: a replacement worker may have
+   *  cleared its daemon runtime state while this runner survived, and the
+   *  worker-side publish dedupe absorbs the duplicate for the same worker. */
   private settleRuntime(): void {
     this.runtimeSettled = true;
-    this.announceRuntime();
+    this.announceRuntime(true);
   }
 
   /** Last server-acknowledged runtime snapshot for a forced replay to a
@@ -1030,9 +1034,9 @@ export class AtomcodeAcpSession {
               this.nativeSessionId = sessionId;
               this.opts.onSession?.(sessionId);
             },
-            onRuntimeState: (runtime, effort) => {
+            onRuntimeState: (runtime, effort, force) => {
               if (this.disposed || (opened && this.connection !== opened)) return;
-              this.publishRuntimeState(runtime, effort);
+              this.publishRuntimeState(runtime, effort, force === true);
             },
             onDisconnected: () => {
               if (opened && this.connection === opened) {
@@ -1118,17 +1122,21 @@ export class AtomcodeAcpSession {
   private publishRuntimeState(
     runtime: AtomcodeAcpRuntime,
     effort: CodexReasoningEffort | null | undefined,
+    force = false,
   ): void {
     const hasRuntimeFields = runtime.model !== undefined || runtime.reasoningEffort !== undefined;
     if ((hasRuntimeFields || this.announcedRuntime !== undefined)
-      && (this.announcedRuntime?.model !== runtime.model
+      && (force
+        || this.announcedRuntime?.model !== runtime.model
         || this.announcedRuntime?.reasoningEffort !== runtime.reasoningEffort)) {
       this.announcedRuntime = { ...runtime };
       try { this.opts.onRuntime?.({ ...runtime }); } catch { /* cosmetic metadata must not break execution */ }
     }
     const effectiveEffort = effort !== undefined ? effort : (this.hasAnnouncedReasoningEffort ? null : undefined);
     if (effectiveEffort !== undefined
-      && (!this.hasAnnouncedReasoningEffort || this.announcedReasoningEffort !== effectiveEffort)) {
+      && (force
+        || !this.hasAnnouncedReasoningEffort
+        || this.announcedReasoningEffort !== effectiveEffort)) {
       this.hasAnnouncedReasoningEffort = true;
       this.announcedReasoningEffort = effectiveEffort;
       try { this.opts.onReasoningEffort?.(effectiveEffort); } catch { /* cosmetic metadata must not break execution */ }

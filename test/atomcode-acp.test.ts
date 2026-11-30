@@ -958,6 +958,44 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     }
   });
 
+  it('re-announces the settled snapshot on a cold resume after idle release even when values are unchanged', async () => {
+    // Review R3 shape: idleTimeoutMs=0 closes the ACP connection after turn 1;
+    // turn 2 opens a fresh connection and resumes the same native session. The
+    // outer AtomcodeAcpSession keeps announcedRuntime across reconnects, so the
+    // unchanged settle snapshot is deduped away today -- a replacement worker
+    // that cleared daemon state at its generation bind would never recover the
+    // card. The settle announcement must force through the session dedupe once
+    // per connection; the same worker's publish dedupe absorbs the duplicate.
+    const f = createFixture();
+    const runtimes: unknown[] = [];
+    const efforts: unknown[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      model: 'codingplan/glm-5',
+      effort: 'high',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onRuntime: r => runtimes.push(r),
+      onReasoningEffort: e => efforts.push(e),
+    });
+    try {
+      await session.runTurn({ content: 'cold-replay-one', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(runtimes).toEqual([{ model: 'codingplan/glm-5', reasoningEffort: 'high' }]);
+      expect(efforts).toEqual(['high']);
+
+      await session.runTurn({ content: 'cold-replay-two', onUserInput: async () => ({}) }, new AbortController().signal);
+      expect(runtimes).toEqual([
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+        { model: 'codingplan/glm-5', reasoningEffort: 'high' },
+      ]);
+      expect(efforts).toEqual(['high', 'high']);
+    } finally {
+      await session.close(true);
+    }
+  });
+
   it('uses server-acknowledged effort, handles coalesced early updates, ignores failed handshakes, and keeps callbacks cosmetic', async () => {
     // 1. Server clamps requested 'max' to 'high' -> report acknowledged 'high', not requested 'max'.
     const clamp = createFixture({ ATOMCODE_ACP_SCENARIO: 'server-clamp-effort' });
