@@ -190,31 +190,34 @@ describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r
     expect(loadSecretaryState(ctx).pendingNudges[0].state).toBe('sent_unknown');
   });
 
-  it('keeps a legacy sent_unknown without claim provenance fail-closed forever', () => {
-    const { binding, ctx, task } = setup();
-    const first = claimNudgeSend(ctx, {
-      turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
-      mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
-      now: '2026-11-26T10:00:00+08:00',
-    });
-    expect(first.action).toBe('send');
-    if (first.action !== 'send') expect.unreachable();
-    const state = loadSecretaryState(ctx);
-    const pending = state.pendingNudges[0]!;
-    // Simulate a state file written before claim provenance existed.
-    delete pending.claimId;
-    delete pending.claimedAt;
-    delete pending.crossedAt;
-    const path = join(ctx.dataDir, 'secretary-v2', 'cli_allay', 'on_vogel', 'state.json');
-    writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  it.each(['identity_and_timestamp', 'claim_id_only'] as const)(
+    'keeps a legacy sent_unknown without sufficient claim provenance fail-closed: %s',
+    missing => {
+      const { binding, ctx, task } = setup();
+      const first = claimNudgeSend(ctx, {
+        turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
+        mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
+        now: '2026-11-26T10:00:00+08:00',
+      });
+      expect(first.action).toBe('send');
+      if (first.action !== 'send') expect.unreachable();
+      const state = loadSecretaryState(ctx);
+      const pending = state.pendingNudges[0]!;
+      delete pending.claimId;
+      delete pending.crossedAt;
+      if (missing === 'identity_and_timestamp') delete pending.claimedAt;
+      // claim_id_only keeps a valid old timestamp, so only the claimId guard can refuse it.
+      const path = join(ctx.dataDir, 'secretary-v2', 'cli_allay', 'on_vogel', 'state.json');
+      writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 
-    const retry = claimNudgeSend(ctx, {
-      turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
-      mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
-      expectedTaskBatchId: task.taskBatchId, now: '2026-12-26T10:00:00+08:00',
-    });
-    expect(retry.action).toBe('delivery_unknown');
-  });
+      const retry = claimNudgeSend(ctx, {
+        turnId: 'turn_legacy', requestId: 'req_legacy', ref: task.ref, targetChatId: 'oc_A',
+        mentionOpenIds: [], bodyText: 'legacy', by: 'owner', expectedBindingRevision: binding.revision,
+        expectedTaskBatchId: task.taskBatchId, now: '2026-12-26T10:00:00+08:00',
+      });
+      expect(retry.action).toBe('delivery_unknown');
+    },
+  );
 
   it('late receipt after /secretary off→on (binding revision changed) records the outcome but does not touch the current task log', () => {
     const { binding, ctx, task } = setup();
