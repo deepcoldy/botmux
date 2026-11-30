@@ -154,8 +154,10 @@ function antigravityTranscriptExistenceUnknown(conversationId: string): boolean 
  *       identical opening lines.
  */
 function historyMarker(content: string): string {
-  const prefix = content.slice(0, 40);
-  return JSON.stringify(prefix)
+  // Match the full encoded display string (not a 40-char prefix) so concurrent
+  // sessions whose follow-ups start with identical `<botmux_reminder>` or
+  // `<role>` boilerplate never falsely confirm each other's submit.
+  return JSON.stringify(content)
     .slice(1, -1)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
@@ -176,12 +178,12 @@ function historyDeltaContains(path: string, fromByte: number, marker: string): b
     closeSync(fd);
   }
   const delta = buf.toString('utf8');
-  // Each line is a self-contained JSON object; we only care that one of them
-  // is a `display` field starting with our marker. Don't bother JSON.parse —
-  // raw substring on the encoded form is sufficient and robust against
-  // partial trailing writes.
+  // Each line is a self-contained JSON object; match the full encoded display
+  // value so concurrent sessions sharing a leading boilerplate tag never
+  // collide.
+  const needle = `"display":"${marker}"`;
   for (const line of delta.split('\n')) {
-    if (!line.includes(`"display":"${marker}`)) continue;
+    if (!line.includes(needle)) continue;
     return true;
   }
   return false;

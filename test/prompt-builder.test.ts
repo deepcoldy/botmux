@@ -123,7 +123,8 @@ import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
-import { BOTMUX_SHELL_HINTS, buildBotmuxShellHints, buildBotmuxSystemPromptText, feishuReplyPresentationGuidance } from '../src/adapters/cli/shared-hints.js';
+import { BOTMUX_SHELL_HINTS, buildBotmuxShellHints, buildBotmuxSystemPromptText, feishuReplyPresentationGuidance, needsFollowUpSessionIdMarker } from '../src/adapters/cli/shared-hints.js';
+import { defaultReplyDeliveryFor } from '../src/core/reply-delivery.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -527,9 +528,13 @@ describe('local-address rule placement', () => {
       const opening = buildNewTopicPrompt('hello', 'sid-rule', 'codex', undefined, undefined, undefined, undefined, undefined,
         undefined, locale, undefined, { larkAppId: 'app_default' });
       expect(opening).not.toContain(escapeXmlTagLikeTokens(rule));
+      expect(opening).toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
+      expect(buildBotmuxSystemPromptText({ locale, hideLocalAddresses: undefined, cliId: 'claude-code' }))
+        .toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
       for (const larkAppId of ['app_default', undefined]) {
         const followUp = buildFollowUpContent('hello', 'sid-rule', { locale, larkAppId });
-        expect(followUp).toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
+        expect(followUp).not.toContain('<botmux_formatting>');
+        expect(followUp).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
         expect(followUp).not.toContain(reminder);
       }
       expect(feishuReplyPresentationGuidance(locale)).toBe(t('ai.followup.feishu_safe_emphasis', undefined, locale));
@@ -540,20 +545,27 @@ describe('local-address rule placement', () => {
 describe('buildFollowUpContent', () => {
   const SESSION_ID = 'follow-up-session-456';
 
-  it('should include <session_id> in normal mode', () => {
-    const content = buildFollowUpContent('hello', SESSION_ID);
-    expect(content).toContain(`<session_id>${SESSION_ID}</session_id>`);
+  it('includes <session_id> only for CLIs that depend on per-turn session markers', () => {
+    for (const cliId of ['kimi', 'hermes', 'doubao', 'opencode', 'opencode2', 'mimocode'] as const) {
+      expect(needsFollowUpSessionIdMarker(cliId)).toBe(true);
+      const content = buildFollowUpContent('hello', SESSION_ID, { cliId, isAdoptMode: false });
+      expect(content, cliId).toContain(`<session_id>${SESSION_ID}</session_id>`);
+    }
+    for (const cliId of ['codex', 'traex', 'coco', 'cursor', 'antigravity', 'claude-code', 'codex-app', 'grok', 'pi', 'oh-my-pi', 'genius'] as const) {
+      expect(needsFollowUpSessionIdMarker(cliId)).toBe(false);
+      const content = buildFollowUpContent('hello', SESSION_ID, { cliId, isAdoptMode: false });
+      expect(content, cliId).not.toContain('<session_id>');
+    }
+    expect(needsFollowUpSessionIdMarker(undefined)).toBe(false);
+    expect(buildFollowUpContent('hello', SESSION_ID)).not.toContain('<session_id>');
   });
 
-  it('should include <session_id> when isAdoptMode is false', () => {
-    const content = buildFollowUpContent('hello', SESSION_ID, { isAdoptMode: false });
-    expect(content).toContain(`<session_id>${SESSION_ID}</session_id>`);
-  });
-
-  it('should omit <session_id> in adopt mode', () => {
-    const content = buildFollowUpContent('hello', SESSION_ID, { isAdoptMode: true });
-    expect(content).not.toContain('<session_id>');
-    expect(content).not.toContain('Session ID');
+  it('should omit <session_id> in adopt mode even for marker-dependent CLIs', () => {
+    for (const cliId of ['kimi', 'hermes', 'doubao', 'opencode'] as const) {
+      const content = buildFollowUpContent('hello', SESSION_ID, { cliId, isAdoptMode: true });
+      expect(content, cliId).not.toContain('<session_id>');
+      expect(content, cliId).not.toContain('Session ID');
+    }
   });
 
   it('should include user content wrapped in <user_message> in all modes', () => {
@@ -598,14 +610,15 @@ describe('buildFollowUpContent', () => {
     expect(content.indexOf('<substitute_trigger>')).toBeLessThan(content.indexOf('<mentions>'));
   });
 
-  it('places stable reminder before follow-up user content', () => {
+  it('places stable reminder before follow-up user content and omits redundant tags for codex', () => {
     const content = buildFollowUpContent('hello', SESSION_ID, {
       cliId: 'codex',
       sender: { openId: 'ou_sender', type: 'user', name: 'Sender' },
       mentions: [{ name: 'Bob', openId: 'ou_bob' }],
     });
 
-    expect(content.indexOf('<session_id>')).toBeLessThan(content.indexOf('<botmux_reminder>'));
+    expect(content).not.toContain('<session_id>');
+    expect(content).not.toContain('<botmux_formatting>');
     expect(content.indexOf('<botmux_reminder>')).toBeLessThan(content.indexOf('<user_message>'));
     expect(content.indexOf('<sender ')).toBeGreaterThan(content.indexOf('</user_message>'));
     expect(content.indexOf('<mentions>')).toBeGreaterThan(content.indexOf('</user_message>'));
@@ -617,6 +630,11 @@ describe('buildFollowUpContent', () => {
     expect(content).not.toContain('别因「无输出」提示重发');
     expect(content).not.toContain('JSON.stringify');
     expect(content).not.toContain('botmux skill show botmux-send');
+
+    // Marker-dependent CLIs still place <session_id> before <botmux_reminder>.
+    const kimiContent = buildFollowUpContent('hello', SESSION_ID, { cliId: 'kimi' });
+    expect(kimiContent.indexOf(`<session_id>${SESSION_ID}</session_id>`)).toBeGreaterThanOrEqual(0);
+    expect(kimiContent.indexOf('<session_id>')).toBeLessThan(kimiContent.indexOf('<botmux_reminder>'));
   });
 
   it('carries the anti-resend reminder variant when config.noVisibleOutputHint is ON', () => {
@@ -1266,27 +1284,39 @@ describe('replyDelivery=transcript envelope', () => {
     expect(doubao).not.toContain('botmux send');
   });
 
-  it('transcript + claude-code 续轮：只注入格式提示，非 solo 保留壳与 sender', () => {
+  it('transcript + claude-code 续轮：不再重复注入格式/位置/提醒，非 solo 保留壳与 sender', () => {
     mockBotConfig.replyDelivery = 'transcript';
-    const out = buildFollowUpContent('继续', 'sess-t1', { ...base, cliId: 'claude-code', attachments, mentions });
+    const out = buildFollowUpContent('继续', 'sess-t1', {
+      ...base,
+      cliId: 'claude-code',
+      attachments,
+      mentions,
+      messageLocation: { messageId: 'om_same_chat' },
+    });
     expect(out).not.toContain('<botmux_reminder>');
-    expect(out).toContain('<botmux_formatting>');
-    expect(out).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
-    expect(out).not.toMatch(/<botmux_formatting>[^<]*botmux send/);
-    expect(out).not.toMatch(/<botmux_formatting>[^<]*BOTMUX_NOTHING_TO_SEND/);
+    expect(out).not.toContain('<botmux_formatting>');
+    expect(out).not.toContain('<session_id>');
+    expect(out).not.toContain('<message_location');
     expect(out).toContain('<user_message>\n继续\n</user_message>');
     expect(out).toContain('<sender ');
     expect(out).toContain('<attachments');
     expect(out).toContain('<mentions>');
   });
 
-  it('transcript + solo 续轮：裸文本 + [附件]/[@提及] 行，自 @ 被剥、无壳无 sender', () => {
+  it('transcript + solo 续轮：裸文本 + [附件]/[@提及] 行，自 @ 被剥、无任何内部 XML 壳', () => {
     mockBotConfig.replyDelivery = 'transcript';
     const out = buildFollowUpContent('@Bot 帮我看下', 'sess-t2', {
-      ...base, cliId: 'claude-code', attachments, mentions, solo: true, selfMention,
+      ...base,
+      cliId: 'claude-code',
+      attachments,
+      mentions,
+      solo: true,
+      selfMention,
+      messageLocation: { messageId: 'om_same_solo' },
     });
     expect(out).not.toContain('<botmux_reminder>');
-    expect(out).toContain('<botmux_formatting>');
+    expect(out).not.toContain('<botmux_formatting>');
+    expect(out).not.toContain('<message_location');
     expect(out).not.toContain('<user_message>');
     expect(out).not.toContain('<sender');
     expect(out).not.toContain('<attachments');
@@ -1295,6 +1325,126 @@ describe('replyDelivery=transcript envelope', () => {
     expect(out).toContain('[附件]\n- x.jpg (/tmp/x.jpg)');
     expect(out).toContain('[@提及]\n- @Alice');
     expect(out).not.toContain('- @Bot');
+  });
+
+  it('transcript 模式跨群续轮（crossChatOrigin）：无论非 solo 还是 solo bare 都保留 <message_location> 与 <cross_chat_reply_hint>', () => {
+    mockBotConfig.replyDelivery = 'transcript';
+    const crossLocation = {
+      messageId: 'om_cross_reply',
+      rootMessageId: 'om_followed_root',
+      crossChatOrigin: {
+        sourceChatId: 'oc_source',
+        followedChatId: 'oc_followed',
+        followedRootMessageId: 'om_followed_root',
+      },
+    };
+    for (const cliId of ['codex', 'claude-code'] as const) {
+      for (const solo of [false, true]) {
+        const out = buildFollowUpContent('跨群跟进', `sess-cross-${cliId}-${solo}`, {
+          ...base,
+          cliId,
+          solo,
+          selfMention,
+          messageLocation: crossLocation,
+        });
+        expect(out, `${cliId} solo=${solo}`).toContain('<message_location message_id="om_cross_reply"');
+        expect(out, `${cliId} solo=${solo}`).toContain('<cross_chat_reply_hint ');
+        expect(out, `${cliId} solo=${solo}`).toContain('oc_followed');
+        expect(out, `${cliId} solo=${solo}`).not.toContain('<botmux_formatting>');
+        expect(out, `${cliId} solo=${solo}`).not.toContain('<botmux_reminder>');
+        expect(out, `${cliId} solo=${solo}`).not.toContain('<session_id>');
+      }
+    }
+  });
+
+  it('Codex / Claude Code 首轮 vs 续轮（send 与 transcript 双模式）瘦身契约与默认策略不变', () => {
+    expect(defaultReplyDeliveryFor('doubao')).toBe('transcript');
+    expect(defaultReplyDeliveryFor('codex')).toBe('send');
+    expect(defaultReplyDeliveryFor('claude-code')).toBe('send');
+
+    const emphasis = t('ai.followup.feishu_safe_emphasis', undefined, 'zh');
+    const sameLoc = { messageId: 'om_msg_1', rootMessageId: 'om_root_1' };
+
+    // 1. send 模式：Codex 首轮带 <session_id> + <botmux_formatting>，续轮去掉二者、保留 reminder + message_location；
+    //    Claude Code 系统提示带格式规则，首轮/续轮均不重复塞 <botmux_formatting>/<session_id>。
+    mockBotConfig.replyDelivery = 'send';
+    const codexOpenSend = buildNewTopicPrompt('开场', 'sid-m1', 'codex', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
+    expect(codexOpenSend).toContain('<session_id>sid-m1</session_id>');
+    expect(codexOpenSend).toContain(`<botmux_formatting>${emphasis}</botmux_formatting>`);
+
+    const codexFollowSend = buildFollowUpContent('继续', 'sid-m1', { ...base, cliId: 'codex', messageLocation: sameLoc });
+    expect(codexFollowSend).not.toContain('<session_id>');
+    expect(codexFollowSend).not.toContain('<botmux_formatting>');
+    expect(codexFollowSend).toContain('<botmux_reminder>');
+    expect(codexFollowSend).toContain('<message_location message_id="om_msg_1"');
+
+    const claudeSysSend = buildBotmuxSystemPromptText({ locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', hideLocalAddresses: false, cliId: 'claude-code' });
+    expect(claudeSysSend).toContain(emphasis);
+    const claudeOpenSend = buildNewTopicPrompt('开场', 'sid-m2', 'claude-code', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
+    expect(claudeOpenSend).not.toContain('<botmux_formatting>');
+    expect(claudeOpenSend).not.toContain('<session_id>');
+    const claudeFollowSend = buildFollowUpContent('继续', 'sid-m2', { ...base, cliId: 'claude-code', messageLocation: sameLoc });
+    expect(claudeFollowSend).not.toContain('<botmux_formatting>');
+    expect(claudeFollowSend).not.toContain('<session_id>');
+    expect(claudeFollowSend).toContain('<botmux_reminder>');
+    expect(claudeFollowSend).toContain('<message_location message_id="om_msg_1"');
+
+    // 2. transcript 模式：同群续轮四类噪音标签全清（非 solo 仅留 <user_message> + <sender>，solo 裸文本）。
+    mockBotConfig.replyDelivery = 'transcript';
+    const claudeSysTranscript = buildBotmuxSystemPromptText({
+      locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', replyDelivery: 'transcript', hideLocalAddresses: false, cliId: 'claude-code',
+    });
+    expect(claudeSysTranscript).toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, hideLocalAddresses: false, cliId: 'claude-code' })).not.toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', hideLocalAddresses: false, cliId: 'mira' })).not.toContain(emphasis);
+
+    const codexOpenTranscript = buildNewTopicPrompt('开场', 'sid-m3', 'codex', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
+    expect(codexOpenTranscript).toContain('<session_id>sid-m3</session_id>');
+    expect(codexOpenTranscript).toContain(`<botmux_formatting>${emphasis}</botmux_formatting>`);
+
+    const codexFollowTranscript = buildFollowUpContent('继续', 'sid-m3', { ...base, cliId: 'codex', messageLocation: sameLoc });
+    expect(codexFollowTranscript).not.toContain('<session_id>');
+    expect(codexFollowTranscript).not.toContain('<botmux_formatting>');
+    expect(codexFollowTranscript).not.toContain('<botmux_reminder>');
+    expect(codexFollowTranscript).not.toContain('<message_location');
+    expect(codexFollowTranscript).toContain('<user_message>\n继续\n</user_message>');
+
+    const codexBareTranscript = buildFollowUpContent('继续', 'sid-m3', { ...base, cliId: 'codex', solo: true, selfMention, messageLocation: sameLoc });
+    expect(codexBareTranscript).toBe('继续');
+
+    // 3. 冷重拉（buildReforkCliInput）：非 injectsSessionContext CLI 补发一次 <botmux_formatting>（及 <session_id>），
+    //    injectsSessionContext CLI（claude-code）已走系统提示，不再塞进续轮正文。
+    mockBotConfig.replyDelivery = 'send';
+    const reforkDs = {
+      session: { sessionId: 'sid-refork', chatId: 'oc_1', rootMessageId: 'om_root', title: 't', status: 'active', createdAt: '2026-01-01T00:00:00.000Z' },
+      worker: null, workerPort: null, workerToken: null, larkAppId: 'app_test', chatId: 'oc_1', chatType: 'group', scope: 'thread',
+      spawnedAt: 0, cliVersion: '1.0.0', lastMessageAt: 0, hasHistory: true,
+    } as unknown as DaemonSession;
+    const codexRefork = buildReforkCliInput(reforkDs, '冷重拉', { cliId: 'codex' }).content;
+    expect(codexRefork).toContain(`<botmux_formatting>${emphasis}</botmux_formatting>`);
+    expect(codexRefork).toContain('<session_id>sid-refork</session_id>');
+    const claudeRefork = buildReforkCliInput(reforkDs, '冷重拉', { cliId: 'claude-code' }).content;
+    expect(claudeRefork).not.toContain('<botmux_formatting>');
+    expect(claudeRefork).not.toContain('<session_id>');
+
+    // 4. dsh + dshRuntime='tui'：worker 实际启动 dsh-tui（无 runner preamble），
+    //    首轮与冷重拉按 dsh-tui 注入 <botmux_formatting>，而 headless dsh 不重复塞。
+    const dshHeadlessOpen = buildNewTopicPrompt('开场', 'sid-dsh-1', 'dsh', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
+    expect(dshHeadlessOpen).not.toContain('<botmux_formatting>');
+    mockBotConfig.dshRuntime = 'tui';
+    try {
+      const dshTuiOpen = buildNewTopicPrompt('开场', 'sid-dsh-2', 'dsh', undefined, undefined, undefined, undefined, undefined,
+        { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
+      expect(dshTuiOpen).toContain(`<botmux_formatting>${emphasis}</botmux_formatting>`);
+      const dshTuiFollow = buildFollowUpContent('继续', 'sid-dsh-2', { ...base, cliId: 'dsh' });
+      expect(dshTuiFollow).not.toContain('<botmux_formatting>');
+    } finally {
+      delete mockBotConfig.dshRuntime;
+    }
   });
 
   it('transcript + solo：cursor 与其它转写 CLI 一样去壳去 reminder（#932 起普通 spawn 也有转写采集）', () => {

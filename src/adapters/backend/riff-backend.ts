@@ -16,6 +16,7 @@ import { detectImageFormat } from '../../core/attachment-image-format.js';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import type { RiffHostBinding } from '../../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
+import { t } from '../../i18n/index.js';
 
 /**
  * Fallback system prompt injected into every riff task when no explicit
@@ -46,6 +47,7 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   'When to send: key conclusions, plans (wait for user approval before acting), final results, progress updates. A bare `print`/`echo` does NOT count as a reply.',
   'COMPLETION CONTRACT: a turn is complete ONLY after `botmux send` actually ran and printed ✓ success. Writing the answer solely in your final report/output does NOT reach the user — always run `botmux send` first, then summarize in the report.',
   'Keep final answers concise. For images/files: write them to disk then send via `botmux send --images/--files`.',
+  t('ai.followup.feishu_safe_emphasis', undefined, 'en'),
   '',
   'LAST-RESORT fallback (only if no host-tools binding is provided and the npm install itself fails): call the Feishu Open API directly with the injected BOTMUX_LARK_APP_ID/SECRET — fetch a tenant_access_token, then POST im/v1/messages?receive_id_type=chat_id to BOTMUX_CHAT_ID. Still never use non-BOTMUX credentials.',
 ].join('\n');

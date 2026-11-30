@@ -177,10 +177,18 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).toContain('request_user_input');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
-    // Same runner, same identity, without the flag: the existing instructions.
+    // Same runner, same identity, without the flag: the existing instructions
+    // plus the session-level Feishu formatting guidance (omitted on native).
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    if (locale === 'zh') {
+      expect(bare).toContain('短进度优先纯文本');
+      expect(native).not.toContain('短进度优先纯文本');
+    } else {
+      expect(bare).toContain('Prefer plain text for short progress updates');
+      expect(native).not.toContain('Prefer plain text for short progress updates');
+    }
   });
 
   it('a configured display name still reaches the identity', async () => {

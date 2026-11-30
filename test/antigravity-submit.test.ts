@@ -282,6 +282,19 @@ describe('antigravity writeInput — single-Enter submit', () => {
     expect(writes).toHaveLength(1);
   });
 
+  it('does not falsely confirm when a sibling session appends a prompt sharing the same 40-char reminder prefix', async () => {
+    resetHistory();
+    const sharedPrefix = '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n';
+    const promptA = `${sharedPrefix}<message_location message_id="om_A" placement="chat" />\n\n<user_message>\nA\n</user_message>`;
+    const promptB = `${sharedPrefix}<message_location message_id="om_B" placement="chat" />\n\n<user_message>\nB\n</user_message>`;
+    const selected = adapterForVersion('1.5.4');
+    // Session A's Enter is dropped; sibling Session B submits an unrelated turn
+    // whose first >40 chars match Session A's <botmux_reminder>.
+    const fake = makePty({ onEnter: () => appendHistory(promptB) });
+    const res = await selected.writeInput(fake.pty, promptA);
+    expect(res?.submitted).toBe(false);
+  });
+
   it('keeps version selection local to each launch and resets it on unknown launches', async () => {
     resetHistory();
     const content = 'one\ntwo';

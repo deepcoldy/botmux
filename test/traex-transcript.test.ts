@@ -14,6 +14,7 @@ import {
   drainTraexRollout,
   findTraexRolloutSetByPid,
   findTraexRolloutBySessionId,
+  findTraexSessionIdByBotmuxSessionId,
   findTraexThreadByPid,
   readLatestTraexRuntime,
   traexHistoryMatchDelta,
@@ -3156,6 +3157,11 @@ describe('TraeX native thread metadata', () => {
     expect(readTraexThreadTitle('external-renamed', dbPath)).toBe('Release checklist');
     expect(readTraexThreadDetails(['botmux-laundered'], dbPath).get('botmux-laundered')?.botmuxOrigin).toBe(true);
     expect(readTraexThreadTitle('botmux-laundered', dbPath)).toBeUndefined();
+    // TraeX 0.210+ rewrites first_user_message to a later follow-up (which no
+    // longer repeats <session_id>), while preview keeps the original opening
+    // prompt — fallback session-id lookup must still resolve the thread.
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('botmux-laundered');
   });
 
   it('marks a botmux v3 goal worker as botmux-origin but keeps a user-run goal session', () => {
