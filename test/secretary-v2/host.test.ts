@@ -486,6 +486,22 @@ describe('secretary v2 wiring helpers', () => {
     expect(secretaryFactsForLiveTurn({ ...input, origin: undefined })).toBeNull();
   });
 
+  it('accepts a topic reply routed back into the root DM session, scoped to the real inbound topic', () => {
+    // 私聊会话发进群的话题根被主人回复：路由把回合交给私聊会话，但飞书事件里的 chat 是群。
+    const sender = { sender_type: 'user', sender_id: { open_id: OWNER_OPEN, union_id: OWNER_UNION } };
+    const inbound = secretaryFactsForInbound({
+      data: { sender, message: { message_id: 'om_routed', chat_id: GROUP, chat_type: 'group', thread_id: 'omt_1', root_id: TOPIC } },
+      chatId: DM, scope: 'chat', anchor: 'om_routed',
+    });
+    expect(inbound).toMatchObject({ chatId: GROUP, topicId: TOPIC });
+    rememberSecretaryInbound(APP, 'om_routed', { chatId: GROUP, topicId: TOPIC, senderType: 'user', unionId: OWNER_UNION });
+    const live = { larkAppId: APP, sessionId: 's', chatId: DM, workerGeneration: 1, origin: { turnId: 'om_routed' } };
+    expect(secretaryFactsForLiveTurn({ ...live, rootDmChatId: DM })).toMatchObject({ chatId: GROUP, topicId: TOPIC });
+    // 没有活体绑定的根私聊、或会话不是根私聊：仍按原规则拒绝。
+    expect(secretaryFactsForLiveTurn(live)).toBeNull();
+    expect(secretaryFactsForLiveTurn({ ...live, chatId: OTHER, rootDmChatId: DM })).toBeNull();
+  });
+
   it('parses CLI arguments and re-validates the body on the daemon side', () => {
     const stdin = () => 'from stdin';
     expect(parseSecretaryV2Args(['task', 'new', '--title', 'T', '--assignee', EXEC_APP, '--chat', GROUP], stdin))

@@ -132,7 +132,9 @@ export function secretaryFactsForInbound(input: {
     sessionId: '',
     turnId: String(message.message_id ?? ''),
     workerGeneration: 0,
-    chatId: input.chatId,
+    // 以飞书事件里消息真正所在的会话为准：跨会话回流（如私聊会话发进群的话题根被回复）时，
+    // 路由给的是会话所在 chat，但范围必须按消息实际来源的群/话题判定。
+    chatId: typeof message.chat_id === 'string' && message.chat_id ? message.chat_id : input.chatId,
     ...(topicId ? { topicId } : {}),
     ...(mentionedBots.length ? { mentionedBots } : {}),
     caller: {
@@ -155,6 +157,8 @@ export function secretaryFactsForLiveTurn(input: {
     trustedCaller?: { source?: string; senderType?: 'user' | 'bot'; requestUserUnionId?: string; requestUserOpenId?: string } | null;
   };
   scheduled?: (turnId: string) => { verified: boolean; liveFire: boolean; creatorUnionId?: string };
+  /** 当前绑定的根私聊 chat。根私聊会话管着整棵树，下级群/话题的回复被路由回它时，按入站来源放行。 */
+  rootDmChatId?: string;
 }): SecretaryTurnFacts | null {
   const turnId = input.origin?.identityTurnId ?? input.origin?.turnId;
   if (!turnId) return null;
@@ -169,7 +173,9 @@ export function secretaryFactsForLiveTurn(input: {
     };
   }
   const record = secretaryInboundFor(input.larkAppId, turnId);
-  if (!record || record.chatId !== input.chatId) return null;
+  if (!record) return null;
+  const routedIntoRoot = !!input.rootDmChatId && input.chatId === input.rootDmChatId;
+  if (record.chatId !== input.chatId && !routedIntoRoot) return null;
   return {
     ...base,
     chatId: record.chatId,

@@ -84,6 +84,7 @@ import { botsInfoObjectEntries, isBotsInfoNameEntry, normalizeBotsInfoRouteEntri
 import { readBotsInfoJson } from './services/bots-info-cache.js';
 import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn } from './secretary-v2/host.js';
 import { createSecretaryV2Deps, secretaryFactsForInbound, secretaryFactsForLiveTurn } from './secretary-v2/daemon-wiring.js';
+import { getBinding as getSecretaryV2Binding } from './secretary-v2/bindings.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
@@ -10511,6 +10512,10 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
       chatId: current.chatId,
       workerGeneration: current.workerGeneration ?? 0,
       origin: current.managedTurnOrigin,
+      rootDmChatId: (() => {
+        const binding = getSecretaryV2Binding(config.session.dataDir, current.larkAppId);
+        return binding?.status === 'on' ? binding.dmChatId : undefined;
+      })(),
       scheduled: turnId => {
         const taskId = parseScheduledTurnId(turnId);
         const task = taskId ? readScheduledTaskFromAuthority(scheduleAuthorityStore, current.larkAppId, taskId) : undefined;
