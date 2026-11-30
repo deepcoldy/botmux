@@ -13860,7 +13860,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }
-      if (selected.wrapperCli && savedPairUnchanged) {
+      if (selected.cliId === 'codex' && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId && savedPairUnchanged) {
         availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
       }
       if (nextReasoningEffort && effortModels.some(candidate =>
