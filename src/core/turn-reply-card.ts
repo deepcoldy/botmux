@@ -29,6 +29,7 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
+import { readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
   type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
@@ -261,11 +262,21 @@ export async function updateTurnReplyCard(
     render: (record: import('../services/turn-reply-card.js').TurnReplyCardRecord) => {
       const cfg = getBot(ds.larkAppId).config;
       const presentation = replyCardPresentation(cfg, ds.chatId);
+      const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+      const taskProgress = readRenderableSessionTaskProgress({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        cliId: cli,
+        cliSessionId: ds.session.cliSessionId,
+        cwd: ds.workingDir ?? ds.session.workingDir,
+        fresh: event.kind === 'final' || event.kind === 'terminal',
+      });
       const raw = buildTurnReplyCard(record, {
         ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
+        ...(taskProgress ? { taskProgress } : {}),
       });
       // A failed final can be published before its ordered terminal has recorded
       // lastFailedTurn. Later terminal refreshes re-read that exact session/turn
@@ -650,10 +661,22 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
         : sendMessage(record.larkAppId, record.chatId, content, 'file', uuid, undefined, { beforeWrite: beforeEffect });
     },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
-    render: state => prepareLocalAddressContent(buildTurnReplyCard(state, {
-      ...replyCardPresentation(getBot(record.larkAppId).config, record.chatId),
-      locale: localeForBot(record.larkAppId), canStop: false,
-    }), 'interactive', localContext),
+    render: state => {
+      const botCfg = getBot(record.larkAppId).config;
+      const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
+      const taskProgress = readRenderableSessionTaskProgress({
+        larkAppId: record.larkAppId,
+        sessionId: record.sessionId,
+        cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
+        cliSessionId: sess?.cliSessionId,
+        cwd: sess?.workingDir,
+      });
+      return prepareLocalAddressContent(buildTurnReplyCard(state, {
+        ...replyCardPresentation(botCfg, record.chatId),
+        locale: localeForBot(record.larkAppId), canStop: false,
+        ...(taskProgress ? { taskProgress } : {}),
+      }), 'interactive', localContext);
+    },
   }));
 }
 

@@ -33,6 +33,8 @@ import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
@@ -1127,6 +1129,18 @@ function pushStreamBody(
       });
     }
     elements.push({ tag: 'hr' });
+  }
+  if (usage?.taskProgress) {
+    const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
+    const planElements = buildTaskProgressElements(usage.taskProgress, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: settledIdle,
+      locale: locale === 'en' ? 'en' : 'zh',
+      schemaVersion: '1.0',
+    });
+    if (planElements.length > 0) {
+      elements.push(...planElements);
+    }
   }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by

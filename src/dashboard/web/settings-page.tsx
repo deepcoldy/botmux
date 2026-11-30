@@ -45,6 +45,8 @@ interface DashboardSettings {
   worktreeRoot: string;
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard?: boolean;
+  taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -239,6 +241,12 @@ export function parseSettings(s: any): DashboardSettings {
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
     publicReadOnly: s?.publicReadOnly === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    taskProgressInCard: s?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
+      && Number.isFinite(s.taskProgressMinSteps)
+      && s.taskProgressMinSteps >= 2 && s.taskProgressMinSteps <= 10
+      ? Math.round(s.taskProgressMinSteps)
+      : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     chatBotDiscovery: s?.chatBotDiscovery !== false,
@@ -960,7 +968,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -1063,6 +1071,38 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
           />
+          <ToggleRow
+            title={tr('settings.taskProgressInCard')}
+            help={tr('settings.taskProgressInCardHelp')}
+            checked={settings.taskProgressInCard === true}
+            disabled={dis || savingKey === 'taskProgressInCard'}
+            dataAction="toggle-task-progress-in-card"
+            onChange={value => saveBoolean('taskProgressInCard', value)}
+          />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.taskProgressMinStepsHelp')}>{tr('settings.taskProgressMinSteps')}</FieldTitle>
+            <DropdownMenu
+              id="settings-menu-taskProgressMinSteps"
+              className="settings-field-menu"
+              ariaLabel={tr('settings.taskProgressMinSteps')}
+              disabled={dis || savingKey === 'taskProgressMinSteps'}
+              value={String(settings.taskProgressMinSteps ?? 3)}
+              label={tr('settings.taskProgressMinStepsOption', { steps: settings.taskProgressMinSteps ?? 3 })}
+              options={[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => ({
+                value: String(n),
+                label: tr('settings.taskProgressMinStepsOption', { steps: n }),
+              }))}
+              onChange={value => {
+                const nextSteps = Number(value);
+                if (!Number.isInteger(nextSteps) || nextSteps < 2 || nextSteps > 10) return;
+                void props.onSave(
+                  'taskProgressMinSteps',
+                  { taskProgressMinSteps: nextSteps },
+                  cur => ({ ...cur, taskProgressMinSteps: nextSteps }),
+                );
+              }}
+            />
+          </div>
           <ToggleRow
             title={tr('settings.stuckCardInitiatorKeys')}
             help={tr('settings.stuckCardInitiatorKeysHelp')}

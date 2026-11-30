@@ -1293,6 +1293,8 @@ interface ResolvedDashboardSettings {
   worktreeRoot: string;
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard: boolean;
+  taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default ON. */
@@ -2056,6 +2058,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     worktreeRoot: global.worktreeRoot ?? '',
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
+    taskProgressInCard: dashboard.taskProgressInCard === true,
+    taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
     enableLocalCliOpen: dashboard.enableLocalCliOpen === true,
     localCliOpenMode: dashboard.localCliOpenMode ?? 'attach',
     chatBotDiscovery: dashboard.chatBotDiscovery !== false, // default ON

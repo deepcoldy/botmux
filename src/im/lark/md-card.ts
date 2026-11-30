@@ -401,6 +401,8 @@ export type LocalHomeLinkMode = 'filesystem' | 'lexical' | 'disabled';
  * Missing facts are omitted independently and must never be estimated. */
 export interface CardUsageSnapshot {
   modelPin?: ReturnType<typeof import('../../core/model-pin.js').modelPinView>;
+  /** 旁路提取的话题内任务步骤与关联子话题 / 原生 Subagent 进度（受开关与 >=N 步门控控制）。 */
+  taskProgress?: import('../../services/session-task-progress.js').SessionTaskProgressSnapshot;
   context: {
     usedTokens: number;
     windowTokens?: number;

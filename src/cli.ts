@@ -262,6 +262,7 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
+import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -17098,13 +17099,25 @@ async function cmdSend(
                 beginScheduledProviderEffect();
               }),
             isWithdrawn: error => error instanceof MessageWithdrawnError,
-            render: record => attachOncallGroupButton(buildTurnReplyCard(record, {
-              ...replyCardPresentation(getBot(appId).config, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
-              showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
-              canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
-              preserveStoredAskFooter: true,
-            }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
-              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink }),
+            render: record => {
+              const botCfg = getBot(appId).config;
+              const taskProgress = readRenderableSessionTaskProgress({
+                larkAppId: appId,
+                sessionId: sid,
+                cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId,
+                cliSessionId: s.cliSessionId,
+                cwd: s.workingDir,
+                fresh: effectiveResponseKind === 'final',
+              });
+              return attachOncallGroupButton(buildTurnReplyCard(record, {
+                ...replyCardPresentation(botCfg, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
+                showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
+                canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
+                preserveStoredAskFooter: true,
+                ...(taskProgress ? { taskProgress } : {}),
+              }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
+                phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink });
+            },
             sendOverflow: async (fullText, uuid) => {
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
