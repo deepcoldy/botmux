@@ -25226,6 +25226,7 @@ function setupWorkerHandlers(
       if (id) return `\`${id}\``;
       return masked ?? 'unknown';
     };
+    let settledLimitedStatus = false;
     const rotationDecision = tryAntigravityQuotaAutoRotate({
       effectiveCliId,
       usageLimit: limit,
@@ -25324,6 +25325,7 @@ function setupWorkerHandlers(
           ds.usageLimitTurnScope = undefined;
           if (ds.lastScreenStatus === 'limited') {
             ds.lastScreenStatus = 'idle';
+            settledLimitedStatus = true;
           }
           bumpStreamCardStatusRevision(ds);
         }
@@ -25460,6 +25462,17 @@ function setupWorkerHandlers(
         });
       },
       notifyManualReplayNeeded: ({ toId, toEmail }) => {
+        // A safe auto-replay will produce its own working edge. For manual
+        // continuation the next ready frame may be idle → idle, so the
+        // durable settlement itself must publish the recovered state.
+        const ownsRecoveredStatus = () => ownsLifecycleMutation() && ds.session.status === 'active'
+          && ds.lastScreenStatus === 'idle' && !ds.usageLimit;
+        if (settledLimitedStatus && ownsRecoveredStatus()) {
+          if (!managedAuxUiSuppressed(frameTurnId, dispatchAttempt)) {
+            reconcilePostedStartingCard(ds, turnId, -1, undefined, { owns: ownsRecoveredStatus, retryOnFailure: true });
+          }
+          publishUsageLimitRecovery('idle', turnId);
+        }
         const text = tr('worker.agy_rotate.replay_manual', {
           toAccount: formatAccountLabel(toId, toEmail),
         }, loc);
