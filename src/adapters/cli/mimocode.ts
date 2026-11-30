@@ -20,6 +20,12 @@ export function createMiMoCodeAdapter(pathOverride?: string) {
       mimocodeCachePath(),
     ],
     dbPath: mimocodeDbPath,
+    // MiMoCode shares the OpenCode-like session DB / resume target lookup
+    // (buildResumeCommand + checkResumeTargetExists against mimocodeDbPath).
+    // Without this bit the resume-fresh policy treats a DB-backed resume as a
+    // fresh start and projects the wrong receipt/card (#3087, follow-up #3035);
+    // opencode / opencode2 / kimi all set the same capability.
+    resumeFindsOwnSession: true,
     skillsDir: `${mimocodeConfigPath()}/skills`,
     hookConfigPath: `${mimocodeConfigPath()}/plugin/botmux-ask.js`,
     modelListArgs: ['models'],
