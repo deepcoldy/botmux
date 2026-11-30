@@ -997,6 +997,7 @@ export async function fetchDetectedModels(
   source: 'live' | 'static';
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
+  capabilityStatus?: 'confirmed' | 'unconfirmed';
 } | null> {
   try {
     const query = new URLSearchParams({ key });
@@ -1037,6 +1038,7 @@ export async function fetchDetectedModels(
     return {
       models,
       source,
+      ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),
       ...(reasoningEffortsByModel ? { reasoningEffortsByModel } : {}),
     };

@@ -8,7 +8,8 @@ import { larkUserNative } from '../src/services/trigger-user-auth.js';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 
-vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
+vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/codex-service-tier-catalog.js')>(),
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
   // No live model catalogue: reasoning levels fall back to the static table.
   loadCodexServiceTierCatalog: vi.fn(async () => null),
@@ -9696,9 +9697,9 @@ esac
       ['codex', 'codex', 'codex --profile withhooks'],
       ['claude-code', 'claude-code', 'custom-launcher claude'],
       ['codex', 'aiden-x-codex', 'aiden x codex'],
-    ])('preserves %s wrapper on unchanged, model and effort saves', async (cliId, key, wrapperCli) => {
+    ])('preserves %s wrapper on unchanged and model saves', async (cliId, key, wrapperCli) => {
       await setup({ cliId, wrapperCli });
-      for (const fields of [{}, { model: 'custom-model' }, { reasoningEffort: 'high' }]) {
+      for (const fields of [{}, { model: 'custom-model' }]) {
         const response = await save({ cliId: key, ...fields });
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ cliId, wrapperCli, selectionKey: key, closedMismatchedSessions: 0 });
@@ -9912,6 +9913,7 @@ esac
       [{ serviceTier: 'priority' }, 'service_tier_catalog_unavailable'],
     ])('rejects incompatible final wrapper configuration %j atomically', async (extra, error) => {
       await setup({ cliId: 'codex', wrapperCli: 'codex --profile withhooks', ...extra });
+      if ('serviceTier' in extra) vi.mocked(validateCodexServiceTier).mockResolvedValueOnce({ ok: false, error: 'catalog_unavailable' });
       const before = readFileSync(configPath, 'utf8');
       const memory = structuredClone(getBot(appId).config);
       const response = await save({ cliId: 'codex', model: 'changed' });

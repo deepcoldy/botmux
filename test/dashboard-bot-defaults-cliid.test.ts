@@ -270,6 +270,8 @@ describe('Codex-compatible runtime editor', () => {
         : { ok: true, cliId: 'codex', selectionKey: 'codex', model: '', wrapperCli: body.wrapperCli } };
     }));
     const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    expect(root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
     const input = () => root.findByProps({ 'data-input': 'agentLauncherCommand' });
     const command = '"/opt/My Tools/launcher" --account "work profile"';
     act(() => input().props.onChange({ currentTarget: { value: command } }));
@@ -278,9 +280,9 @@ describe('Codex-compatible runtime editor', () => {
     expect(puts[0]).toMatchObject({ cliId: 'codex', wrapperCli: command });
     fail = false;
     await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
-    act(() => input().props.onChange({ currentTarget: { value: '' } }));
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('codex'));
     await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
-    expect(puts.at(-1)).toMatchObject({ wrapperCli: null });
+    expect(puts.at(-1)).toMatchObject({ replaceCliSelection: true });
   });
 
   it('does not offer launcher writes to old daemons and blocks invalid commands before PUT', async () => {
@@ -289,6 +291,7 @@ describe('Codex-compatible runtime editor', () => {
     const old = renderAgent({ cliId: 'codex' });
     expect(old.root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
     const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
     const input = root.findByProps({ 'data-input': 'agentLauncherCommand' });
     act(() => input.props.onChange({ currentTarget: { value: '"unclosed' } }));
     await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());

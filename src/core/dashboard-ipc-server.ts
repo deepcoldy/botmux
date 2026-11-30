@@ -132,7 +132,7 @@ import {
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
-import { loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
+import { catalogExecutableIdentity, loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
 import { resolvePairedBackendId } from './remote-cli-ids.js';
 import {
@@ -13597,6 +13597,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     return jsonRes(res, 400, { ok: false, error: err instanceof AgentSaveProbeError ? err.code : 'invalid_cli_runtime', message: ipcErrorText(err) });
   }
   const probeResult = await probeAgentSaveAvailability(preflight);
+  const probeExecutable = probeResult.availability.resolvedPath;
+  const probeExecutableIdentity = probeExecutable ? catalogExecutableIdentity(probeExecutable) : undefined;
   let runtimeProbeFailure: { error: string; message?: string } | undefined;
   // An inconclusive shell probe cannot reject an rc-only executable or run
   // its bare name without that shell. The worker's launch preflight decides.
@@ -13629,20 +13631,25 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     : null;
   // Codex: the Dashboard offers levels from this runtime's live catalogue
   // (`codex debug models`), so the save judges the pair against the same
-  // catalogue; a wrapper or profile picks its own provider, and without a
-  // resolved binary there is nothing to ask — both keep the static table.
+  // catalogue. Custom launchers are probed through their actual command;
+  // profiles, registered gateways and unresolved runtimes retain their policies.
   const preflightProfile = profilePresent
     ? requestedProfile
     : typeof preflightEntry.codexProfile === 'string' && preflightEntry.codexProfile.trim() ? preflightEntry.codexProfile : undefined;
+  const customWrapperCatalog = preflight.selection.wrapperCli
+    && selectionKeyForBot(preflight.selection.cliId, preflight.selection.wrapperCli) === preflight.selection.cliId
+    && !preflight.runtime && !preflightEntry.readIsolation && preflightEntry.codexAuthSync !== 'isolated';
   const preflightCodexCatalog = isCodexReasoningCliId(preflight.selection.cliId) && preflightEffort
-    && !preflight.selection.wrapperCli && !preflightProfile && probeResult.availability.resolvedPath
-    ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env })
+    && (!preflight.selection.wrapperCli || customWrapperCatalog) && !preflightProfile && probeResult.availability.resolvedPath
+    ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env,
+      wrapperCli: preflight.selection.wrapperCli, model })
     : null;
   const preflightTier = supportsServiceTier
     ? (serviceTierFieldPresent ? serviceTier ?? undefined : preflightEntry.serviceTier)
     : undefined;
-  const preflightTierResult = preflightTier && preflightTier !== 'default' && !preflight.selection.wrapperCli
-    ? await validateCodexServiceTier({ cliBin: probeResult.availability.resolvedPath ?? 'codex', env: preflight.env, model, serviceTier: preflightTier })
+  const preflightTierResult = preflightTier && preflightTier !== 'default' && (!preflight.selection.wrapperCli || customWrapperCatalog)
+    ? await validateCodexServiceTier({ cliBin: probeResult.availability.resolvedPath ?? 'codex', env: preflight.env, model, serviceTier: preflightTier,
+      wrapperCli: preflight.selection.wrapperCli })
     : undefined;
 
   return withBotTurnMutation(larkAppId, async () => {
@@ -13743,6 +13750,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       }
       const lockedPlan = agentSaveProbePlan(entry, key, body, process.env);
       if (lockedPlan.fingerprint !== preflight.fingerprint
+        || (probeExecutable && catalogExecutableIdentity(probeExecutable) !== probeExecutableIdentity)
         || (supportsServiceTier && (serviceTierFieldPresent ? serviceTier ?? undefined : entry.serviceTier) !== preflightTier)) {
         return { write: false, result: { error: 'agent_probe_changed', message: '启动配置在检测期间已变化，请重新保存。' } };
       }
@@ -13792,9 +13800,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         return { write: false, result: { error: 'codex_profile_unsupported_service_tier' } };
       }
       if (effectiveServiceTier && effectiveServiceTier !== 'default') {
-        // A bare Codex catalog cannot attest a wrapper-selected provider/profile.
-        // Never execute arbitrary wrappers or hooks as a capability probe.
-        if (selected.wrapperCli) return { write: false, result: { error: 'service_tier_catalog_unavailable' } };
+        // The preflight catalogue uses the same saved launcher and environment.
+        if (selected.wrapperCli && !customWrapperCatalog) return { write: false, result: { error: 'service_tier_catalog_unavailable' } };
         const tierCheck = preflightTierResult ?? { ok: false as const, error: 'catalog_unavailable' as const };
         if (!tierCheck.ok) {
           return { write: false, result: {
@@ -13849,6 +13856,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         && (model || undefined) === (typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined)
         && nextReasoningEffort === entry.reasoningEffort
         && !catalogReasoningEffortsForModel(model, effortCatalog);
+      if (selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
+        && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
+        return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
+      }
+      if (selected.wrapperCli && savedPairUnchanged) {
+        availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
+      }
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&
         !(fixedTraexEfforts ? fixedTraexEfforts.includes(nextReasoningEffort)

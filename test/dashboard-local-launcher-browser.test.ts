@@ -30,7 +30,7 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
     for (const width of [1280, 1024]) {
       const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
       await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
-      let stored: Record<string, unknown> = { larkAppId: 'cli_launcher_fixture', botName: 'Local launcher', cliId: 'codex', model: 'gateway-model', localLauncherConfigSupported: true };
+      let stored: Record<string, unknown> = { larkAppId: 'cli_launcher_fixture', botName: 'Local launcher', cliId: 'codex', model: 'gemini-4-carbon', localLauncherConfigSupported: true };
       let failNext = true;
       const saves: Record<string, unknown>[] = [];
       await context.route('http://launcher.test/**', async route => {
@@ -42,9 +42,10 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
         if (request.method() === 'PUT') {
           const body = request.postDataJSON(); saves.push(body);
           if (failNext) { failNext = false; return route.fulfill({ status: 500, json: { error: 'fixture_save_failed' } }); }
-          stored = { ...stored, ...body, ...(Object.hasOwn(body, 'wrapperCli') ? { wrapperCli: normalizeLauncherCommand(body.wrapperCli) ?? null } : {}) };
+          stored = { ...stored, ...body, ...(Object.hasOwn(body, 'wrapperCli') ? { wrapperCli: normalizeLauncherCommand(body.wrapperCli) ?? null } : body.replaceCliSelection ? {wrapperCli:null} : {}) };
           return route.fulfill({ json: { ...stored, ok: true, selectionKey: 'codex' } });
         }
+        if (path.includes('cli-options/models') && stored.wrapperCli) return route.fulfill({json: {models:['gemini-4-carbon'],source:'live',capabilityStatus:'confirmed',reasoningEffortsByModel:{'gemini-4-carbon':['low','medium','high','xhigh']},modelCapabilities:[{slug:'gemini-4-carbon',serviceTiers:[]}]}});
         return route.fulfill({ json: { ok: true, models: [], profiles: [], status: 'available', source: 'static' } });
       });
       const page = await context.newPage();
@@ -54,12 +55,15 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
         await page.goto('http://launcher.test/');
         const input = page.locator('[data-input="agentLauncherCommand"]');
         const save = page.locator('[data-action="save-agent"]');
+        expect(await input.count()).toBe(0);
+        await page.locator('#bd-menu-agentCliId').click();
+        await page.getByRole('option', {name:'自定义本地 CLI',exact:true}).click();
         await input.fill('"unclosed');
         await save.click();
         await expect.poll(() => input.getAttribute('aria-invalid')).toBe('true');
         expect(await input.evaluate(node => node === document.activeElement)).toBe(true);
         expect(saves).toHaveLength(0);
-        const command = 'codex-w -c model_provider=llmgw -c model=gateway-model';
+        const command = 'codex-w -c model_provider=llmgw -c model=gemini-4-carbon';
         await input.fill(command);
         await save.click();
         await expect.poll(() => saves.length).toBe(1);
@@ -75,6 +79,7 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
         await expect.poll(() => save.isEnabled()).toBe(true);
         expect(saves.at(-1)).not.toHaveProperty('wrapperCli');
         expect(stored.wrapperCli).toBe(command);
+        await page.locator('[data-launcher-capability-status].hint-ok').waitFor();
         for (const theme of ['light', 'dark']) {
           await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -84,12 +89,13 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
             await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `local-launcher-${width}-${theme}.png`), fullPage: true });
           }
         }
-        await input.fill('');
+        await page.locator('#bd-menu-agentCliId').click();
+        await page.getByRole('option', {name:'Codex（codex）',exact:true}).click();
         await save.click();
         await expect.poll(() => stored.wrapperCli).toBeNull();
-        expect(saves.at(-1)).toHaveProperty('wrapperCli', null);
+        expect(saves.at(-1)).toHaveProperty('replaceCliSelection', true);
         await page.reload();
-        await expect.poll(() => input.inputValue()).toBe('');
+        expect(await input.count()).toBe(0);
         expect(errors).toEqual([]);
       } finally { await context.close(); }
     }

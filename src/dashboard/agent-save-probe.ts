@@ -5,6 +5,7 @@ import { botOneShotProbeEnv } from '../core/session-env-resolve.js';
 import { checkCliAvailabilityAsync, type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../core/cli-launcher-command.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { codexConfigIdentity } from '../services/codex-service-tier-catalog.js';
 
 export class AgentSaveProbeError extends Error {
   constructor(readonly code: string) { super(code); }
@@ -69,6 +70,7 @@ export function agentSaveProbePlan(
       runtime?.executable ?? legacyPath ?? '', probe.fingerprint, dshTui,
       // A newer save/human edit must not be hidden by explicit requested values.
       entry.cliId, entry.wrapperCli ?? '', entry.cliLaunchMode ?? '', entry.cliRuntime ?? null, entry.cliPathOverride ?? '', entry.env?.AGY_BOTMUX_TRANSPORT ?? '',
+      selection.cliId === 'codex' ? codexConfigIdentity(probe.env) : '',
       ...['reasoningEffort', 'modelBackendVariant', 'traexAutoModel', 'serviceTier'].map(field =>
         Object.prototype.hasOwnProperty.call(body, field) ? (body as Record<string, unknown>)[field] : (entry as unknown as Record<string, unknown>)[field])]),
   };
