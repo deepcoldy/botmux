@@ -8750,6 +8750,7 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRawTurnId = undefined;
   ds.pendingFollowUpInput = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
   ds.pendingSubstituteControlCard = undefined;
@@ -24138,6 +24139,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppApplicationContext = undefined;
   ds.pendingCodexAppMessageContext = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
   ds.pendingGroupJoinContext = undefined;
@@ -25641,7 +25643,7 @@ function forkReservedInitialSession(
   // 被 @ 回执的来源记录只能挂在这个 turnId 上（turn_terminal 带回的就是它）：会话群出生等
   // 路径里它不是入站 messageId，在 seed 处按 messageId 记会留下永远消费不到的记录。
   if (turnId) {
-    recordTurnExplicitMention(ds, turnId, messageMentionsBot(
+    recordTurnExplicitMention(ds, turnId, ds.pendingInlineMention === true || messageMentionsBot(
       { mentions: ds.pendingMentions },
       ds.larkAppId,
       getBot(ds.larkAppId).botOpenId,
@@ -27680,6 +27682,13 @@ function collectPostAtMentions(...messages: Array<{ content?: string } | null | 
   return messages.flatMap(m => extractPostAtParticipants(m));
 }
 
+// The original inline tag is evidence for notifications only. Keep it out of
+// the pending mention list that is rendered into the model's prompt.
+function openingPostMention(parsed: LarkMessage, larkAppId: string): true | undefined {
+  return parsed.rawPostContent && messageMentionsBot({ content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId)
+    ? true : undefined;
+}
+
 /** Build the turn-window counterparts contributed by ONE inbound turn via the
  *  pure {@link buildTurnParticipantsFrom}, supplying the daemon deps (self
  *  open_id + self app_id for self-exclusion of app_id-form self @s + the
@@ -29663,6 +29672,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,
     pendingAttachments: attachments.length > 0 ? attachments : undefined,
+    pendingInlineMention: openingPostMention(parsed, larkAppId),
     pendingMentions: parsed.mentions,
     pendingSubstituteTrigger: substituteTrigger,
     pendingSubstituteControlCard: shouldSendSubstituteControlCard,
@@ -32898,6 +32908,7 @@ async function handleThreadReplyAdmitted(
         ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
         ds.pendingCodexAppMessageContext = codexAppMessageContext;
         ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
+        ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
         ds.pendingMentions = parsed.mentions;
         ds.pendingSender = followUpSender;
         // R6-B1: this inbound becomes the durable opening — freeze its plain-human
@@ -32957,6 +32968,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: exactFollowUp,
           turnId: parsed.messageId,
+          explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
         });
         if (!admitted) {
           markIngressAdmitted(ctx);
@@ -33194,6 +33206,7 @@ async function handleThreadReplyAdmitted(
       pendingCodexAppApplicationContext: codexAppApplicationContext,
       pendingCodexAppMessageContext: codexAppMessageContext,
       pendingAttachments: attachments.length > 0 ? attachments : undefined,
+      pendingInlineMention: openingPostMention(parsed, larkAppId),
       pendingMentions: parsed.mentions,
       pendingSubstituteTrigger: substituteTrigger,
       pendingSubstituteControlCard: shouldSendSubstituteControlCard,

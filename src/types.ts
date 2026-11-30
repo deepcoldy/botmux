@@ -2393,6 +2393,8 @@ export interface QueuedActivationTailEntry {
   cliInput: CliTurnPayload;
   turnId: string;
   dispatchAttempt?: number;
+  /** This inbound directly mentioned this bot; carry its silent receipt across the picker. */
+  explicitMention?: boolean;
   /** Which runtime may execute this queued turn. `'new'` is stamped when the
    *  entry was admitted while an install-change reclaim was pending: it must
    *  never be injected into the old worker being retired, and it must not keep
@@ -2423,6 +2425,7 @@ export interface PendingRepoSetup {
   codexAppMessageContext?: string;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  inlineMention?: true;
   substituteTrigger?: SubstituteTrigger;
   sender?: { openId: string; type: 'user' | 'bot'; name?: string };
 }
