@@ -817,6 +817,35 @@ describe('contract gateway and real worker boundaries', () => {
     expect(reclaimed).toHaveBeenCalledWith(daemon);
   });
 
+  it('wires notifySessionClose into sliced suspend closures and fires it with the suspended reason', async () => {
+    const fixtureState = fixture();
+    const daemon = fixtureState.ds;
+    daemon.worker = { killed: false, send: vi.fn(), kill: vi.fn() } as any;
+    daemon.initConfig = { backendType: 'tmux' } as any;
+    fixtureState.store.apply(fixtureState.ref, { type: 'worker_online', worker: fixtureState.worker });
+    // Injected through the scope so the slice's erased import resolves to the
+    // spy instead of the real (env-gated, no-op without configuration) hook.
+    const notifySessionClose = vi.fn();
+    const scope: any = {
+      primarySuspendInFlight: new WeakMap(), primarySuspendApplying: new WeakSet(), sameRuntime,
+      controllerForSession: () => fixtureState.controller, sessionContractPrimary: () => false,
+      notifySessionClose,
+      hasProtectedSessionMutationOwnership: () => false, isSessionTransferring: () => false,
+      isSuspendableBackendType: () => true, trackLifecycleRetirement: vi.fn(), clearLifecycleRetirement: vi.fn(),
+      suspendBackingVerifier: () => true,
+      logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test',
+      restartCoordinator: { cancelSession: vi.fn() }, armWorkerKillBackstop: vi.fn(),
+      clearAcceptedInputTurns: vi.fn(), invalidateStuckWarning: vi.fn(), invalidateTuiPrompt: vi.fn(),
+      clearIdleAutoCompactStretch: vi.fn(), takeSessionPreviewTarget: () => undefined,
+      sessionStore: { updateSessionPid: vi.fn(), updateSession: vi.fn() },
+      dashboardEventBus: { publish: vi.fn() }, clearPendingSuspendClaim: vi.fn(),
+    };
+    const suspendWorker = loadWorkerPoolFunction<(ds: DaemonSession, reason?: string) => boolean>('suspendWorker', scope);
+    expect(suspendWorker(daemon, 'suspended_idle')).toBe(true);
+    expect(notifySessionClose).toHaveBeenCalledOnce();
+    expect(notifySessionClose).toHaveBeenCalledWith(daemon.session.sessionId, 'suspended');
+  });
+
   it('settles a claimed managed suspend without effects when accepted input arrives during primary flush', async () => {
     const fixtureState = fixture();
     const daemon = fixtureState.ds;

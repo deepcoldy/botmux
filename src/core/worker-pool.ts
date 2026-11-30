@@ -263,6 +263,7 @@ import {
   isSharedAdoptSession,
 } from './shared-adopt.js';
 import { closeResidualClause } from './close-residual.js';
+import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
@@ -14669,6 +14670,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // they asked for — including the paths that never touch the deferred
   // checkpoint (`/cd`, read-isolation switch, sweepIdleWorkers).
   clearPendingSuspendClaim(ds, `suspended (${reason})`);
+  notifySessionClose(ds.session.sessionId, 'suspended');
   logger.info(`[${tag(ds)}] Worker + CLI suspended (${reason}); session stays active, cold-resumes from transcript on next message`);
   if (reason === CLI_INSTALL_CHANGED_SUSPEND) {
     // Central completion point for both direct and sessionContractPrimary's
@@ -15932,6 +15934,7 @@ async function closeSessionBody(
   // its own file (a no-op). The CLI relies on alreadyClosed to decide whether a
   // legacy local fallback is safe, so owner proof must be real.
   if (wasOpen) {
+    notifySessionClose(sessionId, 'closed');
     const after = sessionStore.getOwnedSession(sessionId);
     publishClosedSessionPatch(
       sessionId,

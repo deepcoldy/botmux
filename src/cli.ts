@@ -51,6 +51,8 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
+import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
@@ -9431,6 +9433,7 @@ ${SCHEDULE_HELP_BODY}
   manager set|clear|status             设置、取消或查看当前群负责人（会话内使用）
        --proactive                    标记为 AI 主动改名（应用 10 分钟防抖）
 ${SEND_HELP_BODY}
+  ${previewCardUsage}
   card patch --message-id <om_xxx> (--card-file <path> | --card-json <json>)
                        原地更新之前用 send --card-file/--card-json 发出的自定义卡片
                        （不发新消息、不换群/话题）；messageId 取自 send 成功输出的 .messageId，
@@ -12583,7 +12586,7 @@ type SendPreflight =
  *  relay, marker or transport resolution so a rejected argv cannot mutate
  *  state. The order is part of the contract:
  *  provider guard → pure parse → raw exact `--` → free help → client validation. */
-async function preflightSendInvocation(rest: string[]): Promise<SendPreflight> {
+async function preflightSendInvocation(rest: string[], preview?: PreviewCardOptions): Promise<SendPreflight> {
   if (rest.includes('--remote-runner-outbound')
     && argValues(rest, '--mention').some(isCliFlagShapedRemoteRunnerValue)) {
     return { kind: 'error', message: 'botmux send refused: --remote-runner-outbound mention values must not look like CLI flags' };
@@ -12599,6 +12602,12 @@ async function preflightSendInvocation(rest: string[]): Promise<SendPreflight> {
   });
   if (!validated.ok) return { kind: 'error', message: validated.message };
   const plan = validated.plan;
+  if (preview) {
+    const body = preview.body ?? decodeStdinBytes((await readSendStdin(sendStdinPolicy(classifySendStdin(), {
+      explicitDash: false, hasAttachments: preview.images.length > 0,
+    }))).bytes);
+    return { kind: 'plan', plan: { ...plan, stdinContent: body } };
+  }
   if (plan.invocation.bodySource !== 'stdin') return { kind: 'plan', plan };
 
   // `--as independent|suggestion` is pure argv derivation, in the same class as
@@ -12756,12 +12765,25 @@ function resolveDispatchDispatcherAppId(input: {
   return dispatcherAppId;
 }
 
+async function sendWithFeedbackLease(rest: string[], preflight?: SendPreflight, preview?: PreviewCardOptions): Promise<void> {
+  let feedbackEffectLease: Promise<() => Promise<void>> | undefined;
+  await cmdSend(rest, async (relay) => {
+    feedbackEffectLease ??= acquireFeedbackSendLeaseWithRelay({
+      acquireLocal: () => acquireFeedbackSendLease(resolveDataDir()),
+      relay,
+    });
+    await feedbackEffectLease;
+  }, preflight, preview);
+  if (feedbackEffectLease) await (await feedbackEffectLease)();
+}
+
 async function cmdSend(
   rest: string[],
   beginFeedbackEffect?: (relay?: FeedbackSendLeaseRelay) => Promise<void>,
   preflight?: SendPreflight,
+  preview?: PreviewCardOptions,
 ): Promise<void> {
-  const resolved = preflight ?? await preflightSendInvocation(rest);
+  const resolved = preflight ?? await preflightSendInvocation(rest, preview);
   if (resolved.kind === 'help') {
     console.log(SEND_HELP_BODY);
     return;
@@ -12912,6 +12934,9 @@ async function cmdSend(
   let isolatedAttestationContext: ManagedOriginAttestationContext | undefined;
   let isolatedManagedOriginCtx: ManagedOriginAttestation | undefined;
   const trustedHostRelay = process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1';
+  if (preview && (relayDir || isolatedSendRequired || isolatedCapabilityCtx || trustedHostRelay)) {
+    throw new Error('Preview card upsert requires a local, non-isolated session');
+  }
   const trustedRelayLinkRefMode = trustedHostRelay
     && (process.env.BOTMUX_LINK_REF_TURN_MODE === 'observe'
       || process.env.BOTMUX_LINK_REF_TURN_MODE === 'enabled')
@@ -13162,7 +13187,7 @@ async function cmdSend(
   const cardJsonArg = argValue(rest, '--card-json');
   const cardFile = argValue(rest, '--card-file');
   const completionProposalFile = argValue(rest, '--completion-proposal-file');
-  const customCardRequested = cardJsonArg !== undefined || cardFile !== undefined || diff.requested;
+  const customCardRequested = cardJsonArg !== undefined || cardFile !== undefined || diff.requested || !!preview;
   const pluginCardActionId = argValue(rest, '--plugin-card-action');
   if (pluginCardActionId !== undefined && !isValidPluginId(pluginCardActionId)) {
     console.error(`botmux send: 无效 plugin id: ${pluginCardActionId}`);
@@ -13250,7 +13275,7 @@ async function cmdSend(
   });
   if (diffError) { console.error(`botmux send: ${diffError}`); process.exit(2); }
   const diffInput = diff.path ? readSendDiffFile(diff.path) : undefined;
-  if (customCardRequested && (images.length > 0 || files.length > 0 || videos.length > 0 || videoCovers.length > 0)) {
+  if (customCardRequested && !preview && (images.length > 0 || files.length > 0 || videos.length > 0 || videoCovers.length > 0)) {
     console.error('botmux send: --card-file/--card-json 暂不与 --images/--files/--videos 混用；请把素材先上传为飞书资源并写入卡片 JSON');
     process.exit(2);
   }
@@ -14118,7 +14143,10 @@ async function cmdSend(
   // Read content from: --content-file > positional arg > stdin
   let content = '';
   let customCard: Record<string, unknown> | undefined;
-  if (customCardRequested && !diff.requested) {
+  if (preview) {
+    content = stripTrailingOaiMemoryCitation(sendPlan.stdinContent ?? '');
+    customCard = buildPreviewCard({ ...preview, body: content }, sid, preview.key);
+  } else if (customCardRequested && !diff.requested) {
     const unexpectedText = sendPlan.invocation.positionals;
     if (unexpectedText.length > 0) {
       console.error('botmux send: --card-file/--card-json 发送自定义卡片时不接受正文参数；卡片内容请写入 JSON');
@@ -14392,7 +14420,8 @@ async function cmdSend(
   // File-only final inspection happens before the common validation block below
   // so validate every attachment here. This preserves the established Chinese
   // error instead of leaking createReadStream's raw ENOENT stack.
-  for (const path of [...images, ...files, ...videos, ...videoCovers]) {
+  const localImages = preview ? images.filter(image => !isPreviewImageKey(image)) : images;
+  for (const path of [...localImages, ...files, ...videos, ...videoCovers]) {
     if (!existsSync(path)) { console.error(`文件不存在: ${path}`); process.exit(1); }
   }
   // images join videos/covers in requiring a regular file: a durable final
@@ -14400,7 +14429,7 @@ async function cmdSend(
   // substitution (whose writer closes after one read) hangs forever on the
   // second open. files stay out on purpose — they are read exactly once by
   // uploadFile, and a one-shot FIFO worked before this change.
-  for (const path of [...images, ...videos, ...videoCovers]) {
+  for (const path of [...localImages, ...videos, ...videoCovers]) {
     if (!statSync(path).isFile()) { console.error(`不是普通文件: ${path}`); process.exit(1); }
   }
   // Validate the exact presentation text before any TTS, upload, contact
@@ -14532,7 +14561,8 @@ async function cmdSend(
   const attachmentIdentity = async (path: string) => durableFinal && statSync(path).isFile()
     ? { sha256: (await inspectFileOnlyAttachment(path, [], true)).sha256! }
     : sendAttachmentIdentity(path);
-  const durableImageIdentities = await Promise.all(images.map(attachmentIdentity));
+  const durableImageIdentities = await Promise.all(images.map(image =>
+    preview && isPreviewImageKey(image) ? { imageKey: image } : attachmentIdentity(image)));
   const durableFileIdentities = fileOnlyPrimaryRequested && expectedLinkRenderedContent.startsWith('file-only:sha256:')
     ? [{ sha256: expectedLinkRenderedContent.slice('file-only:sha256:'.length) }]
     : await Promise.all(files.map(attachmentIdentity));
@@ -15926,7 +15956,7 @@ async function cmdSend(
     mentions.push({ open_id: mentionReplySender, name: '' });
   }
 
-  const { sendMessage, replyMessage, urgentMessage, uploadImage: uploadLarkImage, uploadFile: uploadLarkFile, MessageWithdrawnError, getChatModeStrict, getMessageThreadId } = await import('./im/lark/client.js');
+  const { sendMessage, replyMessage, urgentMessage, updateMessage, uploadImage: uploadLarkImage, uploadFile: uploadLarkFile, MessageWithdrawnError, MessageUpdateExpiredError, getChatModeStrict, getMessageThreadId } = await import('./im/lark/client.js');
   // Uploads are observable too. A later authority refusal must not erase an
   // earlier upload attempt, including media sent before the primary message.
   const uploadImage: typeof uploadLarkImage = (...args) => {
@@ -16495,12 +16525,19 @@ async function cmdSend(
     try {
       result = await executeTurnPrimary(
         turnRequestIdentity,
-        providerUuid => dispatchPrimaryUnlocked(
-          primaryContent,
-          msgType,
-          originAlreadyRevalidated,
-          uuid ?? providerUuid,
-        ),
+        providerUuid => {
+          if (preview) {
+            const path = previewCardPath(dataDir, appId, sid, preview.key);
+            const callbacks = createPreviewCardUpsert(path, {
+              post: postUuid => dispatchPrimaryUnlocked(primaryContent, msgType, false, postUuid),
+              patch: id => updateMessage(appId, id, primaryContent, { beforeWrite: fenceScheduledProviderWrite }),
+              isTerminalPatchError: error => error instanceof MessageWithdrawnError
+                || error instanceof MessageUpdateExpiredError,
+            });
+            return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
+          }
+          return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
+        },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
       );
@@ -16577,9 +16614,11 @@ async function cmdSend(
     if (images.length > 0) {
       for (const imagePath of images) {
         await revalidateIsolatedOriginBeforeEffect();
-        imageKeys.push(await uploadImage(appId, imagePath));
+        imageKeys.push(preview && isPreviewImageKey(imagePath) ? imagePath : await uploadImage(appId, imagePath));
       }
     }
+
+    if (preview && customCard) addPreviewImages(customCard, imageKeys);
 
     // Auto-detect @BotName in text and inject as mentions, using the sender
     // app's cross-ref file for per-app-scoped open_ids. Without this, a plain
@@ -17595,13 +17634,30 @@ async function cmdSend(
 async function cmdCard(rest: string[]): Promise<void> {
   const sub = rest[0] ?? '';
   if (sub === '' || sub === '--help' || sub === '-h') {
-    console.log(CARD_COMMAND_USAGE);
+    console.log(CARD_COMMAND_USAGE + '\n\n  botmux ' + previewCardUsage);
+    return;
+  }
+  if (sub === 'upsert') {
+    const args = rest.slice(1);
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+      console.log(previewCardHelp);
+      return;
+    }
+    try {
+      const preview = parsePreviewCardArgs(args);
+      const flags = ['--no-mention', ...preview.images.map(path => '--images=' + path)];
+      if (preview.sessionId) flags.push('--session-id=' + preview.sessionId);
+      await sendWithFeedbackLease(flags, undefined, preview);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     return;
   }
   if (sub !== 'patch' && sub !== 'stream') {
     console.error(
       `未知 card 子命令: ${sub}\n` +
-      '可用: patch | stream',
+      '可用: patch | stream | upsert',
     );
     process.exit(2);
   }
@@ -24601,16 +24657,8 @@ switch (command) {
     break;
   }
   case 'send': {
-    let feedbackEffectLease: Promise<() => Promise<void>> | undefined;
     try {
-      await cmdSend(process.argv.slice(3), async (relay) => {
-        feedbackEffectLease ??= acquireFeedbackSendLeaseWithRelay({
-          acquireLocal: () => acquireFeedbackSendLease(resolveDataDir()),
-          relay,
-        });
-        await feedbackEffectLease;
-      }, sendPreflight);
-      if (feedbackEffectLease) await (await feedbackEffectLease)();
+      await sendWithFeedbackLease(process.argv.slice(3), sendPreflight);
     }
     catch (error) {
       if (!(error instanceof TopicSendError)) throw error;
