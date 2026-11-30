@@ -546,4 +546,31 @@ describe('会话群出生：纯占位符种子不调度 AI 命名', () => {
     expect(mocks.scheduleSessionGroupTitle).toHaveBeenCalledTimes(1);
     expect(mocks.scheduleSessionGroupTitle.mock.calls[0][0].userText).toContain('帮我看下这张监控图');
   });
+
+  it.each([
+    { label: '顶层附言', threadId: undefined },
+    { label: '带 thread_id 的附言', threadId: 'omt_dm_coalesced_comment' },
+  ] as const)('合并转发种子 + $label 在 p2pMode=group 建群时同时转发两条原消息且 AI 命名看到完整上下文', async ({ threadId }) => {
+    const seed = mergeForwardDmEvent('om_dm_coalesced_seed');
+    const followup = textDmEvent('<p>继续推进下</p>', 'om_dm_coalesced_comment');
+    followup.message.root_id = 'om_dm_coalesced_seed';
+    followup.message.parent_id = 'om_dm_coalesced_seed';
+    if (threadId) followup.message.thread_id = threadId;
+
+    await handleNewTopic(followup, {
+      ...dmCtx('om_dm_coalesced_comment'),
+      forwardSeedData: seed,
+    });
+
+    // Both the original forwarded seed and the user's comment are replayed into the born group in order.
+    expect(mocks.forwardMessage.mock.calls.map(c => c[1])).toEqual([
+      'om_dm_coalesced_seed',
+      'om_dm_coalesced_comment',
+    ]);
+    // AI titling runs once after full parsing with BOTH expanded forward context and comment.
+    expect(mocks.scheduleSessionGroupTitle).toHaveBeenCalledTimes(1);
+    const titleText = mocks.scheduleSessionGroupTitle.mock.calls[0][0].userText as string;
+    expect(titleText).toContain('同学帮忙添加下设备');
+    expect(titleText).toContain('继续推进下');
+  });
 });
