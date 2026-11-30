@@ -13856,7 +13856,12 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         && (model || undefined) === (typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined)
         && nextReasoningEffort === entry.reasoningEffort
         && !catalogReasoningEffortsForModel(model, effortCatalog);
-      if (selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
+      // The live-catalogue confirmation gate is Codex-only: the launcher model
+      // probe and capabilityStatus exist only for Codex-compatible launchers.
+      // Other configurable-reasoning CLIs with a custom launcher keep their
+      // existing static-table validation below (review #4033 P2-2).
+      if (selected.cliId === 'codex'
+        && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
         && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }

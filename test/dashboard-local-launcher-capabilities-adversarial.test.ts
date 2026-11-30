@@ -323,4 +323,37 @@ describe('saved launcher capability adversarial probes', () => {
       cleanup();
     }
   });
+
+  it('keeps a non-Codex saved reasoning effort on a custom launcher (the unconfirmed gate is Codex-only)', async () => {
+    // Regression for review #4033 P2-2: the reasoning_capabilities_unconfirmed
+    // gate must not fire for claude-code (or any non-Codex configurable-reasoning
+    // CLI), whose static effort table still vouches for the saved level.
+    const launcher = executable('claude-w', 'exit 0\n');
+    const command = `"${launcher}"`;
+    await setup({ cliId: 'claude-code', reasoningEffort: 'high' });
+    const response = await save({
+      cliId: 'claude-code', replaceCliSelection: true, wrapperCli: command,
+      model: '', reasoningEffort: 'high',
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, cliId: 'claude-code', wrapperCli: command, reasoningEffort: 'high' });
+    const stored = registry.loadBotConfigs()[0]!;
+    expect(stored.cliId).toBe('claude-code');
+    expect(stored.wrapperCli).toBe(command);
+    expect(stored.reasoningEffort).toBe('high');
+  });
+
+  it('still rejects a changed Codex effort when the launcher catalogue cannot confirm it', async () => {
+    const launcher = executable('bad-catalog', 'printf \'%s\\n\' "not-a-catalog-json"\n');
+    await setup({ cliId: 'codex' });
+    const response = await save({
+      cliId: 'codex', replaceCliSelection: true, wrapperCli: `"${launcher}"`,
+      model: 'custom-model', reasoningEffort: 'high',
+    });
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body).toMatchObject({ error: 'reasoning_capabilities_unconfirmed' });
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
 });
