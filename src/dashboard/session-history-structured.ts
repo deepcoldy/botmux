@@ -19,6 +19,7 @@ import {
   listChatBotMembers,
   listMessageReactions,
   listSessionMessagesPage,
+  InvalidSessionHistoryCursorError,
   type ChatBotMember,
   type LarkMessageReactionItem,
 } from '../im/lark/client.js';
@@ -35,6 +36,7 @@ import {
   unwrapUserDslContent,
 } from '../im/lark/message-parser.js';
 import { fetchMergeForwardItems } from '../im/lark/merge-forward.js';
+import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
 import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-context-card.js';
 import { REPLY_CARD_FOOTER_MARKER } from '../im/lark/reply-card-footer-signature.js';
 import { enrichHistorySenders, type HistoryMessage } from './history-senders.js';
@@ -1631,7 +1633,13 @@ export async function handleSessionHistoryGet(
       await Promise.all(Array.from({ length: workers }, async () => {
         while (cursor < cardResolveIds.length && Date.now() < deadline) {
           const mid = cardResolveIds[cursor++]!;
-          const resolved = await resolveCard(appId, mid).catch(() => null);
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) break;
+          const signal = AbortSignal.timeout(remainingMs);
+          const resolved = await resolveCard(appId, mid, undefined, {
+            timeoutMs: remainingMs,
+            signal,
+          }).catch(() => null);
           resolvedCards.set(mid, resolved);
         }
       }));
@@ -1696,7 +1704,11 @@ export async function handleSessionHistoryGet(
       ...(page.hasMore && page.pageToken ? { pageToken: page.pageToken } : {}),
     });
   } catch (err: unknown) {
-    sendJson(res, 502, { ok: false, error: deps.errorText(err) });
+    if (err instanceof InvalidSessionHistoryCursorError) {
+      sendJson(res, 400, { ok: false, error: 'invalid_page_token' });
+    } else {
+      sendJson(res, 502, { ok: false, error: deps.errorText(err) });
+    }
   }
 }
 
@@ -1912,6 +1924,7 @@ export async function handleSessionHistoryMediaGet(
       undefined,
       {
         allowUserTokenFallback: false,
+        maxBytes: MAX_MEDIA_PROXY_BYTES,
         ...(ownership.fallbackMessageIds.length > 0 ? { fallbackMessageIds: ownership.fallbackMessageIds } : {}),
         withinRoot: workDir,
       },
@@ -1927,7 +1940,11 @@ export async function handleSessionHistoryMediaGet(
     res.writeHead(200, headers);
     res.end(body);
   } catch (err: unknown) {
-    sendJson(res, 502, { ok: false, error: deps.errorText(err) });
+    if (err instanceof ResourceTooLargeError) {
+      sendJson(res, 413, { ok: false, error: 'media_too_large', maxBytes: MAX_MEDIA_PROXY_BYTES });
+    } else {
+      sendJson(res, 502, { ok: false, error: deps.errorText(err) });
+    }
   } finally {
     try { rmSync(workDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
   }

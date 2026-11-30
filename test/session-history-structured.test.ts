@@ -1,7 +1,9 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
+import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
+import { InvalidSessionHistoryCursorError } from '../src/im/lark/client.js';
 import {
   SessionHistoryCardCache,
   deleteCardSnapshot,
@@ -571,11 +573,65 @@ describe('media proxy MIME sniffing, anti-XSS headers, and anti-IDOR checks', ()
       'cli_1', 'om_img_1', 'img_v3_ok', 'image', expect.any(String), undefined,
       expect.objectContaining({ allowUserTokenFallback: false }),
     );
-    expect(MAX_MEDIA_PROXY_BYTES).toBeGreaterThan(0);
+    // A streaming downloader may abort before publishing the payload. The route
+    // must preserve its 413 contract and remove the whole private work directory.
+    resetSessionHistoryMediaCache();
+    let oversizedWorkDir = '';
+    const oversizedDownload = vi.fn(async (_appId, _mid, _key, _type, savePath, _sender, options) => {
+      oversizedWorkDir = options.withinRoot;
+      writeFileSync(savePath, Buffer.alloc(32));
+      throw new ResourceTooLargeError(MAX_MEDIA_PROXY_BYTES, MAX_MEDIA_PROXY_BYTES + 1);
+    });
+    const oversizedRes = makeMockRes();
+    await handleSessionHistoryMediaGet(
+      makeMockReq('/api/sessions/sess-media/media/om_img_1/img_v3_ok?type=image'),
+      oversizedRes.res,
+      'sess-media',
+      'om_img_1',
+      'img_v3_ok',
+      { ...deps, downloadMessageResource: oversizedDownload as any },
+    );
+    expect(oversizedRes.status).toBe(413);
+    expect(oversizedRes.json()).toEqual({ ok: false, error: 'media_too_large', maxBytes: MAX_MEDIA_PROXY_BYTES });
+    expect(oversizedDownload).toHaveBeenCalledWith(
+      'cli_1', 'om_img_1', 'img_v3_ok', 'image', expect.any(String), undefined,
+      expect.objectContaining({ allowUserTokenFallback: false, maxBytes: MAX_MEDIA_PROXY_BYTES }),
+    );
+    expect(oversizedWorkDir).not.toBe('');
+    expect(existsSync(oversizedWorkDir)).toBe(false);
   });
 });
 
 describe('session history routes: compatibility, pagination, reactions, merge-forward & auth', () => {
+  it('rejects an invalid bound page token as a client error without reading history', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-invalid-cursor',
+      chatId: 'oc_invalid_cursor',
+      rootMessageId: 'om_root_invalid',
+      scope: 'thread',
+      larkAppId: 'cli_invalid',
+    };
+    const listSpy = vi.fn(async () => { throw new InvalidSessionHistoryCursorError(); });
+    const res = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-invalid-cursor/history?pageToken=forged'),
+      res.res,
+      session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: s => s.larkAppId,
+        isTransportEnabled: () => true,
+        readBotInfosRaw: () => [],
+        getSelfIdentity: () => undefined,
+        errorText: e => String(e),
+        listSessionMessagesPage: listSpy as any,
+      },
+    );
+    expect(res.status).toBe(400);
+    expect(res.json()).toEqual({ ok: false, error: 'invalid_page_token' });
+    expect(listSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves backwards-compatible response fields, apiOnly hint, pagination cursor, and reaction degradation', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-h1',
@@ -839,7 +895,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
 
     let inFlight = 0;
     let peakInFlight = 0;
-    const resolveSpy = vi.fn(async (_appId: string, mid: string) => {
+    const resolveRequestOptions: any[] = [];
+    const resolveSpy = vi.fn(async (_appId: string, mid: string, _numberer?: unknown, options?: any) => {
+      resolveRequestOptions.push(options);
       inFlight += 1;
       peakInFlight = Math.max(peakInFlight, inFlight);
       await new Promise(r => setTimeout(r, 5));
@@ -901,6 +959,13 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       expect(body.messages[0].card?.header?.title).toBe('Updated om_stale_card');
       expect(body.messages[0].card?.source).toBe('merged');
       expect(peakInFlight).toBeLessThanOrEqual(5);
+      expect(resolveRequestOptions.length).toBeGreaterThan(0);
+      for (const options of resolveRequestOptions) {
+        expect(options.timeoutMs).toBeGreaterThan(0);
+        expect(options.timeoutMs).toBeLessThanOrEqual(5_000);
+        expect(options.signal).toBeInstanceOf(AbortSignal);
+        expect(options.signal.aborted).toBe(false);
+      }
     } finally {
       deleteCardSnapshot('om_stale_card');
     }

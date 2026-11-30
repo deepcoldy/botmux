@@ -2,7 +2,7 @@ import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendEr
 import { closeSync, constants as fsConstants, openSync, readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, renameSync, unlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join, sep } from 'node:path';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { Client } from '@larksuiteoapi/node-sdk';
@@ -47,7 +47,7 @@ import {
   type DefinitiveContactErrorCode,
 } from './lark-errors.js';
 import type { ChatContext } from '../../types.js';
-import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, type ResourceStream } from './resource-range-download.js';
+import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, ResourceTooLargeError, type ResourceStream } from './resource-range-download.js';
 import { fdWriteAll } from './async-fd.js';
 import {
   bindCardKitSnapshotId,
@@ -2072,7 +2072,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -2116,10 +2116,13 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   for (const [index, candidateId] of messageIds.entries()) {
     resourceMessageId = candidateId;
     try {
-      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard);
+      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes);
       logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
       return;
     } catch (appErr: any) {
+      // A caller-imposed local limit is not a provider permission failure. Never
+      // retry it with another message id or borrow a historical user's token.
+      if (appErr instanceof ResourceTooLargeError) throw appErr;
       // SDK errors can contain a one-shot JSON stream. Decode it once for both
       // ownership and size classification.
       const errorCode = await getResourceErrorCode(appErr);
@@ -2140,7 +2143,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
           headers: { Range: `bytes=${start}-${end}` },
           responseType: 'stream',
           timeout: 30_000,
-        }), savePath, guard);
+        }), savePath, guard, { maxBytes: options?.maxBytes });
         logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
@@ -2183,7 +2186,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   const { accessToken: userToken, scopes: granted } = resolved;
 
   try {
-    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard);
+    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes);
   } catch (err) {
     // 只认飞书明确返回的「用户身份缺 scope」（99991679）：HTTP 400/403 还可能是资源
     // 撤回、跨租户或 file-not-in-msg，不能因为 token 没记 im:resource 就推人去授权。
@@ -2238,7 +2241,7 @@ export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard 
   if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
 }
 
-async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard): Promise<void> {
+async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
@@ -2250,7 +2253,7 @@ async function downloadWithAppToken(larkAppId: string, messageId: string, fileKe
     params: { type },
     responseType: 'stream',
   });
-  await writeResourceToDisk(res, savePath, guard);
+  await writeResourceToDisk(res, savePath, guard, maxBytes);
 }
 
 function resourceDownloadHttpError(message: string, status: number, body: string): Error {
@@ -2268,7 +2271,7 @@ function resourceDownloadHttpError(message: string, status: number, body: string
   return Object.assign(new Error(message), { status, code, missingScopes });
 }
 
-async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard): Promise<void> {
+async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   const url = `${larkHosts(brand).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${userToken}` },
@@ -2293,7 +2296,7 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
         stream.statusCode = partial.status;
         stream.headers = { 'content-range': partial.headers.get('content-range') ?? undefined };
         return stream;
-      }, savePath, guard);
+      }, savePath, guard, { maxBytes });
       return;
     }
     // 401 = token 本身失效。其它响应先保留原始资源错误；只有结构化 99991679
@@ -2303,7 +2306,19 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
     }
     throw resourceDownloadHttpError(`Resource download failed: HTTP ${res.status} ${body}`, res.status, body);
   }
+  const announcedBytes = Number(res.headers?.get?.('content-length'));
+  if (maxBytes !== undefined && Number.isSafeInteger(announcedBytes) && announcedBytes > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new ResourceTooLargeError(maxBytes, announcedBytes);
+  }
   const buf = Buffer.from(await res.arrayBuffer());
+  // The history proxy disables user-token fallback, but keep the generic byte
+  // limit correct for other callers too. Content-Length prechecks avoid the
+  // large allocation when the server declares it; this check handles omissions
+  // and lies before any bytes are published to disk.
+  if (maxBytes !== undefined && buf.length > maxBytes) {
+    throw new ResourceTooLargeError(maxBytes, buf.length);
+  }
   await writeViaRename(savePath, async (fd) => { await fdWriteAll(fd, buf); }, guard);
 }
 
@@ -2347,9 +2362,12 @@ async function writeViaRename(savePath: string, write: (fd: number) => Promise<v
   }
 }
 
-async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard): Promise<void> {
+async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   await writeViaRename(savePath, async (fd) => {
     if (res instanceof Buffer) {
+      if (maxBytes !== undefined && res.length > maxBytes) {
+        throw new ResourceTooLargeError(maxBytes, res.length);
+      }
       await fdWriteAll(fd, res);
       return;
     }
@@ -2377,6 +2395,9 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     try {
       for await (const chunk of iterable) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+        if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+          throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+        }
         await fdWriteAll(fd, buffer, position);
         position += buffer.length;
       }
@@ -3194,6 +3215,105 @@ export interface SessionHistoryPageResult {
   threadId?: string;
 }
 
+export class InvalidSessionHistoryCursorError extends Error {
+  constructor() {
+    super('Invalid or expired session history page token');
+    this.name = 'InvalidSessionHistoryCursorError';
+  }
+}
+
+// Cursors are process-bound so a daemon restart safely invalidates an open
+// modal instead of accepting a client-supplied container id. HMAC authentication
+// is essential: base64 alone would let a caller substitute another thread id and
+// turn history pagination into a cross-topic read primitive.
+const SESSION_HISTORY_CURSOR_HMAC_KEY = randomBytes(32);
+const SESSION_HISTORY_CURSOR_PREFIX = 'shc1.';
+const SESSION_HISTORY_CURSOR_MAX_CHARS = 8192;
+
+interface SessionHistoryCursorPayload {
+  v: 1;
+  appId: string;
+  scope: 'chat' | 'thread';
+  chatId: string;
+  rootMessageId: string;
+  containerType: 'chat' | 'thread';
+  containerId: string;
+  filterRootId: string;
+  pageToken: string;
+}
+
+function sessionHistoryCursorSignature(encoded: string): string {
+  return createHmac('sha256', SESSION_HISTORY_CURSOR_HMAC_KEY).update(encoded).digest('base64url');
+}
+
+function encodeSessionHistoryCursor(
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+  binding: { containerType: 'chat' | 'thread'; containerId: string; filterRootId?: string },
+  pageToken: string,
+): string {
+  const payload: SessionHistoryCursorPayload = {
+    v: 1,
+    appId: larkAppId,
+    scope: options.scope,
+    chatId: options.chatId,
+    rootMessageId: options.scope === 'chat' ? '' : (options.rootMessageId ?? ''),
+    containerType: binding.containerType,
+    containerId: binding.containerId,
+    filterRootId: binding.filterRootId ?? '',
+    pageToken,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${SESSION_HISTORY_CURSOR_PREFIX}${encoded}.${sessionHistoryCursorSignature(encoded)}`;
+}
+
+function decodeSessionHistoryCursor(
+  rawToken: string,
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+): { binding: { containerType: 'chat' | 'thread'; containerId: string; filterRootId?: string }; pageToken: string } {
+  const invalid = (): never => { throw new InvalidSessionHistoryCursorError(); };
+  if (!rawToken || rawToken.length > SESSION_HISTORY_CURSOR_MAX_CHARS || !rawToken.startsWith(SESSION_HISTORY_CURSOR_PREFIX)) invalid();
+  const parts = rawToken.slice(SESSION_HISTORY_CURSOR_PREFIX.length).split('.');
+  if (parts.length !== 2) invalid();
+  const [encoded, signature] = parts;
+  if (!encoded || !signature || !/^[A-Za-z0-9_-]+$/.test(encoded) || !/^[A-Za-z0-9_-]+$/.test(signature)) invalid();
+  const expectedSignature = sessionHistoryCursorSignature(encoded);
+  const actualBytes = Buffer.from(signature, 'utf8');
+  const expectedBytes = Buffer.from(expectedSignature, 'utf8');
+  if (actualBytes.length !== expectedBytes.length || !timingSafeEqual(actualBytes, expectedBytes)) invalid();
+
+  let payload: SessionHistoryCursorPayload;
+  try {
+    payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionHistoryCursorPayload;
+  } catch { return invalid(); }
+  const expectedRoot = options.scope === 'chat' ? '' : (options.rootMessageId ?? '');
+  if (!payload || payload.v !== 1
+    || payload.appId !== larkAppId || payload.scope !== options.scope
+    || payload.chatId !== options.chatId || payload.rootMessageId !== expectedRoot
+    || typeof payload.containerId !== 'string' || !payload.containerId
+    || typeof payload.pageToken !== 'string' || !payload.pageToken
+    || typeof payload.filterRootId !== 'string') invalid();
+
+  if (options.scope === 'chat') {
+    if (payload.containerType !== 'chat' || payload.containerId !== options.chatId
+      || payload.filterRootId !== '' || expectedRoot !== '') invalid();
+  } else if (payload.containerType === 'chat') {
+    if (payload.containerId !== options.chatId || payload.filterRootId !== expectedRoot || !expectedRoot) invalid();
+  } else if (payload.containerType === 'thread') {
+    if (!/^omt_[A-Za-z0-9_-]+$/.test(payload.containerId) || payload.filterRootId !== '' || !expectedRoot) invalid();
+  } else invalid();
+
+  return {
+    binding: {
+      containerType: payload.containerType,
+      containerId: payload.containerId,
+      ...(payload.filterRootId ? { filterRootId: payload.filterRootId } : {}),
+    },
+    pageToken: payload.pageToken,
+  };
+}
+
 /**
  * Fetch one cursor-paginated window of messages for a session (newest -> oldest
  * on the wire, returned chronologically oldest -> newest).
@@ -3212,25 +3332,35 @@ export async function listSessionMessagesPage(
 
   let containerType: 'chat' | 'thread' = 'chat';
   let containerId = options.chatId;
-  let threadId: string | undefined;
   let filterByRootId: string | undefined;
+  const rawPageToken = options.pageToken?.trim() || undefined;
+  let cursor: string | undefined;
 
-  if (options.scope !== 'chat') {
+  if (rawPageToken) {
+    // Reuse the exact query selected by the first page. Re-resolving the root
+    // here could turn a transient thread lookup failure into a chat/thread
+    // container switch while retaining an upstream cursor for the old query.
+    const decoded = decodeSessionHistoryCursor(rawPageToken, larkAppId, options);
+    containerType = decoded.binding.containerType;
+    containerId = decoded.binding.containerId;
+    filterByRootId = decoded.binding.filterRootId;
+    cursor = decoded.pageToken;
+  } else if (options.scope !== 'chat') {
     if (!options.rootMessageId) {
       // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
       return { messages: [], hasMore: false };
     }
-    threadId = await resolveThreadId(c, options.rootMessageId);
-    if (threadId) {
+    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    if (resolvedThreadId) {
       containerType = 'thread';
-      containerId = threadId;
+      containerId = resolvedThreadId;
     } else {
       filterByRootId = options.rootMessageId;
     }
   }
+  const threadId = containerType === 'thread' ? containerId : undefined;
 
   const collected: any[] = [];
-  let cursor = options.pageToken?.trim() || undefined;
   let hasMore = false;
   const maxRequests = filterByRootId ? 12 : Math.ceil(targetLimit / LARK_MESSAGE_LIST_MAX_PAGE);
 
@@ -3283,7 +3413,13 @@ export async function listSessionMessagesPage(
   return {
     messages: collected,
     hasMore,
-    ...(hasMore && cursor ? { pageToken: cursor } : {}),
+    ...(hasMore && cursor ? {
+      pageToken: encodeSessionHistoryCursor(larkAppId, options, {
+        containerType,
+        containerId,
+        filterRootId: filterByRootId,
+      }, cursor),
+    } : {}),
     ...(threadId ? { threadId } : {}),
   };
 }
