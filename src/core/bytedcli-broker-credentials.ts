@@ -231,7 +231,8 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
         sessionId: request.sessionId, turnId: request.identityTurnId, cloudJwtRegions: ['cn'], signal: request.signal,
         ...(request.actor.unionId ? { unionId: request.actor.unionId } : { openId: request.actor.credentialOpenId }) });
       if (result.state === 'denied') throw new BytedcliBrokerError('permission_denied');
-      if (result.state !== 'granted' || result.identity.tool !== 'bytedcli') return undefined;
+      if (result.state === 'not_authorized') return undefined;
+      if (result.state !== 'granted' || result.identity.tool !== 'bytedcli') throw new BytedcliBrokerError('executor_unavailable');
       const jwt = result.identity.regionalCloudJwts?.cn
         ?? (jwtClaims(result.identity.cloudJwt)?.region === 'cn' ? result.identity.cloudJwt : undefined);
       if (!jwt) throw new BytedcliBrokerError('region_auth_required');

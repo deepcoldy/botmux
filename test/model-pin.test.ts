@@ -101,9 +101,10 @@ describe('explicit topic launch choice', () => {
 });
 
 it('App takeover clears every model source together', () => {
-  const ds = { session: { model: 'record', modelPin: { ...pin } }, spawnModelOverride: 'one-shot' };
+  const ds = { session: { model: 'record', modelPin: { ...pin } }, spawnModelOverride: 'one-shot', codexCapacityOverride: { model: 'one-shot' } };
   clearTakeoverModelSources(ds);
   expect(ds.session.model).toBeUndefined(); expect(ds.session.modelPin).toBeUndefined(); expect(ds.spawnModelOverride).toBeUndefined();
+  expect(ds.codexCapacityOverride).toBeUndefined();
 });
 
 it('the worker applies restart/message launch fields and clears flags without changing an absent legacy payload', () => {

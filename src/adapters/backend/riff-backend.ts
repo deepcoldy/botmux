@@ -368,6 +368,29 @@ export function deriveRiffReposFromDirs(
 }
 
 /**
+ * task-cancel answers the same `{ success, error? }` envelope as the rest of
+ * the Riff API even with HTTP 200: the server returns 200 + `{ success:false }`
+ * for unknown/non-owned tasks, legacy read-only runners and runtime refusal
+ * (verified against the task-cancel route contract). Treating HTTP 200 as
+ * acceptance would make callers report a cancelled task that keeps running
+ * with the session's injected Lark credentials. Fail closed so the existing
+ * close reconciliation (queryRiffThreadTasks) can prove the terminal state.
+ */
+async function assertRiffCancelAccepted(resp: Response): Promise<void> {
+  if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+  let body: { success?: unknown; error?: unknown } | null = null;
+  try {
+    body = (await resp.json()) as { success?: unknown; error?: unknown };
+  } catch {
+    throw new Error('task-cancel returned a non-JSON response');
+  }
+  if (body?.success !== true) {
+    const detail = typeof body?.error === 'string' && body.error.length > 0 ? `: ${body.error}` : '';
+    throw new Error(`task-cancel rejected${detail}`);
+  }
+}
+
+/**
  * Daemon-side orphan cancel: /close on a worker-less riff session must still
  * cancel the persisted remote task (the sandbox agent otherwise keeps running
  * with injected Lark credentials after the topic is closed). Bounded + one
@@ -391,7 +414,7 @@ export async function cancelRiffTaskById(
     const resp = await fetch(`${cfg.baseUrl}/api/task-cancel`, {
       method: 'POST', headers, body: JSON.stringify({ id: taskId }), signal: AbortSignal.timeout(4000),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   };
   try { await attempt(); return true; } catch {
     try { await attempt(); return true; } catch (err) {
@@ -1536,11 +1559,28 @@ export class RiffBackend implements SessionBackend {
         if (running.some(node => node.id === this.currentTaskId)) this.closeLateTaskHandled = true;
       }
       if (this.closeFailureTaskId) {
-        return {
-          ok: false,
-          taskId: this.closeFailureTaskId,
-          error: this.closeFailureError ?? 'late_task_cancel_failed',
-        };
+        const failureTaskId = this.closeFailureTaskId;
+        // A late task's cancel may have landed even though its response (or the
+        // duplicate cancel on retry) was rejected. With no unanswered write to
+        // sweep, a strict thread listing containing this exact task in a terminal
+        // state is equivalent proof. An unanswered write still needs its full
+        // sweep/settle contract and must not be bypassed by this listing alone.
+        const arbitrated = !this.unansweredWrite && await this.arbitrateRejectedCancel(failureTaskId);
+        if (this.closeAttempt !== attempt || !this.closing) {
+          return {
+            ok: false,
+            ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+            error: 'close_aborted',
+          };
+        }
+        if (!arbitrated) {
+          return {
+            ok: false,
+            taskId: failureTaskId,
+            error: this.closeFailureError ?? 'late_task_cancel_failed',
+          };
+        }
+        logger.info(`[riff] task ${failureTaskId} is terminal in the thread despite cancel rejection`);
       }
       // A task materialized while closing was already cancelled inside the
       // writeChain. Do not then cancel its stale parent lineage as if it were
@@ -1561,11 +1601,22 @@ export class RiffBackend implements SessionBackend {
         if (cancelled) {
           logger.info(`[riff] task ${id} cancelled on close`);
         } else {
-          return {
-            ok: false,
-            taskId: id,
-            error: this.closeFailureError ?? 'task_cancel_failed',
-          };
+          const arbitrated = await this.arbitrateRejectedCancel(id);
+          if (this.closeAttempt !== attempt || !this.closing) {
+            return {
+              ok: false,
+              ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+              error: 'close_aborted',
+            };
+          }
+          if (!arbitrated) {
+            return {
+              ok: false,
+              taskId: id,
+              error: this.closeFailureError ?? 'task_cancel_failed',
+            };
+          }
+          logger.info(`[riff] task ${id} is terminal in the thread despite cancel rejection`);
         }
       }
       if (this.closeAttempt !== attempt || !this.closing) {
@@ -2082,6 +2133,39 @@ export class RiffBackend implements SessionBackend {
       : { sentAtMs, settleAtMs };
   }
 
+  /** A cancel rejection is not proof that the task is still running: the first
+   * cancel may have landed before a lost response, or a duplicate cancel may be
+   * rejected precisely because the task is already terminal. Accept that
+   * recovery only from a strict, owner-scoped thread listing that contains the
+   * exact task and proves EVERY node terminal. Empty listings, missing or
+   * duplicate ids, unknown statuses and nodes from another thread all fail
+   * closed: an unrecorded late child must never be hidden by a terminal parent. */
+  private async arbitrateRejectedCancel(taskId: string): Promise<boolean> {
+    if (this.closeFailureTaskId !== taskId) return false;
+    let nodes: RiffThreadNode[];
+    try {
+      nodes = await this.fetchThreadNodes(this.sessionId, { strict: true });
+    } catch (err) {
+      logger.warn(`[riff] close could not arbitrate rejected cancel for task ${taskId}: ${err}`);
+      return false;
+    }
+    const seen = new Set<string>();
+    for (const node of nodes) {
+      if (!node.id || seen.has(node.id)
+          || (node.threadId !== undefined && node.threadId !== this.sessionId)) {
+        logger.warn('[riff] close got a thread listing it cannot trust (missing/duplicate id or another thread)');
+        return false;
+      }
+      seen.add(node.id);
+    }
+    const task = nodes.find(n => n.id === taskId);
+    if (!task || nodes.some(n => !this.isTerminalStatus(n.status))) return false;
+    if (this.closeFailureTaskId !== taskId) return false;
+    this.closeFailureTaskId = null;
+    this.closeFailureError = null;
+    return true;
+  }
+
   /** Every task of this session's thread that is not in a terminal state,
    *  oldest first (unknown/missing status counts as running). Same identity as
    *  every other call of this backend. */
@@ -2481,7 +2565,7 @@ export class RiffBackend implements SessionBackend {
       body: JSON.stringify({ id: taskId }),
       signal: AbortSignal.timeout(this.cancelTimeoutMs),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   }
 
   private async cancelTaskWithRetry(taskId: string, context: string): Promise<boolean> {

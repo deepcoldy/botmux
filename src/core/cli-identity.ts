@@ -2398,6 +2398,7 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
 }
 
 const GIT_COMMIT_WRAPPER_MARKER = '# botmux trigger-user git commit identity';
+const GIT_MIXED_MODE_REMOTE_MSG = 'botmux: git_remote_unavailable_in_mixed_mode: 混合模式不向会话导出 Git 远端凭据；普通 git push 使用宿主适配和本轮触发人的授权。请使用会话 PATH 中的 git wrapper；直接 SSH/askpass 认证不受支持，不要读取宿主密钥或导出 token。';
 
 /** The legacy askpass and its fallback remain in place for ordinary turns. */
 export function renderWebhookGitCredentialHelper(bytedcliPath: string, host: string): string {
@@ -2430,6 +2431,8 @@ export function renderGitCommitWrapper(
   realGit: string,
   resolver?: readonly string[],
   webhook?: { turnPath: string; host: string; helperPath: string; resolver?: readonly string[] },
+  refusePush = false,
+  pushClient?: readonly string[],
 ): string {
   const helperKey = webhook ? `credential.https://${webhook.host}.helper` : '';
   const webhookGitConfig = webhook ? [
@@ -2480,7 +2483,7 @@ export function renderGitCommitWrapper(
     ] : []),
     '  exec "$real_git" "$@"',
     '}',
-    ...(resolver ? [
+    ...(resolver || refusePush ? [
       // Role-specific config outranks user.* even across config scopes. Capture
       // explicit user.* options before overriding the host's four role defaults.
       'capture_user_config() {',
@@ -2509,6 +2512,13 @@ export function renderGitCommitWrapper(
       '      -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source|--shallow-file|--replace-git-ref)',
       '        [ "$#" -ge 2 ] || return 1; shift 2 ;;',
       '      -*) shift ;;',
+      // Mixed-mode (#4040): explain the mode restriction before an SSH remote
+      // can fail host-key verification, or route push through the authorized
+      // push client (exit 2 from needs_actor). The credential boundary itself
+      // remains the sandbox. Webhook per-turn mode (#4055) is mutually exclusive
+      // with strictBroker, so run_git's webhook classification is inert here.
+      ...(refusePush ? [pushClient ? '      push) return 2 ;;'
+        : `      push) printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2; exit 77 ;;`] : []),
       '      commit|commit-tree|merge|cherry-pick|revert|rebase|am|pull)',
       '        case "$#:${2-}" in 2:--abort|2:--quit|2:-h|2:--help) return 1 ;; esac',
       '        return 0 ;;',
@@ -2517,25 +2527,34 @@ export function renderGitCommitWrapper(
       '  done',
       '  return 1',
       '}',
-      'if ! needs_actor "$@"; then run_git "$@"; fi',
-      // The current-actor route attests the turn principal, not a speaker selected
-      // for one command. Until it has speaker-aware semantics, never silently
-      // attribute a requested BOTMUX_AS call to the principal. Read-only and push
-      // paths never reach this guard; the existing askpass flow keeps its own AS handling.
-      refuseBotmuxAs('exit', GIT_COMMIT_AS_UNAVAILABLE_MSG),
-      `email="$(${resolver.map(shellSingleQuote).join(' ')})" || exit ${IDENTITY_DENIED_EXIT_CODE}`,
-      // Ambient identity env vars outrank every -c config key (git gives them
-      // precedence over all config scopes). A shell profile or an export inside
-      // the session would otherwise let a PATH-wrapped commit land with the
-      // machine's identity, exactly the mis-attribution this wrapper exists to
-      // stop. The IDENT combined forms are cleared too: ignored by some git
-      // versions, but the same channel wherever they are honored. Explicit argv
-      // overrides (-c user.*, --author) still win via the capture above.
-      'unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_IDENT',
-      'unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_IDENT',
-      'name=${override_name-${email%@*}}',
-      'email=${override_email-$email}',
-      'run_git -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
+      'needs_actor "$@"',
+      'action=$?',
+      'case "$action" in',
+      // Exit 1: read-only/non-commit invocation — pass through run_git so the
+      // webhook marker classification still applies on webhook turns.
+      '  1) run_git "$@" ;;',
+      ...(pushClient ? [`  2) exec ${pushClient.map(shellSingleQuote).join(' ')} "$@" ;;`] : []),
+      'esac',
+      ...(resolver ? [
+        // The current-actor route attests the turn principal, not a speaker selected
+        // for one command. Until it has speaker-aware semantics, never silently
+        // attribute a requested BOTMUX_AS call to the principal. Read-only and push
+        // paths never reach this guard; the existing askpass flow keeps its own AS handling.
+        refuseBotmuxAs('exit', GIT_COMMIT_AS_UNAVAILABLE_MSG),
+        `email="$(${resolver.map(shellSingleQuote).join(' ')})" || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        // Ambient identity env vars outrank every -c config key (git gives them
+        // precedence over all config scopes). A shell profile or an export inside
+        // the session would otherwise let a PATH-wrapped commit land with the
+        // machine's identity, exactly the mis-attribution this wrapper exists to
+        // stop. The IDENT combined forms are cleared too: ignored by some git
+        // versions, but the same channel wherever they are honored. Explicit argv
+        // overrides (-c user.*, --author) still win via the capture above.
+        'unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_IDENT',
+        'unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_IDENT',
+        'name=${override_name-${email%@*}}',
+        'email=${override_email-$email}',
+        'run_git -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
+      ] : ['run_git "$@"']),
     ] : ['run_git "$@"']),
     '',
   ].join('\n');
@@ -2867,7 +2886,7 @@ export function prepareTriggerUserCliEnv(
   const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
     '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
   let installedAny = false;
-  if (gitResolver || webhookGitHost) {
+  if (gitResolver || webhookGitHost || strictBroker) {
     if (gitResolver && process.platform !== 'linux') {
       // The resolver proves lineage through /proc and the daemon's loopback
       // peer scan, neither of which exists off Linux. The wrapper still fails
@@ -2883,10 +2902,16 @@ export function prepareTriggerUserCliEnv(
     if (webhookGitHost) {
       atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
     }
+    // #4040 mixed-mode push authorization client (strict broker mode). The
+    // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
+    const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
+      '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
+      realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
     atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
       realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
       webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
         helperPath, resolver: gitWebhookResolver } : undefined,
+      strictBroker, pushClient,
     ), { mode: 0o755 });
   }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
@@ -2947,7 +2972,9 @@ export function prepareTriggerUserCliEnv(
   // per-turn identity with no second credential path to keep in sync.
   if (strictBroker) {
     const denied = join(wrapperDir, GIT_ASKPASS_BASENAME);
-    atomicWriteFileSync(denied, '#!/bin/sh\nexit 77\n', { mode: 0o755 });
+    atomicWriteFileSync(denied, '#!/bin/sh\n'
+      + `printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2\n`
+      + 'exit 77\n', { mode: 0o755 });
     childEnv.GIT_ASKPASS = denied;
     childEnv.GIT_TERMINAL_PROMPT = '0';
     gitConfigPairs = [['credential.helper', ''], ['core.askPass', denied]];

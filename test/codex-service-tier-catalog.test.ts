@@ -96,4 +96,6 @@ describe('codex service tier catalog', () => {
     expect(checkCodexServiceTierSupport(catalog, 'GPT-6.1-Sol', 'priority')).toEqual({ ok: true });
     expect(checkCodexServiceTierSupport(catalog, 'gpt-6.1-sol', 'ultrafast')).toEqual({ ok: false, error: 'not_supported_by_model' });
   });
+
+
 });

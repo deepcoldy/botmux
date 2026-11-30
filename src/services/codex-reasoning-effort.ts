@@ -245,6 +245,7 @@ export interface CodexReasoningEffortDrop {
   effort: CodexReasoningEffort;
   supported: readonly CodexReasoningEffort[];
   catalog: boolean;
+  unconfirmed?: true;
 }
 
 export type CodexLaunchReasoningEffort =
@@ -259,6 +260,7 @@ export function codexReasoningEffortDroppedNotice(
   dropped: CodexReasoningEffortDrop,
 ): string {
   const name = model?.trim() || '(CLI default)';
+  if (dropped.unconfirmed) return `本次启动暂未使用思考强度 ${dropped.effort}：启动器尚未确认 ${name} 支持该档位，已按 CLI 默认强度启动；设置未改动。`;
   return `本次启动未使用思考强度 ${dropped.effort}：${dropped.catalog
     ? `codex 模型目录显示 ${name} 不支持该档位`
     : `拿不到可用于 ${name} 的 codex 模型目录，按内置档位表该档位不受支持`}，已按 CLI 默认强度启动；设置未改动。`;
@@ -281,22 +283,25 @@ export async function resolveCodexLaunchReasoningEffort(input: {
   model: string | undefined;
   effort: CodexReasoningEffort | undefined;
   loadCatalog: (() => Promise<ReasoningCatalog | null>) | null;
+  requireCatalog?: boolean;
 }): Promise<CodexLaunchReasoningEffort> {
   const { effort } = input;
-  if (!effort || !isCodexReasoningCliId(input.cliId) || CODEX_COMMON_REASONING_EFFORTS.includes(effort)) {
+  if (!effort || !isCodexReasoningCliId(input.cliId) || (!input.requireCatalog && CODEX_COMMON_REASONING_EFFORTS.includes(effort))) {
     return { effort };
   }
   let catalog: ReasoningCatalog | null = null;
   if (input.loadCatalog) {
     try { catalog = await input.loadCatalog(); } catch { catalog = null; }
   }
-  const supported = codexReasoningEffortsForModel(input.model, catalog);
+  const supported = input.requireCatalog && !catalogReasoningEffortsForModel(input.model, catalog)
+    ? [] : codexReasoningEffortsForModel(input.model, catalog);
   if (supported.includes(effort)) return { effort };
   return {
     dropped: {
       effort,
       supported,
       catalog: catalogReasoningEffortsForModel(input.model, catalog) !== undefined,
+      ...(input.requireCatalog && !catalogReasoningEffortsForModel(input.model, catalog) ? { unconfirmed: true as const } : {}),
     },
   };
 }
