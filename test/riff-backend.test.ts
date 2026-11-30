@@ -14,7 +14,7 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { RiffBackend, parseRiffRepoName, deriveRiffRepoFromWorkingDir, deriveRiffReposFromDirs, queryRiffThreadTasks } from '../src/adapters/backend/riff-backend.js';
+import { RiffBackend, parseRiffRepoName, deriveRiffRepoFromWorkingDir, deriveRiffReposFromDirs, queryRiffThreadTasks, cancelRiffTaskById } from '../src/adapters/backend/riff-backend.js';
 
 const BASE = 'https://riff-boe.example.com';
 
@@ -2676,5 +2676,103 @@ describe('queryRiffThreadTasks (daemon-side thread listing for close reconciliat
     stubFetch(response);
     expect(await queryRiffThreadTasks({ baseUrl: BASE, jwt: 'test-jwt' }, 'session-1'))
       .toMatchObject({ ok: false });
+  });
+});
+
+describe('Riff task-cancel envelope contract (#3396)', () => {
+  let calls: FetchCall[];
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    calls = [];
+    fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (u.includes('/api/task-cancel')) return Response.json({ success: true, data: {} });
+      if (u.includes('/api2/task-stream')) return pendingSseResponse();
+      return Response.json({ success: true, data: {} });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const cancelCalls = () => calls.filter(c => c.url.includes('/api/task-cancel'));
+
+  it('cancelRiffTaskById rejects HTTP 200 + success:false after one retry and returns false', async () => {
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (u.includes('/api/task-cancel')) {
+        return Response.json({ success: false, error: 'task not owned by this runner' });
+      }
+      return Response.json({ success: true, data: {} });
+    });
+
+    const ok = await cancelRiffTaskById({ baseUrl: BASE, jwt: 'test-jwt' }, 'task-x');
+
+    expect(ok).toBe(false);
+    // Bounded one retry: the deterministic rejection is tried twice, then logged.
+    expect(cancelCalls()).toHaveLength(2);
+    expect(JSON.parse(String(cancelCalls()[0]!.init!.body))).toEqual({ id: 'task-x' });
+  });
+
+  it('cancelRiffTaskById accepts a success envelope and fails closed on a non-JSON 200', async () => {
+    // The beforeEach default mock records calls and answers task-cancel with
+    // a well-formed success envelope.
+    await expect(cancelRiffTaskById({ baseUrl: BASE, jwt: 'test-jwt' }, 'task-ok')).resolves.toBe(true);
+    expect(cancelCalls()).toHaveLength(1);
+
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (u.includes('/api/task-cancel')) return new Response('gateway html', { status: 200 });
+      return Response.json({ success: true, data: {} });
+    });
+    await expect(cancelRiffTaskById({ baseUrl: BASE, jwt: 'test-jwt' }, 'task-bad')).resolves.toBe(false);
+    expect(cancelCalls().length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('RiffBackend.cancelTaskWithRetry records failure when the cancel envelope is rejected', async () => {
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (u.includes('/api/task-cancel')) {
+        return Response.json({ success: false, error: 'legacy runner is read-only' });
+      }
+      return Response.json({ success: true, data: {} });
+    });
+    const be = new RiffBackend({ baseUrl: BASE, jwt: 'test-jwt' } as any, 'session-1');
+
+    const ok = await (be as any).cancelTaskWithRetry('task-y', 'unit-test');
+
+    expect(ok).toBe(false);
+    expect((be as any).closeFailureTaskId).toBe('task-y');
+    expect(String((be as any).closeFailureError)).toContain('task-cancel rejected');
+    expect(cancelCalls()).toHaveLength(2);
+  });
+
+  it('RiffBackend.cancelTaskWithRetry recovers when the retry returns success:true', async () => {
+    let attempts = 0;
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (u.includes('/api/task-cancel')) {
+        attempts += 1;
+        return attempts === 1
+          ? Response.json({ success: false })
+          : Response.json({ success: true, data: {} });
+      }
+      return Response.json({ success: true, data: {} });
+    });
+    const be = new RiffBackend({ baseUrl: BASE, jwt: 'test-jwt' } as any, 'session-1');
+
+    const ok = await (be as any).cancelTaskWithRetry('task-z', 'unit-test');
+
+    expect(ok).toBe(true);
+    expect(cancelCalls()).toHaveLength(2);
+    expect((be as any).closeFailureTaskId).toBeNull();
   });
 });

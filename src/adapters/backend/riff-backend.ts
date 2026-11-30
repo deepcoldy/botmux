@@ -368,6 +368,29 @@ export function deriveRiffReposFromDirs(
 }
 
 /**
+ * task-cancel answers the same `{ success, error? }` envelope as the rest of
+ * the Riff API even with HTTP 200: the server returns 200 + `{ success:false }`
+ * for unknown/non-owned tasks, legacy read-only runners and runtime refusal
+ * (verified against the task-cancel route contract). Treating HTTP 200 as
+ * acceptance would make callers report a cancelled task that keeps running
+ * with the session's injected Lark credentials. Fail closed so the existing
+ * close reconciliation (queryRiffThreadTasks) can prove the terminal state.
+ */
+async function assertRiffCancelAccepted(resp: Response): Promise<void> {
+  if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+  let body: { success?: unknown; error?: unknown } | null = null;
+  try {
+    body = (await resp.json()) as { success?: unknown; error?: unknown };
+  } catch {
+    throw new Error('task-cancel returned a non-JSON response');
+  }
+  if (body?.success !== true) {
+    const detail = typeof body?.error === 'string' && body.error.length > 0 ? `: ${body.error}` : '';
+    throw new Error(`task-cancel rejected${detail}`);
+  }
+}
+
+/**
  * Daemon-side orphan cancel: /close on a worker-less riff session must still
  * cancel the persisted remote task (the sandbox agent otherwise keeps running
  * with injected Lark credentials after the topic is closed). Bounded + one
@@ -391,7 +414,7 @@ export async function cancelRiffTaskById(
     const resp = await fetch(`${cfg.baseUrl}/api/task-cancel`, {
       method: 'POST', headers, body: JSON.stringify({ id: taskId }), signal: AbortSignal.timeout(4000),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   };
   try { await attempt(); return true; } catch {
     try { await attempt(); return true; } catch (err) {
@@ -2481,7 +2504,7 @@ export class RiffBackend implements SessionBackend {
       body: JSON.stringify({ id: taskId }),
       signal: AbortSignal.timeout(this.cancelTimeoutMs),
     });
-    if (!resp.ok) throw new Error(`task-cancel HTTP ${resp.status}`);
+    await assertRiffCancelAccepted(resp);
   }
 
   private async cancelTaskWithRetry(taskId: string, context: string): Promise<boolean> {
