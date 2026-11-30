@@ -75,7 +75,7 @@ const DELAYED_SUBMISSION = ${JSON.stringify(delayedSubmission)};
 const REPORT_PREVIOUS_SUMMARY = ${opts.delayedSubmissionSignal === 'previous-turn-summary'};
 const report = (state, summary) => {
   const msg = summary ? ':msg=' + Buffer.from(summary).toString('base64') : '';
-  process.stdout.write('\\x1b]7501;state=' + state + msg + '\\x07');
+  process.stdout.write('\\x1b]7501;state=' + state + ':app=claude-code' + msg + '\\x07');
 };
 const put = row => fs.appendFileSync(T, JSON.stringify({ timestamp: new Date().toISOString(), ...row }) + '\\n');
 const showPrompt = () => process.stdout.write('\\r\\n❯ \\r\\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\\r\\n');
@@ -89,7 +89,7 @@ const afterGate = (gate, action) => {
 if (DELAYED_SUBMISSION) process.stdin.setRawMode(true);
 // Render composer without "esc to interrupt" (matches custom statusLine suppression).
 process.stdout.write('❯ \\r\\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\\r\\n');
-if (REPORT_PREVIOUS_SUMMARY) report('done', 'Previous turn completed');
+if (REPORT_PREVIOUS_SUMMARY) report('done');
 let typed = '';
 process.stdin.on('data', chunk => {
   typed += chunk.toString();
@@ -112,8 +112,12 @@ process.stdin.on('data', chunk => {
     if (!prompt) return; // Retries send bare Enter while the original input is pending.
     afterGate(DELAYED_SUBMISSION.showPrompt, () => {
       // Claude can update the previous root done frame with its completed summary.
-      if (REPORT_PREVIOUS_SUMMARY) report('done', 'Finished the previous review');
-      else showPrompt();
+      if (REPORT_PREVIOUS_SUMMARY) {
+        report('done', 'Finished the previous review');
+        // The worker handles frames in order. Reaching this probe proves it
+        // consumed the preceding summary while acceptInput was still gated.
+        process.stdout.write('\\x1b]7501;?\\x07');
+      } else showPrompt();
     });
     afterGate(DELAYED_SUBMISSION.acceptInput, acceptInput);
   } else {
@@ -273,7 +277,14 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
     // Exercise the idle detector after the adapter's write fence has settled,
     // while the fake CLI still withholds both its submit hook and user row.
     await waitUntil(() => w.logs.slice(logFrom).join('').includes('submit not confirmed after retries'), w.logs);
+    const signalLogFrom = w.logs.length;
     writeFileSync(w.delayedSubmission!.showPrompt, '');
+    if (signal === 'previous-turn-summary') {
+      await waitUntil(
+        () => w.logs.slice(signalLogFrom).join('').includes('probe received; replying with OSC 7501 handshake'),
+        w.logs,
+      );
+    }
     await waitUntil(() => w.logs.slice(logFrom).join('').includes('Deferring prompt-ready while Claude PTY submission is unconfirmed')
       || w.messages.slice(from).some(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId), w.logs);
     writeFileSync(w.delayedSubmission!.acceptInput, '');

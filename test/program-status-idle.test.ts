@@ -161,6 +161,29 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  it.each([
+    ['a bare done', { msg: undefined }],
+    ['an unchanged summary', {}],
+    ['a different app', { app: 'another-app', msg: 'Current answer' }],
+    ['a different kind', { kind: 'summary', msg: 'Current answer' }],
+    ['different progress', { progress: 100, msg: 'Current answer' }],
+  ] as const)('publishes %s without treating it as a previous Claude summary', (_name, update) => {
+    const detector = new IdleDetector(makeCli());
+    const previous = { state: 'done', app: 'claude-code', msg: 'Previous answer' } as const;
+    detector.observeProgramStatus(previous);
+    detector.reset({ inputCycle: true });
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+
+    detector.observeProgramStatus({ ...previous, ...update });
+
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
   it('does not carry a previous Claude done through two writes with no intervening report', () => {
     const detector = new IdleDetector(makeCli());
     detector.observeProgramStatus({ state: 'done', msg: 'Previous answer' });
