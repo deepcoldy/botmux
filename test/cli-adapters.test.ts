@@ -2162,10 +2162,10 @@ describe('cursor buildArgs', () => {
 
   it('delivers the opening prompt through argv and enables post-ready type-ahead', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // The positional prompt historically counted toward the inline launch
-    // budget; 8192 matches OpenCode and is retained so short turns stay on
-    // argv while longer ones defer until readyPattern.
-    expect(adapter.maxInitialPromptArgBytes).toBe(8192);
+    // Lark-sized opening prompts (10–19 KB) stay on argv; the budget itself
+    // is covered in initial-prompt-arg-limit.test.ts. Longer ones defer until
+    // readyPattern.
+    expect(adapter.maxInitialPromptArgBytes).toBeGreaterThan(19_000);
     expect(adapter.readyPattern?.test('  → Plan, search, build anything')).toBe(true);
     expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(adapter.supportsTypeAhead).toBe(true);

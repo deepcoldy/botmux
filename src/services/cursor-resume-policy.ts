@@ -17,6 +17,18 @@ export function shouldObserveCursorChatId(opts: {
   return true;
 }
 
+/** Delay before the spawn observer's next pid → store.db probe, given how many
+ *  probes have already come up empty. Cursor opens the chat's store.db only
+ *  when the opening prompt is submitted, which for a typed prompt can be well
+ *  past 30 s, so the observer never gives up while its spawn is current. After
+ *  the first ~30 s it backs off: a session that never submits costs one fd
+ *  scan every few seconds. */
+export function cursorChatIdObserveDelayMs(emptyProbes: number): number {
+  if (emptyProbes < 60) return 500;
+  if (emptyProbes < 90) return 2_000;
+  return 5_000;
+}
+
 export function shouldPersistObservedCursorChatId(opts: {
   effectiveResume: boolean;
   effectiveCliSessionId?: string;
