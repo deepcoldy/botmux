@@ -33911,9 +33911,13 @@ async function flushPending(): Promise<void> {
     return;
   }
 
-  const serialRemoteTurns = effectiveBackendType === 'remote-runner'
-    && ((lastInitConfig?.backendConfig as import('./adapters/backend/remote-runner-config.js').RemoteRunnerConfig | undefined)
-      ?.delegatedSlashCommands?.length ?? 0) > 0;
+  // The remote-runner backend serializes turns itself (its activeTurnId guard
+  // rejects a second in-flight turn with submitted:false). The flush FIFO gate
+  // must therefore apply to EVERY remote-runner session: tying it to
+  // delegatedSlashCommands made non-delegated sessions (the default) drain
+  // successor messages straight into the active turn, where the backend guard
+  // rejected them as submit_impossible and dropped the dequeued items (#3484).
+  const serialRemoteTurns = effectiveBackendType === 'remote-runner';
   isFlushing = true;
   const promptReadyAtFlushStart = isPromptReady;
   let itemsWrittenInThisFlush = 0;
