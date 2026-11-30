@@ -15,7 +15,11 @@ function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-async function waitFor(check: () => boolean, logs: string[], timeout = 15_000): Promise<void> {
+// Default budget for worker-state propagation: on a loaded CI runner the worker
+// child init, fake CLI spawn and background-task authority handoff have been
+// measured to need the full 15s window (two CI failures at 15.3s, see #4021).
+// The explicit 5s cleanup call below passes its own timeout and is unaffected.
+async function waitFor(check: () => boolean, logs: string[], timeout = 30_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     if (check()) return;
