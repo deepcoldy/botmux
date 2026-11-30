@@ -69,7 +69,83 @@ export function sanitizeBridgeText(
   return text;
 }
 
-const SENSITIVE_URL_PARAM_RE = /(?:^|[_-])(token|secret|passwd|password|cookie|auth|authorization|sig|signature|apikey|api_key|key|session|credential)(?:$|[_-])/i;
+const SENSITIVE_URL_PARAM_WORDS: ReadonlySet<string> = new Set([
+  'token',
+  'tokens',
+  'secret',
+  'secrets',
+  'passwd',
+  'password',
+  'pwd',
+  'cookie',
+  'cookies',
+  'auth',
+  'authorization',
+  'bearer',
+  'jwt',
+  'sig',
+  'sign',
+  'signature',
+  'apikey',
+  'key',
+  'session',
+  'sid',
+  'credential',
+  'credentials',
+  'cred',
+  'creds',
+  'oauth',
+  'ticket',
+]);
+
+const SENSITIVE_URL_PARAM_COMPOUNDS: ReadonlySet<string> = new Set([
+  'apikey',
+  'authtoken',
+  'idtoken',
+  'accesstoken',
+  'refreshtoken',
+  'sessiontoken',
+  'csrftoken',
+  'jwttoken',
+  'clientsecret',
+  'appsecret',
+  'accesskey',
+  'secretkey',
+  'sessionid',
+  'sessionkey',
+  'authkey',
+  'authcode',
+  'authheader',
+  'privatekey',
+  'signkey',
+]);
+
+function splitUrlParamNameTokens(rawName: string): string[] {
+  // Split acronym + word boundaries (`APIKey` -> `API_Key`, `IDToken` -> `ID_Token`),
+  // lower/digit-to-upper camelCase (`authToken` -> `auth_Token`, `oauth2Token` -> `oauth2_Token`),
+  // then split on any non-alphanumeric separator (`_`, `-`, `.`, `[`, `]`, `:`, `/`).
+  const separated = rawName
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+  return separated
+    .split(/[^A-Za-z0-9]+/)
+    .map(token => token.toLowerCase())
+    .filter(Boolean);
+}
+
+export function isSensitiveUrlParamName(paramName: string): boolean {
+  const lower = paramName.trim().toLowerCase();
+  if (!lower) return false;
+  if (SENSITIVE_URL_PARAM_WORDS.has(lower) || SENSITIVE_URL_PARAM_COMPOUNDS.has(lower)) {
+    return true;
+  }
+  const tokens = splitUrlParamNameTokens(paramName);
+  if (tokens.some(token => SENSITIVE_URL_PARAM_WORDS.has(token) || SENSITIVE_URL_PARAM_COMPOUNDS.has(token))) {
+    return true;
+  }
+  const compact = tokens.join('');
+  return SENSITIVE_URL_PARAM_WORDS.has(compact) || SENSITIVE_URL_PARAM_COMPOUNDS.has(compact);
+}
 
 function containsSecretValue(value: string, secretsToRedact: readonly string[]): boolean {
   for (const secret of secretsToRedact) {
@@ -92,8 +168,16 @@ function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
     if (parsed.username || parsed.password) return undefined;
     for (const [paramName, paramValue] of parsed.searchParams.entries()) {
-      if (SENSITIVE_URL_PARAM_RE.test(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+      if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
         return undefined;
+      }
+    }
+    if (parsed.hash && parsed.hash.includes('=')) {
+      const hashParams = new URLSearchParams(parsed.hash.slice(1));
+      for (const [paramName, paramValue] of hashParams.entries()) {
+        if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+          return undefined;
+        }
       }
     }
     return parsed.toString();

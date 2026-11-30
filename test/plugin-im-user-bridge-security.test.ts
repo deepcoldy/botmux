@@ -3,6 +3,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { once } from 'node:events';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import { createImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
+import { parseImUserBridgeStatusResponse } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { createPluginServiceProxyHandler } from '../src/dashboard/plugin-service-proxy.js';
 import { createPluginWebhookRouteHandler } from '../src/dashboard/plugin-webhook-routes.js';
 import { ControlCsrfTokens, CONTROL_CSRF_HEADER } from '../src/dashboard/control-csrf.js';
@@ -441,5 +442,52 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
     });
     expect(allowedAttempt.status).toBe(200);
     expect(upstreamHits).toBe(1);
+  });
+
+  it('strips avatarUrl carrying camelCase, snake_case, kebab-case, compound, or hash credential params while keeping benign params', () => {
+    const blockedUrls = [
+      'https://cdn.example.com/a.png?authToken=abc123',
+      'https://cdn.example.com/a.png?idToken=xyz456',
+      'https://cdn.example.com/a.png?sessionToken=sess789',
+      'https://cdn.example.com/a.png?accessToken=acc111',
+      'https://cdn.example.com/a.png?APIKey=key222',
+      'https://cdn.example.com/a.png?clientSecret=sec333',
+      'https://cdn.example.com/a.png?access_token=acc444',
+      'https://cdn.example.com/a.png?x-api-key=key555',
+      'https://cdn.example.com/a.png?authtoken=comp666',
+      'https://cdn.example.com/a.png?idtoken=comp777',
+      'https://cdn.example.com/a.png?sessiontoken=comp888',
+      'https://cdn.example.com/a.png?user[authToken]=nested999',
+      'https://cdn.example.com/a.png?x.auth.sig=dot000',
+      'https://cdn.example.com/a.png#authToken=frag123',
+    ];
+    for (const url of blockedUrls) {
+      const parsed = parseImUserBridgeStatusResponse(
+        {
+          ok: true,
+          platform: 'lark',
+          ready: true,
+          authenticated: true,
+          user: { id: 'u_1', name: 'Alice', avatarUrl: url },
+        },
+        'lark',
+        ['status', 'send'],
+      );
+      expect(parsed.user?.avatarUrl, `expected avatarUrl stripped for ${url}`).toBeUndefined();
+    }
+
+    const safeUrl = 'https://cdn.example.com/avatar.png?size=240&dpr=2&format=webp&author=alice&theme=dark&avatarId=42';
+    const parsedSafe = parseImUserBridgeStatusResponse(
+      {
+        ok: true,
+        platform: 'lark',
+        ready: true,
+        authenticated: true,
+        user: { id: 'u_1', name: 'Alice', avatarUrl: safeUrl },
+      },
+      'lark',
+      ['status', 'send'],
+    );
+    expect(parsedSafe.user?.avatarUrl).toBe(safeUrl);
   });
 });

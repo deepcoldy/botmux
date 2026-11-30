@@ -1,4 +1,5 @@
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +8,8 @@ import {
   UserBridgeComposer,
   type UserBridgeOptimisticMessage,
 } from '../src/dashboard/web/session-history/UserBridgeComposer.js';
-import { useSessionHistoryState } from '../src/dashboard/web/sessions-page.js';
+import { HistoryModal, useSessionHistoryState } from '../src/dashboard/web/sessions-page.js';
+import { store } from '../src/dashboard/web/store.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -796,5 +798,212 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
 
     expect(sentBodies).toHaveLength(1);
     expect(sentBodies[0].mentionBot).toBe(true);
+  });
+
+  it('preserves already-sent optimistic messages when initial history load fails and keeps rendering them alongside the error banner', async () => {
+    const resolvers: Array<{ resolve: (res: Response) => void; reject: (err: unknown) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve, reject) => {
+      resolvers.push({ resolve, reject });
+    })));
+
+    let api!: ReturnType<typeof useSessionHistoryState>;
+    function Harness(): null {
+      api = useSessionHistoryState();
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Harness));
+    });
+
+    const optMsg: UserBridgeOptimisticMessage = {
+      messageId: 'om_opt_keep',
+      senderId: 'u1',
+      senderType: 'user',
+      senderName: 'Alice',
+      msgType: 'text',
+      content: '乐观发送不丢失',
+      createTime: 5000,
+      _optimistic: true,
+      _optimisticAt: Date.now(),
+    };
+
+    // Case 1: initial open fails with HTTP 500 after optimistic bubble was appended.
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-fail-opt', capabilities: { history: true } });
+    });
+    await act(async () => {
+      api.appendHistoryOptimisticMessage('sess-fail-opt', optMsg);
+    });
+    await act(async () => {
+      resolvers[0].resolve(jsonResponse({ ok: false, error: 'lark_500' }, 500));
+    });
+    await flush();
+    expect(api.historyState?.error).toBe('lark_500');
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['om_opt_keep']);
+
+    // Verify HistoryModal renders BOTH the error banner AND the preserved optimistic message.
+    store.replaceSnapshot([
+      { sessionId: 'sess-fail-opt', status: 'active', larkAppId: 'cli_a', title: 'Opt Test' },
+    ]);
+    const html = renderToStaticMarkup(React.createElement(HistoryModal, {
+      state: api.historyState,
+      onClose: () => {},
+    }));
+    expect(html).toContain('lark_500');
+    expect(html).toContain('乐观发送不丢失');
+
+    // Case 2: initial open rejects with network throw after optimistic bubble was appended.
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-fail-opt-2', capabilities: { history: true } });
+    });
+    await act(async () => {
+      api.appendHistoryOptimisticMessage('sess-fail-opt-2', optMsg);
+    });
+    await act(async () => {
+      resolvers[1].reject(new Error('network_boom'));
+    });
+    await flush();
+    expect(api.historyState?.error).toContain('network_boom');
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['om_opt_keep']);
+  });
+
+  it('preserves same-millisecond pagination boundary messages on refresh without duplicating overlapping IDs', async () => {
+    const fetchMock = vi.fn()
+      // 1. Initial open (page 1)
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        scope: 'thread',
+        hasMore: true,
+        pageToken: 'tok_page_2',
+        messages: [
+          { messageId: 'm_b', createTime: 1000, content: 'boundary B' },
+          { messageId: 'm_c', createTime: 2000, content: 'later C' },
+        ],
+      }))
+      // 2. loadMoreSessionHistory (page 2 has m_a with SAME createTime=1000 as m_b)
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        scope: 'thread',
+        hasMore: false,
+        messages: [
+          { messageId: 'm_a', createTime: 1000, content: 'same-ms A' },
+          { messageId: 'm_b', createTime: 1000, content: 'boundary B' },
+        ],
+      }))
+      // 3. refreshHistoryModal (latest page 1 now includes new m_d)
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        scope: 'thread',
+        hasMore: true,
+        pageToken: 'tok_page_2',
+        messages: [
+          { messageId: 'm_b', createTime: 1000, content: 'boundary B' },
+          { messageId: 'm_c', createTime: 2000, content: 'later C' },
+          { messageId: 'm_d', createTime: 3000, content: 'new D' },
+        ],
+      }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    let api!: ReturnType<typeof useSessionHistoryState>;
+    function Harness(): null {
+      api = useSessionHistoryState();
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Harness));
+    });
+
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-same-ms', capabilities: { history: true } });
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m_b', 'm_c']);
+
+    await act(async () => {
+      api.loadMoreSessionHistory();
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m_a', 'm_b', 'm_c']);
+
+    await act(async () => {
+      await api.refreshHistoryModal('sess-same-ms');
+    });
+    await flush();
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m_a', 'm_b', 'm_c', 'm_d']);
+  });
+
+  it('reliably resets loadingMore when a failing refresh supersedes an in-flight pagination load', async () => {
+    const pending: Array<{ url: string; resolve: (res: Response) => void; reject: (err: unknown) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => new Promise<Response>((resolve, reject) => {
+      pending.push({ url: String(input), resolve, reject });
+    })));
+
+    let api!: ReturnType<typeof useSessionHistoryState>;
+    function Harness(): null {
+      api = useSessionHistoryState();
+      return null;
+    }
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Harness));
+    });
+
+    // 1. Open modal with hasMore=true.
+    await act(async () => {
+      api.openHistoryModal({ sessionId: 'sess-stuck', capabilities: { history: true } });
+    });
+    await act(async () => {
+      pending[0].resolve(jsonResponse({
+        ok: true,
+        scope: 'thread',
+        hasMore: true,
+        pageToken: 'tok_2',
+        messages: [{ messageId: 'm_2', createTime: 2000 }],
+      }));
+    });
+    await flush();
+
+    // 2. Start loadMore (gen 1) -> loadingMore becomes true.
+    await act(async () => {
+      api.loadMoreSessionHistory();
+    });
+    expect(api.historyState?.loadingMore).toBe(true);
+    expect(pending).toHaveLength(2);
+
+    // 3. Start refreshHistoryModal (bumps gen to 2), then fail refresh AND settle stale loadMore.
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = api.refreshHistoryModal('sess-stuck');
+    });
+    expect(pending).toHaveLength(3);
+
+    await act(async () => {
+      pending[1].resolve(jsonResponse({ ok: true, messages: [{ messageId: 'm_stale_1', createTime: 1000 }] }));
+      pending[2].resolve(jsonResponse({ ok: false, error: 'temporary_500' }, 500));
+      await refreshPromise;
+    });
+    await flush();
+
+    // loadingMore MUST be reset to false so pagination is not permanently deadlocked.
+    expect(api.historyState?.loadingMore).toBe(false);
+
+    // 4. Subsequent loadMoreSessionHistory works cleanly.
+    await act(async () => {
+      api.loadMoreSessionHistory();
+    });
+    expect(pending).toHaveLength(4);
+    expect(api.historyState?.loadingMore).toBe(true);
+    await act(async () => {
+      pending[3].resolve(jsonResponse({
+        ok: true,
+        hasMore: false,
+        messages: [{ messageId: 'm_1', createTime: 1000 }],
+      }));
+    });
+    await flush();
+    expect(api.historyState?.loadingMore).toBe(false);
+    expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['m_1', 'm_2']);
   });
 });

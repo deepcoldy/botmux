@@ -217,7 +217,14 @@ export function useSessionHistoryState() {
             } catch { /* raw not_found only */ }
           }
           if (requestGenRef.current !== seq) return;
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev,
+            sessionId: row.sessionId,
+            loading: false,
+            messages: prev.messages,
+            error: errCode,
+            staleHint,
+          } : prev);
           return;
         }
         const messages: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
@@ -234,7 +241,13 @@ export function useSessionHistoryState() {
         hydrateHistoryReactions(row.sessionId, messages, seq);
       } catch (e) {
         if (requestGenRef.current !== seq) return;
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          ...prev,
+          sessionId: row.sessionId,
+          loading: false,
+          messages: prev.messages,
+          error: String(e),
+        } : prev);
       }
     })();
   }, [hydrateHistoryReactions]);
@@ -293,6 +306,15 @@ export function useSessionHistoryState() {
 
   const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
     const seq = ++requestGenRef.current;
+    // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
+    // from an earlier generation (which will early-return without resetting
+    // `loadingMore`). Clear any stale `loadingMore` flag immediately so a
+    // failed refresh can never leave pagination stuck disabled.
+    setHistoryState(prev => (
+      prev && prev.sessionId === sessionId && prev.loadingMore
+        ? { ...prev, loadingMore: false }
+        : prev
+    ));
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
       if (requestGenRef.current !== seq) return;
@@ -304,13 +326,17 @@ export function useSessionHistoryState() {
         if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
         const latestIds = new Set(latest.map(m => m.messageId).filter(Boolean));
         const earliestLatestTime = latest[0]?.createTime;
+        const seenOlderIds = new Set<string>();
         const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
-          ? prev.messages.filter(m => (
-            !(m as { _optimistic?: boolean })._optimistic
-            && (!m.messageId || !latestIds.has(m.messageId))
-            && typeof m.createTime === 'number'
-            && m.createTime < earliestLatestTime
-          ))
+          ? prev.messages.filter(m => {
+            if ((m as { _optimistic?: boolean })._optimistic) return false;
+            if (typeof m.createTime !== 'number' || m.createTime > earliestLatestTime) return false;
+            if (m.messageId) {
+              if (latestIds.has(m.messageId) || seenOlderIds.has(m.messageId)) return false;
+              seenOlderIds.add(m.messageId);
+            }
+            return true;
+          })
           : [];
         const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
         return {
@@ -1186,7 +1212,7 @@ export function HistoryModal(props: {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const pinnedSessionRef = useRef<string | null>(null);
   const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
-  const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
+  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
   const count = props.state?.messages.length ?? 0;
   const loadingMore = Boolean(props.state?.loadingMore);
   const currentSessionId = props.state?.sessionId ?? null;
@@ -1268,7 +1294,7 @@ export function HistoryModal(props: {
                 <div>{t('sessions.history.empty')}</div>
               </div>
             ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
+            {!props.state.loading && props.state.messages.length > 0 ? (
               <FeishuHistoryView
                 sessionId={props.state.sessionId}
                 messages={props.state.messages}
