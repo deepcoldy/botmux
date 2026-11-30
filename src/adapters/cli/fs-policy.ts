@@ -87,6 +87,16 @@ export interface FsPolicyUserPaths {
   deny?: readonly string[];
 }
 
+export interface HostBytedcliMaskOptions {
+  /** Govern ByteCloud (`bytedcli`, `codebase`, `bitscli` / `bits-cli`). */
+  bytecloud?: boolean;
+  /** Govern Meego (`bytedcli meego`). */
+  meego?: boolean;
+  /** Extra canonicalized host credential dirs (e.g. symlink target of data dir,
+   *  or host `BYTEDCLI_HOME` / `BYTEDCLI_CONFIG_DIR`). */
+  extraPaths?: readonly string[];
+}
+
 export interface FsPolicyContext {
   platform: 'darwin' | 'linux';
   /** All paths below must be CANONICAL (realpath'd by the worker). */
@@ -246,6 +256,13 @@ export interface FsPolicyContext {
    *  whenever LARKSUITE_CLI_DATA_DIR is unset/relative — the common case — and still
    *  protective otherwise). Ignored on darwin. */
   larkCliLinuxStore?: string;
+  /** Mask host owner's bytedcli / ByteCloud / Meego credential stores (notably
+   *  `~/.local/share/bytedcli/data`, which is otherwise exposed read-only via
+   *  `commonHomeBaseline`'s `ro(~/.local/share)` on both Linux and macOS) when
+   *  `triggerUserAuth` governs `bytecloud` and/or `meego`. Wrapped trigger-user
+   *  calls use their own per-session scratch `$HOME` or host broker and never
+   *  read the host directory. Absent / false leaves host paths untouched. */
+  maskHostBytedcliCredentials?: boolean | HostBytedcliMaskOptions;
 }
 
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
@@ -612,6 +629,58 @@ export function cleanPosixAbsPath(p: string): string | null {
     out.push(seg);
   }
   return '/' + out.join('/');
+}
+
+/**
+ * Host credential directories to deny inside a sandbox when `triggerUserAuth`
+ * governs `bytecloud` and/or `meego`.
+ *
+ * `bytedcli` stores its ByteCloud auth keychain (`bytecloud-auth/…`), SSO
+ * session, userinfo, Meego config (`meego_config.json`), and web-session state
+ * under `~/.local/share/bytedcli/data` on BOTH Linux and macOS (and ignores
+ * `$XDG_DATA_HOME`). Because `commonHomeBaseline` mounts `~/.local/share`
+ * read-only, leaving `bytedcli/data` unmasked lets a sandboxed session read
+ * the host owner's credentials directly whenever a wrapper is absent or
+ * bypassed. Masking `data/` (rather than the whole `bytedcli/` parent) keeps
+ * non-credential runtime dependencies under `~/.local/share/bytedcli/dependency/`
+ * readable while still blocking every credential file; stricter broker mode
+ * (`protectedDenyPaths`) continues to mask the entire `bytedcli/` parent.
+ */
+export function hostBytedcliCredentialPaths(
+  homeDir: string,
+  mask: boolean | HostBytedcliMaskOptions | undefined,
+): string[] {
+  if (!mask) return [];
+  const bytecloud = mask === true || mask.bytecloud === true;
+  const meego = mask === true || mask.meego === true;
+  if (!bytecloud && !meego) return [];
+  const home = normalizeFsPath(homeDir);
+  if (!home) return [];
+  const raw: string[] = [
+    `${home}/.local/share/bytedcli/data`,
+    `${home}/.config/bytedcli`,
+  ];
+  if (bytecloud) {
+    raw.push(
+      `${home}/.config/codebase`,
+      `${home}/.codebase`,
+      `${home}/.bits`,
+      `${home}/.bits-cli`,
+      `${home}/.config/bitscli`,
+    );
+  }
+  if (meego) {
+    raw.push(`${home}/.meegle`);
+  }
+  if (typeof mask === 'object' && mask.extraPaths?.length) {
+    for (const extra of mask.extraPaths) {
+      const normalized = normalizeFsPath(extra);
+      if (normalized && normalized !== '/' && normalized !== home && !coversPath(normalized, home)) {
+        raw.push(normalized);
+      }
+    }
+  }
+  return [...new Set(raw.map(normalizeFsPath).filter((p): p is string => p !== null))];
 }
 
 /**
@@ -1213,6 +1282,18 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  // Host bytedcli / ByteCloud / Meego credential stores. When triggerUserAuth
+  // governs bytecloud and/or meego, mask host `~/.local/share/bytedcli/data`
+  // (plus sibling host credential dirs for the governed capabilities) as
+  // mandatory denies on BOTH Linux and macOS — aligned with the lark-cli store
+  // mask above. Wrapped trigger-user calls run under a per-session scratch
+  // `$HOME` (or via host broker), so masking the host store never disrupts
+  // authorized calls while preventing wrapper bypasses from reading host creds.
+  const maskedHostBytedcliRoots = hostBytedcliCredentialPaths(ctx.homeDir, ctx.maskHostBytedcliCredentials);
+  if (maskedHostBytedcliRoots.length) {
+    push(maskedHostBytedcliRoots, 'deny', 'mandatory');
+  }
+
   // User config — highest precedence.
   // User config — highest precedence, but readWrite/readOnly grants are
   // FAIL-CLOSED against the authority roots for a no-transport turn (a hostile
@@ -1289,9 +1370,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     .filter((normalized): normalized is string => {
       if (!normalized || insideHostOnlyRoot(normalized) || outsideAssistantAllowedRoots(normalized)) return false;
       // This final pass runs after ordinary rules. A service-credential exception
-      // under a withheld lark-cli store would otherwise re-open the exact key the
-      // mandatory ceiling just denied.
-      return ![...withheldLarkStores].some(root => coversPath(root, normalized));
+      // under a withheld lark-cli store or masked host bytedcli store would
+      // otherwise re-open the exact credential the mandatory ceiling just denied.
+      return ![...withheldLarkStores, ...maskedHostBytedcliRoots].some(root => coversPath(root, normalized));
     }))];
 
   // No-Lark-transport HOST-AUTHORITY denies + minimal carve-out (codex escalation
@@ -1352,7 +1433,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       || protectedAncestors.some(root => coversPath(rule.path, root)))
     ? { ...rule, access: 'readOnly' as const } : rule)).filter(rule =>
     rule.access === 'deny'
-    || ![...withheldLarkStores, ...hostOnlyRoots].some(root => coversPath(root, rule.path)));
+    || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root => coversPath(root, rule.path)));
 
   // Post-merge self-check for the loaded bots-config (codex P1). Being inside a
   // frozen authority root is necessary but NOT sufficient: this is a white-in-black
@@ -1403,6 +1484,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     // when the ordinary rules exclude them.
     finalDenyPaths: [...new Set([
       ...hostOnlyRoots,
+      ...maskedHostBytedcliRoots,
       ...(sealLarkKeyStore ? [
         ...withheldLarkStores,
         ...(ctx.assistantMode ? [

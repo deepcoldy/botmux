@@ -144,7 +144,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, compileToSeatbelt, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, cleanPosixAbsPath, compileToSeatbelt, hostBytedcliCredentialPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -41509,7 +41509,7 @@ async function spawnCliBody(
     childIdentityModel === 'proven'
       ? { appId: cfg.larkAppId, ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) }
       : undefined,
-    { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback });
+    { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH });
   if (boundLark) prepareLarkToolEnv({ env: childEnv, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, dataDir: process.env.SESSION_DATA_DIR!,
     sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, canonicalPaths: sandboxRequested, userNative: larkUserNative(cfg.triggerUserAuth) });
   if (cfg.triggerUserAuth?.enabled && process.env.SESSION_DATA_DIR) {
@@ -41840,6 +41840,11 @@ async function spawnCliBody(
     perBotInjectEnv.BOTMUX_LARK_TOOL_BINDING = childEnv.BOTMUX_LARK_TOOL_BINDING!;
     perBotInjectEnv.ZDOTDIR = join(dir, 'shell');
     perBotInjectEnv.BASH_ENV = join(dir, 'shell', 'bash_env.sh');
+  } else if (childEnv.BOTMUX_IDENTITY_BIN && perBotInjectEnv.PATH !== undefined) {
+    // Keep trigger-user wrappers ahead of a per-bot custom PATH even when
+    // managed lark-cli binding is off (e.g. larkToolBinding: false).
+    const dir = childEnv.BOTMUX_IDENTITY_BIN;
+    perBotInjectEnv.PATH = [dir, ...perBotInjectEnv.PATH.split(':').filter(p => p !== dir)].join(':');
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
@@ -42552,6 +42557,26 @@ async function spawnCliBody(
       // process.env, and sandbox.ts pins the child to the SAME cleaned resolution
       // (--setenv/--unsetenv) so policy == CLI by construction. Ignored on darwin.
       larkCliLinuxStore: canonicalNearestAncestor(resolveLarkCliLinuxStoreDir(process.env.LARKSUITE_CLI_DATA_DIR, lexicalHome)),
+      // When triggerUserAuth governs bytecloud and/or meego, mask host owner's
+      // ~/.local/share/bytedcli/data (and sibling host credential stores) so a
+      // sandboxed process cannot read host credentials if a wrapper is bypassed.
+      // Wrapped trigger-user calls run under a per-session scratch HOME or via
+      // host broker and never touch these host directories.
+      maskHostBytedcliCredentials: ((): HostBytedcliMaskOptions | undefined => {
+        if (!cfg.triggerUserAuth?.enabled) return undefined;
+        const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
+        const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
+        if (!bytecloud && !meego) return undefined;
+        const extraPaths = [
+          canonicalNearestAncestor(join(sandboxHome, '.local', 'share', 'bytedcli', 'data')),
+          ...['BYTEDCLI_HOME', 'BYTEDCLI_CONFIG_DIR']
+            .map(key => process.env[key]?.trim())
+            .map(v => (v ? cleanPosixAbsPath(v) : null))
+            .filter((v): v is string => !!v)
+            .map(v => canonicalNearestAncestor(v)),
+        ];
+        return { bytecloud, meego, extraPaths };
+      })(),
       redirectedCliData: willRedirectCliData,
       cliDataPaths: willRedirectCliData ? undefined : keepExisting([
         cliAdapter.claudeDataDir,
@@ -42903,6 +42928,21 @@ async function spawnCliBody(
     // keys, external BOTS_CONFIG and the shared lark-cli keystore from the
     // on-disk layout — a hand-built list once drifted and left bots.json
     // readable inside scratch (PR #1513 review).
+    const scratchBytedcliMask: HostBytedcliMaskOptions | undefined = (() => {
+      if (!cfg.triggerUserAuth?.enabled) return undefined;
+      const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
+      const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
+      if (!bytecloud && !meego) return undefined;
+      const extraPaths = [
+        canonicalPathNearest(join(scratchHome, '.local', 'share', 'bytedcli', 'data')),
+        ...['BYTEDCLI_HOME', 'BYTEDCLI_CONFIG_DIR']
+          .map(key => process.env[key]?.trim())
+          .map(v => (v ? cleanPosixAbsPath(v) : null))
+          .filter((v): v is string => !!v)
+          .map(v => canonicalPathNearest(v)),
+      ];
+      return { bytecloud, meego, extraPaths };
+    })();
     const scratchSecrets = enumerateScratchSecretPaths({
       botmuxHomes: [...new Set([defaultBotmuxHome, configuredBotmuxHome])].map(scratchCanonical),
       // The per-person token stores (user-token-*, bytedcli-home, lark-cli
@@ -42911,6 +42951,9 @@ async function spawnCliBody(
       botsConfigPath: cfg.loadedBotsConfigPath ? scratchCanonical(cfg.loadedBotsConfigPath) : undefined,
       homeDir: scratchHome,
       sessionId: cfg.sessionId,
+      // On Linux scratch, overlay masks apply per-path without sealing ~/.local.
+      // On macOS scratch, nested home subpaths go through subpathDenyPaths below.
+      ...(process.platform !== 'darwin' && scratchBytedcliMask ? { maskHostBytedcliCredentials: scratchBytedcliMask } : {}),
     });
     const scratchHostAuthorityDataDirs = [...new Set([
       scratchCanonical(scratchDataDir),
@@ -42990,6 +43033,7 @@ async function spawnCliBody(
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         denyPaths: scratchDeny,
+        subpathDenyPaths: hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask),
         readOnlyPaths: traexSpawnLeaseContext?.lease.snapshot.snapshot ? [traexSpawnLeaseContext.lease.snapshot.dir] : [],
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,

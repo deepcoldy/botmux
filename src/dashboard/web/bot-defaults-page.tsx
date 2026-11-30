@@ -5521,6 +5521,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     authorizedCount?: number;
     tokenStoreAdvisory?: string;
     mcpAdvisory?: string;
+    missingManagedTools?: string[];
+    missingToolsAdvisory?: string;
     platformBound?: boolean;
     platformCredentialsUrl?: string;
     crossPrincipalIsolation?: boolean;
@@ -5974,6 +5976,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {info?.mcpAdvisory ? (
             <p className="bd-section-note" data-trigger-user-auth-mcp-advisory="">
               ⚠️ {info.mcpAdvisory}
+            </p>
+          ) : null}
+          {info?.missingToolsAdvisory ? (
+            <p className="bd-section-note" data-trigger-user-auth-missing-tools-advisory="">
+              ⚠️ {info.missingToolsAdvisory}
             </p>
           ) : null}
         </>

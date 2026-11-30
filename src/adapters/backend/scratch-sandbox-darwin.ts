@@ -296,6 +296,10 @@ export interface PrepareMacScratchOpts {
   cliArgs: string[];
   /** Credential/secret REAL host paths (read+write denied in the child). */
   denyPaths?: readonly string[];
+  /** Nested home subpaths (e.g. `~/.local/share/bytedcli/data`) denied in stage 5
+   *  on BOTH the real host path and its cloned-home projection without promoting
+   *  the top-level directory (`~/.local` / `~/.config`) into `authorityRoots`. */
+  subpathDenyPaths?: readonly string[];
   /** Exact read-only snapshot trees allowed to execute inside the sandbox. */
   readOnlyPaths?: readonly string[];
   mcpGatewaySocketPath?: string;
@@ -593,6 +597,21 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   // and the per-bot lark-cli config. Read+write denied in stage 5.
   const macLarkDenies = macLarkKeystoreDenies(homeReal);
 
+  // Nested subpath denies (e.g. `~/.local/share/bytedcli/data`): sealed in
+  // stage 5 on both the real host path AND its cloned-home mirror (`.local`/
+  // `.config` are best-effort cloned) without sealing top-level `~/.local`.
+  const subpathDenies: string[] = [];
+  const homePrefix = homeReal.endsWith(sep) ? homeReal : `${homeReal}${sep}`;
+  for (const p of opts.subpathDenyPaths ?? []) {
+    if (typeof p !== 'string' || !p || !isAbsolute(p)) continue;
+    const realTarget = canonical(p);
+    if (realTarget === sessionRoot || realTarget.startsWith(sessionRoot + sep)) continue;
+    subpathDenies.push(realTarget);
+    if (realTarget.startsWith(homePrefix)) {
+      subpathDenies.push(join(homeCloneRoot, relative(homeReal, realTarget)));
+    }
+  }
+
   const profilePath = join(sessionRoot, 'scratch.sb');
   const readOnlyPaths = (opts.readOnlyPaths ?? []).map(canonical);
   const lines = buildMacScratchProfile({
@@ -601,7 +620,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin],
     hostWritable,
     readOnlyPaths,
-    fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies])],
+    fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
     mcpSocket: sandboxMcpSocket,

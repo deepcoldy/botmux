@@ -32,7 +32,7 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { join, dirname, basename, resolve } from 'node:path';
 import { homedir as osHomedir } from 'node:os';
-import { resolveLarkCliLinuxStoreDir } from '../cli/fs-policy.js';
+import { hostBytedcliCredentialPaths, resolveLarkCliLinuxStoreDir, type HostBytedcliMaskOptions } from '../cli/fs-policy.js';
 import { BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT } from '../../services/bytedcli-home.js';
 
 export interface ScratchSecretInput {
@@ -52,6 +52,9 @@ export interface ScratchSecretInput {
    *  <sid>.<tool>.env/.bin/.turn files are returned as read-only carve paths
    *  (the governed CLI + `botmux send` need them). */
   sessionId?: string;
+  /** When triggerUserAuth governs bytecloud and/or meego, mask host owner's
+   *  bytedcli credential stores (e.g. `~/.local/share/bytedcli/data`). */
+  maskHostBytedcliCredentials?: boolean | HostBytedcliMaskOptions;
 }
 
 export interface ScratchSecrets {
@@ -255,6 +258,13 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
     } catch (error) {
       if (!isMissing(error)) throw error;
     }
+  }
+
+  // Host bytedcli / ByteCloud / Meego credential stores when triggerUserAuth
+  // governs bytecloud and/or meego. Masked unconditionally (present or not) so
+  // a host login created mid-session stays hidden inside the scratch overlay.
+  for (const p of hostBytedcliCredentialPaths(homeDir, input.maskHostBytedcliCredentials)) {
+    addDirectoryMask(p);
   }
 
   return { denyPaths: [...out], readOnlyCarvePaths: [...readOnlyCarve] };
