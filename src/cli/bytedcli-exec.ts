@@ -5,6 +5,8 @@ import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   decodeBytedcliBase64, parseBytedcliExecRequest, parseBytedcliExecResponse,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
 import { parseBytedcliOperation, isBytedcliWriteLike } from '../core/bytedcli-operation-policy.js';
+import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
+import {bytedcliCommandFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
   readonly sessionId:string;readonly port:number;readonly requestId?:string;readonly argv:readonly string[];
   readonly stdout:(buffer:Buffer)=>void;readonly stderr:(buffer:Buffer)=>void;
@@ -63,7 +65,7 @@ function send(port:number,body:string,signal:AbortSignal):Promise<Buffer>{
     const req=httpRequest({hostname:'127.0.0.1',port,path:BYTEDCLI_EXEC_ROUTE,method:'POST',agent:false,
       headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)},signal},res=>{
       const chunks:Buffer[]=[];let bytes=0;
-      res.on('data',(chunk:Buffer)=>{bytes+=chunk.length;if(bytes>4*Math.ceil(BYTEDCLI_EXEC_LIMITS.outputBytes/3)+4096){req.destroy(new Error('output_limit'));}else chunks.push(Buffer.from(chunk));});
+      res.on('data',(chunk:Buffer)=>{bytes+=chunk.length;if(bytes>4*Math.ceil(BYTEDCLI_EXEC_LIMITS.outputBytes/3)+BYTEDCLI_EXEC_LIMITS.responseMetadataBytes){req.destroy(new Error('output_limit'));}else chunks.push(Buffer.from(chunk));});
       res.once('error',reject);res.once('aborted',()=>reject(new Error('response_lost')));
       res.once('end',()=>resolve(Buffer.concat(chunks,bytes)));
     });req.once('error',reject);req.end(body);
@@ -85,7 +87,10 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     submitted=true;
     const response=parseBytedcliExecResponse(await send(options.port,body,controller.signal));
     if(response.requestId!==requestId||(response.operationId!==operation.id&&response.operationId!=='unparsed'))throw new Error('response_unverified');
-    if(response.operationEffect!==undefined&&response.operationEffect!==operation.effect)throw new Error('response_unverified');
+    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
+    response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
+    const verified = response.commandDeclarations ? parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations) : operation;
+    if(verified.id !== operation.id || response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
     options.stdout(decodeBytedcliBase64(response.stdoutBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     if(response.errorCode)options.stderr(Buffer.from(`bytedcli: ${response.errorCode} (requestId=${requestId})\n`));

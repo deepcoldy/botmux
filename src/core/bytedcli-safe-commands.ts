@@ -4,7 +4,22 @@ import { BytedcliBrokerError } from './bytedcli-broker-process.js';
 import type { BytedcliLeaseResolver } from './bytedcli-broker-credentials.js';
 import type { BytedcliExecutionRequest } from './bytedcli-executor.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
-import { resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
+import { resolveBytedcliCustomCommandRule, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
+import {bytedcliDeclaredEffectSummary} from './bytedcli-command-declaration.js';
+import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
+
+/** Separate from audited catalog: custom paths never claim an audited effect. */
+export function projectBytedcliCustomCommands(policy?: BytedcliFrozenOperationPolicy) {
+  const paths = new Map([...policy?.globalPolicy?.customCommands ?? [], ...policy?.botPolicy?.customCommands ?? []]
+    .map(row => [row.path.join(' '), row.path]));
+  return Object.freeze([...paths.values()].map(path => {
+    const selected = resolveBytedcliCustomCommandRule(['--site', 'cn', ...path], policy?.globalPolicy, policy?.botPolicy);
+    const declarations=[...policy?.globalPolicy?.customCommands??[],...policy?.botPolicy?.customCommands??[]]
+      .filter(c=>bytedcliCustomCommandMatches(c.path,['--site','cn',...path]));
+    return Object.freeze({path, effect: bytedcliDeclaredEffectSummary(declarations), enabled: selected.enabled, executionIdentity: selected.identity,
+      ...(declarations.some(c=>c.parameters||c.effect!==undefined)?{declarations:Object.freeze(declarations)}:{})});
+  }));
+}
 
 /** Credential-free effective catalog; trusted status callers can reuse it. */
 export function projectBytedcliSafeCatalog(policy?: BytedcliFrozenOperationPolicy) {
@@ -45,8 +60,11 @@ export async function runBytedcliSafeCommand(
       : projected.filter(entry => entry.id === prefix || entry.id.startsWith(prefix + '.'));
     return response({ auditedCliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
       versionScope: 'audited-contract-not-installed-version',
-      ...(prefix === 'version' ? {} : { catalog, restrictions: ['cn-only', 'noninteractive', 'explicit-repository',
-        'unknown-business-actor-isolated-write-like', 'invalid-registered-arguments-refused', 'personal-auth-control-required', 'fresh-linux-isolation-required'] }) });
+      ...(prefix === 'version' ? {} : { catalog,
+        customCommands: projectBytedcliCustomCommands(authority.operationPolicy).filter(row => prefix === 'root'
+          || row.path.join('.').startsWith(prefix + '.') || row.path.join('.') === prefix),
+        restrictions: ['cn-only', 'noninteractive', 'explicit-repository',
+          'unknown-business-explicit-policy-or-actor-isolated-write-like', 'invalid-registered-arguments-refused', 'personal-auth-control-required', 'fresh-linux-isolation-required'] }) });
   }
   if (operation.effect !== 'auth') throw new BytedcliBrokerError('unsupported_operation');
   const actor = authority.actor;

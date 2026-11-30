@@ -23524,6 +23524,110 @@ dialog select[multiple]:hover:not(:disabled) {
   --bd-wide-cols: 3;
 }
 
+.bot-defaults-page .bd-command-rule-editor {
+  margin-bottom: 16px;
+}
+.bot-defaults-page .bd-command-declaration-editor {
+  display: grid;
+  gap: 12px;
+  margin: 16px 0;
+}
+.bot-defaults-page .bd-command-parameters,
+.bot-defaults-page .bd-command-effect-conditions {
+  display: grid;
+  gap: 12px;
+}
+.bot-defaults-page .bd-command-parameter-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  align-items: end;
+}
+.bot-defaults-page .bd-command-rule-form .bd-command-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+}
+.bot-defaults-page .bd-command-rule-form input[type="checkbox"] {
+  width: auto;
+  flex-shrink: 0;
+}
+
+.bot-defaults-page .bd-command-rule-custom-label {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.8em;
+}
+
+.bot-defaults-page .bd-command-rule-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.bot-defaults-page .bd-command-rule-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.bot-defaults-page .bd-command-rule-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bot-defaults-page .bd-command-rule-form input,
+.bot-defaults-page .bd-command-rule-form select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.bot-defaults-page .bd-command-rule-preview {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.bot-defaults-page .bd-command-discovery-result {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.bot-defaults-page .bd-command-discovery-result p { margin: 4px 0; }
+.bot-defaults-page .bd-command-discovery-result ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.bot-defaults-page .bd-command-rule-preview p {
+  margin: 6px 0 0;
+}
+
+@media (max-width: 620px) {
+  .bot-defaults-page .bd-command-rule-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* Keep the radio focused while saving, with interaction guarded in the handler. */
 .bot-defaults-page .bd-cli-identity-modes .bd-mode-opt[aria-disabled="true"] {
   opacity: .55;

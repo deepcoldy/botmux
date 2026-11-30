@@ -15,6 +15,8 @@ import { maskCredentialShapes } from './stuck-page-catalog.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
+import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
+import {normalizeBytedcliDeclaredBooleanFlags,bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 
 /** Constructed only by host peer/admission/turn/delegation resolution. */
 export interface BytedcliFrozenAuthority {
@@ -61,7 +63,8 @@ async function joinOwnedWork(work: readonly Promise<unknown>[]): Promise<void> {
   if (failed) throw failed.reason;
 }
 interface Waiter { request: BytedcliExecutionRequest; resolve: (release: () => void) => void; reject: (error: Error) => void; cleanup: () => void }
-interface Entry { digest: string; tuple: string; execution: string; requestId: string; effect: 'read' | 'write' | 'unknown'; sessionId: string; workerGeneration:number; promise: Promise<BytedcliExecResponse>; settled: boolean;
+interface Entry { digest: string; tuple: string; execution: string; requestId: string; effect: 'read' | 'write' | 'unknown'; manual: boolean;
+  commandDeclarations?: readonly BytedcliCustomCommandRule[]; sessionId: string; workerGeneration:number; promise: Promise<BytedcliExecResponse>; settled: boolean;
   outputBytes: number; revalidate?: BytedcliCredentialLease['stillCurrent']; controller?: AbortController;
   identity?: BytedcliEffectiveIdentity; dispatched?: boolean; overflow?: boolean }
 /** Response cancellation and underlying resource settlement are separate.
@@ -114,18 +117,22 @@ function provesExplicitMachineWrite(request: BytedcliExecutionRequest): boolean 
   if (!policy || !Object.isFrozen(policy) || typeof policy.globalRevision !== 'string' || !policy.globalRevision
     || (policy.globalPolicy !== undefined && !isParsedBytedcliOperationPolicy(policy.globalPolicy))
     || (policy.botPolicy !== undefined && !isParsedBytedcliOperationPolicy(policy.botPolicy))) return false;
-  const selected = resolveBytedcliOperationRule(request.operation.id, policy.globalPolicy, policy.botPolicy);
+  const selected = resolveBytedcliOperationRule(request.operation.id, policy.globalPolicy, policy.botPolicy, request.operation.argv);
   return selected.enabled && selected.identity === 'machine'
-    && (policy.globalPolicy?.rules[request.operation.id] === 'machine' || policy.botPolicy?.rules[request.operation.id] === 'machine');
+    && (/^unknown\.[a-f0-9]{64}$/.test(request.operation.id)
+      || policy.globalPolicy?.rules[request.operation.id] === 'machine' || policy.botPolicy?.rules[request.operation.id] === 'machine');
 }
-function snapshotOperation(operation: BytedcliOperation): BytedcliOperation {
+function snapshotOperation(operation: BytedcliOperation, policy?: BytedcliFrozenOperationPolicy): BytedcliOperation {
   // Reparse even host descriptors: input bytes and canonical argv must remain
   // bound to one audited schema. Only host-selected lower limits are retained.
   const stdin = operation.stagedInputs.find(input => operation.argv[input.argvIndex] === '-');
   const files = operation.stagedInputs.filter(input => operation.argv[input.argvIndex] !== '-')
     .map(input => ({ id: input.id, dataBase64: input.dataBase64 }));
   const inputs = operation.stagedInputs.length ? { ...(stdin ? { stdinBase64: stdin.dataBase64 } : {}), ...(files.length ? { files } : {}) } : undefined;
-  const parsed = parseBytedcliOperation(operation.argv, inputs);
+  if (policy && (!Object.isFrozen(policy) || !policy.globalRevision
+    || policy.globalPolicy && !isParsedBytedcliOperationPolicy(policy.globalPolicy)
+    || policy.botPolicy && !isParsedBytedcliOperationPolicy(policy.botPolicy))) throw new BytedcliBrokerError('operation_policy_invalid');
+  const parsed = parseBytedcliOperation(operation.argv, inputs,[...policy?.globalPolicy?.customCommands??[],...policy?.botPolicy?.customCommands??[]]);
   if (parsed.id !== operation.id || parsed.effect !== operation.effect || parsed.execution !== operation.execution || parsed.requiredRuntime !== operation.requiredRuntime || parsed.region !== operation.region
     || parsed.cliVersion !== operation.cliVersion || parsed.catalogVersion !== operation.catalogVersion
     || JSON.stringify(parsed.argv) !== JSON.stringify(operation.argv)
@@ -159,12 +166,20 @@ export class BytedcliExecutor {
     const started = Date.now();
     let request = raw;
     try {
-      const operation = snapshotOperation(raw.operation);
+      if (isBytedcliWriteLike(raw.operation.effect) && executionIdentityOf(raw) === 'machine' && !provesExplicitMachineWrite(raw)) {
+        throw new BytedcliBrokerError('actor_required');
+      }
+      const operation = snapshotOperation(raw.operation,raw.authority.operationPolicy);
       const authority = Object.freeze({ ...raw.authority, ...(raw.authority.actor ? { actor: Object.freeze({ ...raw.authority.actor }) } : {}) });
       request = Object.freeze({ ...raw, operation, authority });
       if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(request.requestId)) throw new BytedcliBrokerError('invalid_request');
       if (operation.effect !== 'read' && !isBytedcliWriteLike(operation.effect)) throw new BytedcliBrokerError('unsupported_operation');
       const identity = executionIdentityOf(request);
+      if (authority.operationPolicy) {
+        const selected = resolveBytedcliOperationRule(operation.id,authority.operationPolicy.globalPolicy,authority.operationPolicy.botPolicy,operation.argv);
+        if (!selected.enabled) throw new BytedcliBrokerError('operation_disabled');
+        if (selected.identity !== identity) throw new BytedcliBrokerError('actor_required');
+      }
       if (!['machine', 'actor'].includes(identity)) throw new BytedcliBrokerError('invalid_request');
       if ((isBytedcliWriteLike(operation.effect) && identity === 'machine' && !provesExplicitMachineWrite(request))
         || (identity === 'actor' && (!authority.actor || !authority.actor.verifiedEmail))) throw new BytedcliBrokerError('actor_required');
@@ -183,13 +198,25 @@ export class BytedcliExecutor {
       // this execution already dispatched a write. Keep that fence in the same
       // bounded entry set rather than an unbounded secondary history.
       const dispatched = [...this.entries.values()].find(old => old.execution === execution && old.requestId === request.requestId
-        && isBytedcliWriteLike(old.effect) && old.dispatched);
-      if (dispatched) return rejectResponse(request, 'policy_changed', dispatched.identity ?? { kind: 'actor' }, isBytedcliWriteLike(operation.effect));
+        && (old.manual || isBytedcliWriteLike(old.effect)) && old.dispatched);
+      if (dispatched) {
+        if (!isBytedcliWriteLike(dispatched.effect)) return rejectResponse(request,'policy_changed');
+        // Historical dispatch, not today's declaration, decides whether the
+        // prior outcome can still be uncertain. Carry the same proof to clients.
+        return Object.freeze({...rejectResponse({...request,operation:{...operation,effect:dispatched.effect}},
+          'policy_changed',dispatched.identity??{kind:'actor'},true),commandDeclarations:dispatched.commandDeclarations});
+      }
       const overflow = this.entries.size >= 4096;
       if (overflow && ![...this.entries.values()].some(old => this.retirable(old, authority, tuple))) {
         throw new BytedcliBrokerError('busy');
       }
-      const entry: Entry = { digest, tuple, execution, requestId: request.requestId, effect: operation.effect, sessionId: authority.sessionId, workerGeneration:authority.workerGeneration, promise: Promise.resolve(rejectResponse(request, 'internal_error')),
+      const manual=/^unknown\.[a-f0-9]{64}$/.test(operation.id);
+      const allCustom=manual?[...authority.operationPolicy?.globalPolicy?.customCommands??[],...authority.operationPolicy?.botPolicy?.customCommands??[]]:[];
+      // Reuse the pooled schema arity so an option interleaved before the path
+      // words is resolved exactly as it was in authority, not re-guessed blind.
+      const declarations=allCustom.filter(c=>bytedcliCustomCommandMatches(c.path,operation.argv,bytedcliCommandFlagArity(c)));
+      const entry: Entry = { digest, tuple, execution, requestId: request.requestId, effect: operation.effect, manual,
+        ...(declarations.length?{commandDeclarations:Object.freeze(declarations)}:{}), sessionId: authority.sessionId, workerGeneration:authority.workerGeneration, promise: Promise.resolve(rejectResponse(request, 'internal_error')),
         settled: false, outputBytes: 0, overflow };
       this.entries.set(key, entry);
       ownedAdmission = true;
@@ -200,7 +227,7 @@ export class BytedcliExecutor {
   }
   private retirable(entry: Entry, authority: BytedcliFrozenAuthority, tuple: string): boolean {
     return entry.settled && entry.sessionId === authority.sessionId && entry.tuple !== tuple
-      && !(isBytedcliWriteLike(entry.effect) && entry.dispatched && entry.execution === executionOf(authority));
+      && !((entry.manual || isBytedcliWriteLike(entry.effect)) && entry.dispatched && entry.execution === executionOf(authority));
   }
   private async check(request: BytedcliExecutionRequest): Promise<void> {
     if (this.closed) throw new BytedcliBrokerError('executor_unavailable');
@@ -382,7 +409,7 @@ export class BytedcliExecutor {
         const path = join(root!, name); const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
         try { writeFileSync(fd, bytes); } finally { closeSync(fd); } return path;
       };
-      const argv = [...request.operation.argv]; let inputBytes = 0;
+      let argv = [...request.operation.argv]; let inputBytes = 0;
       for (let index = 0; index < request.operation.stagedInputs.length; index++) {
         const input = request.operation.stagedInputs[index]!;
         const bytes = decodeBytedcliBase64(input.dataBase64, request.operation.inputLimitBytes - inputBytes); inputBytes += bytes.length;
@@ -390,6 +417,7 @@ export class BytedcliExecutor {
         const extension = input.flag === '--attachment' ? '.' + input.id.slice(input.id.lastIndexOf('-') + 1) : '';
         argv[input.argvIndex] = stage(`input-${index}${extension}`, bytes);
       }
+      if (entry.manual) argv=normalizeBytedcliDeclaredBooleanFlags(argv,entry.commandDeclarations??[]);
       if (!api) { const jwtPath = stage('request.jwt', Buffer.from(lease.jwt)); argv.unshift('--bytecloud-user-jwt-file', jwtPath); }
       const authority = request.authority;
       auditBase = { daemonBootId: authority.daemonBootId, botAppId: authority.botAppId, sessionId: authority.sessionId,
