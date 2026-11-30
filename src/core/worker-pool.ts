@@ -7714,7 +7714,8 @@ function postTerminalSettleAlreadyApplied(ds: DaemonSession, turnId: string | un
 }
 
 /** Exact inputs retired by the live worker without a turn_terminal. The map is
- *  generation-scoped and never persisted; a real reconfirmation removes its key. */
+ *  generation-scoped and never persisted. Re-admission removes its key; an open
+ *  native execution start independently protects the window before that ACK. */
 const supersededLiveTurnKeys = new WeakMap<DaemonSession, Map<string, number>>();
 
 /** A turn opened after the last terminal. `currentTurnId` is the newest turn
@@ -8072,7 +8073,8 @@ function settleStaleBusyCardStatus(
         //  - the idle fence rejected it (a live-work frame moved the revision),
         //    so the card never went idle and we now render working directly;
         //  - it delivered idle first, then we repaint the current working state.
-        // buildStreamingCardJson reads the live lastScreenStatus ('working').
+        // Explicit working is required here: a suppressed silent-host idle frame
+        // may have left lastScreenStatus=idle while direct-submit is already live.
         if (receipt.repaintRequested
           && sessionHasLiveWorkAfterTerminal(ds)
           && isRealStreamingCardId(ds.streamCardId)) {
@@ -26657,7 +26659,9 @@ function setupWorkerHandlers(
         // turn_terminal (e.g. head-of-line drop, expired unstarted mark,
         // rate-limited skip, failed non-durable mark). Release ONLY the exact
         // (turnId, dispatchAttempt) obligation from acceptedInputTurns without
-        // touching other live turns, cards, durable state, or user notices.
+        // touching other live turns, durable delivery state, or user notices.
+        // If the dropped input is the current display turn, the exact marker
+        // below also re-arms its existing card's post-terminal settlement.
         const rememberTerminal = msg.rememberTerminal !== false;
         settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, rememberTerminal);
         const supersededCurrent = ds.currentTurnId === msg.turnId
