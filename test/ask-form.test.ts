@@ -29,6 +29,12 @@ beforeEach(() => {
 });
 afterEach(() => { _resetForTest(); vi.useRealTimers(); });
 const args = () => ({ askId: sent.askId, nonce: sent.nonce, by: 'ou_requester' });
+const collectMarkdown = (node: unknown): string[] => {
+  if (!node || typeof node !== 'object') return [];
+  const cur = !Array.isArray(node) && (node as any).tag === 'markdown' && typeof (node as any).content === 'string'
+    ? [(node as any).content] : [];
+  return [...cur, ...Object.values(node).flatMap(collectMarkdown)];
+};
 
 describe('form schema and callback validation', () => {
   it('round-trips file input through daemon parsing without dropping fields', () => {
@@ -107,12 +113,6 @@ describe('production broker and card callback', () => {
     const result: AskResult | undefined = settled
       ? { kind: 'answered', answers: [['approve'], []], inputs: [null, 'looks good'], by: 'ou_requester', comment: null, timedOut: false }
       : undefined;
-    const collectMarkdown = (node: unknown): string[] => {
-      if (!node || typeof node !== 'object') return [];
-      const cur = !Array.isArray(node) && (node as any).tag === 'markdown' && typeof (node as any).content === 'string'
-        ? [(node as any).content] : [];
-      return [...cur, ...Object.values(node).flatMap(collectMarkdown)];
-    };
     const card = JSON.parse(buildAskCard(sent, result));
     const markdown = collectMarkdown(card).join('\n');
     expect(markdown).toContain('[TRD](https://bytedance.larkoffice.com/wiki/doc123)');
@@ -126,13 +126,31 @@ describe('production broker and card callback', () => {
     expect(markdown).toContain('\\[file\\]');
   });
 
+  it.each([false, true])('neutralizes mentions and raw tags in standalone input-form prompts before and after settlement (%s)', async (settled) => {
+    const taggedQuestions: AskQuestion[] = [{
+      prompt: 'Review [TRD](https://example.com/spec_(v2)) with <at id=all></at> <at id=ou_123></at> <script>alert(1)</script> <b>bold</b>',
+      multiSelect: false,
+      options: [],
+      input: { type: 'text' },
+    }];
+    registerAsk({ ...base, questions: taggedQuestions }); await vi.advanceTimersByTimeAsync(0);
+    const result: AskResult | undefined = settled
+      ? { kind: 'answered', answers: [[]], inputs: ['ok'], by: 'ou_requester', comment: null, timedOut: false }
+      : undefined;
+    const wire = buildAskCard(sent, result);
+    const markdown = collectMarkdown(JSON.parse(wire)).join('\n');
+    expect(markdown).toContain('[TRD](https://example.com/spec_%28v2%29)');
+    expect(markdown).toContain('&lt;at id=all&gt;&lt;/at&gt;');
+    expect(markdown).toContain('&lt;at id=ou_123&gt;&lt;/at&gt;');
+    expect(markdown).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(markdown).toContain('&lt;b&gt;bold&lt;/b&gt;');
+    expect(wire).not.toContain('<at id=all>');
+    expect(wire).not.toContain('<at id=ou_123>');
+    expect(wire).not.toContain('<script>');
+    expect(wire).not.toContain('<b>bold</b>');
+  });
+
   it('preserves labelled web links while stripping mentions and HTML tags in embedded input forms', async () => {
-    const collectMarkdown = (node: unknown): string[] => {
-      if (!node || typeof node !== 'object') return [];
-      const cur = !Array.isArray(node) && (node as any).tag === 'markdown' && typeof (node as any).content === 'string'
-        ? [(node as any).content] : [];
-      return [...cur, ...Object.values(node).flatMap(collectMarkdown)];
-    };
     const linkedQuestions: AskQuestion[] = [
       {
         prompt: 'Ping <at id=ou_123></at> to review [spec](https://example.com/spec) <script>',
