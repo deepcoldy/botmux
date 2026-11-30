@@ -1,9 +1,11 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { fixture, rows, contractEvents, useTraexAutoModelIntegrationCleanup } from './helpers/traex-auto-model-integration.js';
 useTraexAutoModelIntegrationCleanup();
+const { writeControl } = createRequire(import.meta.url)('./helpers/busy-input-control.cjs');
 const artifactRoot = resolve('artifacts/busy-input-16/runs');
 function payload(run: string, id: string, text: string) { return `BM16:${run}:${id}\n${text}\nEND:${id}`; }
 const rawText = (event: any) => Buffer.from(event.payloadHex || event.hex || '', 'hex').toString();
@@ -20,13 +22,29 @@ async function observed() {
   let commandSeq = 0;
   async function command(type: string, policy = 'fifo') {
     const sequence = ++commandSeq;
-    writeFileSync(join(output, 'control.json'), JSON.stringify({ sequence, type, policy }));
+    writeControl(join(output, 'control.json'), { sequence, type, policy });
     await f.wait(() => events().some(e => e.type === 'control_ack' && e.controlSeq === sequence), type);
   }
   async function snapshot(name: string) {
     await Promise.all(contractEvents);
     const ledger = f.controller!.store.snapshot(f.controller!.ref);
     writeFileSync(join(output, name + '-ledger.json'), JSON.stringify(ledger, null, 2));
+    return ledger;
+  }
+  async function settledSnapshot(name: string, turnIds: string[]) {
+    for (const turnId of turnIds) {
+      await f.wait(() => f.messages.some(e => e.type === 'turn_terminal' && e.turnId === turnId), 'worker terminal ' + turnId);
+    }
+    await f.wait(() => turnIds.every(turnId => f.controller!.store.executions(f.controller!.ref)
+      .some(execution => execution.ref.turnId === turnId && execution.phase === 'succeeded')), 'persisted successful executions');
+    const ledger = await snapshot(name);
+    for (const turnId of turnIds) {
+      const terminal = f.messages.find(e => e.type === 'turn_terminal' && e.turnId === turnId) as any;
+      const eventId = terminal.sessionContract?.eventId;
+      expect(eventId).toEqual(expect.any(String));
+      expect(ledger.tables.events.some((event: any) => event.event_id === eventId && event.type === 'execution_terminal')).toBe(true);
+      expect(f.controller!.store.executions(f.controller!.ref).find(execution => execution.ref.turnId === turnId)?.phase).toBe('succeeded');
+    }
     return ledger;
   }
   async function send(id: string, body: string) {
@@ -37,15 +55,18 @@ async function observed() {
     await f.wait(() => f.messages.some(e => e.type === 'turn_input_received' && e.turnId === turnId), 'worker receipt ' + id);
     return turnId;
   }
-  return { f, runId, output, socket, events, writes, command, snapshot, send };
+  return { f, runId, output, socket, events, writes, command, snapshot, settledSnapshot, send };
 }
-describe('real Worker, contract ledger and isolated CLI bytes', () => {
+// The evidence launcher uses Linux /proc identity and a source-loader bootstrap.
+// Compiled workers bypass that bootstrap, so skip loudly instead of losing all three observation points.
+const sourceObservationAvailable = process.platform === 'linux' && !process.env.BOTMUX_TEST_WORKER_BINARY;
+describe.skipIf(!sourceObservationAvailable)('real Worker, contract ledger and isolated CLI bytes', () => {
   it('connects an idle input to backend bytes, real SQLite state and consumption', async () => {
     const o = await observed();
     const body = payload(o.runId, 'P1', 'alpha-甲');
     const turnId = await o.send('I1', body);
     await o.f.wait(() => o.events().some(e => e.type === 'consume' && textOf(e) === body), 'native consumption');
-    const ledger = await o.snapshot('final');
+    const ledger = await o.settledSnapshot('final', [turnId]);
     expect(ledger.tables.entities.some((row: any) => row.kind === 'execution' && row.value.includes(turnId))).toBe(true);
     const w = o.writes().filter(e => e.event === 'begin' && e.counted && e.kind === 'text' && textOf(e) === body);
     expect(w).toHaveLength(1);
@@ -61,7 +82,7 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     expect(rows(join(o.output, 'network-denials.jsonl'))).toEqual([]);
     writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'idle', runId: o.runId, turnId, bodySha256: createHash('sha256').update(body).digest('hex'), wireSha256: createHash('sha256').update(Buffer.from(frame.payloadHex, 'hex')).digest('hex'), transportNewlines: 'tmux-paste-buffer-LF-to-CR', writes: w.length, sourceFrames: consume.sourceFrames, workerPid: o.f.child.pid, socket: o.socket }, null, 2));
   }, 120_000);
-  it.each(['fifo', 'batch'])('retains busy-time source frames and consumes using %s without repasting', async policy => {
+  it.each(['fifo', 'batch'])('correlates admitted busy-time writes to %s source frames without a pre-consumption repaste', async policy => {
     const o = await observed();
     await o.command('hold');
     const seed = payload(o.runId, 'P0', 'seed');
@@ -73,6 +94,8 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     const secondId = await o.send('I2', second);
     expect(o.events().filter(e => e.type === 'consume' && textOf(e).includes(':P1'))).toEqual([]);
     expect(o.events().filter(e => e.type === 'consume' && textOf(e).includes(':P2'))).toEqual([]);
+    // Busy snapshots intentionally assert admission, not worker settlement: the
+    // substitute consumption policies are investigation seams, not terminal oracles.
     const busyLedger = await o.snapshot('busy');
     for (const id of [firstId, secondId]) expect(busyLedger.tables.entities.some((r: any) => r.kind === 'execution' && r.value.includes(id))).toBe(true);
     const frames = o.events().filter(e => e.type === 'paste' && [first, second].includes(textOf(e)));
@@ -85,20 +108,21 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     const consumes = o.events().filter(e => e.type === 'consume' && textOf(e).includes(':P1') || e.type === 'consume' && textOf(e).includes(':P2'));
     expect(consumes.flatMap(e => e.sourceFrames.map((f: any) => f.frameId))).toEqual(frames.map(f => f.frameId));
     expect(consumes).toHaveLength(policy === 'fifo' ? 2 : 1);
+    // This comparison closes only the pre-consumption write window. Worker
+    // terminal handling is asynchronous and deliberately outside this assertion.
     const after = o.writes().filter(e => e.event === 'begin' && e.counted && [first, second].includes(textOf(e)));
     expect(after).toEqual(before);
     expect(rows(join(o.output, 'network-denials.jsonl'))).toEqual([]);
     expect(o.f.hostErrors).toEqual([]);
     await o.snapshot('final');
-    writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'busy-' + policy, runId: o.runId, firstId, secondId, frames, writes: before, consumes, outcome: 'first-source-retained-no-repaste', socket: o.socket }, null, 2));
+    writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'busy-' + policy, runId: o.runId, firstId, secondId, frames, writes: before, consumes, outcome: 'admitted-source-retained-no-repaste-before-consumption', ledgerScope: 'admission-only', socket: o.socket }, null, 2));
   }, 120_000);
 
   it('records same-turn redelivery separately from a new turn carrying identical bytes', async () => {
     const o = await observed();
     const body = payload(o.runId, 'P1', 'same-body');
     const firstId = await o.send('I1', body);
-    await o.f.wait(() => o.f.messages.some(e => e.type === 'turn_terminal' && e.turnId === firstId), 'first terminal');
-    await o.snapshot('first');
+    await o.settledSnapshot('first', [firstId]);
     const start = o.f.messages.length;
     let redeliveryError: string | undefined;
     try { o.f.sendInput(body, firstId); } catch (error) { redeliveryError = (error as Error).message; }
@@ -118,7 +142,7 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     expect(consumes[0].payloadHex).toBe(consumes[1].payloadHex);
     expect(o.f.hostErrors).toEqual([]);
     expect(rows(join(o.output, 'network-denials.jsonl'))).toEqual([]);
-    const ledger = await o.snapshot('final');
+    const ledger = await o.settledSnapshot('final', [firstId, secondId]);
     for (const id of [firstId, secondId]) expect(ledger.tables.entities.some((r: any) => r.kind === 'execution' && r.value.includes(id))).toBe(true);
     writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'redelivery-and-resubmission', runId: o.runId, firstId, secondId, redeliveryError, redeliveryReplies, frames, writes, consumes, socket: o.socket }, null, 2));
   }, 120_000);
@@ -132,6 +156,8 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     const body = payload(o.runId, 'P1', 'same-body');
     const firstId = await o.send('I1', body);
     const laterId = await o.send('I3', body);
+    // Admission is authoritative here; no terminal ownership is inferred from
+    // this substitute's latest-only consumption policy.
     await o.snapshot('busy');
     expect(o.events().filter(e => e.type === 'consume' && textOf(e) === body)).toEqual([]);
     const frames = o.events().filter(e => e.type === 'paste' && textOf(e) === body);
@@ -147,7 +173,7 @@ describe('real Worker, contract ledger and isolated CLI bytes', () => {
     expect(o.f.hostErrors).toEqual([]);
     expect(rows(join(o.output, 'network-denials.jsonl'))).toEqual([]);
     await o.snapshot('final');
-    writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'busy-later-copy', runId: o.runId, firstId, laterId, frames, writes, consumes, policy: 'fixture-latest-control', socket: o.socket }, null, 2));
+    writeFileSync(join(o.output, 'result.json'), JSON.stringify({ scenario: 'busy-later-copy', runId: o.runId, firstId, laterId, frames, writes, consumes, policy: 'fixture-latest-control', ledgerScope: 'admission-only', socket: o.socket }, null, 2));
   }, 120_000);
 
 });

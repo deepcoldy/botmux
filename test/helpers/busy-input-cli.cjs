@@ -2,6 +2,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { InputStream } = require('./busy-input-stream.cjs');
+const { readControl } = require('./busy-input-control.cjs');
+function namespace(name) {
+  if (process.platform !== 'linux') return null;
+  try { return fs.readlinkSync('/proc/self/ns/' + name); } catch { return null; }
+}
 function start(config) {
   require('./busy-input-network.cjs').install(config.root, config.output);
   if (process.argv.includes('--version')) { process.stdout.write('fake-traex 0.213.0\n'); process.exit(0); }
@@ -59,9 +64,8 @@ function start(config) {
     }
   });
   function command() {
-    if (!fs.existsSync(control)) return;
-    const data = JSON.parse(fs.readFileSync(control, 'utf8'));
-    if (data.sequence <= controlSeq) return;
+    const data = readControl(control, controlSeq);
+    if (!data) return;
     controlSeq = data.sequence;
     if (data.type === 'hold') mode = 'hold';
     if (data.type === 'release') {
@@ -82,7 +86,7 @@ function start(config) {
   process.stdin.on('data', bytes => parser.push(Buffer.from(bytes)));
   fs.writeSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: config.nativeId, cwd: process.cwd() } }) + '\n');
   process.stdout.write('\x1b[?2004h');
-  record({ type: 'ready', namespaces: Object.fromEntries(['pid', 'net'].map(name => [name, fs.readlinkSync('/proc/self/ns/' + name)])), isRaw: process.stdin.isRaw === true, nativeId: config.nativeId });
+  record({ type: 'ready', namespaces: Object.fromEntries(['pid', 'net'].map(name => [name, namespace(name)])), isRaw: process.stdin.isRaw === true, nativeId: config.nativeId });
   idle();
   fs.watchFile(control, { interval: 20 }, command);
   process.on('exit', () => { fs.unwatchFile(control); fs.closeSync(rollout); });
