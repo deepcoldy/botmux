@@ -11993,7 +11993,7 @@ ipcRoute('GET', '/api/command-triggers/conflicts', requireBoundBot(async (req, r
 ipcRoute('GET', '/api/groups/:chatId/members-display', requireBoundBot(async (_req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   try {
-    const members = await listChatMemberDisplays(cachedLarkAppId, p.chatId);
+    const members = await listChatMemberDisplays(cachedLarkAppId, p.chatId, config.chatBotDiscovery.listBotsApiTimeoutMs);
     // The list is this bot's viewpoint and includes the bot itself. Flag that
     // row so pickers can keep it out of "grant to" choices: exact chat grants
     // reject the receiver as its own subject (receiver_cannot_be_subject).

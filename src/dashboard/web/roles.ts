@@ -3,7 +3,7 @@ import type {
   RoleProfileEntryLike,
 } from './role-profile-match.js';
 import { effectiveRoleKey, loadEffectiveRoleMap } from './role-batch.js';
-import { readJson } from './dashboard-api.js';
+import { readJson, requestJson } from './dashboard-api.js';
 import type { GroupDefaultModels } from '../../core/group-default-models.js';
 import type { ListenerContentPolicy } from '../../services/message-listener-content-policy.js';
 
@@ -427,9 +427,9 @@ export async function loadMessageListenerRunPreviewStatus(
 }
 
 export async function loadGroupMemberDisplays(larkAppId: string, chatId: string): Promise<GroupMemberDisplay[]> {
-  const r = await fetch(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
-  const data = await readJson(r);
-  return data.members ?? [];
+  const data = await requestJson(`/api/groups/${encodeURIComponent(larkAppId)}/${encodeURIComponent(chatId)}/members-display`);
+  if (!Array.isArray(data?.members)) throw new Error('invalid_member_roster');
+  return data.members;
 }
 
 export async function loadProfileEntry(profileId: string, larkAppId: string): Promise<RoleProfileEntryData> {
