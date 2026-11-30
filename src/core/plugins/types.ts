@@ -1,4 +1,5 @@
 import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
 
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
@@ -109,6 +110,7 @@ export interface PluginWebhooksContribution {
 }
 
 export interface PluginContributions {
+  bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
   dashboard?: PluginDashboardEntry[];
   mcp?: PluginMcpContribution;
@@ -148,17 +150,27 @@ export interface PluginPackageManifest {
   botmux: BotmuxPluginManifest;
 }
 
+export type InstalledPluginSource =
+  | {
+      type: 'npm' | 'local';
+      spec: string;
+      link?: boolean;
+    }
+  | {
+      type: 'github-release';
+      repo: string;
+      tag: string;
+      asset: string;
+      integrity: string;
+    };
+
 export interface InstalledPluginRecord {
   id: string;
   packageName: string;
   version: string;
   description?: string;
   integrity?: string;
-  source: {
-    type: 'npm' | 'local';
-    spec: string;
-    link?: boolean;
-  };
+  source: InstalledPluginSource;
   manifest: BotmuxPluginManifest;
   contributions?: PluginContributions;
   installedAt: string;

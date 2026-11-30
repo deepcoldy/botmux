@@ -129,6 +129,71 @@ describe('worker Codex App process attestation', () => {
     expect(scope.send).toHaveBeenLastCalledWith(expect.objectContaining({ enginePid: 71, engineProcStart: '400' }));
   });
 
+  it('refuses to re-bless a changed live process within one attested generation', () => {
+    const scope: Record<string, any> = {
+      process: { platform: 'darwin' },
+      codexRpcEngine: { appServerPid: 70 },
+      codexAppEngineIdentity: undefined,
+      codexAppRunnerProcessIdentity: undefined,
+      cliSpawnGeneration: 1,
+      lastInitConfig: { cliId: 'claude-code' },
+      readAttestedProcessStartIdentity: vi.fn((pid: number) => `micro-${pid}`),
+      send: vi.fn(), effectiveBackendType: 'tmux', currentCliCredentialIsolated: false,
+      currentBotmuxTurnId: undefined,
+    };
+    const publish = loadWorkerFunction<(pid: number) => boolean>('publishLocalProcessAttestation', scope);
+    expect(publish(40)).toBe(true);
+    expect(publish(40)).toBe(true);
+    expect(scope.send).toHaveBeenCalledTimes(2);
+
+    // Change only the CLI first; the engine remains stable and cannot mask a
+    // missing CLI-side generation guard.
+    scope.readAttestedProcessStartIdentity.mockImplementation((pid: number) => (
+      pid === 40 ? 'replacement-40' : 'micro-70'
+    ));
+    expect(publish(40)).toBe(false);
+    expect(scope.send).toHaveBeenCalledTimes(2);
+
+    scope.readAttestedProcessStartIdentity.mockImplementation((pid: number) => `replacement-${pid}`);
+    expect(publish(40)).toBe(false);
+    expect(scope.send).toHaveBeenCalledTimes(2);
+
+    // Keep the CLI stable while changing only the engine: the engine guard must
+    // independently reject publication rather than being masked by the CLI guard.
+    scope.readAttestedProcessStartIdentity.mockImplementation((pid: number) => (
+      pid === 40 ? 'micro-40' : `replacement-${pid}`
+    ));
+    expect(publish(40)).toBe(false);
+    expect(scope.send).toHaveBeenCalledTimes(2);
+    expect(scope.send.mock.calls.at(-1)[0]).toMatchObject({
+      cliProcStart: 'micro-40', engineProcStart: 'micro-70',
+    });
+
+    // The new freeze is Darwin-only; Linux keeps the existing re-publication behavior.
+    scope.process = { platform: 'linux' };
+    expect(publish(40)).toBe(true);
+    expect(scope.send).toHaveBeenCalledTimes(3);
+  });
+
+  it('allows an authenticated frozen engine proof to rotate without treating it as live resampling', () => {
+    const scope: Record<string, any> = {
+      process: { platform: 'darwin' },
+      codexRpcEngine: undefined,
+      codexAppEngineIdentity: undefined,
+      codexAppRunnerProcessIdentity: { enginePid: 70, engineProcStart: '700' },
+      readAttestedProcessStartIdentity: () => 'stable-cli',
+      send: vi.fn(), effectiveBackendType: 'tmux', currentCliCredentialIsolated: false,
+      currentBotmuxTurnId: undefined,
+    };
+    const publish = loadWorkerFunction<(pid: number) => boolean>('publishLocalProcessAttestation', scope);
+    expect(publish(40)).toBe(true);
+    scope.codexAppRunnerProcessIdentity = { enginePid: 70, engineProcStart: '701' };
+    expect(publish(40)).toBe(true);
+    expect(scope.send.mock.calls.at(-1)[0]).toMatchObject({
+      enginePid: 70, engineProcStart: '701',
+    });
+  });
+
   it('refuses to attest a leaf whose live birth differs from the proven token', () => {
     const scope: Record<string, any> = {
       codexRpcEngine: undefined, codexAppEngineIdentity: undefined,

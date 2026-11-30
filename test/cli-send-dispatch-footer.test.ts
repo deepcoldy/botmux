@@ -36,6 +36,12 @@ function runSend(input: {
   /** 'botOpenId' (bots-info) is the default; 'crossRef' models the real app-scoped
    *  routing file, where bots-info carries no open_id for the peer. */
   resolveVia?: 'botOpenId' | 'crossRef';
+  /** The dispatcher app's own session row, when it has one besides the
+   *  out-of-topic session the binding names. */
+  dispatcherSession?: { rootMessageId: string; status: 'active' | 'closed' };
+  /** Attach an image and flip the dispatcher's in-topic session to this status
+   *  while the upload is in flight. */
+  dispatcherSessionDuringUpload?: 'active' | 'closed';
 }): FooterRun {
   const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-footer-'));
   const dataDir = join(root, 'data');
@@ -103,13 +109,32 @@ function runSend(input: {
         },
       },
     });
-    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...input.args], {
+    if (input.dispatcherSession) {
+      seedPersistedSessionRows(dataDir, 'cli_dispatcher', {
+        sid_dispatcher_in_topic: {
+          sessionId: 'sid_dispatcher_in_topic', larkAppId: 'cli_dispatcher', chatId: 'oc_test',
+          scope: 'thread', chatType: 'group', workingDir: root, ...input.dispatcherSession,
+        },
+      });
+    }
+    const uploadArgs: string[] = [];
+    if (input.dispatcherSessionDuringUpload) {
+      const image = join(root, 'shot.png');
+      writeFileSync(image, 'png-bytes');
+      uploadArgs.push('--images', image);
+    }
+    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...uploadArgs, ...input.args], {
       cwd: repoRoot,
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
         BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: SESSION, BOTMUX_LARK_APP_ID: APP, BOTMUX_TURN_ID: 'om_turn_1',
         BOTMUX_TEST_CAPTURE_HTTP: '1',
+        ...(input.dispatcherSessionDuringUpload ? {
+          BOTMUX_TEST_ALLOW_IMAGE_UPLOAD: '1',
+          BOTMUX_TEST_IMAGE_UPLOAD_SESSION_STATUS:
+            `cli_dispatcher:sid_dispatcher_in_topic:${input.dispatcherSessionDuringUpload}`,
+        } : {}),
       },
       encoding: 'utf8', timeout: 60_000,
     });
@@ -200,6 +225,52 @@ describe('a dispatched sub-topic must not @-address the dispatcher bot', () => {
       binding: 'verified',
     });
     expect(raw).toContain(`<at id=${DISPATCHER}>`);
+  });
+
+  it('addresses a dispatcher that already runs a session inside the dispatched topic', () => {
+    // The binding still names the out-of-topic session, but the dispatcher bot
+    // took the lead inside this topic: the @ wakes that existing session rather
+    // than starting a context-free one, so nothing is stripped or redirected.
+    const { raw, stderr } = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '结果在这。'],
+      binding: 'verified', dispatcherSession: { rootMessageId: ROOT, status: 'active' },
+    });
+    expect(raw).toContain(`<at id=${DISPATCHER}>`);
+    expect(stderr).not.toContain('本话题是派单话题');
+  });
+
+  it('keeps the dispatcher out when its session in the topic is closed', () => {
+    const { raw } = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '结果已交回原会话。'],
+      binding: 'verified', dispatcherSession: { rootMessageId: ROOT, status: 'closed' },
+    });
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+  });
+
+  it('keeps the dispatcher out when its only live session is in another topic', () => {
+    const { raw } = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '结果已交回原会话。'],
+      binding: 'verified', dispatcherSession: { rootMessageId: 'om_orchestrator_root', status: 'active' },
+    });
+    expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+  });
+
+  it('decides on the session state after the image upload, not the one read before it', () => {
+    // The dispatcher's in-topic session closes while the image uploads: by the
+    // time the card is addressed an @ would start a context-free session again.
+    const closed = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '结果已交回原会话。'],
+      binding: 'verified', dispatcherSession: { rootMessageId: ROOT, status: 'active' },
+      dispatcherSessionDuringUpload: 'closed',
+    });
+    expect(closed.raw).not.toContain(`<at id=${DISPATCHER}>`);
+    // And the reverse: a session that comes alive during the upload is addressed.
+    const opened = runSend({
+      args: ['--mention', `${DISPATCHER}:Dispatcher`, '结果在这。'],
+      binding: 'verified', dispatcherSession: { rootMessageId: ROOT, status: 'closed' },
+      dispatcherSessionDuringUpload: 'active',
+    });
+    expect(opened.raw).toContain(`<at id=${DISPATCHER}>`);
   });
 
   it('still addresses the dispatcher when the topic binding does not verify', () => {

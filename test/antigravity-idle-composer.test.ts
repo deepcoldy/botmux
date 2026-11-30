@@ -6,6 +6,7 @@ import {
   createAntigravityAdapter,
   extractAntigravityErrorComposerKey,
   isAntigravityIdleComposerScreen,
+  isAntigravityInterruptedScreen,
 } from '../src/adapters/cli/antigravity.js';
 
 // Tail captured from a live agy 1.2.13 pane after /close + resume: the turn
@@ -153,6 +154,40 @@ describe('Antigravity idle-composer viewport classifier', () => {
     '',
   ])('rejects missing footer, a drafted composer or trailing output (%#)', screen => {
     expect(isAntigravityIdleComposerScreen(screen)).toBe(false);
+  });
+
+  it('recognizes idle and interrupted screens even when a background status strip sits between composer and footer', () => {
+    const idleWithSubagentStrip = [
+      '▸ Thought for 5s, 446 tokens',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '● Agent(research: Reviewer) · Gemini 4 Neon  Auditing ... · 12s',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)',
+      '',
+    ].join('\n');
+    expect(isAntigravityIdleComposerScreen(idleWithSubagentStrip)).toBe(true);
+    // Stripped rawSnapshot (box-drawing separators collapsed to blank lines)
+    expect(isAntigravityIdleComposerScreen(idleWithSubagentStrip.replace(/─+/g, ''))).toBe(true);
+
+    const interruptedWithDaemonStrip = [
+      '● Bash(git status) (ctrl+o to expand)',
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '● npm run dev',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip)).toBe(true);
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace(/─+/g, ''))).toBe(true);
+
+    // Must not mistake an Interrupted notice with a drafted composer or active `esc to cancel` as interrupted-ready.
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('\n>\n', '\n> drafted follow-up\n'))).toBe(false);
+    expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
   });
 });
 

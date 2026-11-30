@@ -8,9 +8,10 @@ import { parseAskBody } from '../src/core/ask-api.js';
 import { parseAskFormValues } from '../src/core/ask-form.js';
 import { buildAskCard, handleAskCardAction } from '../src/im/lark/ask-card.js';
 import { buildTurnReplyAskElements, turnReplyAskSummary } from '../src/im/lark/turn-reply-ask-elements.js';
+import { renderAskFormBody } from '../src/im/lark/ask-form-elements.js';
 import { _resetForTest, _getPending, applyAskForm, registerAsk, setCardDispatcher, setCanTalkChecker, submitAsk, submitAskForm, submitCustomReply, submitAskFromDesktop, toggleAsk, registerHostAsk } from '../src/core/ask-broker.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest } from '../src/core/explicit-ask-continuation.js';
-import type { AskQuestion, CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
+import type { AskQuestion, CreateAskInput, PendingAsk, AskResult } from '../src/core/ask-types.js';
 import { t } from '../src/i18n/index.js';
 
 const questions: AskQuestion[] = [
@@ -88,6 +89,17 @@ describe('form schema and callback validation', () => {
 });
 
 describe('production broker and card callback', () => {
+  it('keeps one extra approval-disclaimer line only for unrestricted input forms', async () => {
+    registerAsk({ ...base, answererOpenId: undefined }); await vi.advanceTimersByTimeAsync(0);
+    const unrestricted = sent;
+    registerAsk(base); await vi.advanceTimersByTimeAsync(0);
+    const designated = sent;
+    const footerLines = (ask: PendingAsk, result?: AskResult) => JSON.stringify(renderAskFormBody(ask, 'zh', result)).split('\\n').length;
+    const invalidated: AskResult = { kind: 'invalidated', reason: 'closed', selected: null, by: null, comment: null, timedOut: false };
+    for (const result of [undefined, invalidated]) {
+      expect(footerLines(unrestricted, result)).toBe(footerLines(designated, result) + 1);
+    }
+  });
   it('keeps native input forms isolated from per-question custom callbacks', async () => {
     const result = registerAsk(base); await vi.advanceTimersByTimeAsync(0);
     const form = JSON.parse(buildAskCard(sent));
@@ -241,7 +253,9 @@ describe('production broker and card callback', () => {
     expect(JSON.stringify(card)).toContain('"tag":"checker"'); expect(JSON.stringify(card)).toContain('"tag":"input"');
     expect(JSON.stringify(card)).not.toContain('select_static');
     expect(JSON.stringify(card)).not.toContain('ask_toggle');
-    expect(buildTurnReplyAskElements({ ask: sent } as any, 'zh')).toEqual(card.body.elements);
+    const inline = buildTurnReplyAskElements({ ask: sent } as any, 'zh');
+    // Inline footer IDs bind display history; form fields and callbacks match.
+    expect(inline.map(({ element_id: _id, ...element }) => element)).toEqual(card.body.elements);
     submitAskForm({ ...args(), values }); const answer = await result;
     expect(turnReplyAskSummary({ ask: sent, result: answer } as any, 'zh')).toContain('0.5');
   });

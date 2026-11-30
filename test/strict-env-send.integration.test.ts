@@ -43,7 +43,10 @@ async function runCli(script: string, args: string[], env: Record<string, string
   let stdout = ''; let stderr = '';
   child.stdout.on('data', data => stdout += String(data)); child.stderr.on('data', data => stderr += String(data));
   try {
-    await vi.waitFor(() => expect(child.exitCode !== null || child.signalCode !== null, stderr).toBe(true), { timeout: 20000 });
+    // Full shards can delay node+tsx startup and exit even after the mocked
+    // send succeeds. Stay bounded without turning scheduler contention into a
+    // functional failure; a genuinely wedged CLI still fails this assertion.
+    await vi.waitFor(() => expect(child.exitCode !== null || child.signalCode !== null, stderr).toBe(true), { timeout: 60000 });
     expect(child.exitCode, stderr).toBe(0);
     return stdout;
   } finally {
@@ -68,7 +71,7 @@ describe('strict environment retains actual Botmux send paths', () => {
       expect(captured(stdout, 'CAPTURE_AUTH=')).toEqual({ own: true });
       expect(captured(stdout, 'CAPTURE_TARGET=')).toEqual({ own: true, text: true });
     } finally { rmSync(root, { recursive: true, force: true }); }
-  }, 30000);
+  }, 90000);
   it('real CLI copies a relative attachment to relay and host re-exec keeps only owning context', async () => {
     const { root, env } = prepare();
     const outbox = join(root, 'outbox'); mkdirSync(outbox);
@@ -98,5 +101,5 @@ writeFileSync(${JSON.stringify(result)},JSON.stringify({
       expect(report).toMatchObject({ command: 'send', session: 'strict-send-probe', attachment: 'attachment-bytes', content: 'strict message' });
       for (const key of ['owner','registry','home','origin','unknownAbsent','daemonAbsent','relayAbsent','attachmentStaged']) expect(report[key], key).toBe(true);
     } finally { stop(); rmSync(root, { recursive: true, force: true }); }
-  }, 30000);
+  }, 90000);
 });

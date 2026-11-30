@@ -271,7 +271,10 @@ describe.skipIf(!runnable)('late runtime identity and worker retirement', () => 
 
     // A message reaching the retired worker before it is gone.
     expect(sendNext()).toBe(true);
-    await g.waitFor(() => g.logs.join('').includes('Queued message while CLI backend is restarting'), 'the message queued');
+    // Queue ownership has a structural receipt; do not synchronize on the
+    // restarting/unavailable log wording of the branch that accepted it.
+    await g.waitFor(() => g.messages.some(message => message.type === 'turn_input_committed' && message.turnId === NEXT_TURN),
+      'the worker to commit ownership of the queued message');
 
     // The way out: the worker ends its generation on its own, handing the
     // message over (as on a suspend, so nothing tells the group it was lost).

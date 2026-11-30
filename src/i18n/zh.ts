@@ -1644,6 +1644,8 @@ export const messages: Record<string, string> = {
   // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它），
   // 这条 reminder 绝不能再带 send/@/BOTMUX_NOTHING_TO_SEND，否则又和 http_response_mode 打架。
   'ai.followup.reminder_no_transport': '本轮是程序发起的请求-应答：完整回复会原样回传给调用方，不显示在任何聊天里。按本轮内容里的 <botmux_http_response_mode> 指示作答即可；不要调用 botmux send，不要发飞书。',
+  'ai.followup.reminder_native_gateway': '本轮的最终回复由通道网关发到当前聊天，聊天里的人会看到。按本轮内容里的 <botmux_http_response_mode> 指示作答；不要自己发送消息——只有 <botmux_task> 给出了本轮的发送方式时，才严格按它发送（不用其它形式的 botmux send，不发飞书）。',
+  'ai.native_gateway.ask_hint': '需要用户在几个明确选项中做决定、且后续步骤必须等答案时，可以向当前聊天发一张提问卡片：`botmux ask buttons --options "yes=继续,no=停止" "要继续吗？"`。命令会一直等到有人点选（默认最多 300 秒），并把所选项的 key（例如 yes）输出到 stdout。提问只在本轮内有效，本轮结束即作废；超时、作废或只收到文字回复时都没有选中项，不能当作同意。不要通过提问索取密码、密钥等秘密。',
   'ai.cursor.sender_note': 'sender 标签只是元信息（标识当前发言人），不要把其中的 open_id 或名字（例如 ou_xxx:高鹏）抄进 botmux send 的正文或开头；要 @ 回触发者请用 botmux send --mention-back。',
   // Cursor 会把超过等待时限的 shell 命令转成后台任务，任务完成后由 Cursor 自动注入一条
   // 合成 user 提示（"Briefly inform the user about the task result…"）再开一轮——它不是
@@ -1918,6 +1920,7 @@ export const messages: Record<string, string> = {
   'worker.working_dir_missing_text': '⚠️ 会话的工作目录已不存在：{path}\n这条消息没有送达，CLI 也没有在其它目录运行。可以用 `/cd <路径>` 换到别的目录，或把该目录恢复后重发消息。',
   'worker.working_dir_missing_opening_text': '⚠️ 工作目录不存在：{path}\n这条消息还没有开始处理，CLI 也没有在其它目录运行。在本话题发送 `/repo <路径|项目名>` 选一个目录，消息会在那里开始。',
   'worker.cli_install_changed': '♻️ {cli} 已升级到 {installed}，当前进程还是旧版 {running}，旧进程按需加载的模块会报 Cannot find module。本轮结束后会自动休眠这个会话，下一条消息用新版本冷启动并接着原会话；刚才失败的消息重发即可。',
+  'worker.traex_runtime_deferred': '⏳ 还有另一个 TRAE 运行时以不同版本占用同一份共享 skills 缓存（{detail}）。这条消息会保留，等旧运行时完全退出后再启动；它没有被丢弃，也没有被当作已执行。',
   'worker.startup_circuit_stopped': '⚠️ {cliName} 启动失败（退出码 {code}）：启动阶段连续退出，已停止自动重启。挂起的输入已终止；修复安装或配置后，发新消息可重新启动。',
   'worker.crash_loop_stopped': '⚠️ {cliName} 在 1 分钟内崩溃 {count} 次，已停止自动重启。发消息可触发重新启动。',
   'worker.crash_permanent_exit_stopped': '⚠️ {cliName} 因确定性错误退出（退出码 {code}），已停止自动重启——这类失败重启也不会变好（常见原因：身份/凭证缺失、CLI 未安装或路径不可用）。修复后发消息可重新启动。',
@@ -2054,6 +2057,7 @@ export const messages: Record<string, string> = {
   'card.recovery_failed.title': '⚠️ {cliName} 没能完成这条消息（自动恢复已停止）',
   'card.recovery_failed.field_cause': '**原因**：{cause}',
   'card.recovery_failed.field_task': '**消息**：{task}',
+  'card.recovery_failed.field_queued_unprocessed': '**受影响的排队消息**：后续排队的 {count} 条消息也未处理，可重试或重发',
   'card.recovery_failed.field_when': '**时间**：{when}',
   'card.recovery_failed.field_recovery': '**自动恢复**：{outcome}',
   'card.recovery_failed.field_codes': '<font color=\'grey\'>错误码：{codes}</font>',
@@ -2136,6 +2140,18 @@ export const messages: Record<string, string> = {
   'setup.menu.overwrite_env': '覆盖当前配置',
   'setup.menu.migrate_env_hint': '迁移 .env 到 bots.json 多机器人配置',
   'setup.menu.single_bot_current': '当前使用单机器人配置: {file}',
+
+  'setup.platform.usage_hint': '企业微信：在交互终端运行 botmux setup（已有机器人时先选「添加新机器人」），在「飞书应用来源」末尾的「企业微信」分区选「扫码创建新机器人」或「手动输入 BotID/Secret」；两种方式都私聊配对、自动上线，独立存储，不修改飞书配置。也可在 botmux dashboard 的「添加机器人」里添加。',
+  'setup.platform.help_wecom_command': '管理企业微信连接：start|stop|restart <configId|成员名> 交给 fleet 启停，logs 查看网关日志，identify 校验机器人实际收到的 userid。企业微信机器人在 setup 的「飞书应用来源」→「企业微信」分区或 Dashboard 的「添加机器人」里添加；详见 wecom --help',
+  'setup.platform.source_wecom_section': '企业微信',
+  'setup.platform.source_wecom_qr': '扫码创建新机器人',
+  'setup.platform.source_wecom_qr_hint': '企业微信扫码创建、私聊配对、自动上线',
+  'setup.platform.source_wecom_manual': '手动输入 BotID/Secret',
+  'setup.platform.source_wecom_manual_hint': '已在企业微信里创建好机器人；私聊配对、自动上线',
+  'setup.wecom.dashboard_not_running': '本机 Dashboard 没有在运行，企业微信 setup 需要通过它完成，setup 不会代为启动。请先运行 `botmux start`，再重新运行 `botmux setup`，在「飞书应用来源」的「企业微信」分区里选择。',
+  'setup.wecom.dashboard_not_running_sandbox': '本机 Dashboard 没有在运行，企业微信 setup 需要通过它完成。当前在 botmux 沙盒内，看不到宿主进程，`botmux start` 在这里会被拒绝。请到宿主终端启动 botmux（已有机器人配置时运行 `botmux start`，尚未配置时运行 `botmux dashboard`），再回来重新运行 `botmux setup`，在「飞书应用来源」的「企业微信」分区里选择。',
+  'setup.wecom.completed_name_note': '「{name}」是 botmux 里的显示名；企业微信里的机器人名称和头像需要在企业微信里修改。',
+  'setup.wecom.completed_name_note_unnamed': '机器人在企业微信里的名称和头像需要在企业微信里修改，botmux 不会改动它们。',
 
   'setup.common.cancelled': '已取消。',
   'setup.common.cancelled_abort': '已取消（Esc），setup 中止，不写任何配置。',
@@ -2266,6 +2282,7 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_invalid': '`{arg}` 不是合法的推理档位（可选：{allowed}）',
   'daemon.topic_header_effort_unsupported_cli': '当前 CLI（{cli}）没有推理档位开关',
   'daemon.topic_header_effort_unsupported_model': '模型 {model} 不支持推理档位 {effort}',
+  'daemon.topic_header_effort_pin_unsupported_cli': '当前 CLI（{cli}）恢复会话时会沿用会话内的思考档位，`/model` 与 `/effort` 不能一起固定；请只固定模型，或单独用 `/effort` 设置新话题的默认档位',
   'daemon.fast_unsupported_backend': '⚠️ 这个会话的后端下 /fast 切不了 Codex 档位（RPC 输入模式 / Riff 的对话不走终端，按键到不了执行端）。卡片徽标仍会如实反映 Codex 实际运行的档位。',
   'daemon.antigravity_btw_usage': '用法：/btw <问题>，问题最多 4000 个字符。',
   'daemon.antigravity_btw_unavailable': '/btw 需要当前聊天中已启动、使用本机交互终端的 Antigravity 会话。',
@@ -2282,6 +2299,18 @@ export const messages: Record<string, string> = {
   'daemon.worktree_building_wait': '正在创建 worktree（含 git fetch，可能需要几秒），您的消息已暂存，创建完成后会自动一并发送。',
 
   // ─── /dashboard command group (PR3 C1) ─────────────────────────────────
+  "trae_login.usage": "用法：/dashboard trae-login；status 查看结果；cancel 取消。回调仅在本机器人私聊提交：/dashboard trae-login complete <请求ID> <完整回调URL>。",
+  "trae_login.private_only": "请仅在本机器人私聊提交回调地址；回调包含登录凭据，群聊不会处理。",
+  "trae_login.failed": "TRAE 登录未完成。请用 /dashboard trae-login status 查看结果；需要重新开始时先 cancel，再发 /dashboard trae-login。",
+  "trae_login.unsupported": "当前入口支持 Linux 宿主的原生 TRAE CLI（需 flock/setpriv）。远程后端、wrapper、Forge、文件沙箱或设备凭证隔离的登录目录另行管理，请使用对应环境的登录入口。",
+  "trae_login.cancelled": "本次 TRAE 登录已取消或过期。需要时重新发送 /dashboard trae-login。",
+  "trae_login.verifying": "回调已交给 TRAE CLI 验证。发送 /dashboard trae-login status 查看实际结果；显示成功后恢复原话题并重发消息。",
+  "trae_login.missing": "没有属于你的 TRAE 登录请求。发送 /dashboard trae-login 开始。",
+  "trae_login.starting": "TRAE CLI 正在启动登录。稍后发送 /dashboard trae-login status 查看结果。",
+  "trae_login.succeeded": "TRAE CLI 已完成本次登录。回到原话题恢复会话并重发消息；旧进程仍报认证错误时需重新启动该会话。",
+  "trae_login.challenge": "TRAE CLI 企业登录（10 分钟内有效，将更新本机器人使用的 TRAE 登录目录；共享该目录的会话也使用这份账号）：\n{url}\n\n1. 打开链接，由本人完成登录。\n2. 浏览器最后跳转到 127.0.0.1 时，复制地址栏里的完整 URL；远程设备无法打开该页面是正常情况。\n3. 仅在本机器人私聊发送：\n/dashboard trae-login complete {id} <完整回调URL>\n4. 发 /dashboard trae-login status 确认成功，再恢复原话题。\n\n取消：/dashboard trae-login cancel。",
+  "trae_login.delivery_failed": "无法私发登录链接，本次请求已取消。请先打开本机器人的私聊，再发送 /dashboard trae-login。",
+  "trae_login.sent": "TRAE 登录链接和操作步骤已私发给你。",
   'card.dashboard.owner_only': '🔒 `/dashboard` 命令组仅 Bot 管理员（allowedUsers）可用。',
   'card.dashboard.overview.not_implemented_yet': '🚧 `/dashboard overview` 总览卡片尚未实现，将在后续 PR 中上线。',
   'card.dashboard.sessions.not_implemented_yet': '🚧 `/dashboard sessions` 会话卡片尚未实现，将在后续 PR 中上线。',
@@ -2297,6 +2326,7 @@ export const messages: Record<string, string> = {
     '• `schedules`  — 定时任务\n' +
     '• `settings`   — 全局设置（仅管理员）\n' +
     '• `link`       — 管理首页链接（私信；等价裸 `/dash`；链接形式随远程访问/反代配置变化）\n' +
+    '• `trae-login` — TRAE 企业登录（私聊授权、回调、status/cancel）\n' +
     '• `help`       — 本帮助\n\n' +
     '不带子命令时默认 `overview`。整个命令组仅 Bot 管理员（allowedUsers）可用。',
   'card.dashboard.help.unknown_module': '⚠️ 未知模块 `{module}`，请使用下列之一：',
@@ -2696,6 +2726,7 @@ export const messages: Record<string, string> = {
   'card.ask.footer.no_deadline': '无截止时间（直到回答或失效）',
   'card.ask.footer.talk_members': '本群可对话成员可答',
   'card.ask.footer.designated': '仅指定成员可答',
+  'card.ask.footer.owner_also': '；有管理权限的任务主人也可答',
   'card.ask.footer.may_answer': ' 可答',
   'card.ask.footer.submitted_by': '由 {by} 提交',
   'card.ask.note_line': '备注：{note}',

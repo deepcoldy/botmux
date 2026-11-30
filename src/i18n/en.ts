@@ -1651,6 +1651,8 @@ export const messages: Record<string, string> = {
   // depends on it); this reminder MUST NOT carry send/@/BOTMUX_NOTHING_TO_SEND,
   // or it would conflict with http_response_mode again.
   'ai.followup.reminder_no_transport': 'This turn is a program-driven request/response: your entire reply is returned verbatim to the caller, not shown in any chat. Just follow the <botmux_http_response_mode> instructions in this turn\'s content; do not call botmux send, do not post to Feishu/Lark.',
+  'ai.followup.reminder_native_gateway': 'Your final reply this turn is delivered by the channel gateway into the current chat, where people will read it. Follow the <botmux_http_response_mode> instructions in this turn\'s content; send nothing yourself unless <botmux_task> gives you a delivery instruction for this turn, and then use exactly that (no other form of botmux send, nothing to Feishu/Lark).',
+  'ai.native_gateway.ask_hint': 'When the user must choose between a few clear options and the next steps have to wait for that answer, you can post a question card to the current chat: `botmux ask buttons --options "yes=Continue,no=Stop" "Continue?"`. The command waits until someone picks an option (up to 300 seconds by default) and prints the chosen key (e.g. yes) to stdout. A question is valid only within this turn and is void once the turn ends; a timeout, a void question or a text-only reply means no option was chosen, which is not consent. Never use a question to ask for passwords, keys or other secrets.',
   'ai.cursor.sender_note': 'The sender tag is metadata identifying the current speaker — never copy its open_id or name (e.g. ou_xxx:Alice) into your botmux send body or opening line; to @ the triggerer use botmux send --mention-back.',
   // Cursor moves a shell command that outlives its wait limit into a background
   // task; when it completes Cursor injects a synthetic user prompt ("Briefly
@@ -1920,6 +1922,7 @@ export const messages: Record<string, string> = {
   'worker.working_dir_missing_text': '⚠️ This session\'s working directory no longer exists: {path}\nThis message was not delivered and the CLI did not run anywhere else. Use `/cd <path>` to switch to another directory, or restore that directory and resend.',
   'worker.working_dir_missing_opening_text': '⚠️ The working directory does not exist: {path}\nThis message has not started and the CLI did not run anywhere else. Send `/repo <path|project name>` in this topic to pick a directory and it starts there.',
   'worker.cli_install_changed': '♻️ {cli} was upgraded to {installed} but this process still runs {running}, so modules it loads on demand fail with "Cannot find module". The session will be suspended once this turn ends; your next message cold-starts it on the new version and continues the conversation. Resend the message that just failed.',
+  'worker.traex_runtime_deferred': '⏳ Another TRAE runtime still uses the same shared skills cache with a different version ({detail}). This message is kept and will start once that runtime has fully exited; it has not been dropped or marked as run.',
   'worker.startup_circuit_stopped': '⚠️ {cliName} startup failed (exit code {code}): repeated exits before usable readiness or native input. Automatic restarts stopped and pending inputs ended. Fix the installation or configuration, then send a new message to retry.',
   'worker.crash_loop_stopped': '⚠️ {cliName} crashed {count} times in 1 minute. Auto-restart disabled. Send a message to retry.',
   'worker.crash_permanent_exit_stopped': '⚠️ {cliName} exited with a deterministic failure (exit code {code}) and auto-restart is disabled — restarting will not fix this (typical causes: missing/expired identity or credentials, CLI not installed or not on the path). Fix it, then send a message to retry.',
@@ -2050,6 +2053,7 @@ export const messages: Record<string, string> = {
   'card.recovery_failed.title': '⚠️ {cliName} could not finish this message (automatic recovery stopped)',
   'card.recovery_failed.field_cause': '**Cause**: {cause}',
   'card.recovery_failed.field_task': '**Message**: {task}',
+  'card.recovery_failed.field_queued_unprocessed': '**Affected queued messages**: {count} queued follow-up message(s) were also not processed; you can retry or resend them',
   'card.recovery_failed.field_when': '**Time**: {when}',
   'card.recovery_failed.field_recovery': '**Automatic recovery**: {outcome}',
   'card.recovery_failed.field_codes': '<font color=\'grey\'>Error codes: {codes}</font>',
@@ -2132,6 +2136,18 @@ export const messages: Record<string, string> = {
   'setup.menu.overwrite_env': 'Overwrite current configuration',
   'setup.menu.migrate_env_hint': 'Migrate .env to bots.json multi-bot configuration',
   'setup.menu.single_bot_current': 'Currently using single-bot configuration: {file}',
+
+  'setup.platform.usage_hint': 'WeCom: run botmux setup on an interactive terminal (with bots already configured, choose "Add new bot" first) and, in the "WeCom" section at the end of "App Source", choose "Scan to create a new bot" or "Enter BotID/Secret manually"; both pair by private message and go online automatically, stored separately, Feishu configuration is not modified. You can also add one with "Add Bot" in botmux dashboard.',
+  'setup.platform.help_wecom_command': 'Manage WeCom connections: start|stop|restart <configId|member name> through the fleet, logs shows gateway logs, identify verifies the userid the bot actually receives. Add WeCom bots in setup\'s "App Source" → "WeCom" section or with "Add Bot" in the Dashboard; see wecom --help',
+  'setup.platform.source_wecom_section': 'WeCom',
+  'setup.platform.source_wecom_qr': 'Scan to create a new bot',
+  'setup.platform.source_wecom_qr_hint': 'Create by scanning with WeCom, pair by private message, go online automatically',
+  'setup.platform.source_wecom_manual': 'Enter BotID/Secret manually',
+  'setup.platform.source_wecom_manual_hint': 'Bot already created in WeCom; pair by private message, go online automatically',
+  'setup.wecom.dashboard_not_running': 'The local Dashboard is not running. WeCom setup works through it, and setup does not start it for you. Run `botmux start` first, then run `botmux setup` again and choose from the "WeCom" section of "App Source".',
+  'setup.wecom.dashboard_not_running_sandbox': 'The local Dashboard is not running. WeCom setup works through it. This process is inside a botmux sandbox and cannot see host processes, so `botmux start` is refused here. Start botmux in a terminal on the host (`botmux start` if bots are already configured, `botmux dashboard` if not), then come back, run `botmux setup` again and choose from the "WeCom" section of "App Source".',
+  'setup.wecom.completed_name_note': '“{name}” is the display name in botmux. The bot\'s name and avatar in WeCom have to be changed in WeCom.',
+  'setup.wecom.completed_name_note_unnamed': 'The bot\'s name and avatar in WeCom have to be changed in WeCom; botmux does not change them.',
 
   'setup.common.cancelled': 'Cancelled.',
   'setup.common.cancelled_abort': 'Cancelled (Esc). Setup aborted without writing any configuration.',
@@ -2262,6 +2278,7 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_invalid': '`{arg}` is not a valid reasoning effort (one of: {allowed})',
   'daemon.topic_header_effort_unsupported_cli': 'This CLI ({cli}) has no reasoning-effort control',
   'daemon.topic_header_effort_unsupported_model': 'Model {model} does not support reasoning effort {effort}',
+  'daemon.topic_header_effort_pin_unsupported_cli': 'This CLI ({cli}) restores the in-session thinking level on resume, so `/model` and `/effort` cannot be pinned together; pin the model alone, or use `/effort` by itself for the new-topic default',
   'daemon.fast_unsupported_backend': "⚠️ /fast can't toggle Codex's tier on this session's backend (RPC input mode / Riff runs turns off the terminal, so the keystroke never reaches the executor). The card badge still reflects the tier Codex is actually running.",
   'daemon.antigravity_btw_usage': 'Usage: /btw <question>. The question can contain up to 4,000 characters.',
   'daemon.antigravity_btw_unavailable': '/btw requires an active Antigravity conversation in this chat with a local interactive terminal.',
@@ -2278,6 +2295,18 @@ export const messages: Record<string, string> = {
   'daemon.worktree_building_wait': 'Creating a worktree (includes a git fetch, may take a few seconds) — your message is queued and will be sent together once it is ready.',
 
   // ─── /dashboard command group (PR3 C1) ─────────────────────────────────
+  "trae_login.usage": "Use /dashboard trae-login to start, status to check, or cancel to stop. Submit callbacks only in this bot's DM: /dashboard trae-login complete <requestID> <fullCallbackURL>.",
+  "trae_login.private_only": "Submit the callback URL only in this bot's DM. It contains login credentials and is never processed in a group.",
+  "trae_login.failed": "TRAE login did not complete. Check /dashboard trae-login status; to restart, cancel first and then send /dashboard trae-login.",
+  "trae_login.unsupported": "This entry supports native TRAE CLI on Linux hosts with flock/setpriv. Remote backends, wrappers, Forge, file sandboxes and device credential isolation use separate login domains; use their own login entry.",
+  "trae_login.cancelled": "This TRAE login was cancelled or expired. Send /dashboard trae-login to start again.",
+  "trae_login.verifying": "The callback was submitted to TRAE CLI for verification. Use /dashboard trae-login status to check the result, then resume the original topic after success.",
+  "trae_login.missing": "No TRAE login request belongs to you. Send /dashboard trae-login to start.",
+  "trae_login.starting": "TRAE CLI is starting login. Check /dashboard trae-login status shortly.",
+  "trae_login.succeeded": "TRAE CLI completed this login. Resume the original topic and retry. Restart that session if its old process still reports an authentication error.",
+  "trae_login.challenge": "TRAE CLI enterprise login (valid for 10 minutes; updates the login directory used by this bot and sessions sharing that directory):\n{url}\n\n1. Open the link and sign in yourself.\n2. When the browser reaches 127.0.0.1, copy the full URL from the address bar; that page may be unreachable on a remote device.\n3. Send only in this bot's DM:\n/dashboard trae-login complete {id} <fullCallbackURL>\n4. Send /dashboard trae-login status to confirm success, then resume the original topic.\n\nCancel: /dashboard trae-login cancel.",
+  "trae_login.delivery_failed": "The private login link could not be delivered and the request was cancelled. Open this bot's DM and send /dashboard trae-login.",
+  "trae_login.sent": "The TRAE login link and steps were sent to your DM.",
   'card.dashboard.owner_only': '🔒 The `/dashboard` command group is restricted to bot admins (allowedUsers).',
   'card.dashboard.overview.not_implemented_yet': '🚧 `/dashboard overview` is not implemented yet; coming in a follow-up PR.',
   'card.dashboard.sessions.not_implemented_yet': '🚧 `/dashboard sessions` is not implemented yet; coming in a follow-up PR.',
@@ -2293,6 +2322,7 @@ export const messages: Record<string, string> = {
     '• `schedules`  — scheduled tasks\n' +
     '• `settings`   — global settings (admins only)\n' +
     '• `link`       — admin home link via DM (alias: bare `/dash`; link form follows the remote-access/proxy configuration)\n' +
+    '• `trae-login` — TRAE enterprise login (private link, callback, status/cancel)\n' +
     '• `help`       — this help\n\n' +
     'Without a subcommand, defaults to `overview`. The entire group is restricted to bot admins (allowedUsers).',
   'card.dashboard.help.unknown_module': '⚠️ Unknown module `{module}`. Pick one of:',
@@ -2692,6 +2722,7 @@ export const messages: Record<string, string> = {
   'card.ask.footer.no_deadline': 'No deadline (until answered or invalidated)',
   'card.ask.footer.talk_members': 'anyone who can talk to me here may answer',
   'card.ask.footer.designated': 'only the designated member may answer',
+  'card.ask.footer.owner_also': '; the task owner with management access may also answer',
   'card.ask.footer.may_answer': ' may answer',
   'card.ask.footer.submitted_by': 'Submitted by {by}',
   'card.ask.note_line': 'Note: {note}',

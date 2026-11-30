@@ -55,6 +55,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `zcode` | ZCode | `zcode` | local process | ✅ |
 | `doubao` | Doubao CLI (see [Doubao guide](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.en.md)) | `doubao` | local process | ✅ |
 | `nca` | NCA | `nca` | local process | ✅ |
+| `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -140,6 +141,44 @@ When launching is more involved (changing env vars, stripping args, forcing a PT
 Follow each gateway team's published docs for the actual script. MTR is community-contributed; install with `npm i -g @metamove-code/mtr-cli@latest`.
 
 > Debugging a wrapper: find the `Spawning fresh CLI:` line in `botmux logs`, copy the full command and run it by hand in a terminal. That usually shows whether it's permissions, arguments or sign-in.
+
+### Cursor Agent Local with a custom model API
+
+If you have access to Cursor Agent Local, use `cliId: "cursor"` and point `cliPathOverride` at an executable launcher. This example targets a local OpenAI-compatible gateway and was verified with `cursor-agent-local` version `2026.11.22-e9042b2`. It requires the separate Agent Local executable.
+
+```sh
+#!/bin/sh
+set -eu
+export CURSOR_LOCAL_AGENT_BASE_URL="http://127.0.0.1:8080/v1"
+: "${CURSOR_LOCAL_AGENT_API_KEY:?Set a scoped local gateway token in the launcher environment}"
+export CURSOR_LOCAL_AGENT_API_KEY
+export CURSOR_CONFIG_DIR="$HOME/.cursor"
+export CURSOR_DATA_DIR="$HOME/.cursor"
+exec /path/to/cursor-agent-local --authless --disable-auto-update "$@"
+```
+
+Keep upstream provider keys in the gateway. Pass only a scoped local gateway token to the launcher through your service's secret configuration. If a [strict process environment](/en/bots-json#strict-env) filters that environment, allow `CURSOR_LOCAL_AGENT_API_KEY`. For Chat Completions, the gateway must serve `GET /v1/models` and streaming `POST /v1/chat/completions`. Workspace tools require streaming tool calls.
+
+```json
+{
+  "cliId": "cursor",
+  "cliPathOverride": "/path/to/cursor-local-launcher",
+  "model": "gateway-model",
+  "customModels": ["gateway-model"]
+}
+```
+
+Set `model` to an ID the gateway advertises. Use `customModels` to add gateway IDs to the Feishu picker. The gateway decides which models are accepted.
+
+**Image attachments.** Botmux passes the local file path to Cursor. With Agent Local `2026.11.22-e9042b2` using Chat Completions, a successful `Read` of a PNG can appear in the next request as the text-only tool result `Read image file: <path>`. If that path is the only representation of the attachment, the request gives even a vision-capable model no pixels to read.
+
+To check your setup, attach a PNG with a random test code visible only in the image to the first message of a new session. Ask the bot to use `Read` and transcribe the code. If you inspect Chat Completions traffic, check the request immediately after `Read` for an `image_url` part carrying that image.
+
+If your gateway receives only the path, you can attach the image directly in Cursor from an existing tmux session. In the Cursor composer, type your request followed by a space, paste the quoted absolute path to a PNG on the machine running Cursor (for example, `"/path/to/screenshot.png"`), then press Enter. With the tested build, this sends an `image_url` in the user message. If you only have access to Feishu, paste the relevant text or describe the visual details there.
+
+If your gateway and model support images in Anthropic Messages tool results, the tested build can also send PNG data over that protocol. Use a base URL ending in `/v1` and serve streaming `POST /v1/messages`. In `GET /v1/models`, advertise `api_types: ["anthropic_messages"]` for the model set in `bots.json`. Agent Local sends the configured gateway token as a bearer token for model discovery and in `x-api-key` for Messages. In a new session, repeat the test with a different code and check for an `image` block in `tool_result.content`.
+
+Botmux reads Cursor transcripts from the daemon user's `~/.cursor`. Run the launcher as the same service account and keep the data directory there. If Linux process protection prevents Botmux from discovering the transcript, the tested build supports `CURSOR_AGENT_ALLOW_PROCESS_INSPECTION=1` in the launcher. This permits same-user process inspection. Enable it only if needed and use a dedicated service account.
 
 ## Codex-compatible distributions
 
@@ -253,7 +292,7 @@ Remote Runner connects any remote agent platform over a JSONL protocol. botmux s
 
 ### Using the newly added CLIs {#new-clis}
 
-Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode, Doubao and NCA are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
+Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode, Doubao, NCA and AtomCode are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
 
 | CLI | `cliId` | Default command |
 |---|---|---|
@@ -267,6 +306,7 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | ZCode | `zcode` | `zcode` |
 | Doubao | `doubao` | `doubao` |
 | NCA | `nca` | `nca` |
+| AtomCode | `atomcode` | `atomcode` |
 
 **Forge × TraeX**: to start TraeX through Forge, pick **Forge x TraeX** in the CLI menu of `botmux setup` or the Dashboard, or write `"cliId": "traex", "cliLaunchMode": "forge-traex"` in `bots.json`. botmux then launches `forge run --agent traex --agent-args ...`, so `forge` must be on PATH. This launch mode only works with `cliId: "traex"` and can't be combined with `wrapperCli`, `cliRuntime`, `cliPathOverride`, the file sandbox or `readIsolation`; such configs are rejected.
 
@@ -381,6 +421,15 @@ or disable it for the botmux process only:
 ```bash
 MIRCLI_AUTO_START_MIRAMCP=0 botmux start
 ```
+
+### AtomCode
+
+Install and configure the local `atomcode` CLI under the account running the BotMux daemon (for example via `atomcode login` or `~/.atomcode/config.toml`). Then choose AtomCode in Setup (option `37`) or set `cliId: "atomcode"`.
+
+- **Protocol and resume**: BotMux drives `atomcode --no-telemetry acp` through the long-lived `atomcode-runner`, persists the native ACP session ID after `session/new`, and restores subsequent turns via `session/resume`. Local terminal handoff runs `atomcode resume <id>`.
+- **Models and reasoning effort**: Model choices are detected dynamically from `[models.*]` and `[providers.*]` in `~/.atomcode/config.toml` (or `$ATOMCODE_HOME/config.toml`). Reasoning effort supports AtomCode ACP's `high` and `max` tiers (leave unset for AtomCode's default).
+- **Permissions and interactive forms**: When `disableCliBypass: true`, ACP `session/request_permission` and `elicitation/create` requests bridge to interactive Lark cards, and any configured turn execution budget pauses while waiting for a human answer.
+- **Compaction and workflows**: Supports the Lark card `/compact` button and `workflows/v3` execution nodes.
 
 ### NCA
 
