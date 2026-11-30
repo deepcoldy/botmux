@@ -138,6 +138,36 @@ it('revokes the issued page after a policy or target change or an existing hando
   expect(visit(page).status).toBe(404);
 });
 
+it('revokes a private-intake sidebar entry once the originating group loses authorization', async () => {
+  const forms = new OncallFormStore(dataDir);
+  const privateIntake = { appId, groupChatId: 'oc_source', groupMessageId: 'om_group_question',
+    chatId: 'oc_dm', rootMessageId: 'om_dm_root', ownerOpenId: owner, createdAtMs: Date.now() };
+  const intakePolicy: OncallGroupPolicy = { enabled: true, chatIds: ['oc_source'],
+    flowMode: 'classify', formDisplay: 'thread_card', forwardMode: 'merge' };
+  const draft = forms.open({
+    appId, ownerOpenId: owner, region: 'cn', priority: 'P2', typeId: 2, description: 'private question',
+    source: { appId, messageId: 'om_dm_answer', questionId: 'om_dm_question', chatId: 'oc_dm', answer: '', privateIntake },
+    choices: { regions: { cn: [] } }, visibility: 'thread', targetFingerprint: JSON.stringify(target),
+  });
+  const nativePage = new URL('/chat', origin);
+  nativePage.searchParams.set('bm_form', `${draft.id}.0123456789abcdef01234567`);
+  const appLink = new URL('https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&width=430');
+  appLink.searchParams.set('url', nativePage.href);
+  await forms.use(appId, draft.id, owner, async d => {
+    d.nativeFormLink = appLink.href;
+    d.nativeSubmission = { attempts: [{ sourceLocation: nativePage.href, hostedSourceLocation: oncallSidebarSource(nativePage),
+      username: 'actor', typeId: 2, region: 'cn', policyFingerprint: JSON.stringify(intakePolicy), preparedAtMs: Date.now(),
+      forwardMode: 'merge', sidebarLink: { href: appLink.href, token, hostedHref: hostOncallSidebar(appLink.href, host, d, token) } }] };
+  });
+  const page = new URL(new URL(hostOncallSidebar(appLink.href, host, draft, token)).searchParams.get('url')!);
+  // The DM entry stays open while the originating group remains authorized.
+  expect(visit(page, 'GET', intakePolicy).status).toBe(302);
+  // Removing the originating group must revoke the private entry (oncallSourceEnabled intake branch).
+  expect(visit(page, 'GET', { ...intakePolicy, chatIds: [] }).status).toBe(404);
+  // Disabling the handoff feature is independently rejected by the issued-policy fingerprint.
+  expect(visit(page, 'GET', { ...intakePolicy, enabled: false }).status).toBe(404);
+});
+
 it.each([
   { appLinkHost: 'applink.feishu.cn', hidden: false },
   { appLinkHost: 'applink.larksuite.com', hidden: false },
