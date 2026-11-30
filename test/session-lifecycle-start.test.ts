@@ -10918,6 +10918,74 @@ describe('worker startup failure delivery', () => {
     expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['managed', 'adopted'])('waits for the failed %s worker if its exit follows startup backoff', async mode => {
+    vi.useFakeTimers();
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs(mode === 'adopted' ? { adoptedFrom } : {});
+    if (mode === 'adopted') forkAdoptWorker(ds);
+    else forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    if (mode === 'adopted') expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+    else expect(init).toMatchObject({ resume: true });
+  });
+
+  it.each(['closed', 'replaced', 'killed'])('does not resurrect a %s session after late startup exit', async mode => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(240_000);
+    if (mode === 'closed') ds.session.status = 'closed';
+    if (mode === 'replaced') ds.worker = makeFakeWorker();
+    if (mode === 'killed') previous.killed = true;
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not infer the failed child exited from a slot cleared for retirement', async () => {
+    vi.useFakeTimers();
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const old = ds.worker as any;
+    old.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    ds.worker = null;
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    old.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a managed retry which failed before it could fork', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    const getSessionWorkingDir = vi.fn(() => REPO);
+    initWorkerPool({ sessionReply, getSessionWorkingDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    getSessionWorkingDir.mockImplementation(() => { throw new Error('workspace unavailable for retry'); });
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(String(sessionReply.mock.calls[0]?.[1])).toContain('workspace unavailable');
+  });
+
   it('still retries an ordinary CLI startup through the managed launch path', async () => {
     vi.useFakeTimers();
     const ds = makeDs();
