@@ -118,6 +118,12 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  UserBridgeComposer,
+  type UserBridgeOptimisticMessage,
+} from './session-history/UserBridgeComposer.js';
 
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
 
@@ -1002,7 +1008,12 @@ function HistoryBubble(props: { message: any; ownerOpenId?: string; groupStart: 
   );
 }
 
-function HistoryModal(props: { state: HistoryState | null; onClose: () => void }): React.JSX.Element {
+function HistoryModal(props: {
+  state: HistoryState | null;
+  onClose: () => void;
+  onAppendOptimisticMessage?: (sessionId: string, message: UserBridgeOptimisticMessage) => void;
+  onRefreshHistory?: (sessionId: string) => Promise<void> | void;
+}): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
@@ -1057,6 +1068,13 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               </div>
             ) : null}
           </div>
+          <UserBridgeComposer
+            sessionId={props.state.sessionId}
+            open={!!props.state}
+            onNavigatePlugin={props.onClose}
+            onMessageSent={msg => props.onAppendOptimisticMessage?.(props.state!.sessionId, msg)}
+            onRefreshHistory={() => props.onRefreshHistory?.(props.state!.sessionId)}
+          />
         </>
       ) : null}
     </ModalDialog>
@@ -2481,11 +2499,46 @@ export function SessionsPage(): React.JSX.Element {
           return;
         }
         const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages, ownerOpenId: body.ownerOpenId } : prev);
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
+          ownerOpenId: body.ownerOpenId,
+        } : prev);
       } catch (e) {
         setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
       }
     })();
+  }, []);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId) return prev;
+        return {
+          ...prev,
+          loading: false,
+          error: undefined,
+          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+          messages: mergeOptimisticHistoryMessages(body.messages, prev.messages),
+        };
+      });
+    } catch { /* silent background refresh */ }
   }, []);
 
   const openTerminalModal = useCallback((row: any): void => {
@@ -2969,7 +3022,12 @@ export function SessionsPage(): React.JSX.Element {
         suspendSession={suspendSession}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
-      <HistoryModal state={historyState} onClose={() => setHistoryState(null)} />
+      <HistoryModal
+        state={historyState}
+        onClose={() => setHistoryState(null)}
+        onAppendOptimisticMessage={appendHistoryOptimisticMessage}
+        onRefreshHistory={refreshHistoryModal}
+      />
       {createDialogEl ? createPortal(
         <CreateSessionDialog
           dialog={createDialogEl}

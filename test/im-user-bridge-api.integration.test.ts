@@ -1,0 +1,662 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { once } from 'node:events';
+import type { Session } from '../src/types.js';
+import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
+import { createImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
+import {
+  clearRootMessageAnchorCacheForTests,
+  handleDashboardImUserBridgeHttp,
+  handleImUserBridgeStatusRequest,
+  handleSendAsUserRequest,
+  type ImUserBridgeApiDeps,
+} from '../src/dashboard/im-user-bridge-api.js';
+import { ControlCsrfTokens, CONTROL_CSRF_HEADER } from '../src/dashboard/control-csrf.js';
+import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
+import type { PluginLoopbackTargetResult } from '../src/core/plugins/webhooks/service-target.js';
+
+async function listen(server: Server): Promise<number> {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return (server.address() as import('node:net').AddressInfo).port;
+}
+
+async function closeServer(server: Server | undefined): Promise<void> {
+  if (!server?.listening) return;
+  server.closeAllConnections?.();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+}
+
+function httpJson(port: number, opts: {
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+}): Promise<{ status: number; json: any }> {
+  return new Promise((resolve, reject) => {
+    const rawBody = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      method: opts.method,
+      path: opts.path,
+      headers: {
+        ...(rawBody !== undefined ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(rawBody)) } : {}),
+        ...(opts.headers ?? {}),
+      },
+      agent: false,
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    if (rawBody !== undefined) req.end(rawBody);
+    else req.end();
+  });
+}
+
+function makeSession(overrides: Partial<Session>): Session {
+  return {
+    sessionId: 'sess-thread-1',
+    larkAppId: 'cli_demo_app',
+    chatId: 'oc_real_chat_1',
+    chatType: 'group',
+    rootMessageId: 'om_real_root_1',
+    scope: 'thread',
+    status: 'active',
+    cliType: 'claude-code',
+    workingDir: '/tmp',
+    createdAt: new Date().toISOString(),
+    lastActiveAt: new Date().toISOString(),
+    ...overrides,
+  } as Session;
+}
+
+function makeBridgeRecord(id: string): InstalledPluginRecord {
+  return {
+    id,
+    packageName: `botmux-plugin-${id}`,
+    version: '1.0.0',
+    source: { type: 'local', spec: '/tmp/bridge' },
+    manifest: { schemaVersion: 1, id, displayName: `Bridge ${id}`, service: { mode: 'manual' } },
+    contributions: {
+      service: { entry: 'service/index.js', mode: 'manual' },
+      imUserBridge: {
+        schemaVersion: 1,
+        platforms: ['lark'],
+        capabilities: ['status', 'send', 'react'],
+        endpoints: {
+          status: '/botmux/im-user-bridge/status',
+          send: '/botmux/im-user-bridge/send',
+          react: '/botmux/im-user-bridge/react',
+        },
+      },
+    },
+    installedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const ADMIN_IDENTITY: DashboardRequestIdentity = {
+  kind: 'legacy-dashboard',
+  authSessionId: 'legacy:admin-1',
+  canManageHost: true,
+  legacyAuthed: true,
+  allowOwnerActor: true,
+  workbenchOnly: false,
+};
+
+const WORKBENCH_IDENTITY: DashboardRequestIdentity = {
+  kind: 'feishu-h5',
+  authSessionId: 'h5:viewer-1',
+  canManageHost: false,
+  legacyAuthed: false,
+  allowOwnerActor: false,
+  workbenchOnly: true,
+};
+
+describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/sessions/:sessionId/send-as-user)', () => {
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    clearRootMessageAnchorCacheForTests();
+    while (servers.length > 0) {
+      await closeServer(servers.pop());
+    }
+  });
+
+  it('returns available:false with zero probes when no bridge plugin is enabled, and marks apiOnly/virtual/doc sessions unsupported', async () => {
+    const sessions: Record<string, Session> = {
+      'sess-api-only': makeSession({ sessionId: 'sess-api-only', larkAppId: 'cli_apionly' }),
+      'sess-virtual': makeSession({ sessionId: 'sess-virtual', chatId: 'http_async_123' }),
+      'sess-headless': makeSession({ sessionId: 'sess-headless', chatId: 'headless_abc' }),
+      'sess-doc': makeSession({ sessionId: 'sess-doc', chatId: 'doc:doxcn123' }),
+      'sess-regular': makeSession({ sessionId: 'sess-regular', scope: 'chat', chatId: 'oc_regular_1' }),
+    };
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: {} }),
+    });
+
+    const apiServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/im-user-bridge/status') {
+        await handleImUserBridgeStatusRequest(req, res, url, {
+          gateway,
+          findSessionRecord: sid => sessions[sid],
+          resolveEnabledPluginIds: () => [],
+          resolveBotInfo: appId => ({
+            appId,
+            botName: appId === 'cli_apionly' ? 'ApiBot' : 'RegularBot',
+            apiOnly: appId === 'cli_apionly',
+            mentionMode: 'always',
+          }),
+          resolveChatMode: async () => 'group',
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(apiServer);
+    const port = await listen(apiServer);
+
+    const bare = await httpJson(port, { method: 'GET', path: '/api/im-user-bridge/status?platform=lark' });
+    expect(bare.status).toBe(200);
+    expect(bare.json).toEqual({ ok: true, available: false, bridges: [] });
+
+    for (const sid of ['sess-api-only', 'sess-virtual', 'sess-headless', 'sess-doc']) {
+      const res = await httpJson(port, {
+        method: 'GET',
+        path: `/api/im-user-bridge/status?platform=lark&sessionId=${sid}`,
+      });
+      expect(res.status).toBe(200);
+      expect(res.json.available).toBe(false);
+      expect(res.json.sessionContext.supported).toBe(false);
+      expect(res.json.sessionContext.canSend).toBe(false);
+    }
+
+    const regular = await httpJson(port, {
+      method: 'GET',
+      path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-regular',
+    });
+    expect(regular.status).toBe(200);
+    expect(regular.json.available).toBe(false);
+    expect(regular.json.sessionContext).toMatchObject({
+      supported: true,
+      platform: 'lark',
+      scope: 'chat',
+      requireMention: true,
+      botName: 'RegularBot',
+      canSend: false,
+    });
+  });
+
+  it('runs a full mock loopback bridge closed loop: authoritative target resolution, anchor enrichment, anti-tampering, and non-sensitive audit logging', async () => {
+    const bridgeToken = 'mock_bridge_loopback_token_0123456789abcdef';
+    const sentPayloads: Array<{ headers: Record<string, string | string[] | undefined>; body: any }> = [];
+
+    const mockBridgeServer = createServer(async (req, res) => {
+      if (req.headers.authorization !== `Bearer ${bridgeToken}` || req.headers['x-botmux-plugin-id'] !== 'bridge-a') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'invalid_token', message: 'unauthorized' }));
+        return;
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          platform: 'lark',
+          ready: true,
+          authenticated: true,
+          user: { id: 'u_alice', name: 'Alice' },
+          capabilities: ['status', 'send'],
+        }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/botmux/im-user-bridge/send') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        sentPayloads.push({ headers: req.headers, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          platform: 'lark',
+          messageId: `om_sent_${sentPayloads.length}`,
+          openMessageId: `om_sent_${sentPayloads.length}`,
+          senderName: 'Alice',
+          sentAt: 1795981234567,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(mockBridgeServer);
+    const bridgePort = await listen(mockBridgeServer);
+
+    const registry: PluginRegistryFile = {
+      schemaVersion: 1,
+      plugins: { 'bridge-a': makeBridgeRecord('bridge-a') },
+    };
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => registry,
+      resolveTarget: (id): PluginLoopbackTargetResult => (
+        id === 'bridge-a'
+          ? { ok: true, host: '127.0.0.1', port: bridgePort, token: bridgeToken, pid: 1001, processStart: 'st' }
+          : { ok: false, status: 503, error: 'plugin_service_unavailable' }
+      ),
+    });
+
+    const auditLogs: string[] = [];
+    const fetchAnchor = vi.fn(async () => ({
+      createTimeMs: 1795980000000,
+      senderName: 'TopicStarter',
+      textSnippet: 'Original topic question',
+    }));
+
+    const session = makeSession({
+      sessionId: 'sess-e2e-1',
+      larkAppId: 'cli_bot_1',
+      chatId: 'oc_authoritative_chat',
+      rootMessageId: 'om_authoritative_root',
+      scope: 'thread',
+      chatType: 'group',
+    });
+
+    const deps: ImUserBridgeApiDeps = {
+      gateway,
+      findSessionRecord: sid => (sid === session.sessionId ? session : undefined),
+      resolveEnabledPluginIds: () => ['bridge-a'],
+      resolveBotInfo: () => ({
+        appId: 'cli_bot_1',
+        botName: 'CoderBot',
+        botOpenId: 'ou_bot_authoritative',
+        mentionMode: 'always',
+      }),
+      resolveChatMode: async () => 'topic',
+      fetchRootMessageAnchor: fetchAnchor,
+      log: {
+        info: msg => auditLogs.push(msg),
+        warn: msg => auditLogs.push(msg),
+        error: msg => auditLogs.push(msg),
+      },
+    };
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/im-user-bridge/status') {
+        await handleImUserBridgeStatusRequest(req, res, url, deps);
+        return;
+      }
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), deps);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    // 1. Status reflects ready bridge and topic session context (requireMention: false, canSend: true).
+    const statusRes = await httpJson(ipcPort, {
+      method: 'GET',
+      path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-e2e-1',
+    });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.json).toMatchObject({
+      ok: true,
+      available: true,
+      sessionContext: {
+        supported: true,
+        platform: 'lark',
+        scope: 'thread',
+        chatType: 'group',
+        chatMode: 'topic',
+        requireMention: false,
+        botName: 'CoderBot',
+        canSend: true,
+      },
+    });
+    expect(statusRes.json.bridges[0]).toMatchObject({
+      pluginId: 'bridge-a',
+      ready: true,
+      authenticated: true,
+      user: { id: 'u_alice', name: 'Alice' },
+    });
+
+    // 2. Anti-tampering: client attempting to override chatId/scope/rootMessageId/appId is rejected with 400.
+    for (const tampered of [
+      { text: 'hi', chatId: 'oc_attacker_chat' },
+      { text: 'hi', scope: 'chat' },
+      { text: 'hi', rootMessageId: 'om_attacker_root' },
+      { text: 'hi', appId: 'cli_other' },
+      { text: 'hi', platform: 'slack' },
+    ]) {
+      const bad = await httpJson(ipcPort, {
+        method: 'POST',
+        path: '/api/sessions/sess-e2e-1/send-as-user',
+        body: tampered,
+      });
+      expect(bad.status).toBe(400);
+      expect(bad.json.code).toBe('forbidden_target_override');
+    }
+    expect(sentPayloads).toHaveLength(0);
+
+    // 3. Empty and oversized text rejected.
+    const emptyRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-e2e-1/send-as-user',
+      body: { text: '   \n\t  ' },
+    });
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.json.code).toBe('empty_text');
+
+    const longRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-e2e-1/send-as-user',
+      body: { text: 'a'.repeat(8001) },
+    });
+    expect(longRes.status).toBe(400);
+    expect(longRes.json.code).toBe('text_too_long');
+
+    // 4. Legitimate send succeeds with authoritative target + rootMessageAnchor + safe audit log.
+    const secretContent = 'Top-secret user message text 987654';
+    const okRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-e2e-1/send-as-user',
+      body: {
+        text: secretContent,
+        mentionBot: true,
+        replyToMessageId: 'om_reply_target',
+        replyToAnchor: { createTimeMs: 1795980001000, senderName: 'Bob', textSnippet: 'Check this' },
+        clientRequestId: 'req_e2e_1',
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.json).toEqual({
+      ok: true,
+      pluginId: 'bridge-a',
+      platform: 'lark',
+      messageId: 'om_sent_1',
+      openMessageId: 'om_sent_1',
+      senderName: 'Alice',
+      sentAt: 1795981234567,
+    });
+
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0].body).toEqual({
+      platform: 'lark',
+      sessionId: 'sess-e2e-1',
+      chatId: 'oc_authoritative_chat',
+      scope: 'thread',
+      rootMessageId: 'om_authoritative_root',
+      rootMessageAnchor: {
+        createTimeMs: 1795980000000,
+        senderName: 'TopicStarter',
+        textSnippet: 'Original topic question',
+      },
+      replyToMessageId: 'om_reply_target',
+      replyToAnchor: {
+        createTimeMs: 1795980001000,
+        senderName: 'Bob',
+        textSnippet: 'Check this',
+      },
+      text: secretContent,
+      mentionBot: {
+        enabled: true,
+        botName: 'CoderBot',
+        botOpenId: 'ou_bot_authoritative',
+        appId: 'cli_bot_1',
+      },
+      clientRequestId: 'req_e2e_1',
+    });
+
+    // Audit log records metadata only and NEVER leaks message text or bearer token.
+    expect(auditLogs.length).toBe(1);
+    expect(auditLogs[0]).toContain('action=send-as-user');
+    expect(auditLogs[0]).toContain('sessionId=sess-e2e-1');
+    expect(auditLogs[0]).toContain('messageId=om_sent_1');
+    expect(auditLogs[0]).not.toContain(secretContent);
+    expect(auditLogs[0]).not.toContain(bridgeToken);
+
+    // 5. Anchor fetch failure degrades gracefully and still forwards rootMessageId.
+    fetchAnchor.mockRejectedValueOnce(new Error('lark_timeout'));
+    const fallbackRes = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-e2e-1/send-as-user',
+      body: { text: 'Still works without anchor' },
+    });
+    expect(fallbackRes.status).toBe(200);
+    expect(sentPayloads[1].body.rootMessageId).toBe('om_authoritative_root');
+    expect(sentPayloads[1].body.rootMessageAnchor).toBeUndefined();
+  });
+
+  it('requires explicit bridgePluginId when multiple bridges are ready, and enforces admin + CSRF/Origin checks at the Dashboard HTTP layer', async () => {
+    const startMockBridge = async (pluginId: string, token: string) => {
+      const srv = createServer(async (req, res) => {
+        if (req.headers.authorization !== `Bearer ${token}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'not_authenticated', message: `expired ${token}` }));
+          return;
+        }
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            platform: 'lark',
+            ready: true,
+            authenticated: true,
+            user: { id: `u_${pluginId}`, name: `User ${pluginId}` },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: `om_from_${pluginId}` }));
+      });
+      servers.push(srv);
+      return listen(srv);
+    };
+
+    const tokenA = 'token_bridge_a_0123456789abcdefghijklmnopqr';
+    const tokenB = 'token_bridge_b_0123456789abcdefghijklmnopqr';
+    const portA = await startMockBridge('bridge-a', tokenA);
+    const portB = await startMockBridge('bridge-b', tokenB);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({
+        schemaVersion: 1,
+        plugins: {
+          'bridge-a': makeBridgeRecord('bridge-a'),
+          'bridge-b': makeBridgeRecord('bridge-b'),
+        },
+      }),
+      resolveTarget: id => (
+        id === 'bridge-a'
+          ? { ok: true, host: '127.0.0.1', port: portA, token: tokenA, pid: 1, processStart: 'a' }
+          : { ok: true, host: '127.0.0.1', port: portB, token: tokenB, pid: 2, processStart: 'b' }
+      ),
+    });
+
+    const session = makeSession({ sessionId: 'sess-multi', scope: 'chat', chatId: 'oc_multi' });
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: sid => (sid === session.sessionId ? session : undefined),
+          resolveEnabledPluginIds: () => ['bridge-a', 'bridge-b'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'MultiBot', mentionMode: 'always' }),
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    const csrfTokens = new ControlCsrfTokens();
+    const validCsrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+    let activeIdentity: DashboardRequestIdentity | null = WORKBENCH_IDENTITY;
+
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      const handled = await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: activeIdentity,
+        csrfTokens,
+        ownerOf: sid => (sid === 'sess-multi' ? 'cli_demo_app' : undefined),
+        proxyToDaemon: async (_appId, path, init) => {
+          const resp = await httpJson(ipcPort, {
+            method: String(init.method ?? 'GET'),
+            path,
+            body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
+          });
+          return new Response(JSON.stringify(resp.json), {
+            status: resp.status,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+
+    // Non-admin H5 identity denied on both status and send-as-user.
+    const h5Status = await httpJson(dashPort, { method: 'GET', path: '/api/im-user-bridge/status' });
+    expect(h5Status.status).toBe(403);
+    const h5Send = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-multi/send-as-user',
+      headers: { host: `127.0.0.1:${dashPort}`, origin: `http://127.0.0.1:${dashPort}`, [CONTROL_CSRF_HEADER]: validCsrf },
+      body: { text: 'hello' },
+    });
+    expect(h5Send.status).toBe(403);
+    expect(h5Send.json.code).toBe('admin_required');
+
+    // Switch to admin identity: foreign Origin on GET status & non-GET status method rejected; missing CSRF/foreign Origin on POST rejected.
+    activeIdentity = ADMIN_IDENTITY;
+    const foreignStatus = await httpJson(dashPort, {
+      method: 'GET',
+      path: '/api/im-user-bridge/status',
+      headers: { host: `127.0.0.1:${dashPort}`, origin: 'https://evil.example' },
+    });
+    expect(foreignStatus.status).toBe(403);
+    expect(foreignStatus.json.code).toBe('control_origin_forbidden');
+
+    const postStatus = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/im-user-bridge/status',
+      headers: { host: `127.0.0.1:${dashPort}` },
+    });
+    expect(postStatus.status).toBe(405);
+
+    const noCsrf = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-multi/send-as-user',
+      headers: { host: `127.0.0.1:${dashPort}`, origin: `http://127.0.0.1:${dashPort}` },
+      body: { text: 'hello' },
+    });
+    expect(noCsrf.status).toBe(403);
+
+    const foreignOrigin = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-multi/send-as-user',
+      headers: {
+        host: `127.0.0.1:${dashPort}`,
+        origin: 'https://evil.example',
+        [CONTROL_CSRF_HEADER]: validCsrf,
+      },
+      body: { text: 'hello' },
+    });
+    expect(foreignOrigin.status).toBe(403);
+
+    const adminHeaders = {
+      host: `127.0.0.1:${dashPort}`,
+      origin: `http://127.0.0.1:${dashPort}`,
+      'sec-fetch-site': 'same-origin',
+      [CONTROL_CSRF_HEADER]: validCsrf,
+    };
+
+    // Ambiguous when 2 bridges are ready and bridgePluginId omitted.
+    const ambiguous = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-multi/send-as-user',
+      headers: adminHeaders,
+      body: { text: 'which bridge?' },
+    });
+    expect(ambiguous.status).toBe(409);
+    expect(ambiguous.json.code).toBe('ambiguous_bridge_plugin');
+    expect(ambiguous.json.candidates).toEqual(['bridge-a', 'bridge-b']);
+
+    // Explicit bridgePluginId routes cleanly to bridge-b.
+    const explicit = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-multi/send-as-user',
+      headers: adminHeaders,
+      body: { text: 'via b', bridgePluginId: 'bridge-b' },
+    });
+    expect(explicit.status).toBe(200);
+    expect(explicit.json.pluginId).toBe('bridge-b');
+    expect(explicit.json.messageId).toBe('om_from_bridge-b');
+  });
+
+  it('remaps upstream plugin 401 to 503 and redacts any leaked token in plugin error response', async () => {
+    const leakedToken = 'sensitive_upstream_token_0123456789abcdefgh';
+    const errServer = createServer((_req, res) => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: false,
+        code: 'user_session_expired',
+        message: `expired credential ${leakedToken} Bearer OtherSecretToken999`,
+      }));
+    });
+    servers.push(errServer);
+    const errPort = await listen(errServer);
+
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-err': makeBridgeRecord('bridge-err') } }),
+      resolveTarget: () => ({
+        ok: true,
+        host: '127.0.0.1',
+        port: errPort,
+        token: leakedToken,
+        pid: 1,
+        processStart: 's',
+      }),
+    });
+
+    const outcome = await gateway.send(
+      'lark',
+      {
+        platform: 'lark',
+        sessionId: 'sess-1',
+        chatId: 'oc_1',
+        scope: 'chat',
+        text: 'hello',
+      },
+      { enabledPluginIds: ['bridge-err'], bridgePluginId: 'bridge-err' },
+    );
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.status).toBe(503);
+      expect(outcome.code).toBe('user_session_expired');
+      expect(outcome.message).not.toContain(leakedToken);
+      expect(outcome.message).not.toContain('OtherSecretToken999');
+    }
+  });
+});

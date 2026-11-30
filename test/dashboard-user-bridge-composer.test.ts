@@ -1,0 +1,515 @@
+import React from 'react';
+import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  UserBridgeComposer,
+  type UserBridgeOptimisticMessage,
+} from '../src/dashboard/web/session-history/UserBridgeComposer.js';
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+let renderer: TestRenderer.ReactTestRenderer | undefined;
+
+function textOf(node: ReactTestInstance | string): string {
+  if (typeof node === 'string') return node;
+  return node.children.map(child => textOf(child as ReactTestInstance | string)).join('');
+}
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) => (
+        selector === 'meta[name="botmux-csrf"]'
+          ? { getAttribute: () => 'csrf-test-token' }
+          : null
+      ),
+    });
+  });
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders nothing and sends zero extra requests when available is false (zero breakchange for existing users)', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({
+      ok: true,
+      available: false,
+      bridges: [],
+      sessionContext: {
+        supported: true,
+        platform: 'lark',
+        scope: 'thread',
+        requireMention: false,
+        botName: 'DemoBot',
+        canSend: false,
+      },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-legacy',
+        open: true,
+      }));
+    });
+    await flush();
+
+    expect(renderer!.toJSON()).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/im-user-bridge/status?platform=lark&sessionId=sess-legacy');
+  });
+
+  it('renders nothing when sessionContext.supported is false or when the status request fails', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        available: true,
+        bridges: [{ pluginId: 'demo-bridge', displayName: 'Demo Bridge', platform: 'lark', ready: true, authenticated: true, user: { id: 'u1', name: 'Alice' } }],
+        sessionContext: {
+          supported: false,
+          platform: 'lark',
+          scope: 'chat',
+          requireMention: false,
+          canSend: false,
+          reason: 'no_feishu_transport',
+        },
+      }))
+      .mockRejectedValueOnce(new Error('network_down'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-apionly',
+        open: true,
+      }));
+    });
+    await flush();
+    expect(renderer!.toJSON()).toBeNull();
+
+    await act(async () => {
+      renderer!.update(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-err',
+        open: true,
+      }));
+    });
+    await flush();
+    expect(renderer!.toJSON()).toBeNull();
+  });
+
+  it('renders a non-blocking bottom notice bar linking to #/plugins/<pluginId> when installed but not ready', async () => {
+    const onNavigatePlugin = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      ok: true,
+      available: true,
+      bridges: [{
+        pluginId: 'lark-user-bridge',
+        displayName: 'Lark Bridge',
+        platform: 'lark',
+        ready: false,
+        authenticated: false,
+        reason: 'not_logged_in',
+      }],
+      sessionContext: {
+        supported: true,
+        platform: 'lark',
+        scope: 'thread',
+        requireMention: false,
+        botName: 'DemoBot',
+        canSend: false,
+      },
+    })));
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-unready',
+        open: true,
+        onNavigatePlugin,
+      }));
+    });
+    await flush();
+
+    const notice = renderer!.root.findByProps({ 'data-testid': 'user-bridge-notice' });
+    expect(textOf(notice)).toContain('Lark Bridge');
+    const link = renderer!.root.findByType('a');
+    expect(link.props.href).toBe('#/plugins/lark-user-bridge');
+    await act(async () => { link.props.onClick(); });
+    expect(onNavigatePlugin).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles identity display, multi-bridge selection, @Bot toggle, IME guard, double-submit lock, optimistic bubble, and bounded history refresh', async () => {
+    vi.useFakeTimers();
+
+    let resolveSend!: (res: Response) => void;
+    const sendCalls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [
+            {
+              pluginId: 'bridge-one',
+              displayName: 'Bridge One',
+              platform: 'lark',
+              ready: true,
+              authenticated: true,
+              user: { id: 'u1', name: 'Alice' },
+            },
+            {
+              pluginId: 'bridge-two',
+              displayName: 'Bridge Two',
+              platform: 'lark',
+              ready: true,
+              authenticated: true,
+              user: { id: 'u2', name: 'Bob' },
+            },
+          ],
+          sessionContext: {
+            supported: true,
+            platform: 'lark',
+            scope: 'chat',
+            chatType: 'group',
+            chatMode: 'group',
+            requireMention: true,
+            botName: 'HelperBot',
+            canSend: true,
+          },
+        });
+      }
+      sendCalls.push({ url, init: init ?? {} });
+      return new Promise<Response>((resolve) => {
+        resolveSend = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onMessageSent = vi.fn<(msg: UserBridgeOptimisticMessage) => void>();
+    const onRefreshHistory = vi.fn();
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-chat-1',
+        open: true,
+        onMessageSent,
+        onRefreshHistory,
+        refreshDelaysMs: [1200, 3500],
+      }));
+    });
+    await flush();
+
+    // Identity label + multi-bridge dropdown + @HelperBot default checked.
+    const identity = renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' });
+    expect(textOf(identity)).toContain('以真人身份 Alice 发送到当前飞书群');
+
+    const select = renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' });
+    await act(async () => {
+      select.props.onChange({ currentTarget: { value: 'bridge-two' } });
+    });
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain(
+      '以真人身份 Bob 发送到当前飞书群',
+    );
+
+    const mentionCheckbox = renderer!.root.findByProps({ 'data-testid': 'user-bridge-mention-toggle' });
+    expect(mentionCheckbox.props.checked).toBe(true);
+
+    const textarea = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' });
+    const sendButton = () => renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' });
+
+    await act(async () => {
+      textarea().props.onChange({ currentTarget: { value: '你好机器人' } });
+    });
+
+    // IME composition Enter must NOT send.
+    await act(async () => {
+      textarea().props.onCompositionStart();
+      textarea().props.onKeyDown({
+        key: 'Enter',
+        shiftKey: false,
+        nativeEvent: { isComposing: true },
+        preventDefault: vi.fn(),
+      });
+      textarea().props.onCompositionEnd();
+    });
+    expect(sendCalls).toHaveLength(0);
+
+    // Shift+Enter must NOT send.
+    await act(async () => {
+      textarea().props.onKeyDown({
+        key: 'Enter',
+        shiftKey: true,
+        nativeEvent: { isComposing: false },
+        preventDefault: vi.fn(),
+      });
+    });
+    expect(sendCalls).toHaveLength(0);
+
+    // Plain Enter starts sending; second click while in-flight is ignored.
+    const preventDefault = vi.fn();
+    await act(async () => {
+      textarea().props.onKeyDown({
+        key: 'Enter',
+        shiftKey: false,
+        nativeEvent: { isComposing: false },
+        preventDefault,
+      });
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(sendCalls).toHaveLength(1);
+    expect(sendButton().props.disabled).toBe(true);
+    expect(textarea().props.disabled).toBe(true);
+
+    await act(async () => { sendButton().props.onClick(); });
+    expect(sendCalls).toHaveLength(1);
+
+    // Verify CSRF header & body fields (never sends chatId/scope/rootMessageId).
+    const headers = sendCalls[0].init.headers as Record<string, string>;
+    expect(headers['x-botmux-csrf']).toBe('csrf-test-token');
+    const parsedBody = JSON.parse(String(sendCalls[0].init.body));
+    expect(parsedBody).toMatchObject({
+      text: '你好机器人',
+      mentionBot: true,
+      bridgePluginId: 'bridge-two',
+    });
+    expect(parsedBody.chatId).toBeUndefined();
+    expect(parsedBody.scope).toBeUndefined();
+    expect(parsedBody.rootMessageId).toBeUndefined();
+
+    // Complete send -> optimistic bubble appended + bounded refreshes scheduled.
+    await act(async () => {
+      resolveSend(jsonResponse({
+        ok: true,
+        pluginId: 'bridge-two',
+        platform: 'lark',
+        messageId: 'om_sent_bob_1',
+        senderName: 'Bob',
+        sentAt: 1795985000000,
+      }));
+    });
+    await flush();
+
+    expect(textarea().props.value).toBe('');
+    expect(onMessageSent).toHaveBeenCalledTimes(1);
+    expect(onMessageSent.mock.calls[0][0]).toMatchObject({
+      messageId: 'om_sent_bob_1',
+      senderType: 'user',
+      senderName: 'Bob',
+      content: '@HelperBot 你好机器人',
+      _optimistic: true,
+    });
+
+    expect(onRefreshHistory).toHaveBeenCalledTimes(0);
+    await act(async () => { vi.advanceTimersByTime(1200); });
+    expect(onRefreshHistory).toHaveBeenCalledTimes(1);
+    await act(async () => { vi.advanceTimersByTime(2300); });
+    expect(onRefreshHistory).toHaveBeenCalledTimes(2);
+    // Bounded: no further refreshes after schedule completes.
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(onRefreshHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves input text and displays an inline error when send fails, and hides @Bot toggle in topic groups', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/im-user-bridge/status')) {
+        return jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [{
+            pluginId: 'bridge-topic',
+            displayName: 'Topic Bridge',
+            platform: 'lark',
+            ready: true,
+            authenticated: true,
+            user: { id: 'u1', name: 'Alice' },
+          }],
+          sessionContext: {
+            supported: true,
+            platform: 'lark',
+            scope: 'thread',
+            chatType: 'group',
+            chatMode: 'topic',
+            requireMention: false,
+            botName: 'TopicBot',
+            canSend: true,
+          },
+        });
+      }
+      return jsonResponse({ ok: false, code: 'user_session_expired', message: '用户登录态已过期' }, 503);
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-topic',
+        open: true,
+      }));
+    });
+    await flush();
+
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-mention-toggle' })).toHaveLength(0);
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain(
+      '以真人身份 Alice 发送到当前飞书话题',
+    );
+
+    const textarea = renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' });
+    await act(async () => {
+      textarea.props.onChange({ currentTarget: { value: '保留这段文本' } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick();
+    });
+    await flush();
+
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.value).toBe('保留这段文本');
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-error' }))).toContain('用户登录态已过期');
+  });
+
+  it('does not leak refresh timers or corrupt state when unmounted or switched mid-send', async () => {
+    vi.useFakeTimers();
+
+    let resolveSendA!: (res: Response) => void;
+    let resolveStatusB!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('sessionId=sess-a')) {
+        return Promise.resolve(jsonResponse({
+          ok: true,
+          available: true,
+          bridges: [{
+            pluginId: 'bridge-a',
+            displayName: 'Bridge A',
+            platform: 'lark',
+            ready: true,
+            authenticated: true,
+            capabilities: ['status', 'send'],
+            user: { id: 'u1', name: 'Alice' },
+          }],
+          sessionContext: {
+            supported: true,
+            platform: 'lark',
+            scope: 'thread',
+            chatType: 'group',
+            chatMode: 'topic',
+            requireMention: false,
+            botName: 'BotA',
+            canSend: true,
+          },
+        }));
+      }
+      if (url.includes('sessionId=sess-b')) {
+        return new Promise<Response>((resolve) => {
+          resolveStatusB = resolve;
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveSendA = resolve;
+      });
+    }));
+
+    const onMessageSent = vi.fn();
+    const onRefreshHistory = vi.fn();
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-a',
+        open: true,
+        onMessageSent,
+        onRefreshHistory,
+        refreshDelaysMs: [1200, 3500],
+      }));
+    });
+    await flush();
+
+    // Start sending in Session A.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.onChange({
+        currentTarget: { value: 'in-flight A' },
+      });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'user-bridge-send' }).props.onClick();
+    });
+
+    // Switch to Session B while Session A's send and Session B's status are still in flight:
+    // stale Session A composer MUST clear immediately (not remain visible for Session B).
+    await act(async () => {
+      renderer!.update(React.createElement(UserBridgeComposer, {
+        sessionId: 'sess-b',
+        open: true,
+        onMessageSent,
+        onRefreshHistory,
+        refreshDelaysMs: [1200, 3500],
+      }));
+    });
+    expect(renderer!.toJSON()).toBeNull();
+
+    // Session A's late response resolves after switching -> must NOT fire onMessageSent or schedule refreshes.
+    await act(async () => {
+      resolveSendA(jsonResponse({ ok: true, pluginId: 'bridge-a', platform: 'lark', messageId: 'om_late_a' }));
+    });
+    await flush();
+    await act(async () => { vi.advanceTimersByTime(10_000); });
+    expect(onMessageSent).not.toHaveBeenCalled();
+    expect(onRefreshHistory).not.toHaveBeenCalled();
+
+    // Cleanly settle pending status promise for B before unmount.
+    await act(async () => {
+      resolveStatusB(jsonResponse({ ok: true, available: false, bridges: [] }));
+    });
+    await flush();
+  });
+
+  it('deduplicates optimistic messages cleanly once server history catches up', () => {
+    const optimistic: UserBridgeOptimisticMessage = {
+      messageId: 'om_opt_1',
+      senderId: 'u1',
+      senderType: 'user',
+      senderName: 'Alice',
+      msgType: 'text',
+      content: 'hello',
+      createTime: 1000,
+      _optimistic: true,
+      _optimisticAt: 1000,
+    };
+
+    const afterAppend = appendOptimisticHistoryMessage([{ messageId: 'om_old', content: 'old' }], optimistic);
+    expect(afterAppend).toHaveLength(2);
+    expect(appendOptimisticHistoryMessage(afterAppend, optimistic)).toHaveLength(2);
+
+    // Server has not returned om_opt_1 yet -> keep optimistic bubble.
+    const pendingMerge = mergeOptimisticHistoryMessages([{ messageId: 'om_old', content: 'old' }], afterAppend, 2500);
+    expect(pendingMerge.map(m => m.messageId)).toEqual(['om_old', 'om_opt_1']);
+
+    // Server now returns om_opt_1 + bot reply -> deduplicated seamlessly.
+    const settledMerge = mergeOptimisticHistoryMessages(
+      [
+        { messageId: 'om_old', content: 'old' },
+        { messageId: 'om_opt_1', content: 'hello' },
+        { messageId: 'om_bot_reply', content: 'hi!' },
+      ],
+      afterAppend,
+      4000,
+    );
+    expect(settledMerge.map(m => m.messageId)).toEqual(['om_old', 'om_opt_1', 'om_bot_reply']);
+  });
+});
