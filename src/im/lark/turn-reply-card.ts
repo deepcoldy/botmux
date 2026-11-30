@@ -277,6 +277,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         ? stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'))
         : terminal && externallyDelivered ? ''
         : terminal && record.silentTurn ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
+        : terminal && record.phase === 'superseded' ? ''
         : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
           : (en ? 'Working on your request…' : '正在处理你的请求…');
     card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')

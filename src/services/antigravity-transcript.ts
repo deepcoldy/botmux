@@ -452,6 +452,19 @@ export interface AntigravityTranscriptState {
      *  mixed batch even when another candidate shares the description. */
     stepHints?: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[];
   };
+  /** True when the latest substantive record in the current turn was an
+   *  ERROR_MESSAGE or ERROR. Cleared only by a subsequent planner/tool/task
+   *  recovery record with a strictly newer logical `step_index`; preserved
+   *  across no-ops and out-of-order older records so a later explicit
+   *  USER_INPUT does not misclassify an unrecovered error turn as superseded. */
+  endedWithError?: boolean;
+  /** Logical `step_index` of the latched ERROR_MESSAGE/ERROR record when all
+   *  latched errors in the current turn carried numeric steps. */
+  errorStep?: number;
+  /** True when the active error latch merged both step-indexed and unindexed
+   *  ERROR records in the current turn, making recovery order uncomparable
+   *  and disqualifying the pure-legacy step-less content fallback. */
+  errorLatchMixed?: boolean;
 }
 
 /** Every GENERIC record in observed logs with this phrase has status RUNNING;
@@ -520,6 +533,44 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...pendingState(state),
     ...daemonHintState(state),
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
+    ...(state?.endedWithError ? { endedWithError: true } : {}),
+    ...(state?.endedWithError && !state.errorLatchMixed
+      && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
+      ? { errorStep: state.errorStep } : {}),
+    ...(state?.endedWithError && state.errorLatchMixed ? { errorLatchMixed: true } : {}),
+  };
+}
+
+function recordStepIndex(obj: any): number | undefined {
+  return typeof obj?.step_index === 'number' && Number.isInteger(obj.step_index)
+    ? obj.step_index
+    : undefined;
+}
+
+/** Preserve an active ERROR latch unless a recovery record proves a strictly
+ *  newer logical `step_index`. Missing, mixed, or non-newer steps stay
+ *  conservative so out-of-order older or uncomparable records never mask a
+ *  real error. */
+function errorLatchState(
+  state: AntigravityTranscriptState,
+  recoveryStep?: number,
+): Pick<AntigravityTranscriptState, 'endedWithError' | 'errorStep' | 'errorLatchMixed'> {
+  if (!state.endedWithError) return {};
+  if (
+    !state.errorLatchMixed
+    && state.errorStep !== undefined
+    && recoveryStep !== undefined
+    && recoveryStep > state.errorStep
+  ) {
+    return {};
+  }
+  return {
+    endedWithError: true,
+    ...(state.errorLatchMixed
+      ? { errorLatchMixed: true }
+      : state.errorStep !== undefined
+        ? { errorStep: state.errorStep }
+        : {}),
   };
 }
 
@@ -964,6 +1015,7 @@ function foldRecord(
   adoptMode: boolean,
 ): AntigravityTranscriptState {
   const type = obj?.type;
+  const step = recordStepIndex(obj);
   const turn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
@@ -978,7 +1030,18 @@ function foldRecord(
     } else if (state.sourceTurnId || pending) {
       // Managed states have no native id; the queue's current collecting owner
       // receives this abort. Adopt states route by their exact sourceTurnId.
-      events.push({ uuid: `${uuid}:abort`, timestampMs, kind: 'turn_aborted', text: '', ...turn });
+      // When the prior turn ended on an unrecovered ERROR_MESSAGE/ERROR, keep
+      // the abort untyped (`structured_turn_aborted`) so the real failure still
+      // surfaces; otherwise tag it `antigravity_turn_superseded` so
+      // turn-failure-notice treats newer-input supersession as silent.
+      events.push({
+        uuid: `${uuid}:abort`,
+        timestampMs,
+        kind: 'turn_aborted',
+        text: '',
+        ...(state.endedWithError ? {} : { terminalErrorCode: 'antigravity_turn_superseded' }),
+        ...turn,
+      });
     }
     const raw = typeof obj.content === 'string' ? obj.content : '';
     const text = unwrapAntigravityUserInput(raw);
@@ -1023,9 +1086,16 @@ function foldRecord(
       const runningBelongsToPlannerBatch = batch !== undefined
         && hasRunInToolCallBatch(state, batch);
       if (obj.tool_calls.every(isTaskPollToolCall)) {
-        const { pendingDaemonHints: _staleDaemon, ...rest } = state;
+        const {
+          pendingDaemonHints: _staleDaemon,
+          endedWithError: _staleError,
+          errorStep: _staleErrorStep,
+          errorLatchMixed: _staleErrorMixed,
+          ...rest
+        } = state;
         return {
           ...rest,
+          ...errorLatchState(state, step),
           ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
         };
       }
@@ -1059,6 +1129,7 @@ function foldRecord(
         ...commandState(state),
         ...subagentState(state.pendingSubagentIds),
         ...ignoredDaemonTaskState(state),
+        ...errorLatchState(state, step),
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
       };
     }
@@ -1067,6 +1138,18 @@ function foldRecord(
       // Empty content-only step: the "model output must contain either output
       // text or tool calls" ERROR precursor. Never a final; do not disturb a
       // held candidate or the pending flag.
+      return state;
+    }
+    const nextErrorLatch = errorLatchState(state, step);
+    const legacySteplessContent = !state.errorLatchMixed
+      && state.errorStep === undefined
+      && step === undefined;
+    if (nextErrorLatch.endedWithError && !legacySteplessContent) {
+      // An active ERROR latch blocks content-only candidates unless logical
+      // recovery is proven (`step > errorStep`) or both records are pure
+      // legacy step-less entries (never mixed with an indexed error). Ignore
+      // stale/uncomparable candidates so neither quiet flush nor a later
+      // USER_INPUT promotes an errored turn.
       return state;
     }
     // Content-only step: newest candidate wins (a later content-only step
@@ -1081,6 +1164,7 @@ function foldRecord(
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
+      ...nextErrorLatch,
     };
   }
 
@@ -1099,7 +1183,12 @@ function foldRecord(
         ...state,
         ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])],
       } : state;
-      return { ...turn, ...pendingState(withDaemonId), ...daemonHintState(state) };
+      return {
+        ...turn,
+        ...pendingState(withDaemonId),
+        ...daemonHintState(state),
+        ...errorLatchState(state, step),
+      };
     }
     const runningStep = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
       ? obj.step_index
@@ -1134,14 +1223,23 @@ function foldRecord(
     const unmatchedDoneSteps = orphanResultStep === undefined
       ? state.unmatchedDoneSteps
       : state.unmatchedDoneSteps?.filter(step => step !== orphanResultStep);
-    return replaceCommandState(state, commandState({
-      ...state,
-      hasPendingTask: true,
-      ...(nextTaskIds?.length ? { pendingTaskIds: nextTaskIds } : {}),
-      hasPendingAnonymousTask: taskId ? state.hasPendingAnonymousTask : true,
-      taskRuns: nextRuns,
-      unmatchedDoneSteps,
-    }));
+    const {
+      endedWithError: _staleError,
+      errorStep: _staleErrorStep,
+      errorLatchMixed: _staleErrorMixed,
+      ...baseState
+    } = state;
+    return {
+      ...replaceCommandState(baseState, commandState({
+        ...baseState,
+        hasPendingTask: true,
+        ...(nextTaskIds?.length ? { pendingTaskIds: nextTaskIds } : {}),
+        hasPendingAnonymousTask: taskId ? state.hasPendingAnonymousTask : true,
+        taskRuns: nextRuns,
+        unmatchedDoneSteps,
+      })),
+      ...errorLatchState(state, step),
+    };
   }
   if (type === 'GENERIC') {
     // Foreground tool output after a content-only step cancels the candidate;
@@ -1186,6 +1284,7 @@ function foldRecord(
       ...pendingState(withCommandResult),
       ...subagentState([...new Set([...(state.pendingSubagentIds ?? []), ...ids])]),
       ...daemonHintState(state),
+      ...errorLatchState(state, step),
     };
   }
 
@@ -1214,14 +1313,14 @@ function foldRecord(
     if (!header && !legacyTaskResult) {
       const trimmedPayload = payload.trim();
       if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
-        return { ...turn, ...ignoredDaemonTaskState(state) };
+        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
       }
       const pendingCommands = commandWaitCount(state);
       if (!/^Reminder:/i.test(trimmedPayload)
         && pendingCommands === 1
         && !state.pendingSubagentIds?.length
         && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)) {
-        return { ...turn, ...ignoredDaemonTaskState(state) };
+        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
       }
       return state;
     }
@@ -1252,10 +1351,30 @@ function foldRecord(
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
+      ...errorLatchState(state, step),
     };
   }
   if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
-    return { ...turn, ...subagentState(state.pendingSubagentIds), ...ignoredDaemonTaskState(state) };
+    const mixed = state.endedWithError === true && (
+      state.errorLatchMixed === true
+      || (state.errorStep === undefined) !== (step === undefined)
+    );
+    const nextErrorStep = mixed
+      ? undefined
+      : state.endedWithError && state.errorStep !== undefined && step !== undefined
+        ? Math.max(state.errorStep, step)
+        : step;
+    return {
+      ...turn,
+      ...subagentState(state.pendingSubagentIds),
+      ...ignoredDaemonTaskState(state),
+      endedWithError: true,
+      ...(mixed
+        ? { errorLatchMixed: true }
+        : nextErrorStep !== undefined
+          ? { errorStep: nextErrorStep }
+          : {}),
+    };
   }
 
   // CHECKPOINT / TASK_NOTIFICATION / unknown types neither confirm nor cancel;
