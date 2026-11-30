@@ -232,7 +232,7 @@ class AtomcodeAcpConnection {
   private readonly lifetime = new AbortController();
   private readonly pending = new Map<number, PendingRpc>();
   private readonly exited: Promise<void>;
-  private readonly onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined) => void;
+  private readonly onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
   private readonly onDisconnected?: () => void;
   private readonly earlyConfigUpdates: Json[] = [];
 
