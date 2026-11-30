@@ -22,6 +22,8 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
+import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
@@ -1755,6 +1757,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
+  if (value?.action === 'preview_card_action') {
+    const ds = getSessionByActionValue(activeSessions, undefined, larkAppId, value.session_id, value.action);
+    if (!ds || !larkAppId || !operatorOpenId || !cardMessageId || typeof value.card_key !== 'string'
+      || !canOperate(larkAppId, ds.chatId, operatorOpenId, data.operator?.union_id)
+      || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
+      return { toast: { type: 'warning', content: '预览操作不可用' } };
+    }
+    const path = previewCardPath(config.session.dataDir, larkAppId, ds.session.sessionId, value.card_key);
+    const action = resolvePreviewAction(path, cardMessageId, value);
+    if (!action) return { toast: { type: 'warning', content: '预览按钮已失效' } };
+    const hook = process.env.BOTMUX_PREVIEW_ACTION_HOOK;
+    if (!hook) return { toast: { type: 'warning', content: '尚未配置预览动作处理器' } };
+    try {
+      await runPreviewHook(hook, [ds.session.sessionId, action.action, action.id, ...(action.target ? [action.target] : [])]);
+      return { toast: { type: 'success', content: '预览操作已完成' } };
+    } catch {
+      return { toast: { type: 'error', content: '预览动作处理失败' } };
+    }
+  }
   // ─── 机器过载告警卡动作（overload_clean_stopped / overload_suspend_idle / noop）──
   // 不绑 session。owner 强闸门 + nonce 一次性核销（每按钮各一次，防重复点/超时重投/旧卡）。
   // 点完不替换成死卡：重建同一张卡，把点过的按钮标 done+数量并 disabled，另一个仍可点。
