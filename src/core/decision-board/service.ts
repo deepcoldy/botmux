@@ -698,10 +698,15 @@ export class DecisionBoardService {
         this.syncCard(seq, askChanged(before, after));
         return { item: this.itemOut(seq) };
       }
-      case 'history': {
+      case 'history':
+      case 'history-receipt': {
         const seq = this.resolveRef(req.ref);
         if (typeof req.text !== 'string') throw new BoardError('text_required', '历史内容不能为空');
-        const res = store.appendHistory(app, seq, req.text, { handled: req.handled === true, actorRef: ctx.sessionId });
+        const res = store.appendHistory(app, seq, req.text, {
+          handled: req.handled === true,
+          receipt: action === 'history-receipt',
+          actorRef: ctx.sessionId,
+        });
         if (res.handled) this.syncCard(seq);
         return { seq, eventId: res.eventId, handledDecisions: res.handled, ...this.itemLinks(seq) };
       }
