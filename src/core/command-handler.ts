@@ -3553,9 +3553,14 @@ export async function handleCommand(
             break;
           }
           const stopBudgetMs = 15_000;
-          const issuedAt = typeof message.createTime === 'number' && Number.isFinite(message.createTime)
-            ? message.createTime
-            : undefined;
+          // Lark stamps create_time as a millisecond epoch STRING on both the
+          // event and REST shapes (LarkMessage.createTime is `string`); a
+          // typeof === 'number' guard would therefore always yield undefined
+          // and silently disable the successor-turn clock guard in the
+          // backend's interruptActiveTurn. Coerce like the /close plugin
+          // gateway path below.
+          const issuedAtMs = Number(message.createTime);
+          const issuedAt = Number.isFinite(issuedAtMs) && issuedAtMs > 0 ? issuedAtMs : undefined;
           const stopped = await stopActiveWorkerTurn(ds, stopBudgetMs, issuedAt);
           logger.info(`[${logTag}] /stop (remote-runner): ${stopped.outcome}${stopped.turnId ? ` turn=${stopped.turnId.slice(0, 8)}` : ''}`);
           const replyText = stopped.outcome === 'unconfirmed'
