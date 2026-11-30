@@ -992,6 +992,34 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     killWorker(ds);
   });
 
+  it('protects a reconfirmed current execution from sweep before its next working frame', async () => {
+    const ds = setupDs({
+      streamCardId: CARD,
+      currentTurnId: 'om_reconfirmed_before_frame',
+      lastScreenStatus: 'working',
+      lastTurnTerminalTurnId: 'om_previous_completed',
+      lastTurnTerminalStatus: 'completed',
+      lastTurnTerminalAt: Date.now() - 120_000,
+    });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_reconfirmed_before_frame' });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'working before expiry', status: 'working', turnId: 'om_reconfirmed_before_frame',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'turn_input_superseded', turnId: 'om_reconfirmed_before_frame', reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+    (ds.worker as any).emit('message', {
+      type: 'turn_execution_started', turnId: 'om_reconfirmed_before_frame', startedAtMs: Date.now(),
+    });
+    await flushMicrotasks();
+    expect(ds.replyExecutionStarts?.has(JSON.stringify(['om_reconfirmed_before_frame', null]))).toBe(true);
+
+    vi.mocked(updateMessage).mockClear();
+    expect(sweepStaleLiveCardStatuses(APP)).toBe(0);
+    expect(vi.mocked(updateMessage)).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+
   it('settles exact (turnId, dispatchAttempt) without touching newer retries, ignores stale worker generations, and tombstones duplicates', async () => {
     const ds = setupDs({
       streamCardId: CARD,

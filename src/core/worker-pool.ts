@@ -7722,6 +7722,7 @@ const supersededLiveTurnKeys = new WeakMap<DaemonSession, Map<string, number>>()
  *  terminal means the session is producing again. */
 function sessionHasLiveTurn(ds: DaemonSession): boolean {
   if (!ds.currentTurnId || ds.currentTurnId === ds.lastTurnTerminalTurnId) return false;
+  if (hasOpenCurrentTurnExecution(ds)) return true;
   return !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds));
 }
 
@@ -13985,6 +13986,16 @@ function currentTurnDispatchAttempt(ds: DaemonSession): number | undefined {
   return ds.currentTurnId && ds.turnDispatchAttemptHighWater?.turnId === ds.currentTurnId
     ? ds.turnDispatchAttemptHighWater.dispatchAttempt
     : undefined;
+}
+
+function hasOpenCurrentTurnExecution(ds: DaemonSession): boolean {
+  if (!ds.currentTurnId) return false;
+  for (const [executionKey, execution] of ds.replyExecutionStarts ?? []) {
+    if (execution.workerGeneration !== ds.workerGeneration || execution.completed) continue;
+    const [executionTurnId] = JSON.parse(executionKey) as [string, number | null];
+    if (executionTurnId === ds.currentTurnId) return true;
+  }
+  return false;
 }
 
 function isSupersededLiveTurn(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
