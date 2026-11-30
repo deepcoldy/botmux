@@ -667,13 +667,29 @@ function generateUniqueTaskRef(boardDir: string, state: SecretaryStateFile): str
   return `t${randomBytes(3).toString('hex')}`;
 }
 
+/** 任务写请求的操作指纹（只含决定写入内容的字段）。 */
+function taskRequestFingerprint(op: 'task.new' | 'task.update', fields: Record<string, unknown>): string {
+  return sha256Hex(canonicalJson({ op, ...fields }));
+}
+
+/** 同 (turnId, requestId) 已记录过不同的操作：报幂等冲突，绝不静默返回无关旧结果或丢弃本次写入。 */
+function assertSameRequest(prev: { requestFingerprint?: string }, fingerprint: string, turnId: string, requestId: string): void {
+  if (prev.requestFingerprint !== undefined && prev.requestFingerprint !== fingerprint) {
+    throw new SecretaryV2Error(
+      'secretary_idempotency_conflict',
+      `request ${turnId}:${requestId} was already used for a different operation; use a new --request-id`,
+    );
+  }
+}
+
 function recordRecentRequest(
-  state: SecretaryStateFile, turnId: string, requestId: string, nowIso: string, resultRef?: string,
-  closed?: { completionId: string; week: string },
+  state: SecretaryStateFile, turnId: string, requestId: string, nowIso: string, resultRef: string | undefined,
+  requestFingerprint: string, closed?: { completionId: string; week: string },
 ): void {
   state.recentRequests.push({
     turnId, requestId, at: nowIso, ...(resultRef ? { resultRef } : {}),
     ...(closed ? { resultCompletionId: closed.completionId, resultWeek: closed.week } : {}),
+    requestFingerprint,
   });
   if (state.recentRequests.length > MAX_RECENT_REQUESTS) {
     state.recentRequests.splice(0, state.recentRequests.length - MAX_RECENT_REQUESTS);
@@ -924,8 +940,16 @@ export function createTaskInStore(
     if (!node) throw new SecretaryV2Error('secretary_node_not_found', `node ${input.nodeId} not found`);
 
     // Request-level idempotency by (turnId, requestId) — never guesses from body text.
+    const fingerprint = taskRequestFingerprint('task.new', {
+      nodeId: input.nodeId,
+      title: input.title.trim(),
+      assigneeAppId: input.assignee.appId.trim(),
+      note: input.note?.trim() || undefined,
+      artifacts: input.artifacts ?? undefined,
+    });
     if (input.turnId && input.requestId) {
       const prev = state.recentRequests.find(r => r.turnId === input.turnId && r.requestId === input.requestId);
+      if (prev) assertSameRequest(prev, fingerprint, input.turnId, input.requestId);
       if (prev?.resultRef) {
         const existing = findActiveTaskInState(state, prev.resultRef);
         if (existing) return { task: existing.task, duplicate: true };
@@ -960,7 +984,7 @@ export function createTaskInStore(
     }
     node.updatedAt = nowIso;
     if (input.turnId && input.requestId) {
-      recordRecentRequest(state, input.turnId, input.requestId, nowIso, ref);
+      recordRecentRequest(state, input.turnId, input.requestId, nowIso, ref, fingerprint);
     }
 
     commitStateUnlocked(boardDir, state, ctx.faults);
@@ -995,9 +1019,17 @@ export function updateTaskInStore(
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
 
+    const fingerprint = taskRequestFingerprint('task.update', {
+      ref: input.ref,
+      status: input.status,
+      title: input.title?.trim() || undefined,
+      note: input.note?.trim() || undefined,
+      artifacts: input.artifacts ?? undefined,
+    });
     if (input.turnId && input.requestId) {
       const prev = state.recentRequests.find(r => r.turnId === input.turnId && r.requestId === input.requestId);
       if (prev) {
+        assertSameRequest(prev, fingerprint, input.turnId, input.requestId);
         const cur = findActiveTaskInState(state, input.ref);
         if (cur) return { task: cur.task, duplicate: true };
         // 关单请求的重放：返回原关单批次，而不是报找不到活跃任务。
@@ -1088,7 +1120,7 @@ export function updateTaskInStore(
         item: archivedItem,
       });
       if (input.turnId && input.requestId) {
-        recordRecentRequest(state, input.turnId, input.requestId, nowIso, task.ref, { completionId, week });
+        recordRecentRequest(state, input.turnId, input.requestId, nowIso, task.ref, fingerprint, { completionId, week });
       }
       commitStateUnlocked(boardDir, state, ctx.faults);
       flushPendingArchiveOpsUnlocked(boardDir, state, ctx.faults);
@@ -1122,7 +1154,7 @@ export function updateTaskInStore(
     }
 
     if (input.turnId && input.requestId) {
-      recordRecentRequest(state, input.turnId, input.requestId, nowIso, task.ref);
+      recordRecentRequest(state, input.turnId, input.requestId, nowIso, task.ref, fingerprint);
     }
     commitStateUnlocked(boardDir, state, ctx.faults);
     refreshProjectionsAfterCommit(boardDir, state, 'board');

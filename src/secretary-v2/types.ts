@@ -256,6 +256,8 @@ export interface RecentRequestRecord {
   /** 关单请求的结果批次，重放时据此返回原关单结果。 */
   resultCompletionId?: string;
   resultWeek?: string;
+  /** 操作指纹：同 (turnId, requestId) 换了操作内容即幂等冲突（旧记录无此字段时按旧语义放行）。 */
+  requestFingerprint?: string;
 }
 
 export interface SecretaryStateFile {
@@ -369,6 +371,7 @@ export type SecretaryV2ErrorCode =
   | 'secretary_turn_stale'
   | 'secretary_membership_revoked'
   | 'secretary_topic_provenance_unverified'
+  | 'secretary_idempotency_conflict'
   | 'nudge_idempotency_conflict'
   | 'nudge_request_key_expired'
   | 'nudge_self_mention_forbidden'

@@ -895,11 +895,19 @@ export async function executeSecretaryV2Action(
     }
 
     case 'task.update': {
+      const nextStatus = parseStatus(action.status);
+      // 与原请求同形的写入字段：重放时内核据此核对操作指纹。
+      const fields = {
+        ...(nextStatus ? { status: nextStatus } : {}),
+        ...(action.title ? { title: clampText(action.title).slice(0, 200) } : {}),
+        ...(action.note ? { note: clampText(action.note) } : {}),
+        ...(action.artifacts ? { artifacts: action.artifacts } : {}),
+      };
       // 已关单请求的重放：任务已不在活跃表，由内核按 (turnId, requestId) 返回原关单批次；结果仍按当前范围过滤。
       if (action.requestId && !findActiveTaskInState(run.state, action.ref)
         && run.state.recentRequests.some(r => r.turnId === turnId && r.requestId === action.requestId)) {
         const replayed = updateTaskInStore(run.ctx, {
-          ref: action.ref, actorKind: run.token.principalKind, by, turnId, requestId: action.requestId,
+          ref: action.ref, actorKind: run.token.principalKind, by, ...fields, turnId, requestId: action.requestId,
           expectedBindingRevision: run.token.bindingRevision,
         });
         const item = replayed.archivedItem;
@@ -911,7 +919,6 @@ export async function executeSecretaryV2Action(
         return { text: `（重复请求）${item.ref} [${item.task.status}]，已归档到 ${item.week}` };
       }
       const { node, task } = run.activeTask(action.ref);
-      const nextStatus = parseStatus(action.status);
       authorizeOperation(run.token, run.state, run.host(), {
         kind: 'task_update', targetNodeId: node.id, task, ...(nextStatus ? { nextStatus } : {}),
       });
@@ -921,10 +928,7 @@ export async function executeSecretaryV2Action(
         ref: action.ref,
         actorKind: run.token.principalKind,
         by,
-        ...(nextStatus ? { status: nextStatus } : {}),
-        ...(action.title ? { title: clampText(action.title).slice(0, 200) } : {}),
-        ...(action.note ? { note: clampText(action.note) } : {}),
-        ...(action.artifacts ? { artifacts: action.artifacts } : {}),
+        ...fields,
         turnId, requestId: action.requestId ?? randomUUID(),
         expectedBindingRevision: run.token.bindingRevision,
         expectedTaskBatchId: task.taskBatchId,

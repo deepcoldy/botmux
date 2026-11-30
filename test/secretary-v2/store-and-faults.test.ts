@@ -425,4 +425,26 @@ describe('Secretary v2 review fixes: persistence failure semantics', () => {
     expect(tasks.map(t => t.title)).toEqual(['only once']);
     expect(tasks[0].log.map(l => l.text)).toEqual(['n1']);
   });
+
+  it('rejects reusing a task request-id for a different create/update instead of silently returning an unrelated result', () => {
+    const ctx = boundCtx();
+    const base = { nodeId: 'oc_dm', assignee: { appId: 'cli_exec', name: 'Exec' }, turnId: 'turn_f' };
+    const a = createTaskInStore(ctx, { ...base, title: 'A', requestId: 'k1' });
+    expect(createTaskInStore(ctx, { ...base, title: 'A', requestId: 'k1' })).toMatchObject({ duplicate: true, task: { ref: a.task.ref } });
+    expect(() => createTaskInStore(ctx, { ...base, title: 'B', requestId: 'k1' })).toThrowError(/different operation/);
+
+    const upd = { ref: a.task.ref, actorKind: 'owner' as const, by: 'owner' as const, turnId: 'turn_f' };
+    updateTaskInStore(ctx, { ...upd, note: 'first', requestId: 'k2' });
+    expect(updateTaskInStore(ctx, { ...upd, note: 'first', requestId: 'k2' }).duplicate).toBe(true);
+    let code: string | undefined;
+    try { updateTaskInStore(ctx, { ...upd, note: 'second', requestId: 'k2' }); } catch (e) { code = (e as SecretaryV2Error).code; }
+    expect(code).toBe('secretary_idempotency_conflict');
+    // 建单用过的 key 拿去更新（或反过来）同样是冲突。
+    expect(() => updateTaskInStore(ctx, { ...upd, note: 'x', requestId: 'k1' })).toThrowError(/different operation/);
+    expect(() => createTaskInStore(ctx, { ...base, title: 'C', requestId: 'k2' })).toThrowError(/different operation/);
+
+    const tasks = loadSecretaryState(ctx).nodes['oc_dm'].tasks;
+    expect(tasks.map(t => t.title)).toEqual(['A']);
+    expect(tasks[0].log.map(l => l.text)).toEqual(['first']);
+  });
 });
