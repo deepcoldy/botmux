@@ -114,6 +114,7 @@ import {
   type SessionsKanbanIcons,
   type SessionsKanbanMove,
 } from './sessions-kanban.js';
+import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
@@ -195,7 +196,10 @@ function windowStorage(): Storage | undefined {
 
 function StatusBadge(props: { row: any }): React.JSX.Element {
   const tone = taskTone(deriveSessionTaskStatus(props.row));
-  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row)}</span>;
+  return <>
+    <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row)}</span>
+    <SessionSnapshotBadge stale={props.row.snapshotStale} />
+  </>;
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人

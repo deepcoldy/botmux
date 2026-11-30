@@ -283,9 +283,14 @@ export class Store {
       const added = new Set<string>();
       for (const row of page.sessions) {
         if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
-        if (!this.sessions.has(row.sessionId)) {
+        const current = this.sessions.get(row.sessionId);
+        if (!current) {
           this.sessions.set(row.sessionId, row);
           added.add(row.sessionId);
+        } else if (current.snapshotStale !== row.snapshotStale) {
+          // A page can revisit a row already advanced by SSE. Only the
+          // request-scoped freshness belongs to this snapshot.
+          this.sessions.set(row.sessionId, { ...current, snapshotStale: row.snapshotStale });
         }
       }
       this.sessionReadEvents.delete(events);
