@@ -99,4 +99,27 @@ describe('dashboard-feedback-partial-read', () => {
     expect(await page.locator('.feedback-kpis strong').first().textContent()).toBe('—');
     expect(await page.locator('.feedback-deliveries code').count()).toBe(0);
   });
+
+  it('lists malformed summary and trend payloads as unavailable while keeping valid sections', async () => {
+    await page.route('**/analytics/summary?**', route => route.fulfill({ json: {
+      delivered: '7', ratedDeliveries: 2, positiveRate: 1, ratingCoverage: 0.5, deliveryFailures: 0, outboxFailures: 0,
+    } }));
+    await page.route('**/analytics/trend?**', route => route.fulfill({ json: { items: [
+      { bucket: '2026-11-20', ratings: '2', positive: 2, negative: 0 },
+    ] } }));
+    await page.goto(origin);
+    await page.getByRole('alert').waitFor();
+    expect(await page.locator('.feedback-deliveries code').allTextContents()).toEqual(['delivery-A']);
+    expect(await page.locator('.feedback-kpis strong').first().textContent()).toBe('—');
+    expect(await page.locator('.feedback-bar').count()).toBe(0);
+    expect(await page.getByRole('alert').first().textContent()).toMatch(/暂时无法读取|Temporarily unavailable/);
+  });
+
+  it('shows the bot-roster fallback notice when the roster payload is malformed', async () => {
+    await page.route('**/api/bots', route => route.fulfill({ json: { bots: [{ larkAppId: 123 }] } }));
+    await page.goto(origin);
+    const notice = page.getByText(/机器人列表加载失败|Could not load the bot list/);
+    await notice.waitFor();
+    expect(await page.locator('.feedback-kpis strong').first().textContent()).toBe('7');
+  });
 });
