@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { addTurnNotice } from '../src/services/ordinary-recovery-notice.js';
 import type { RuntimeExecutionContinuationFailure } from '../src/services/session-contract.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
+import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 function fixture() {
@@ -17,7 +18,7 @@ function fixture() {
   const resume = vi.fn(() => { events.push('resume'); });
   const enqueue = loadWorkerPoolFunction<(session: typeof ds, failure: RuntimeExecutionContinuationFailure) => void>(
     'enqueueContinuationFailureNotice',
-    { createHash, addTurnNotice, sessionStore: { updateSession }, resumeTurnNotices: resume },
+    { createHash, addTurnNotice, sessionStore: { updateSession }, resumeTurnNotices: resume, isSilentScheduledTurn },
   );
   const failure: RuntimeExecutionContinuationFailure = {
     bindingId: 'replacement',
@@ -87,5 +88,19 @@ describe('continuation failure notice outbox', () => {
     const current = { runtimeId: 'current', epoch: 2 };
     expect(admitSessionCommand('continuation_failure_ack', undefined, current).allowed).toBe(true);
     expect(admitSessionCommand('message', undefined, current).allowed).toBe(false);
+  });
+
+  it('keeps a silent scheduled run out of the owner chat', () => {
+    const state = fixture();
+    state.ds.session.scheduledRuns = {
+      [state.failure.continuation.execution.turnId]: {
+        taskId: 'task-one', runId: 'run-one',
+        turnId: state.failure.continuation.execution.turnId, silent: true,
+      },
+    };
+    state.enqueue(state.ds, state.failure);
+    expect(state.updateSession).not.toHaveBeenCalled();
+    expect(state.ds.session.turnNotices).toBeUndefined();
+    expect(state.resume).not.toHaveBeenCalled();
   });
 });

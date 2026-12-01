@@ -389,6 +389,28 @@ describe('retry_turn — happy path', () => {
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
   });
 
+  it('preserves failed-turn provenance into a cold card retry', async () => {
+    const ds = makeDs({
+      worker: undefined,
+      sessionOverrides: { lastFailedTurn: makeFailedTurn({ isFollowUp: true }) },
+    });
+    await handleCardAction(actionData(TURN, 'resend'), depsWith(ds), LARK_APP_ID);
+    expect(forkWorkerMock.mock.calls[0][1]).toMatchObject({ isFollowUp: true });
+  });
+
+  it('preserves last-input provenance into a cold retry_last_task', async () => {
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'slim follow-up',
+      lastCliInputIsFollowUp: true,
+      lastUserPrompt: 'do the thing',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    expect(forkWorkerMock.mock.calls[0][1]).toMatchObject({ isFollowUp: true });
+  });
+
   it('strips clientUserMessageId so a resend cannot be deduped away', async () => {
     const ds = makeDs({
       sessionOverrides: {

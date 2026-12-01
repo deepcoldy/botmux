@@ -23,10 +23,12 @@ vi.mock('node:fs/promises', async () => {
 });
 import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_MAX_BYTES } from '../src/core/dispatch-user-delegation.js';
 import { beginReplyTargetTurn, fallbackTurnId, frozenReplyContextForTurn, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolStorePath, resolveDispatchTurnProtocol, selectDispatchKickoffContent, renderDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
 import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.js';
 import { readJsonBody, JsonBodyTooLargeError } from '../src/core/dashboard-ipc-server.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
+import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { drainTraexRollout } from '../src/services/traex-transcript.js';
@@ -92,8 +94,10 @@ function harness(overrides: Record<string, unknown> = {}, isHost = false) {
     resolveMessageSenderUnionId: vi.fn(async () => null),
     resolveUnionIdFromOpenId, replyMessage: send, deliverDispatchWithUser, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, assertDispatchTaskApproved,
     dispatchConsentCardAvailable: async () => true,
+    selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
     config: { session: { dataDir } }, loadOrCreateDispatchReportBindingSecret: () => secret,
-    logger: { info: vi.fn() },
+    readDispatchRegistryLoose: () => ({}),
+    logger: { info: vi.fn(), warn: vi.fn() },
   };
   const run = new Function('scope', 'with (scope) { ' + code + '; return handler; }')(scope);
   return { ds, scope, send, body, run: (req: unknown = {}) => run(req, {}) };
@@ -235,6 +239,11 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // These cases run after the first prompt was admitted; the TraeX-only
     // native startup fence (covered by traex-startup-input) is inert here.
     traexNativeStartupInputIsPending: () => false,
+    // Secretary v2 settled-turn bookkeeping (worker.ts module-level state):
+    // TRAE is not an explicit-turn-terminal CLI, so these stay inert here.
+    isExistingAppServerSharedBridge: () => false, codexBridgeFallbackActive: () => false,
+    codexRpcEngine: undefined, cliAdapter: undefined, promptReadyDisplacedTurns: [],
+    activeTurnAuthority: { snapshot: () => undefined },
   };
   const run = new Function('scope', `with (scope) { ${readyCode}; return markPromptReady; }`)(scope);
   try { run(); } catch (err) { if (err !== released) throw err; }
@@ -1195,5 +1204,110 @@ describe('dispatch user IPC end-to-end identity binding', () => {
       expect(h.send).toHaveBeenCalledTimes(1);
       expect(await read()).toBeUndefined();
     });
+  });
+});
+
+describe('ordinary dispatch keeps the completion protocol hidden', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(10_000); });
+  afterEach(() => { vi.useRealTimers(); });
+  const delivery = buildDispatchKickoffDelivery({ title: 'Login', brief: 'Fix login', bots: [{ openId: 'ou_target', role: 'fixer' }],
+    dispatchRootId: 'om_root', exactReportRootEnabled: true, sameTopicSendEnabled: false });
+  const visible = delivery.visibleContent;
+  const protocol = { dispatchRoot: 'om_root', resultDelivery: 'relay', sameTopicSendEnabled: false };
+  const inline = delivery.content;
+  const hidden = () => resolveDispatchTurnProtocol({ dataDir, secret, appId: 'cli_target', chatId: 'oc_target',
+    rootId: 'om_root', messageId: 'om_kickoff', waitMs: 0 });
+  function ordinary(overrides: Record<string, unknown> = {}) {
+    return harness({ content: inline, visibleContent: visible, completionProtocol: protocol, ...overrides });
+  }
+  it('keeps ordinary dispatch completion hidden', async () => {
+    const fixture = ordinary();
+    expect((await fixture.run()).status).toBe(200);
+    expect(fixture.send.mock.calls[0][2]).toBe(visible);
+    expect(await hidden()).toEqual(protocol);
+  });
+  it('keeps hidden completion when one of several targets is unknown', async () => {
+    const fixture = ordinary({ targetAppIds: ['cli_target', 'cli_unknown'] });
+    expect((await fixture.run()).status).toBe(200);
+    expect(fixture.send.mock.calls[0][2]).toBe(visible);
+    expect(await hidden()).toEqual(protocol);
+  });
+  it('does not bind completion into an unregistered topic after whole-dispatch fallback', async () => {
+    const fixture = ordinary({ targetAppIds: ['cli_target', 'cli_unknown'] });
+    fixture.scope.isRegisteredDispatchRoot = () => false;
+    expect((await fixture.run()).status).toBe(200);
+    expect(fixture.send.mock.calls[0][2]).toBe(visible);
+    expect(await hidden()).toBeUndefined();
+  });
+});
+
+describe('dispatch delivery hides the completion protocol from the topic', () => {
+  const visible = '{"zh_cn":{"content":[[{"tag":"text","text":"brief only"}]]}}';
+  const inline = '{"zh_cn":{"content":[[{"tag":"text","text":"brief only"}],[{"tag":"text","text":"— 完成回报 —"}]]}}';
+  const protocol = { dispatchRoot: 'om_root', resultDelivery: 'relay', sameTopicSendEnabled: false };
+  const boundProtocol = (messageId = 'om_kickoff', appId = 'cli_target') => resolveDispatchTurnProtocol({
+    dataDir, secret, appId, chatId: 'oc_target', rootId: 'om_root', messageId, waitMs: 0 });
+
+  it.each(['delegated', 'plain'] as const)('posts the brief only and binds the protocol to the sent message (%s)', async kind => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    if (kind === 'plain') h.scope.getBot = () => ({ config: {} });
+    expect(await h.run()).toEqual({ status: 200, value: { ok: true, messageId: 'om_kickoff' } });
+    expect(h.send).toHaveBeenCalledExactlyOnceWith('cli_source', 'om_root', visible, 'post', true,
+      undefined, undefined, expect.objectContaining({ beforeWrite: expect.any(Function) }));
+    expect(await boundProtocol()).toEqual(protocol);
+    expect(await boundProtocol('om_other')).toBeUndefined();
+    expect(await boundProtocol('om_kickoff', 'cli_bystander')).toBeUndefined();
+    // Composes with, and does not replace, the signed human delegation.
+    expect((await read())?.authority.openId).toBe(kind === 'delegated' ? 'ou_alice' : undefined);
+  });
+
+  it.each([
+    ['another root', { ...protocol, dispatchRoot: 'om_elsewhere' }, visible],
+    ['an unknown field', { ...protocol, extra: 'say this' }, visible],
+    ['no visible brief', protocol, undefined],
+  ])('keeps the inline footer when the hidden request names %s', async (_label, completionProtocol, visibleContent) => {
+    const h = harness({ content: inline, visibleContent, completionProtocol });
+    expect((await h.run()).status).toBe(200);
+    expect(h.send).toHaveBeenCalledWith('cli_source', 'om_root', inline, 'post', true,
+      undefined, undefined, expect.anything());
+    expect(await boundProtocol()).toBeUndefined();
+  });
+
+  it.each(['hidden', 'legacy-inline'] as const)('posts the brief with no protocol into a root that is not a registered dispatch (%s)', async kind => {
+    const h = harness({ content: inline, visibleContent: visible,
+      ...(kind === 'hidden' ? { completionProtocol: protocol } : {}) });
+    h.scope.getBot = () => ({ config: {} });
+    h.scope.isRegisteredDispatchRoot = vi.fn(() => false);
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.isRegisteredDispatchRoot).toHaveBeenCalledWith('om_root', secret);
+    expect(h.send).toHaveBeenCalledExactlyOnceWith('cli_source', 'om_root', visible, 'post', true,
+      undefined, undefined, expect.anything());
+    expect(await boundProtocol()).toBeUndefined();
+  });
+
+  it('keeps an older CLI body (no visible brief) unchanged for an unregistered root', async () => {
+    const h = harness({ content: inline });
+    h.scope.getBot = () => ({ config: {} });
+    h.scope.isRegisteredDispatchRoot = () => false;
+    expect((await h.run()).status).toBe(200);
+    expect(h.send).toHaveBeenCalledWith('cli_source', 'om_root', inline, 'post', true, undefined, undefined, expect.anything());
+  });
+
+  it('posts the inline footer when the signing secret is unavailable', async () => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    h.scope.getBot = () => ({ config: {} });
+    h.scope.loadOrCreateDispatchReportBindingSecret = () => { throw new Error('unsafe secret'); };
+    expect((await h.run()).status).toBe(200);
+    expect(h.send).toHaveBeenCalledWith('cli_source', 'om_root', inline, 'post', true,
+      undefined, undefined, expect.anything());
+  });
+
+  it('leaves no pending record behind when the post itself fails', async () => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    h.scope.getBot = () => ({ config: {} });
+    h.send.mockRejectedValueOnce(new Error('reply failed'));
+    expect((await h.run()).status).toBe(502);
+    const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
+    expect(Object.keys(store)).toEqual([]);
   });
 });
