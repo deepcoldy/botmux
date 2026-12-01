@@ -28013,6 +28013,9 @@ function deliverPassthroughToExistingSession(
       restoreBinding();
       return false;
     }
+    if (ds.session.messageListenerAutoClose) {
+      ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
+    }
     // The worker has the turn from here on: report delivery before the
     // bookkeeping below, so a throw in beginNewTurn (e.g. a transient session
     // store error while persisting card state) cannot make the caller believe

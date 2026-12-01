@@ -43,6 +43,8 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } from '../src/daemon.js';
+import { canAutoCloseMessageListenerSession, recordMessageListenerTurnTerminal } from '../src/core/message-listener-auto-close.js';
+import { rememberLastCliInput } from '../src/core/session-manager.js';
 import { setFinalOutputOriginRecorder } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { sessionKey } from '../src/core/types.js';
@@ -71,6 +73,44 @@ function liveSession(): DaemonSession {
 
 describe('passthrough delivery is reported at the worker-accept boundary', () => {
   beforeEach(() => { mocks.updateSession.mockReset(); mocks.rejectInput = false; });
+
+  it.each(['thread', 'chat'] as const)('only closes a %s listener on its latest accepted input, including raw commands', scope => {
+    const ds = liveSession();
+    ds.scope = ds.session.scope = scope;
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    const complete = (turnId: string) => recordMessageListenerTurnTerminal(ds, { turnId, status: 'completed' });
+    const submit = (messageId: string) => deliverPassthrough(ds, '/effort', '/effort high', 'om_root', ds.larkAppId, {
+      messageId, replyRootId: 'om_root', senderOpenId: 'ou_owner', senderIsBot: false, substitute: false,
+    });
+
+    expect(submit('om_raw')).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(false);
+    expect(complete('om_business')).toBe(false);
+    expect(complete('om_raw')).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(true);
+    expect(ds.session.lastCliInputTurnId).toBe('om_business');
+    expect(ds.session.lastCliInput).toBe('first task');
+
+    mocks.rejectInput = true;
+    expect(submit('om_rejected')).toBe(false);
+    expect(complete('om_rejected')).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(true);
+
+    ds.currentTurnId = 'om_presentation_only';
+    expect(complete('om_raw')).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(false);
+    ds.currentTurnId = 'om_raw';
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    expect(complete('om_raw')).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(false);
+
+    // A real successor can be submitted before its presentation advances.
+    rememberLastCliInput(ds, 'next task', 'next task', 'om_next');
+    expect(complete('om_raw')).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(false);
+    expect(complete('om_next')).toBe(true);
+  });
 
   it.each(['thread', 'chat-root', 'chat-rootless'])('restores the full reply binding when IPC rejects %s', scope => {
     const ds = liveSession();

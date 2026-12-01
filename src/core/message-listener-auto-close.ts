@@ -7,6 +7,10 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 
 /** Prefer the submitted input identity; opening turns need not have a presentation marker. */
 function isCurrentMessageListenerTurn(ds: DaemonSession, turnId: string): boolean {
+  const raw = ds.messageListenerPassthrough;
+  if (raw && raw.previousInputTurnId === ds.lastCliInputTurnId) {
+    return raw.workerGeneration === ds.workerGeneration && raw.turnId === turnId && ds.currentTurnId === turnId;
+  }
   return (ds.lastCliInputTurnId ?? ds.currentTurnId) === turnId;
 }
 
