@@ -827,6 +827,21 @@ describe('closed session history loading', () => {
     expect(store.sessions.get('deep')?.status).toBe('working');
   });
 
+  it('refreshes a previously loaded archive row’s snapshot marker without replacing newer session data', async () => {
+    const { store } = await import('../src/dashboard/web/store.js');
+    const latest = { sessionId: 'archived', status: 'closed', title: 'Live update' };
+    store.replaceSessionsSnapshot([latest], { closedCursor: 'older' });
+    const archive = { ...latest, title: 'Older title' };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ sessions: [{ ...archive, snapshotStale: true }] }))
+      .mockResolvedValueOnce(jsonResponse({ sessions: [archive] })));
+    await store.searchClosedSessions('first query');
+    expect(store.sessions.get(latest.sessionId)).toMatchObject({ title: 'Live update', snapshotStale: true });
+    await store.searchClosedSessions('second query');
+    expect(store.sessions.get(latest.sessionId)?.title).toBe('Live update');
+    expect(store.sessions.get(latest.sessionId)?.snapshotStale).toBeUndefined();
+  });
+
   it('keeps the cursor on failure so retry fetches the same bounded page', async () => {
     const { store } = await import('../src/dashboard/web/store.js');
     store.replaceSnapshot([], [], undefined, { closedCursor: 'retry-cursor' });

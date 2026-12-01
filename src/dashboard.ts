@@ -5189,11 +5189,14 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      let refreshedAppIds: Set<string> | undefined;
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
         if (!refreshed) {
           return jsonRes(res, 503, { ok: false, error: 'daemon_session_snapshot_unavailable' });
         }
+        // A daemon can also disappear from the registry while its cached rows remain.
+        refreshedAppIds = new Set(refreshed.map(({ daemon }) => daemon.larkAppId));
         for (const { daemon, rows } of refreshed) {
           for (const row of rows) sessionPresentation.schedule(daemon.larkAppId, row);
         }
@@ -5231,7 +5234,9 @@ const server = createServer(async (req, res) => {
       } catch (error) { return jsonRes(res, 400, {ok:false,error:error instanceof Error ? error.message : 'invalid_session_page'}); }
       const larkRows = page.sessions.filter(row=>row.provider!=='wecom') as ReturnType<typeof aggregator.getSessions>;
       const enriched = enrichSessionsWithGroupNames(larkRows.map(row=>{
-        const name=row.larkAppId?nameOf(row.larkAppId):undefined;return name&&name!==row.botName?{...row,botName:name}:row;
+        const name = row.larkAppId ? nameOf(row.larkAppId) : undefined;
+        const named = name && name !== row.botName ? { ...row, botName: name } : row;
+        return row.larkAppId && refreshedAppIds && !refreshedAppIds.has(row.larkAppId) ? { ...named, snapshotStale: true } : named;
       }),groupPresentation);
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);
