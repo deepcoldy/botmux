@@ -3,6 +3,8 @@ import { botOneShotProbeEnv } from '../core/session-env-resolve.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
 import { runtimeExecutableForBotSelection } from '../services/model-catalog.js';
+import { parseLauncherCommand } from '../core/cli-launcher-command.js';
+import { isRemoteBackendType } from '../core/persistent-backend.js';
 import {
   lookupCliSelection,
   lookupCliSelectionForBotShape,
@@ -21,6 +23,9 @@ export interface ModelCatalogProbeContext {
   configDir: string | undefined;
   /** False when this Bot's persisted launch shape can't be probed safely. */
   canProbe: boolean;
+  wrapperCli?: string;
+  model?: string;
+  requireRuntimeCatalog?: boolean;
 }
 
 /**
@@ -50,9 +55,9 @@ function redirectsClaudeDataAwayFromProbe(bot: BotConfig, baseEnv: NodeJS.Proces
 }
 
 /**
- * Derive Bot-specific probe inputs only when the persisted launch shape
- * exactly matches the requested selection. Unknown wrappers and launch modes
- * must probe with the default CLI environment, never Bot credentials.
+ * Derive Bot-specific inputs for the exact selected launch shape. Custom
+ * Codex-compatible launchers use their saved command and environment; other
+ * custom shapes and mismatched selections remain unconfirmed.
  */
 export function modelCatalogProbeContext(
   key: string,
@@ -67,6 +72,21 @@ export function modelCatalogProbeContext(
   const runtimeApplies = botConfig !== undefined
     && requestedSelection !== undefined
     && persistedSelection?.key === requestedSelection.key;
+  const customLauncher = botConfig?.wrapperCli && !persistedSelection && botConfig.cliId === cliId
+    && requestedSelection && !requestedSelection.wrapperCli && !requestedSelection.cliLaunchMode;
+  if (customLauncher) {
+    const probe = botOneShotProbeEnv(baseEnv, botConfig!);
+    const canProbe = cliId === 'codex' && !botConfig!.codexProfile
+      && !botConfig!.readIsolation && botConfig!.codexAuthSync !== 'isolated'
+      && !isRemoteBackendType(botConfig!.backendType ?? 'tmux');
+    return {
+      cliId, wrapperCli: botConfig!.wrapperCli, model: botConfig!.model,
+      runtimeExecutable: parseLauncherCommand(botConfig!.wrapperCli!)[0],
+      runtimeContext: JSON.stringify([botConfig!.larkAppId, botConfig!.wrapperCli, botConfig!.model]),
+      probeEnv: probe.env, probeSettingsEnv: probe.settingsEnv, fingerprint: probe.fingerprint,
+      configDir: undefined, canProbe, requireRuntimeCatalog: true,
+    };
+  }
   const runtimeExecutable = runtimeApplies
     ? runtimeExecutableForBotSelection(key, botConfig)
     : undefined;
