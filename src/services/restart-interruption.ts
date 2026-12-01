@@ -20,10 +20,12 @@ import {
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
   backgroundTaskSettledIds,
+  claudeToolResponseId,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
+  isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
   isMainThreadApiRequestEvent,
@@ -176,9 +178,10 @@ interface TrackedTask extends InterruptedBackgroundTask {
  * fire, or any main-thread assistant record; closed by Claude Code's terminal
  * record ({@link isClaudeTurnTerminalEvent}) or an Esc interrupt (a user
  * record carrying `interruptedMessageId` — the user stopped it, nothing was
- * cut off). A delivered `<task-notification>` does not open it by itself: the
- * model's reply does. That keeps a resume-time orphan notice that the model
- * never answered from reading as an interrupted turn at the next restart.
+ * cut off). Split records of a response that contains a client tool call
+ * keep the turn open. A turn triggered by a delivered `<task-notification>`
+ * opens when the model replies. An unanswered resume-time orphan notice
+ * therefore leaves the turn closed at the next restart.
  *
  * Background tasks: launches read from `toolUseResult` (Agent / Bash /
  * Monitor, see {@link backgroundTaskLaunches}) plus the legacy Agent
@@ -198,6 +201,7 @@ export function claudeInterruptedWork(
   opts: { processEndedAtMs?: number } = {},
 ): InterruptedWork {
   let turnOpen = false;
+  let toolResponseId: string | undefined;
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
   const live = new Map<string, TrackedTask>();
@@ -252,15 +256,18 @@ export function claudeInterruptedWork(
 
     const isUser = hasTranscriptRole(ev, 'user');
     const isAssistant = hasTranscriptRole(ev, 'assistant');
-    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev) || isClaudeTurnDurationEvent(ev)) {
+      toolResponseId = undefined;
       turnOpen = false;
     } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      || isMainThreadApiRequestEvent(ev)) {
+      toolResponseId = undefined;
       turnOpen = true;
-    } else if (isClaudeTurnTerminalEvent(ev)) {
-      turnOpen = false;
+    } else if (isClaudeStopHookContinuationEvent(ev)) {
+      turnOpen = true;
     } else if (isAssistant) {
-      turnOpen = true;
+      toolResponseId = claudeToolResponseId(ev, toolResponseId);
+      turnOpen = toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
     }
 
     if (isAssistant && Array.isArray(ev.message?.content)) {

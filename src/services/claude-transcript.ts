@@ -66,6 +66,8 @@ export interface TranscriptEvent {
   sessionId?: string;
   timestamp?: string;
   message?: {
+    /** Claude Code gives all persisted blocks of one response the same ID. */
+    id?: string;
     role?: string;
     content?: unknown;
     /** Claude's API stop reason. `tool_use` is an intra-turn pause; terminal
@@ -767,8 +769,9 @@ export function classifyClaudeTerminalEvent(
  * - current Claude versions additionally append `system/turn_duration`.
  *
  * Both may be present for the same turn, so consumers must deduplicate by the
- * durable turn identity. `tool_use` and `pause_turn` are explicitly excluded:
- * Claude is waiting on a tool/continuation and has not returned to a new turn.
+ * durable turn identity. `tool_use` and `pause_turn` are explicitly excluded.
+ * A client `tool_use` block also keeps the turn open when a provider stamps
+ * the response with a terminal-looking stop reason.
  *
  * The two are not equally final. Claude Code writes one record per content
  * block and stamps every record with the MESSAGE's stop reason, so the thinking
@@ -781,8 +784,7 @@ export function isClaudeTurnTerminalEvent(ev: TranscriptEvent): boolean {
   if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as any).isSidechain === true) return false;
   if (isClaudeTurnDurationEvent(ev)) return true;
   if (!hasTranscriptRole(ev, 'assistant')) return false;
-  if (ev.isApiErrorMessage !== true && ev.message?.model === SYNTHETIC_MODEL_PLACEHOLDER
-    && hasToolUseBlock(ev)) return false;
+  if (ev.isApiErrorMessage !== true && !isTranscriptRateLimitEvent(ev) && hasToolUseBlock(ev)) return false;
   const reason = ev.message?.stop_reason;
   return typeof reason === 'string'
     && reason.length > 0
@@ -1217,9 +1219,9 @@ interface TrackedBackgroundTask extends BackgroundTaskInfo {
  *    the card's 「主回合已结束 · 后台子任务运行中（N）」. The turn is open from a
  *    turn start ({@link isClaudeMainTurnStart}) or any non-final main-thread
  *    assistant message, and ends at its terminal record
- *    ({@link isClaudeTurnTerminalEvent}). Read from the transcript, not the
- *    screen: current Claude Code keeps reporting itself busy over OSC 7501
- *    while background work runs, so no idle edge marks the turn's end.
+ *    ({@link isClaudeTurnTerminalEvent}), accounting for split tool responses.
+ *    Claude Code keeps reporting itself busy over OSC 7501 while background
+ *    work runs, so no idle edge marks the turn's end.
  *  - `pendingTurnAgents()` — background agents dispatched since the latest
  *    genuine prompt: the original gate that keeps the card `working` while the
  *    dispatching turn awaits them.
@@ -1244,22 +1246,29 @@ export class BackgroundTaskTracker {
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
+  private toolResponseId: string | undefined;
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
+      this.toolResponseId = undefined;
       return;
     }
-    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+    const isPrompt = isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev);
+    if (isPrompt || isScheduledTurnStartEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      this.toolResponseId = undefined;
       this.mainTurnOpen = true;
-    } else if (isClaudeTurnTerminalEvent(ev)) {
+    } else if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev) || isClaudeStopHookContinuationEvent(ev)) {
+      this.mainTurnOpen = true;
+    } else if (isClaudeTurnDurationEvent(ev)) {
+      this.toolResponseId = undefined;
       this.mainTurnOpen = false;
     } else if (hasTranscriptRole(ev, 'assistant')) {
-      this.mainTurnOpen = true;
+      this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
+      this.mainTurnOpen = this.toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
     }
-    if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev)) {
+    if (isPrompt) {
       this.promptSeq++;
       return;
     }
@@ -1379,6 +1388,7 @@ export class BackgroundTaskTracker {
    *  transcript: input the worker is submitting, or another CLI's turn records. */
   noteMainTurn(open: boolean): void {
     this.mainTurnOpen = open;
+    if (!open) this.toolResponseId = undefined;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1407,6 +1417,7 @@ export class BackgroundTaskTracker {
     this.promptSeq = 0;
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
+    this.toolResponseId = undefined;
   }
 }
 
@@ -1772,6 +1783,15 @@ export function joinAssistantText(events: TranscriptEvent[]): string {
 function hasToolUseBlock(ev: TranscriptEvent): boolean {
   const content = ev.message?.content;
   return Array.isArray(content) && content.some(b => b && (b as any).type === 'tool_use');
+}
+
+/** For successive blocks of a main-thread assistant response, remember its
+ *  ID once a client tool call has appeared. A different response displaces it. */
+export function claudeToolResponseId(ev: TranscriptEvent, previousId: string | undefined): string | undefined {
+  const id = ev.message?.id;
+  if (typeof id !== 'string' || id.length === 0 || !hasTranscriptRole(ev, 'assistant')
+    || ev.isApiErrorMessage === true || ev.isSidechain === true || isTranscriptRateLimitEvent(ev)) return undefined;
+  return id === previousId || hasToolUseBlock(ev) ? id : undefined;
 }
 
 /**

@@ -4326,6 +4326,64 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     expect(q.openLiveNonLocalTurn()).toBeUndefined();
   });
 
+  it.each([true, false])('keeps later blocks of a tool response open (observed result: %s)', observedResult => {
+    const q = new BridgeTurnQueue();
+    const prompt = 'check the working directory';
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_response', makeFingerprint(prompt), Date.now(), prompt);
+    q.ingest([mkUser('u1', prompt)], path);
+    const head = q.peek()[0];
+    const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'max_tokens' };
+
+    q.ingest([{
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+    }], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_note', parentUuid: 'a_tool',
+      message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+    }], path);
+    expect(q.openLiveNonLocalTurn()).toBe(head);
+    expect(q.getOpenTurnEvidence(head).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    if (observedResult) {
+      q.ingest([mkToolResult('tr1', 'a_note', 'tu1')], path);
+      expect(q.getOpenTurnEvidence(head)).toMatchObject({ unmatchedToolUseCount: 0, awaitingPostToolAssistant: true });
+    }
+    q.ingest([{
+      type: 'assistant', uuid: 'a_final', parentUuid: observedResult ? 'tr1' : 'a_note',
+      message: { ...response, id: 'm2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }], path);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    expect(ready).toEqual([head]);
+  });
+
+  it('accepts a terminal with a reused message ID after a new main-thread request', () => {
+    const q = new BridgeTurnQueue();
+    q.mark('om_new_request', makeFingerprint('check'), Date.now(), 'check');
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'end_turn' };
+    q.ingest([
+      mkUser('u1', 'check'),
+      { type: 'assistant', uuid: 'a_tool', message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] } },
+      mkToolResult('tr1', 'a_tool', 'tu1'),
+    ]);
+    const head = q.peek()[0];
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix',
+      message: { ...message, content: [{ type: 'thinking', thinking: 'Checking.' }] },
+    }]);
+    expect(q.getOpenTurnEvidence(head).awaitingPostToolAssistant).toBe(true);
+
+    q.ingest([
+      { type: 'api-request', id: 'req2', querySource: 'repl_main_thread' },
+      { type: 'assistant', uuid: 'a_final', message: { ...message, content: [{ type: 'text', text: 'Done.' }] } },
+    ]);
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })).toEqual([head]);
+    expect(head.terminalOutcome).toEqual({ status: 'completed' });
+  });
+
   it('closes collecting turn as cancelled/user_interrupted on Esc/Ctrl-C markers without synthesising local-*', () => {
     for (const interruptEv of [
       mkUser('int1', [{ type: 'text', text: '[Request interrupted by user]' }], { parentUuid: 'a1' }),
@@ -4399,6 +4457,30 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(extra[0].turnId).toBe('local-headless-a_extra');
       expect(extra[0].isLocal).toBe(true);
     }
+  });
+
+  it.each([true, false])('retains tool response identity through an unobserved close (tool already read: %s)', toolAlreadyRead => {
+    const q = new BridgeTurnQueue();
+    const path = '/t/s.jsonl';
+    q.mark('om_tool_recover', makeFingerprint('check'), Date.now(), 'check');
+    q.ingest([mkUser('u1', 'check')], path);
+    const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+    const tool: TranscriptEvent = {
+      type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+      message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+    };
+    if (toolAlreadyRead) q.ingest([tool], path);
+    expect(q.drainEmittable({ terminalBoundary: true })[0]?.turnId).toBe('om_tool_recover');
+    if (!toolAlreadyRead) q.ingest([tool], path);
+    q.ingest([{
+      type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+      message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+    }], path);
+
+    const reopened = q.openLiveNonLocalTurn();
+    expect(reopened?.turnId).toBe('om_tool_recover');
+    expect(q.getOpenTurnEvidence(reopened!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
   });
 
   it('Scenario 3 re-attachment restores execution evidence and survives another idle before the final', () => {

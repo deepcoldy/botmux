@@ -37,6 +37,7 @@ import {
   backgroundTaskDispatchAcks,
   backgroundTaskDispatchToolUseIds,
   backgroundTaskLaunches,
+  claudeToolResponseId,
   eventTimeMs,
   extractTaskNotificationParts,
   hasTranscriptRole,
@@ -196,7 +197,9 @@ export class BackgroundTurnAuthorityHold {
 
   private liveSinceMs = 0;
   private durationMarkerSeen = false;
-  private foregroundProvisionalEndObserved = false;
+  /** Null means a provisional end was observed without a usable response ID. */
+  private foregroundProvisionalEndResponseId: string | null | undefined;
+  private toolResponseId: string | undefined;
   private holdStartedAtMs: number | undefined;
   private wakePendingSinceMs: number | undefined;
   private wakeAwaitingDurationMarkerAtMs: number | undefined;
@@ -286,6 +289,12 @@ export class BackgroundTurnAuthorityHold {
 
   resetDurationMarkerObserved(): void {
     this.durationMarkerSeen = false;
+    this.toolResponseId = undefined;
+    // Transcript rotation preserves an outstanding boundary, while message
+    // IDs in the new transcript cannot corroborate it.
+    if (this.foregroundProvisionalEndResponseId !== undefined) {
+      this.foregroundProvisionalEndResponseId = null;
+    }
   }
 
   isDurationMarkerObserved(): boolean {
@@ -293,7 +302,7 @@ export class BackgroundTurnAuthorityHold {
   }
 
   isForegroundProvisionalEndObserved(): boolean {
-    return this.foregroundProvisionalEndObserved;
+    return this.foregroundProvisionalEndResponseId !== undefined;
   }
 
   /** Mark pre-existing live tasks on worker re-attach or transcript rotation so
@@ -444,7 +453,7 @@ export class BackgroundTurnAuthorityHold {
     }
 
     if (this.currentPhase === 'FOREGROUND') {
-      if (input.opensTurn && !input.verifiedSystemWake && !this.durationMarkerSeen && this.foregroundProvisionalEndObserved) {
+      if (input.opensTurn && !input.verifiedSystemWake && !this.durationMarkerSeen && this.isForegroundProvisionalEndObserved()) {
         this.clearTurnState();
         return { action: 'none' };
       }
@@ -488,19 +497,41 @@ export class BackgroundTurnAuthorityHold {
 
     // Already WAKE_ACTIVE: same-turn absorbed notice or back-to-back delivered notice.
     this.wakeAwaitingDurationMarkerAtMs = undefined;
+    if (input.opensTurn) this.toolResponseId = undefined;
     return { action: 'none' };
   }
 
-  onForegroundProvisionalEnd(): void {
+  onForegroundProvisionalEnd(responseId?: string): void {
     if (this.currentPhase === 'FOREGROUND') {
-      this.foregroundProvisionalEndObserved = true;
+      this.foregroundProvisionalEndResponseId = typeof responseId === 'string' && responseId.length > 0
+        ? responseId : null;
     }
   }
 
-  /** Clear provisional foreground-end when a Stop hook forces same-turn continuation. */
+  /** Clear provisional foreground end when the model continues the same turn. */
   onForegroundActivity(): void {
     if (this.currentPhase === 'FOREGROUND') {
-      this.foregroundProvisionalEndObserved = false;
+      this.foregroundProvisionalEndResponseId = undefined;
+    }
+  }
+
+  onAssistantContinuation(): void {
+    this.toolResponseId = undefined;
+    if (this.currentPhase === 'FOREGROUND') this.onForegroundActivity();
+    else if (this.currentPhase === 'WAKE_ACTIVE') this.onWakeTurnActivity();
+  }
+
+  /** Fold an ordinary main-thread assistant record after error handling. */
+  observeAssistantRecord(ev: TranscriptEvent, nowMs: number): void {
+    if (this.currentPhase !== 'FOREGROUND' && this.currentPhase !== 'WAKE_ACTIVE') return;
+    this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
+    if (this.toolResponseId === undefined && isClaudeTurnTerminalEvent(ev)) {
+      if (this.currentPhase === 'FOREGROUND') this.onForegroundProvisionalEnd(ev.message?.id);
+      else this.onWakeTurnProvisionalEnd(nowMs);
+    } else if (this.currentPhase === 'WAKE_ACTIVE') {
+      this.onWakeTurnActivity();
+    } else if (this.toolResponseId !== undefined && this.toolResponseId === this.foregroundProvisionalEndResponseId) {
+      this.onForegroundActivity();
     }
   }
 
@@ -508,6 +539,7 @@ export class BackgroundTurnAuthorityHold {
     if (this.currentPhase !== 'FOREGROUND' || !this.currentOwner) {
       return { action: 'none' };
     }
+    this.toolResponseId = undefined;
     if (this.ownedLiveTasks.size > 0) {
       this.currentPhase = 'HELD_WAITING_BG';
       this.holdStartedAtMs = nowMs;
@@ -576,6 +608,7 @@ export class BackgroundTurnAuthorityHold {
       return { action: 'none' };
     }
     this.wakeAwaitingDurationMarkerAtMs = undefined;
+    this.toolResponseId = undefined;
 
     // An explicit human interrupt during a wake micro-turn always revokes the
     // held authority immediately, even if other background tasks remain live.
@@ -719,7 +752,8 @@ export class BackgroundTurnAuthorityHold {
     this.ownedLiveTasks.clear();
     this.allOwnedTaskIds.clear();
     this.pendingWakeTaskIds.clear();
-    this.foregroundProvisionalEndObserved = false;
+    this.foregroundProvisionalEndResponseId = undefined;
+    this.toolResponseId = undefined;
     this.holdStartedAtMs = undefined;
     this.wakePendingSinceMs = undefined;
     this.wakeAwaitingDurationMarkerAtMs = undefined;
@@ -1001,8 +1035,7 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     return transition;
   }
   if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
-    if (hold.phase() === 'FOREGROUND') hold.onForegroundActivity();
-    else if (hold.phase() === 'WAKE_ACTIVE') hold.onWakeTurnActivity();
+    if (hold.phase() === 'FOREGROUND' || hold.phase() === 'WAKE_ACTIVE') hold.onAssistantContinuation();
     return transition;
   }
   if (isUserRole && hold.phase() === 'WAKE_ACTIVE') {
@@ -1029,14 +1062,7 @@ export function applyClaudeTranscriptEventToAuthorityHold(
       }
       return transition;
     }
-    if (isClaudeTurnTerminalEvent(ev)) {
-      if (hold.phase() === 'FOREGROUND') hold.onForegroundProvisionalEnd();
-      else if (hold.phase() === 'WAKE_ACTIVE') {
-        transition = pickHigherPriorityTransition(transition, hold.onWakeTurnProvisionalEnd(nowMs));
-      }
-    } else if (hold.phase() === 'WAKE_ACTIVE') {
-      hold.onWakeTurnActivity();
-    }
+    if (hold.phase() === 'FOREGROUND' || hold.phase() === 'WAKE_ACTIVE') hold.observeAssistantRecord(ev, nowMs);
   }
 
   return transition;

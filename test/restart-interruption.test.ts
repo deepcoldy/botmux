@@ -315,6 +315,30 @@ describe('claudeInterruptedWork — the main turn', () => {
     expect(claudeInterruptedWork([...cut, ...endTurn('a-end', '11:05:00')], BEFORE).turnOpen).toBe(false);
   });
 
+  it('reports an interrupted foreground tool when its split response repeats a terminal stop reason', () => {
+    const tool = toolUse('a1', '11:00:10', 'call-1', 'Bash', { command: 'pwd' });
+    const response = { ...tool.message, id: 'msg_tool', role: 'assistant', stop_reason: 'prohibited_content' };
+    const cut: TranscriptEvent[] = [
+      prompt('p1', '11:00:00', 'Check the working directory'),
+      { ...tool, message: response },
+      { type: 'progress', uuid: 'p2', parentUuid: 'a1', timestamp: at('11:00:11') },
+      {
+        type: 'assistant', uuid: 'a2', timestamp: at('11:00:12'),
+        message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+      },
+    ];
+    expect(claudeInterruptedWork(cut, BEFORE)).toEqual({ turnOpen: true, tasks: [] });
+    expect(claudeInterruptedWork([...cut, { type: 'system', subtype: 'turn_duration', timestamp: at('11:01:00') }], BEFORE).turnOpen).toBe(false);
+    expect(claudeInterruptedWork([
+      ...cut,
+      { type: 'api-request', id: 'req-next', querySource: 'repl_main_thread', timestamp: at('11:01:00') },
+      {
+        type: 'assistant', uuid: 'a3', timestamp: at('11:01:01'),
+        message: { ...response, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      },
+    ], BEFORE).turnOpen).toBe(false);
+  });
+
   it('a prompt the model never answered is open', () => {
     expect(claudeInterruptedWork([prompt('p1', '11:00:00')], BEFORE).turnOpen).toBe(true);
   });

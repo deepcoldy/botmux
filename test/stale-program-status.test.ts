@@ -43,6 +43,12 @@ const finalAnswer = (uuid: string): TranscriptEvent => ({
   type: 'assistant', uuid, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
 } as any);
 const turnDuration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid } as any);
+const proxyToolResponse = (row: TranscriptEvent, responseId = 'msg_proxy'): TranscriptEvent => ({
+  ...row, message: { ...row.message, id: responseId, stop_reason: 'prohibited_content' },
+});
+const toolResult = (uuid: string): TranscriptEvent => ({
+  type: 'user', uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }] },
+});
 
 describe('IdleDetector.releaseStaleProgramStatus', () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -223,6 +229,25 @@ describe('ClaudeTranscriptTurnEnd', () => {
     end.reset();
     expect(end.endedForMs(5_000)).toBeUndefined();
   });
+
+  it('keeps same-response text open across separate ingests, then closes on the next response', () => {
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([userLine('u1'), proxyToolResponse(toolUse('tool'))], 1_000);
+    end.observe([toolResult('result'), { ...finalAnswer('other'), isSidechain: true }], 2_000);
+    end.observe([proxyToolResponse(finalAnswer('suffix'))], 3_000);
+    expect(end.endedForMs(5_000)).toBeUndefined();
+
+    end.observe([proxyToolResponse(finalAnswer('final'), 'msg_final')], 5_000);
+    expect(end.endedForMs(7_000)).toBe(2_000);
+  });
+
+  it('discards a tool response on reset before tracking a later terminal with the same ID', () => {
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([proxyToolResponse(toolUse('tool'))], 1_000);
+    end.reset();
+    end.observe([proxyToolResponse(finalAnswer('final'))], 3_000);
+    expect(end.endedForMs(5_000)).toBe(2_000);
+  });
 });
 
 describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?)', () => {
@@ -240,6 +265,48 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
     expect(claudeTranscriptLatestTurnState(path)).toBe('open');
     appendFileSync(path, [finalAnswer('a2'), turnDuration('d1')].map(r => `${JSON.stringify(r)}\n`).join(''));
     expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+  });
+
+  it('recognizes a tool call behind same-response text, ignoring sidechain records and tool results', () => {
+    const call = proxyToolResponse(toolUse('tool'));
+    const suffix = proxyToolResponse(finalAnswer('suffix'));
+    const path = write('proxy.jsonl', [
+      userLine('u1'), call, toolResult('result'), { ...finalAnswer('side'), isSidechain: true }, suffix,
+    ]);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('open');
+
+    appendFileSync(path, `${JSON.stringify(turnDuration('duration'))}\n`);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+  });
+
+  it('closes a tool response on a structured rate limit even without the API-error flag', () => {
+    const rows = [
+      proxyToolResponse(toolUse('tool')),
+      { ...proxyToolResponse(finalAnswer('limit')), apiErrorStatus: 429 },
+    ];
+    expect(claudeTranscriptLatestTurnState(write('rate-limit.jsonl', rows))).toBe('closed');
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe(rows, 1_000);
+    expect(end.endedForMs(3_000)).toBe(2_000);
+  });
+
+  it.each([
+    ['another assistant response', proxyToolResponse(finalAnswer('other'), 'msg_other')],
+    ['a new main-thread API request', { type: 'api-request', id: 'req2', querySource: 'repl_main_thread' }],
+    ['another user prompt', userLine('u2')],
+    ['a duration marker', turnDuration('duration')],
+    ['an API error in the response', {
+      ...proxyToolResponse(finalAnswer('err')), isApiErrorMessage: true, apiErrorStatus: 500,
+    }],
+  ] satisfies [string, TranscriptEvent][])('does not carry a tool response across %s', (_label, boundary) => {
+    const call = proxyToolResponse(toolUse('tool'));
+    const final = proxyToolResponse(finalAnswer('final'));
+    const path = write('boundary.jsonl', [userLine('u1'), call, boundary, final]);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([call, boundary, final], 1_000);
+    expect(end.endedForMs(3_000)).toBe(2_000);
   });
 
   it('looks past metadata and sidechain records to the latest main-thread one', () => {

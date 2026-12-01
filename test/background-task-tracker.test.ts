@@ -123,6 +123,32 @@ describe('BackgroundTaskTracker peer progress', () => {
     expect(tracker.backgroundWait()).toBe(0);
   });
 
+  it('keeps background waiting hidden while a split foreground tool response is open', () => {
+    const tracker = new BackgroundTaskTracker();
+    tracker.observe(assistantAgent('dispatch', 'tu-1'));
+    tracker.observe(launchAck('ack', 'tu-1', 'agent-1'));
+
+    const response = { id: 'msg_tool', role: 'assistant', stop_reason: 'prohibited_content' };
+    tracker.observe({
+      type: 'assistant', uuid: 'foreground-tool',
+      message: { ...response, content: [{ type: 'tool_use', id: 'fg-1', name: 'Bash', input: { command: 'pwd' } }] },
+    });
+    tracker.observe(peerReport('peer-1'));
+    tracker.observe({
+      type: 'assistant', uuid: 'tool-narration',
+      message: { ...response, content: [{ type: 'text', text: 'Checking the current directory.' }] },
+    });
+    expect(tracker.pending()).toBe(1);
+    expect(tracker.backgroundWait()).toBe(0);
+
+    tracker.observe({ type: 'api-request', id: 'req-next', querySource: 'repl_main_thread' });
+    tracker.observe({
+      type: 'assistant', uuid: 'final',
+      message: { ...response, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    });
+    expect(tracker.backgroundWait()).toBe(1);
+  });
+
   it('opens the main turn for a peer wake without advancing the human prompt boundary', () => {
     const tracker = new BackgroundTaskTracker();
     tracker.observe({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'Inspect this request' } });

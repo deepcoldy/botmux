@@ -11,9 +11,12 @@
  * marker. The screen is only the last check.
  */
 import {
+  claudeToolResponseId,
+  hasTranscriptRole,
   isClaudeApiRequestBlob,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
+  isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
   isMainThreadApiRequestEvent,
@@ -21,6 +24,7 @@ import {
   isScheduledTurnStartEvent,
   isSyntheticNoModelReplyEvent,
   isSyntheticUserPrefixEvent,
+  isTranscriptRateLimitEvent,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
 import { baselineJsonlCursor, scanJsonlBackward } from '../services/jsonl-cursor.js';
@@ -31,16 +35,19 @@ export const STALE_PROGRAM_STATUS_QUIET_MS = 60_000;
 /** Re-check cadence while a closed turn's OSC hold persists. */
 export const STALE_PROGRAM_STATUS_CHECK_MS = 15_000;
 
-/** Records that definitively close a Claude main-thread turn (normal terminal,
- *  user interrupt, API error, or `<synthetic>` no-model-reply placeholder). */
-function isMainThreadTurnClose(ev: TranscriptEvent): boolean {
-  if (!ev || typeof ev !== 'object' || (ev as { isSidechain?: unknown }).isSidechain === true) return false;
-  if (ev.type === 'api-request-blob') return false;
-  return isClaudeTurnTerminalEvent(ev)
+/** These boundaries close even when nearby blocks belong to a tool response. */
+function isDefinitiveMainThreadTurnClose(ev: TranscriptEvent): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true || isClaudeApiRequestBlob(ev)) return false;
+  return isClaudeTurnDurationEvent(ev)
     || isClaudeUserInterruptEvent(ev)
     || isClaudeStopHookStoppedContinuationEvent(ev)
     || ev.isApiErrorMessage === true
+    || isTranscriptRateLimitEvent(ev)
     || isSyntheticNoModelReplyEvent(ev);
+}
+
+function isMainThreadToolResult(ev: TranscriptEvent): boolean {
+  return hasTranscriptRole(ev, 'user') && isPureToolResultUserEvent(ev.message?.content);
 }
 
 /** Main-thread conversation records — anything else (metadata, snapshots,
@@ -80,6 +87,7 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
   try { completeEnd = baselineJsonlCursor(path).newOffset; } catch { return undefined; }
   if (completeEnd <= 0) return undefined;
   let state: 'open' | 'closed' | undefined;
+  let terminalResponseId: string | undefined;
   try {
     scanJsonlBackward(path, {
       endOffset: completeEnd,
@@ -88,8 +96,24 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
       onLine: (line) => {
         let ev: TranscriptEvent;
         try { ev = JSON.parse(line.toString('utf8')) as TranscriptEvent; } catch { return false; }
-        if (isMainThreadTurnClose(ev)) { state = 'closed'; return true; }
-        if (isMainThreadActivity(ev)) { state = 'open'; return true; }
+        if (isDefinitiveMainThreadTurnClose(ev)) { state = 'closed'; return true; }
+        if (!isMainThreadActivity(ev)) return false;
+        if (terminalResponseId !== undefined) {
+          // Earlier tool results do not start a new response. Stop at the
+          // next request, a real prompt, or an assistant with another ID.
+          if (isMainThreadToolResult(ev)) return false;
+          if (claudeToolResponseId(ev, terminalResponseId) !== terminalResponseId) return true;
+          if (claudeToolResponseId(ev, undefined) !== terminalResponseId) return false;
+          state = 'open';
+          return true;
+        }
+        if (!isClaudeTurnTerminalEvent(ev)) { state = 'open'; return true; }
+        state = 'closed';
+        // A terminal-looking suffix can still be part of a tool response.
+        // Search only for sibling blocks inside the same byte budget.
+        const id = ev.message?.id;
+        if (typeof id !== 'string' || id.length === 0) return true;
+        terminalResponseId = id;
         return false;
       },
     });
@@ -102,14 +126,21 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
 /** Whether the latest main-thread record of a Claude transcript closed its turn. */
 export class ClaudeTranscriptTurnEnd {
   private endedAtMs: number | undefined;
+  private toolResponseId: string | undefined;
 
   /** Fold newly drained records, in transcript order. */
   observe(events: readonly TranscriptEvent[], now: number = Date.now()): void {
     for (const ev of events) {
-      if (isMainThreadTurnClose(ev)) {
+      if (isDefinitiveMainThreadTurnClose(ev)) {
+        this.toolResponseId = undefined;
         this.endedAtMs ??= now;
       } else if (isMainThreadActivity(ev)) {
-        this.endedAtMs = undefined;
+        if (!isMainThreadToolResult(ev)) this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
+        if (this.toolResponseId === undefined && isClaudeTurnTerminalEvent(ev)) {
+          this.endedAtMs ??= now;
+        } else {
+          this.endedAtMs = undefined;
+        }
       }
     }
   }
@@ -121,6 +152,7 @@ export class ClaudeTranscriptTurnEnd {
 
   reset(): void {
     this.endedAtMs = undefined;
+    this.toolResponseId = undefined;
   }
 }
 

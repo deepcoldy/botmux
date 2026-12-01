@@ -42,6 +42,7 @@ import {
   extractTurnStartText,
   isClaudeTurnTerminalEvent,
   isClaudeTurnDurationEvent,
+  claudeToolResponseId,
   isClaudeUserInterruptEvent,
   isSyntheticUserPrefixEvent,
   assistantToolUseIds,
@@ -660,6 +661,8 @@ interface ClaudeTurnLiveState {
   progressChainUuids: Set<string>;
   sawParentUuid: boolean;
   pendingToolUseIds: Set<string>;
+  /** ID of the current assistant response if it contains a client tool call. */
+  toolResponseId?: string;
   apiRequestInFlight: boolean;
   awaitingPostToolAssistant: boolean;
   /** True while a Stop-family hook reopened a provisional `end_turn` for
@@ -696,6 +699,7 @@ interface RecentUnobservedTurn {
   progressChainUuids: Set<string>;
   sawParentUuid: boolean;
   pendingToolUseIds: Set<string>;
+  toolResponseId?: string;
   apiRequestInFlight: boolean;
   awaitingPostToolAssistant: boolean;
   hadTrailingVisibleText: boolean;
@@ -1410,12 +1414,15 @@ export class BridgeTurnQueue {
           }
           if (!this.collecting.terminalObserved) {
             const live = this.liveStateFor(this.collecting);
+            live.toolResponseId = undefined;
             live.apiRequestInFlight = true;
             live.awaitingPostToolAssistant = false;
             live.stopHookContinuationPending = false;
             live.manualCompactPending = false;
             live.activitySeq++;
           }
+        } else if (this.recentUnobservedTurn) {
+          this.recentUnobservedTurn.toolResponseId = undefined;
         }
         continue;
       }
@@ -1783,6 +1790,7 @@ export class BridgeTurnQueue {
           this.lastProviderReplyAtMs = replyAtMs;
         }
         const hasVisibleText = assistantHasVisibleText(ev.message?.content);
+        const toolIds = assistantToolUseIds(ev);
         // Scenario 3: an IM turn was popped at a bounded unobserved boundary
         // before its real assistant records arrived. If the arriving record
         // proves conversation-tree lineage back to that exact turn (with zero
@@ -1793,6 +1801,8 @@ export class BridgeTurnQueue {
           if (!matchesRecentUnobservedLineage(ev, sourceJsonlPath, anchor, Date.now())) {
             this.recentUnobservedTurn = null;
           } else if (!hasVisibleText) {
+            anchor.toolResponseId = claudeToolResponseId(ev, anchor.toolResponseId);
+            for (const toolId of toolIds) anchor.pendingToolUseIds.add(toolId);
             this.extendRecentUnobservedChain(uuid, ev);
           } else if (!anchor.hadTrailingVisibleText || anchor.turnId.startsWith('om_')) {
             const recovered: BridgePendingTurn = anchor.hadTrailingVisibleText
@@ -1822,6 +1832,7 @@ export class BridgeTurnQueue {
             live.startUuid = anchor.startUuid;
             live.sawParentUuid = anchor.sawParentUuid;
             live.pendingToolUseIds = new Set(anchor.pendingToolUseIds);
+            live.toolResponseId = anchor.toolResponseId;
             live.apiRequestInFlight = anchor.apiRequestInFlight;
             live.awaitingPostToolAssistant = anchor.awaitingPostToolAssistant;
             live.reattachedAtMs = Date.now();
@@ -1874,17 +1885,21 @@ export class BridgeTurnQueue {
           this.collecting = headless;
           this.onLocalTurnStarted?.(headless);
         }
+        let isKnownToolResponse = false;
         if (this.collecting) {
           this.collecting.hasAssistantActivity = true;
           this.collecting.attributedActivitySeq
             = (this.collecting.attributedActivitySeq ?? 0) + 1;
-          const toolIds = assistantToolUseIds(ev);
           if (this.canReopenProvisionalTerminal(this.collecting)
             && this.pendingBackgroundWake === undefined
             && (toolIds.length > 0 || ev.message?.stop_reason === 'pause_turn')) {
             this.reopenProvisionalTerminal(this.collecting);
           }
           const live = this.recordChainUuid(this.collecting, uuid, ev);
+          // Later blocks of this response repeat its stop reason. They carry
+          // no new terminal evidence after a client tool call.
+          live.toolResponseId = claudeToolResponseId(ev, live.toolResponseId);
+          isKnownToolResponse = live.toolResponseId !== undefined;
           // Preserve `apiRequestInFlight` across intermediate streaming blocks
           // (`stop_reason: null`) so a thinking-only or narration block before a
           // large `Write`/`Edit` `tool_use` does not collapse the watchdog tier
@@ -1894,7 +1909,7 @@ export class BridgeTurnQueue {
             && ((!hasVisibleText && toolIds.length === 0) || (this.durationMarkerSeen && toolIds.length === 0)))) {
             live.apiRequestInFlight = false;
           }
-          live.awaitingPostToolAssistant = false;
+          if (!isKnownToolResponse) live.awaitingPostToolAssistant = false;
           live.stopHookContinuationPending = false;
           live.manualCompactPending = false;
           live.activitySeq++;
@@ -1921,7 +1936,7 @@ export class BridgeTurnQueue {
         if (this.collecting && onAssistantAttributed) {
           try { onAssistantAttributed(ev, this.collecting); } catch { /* observer channel — never break attribution */ }
         }
-        if (isClaudeTurnTerminalEvent(ev) && this.collecting) {
+        if (!isKnownToolResponse && terminalOutcome?.status === 'completed' && this.collecting) {
           this.collecting.terminalObserved = true;
           this.collecting.stopHookReopened = false;
           // Provisional: this may be any block of the final message, not its
@@ -1930,9 +1945,7 @@ export class BridgeTurnQueue {
           this.collecting.awaitingDurationMarker = true;
           const live = this.liveStates.get(this.collecting);
           if (live) live.pendingToolUseIds.clear();
-          if (terminalOutcome?.status !== 'rate_limited') {
-            this.collecting.terminalOutcome ??= terminalOutcome;
-          }
+          this.collecting.terminalOutcome ??= terminalOutcome;
         }
       } else if (isClaudeTurnTerminalEvent(ev)) {
         // Claude normally writes this as `system/turn_duration` immediately
@@ -2843,6 +2856,7 @@ export class BridgeTurnQueue {
           progressChainUuids: new Set(live?.progressChainUuids ?? []),
           sawParentUuid: live?.sawParentUuid ?? false,
           pendingToolUseIds: new Set(live?.pendingToolUseIds ?? []),
+          toolResponseId: live?.toolResponseId,
           apiRequestInFlight: live?.apiRequestInFlight ?? false,
           awaitingPostToolAssistant: live?.awaitingPostToolAssistant ?? false,
           hadTrailingVisibleText: live?.hasTrailingVisibleText ?? false,
