@@ -2133,25 +2133,41 @@ export function traexResumeTargetLeftInDefaultHome(cliSessionId: string): string
   return findTraexRolloutBySessionId(cliSessionId, defaultHome) ? defaultHome : undefined;
 }
 
-/** Find the newest TRAE native session whose first prompt contains Botmux's
+/** Find the newest TRAE native session whose opening prompt contains Botmux's
  *  session id. This mirrors Codex's history.jsonl bridge, but TRAE keeps the
- *  mapping in the `threads` SQLite table. It is intentionally best-effort:
- *  callers fall back to treating `sessionId` as a native id when unavailable. */
-export function findTraexSessionIdByBotmuxSessionId(botmuxSessionId: string): string | undefined {
+ *  mapping in the `threads` SQLite table. TraeX 0.210+ rewrites
+ *  `first_user_message` on later follow-ups while keeping the original opening
+ *  prompt in `preview`, so inspect both columns (probing live schema columns
+ *  first for backward compatibility with older TraeX DBs). */
+export function findTraexSessionIdByBotmuxSessionId(
+  botmuxSessionId: string,
+  dbPath = traeStateDbPath(),
+): string | undefined {
   if (!botmuxSessionId) return undefined;
   return withTraeDb((db) => {
-    const rows = db.prepare(
-      'SELECT id, first_user_message AS firstMessage FROM threads ORDER BY created_at DESC LIMIT 200',
-    ).all() as { id?: string; firstMessage?: string }[];
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(threads)').all() as Array<{ name?: unknown }>)
+        .map(column => column.name),
+    );
+    if (!columns.has('id')) return undefined;
+    const hasFirst = columns.has('first_user_message');
+    const hasPreview = columns.has('preview');
+    if (!hasFirst && !hasPreview) return undefined;
+    const select = `SELECT id, ${hasFirst ? 'first_user_message AS firstMessage' : 'NULL AS firstMessage'}, ${hasPreview ? 'preview AS preview' : 'NULL AS preview'} FROM threads ORDER BY created_at DESC LIMIT 200`;
+    const rows = db.prepare(select).all() as { id?: string; firstMessage?: string | null; preview?: string | null }[];
+    // Preserve newest-first across columns: prefer immutable `preview` WITHIN
+    // each row (TraeX 0.208+/0.210+ keeps the original opening prompt there even
+    // after follow-ups overwrite `first_user_message`), then fall back to the
+    // same row's `first_user_message` for older schemas / empty preview. A
+    // column-wide first pass could return an older preview match ahead of a
+    // newer first-message match.
     for (const r of rows) {
-      if (typeof r.id === 'string'
-        && typeof r.firstMessage === 'string'
-        && r.firstMessage.includes(botmuxSessionId)) {
-        return r.id;
-      }
+      if (typeof r.id !== 'string') continue;
+      if (typeof r.preview === 'string' && r.preview.includes(botmuxSessionId)) return r.id;
+      if (typeof r.firstMessage === 'string' && r.firstMessage.includes(botmuxSessionId)) return r.id;
     }
     return undefined;
-  }) ?? undefined;
+  }, dbPath) ?? undefined;
 }
 
 /** One exact-id resolution path for launch arguments and resume receipts. */

@@ -120,6 +120,31 @@ export function parseDarwinExecutableVnode(buf: Uint8Array): DarwinExecutableVno
   return { path, dev: String(view.getUint32(96, true)), ino: String(ino) };
 }
 
+/** One same-user mapped executable, bracketed against PID reuse and exec.
+ * Unlike the cleanup inventory this does not depend on unrelated processes
+ * being readable. It never consults application argv/environment. */
+export function collectDarwinExecutableImage(
+  provider: DarwinLibprocProvider,
+  pid: number,
+  uid: number,
+): DarwinExecutableImage | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(uid) || uid < 0
+    || !provider.readExecutableVnode) return undefined;
+  const before = provider.readProcessBsdInfo(pid);
+  if (!before || before.uid !== uid || before.status === DARWIN_SZOMB) return undefined;
+  const path = provider.readProcessPath(pid);
+  const vnode = provider.readExecutableVnode(pid);
+  const recheckedVnode = provider.readExecutableVnode(pid);
+  const recheckedPath = provider.readProcessPath(pid);
+  const after = provider.readProcessBsdInfo(pid);
+  if (!after || after.uid !== uid || after.status === DARWIN_SZOMB
+    || before.startTvsec !== after.startTvsec || before.startTvusec !== after.startTvusec
+    || !path || !vnode || !recheckedVnode || vnode.path !== path || recheckedPath !== path
+    || vnode.path !== recheckedVnode.path || vnode.dev !== recheckedVnode.dev
+    || vnode.ino !== recheckedVnode.ino) return undefined;
+  return { ...vnode, pid, procStart: formatDarwinProcessStartIdentity(before) };
+}
+
 function processDefinitelyGone(pid: number): boolean {
   try { process.kill(pid, 0); return false; }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
@@ -706,7 +731,7 @@ if (op === 'bsd') {
   const pb = new Uint8Array(4096);
   const got = lib.symbols.proc_pidpath(pid, ptr(pb), 4096);
   console.log(JSON.stringify(got > 0 ? cstr(pb, 0, Math.min(got, 4096)) : null));
-} else if (op === 'user-images') {
+} else if (op === 'user-images' || op === 'image') {
   const uid = Number(process.argv[2]), excludePid = Number(process.argv[3]);
   if (!Number.isSafeInteger(uid) || uid < 0 || uid !== process.geteuid()
     || !Number.isSafeInteger(excludePid) || excludePid <= 0) {
@@ -731,6 +756,19 @@ if (op === 'bsd') {
     const path = cstr(region, 248, end - 248);
     return path.startsWith('/') ? { path, dev: String(v.getUint32(96, true)), ino: String(ino) } : null;
   };
+  if (op === 'image') {
+    const pid = excludePid, before = readBsd(pid);
+    const path = readPath(pid), vnode = readVnode(pid), recheckedVnode = readVnode(pid);
+    const recheckedPath = readPath(pid), after = readBsd(pid);
+    const valid = pid > 1 && before && after && before.uid === uid && after.uid === uid
+      && before.status !== 5 && after.status !== 5
+      && before.startTvsec === after.startTvsec && before.startTvusec === after.startTvusec
+      && path && vnode && recheckedVnode && vnode.path === path && recheckedPath === path
+      && vnode.path === recheckedVnode.path && vnode.dev === recheckedVnode.dev && vnode.ino === recheckedVnode.ino;
+    console.log(JSON.stringify(valid
+      ? { ...vnode, pid, procStart: before.startTvsec + '.' + before.startTvusec.padStart(6, '0') } : null));
+    process.exit(0);
+  }
   const collect = () => {
   const pids = listPids(4, uid);
   if (!pids || !pids.includes(excludePid)) return null;
@@ -1047,6 +1085,25 @@ export function darwinReadProcessPath(pid: number): string | undefined {
   if (provider) return provider.readProcessPath(pid);
   const raw = runNodeBunBridgeSync(['path', String(pid)]);
   return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
+/** Kernel image evidence for one current-user native process (Bun or Node).
+ * This is not a cleanup inventory and cannot prove that a directory is empty. */
+export function darwinReadExecutableImage(pid: number): DarwinExecutableImage | undefined {
+  if (process.platform !== 'darwin' || !process.geteuid || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const uid = process.geteuid();
+  try {
+    const provider = getInProcessDarwinProvider();
+    if (provider) return collectDarwinExecutableImage(provider, pid, uid);
+    const raw = runNodeBunBridgeSync(['image', String(uid), String(pid)]) as DarwinExecutableImage | null;
+    if (!raw || raw.pid !== pid || typeof raw.path !== 'string' || !raw.path.startsWith('/')
+      || typeof raw.dev !== 'string' || !/^\d+$/.test(raw.dev)
+      || typeof raw.ino !== 'string' || !/^[1-9]\d*$/.test(raw.ino)
+      || typeof raw.procStart !== 'string' || !/^\d+\.\d{6}$/.test(raw.procStart)) return undefined;
+    return raw;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

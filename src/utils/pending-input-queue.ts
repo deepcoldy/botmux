@@ -404,7 +404,8 @@ export function shouldStopPendingBatch(
     || !!written.queuedActivationToken
     || !!next?.queuedActivationToken
     || !!written.vcMeetingImTurnOrigin
-    || !!next?.vcMeetingImTurnOrigin;
+    || !!next?.vcMeetingImTurnOrigin
+    || inputForcesSerialTurn(next ?? {});
 }
 
 /** A durable attempt is a hard head-of-line barrier even if screen detection
@@ -457,7 +458,8 @@ export function promoteInteractiveInputPastSchedules(
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
 ): boolean {
   return promoteInteractiveInputPastPrefix(pending, mayControlActiveTurn,
-    item => item.trustedCaller?.source === 'schedule_creator');
+    item => item.trustedCaller?.source === 'schedule_creator'
+      || (item.trustedCaller === undefined && !!item.turnId && parseScheduledTurnId(item.turnId) !== null));
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.

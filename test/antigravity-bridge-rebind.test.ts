@@ -932,7 +932,7 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     ) => ReturnType<typeof drainAntigravityTranscript>>('structuredBridgeIngestPath', scope);
     const retired = ingest(path, first.newOffset);
     expect(retired.events.map(event => event.kind)).toEqual(['turn_aborted', 'user']);
-    expect(retired.events[0]).toMatchObject({ text: '' });
+    expect(retired.events[0]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
     expect(retired.events[1]).toMatchObject({ text: 'Intermediate request' });
   });
 

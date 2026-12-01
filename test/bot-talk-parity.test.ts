@@ -47,6 +47,7 @@ import { recordTeamBot } from '../src/services/team-bots-store.js';
 import { recordTeamGroup } from '../src/services/team-groups-store.js';
 import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
 import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import { registerDeployment } from '../src/services/federation-store.js';
 
 const APP = 'parity_app';
 const CHAT = 'oc_parity';
@@ -125,6 +126,23 @@ const CASES: Record<Exclude<TalkReason, 'none'>, ParityCase> = {
     human: false, bot: true,
     why: 'sameOwnerBot 腿与 teamBot 腿同一契约：只认飞书盖章的 bot 发送方 union（人侧调用点恒不传 senderUnionId），'
       + '且要求它精确对上本机 bots.json 里唯一一个同 owner 的兄弟应用。真人的 union 不会是某个 bot 学到的自身 union。',
+  },
+  federatedSameOwnerBot: {
+    arrange: () => {
+      restricted();
+      process.env.BOTS_CONFIG = join(tempDir, 'bots.json');
+      writeFileSync(process.env.BOTS_CONFIG, JSON.stringify([
+        { larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] },
+      ]));
+      writeBotAdminUnions(tempDir, APP, { fingerprint: adminListFingerprint(['ou_owner']),
+        admins: ['on_owner'], exact: true, updatedAt: Date.now() });
+      registerDeployment(tempDir, 'default', { deploymentId: 'remote', name: 'remote', bots: [{
+        larkAppId: 'parity_remote', botName: 'remote', botUnionId: SENDER_UNION,
+        adminUnionIds: ['on_owner'], larkTransportEnabled: true,
+      }] });
+    },
+    human: false, bot: true,
+    why: '联邦来源只接受 bot 事件的 union 身份与完整同主人管理员证明，不把真人成员身份当成 bot。',
   },
   teamBot: {
     arrange: () => {
