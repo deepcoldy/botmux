@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+// 非文本断言：真实 dashboard CSS 仅作为 Chromium 夹具，断言只针对抽屉交互行为。
 describe('session-drawer-receipts', () => {
   let browser: Browser;
   let page: Page;
