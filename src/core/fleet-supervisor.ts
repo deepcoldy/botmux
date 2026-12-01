@@ -61,9 +61,9 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
  * members are addressable by `start-member` / `stop-member`, and only they are
  * added or removed by {@link FleetSupervisor.reconcileGroup}.
  */
-export type FleetMemberGroup = 'wecom';
+export type FleetMemberGroup = 'wecom' | 'dingtalk';
 
-export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom'];
+export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
 
 /**
  * The recorded intent behind one group member (today: a WeCom connection's
