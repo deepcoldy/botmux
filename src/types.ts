@@ -304,6 +304,8 @@ export interface ReplyTargetEntry {
  *  (failed/ambiguous only); not cleared by new turn injection — only replaced
  *  by a newer failed turn. */
 export interface FailedTurnRecord {
+  /** Host-frozen credential domain and launch revision; never supplied by a recovery client. */
+  authentication?: { domain: string; revision: number };
   turnId: string;
   userPrompt: string;
   cliInput: string;

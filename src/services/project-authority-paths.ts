@@ -10,6 +10,7 @@ export const dispatchTaskDecisionDirectory = (dataDir: string) => join(dataDir, 
 export function hostAuthorityPaths(dataDir: string): string[] {
   return [
     join(dataDir, '.dashboard-secret.project-attachments'),
+    join(dataDir, '.dashboard-secret.model-credential-health'),
     join(dataDir, '.dashboard-secret.project-source-grants'),
     join(dataDir, '.dashboard-secret.project-imports'),
     dispatchTaskDecisionDirectory(dataDir),

@@ -1,3 +1,4 @@
+import { authenticationFailureMetadata, observeAuthenticationFailure } from './credential-recovery.js';
 import { randomUUID } from 'node:crypto';
 import type { FailedTurnRecord, TrustedCaller, CliTurnPayload, Session } from '../types.js';
 import type { DaemonSession } from './types.js';
@@ -328,7 +329,12 @@ export function recordFailedTurnTerminal(
   // is dropped once the terminal settles): freeze it for the rewind decision.
   if (record?.directFailure && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
-  if (record) { ds.session.lastFailedTurn = record; store.updateSession(ds.session); }
+  if (record) {
+    const authentication = authenticationFailureMetadata(ds, record);
+    if (authentication) record.authentication = authentication;
+    ds.session.lastFailedTurn = record; store.updateSession(ds.session);
+    observeAuthenticationFailure(ds, record);
+  }
 }
 
 export type FailedTurnRecoveryResult =
@@ -367,7 +373,9 @@ function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTu
 /** Admin-only primitive; polling, error classification and delay policy stay
  * outside Botmux. A durable attempting receipt precedes every side effect.
  * Unknown admission is never replayed, including after daemon restart. */
-export async function recoverFailedTurn(sessionId: string, request: FailedTurnRecoveryRequest): Promise<FailedTurnRecoveryResult> {
+export async function recoverFailedTurn(sessionId: string, request: FailedTurnRecoveryRequest, authorization?: { stillAllowed(): boolean }): Promise<FailedTurnRecoveryResult> {
+  const allowed = () => { try { return authorization?.stillAllowed() !== false; } catch { return false; } };
+  if (!allowed()) return { ok: false, error: 'recovery_authorization_changed' };
   const initial = findActiveBySessionId(sessionId);
   const row = initial?.session ?? store.getOwnedSession(sessionId);
   const old = row?.lastFailedTurn;
@@ -391,6 +399,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
   pending.set(key, transaction);
   try {
     return await withBotTurnMutation(initial.larkAppId, async () => {
+      if (!allowed()) return { ok: false, error: 'recovery_authorization_changed' };
       const ds = findActiveBySessionId(sessionId);
       const record = ds?.session.lastFailedTurn;
       if (!ds || ds !== initial || record !== old || record.turnId !== request.turnId
@@ -410,7 +419,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || !caller.requestUserOpenId?.startsWith('ou_')) return { ok: false, error: 'original_actor_unavailable' };
       if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
         caller.requestUserUnionId, ds.chatType)) return { ok: false, error: 'original_actor_no_longer_allowed' };
-      if (transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
+      if (!allowed() || transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
       if (ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
           || ds.session.principalLane || ds.session.workspaceRetirement) {
         return { ok: false, error: 'recovery_unsupported' };
@@ -455,7 +464,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         if (request.mode === 'fresh') {
           const closed = await closeSessionForBackgroundCleanup(sessionId, 'failed-turn recovery');
           if (!closed.ok || closed.outcome !== 'closed') return setState('dispatch_unknown');
-          if (transaction.cancelled || newerInput(ds, record, turnId)) return setState('cancelled');
+          if (!allowed() || transaction.cancelled || newerInput(ds, record, turnId)) return setState('cancelled');
           const created = store.createSession(ds.chatId, ds.session.rootMessageId, ds.session.title,
             ds.chatType, ds.scope, { source: 'other', inherit: ds.session });
           created.larkAppId = ds.larkAppId;
@@ -517,7 +526,8 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
-        if (transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
+        if (!allowed() || !canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType)
+          || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
           abandonUndispatched();
           return setState('cancelled');
         }

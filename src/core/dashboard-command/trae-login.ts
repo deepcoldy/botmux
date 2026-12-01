@@ -21,6 +21,7 @@ export interface TraeLoginCommandDeps {
   sendUserMessage?: typeof defaultSendUserMessage;
   authorized?: () => Promise<boolean>;
   platform?: NodeJS.Platform;
+  credentialHealth?: boolean;
 }
 
 /** v1 targets native local TRAE. Isolated/remote/wrapper launches have separate
@@ -32,6 +33,12 @@ export function resolveTraeLoginTarget(cfg: BotConfig, opts: TraeLoginCommandDep
     || (opts.deviceIsolated ?? (() => existsSync(deviceCredentialIsolationMarkerPath(homedir()))))()) return;
   const env = { ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset), ...botInjectedEnv(cfg.env, cfg.envPolicy) };
   scrubSessionTurnMarkerEnv(env);
+  if (opts.credentialHealth && (env.TRAE_HOME && !isAbsolute(env.TRAE_HOME)
+    || !env.TRAE_HOME && env.HOME !== undefined && env.HOME !== process.env.HOME)) return;
+  if (opts.credentialHealth && cfg.cliPathOverride && !isAbsolute(cfg.cliPathOverride) && /[\/\\]/.test(cfg.cliPathOverride)) return;
+  if (opts.credentialHealth && (env.TRAECLI_PERSONAL_ACCESS_TOKEN || env.TRAECLI_ACCESS_TOKEN
+    || (!cfg.cliPathOverride || !isAbsolute(cfg.cliPathOverride)) && (env.PATH !== process.env.PATH
+      || (process.env.PATH ?? '').split(':').some(path => !isAbsolute(path))))) return;
   delete env.TRAECLI_PERSONAL_ACCESS_TOKEN;
   delete env.TRAECLI_ACCESS_TOKEN;
   // No browser is required on the daemon host. The URL is delivered privately.
