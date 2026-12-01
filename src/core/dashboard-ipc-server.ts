@@ -1,3 +1,5 @@
+import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
+import { recoveryOutcomeView } from './recovery-outcome.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
@@ -3011,6 +3013,13 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
       feedback,
       teamId: ds ? resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) : undefined,
     });
+    if (result.ok && ds && turnId && ds.managedTurnOrigin === origin) {
+      const binding = turnResultBinding(ds, turnId, origin?.dispatchAttempt, ds.workerGeneration);
+      observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
+        channel: 'im', platform: 'lark', status: typeof body.attachmentsExpected === 'number' && body.attachmentsExpected > 0 ? 'partial' : 'delivered',
+        messages: [{ messageId: body.messageId as string, kind: 'primary' }],
+      });
+    }
     return result.ok
       ? jsonRes(res, 200, result)
       : jsonRes(res, result.status, { ok: false, error: result.error });
@@ -3904,6 +3913,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/failure-recovery', (req, res, params) 
     turnId: failure.turnId, failedAt: failure.failedAt, errorCode: failure.errorCode,
     originalTurnId: failure.originalTurnId ?? failure.turnId,
     actorBound: !!failure.trustedCaller, recovery: failure.recovery,
+    ...(failure.recovery ? { outcome: recoveryOutcomeView(failure, row!.larkAppId ?? '', params.sessionId) } : {}),
   } });
 });
 

@@ -3265,13 +3265,11 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   }
   if ((resolvedDelivery.responseKind ?? 'final') === 'final') {
     const terminal = trustedResultTerminalObservation(response.messageIds);
-    send({
-      type: 'explicit_reply_observed',
-      turnId: identity.turnId,
-      messageId: terminal.messageId,
-      responseKind: 'final',
-      terminalCarrier: terminal.terminalCarrier,
-    });
+    notifyExplicitRepliesObserved(identity.turnId, [{
+      sentAtMs: Date.now(), deliveryKind: 'current_session_send', turnId: identity.turnId,
+      messageId: terminal.messageId, responseKind: 'final', terminalCarrier: terminal.terminalCarrier,
+      ...(identity.dispatchAttempt !== undefined ? { dispatchAttempt: identity.dispatchAttempt } : {}),
+    }], identity.dispatchAttempt);
   }
   return {
     delivered: true as const,
@@ -16107,12 +16105,27 @@ function currentTurnHasFinalEvidence(): boolean {
 function notifyExplicitRepliesObserved(
   turnId: string,
   markers: readonly BridgeSendMarker[],
+  resultDispatchAttempt?: number,
 ): void {
   for (const marker of markers) {
+    // A borrowed superseded final proves the successor's result, not a hybrid
+    // of successor turnId and predecessor attempt. Only an exact own-identity
+    // marker keeps its attempt; legacy and older-attempt markers use the result.
+    const ownExactIdentity = marker.turnId === turnId && marker.dispatchAttempt === resultDispatchAttempt;
+    const dispatchAttempt = ownExactIdentity ? marker.dispatchAttempt : resultDispatchAttempt;
     send({
       type: 'explicit_reply_observed',
       turnId,
       ...(marker.messageId ? { messageId: marker.messageId } : {}),
+      ...(marker.attachmentsExpected !== undefined ? { attachmentsExpected: marker.attachmentsExpected } : {}),
+      ...(marker.deliveryReceipt ? { deliveryReceipt: marker.deliveryReceipt } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(marker.deliveryKind ? { deliveryKind: marker.deliveryKind } : {}),
+      ...(marker.targetChatId ? { targetChatId: marker.targetChatId } : {}),
+      ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
+      ...(marker.targetSessionId ? { targetSessionId: marker.targetSessionId } : {}),
+      ...(marker.terminalIndependent ? { terminalIndependent: true as const } : {}),
+      ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
     });
@@ -16211,6 +16224,7 @@ function deliverRemoteTurnFinal(
   notifyExplicitRepliesObserved(
     turnId,
     attributableExplicitReplyMarkersForTurnWindow(turnId, gateInput, undefined, markers, adoptMode),
+    dispatchAttempt,
   );
   if (shouldSuppressBridgeEmit(gateInput, undefined, markers, adoptMode, replyDeliveryMode())) {
     log(
@@ -19394,6 +19408,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
+      turn.dispatchAttempt,
     );
 
     const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
@@ -24251,7 +24266,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     for (const marker of [...supersededFinalMarkers, ...foldedHostFinalMarkers]) {
       if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
     }
-    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers);
+    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers, turn.dispatchAttempt);
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
     }
@@ -30211,6 +30226,7 @@ async function handleTrustedCodexAppMarker(
         attributableExplicitReplyMarkersForTurnWindow(
           turnId, gateInput, completedAtMs + 5_001, suppressMarkers, false,
         ),
+        dispatchAttempt,
       );
       suppressDelivery = suppressDelivery || shouldSuppressBridgeEmit(
         gateInput,

@@ -1,3 +1,4 @@
+import { prepareRecoveryOutcome, recoveryOutcomeStore } from './recovery-outcome.js';
 import { randomUUID } from 'node:crypto';
 import type { FailedTurnRecord, TrustedCaller, CliTurnPayload, Session } from '../types.js';
 import type { DaemonSession } from './types.js';
@@ -335,12 +336,12 @@ export function recordFailedTurnTerminal(
 
 export type FailedTurnRecoveryResult =
   | { ok: false; error: string }
-  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string };
+  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string; resultId?: string };
 
 function receipt(record: FailedTurnRecord): FailedTurnRecoveryResult {
   const value = record.recovery!;
   return { ok: true, state: value.state, sessionId: value.sessionId, turnId: value.turnId,
-    originalTurnId: record.originalTurnId ?? record.turnId };
+    originalTurnId: record.originalTurnId ?? record.turnId, ...(value.resultId ? { resultId: value.resultId } : {}) };
 }
 
 function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTurnId?: string): boolean {
@@ -417,10 +418,12 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || ds.session.principalLane || ds.session.workspaceRetirement) {
         return { ok: false, error: 'recovery_unsupported' };
       }
-      const turnId = caller.source === 'schedule_creator' && caller.taskId
+      const proposedTurnId = caller.source === 'schedule_creator' && caller.taskId
         ? `schedule:${caller.taskId}:${randomUUID()}` : `bmx-recovery-${randomUUID()}`;
+      const outcome = prepareRecoveryOutcome(ds, record, request.requestId, proposedTurnId);
+      const turnId = outcome.turnId;
       record.recovery = { requestId: request.requestId, mode: request.mode,
-        turnId, sessionId, state: 'attempting' };
+        turnId, sessionId, state: 'attempting', resultId: outcome.id };
       const persistRecord = () => {
         // Session Store refreshes nested objects from SQLite on every write.
         // Reattach the transaction's receipt before each source-row persist.
@@ -432,6 +435,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const setState = (state: NonNullable<FailedTurnRecord['recovery']>['state']) => {
         record.recovery!.state = state;
         persistRecord();
+        try { recoveryOutcomeStore().dispatch(outcome.id, state); } catch {}
         return receipt(record);
       };
       let target = ds;
@@ -482,7 +486,9 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         }
         const recoveredCaller: TrustedCaller = { ...caller,
           source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' };
-        target.session.failedTurnRecovery = { originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
+        recoveryOutcomeStore().target(outcome.id, target.session.sessionId);
+        target.session.failedTurnRecovery = { resultId: outcome.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
+          originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
         const priorReply = pickTurnReplyTarget(ds.session, record.turnId);
         target.session.replyTargets = { ...target.session.replyTargets,
           [turnId]: { ...priorReply, rootMessageId: priorReply?.rootMessageId ?? ds.session.rootMessageId,
@@ -521,7 +527,8 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
-        if (transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
+        if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType)
+          || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
           abandonUndispatched();
           return setState('cancelled');
         }
