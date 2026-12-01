@@ -23,6 +23,7 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
+import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -117,6 +118,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // session-close hook; the slice runs with module imports erased, so wire the
   // real function here instead of letting the Proxy fall back to globalThis.
   if (key === 'notifySessionClose') return notifySessionClose;
+  // sendOrdinaryImDeliveryAttempt calls the recovery handoff after every send;
+  // source-sliced closures erase module imports, so resolve the real binding.
+  if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
