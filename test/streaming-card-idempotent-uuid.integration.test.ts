@@ -730,6 +730,372 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.liveMessages().map(message => message.messageId)).toEqual([fresh.messageId]);
   });
 
+  describe('ready fallback adversarial orderings', () => {
+    type PendingStaticPost = {
+      req: any;
+      resolve: (value: any) => void;
+      reject: (reason: any) => void;
+    };
+
+    async function setupSuccessorFallbacks(rootMessageId: string): Promise<{
+      ds: DaemonSession;
+      successor: ReturnType<typeof createFakeWorker>;
+      posts: PendingStaticPost[];
+      turnId: string;
+    }> {
+      const ds = makeDs({ rootMessageId });
+      const predecessor = createFakeWorker();
+      ds.worker = predecessor as any;
+      setupWorkerHandlers(ds, predecessor as any, undefined, 1);
+      const posts: PendingStaticPost[] = [];
+      mocks.reply.mockImplementation((req: any) => {
+        if (extractCardNonce(req.data.content)) return sim.handlePost('reply', req.path.message_id, req.data);
+        return new Promise((resolve, reject) => { posts.push({ req, resolve, reject }); });
+      });
+      const turnId = `${rootMessageId}_turn`;
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      predecessor.emit('message', { type: 'ready', port: 9120, token: 'old', turnId });
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+
+      predecessor.killed = true;
+      predecessor.emit('exit', null, 'SIGTERM');
+      const successor = createFakeWorker();
+      const generation = ds.workerGeneration!;
+      ds.worker = successor as any;
+      ds.workerReady = false;
+      setupWorkerHandlers(ds, successor as any, undefined, generation);
+      successor.emit('message', { type: 'ready', port: 9121, token: 'new', turnId });
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      return { ds, successor, posts, turnId };
+    }
+
+    async function settleStaticPost(post: PendingStaticPost, mode: 'ok' | '400_fail'): Promise<any> {
+      sim.nextPostMode = () => mode;
+      try {
+        const response = await sim.handlePost('reply', post.req.path.message_id, post.req.data);
+        post.resolve(response);
+        return response;
+      } catch (error) {
+        post.reject(error);
+        return undefined;
+      }
+    }
+
+    it('retires a stale fallback before its delayed DELETE can be reused by a replacement worker', async () => {
+      const ds = makeDs({ rootMessageId: 'om_delete_fence' });
+      const predecessor = createFakeWorker();
+      ds.worker = predecessor as any;
+      setupWorkerHandlers(ds, predecessor as any, undefined, 1);
+      const posts: PendingStaticPost[] = [];
+      mocks.reply.mockImplementation((req: any) => {
+        if (extractCardNonce(req.data.content)) return sim.handlePost('reply', req.path.message_id, req.data);
+        return new Promise((resolve, reject) => { posts.push({ req, resolve, reject }); });
+      });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      predecessor.emit('message', { type: 'ready', port: 9120, token: 'old', turnId: 'om_delete_turn' });
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+      predecessor.killed = true;
+      predecessor.emit('exit', null, 'SIGTERM');
+
+      let releaseDelete!: () => void;
+      const deleteGate = new Promise<void>(resolve => { releaseDelete = resolve; });
+      let markDeleteEntered!: () => void;
+      const deleteEntered = new Promise<void>(resolve => { markDeleteEntered = resolve; });
+      mocks.delete.mockImplementation((req: any) => {
+        markDeleteEntered();
+        return deleteGate.then(() => sim.handleDelete(req.path.message_id));
+      });
+      const oldResponse = await settleStaticPost(posts[0], 'ok');
+      const oldId = oldResponse.data.message_id as string;
+      await deleteEntered;
+
+      const successor = createFakeWorker();
+      const generation = ds.workerGeneration!;
+      ds.worker = successor as any;
+      ds.workerReady = false;
+      setupWorkerHandlers(ds, successor as any, undefined, generation);
+      sim.nextPostMode = () => 'ok';
+      successor.emit('message', { type: 'ready', port: 9121, token: 'new', turnId: 'om_delete_turn' });
+      await flush();
+      const currentId = ds.streamCardId!;
+      expect(currentId).toBeTruthy();
+      expect(currentId).not.toBe(oldId);
+      expect(sim.byId.get(oldId)!.deleted).toBe(false);
+
+      releaseDelete();
+      await flush();
+      expect(sim.deletes).toEqual([oldId]);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([currentId]);
+      expect(ds.streamCardId).toBe(currentId);
+    });
+
+    it.each(['screen_update', 'starting'] as const)('orders static reconciliation before %s promotion', async entry => {
+      const ds = makeDs({ rootMessageId: `om_patch_order_${entry}` });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : '500_commit';
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_patch_turn' });
+      await flush();
+      const id = sim.wireAttempts.at(-1)!.messageId!;
+      expect(extractCardNonce(sim.byId.get(id)!.content)).toBeUndefined();
+
+      ds.session.title = 'changed-static-body';
+      let releaseStaticPatch!: () => void;
+      const staticPatchGate = new Promise<void>(resolve => { releaseStaticPatch = resolve; });
+      const applied: string[] = [];
+      let staticPatchCount = 0;
+      mocks.patch.mockImplementation(async (req: any) => {
+        const nonce = extractCardNonce(req.data.content);
+        if (!nonce && staticPatchCount++ === 0) await staticPatchGate;
+        const result = await sim.handlePatch(req.path.message_id, req.data.content);
+        applied.push(nonce ? 'streaming' : 'static');
+        return result;
+      });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_patch_turn' });
+      await vi.waitFor(() => expect(staticPatchCount).toBe(1));
+
+      if (entry === 'screen_update') {
+        worker.emit('message', { type: 'screen_update', content: 'live', status: 'working', turnId: 'om_patch_turn' });
+      } else {
+        ds.streamCardPending = true;
+        ds.streamCardPendingTurnId = 'om_patch_turn';
+        await postTurnStartingCard(ds, sessionReply, 'om_patch_turn');
+      }
+      await flush();
+      expect(ds.streamCardId).toBe(id);
+      releaseStaticPatch();
+      await flush();
+
+      expect(applied).toEqual(['static', 'streaming']);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([id]);
+      expect(extractCardNonce(sim.byId.get(id)!.content)).toBe(ds.streamCardNonce);
+    });
+
+    it('hands an earlier successful receipt to a failing same-slot successor', async () => {
+      const { ds, successor, posts, turnId } = await setupSuccessorFallbacks('om_receipt_old_first');
+      const oldResponse = await settleStaticPost(posts[0], 'ok');
+      const oldId = oldResponse.data.message_id as string;
+      await flush();
+      expect(sim.deletes).toEqual([]);
+
+      await settleStaticPost(posts[1], '400_fail');
+      await flush();
+      expect(ds.streamCardId).toBeUndefined();
+      const attemptsBeforeRecovery = sim.wireAttempts.length;
+      sim.nextPostMode = () => 'ok';
+      successor.emit('message', { type: 'ready', port: 9121, token: 'new', turnId });
+      await flush();
+
+      expect(sim.wireAttempts).toHaveLength(attemptsBeforeRecovery);
+      expect(ds.streamCardId).toBe(oldId);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([oldId]);
+      expect(extractCardNonce(sim.byId.get(oldId)!.content)).toBe(ds.streamCardNonce);
+      expect(sim.deletes).toEqual([]);
+    });
+
+    it('keeps the successor receipt when its success settles before the predecessor receipt', async () => {
+      const { ds, successor, posts, turnId } = await setupSuccessorFallbacks('om_receipt_new_first');
+      const successorResponse = await settleStaticPost(posts[1], 'ok');
+      const id = successorResponse.data.message_id as string;
+      await flush();
+      await settleStaticPost(posts[0], 'ok');
+      await flush();
+
+      expect(sim.deletes).toEqual([]);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([id]);
+      const attemptsBeforeRecovery = sim.wireAttempts.length;
+      successor.emit('message', { type: 'ready', port: 9121, token: 'new', turnId });
+      await flush();
+      expect(sim.wireAttempts).toHaveLength(attemptsBeforeRecovery);
+      expect(ds.streamCardId).toBe(id);
+      expect(extractCardNonce(sim.byId.get(id)!.content)).toBe(ds.streamCardNonce);
+    });
+
+    it('retries one coalesced ready after the shared fallback fails without landing', async () => {
+      const ds = makeDs({ rootMessageId: 'om_coalesced_retry' });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      let streamingAttempts = 0;
+      let rejectStatic!: (reason: any) => void;
+      let markStaticEntered!: () => void;
+      const staticEntered = new Promise<void>(resolve => { markStaticEntered = resolve; });
+      let staticReq: any;
+      mocks.reply.mockImplementation((req: any) => {
+        if (extractCardNonce(req.data.content)) {
+          streamingAttempts++;
+          return sim.handlePost('reply', req.path.message_id, req.data);
+        }
+        staticReq = req;
+        markStaticEntered();
+        return new Promise((_resolve, reject) => { rejectStatic = reject; });
+      });
+      let failNextStatic = false;
+      sim.nextPostMode = (_uuid, nonce) => {
+        if (nonce) return streamingAttempts === 1 ? '400_fail' : 'ok';
+        return failNextStatic ? '400_fail' : 'ok';
+      };
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_coalesced_turn' });
+      await staticEntered;
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_coalesced_turn' });
+      await flush();
+      expect(streamingAttempts).toBe(1);
+
+      failNextStatic = true;
+      try {
+        await sim.handlePost('reply', staticReq.path.message_id, staticReq.data);
+      } catch (error) {
+        rejectStatic(error);
+      }
+      await flush();
+      await flush();
+
+      expect(streamingAttempts).toBe(2);
+      expect(sim.liveMessages()).toHaveLength(1);
+      expect(ds.streamCardId).toBe(sim.liveMessages()[0].messageId);
+    });
+
+    it('retries a coalesced ready when detached reconciliation fails before promotion', async () => {
+      const ds = makeDs({ rootMessageId: 'om_coalesced_patch_failure' });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      const ready = () => worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_patch_retry_turn' });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : '500_commit';
+      ready();
+      await flush();
+      const id = sim.wireAttempts.at(-1)!.messageId!;
+
+      ds.session.title = 'changed-before-failed-reconcile';
+      let releasePatch!: () => void;
+      const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+      let markPatchEntered!: () => void;
+      const patchEntered = new Promise<void>(resolve => { markPatchEntered = resolve; });
+      let patchCalls = 0;
+      mocks.patch.mockImplementation(async (req: any) => {
+        patchCalls++;
+        if (patchCalls === 1) {
+          markPatchEntered();
+          await patchGate;
+          throw makeAxios500Code2200();
+        }
+        return sim.handlePatch(req.path.message_id, req.data.content);
+      });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      ready();
+      await patchEntered;
+      ready();
+      await flush();
+      expect(patchCalls).toBe(1);
+      expect(ds.streamCardId).toBeUndefined();
+
+      releasePatch();
+      await flush();
+      await flush();
+      expect(patchCalls).toBeGreaterThan(1);
+      expect(ds.streamCardId).toBe(id);
+      expect(extractCardNonce(sim.byId.get(id)!.content)).toBe(ds.streamCardNonce);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([id]);
+    });
+
+    it('fences an old reply target when its static receipt settles before the successor', async () => {
+      const ds = makeDs({ scope: 'chat', rootMessageId: 'om_target_reverse' });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      let release!: () => void;
+      const pendingReceipt = new Promise<void>(resolve => { release = resolve; });
+      let markStaticEntered!: () => void;
+      const staticEntered = new Promise<void>(resolve => { markStaticEntered = resolve; });
+      mocks.reply.mockImplementation(async (req: any) => {
+        const response = await sim.handlePost('reply', req.path.message_id, req.data);
+        if (!extractCardNonce(req.data.content)) { markStaticEntered(); await pendingReceipt; }
+        return response;
+      });
+      const targetA = { mode: 'thread', turnId: 'om_target_a', rootMessageId: 'om_target_a' } as any;
+      const targetB = { mode: 'thread', turnId: 'om_target_b', rootMessageId: 'om_target_b' } as any;
+      ds.currentReplyTarget = targetA;
+      ds.session.currentReplyTarget = targetA;
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_target_a' });
+      await staticEntered;
+      const old = sim.wireAttempts.at(-1)!;
+
+      ds.currentReplyTarget = targetB;
+      ds.session.currentReplyTarget = targetB;
+      release();
+      await flush();
+      expect(sim.deletes).toEqual([old.messageId]);
+
+      sim.nextPostMode = () => 'ok';
+      worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId: 'om_target_b' });
+      await flush();
+      expect(ds.streamCardId).toBe(sim.wireAttempts.at(-1)!.messageId);
+      expect(sim.liveMessages().map(message => message.messageId)).toEqual([ds.streamCardId]);
+    });
+
+    it.each(['turn', 'target', 'close'] as const)('settles a stale static receipt after reconciliation during %s', async boundary => {
+      const ds = makeDs({ scope: 'chat', rootMessageId: `om_patch_intervention_${boundary}` });
+      const worker = createFakeWorker();
+      ds.worker = worker as any;
+      setupWorkerHandlers(ds, worker as any, undefined, 1);
+      const targetA = { mode: 'thread', turnId: 'om_intervention_a', rootMessageId: 'om_intervention_a' } as any;
+      const targetB = { mode: 'thread', turnId: 'om_intervention_b', rootMessageId: 'om_intervention_b' } as any;
+      ds.currentReplyTarget = targetA;
+      ds.session.currentReplyTarget = targetA;
+      const ready = (turnId = 'om_intervention_a') => worker.emit('message', { type: 'ready', port: 9120, token: 'tok', turnId });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : '500_commit';
+      ready();
+      await flush();
+      const oldId = sim.wireAttempts.at(-1)!.messageId!;
+
+      ds.session.title = 'changed-before-intervention';
+      let releasePatch!: () => void;
+      const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+      let markPatchEntered!: () => void;
+      const patchEntered = new Promise<void>(resolve => { markPatchEntered = resolve; });
+      mocks.patch.mockImplementation(async (req: any) => {
+        markPatchEntered();
+        await patchGate;
+        return sim.handlePatch(req.path.message_id, req.data.content);
+      });
+      sim.nextPostMode = (_uuid, nonce) => nonce ? '400_fail' : 'ok';
+      ready();
+      await patchEntered;
+
+      if (boundary === 'close') {
+        const closing = closeSession(ds.session.sessionId);
+        worker.killed = true;
+        worker.emit('exit', null, 'SIGTERM');
+        await closing;
+      } else {
+        if (boundary === 'target') {
+          ds.currentReplyTarget = targetB;
+          ds.session.currentReplyTarget = targetB;
+        } else {
+          ds.streamCardTurnGeneration!++;
+        }
+        sim.nextPostMode = () => 'ok';
+        ready(boundary === 'target' ? 'om_intervention_b' : 'om_intervention_a');
+        await flush();
+        expect(ds.streamCardId).toBeTruthy();
+        expect(ds.streamCardId).not.toBe(oldId);
+      }
+      releasePatch();
+      await flush();
+
+      expect(sim.deletes).toContain(oldId);
+      if (boundary === 'close') {
+        expect(ds.session.status).toBe('closed');
+        expect(sim.liveMessages().map(message => message.messageId)).toEqual([]);
+      } else {
+        expect(sim.liveMessages().map(message => message.messageId)).toEqual([ds.streamCardId]);
+      }
+    });
+  });
+
   it('propagates caller uuid through both sendMessage (plain chat-scope) and replyMessage (thread/quote) and rotates uuid when replyTargetKey changes', async () => {
     const ds = makeDs({ scope: 'chat', chatId: 'oc_plain_chat', rootMessageId: 'om_plain_seed' });
     ds.streamCardTurnGeneration = 1;

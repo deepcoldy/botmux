@@ -5984,7 +5984,10 @@ function parkLiveStreamCardIfUnparked(ds: DaemonSession): void {
   }
 }
 
-const activeReadyFallbackPosts = new WeakMap<DaemonSession, { slot: StreamingCardPostSlot }>();
+const activeReadyFallbackPosts = new WeakMap<DaemonSession, {
+  slot: StreamingCardPostSlot;
+  readyRetryPending: boolean;
+}>();
 
 const DEDUP_RECONCILE_RETRY_DELAYS_MS = [2_000, 5_000, 10_000] as const;
 const dedupReconcileRetryTimers = new WeakMap<
@@ -9703,6 +9706,13 @@ export function scheduleCardPatch(
       statusOverride?: StreamStatus;
       owns?: () => boolean;
     };
+    /** Exact-body PATCH for a fallback receipt not yet installed as
+     * ds.streamCardId. It still uses this session's per-card latest-wins queue,
+     * so a concurrent promotion is applied after (or supersedes) this write. */
+    detachedCard?: {
+      cardId: string;
+      owns: () => boolean;
+    };
   },
 ): boolean {
   // A late screen/config callback must not repaint a closed session as working.
@@ -9717,7 +9727,7 @@ export function scheduleCardPatch(
   // turn arriving mid-PATCH must not suppress a normal turn's card (or vice
   // versa) just because it overwrote the latest-turn slot.
   if (streamingCardDisabled(ds, turnId)) return false;
-  const cardId = ds.streamCardId;
+  const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
@@ -9740,23 +9750,27 @@ export function scheduleCardPatch(
       });
     });
   }
-  const cardFence = captureStreamingCardPatchFence(ds, cardId, turnId);
+  const cardFence = opts?.detachedCard?.owns ?? captureStreamingCardPatchFence(ds, cardId, turnId);
   pendingStreamingCardPatchFence.set(ds, () => cardFence() && (!opts?.owns || opts.owns()));
-  const resolvedVisibleStatus: StreamStatus | undefined = ds.cliStartupFailureReason
-    ? 'interrupted'
-    : startingCardHealthStalledStatus(ds, turnId)
-      ? 'stalled'
-      : (opts?.visibleStatus ?? effectiveCardRenderStatus(ds, turnId));
+  const resolvedVisibleStatus: StreamStatus | undefined = opts?.detachedCard
+    ? undefined
+    : ds.cliStartupFailureReason
+      ? 'interrupted'
+      : startingCardHealthStalledStatus(ds, turnId)
+        ? 'stalled'
+        : (opts?.visibleStatus ?? effectiveCardRenderStatus(ds, turnId));
   if (resolvedVisibleStatus !== undefined) {
     pendingStreamingCardPatchVisibleStatus.set(ds, { cardId, status: resolvedVisibleStatus });
   } else {
     pendingStreamingCardPatchVisibleStatus.delete(ds);
   }
-  const renderJson = ds.cliStartupFailureReason
-    ? buildStreamingCardJson(ds, 'interrupted')
-    : startingCardHealthStalledStatus(ds, turnId)
-      ? buildStreamingCardJson(ds, 'stalled')
-      : cardJson;
+  const renderJson = opts?.detachedCard
+    ? cardJson
+    : ds.cliStartupFailureReason
+      ? buildStreamingCardJson(ds, 'interrupted')
+      : startingCardHealthStalledStatus(ds, turnId)
+        ? buildStreamingCardJson(ds, 'stalled')
+        : cardJson;
   ds.pendingCardJson = renderJson;
   // Capture the card ID now — by the time flushCardPatch runs, ds.streamCardId
   // may have been overwritten by a new turn's card (CARD_POSTING_SENTINEL).
@@ -27336,7 +27350,11 @@ function setupWorkerHandlers(
           avoidNonces: collectUsedStreamingCardNonces(ds),
         });
         let bodyHash = '';
-        if (activeReadyFallbackPosts.get(ds)?.slot === slot) break;
+        const activeFallback = activeReadyFallbackPosts.get(ds);
+        if (activeFallback?.slot === slot) {
+          activeFallback.readyRetryPending = true;
+          break;
+        }
         let initStatusForSlot: StreamStatus | undefined;
         let enteredTransport = false;
         let abortedInBeforeWrite = false;
@@ -27571,20 +27589,56 @@ function setupWorkerHandlers(
           persistStreamCardState(ds);
           // A static fallback belongs to the same failed ready publication.
           // Freeze its identity with an in-memory token before either POST or readiness PATCH yields.
-          const fallbackOwner = { slot: fallback };
+          const fallbackOwner = { slot: fallback, readyRetryPending: false };
           activeReadyFallbackPosts.set(ds, fallbackOwner);
           const ownsFallbackCard = (): boolean => ownsLifecycleMutation()
             && activeReadyFallbackPosts.get(ds) === fallbackOwner
             && ds.streamCardId === undefined && ds.streamCardNonce === previousReadyNonce
             && ds.currentTurnId === postingTurnId && ds.chatId === postingChatId
             && (ds.streamCardTurnGeneration ?? 0) === postingGeneration
+            && captureStreamingCardReplyTarget(ds).replyTargetKey === cardReplyTarget.replyTargetKey
             && activeSessionKey(ds) === postingRuntimeKey
             && !streamingCardDisabled(ds, msg.turnId) && retainsLarkStreamingCardTransport(ds)
             && remoteRetirementAdmissionPhase(ds) === null;
           const beforeFallbackWrite = (): void => {
             if (!ownsFallbackCard()) throw new Error('Fallback card no longer owns delivery');
           };
+          // Worker replacement alone does not invalidate a shared UUID receipt:
+          // its successor may legitimately adopt the same turn and destination.
+          // Turn, target, close and session replacement do invalidate that route.
+          const fallbackRouteStillCurrent = (): boolean =>
+            ds.session === postingSession && ds.session.status === 'active'
+            && ds.larkAppId === postingAppId && sessionAnchorId(ds) === postingDisplayAnchor
+            && ds.currentTurnId === postingTurnId && ds.chatId === postingChatId
+            && (ds.streamCardTurnGeneration ?? 0) === postingGeneration
+            && captureStreamingCardReplyTarget(ds).replyTargetKey === cardReplyTarget.replyTargetKey
+            && activeSessionKey(ds) === postingRuntimeKey
+            && (!activeSessionsRegistry || activeSessionsRegistry.get(postingRuntimeKey) === ds)
+            && !isSessionTransferring(ds) && remoteRetirementAdmissionPhase(ds) === null;
+          const settleUnownedFallbackReceipt = (fallbackCardId: string): void => {
+            const successor = activeReadyFallbackPosts.get(ds);
+            const receiptMatches = receipt.messageId === fallbackCardId;
+            const canShareReceipt = !receipt.messageId || receiptMatches;
+            const sameSlotSuccessor = !!successor && successor !== fallbackOwner && successor.slot === fallback;
+            const sameSlotPromotion = ds.streamCardId === CARD_POSTING_SENTINEL
+              && snapshotTurnStreamingCardPostSlot(ds) === fallback;
+            if (ds.streamCardId === fallbackCardId || (fallbackRouteStillCurrent()
+              && (receiptMatches || (canShareReceipt && (sameSlotSuccessor || sameSlotPromotion))))) {
+              // The successor shares this UUID. Preserve a late predecessor's
+              // receipt even after the successor has already settled; deleting
+              // it here could withdraw the card that successor just published.
+              if (canShareReceipt) receipt.messageId = fallbackCardId;
+              return;
+            }
+            // Never let a later publication deduplicate onto a message whose
+            // deletion is already in flight. Object-identity retirement is a
+            // no-op when a different turn/target has already rotated the slot.
+            retireStreamingCardPostSlot(ds, fallback);
+            void deleteMessage(postingAppId, fallbackCardId).catch(() => { /* best-effort stale-card cleanup */ });
+          };
           let staticHash: string | undefined;
+          let fallbackFailed = false;
+          let fallbackTargetUnavailable = false;
           try {
             const localCliReadyAtBuild = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
             const cardJson = buildSessionCard(
@@ -27609,13 +27663,7 @@ function setupWorkerHandlers(
             trackStartingCardPublication(ds, fallbackPost);
             const fallbackCardId = await fallbackPost;
             if (!ownsFallbackCard()) {
-              // A screen frame may already be promoting this same Feishu ID.
-              const successor = activeReadyFallbackPosts.get(ds);
-              if (ds.streamCardId !== fallbackCardId
-                && !(successor && successor !== fallbackOwner && successor.slot === fallback)
-                && !(ds.streamCardId === CARD_POSTING_SENTINEL && snapshotTurnStreamingCardPostSlot(ds) === fallback)) {
-                void deleteMessage(postingAppId, fallbackCardId).catch(() => { /* best-effort stale-card cleanup */ });
-              }
+              settleUnownedFallbackReceipt(fallbackCardId);
               break;
             }
             receipt.messageId = fallbackCardId;
@@ -27637,16 +27685,32 @@ function setupWorkerHandlers(
                 sessionModelPinView(ds),
               ) : cardJson;
               try {
-                await updateMessage(postingAppId, fallbackCardId, readyCardJson, { beforeWrite: beforeFallbackWrite });
+                const delivered = await new Promise<boolean>(resolve => {
+                  const accepted = scheduleCardPatch(ds, readyCardJson, cardReplyTarget.turnId, {
+                    detachedCard: { cardId: fallbackCardId, owns: ownsFallbackCard },
+                    onSettled: resolve,
+                  });
+                  if (!accepted) resolve(false);
+                });
+                if (!delivered && ownsFallbackCard()) {
+                  fallbackFailed = true;
+                  logger.debug(`[${t}] Static fallback reconciliation was not delivered`);
+                }
               } catch (patchErr) {
+                if (ownsFallbackCard()) fallbackFailed = true;
                 logger.debug(`[${t}] Failed to reconcile static fallback card: ${patchErr}`);
               }
+              if (!ownsFallbackCard()) settleUnownedFallbackReceipt(fallbackCardId);
             }
           } catch (fallbackErr) {
+            fallbackFailed = true;
             if (!ownsFallbackCard()) break;
             const fallbackDisposition = classifyStreamingCardPostError(fallbackErr);
+            fallbackTargetUnavailable = fallbackDisposition.isTargetUnavailable;
             if (staticHash) recordStreamingCardPostFailure(ds, fallback, fallbackDisposition, staticHash);
-            if (!hasUnknownOutcomeHistory(fallback)) retireStreamingCardPostSlot(ds, fallback);
+            if (!hasUnknownOutcomeHistory(fallback) && !receipt.messageId) {
+              retireStreamingCardPostSlot(ds, fallback);
+            }
             if (fallbackDisposition.kind === 'withdrawn') {
               await closeWithdrawnSessionIfLedgerEmpty(ds, 'Root message withdrawn while creating fallback worker-ready card');
               break;
@@ -27661,7 +27725,17 @@ function setupWorkerHandlers(
             logger.warn(`[${t}] Failed to send static fallback card: ${fallbackErr}`);
           } finally {
             if (activeReadyFallbackPosts.get(ds) === fallbackOwner) {
+              const retryCoalescedReady = fallbackFailed && !fallbackTargetUnavailable
+                && fallbackOwner.readyRetryPending && ownsFallbackCard();
               activeReadyFallbackPosts.delete(ds);
+              if (retryCoalescedReady) {
+                // Coalescing suppresses duplicate work, not the only recovery
+                // edge. A fresh owner has its own flag, so this retries once per
+                // observed ready rather than looping after an unattended failure.
+                queueMicrotask(() => {
+                  void handleWorkerMessage(msg).catch(error => logger.warn(`[${t}] Coalesced ready retry failed: ${error}`));
+                });
+              }
             }
           }
         }
