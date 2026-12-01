@@ -32765,10 +32765,9 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
   }
   if (droppedStructured) {
     log(`Structured bridge mark dropped after submit failure (turnId=${bridgeTurnId}) — later buffered turns were rechecked.`);
-    // dropPendingTurn can replay a buffered successor user+final pair. Drain
-    // it in the same explicit mutation path; leaving completion production to
-    // a later transcript event can strand fallback output indefinitely.
-    emitReadyCodexTurns();
+    // Preserve the established drain order unless we have to publish an
+    // attributable no-start outcome before a buffered successor's final.
+    if (!preStartDiagnostic) emitReadyCodexTurns();
   }
   // Durable attempts (dispatchAttempt !== undefined) are settled by
   // emitDurableTerminal -> turn_terminal. Ordinary (non-durable) turns only
@@ -32783,9 +32782,11 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
       type: 'turn_input_superseded',
       turnId: bridgeTurnId,
       reason: 'submit_failed_bridge_mark_dropped',
+      ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
       rememberTerminal: false,
     });
   }
+  if (preStartDiagnostic) emitReadyCodexTurns();
 }
 
 /** The non-durable "input not confirmed" notice, enriched with the screen it
@@ -33446,7 +33447,10 @@ function scheduleSubmitFailureNotify(
       && typeof queuedActivationReceipts?.has === 'function'
       && queuedActivationReceipts.has(turnIdentity.queuedActivationToken);
     if (!retainQuarantinedReceipt && !keepMarkForWatchedActivation) {
-      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt);
+      // A deferred exact receipt check can finish before the start lease.
+      // A read-back tied to this paste can report the same no-start failure
+      // without delaying cleanup or treating every unconfirmed input as sent.
+      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, structuredTarget && !!recheck);
     }
     redriveRejectedStructuredReady();
     log(`Deferred recheck still missing — notifying user. preview="${preview}"`);

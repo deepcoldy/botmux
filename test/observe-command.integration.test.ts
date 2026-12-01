@@ -292,7 +292,7 @@ describe('botmux observe --tail-lines over a signed mock daemon IPC', () => {
   const APP_ID = 'cli_observe_tail';
 
   interface MockRequest { method: string; pathname: string; authOk: boolean; }
-  interface TailReply { status: number; body?: unknown; }
+  interface TailReply { status: number; body?: unknown; prefixChunks?: string[]; }
 
   let requests: MockRequest[] = [];
   let home = '';
@@ -345,6 +345,7 @@ describe('botmux observe --tail-lines over a signed mock daemon IPC', () => {
       if (tailMatch) {
         const outcome = reply(decodeURIComponent(tailMatch[1]!), Number(tailMatch[2]!));
         res.writeHead(outcome.status, { 'content-type': 'application/json' });
+        for (const chunk of outcome.prefixChunks ?? []) res.write(chunk);
         res.end(outcome.body === undefined ? '' : JSON.stringify(outcome.body));
         return;
       }
@@ -444,6 +445,22 @@ describe('botmux observe --tail-lines over a signed mock daemon IPC', () => {
       expect(result.stderr).toContain('--tail-lines');
       expect(requests, args.join(' ')).toEqual([]);
     }
+  });
+
+  it('rejects a chunked body over the read budget even when its JSON and tail lines are valid', async () => {
+    // Leading JSON whitespace does not change the decoded payload or its own
+    // line/byte bounds. Only the streamed response budget can reject it.
+    await startTailDaemon(() => ({
+      status: 200,
+      prefixChunks: Array(32).fill(' '.repeat(64 * 1024)),
+      body: { lines: ['valid tail row'] },
+    }));
+    const result = await runCli(['--lark-app', APP_ID, '--session', 'chunked', '--tail-lines', '5']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      probe: { status: 'ok' }, terminalTail: { status: 'unavailable' },
+    });
+    expect(requests.at(-1)).toMatchObject({ pathname: '/api/local-observe/chunked/terminal-tail/5', authOk: true });
   });
 
   it('downgrades oversized, control-char or failed tail replies to unavailable without failing the session probe', async () => {

@@ -148,6 +148,7 @@ import {
   isForkSourceBusy,
   killWorker,
   postTurnStartingCard,
+  readWorkerObserveTerminalTail,
   setActiveSessionsRegistry,
   sweepStaleLiveCardStatuses,
   __testOnly_setupWorkerHandlers,
@@ -157,6 +158,8 @@ import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
+import { armPreStartDiagnostic } from '../src/services/pre-start-diagnostic.js';
 import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-queue.js';
 import { CodexBridgeQueue, pruneExpiredPreStartHeadsAndEmit } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
@@ -1439,6 +1442,78 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('persists a fixed diagnostic when the exact no-receipt mark drops before its lease', async () => {
+    const turnId = 'om_deferred_no_receipt';
+    const rawFrame = { viewport: '■ unexpected status 403: never-persist-provider-body', cursor: { x: 2, y: 1 }, pane: 'same' };
+    const before = { ...rawFrame, viewport: 'empty' };
+    const detail = 'Provider API access denied (HTTP 403)';
+    const getSession = vi.mocked(sessionStore.getSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const ds = setupDs({ currentTurnId: turnId });
+    const q = new CodexBridgeQueue();
+    q.mark(turnId, 'exact input', Date.now());
+    q.beginSubmitVerification(turnId, Date.now());
+    q.finishSubmitVerification(turnId, Date.now());
+    const mark = q.peek()[0]!;
+    const classify = armPreStartDiagnostic(before, 'exact input');
+    const events: string[] = [];
+    const drop = loadWorkerFunction<(turnId: string, attempt: undefined, diagnose: boolean) => void>('dropFailedBridgeMark', {
+      structuredTurnsWithSubmitNotice: new Set(), bridgeQueue: new BridgeTurnQueue(), codexBridgeQueue: q,
+      preStartDiagnosticReaders: new WeakMap([[mark, () => classify(rawFrame)]]),
+      emitReadyCodexTurns: () => events.push('drain'),
+      send: (msg: unknown) => {
+        expect(JSON.stringify(msg)).not.toContain('never-persist-provider-body');
+        events.push('settlement');
+        (ds.worker as any).emit('message', msg);
+      },
+      log: vi.fn(),
+    });
+    try {
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+      // This removal happens while the real queue still has a live lease.
+      expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+      drop(turnId, undefined, true);
+      await flushMicrotasks();
+      expect(events).toEqual(['settlement', 'drain']);
+      expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+      expect(ds.session.lastTurn).toMatchObject({ turnId, outcome: 'interrupted', errorCode: 'no_transcript_start', detail });
+      const idle = { ...ds.session, status: 'idle' };
+      expect(deriveSessionTaskStatus(idle)).toMatchObject({ kind: 'needs_you', reason: 'interrupted', detail });
+      expect(deriveSessionTaskStatus({ ...idle, lastMessageAt: ds.session.lastTurn!.at + 1 })).toEqual({ kind: 'idle' });
+    } finally {
+      getSession.mockReset();
+      killWorker(ds);
+    }
+  });
+
+  it('discards replaced-child tail replies and releases an in-flight read on disconnect', async () => {
+    const ds = makeDs();
+    const first = ds.worker as any;
+    first.connected = true;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const pending = readWorkerObserveTerminalTail(ds, 2);
+    const query = first.send.mock.calls[0]?.[0];
+    expect(query).toMatchObject({ type: 'observe_terminal_tail', sessionId: SESSION, lines: 2 });
+    await expect(readWorkerObserveTerminalTail(ds, 2)).resolves.toBeUndefined();
+
+    const replacement = makeFakeWorker();
+    replacement.connected = true;
+    ds.worker = replacement;
+    ds.session.workerGeneration = ds.workerGeneration = 2;
+    first.emit('message', { ...query, type: 'observe_terminal_tail_result', lines: ['stale-pane'] });
+    await expect(pending).resolves.toBeUndefined();
+    const next = readWorkerObserveTerminalTail(ds, 2);
+    const nextQuery = replacement.send.mock.calls[0]?.[0];
+    expect(nextQuery).toMatchObject({ type: 'observe_terminal_tail' });
+    replacement.emit('disconnect');
+    await expect(next).resolves.toBeUndefined();
+    const final = readWorkerObserveTerminalTail(ds, 2);
+    const finalQuery = replacement.send.mock.calls[1]?.[0];
+    expect(finalQuery.requestId).not.toBe(nextQuery.requestId);
+    replacement.emit('message', { ...finalQuery, type: 'observe_terminal_tail_result', lines: ['current-pane'] });
+    await expect(final).resolves.toEqual(['current-pane']);
   });
 
   it('persists interrupted/no_transcript_start only for an ordinary pre-start expiry of the exact current turn', async () => {

@@ -23,7 +23,7 @@ export function normalizePreStartDiagnosticDetail(value: unknown): string | unde
 }
 
 function classify(line: string): PreStartDiagnostic | undefined {
-  const status = /^(?:[●⎿│┃]\s*)*(?:API Error:\s*|(?:Error: )?unexpected status\s+)(401|403|429|5[0-9]{2})(?=\s|:|$)/i.exec(line.trim())?.[1];
+  const status = /^(?:[●■⎿│┃]\s*)*(?:API Error:\s*|(?:Error: )?unexpected status\s+)(401|403|429|5[0-9]{2})(?=\s|:|$)/i.exec(line.trim())?.[1];
   switch (status) {
     case '401': return 'authentication';
     case '403': return 'permission';
@@ -69,7 +69,7 @@ export function armPreStartDiagnostic(before: PreStartDiagnosticFrame, input: st
   const excluded = visiblePreStartDiagnostics(before.viewport);
   for (const code of echoedDiagnosticCategories(input)) excluded.add(code);
   return after => after.pane === pane
-    ? after.viewport.split('\n').slice(-24).reverse().map(classify)
+    ? after.viewport.replace(/\r?\n$/, '').split('\n').slice(-24).reverse().map(classify)
       .find(code => code !== undefined && !excluded.has(code))
     : undefined;
 }

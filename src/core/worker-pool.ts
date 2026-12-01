@@ -54,6 +54,7 @@ import { codexAppSettlementOutcome } from '../services/runner-final-outcome.js';
 import { isBoundedObserveTail } from '../services/observe-terminal-tail-ipc.js';
 import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
 import { turnFailureDiagnostics } from '../services/turn-failure-diagnostics.js';
+import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -26959,7 +26960,12 @@ function setupWorkerHandlers(
         // current turn while it still represents the session state; the
         // freshness/exclusion guards live in the outcome module. Durable
         // attempts keep their own ambiguous terminal settlement above.
-        if (msg.reason === 'structured_pre_start_expired'
+        // A deferred exact receipt check may retire the mark before the
+        // lease does. Only an allowlisted, write-attributed diagnostic makes
+        // that ordinary submit failure equivalent to the no-start expiry.
+        if ((msg.reason === 'structured_pre_start_expired'
+          || (msg.reason === 'submit_failed_bridge_mark_dropped'
+            && preStartDiagnosticDetail(msg.preStartDiagnostic) !== undefined))
           && msg.dispatchAttempt === undefined
           && ownsLifecycleMutation()) {
           recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
