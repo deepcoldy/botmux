@@ -513,7 +513,9 @@ describe('hasDashboardVersionData — malformed version responses', () => {
     })).toBe(false);
     expect(hasDashboardVersionData({
       ...validStatus(),
-      cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }],
+      // cliId is the now-universal contract gate; this fixture targets the
+      // displayName type check, so it must carry a valid cliId.
+      cliUpdates: [{ cliId: 'codex', runtimeId: 'codex', displayName: { nested: true } }],
     })).toBe(false);
   });
 

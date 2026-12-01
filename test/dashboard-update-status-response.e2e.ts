@@ -49,6 +49,10 @@ describe('recovering from an unreadable version response', () => {
       await card.locator('.update-version').waitFor();
       const runtime = card.locator('.cli-runtime-updates li');
       expect(await runtime.first().textContent()).toContain('codex');
+      // The legacy row omits displayName: the head name span must render the
+      // cliId fallback ('codex') rather than an empty name.
+      const nameSpan = runtime.first().locator('.cli-runtime-update-head > span').first();
+      expect(await nameSpan.textContent()).toBe('codex');
       expect(await runtime.first().textContent()).toContain('/opt/bin/codex');
       expect(await runtime.first().textContent()).toContain('0.141.0');
       expect(writes).toEqual([]);
@@ -76,16 +80,16 @@ describe('recovering from an unreadable version response', () => {
             return route.fulfill({ json: fault === 'missing version fields' ? { ok: true }
               : fault === 'invalid installs' ? { ...status, installs: { multiple: true, entries: null } }
               : fault === 'invalid capability' ? { ...status, updateSupported: 'false', sourceReleaseAvailable: 'false' }
-              : fault === 'unreadable runtime' ? { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] }
+              : fault === 'unreadable runtime' ? { ...status, cliUpdates: [{ cliId: 'codex', runtimeId: 'codex', displayName: { nested: true } }] }
               : fault === 'poisoned backup field' ? { ...status, sourceReleaseBackup: { toString: null } }
-              : fault === 'poisoned runtime key' ? { ...status, cliUpdates: [{ runtimeId: { toString: null }, displayName: 'Codex', binPath: '/bin/codex' }] }
+              : fault === 'poisoned runtime key' ? { ...status, cliUpdates: [{ cliId: 'codex', runtimeId: { toString: null }, displayName: 'Codex', binPath: '/bin/codex' }] }
               : fault === 'poisoned cliId fallback' ? { ...status, cliUpdates: [{ cliId: { message: 'bad' }, runtimeId: 'codex', binPath: '/bin/codex', managed: true, current: '0.1.0', latest: '0.2.0', updateAvailable: false, updateCommand: null }] }
               : fault === 'missing behind flag' ? {
                   current: status.current, latest: '3.60.0', localDevInstall: false,
                   updateSupported: true, updateCommand: status.updateCommand,
                   node: status.node, installs: status.installs,
                 }
-              : { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] } });
+              : { ...status, cliUpdates: [{ cliId: 'codex', runtimeId: 'codex', displayName: { nested: true } }] } });
           }
           if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
           if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
