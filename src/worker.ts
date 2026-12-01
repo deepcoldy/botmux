@@ -15965,6 +15965,8 @@ function notifyExplicitRepliesObserved(
       type: 'explicit_reply_observed',
       turnId,
       ...(marker.messageId ? { messageId: marker.messageId } : {}),
+      ...(marker.attachmentsExpected !== undefined ? { attachmentsExpected: marker.attachmentsExpected } : {}),
+      ...(marker.deliveryReceipt ? { deliveryReceipt: marker.deliveryReceipt } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
     });

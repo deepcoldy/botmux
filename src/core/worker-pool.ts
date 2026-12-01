@@ -1,3 +1,4 @@
+import { observeRecoveryStarted } from './recovery-outcome.js';
 import { canonicalPathNearest } from './cli-identity.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
@@ -26811,6 +26812,7 @@ function setupWorkerHandlers(
         if (exactTerminal || predatesLegacyTerminal || retiredSameAttempt) {
           break;
         }
+        observeRecoveryStarted(ds, msg.turnId, workerGeneration, msg.startedAtMs);
         beginCliNotice(msg.turnId, msg.dispatchAttempt);
         if (!sessionUsesTurnTerminal(ds, botCfg)) {
           // Single-turn non-turn-terminal PTY CLIs never emit `turn_terminal` on
@@ -30664,6 +30666,13 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewReplied(msg.turnId, {
             sessionId: ds.session.sessionId,
             replyMessageId: msg.messageId,
+          });
+        }
+        if (msg.responseKind === 'final' && msg.messageId) {
+          const binding = turnResultBinding(ds, msg.turnId, undefined, workerGeneration);
+          observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
+            channel: 'im', platform: 'lark', status: msg.deliveryReceipt?.status ?? (msg.attachmentsExpected ? 'partial' : msg.attachmentsExpected === 0 || msg.terminalCarrier !== 'non_patchable' ? 'delivered' : 'unknown'),
+            messages: msg.deliveryReceipt?.messages ?? [{ messageId: msg.messageId, kind: 'primary' }],
           });
         }
         const continuation = ds.session.readonlyTaskContinuation;

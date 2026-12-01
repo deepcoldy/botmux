@@ -8,6 +8,8 @@ import {
 import { recordCrossChatFollowThreadBinding } from './cross-chat-follow-thread-store.js';
 
 export interface RecordBridgeReplyMarkerInput {
+  attachmentsExpected?: number;
+  deliveryReceipt?: BridgeSendMarker['deliveryReceipt'];
   dataDir: string;
   /** The worker session whose turn produced the visible delivery. */
   sessionId: string;
@@ -79,6 +81,8 @@ export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): Br
     sentAtMs: input.sentAtMs,
     sessionId: input.sessionId,
     deliveryKind: input.deliveryKind,
+    ...(input.attachmentsExpected !== undefined ? { attachmentsExpected: input.attachmentsExpected } : {}),
+    ...(input.deliveryReceipt ? { deliveryReceipt: input.deliveryReceipt } : {}),
     ...(input.messageId ? { messageId: input.messageId } : {}),
     ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
     ...(input.responseKind ? { responseKind: input.responseKind } : {}),

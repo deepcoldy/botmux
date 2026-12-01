@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
@@ -15,8 +20,11 @@ let ds: any;
 let registry: Map<string, DaemonSession>;
 let rows: Map<string, any>;
 let order: string[];
+let outcomeRoot: string;
 
 beforeEach(() => {
+  outcomeRoot = mkdtempSync(join(tmpdir(), 'recovery-outcome-case-'));
+  __testOnly_setRecoveryOutcomeStore(new RecoveryOutcomeStore(outcomeRoot));
   order = [];
   ds = { session: { sessionId: 'old', larkAppId: 'cli_app', status: 'active', cliId: 'codex', chatId: 'oc_chat',
     rootMessageId: 'om_root', scope: 'thread', title: 'task', ownerOpenId: 'ou_owner_b',
@@ -60,6 +68,8 @@ beforeEach(() => {
   });
   vi.spyOn(manager, 'buildFollowUpCliInput').mockImplementation((prompt, id) => ({ content: `${id}:${prompt}` }));
 });
+afterEach(() => { __testOnly_setRecoveryOutcomeStore(); rmSync(outcomeRoot, { recursive: true, force: true }); });
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('controlled failed-turn recovery', () => {

@@ -16236,12 +16236,14 @@ async function cmdSend(
     messageId: string,
     sentContent: string,
     terminalCarrier?: TurnTerminalCarrierKind,
+    deliveryEvidence?: { attachmentsExpected?: number; deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt'] },
   ): void => {
     const markerSessionId = originSessionId ?? sid;
     const markerTurnId = originTurnId ?? currentTurnId;
     try {
       recordBridgeReplyMarker({
         ...primaryMarkerMetadata(sentContent, terminalCarrier),
+        ...deliveryEvidence,
         dataDir: resolveDataDir(),
         sessionId: markerSessionId,
         sentAtMs,
@@ -17293,7 +17295,7 @@ async function cmdSend(
         // to correlate against.
         if (deliveryIpcPort && currentTurnId && targetChatId === s.chatId) {
           try {
-            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', { messageId, content: text, expectedTurnId: currentTurnId });
+            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', { messageId, content: text, expectedTurnId: currentTurnId, attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) });
             if (!res.ok) {
               const detail = await res.json().catch(() => undefined) as { error?: string } | undefined;
               throw new Error(detail?.error ?? `HTTP ${res.status}`);
@@ -17350,6 +17352,7 @@ async function cmdSend(
             (!customCard || customFinal) && !pureFileSend && !pureVideoSend
               ? 'standard_reply_card'
               : 'non_patchable',
+            { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },
           );
         });
       }
@@ -17453,7 +17456,10 @@ async function cmdSend(
       const trailingCarrierMessageId = videoMessageIds.at(-1) ?? attachmentMessageIds.at(-1);
       if (trailingCarrierMessageId
         && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
-        recordBridgeSendMarker(sentAtMs, trailingCarrierMessageId, '', 'non_patchable');
+        recordBridgeSendMarker(sentAtMs, trailingCarrierMessageId, '', 'non_patchable', {
+          attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+          deliveryReceipt: { status: 'partial', messages: [{ messageId: trailingCarrierMessageId, kind: 'attachment' }] },
+        });
       }
       // On the pure-video path the first video IS the primary message
       // (`messageId = videoResult.sent[0]` above), so listing it here would print
@@ -17463,6 +17469,14 @@ async function cmdSend(
       // caller's "one id per requested attachment" check is unaffected.
       separateAttachmentMessageIds = [...attachmentMessageIds, ...videoMessageIds]
         .filter(id => id !== messageId);
+      if (effectiveResponseKind === 'final' && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
+        recordBridgeSendMarker(sentAtMs, messageId, text, undefined, {
+          attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+          deliveryReceipt: { status: failedAttachments.length || failedVideoAttachments.length ? 'partial' : 'delivered', messages: [
+            { messageId, kind: 'primary' }, ...separateAttachmentMessageIds.map(id => ({ messageId: id, kind: 'attachment' as const })),
+          ] },
+        });
+      }
       if (separateAttachmentMessageIds.length > 0
         && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
         await recordStructuredSendReceipts(

@@ -236,6 +236,8 @@ export function bridgePostText(finalText: string, adoptMode: boolean): string {
 }
 
 export interface BridgeSendMarker {
+  attachmentsExpected?: number;
+  deliveryReceipt?: { status: 'delivered' | 'partial' | 'unknown'; messages: Array<{ messageId: string; kind: 'primary' | 'attachment' }> };
   sentAtMs: number;
   /** Owning worker session. Older markers omit this and remain window-gated. */
   sessionId?: string;
