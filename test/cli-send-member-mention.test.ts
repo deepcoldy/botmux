@@ -13,7 +13,7 @@ import { MANAGED_ORIGIN_PROOF_DOMAIN, writeManagedOriginAttestationProof } from 
 import { settleScheduledSend } from '../src/core/scheduled-send.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 
-function send(scenario: 'unique' | 'duplicate' | 'missing') {
+function send(scenario: 'unique' | 'duplicate' | 'missing', identifier = 'recipient@example.com') {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-member-mention-'));
   try {
     const botsPath = join(dir, 'bots.json');
@@ -29,7 +29,7 @@ function send(scenario: 'unique' | 'duplicate' | 'missing') {
       },
     });
     return spawnSyncTsScript(fileURLToPath(new URL('./fixtures/send-member-mention-capture.ts', import.meta.url)), [
-      'send', '--mention', 'recipient@example.com:Recipient', 'Please review @Recipient',
+      'send', '--mention', `${identifier}:Recipient`, 'Please review @Recipient',
     ], {
       env: {
         PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: join(dir, 'data'), BOTS_CONFIG: botsPath,
@@ -45,6 +45,23 @@ function send(scenario: 'unique' | 'duplicate' | 'missing') {
 }
 
 describe('cmdSend member display-name fallback', () => {
+  it('rejects the incident truncated open_id before any resolution or message send', () => {
+    const result = send('unique', 'ou_40b333f68418818c8879ca170af');
+    expect(result.status, String(result.stderr)).toBe(2);
+    expect(String(result.stderr)).toContain('botmux bots list');
+    expect(String(result.stdout)).not.toContain('CONTACT_LOOKUP=');
+    expect(String(result.stdout)).not.toContain('MEMBER_LOOKUP=');
+    expect(String(result.stdout)).not.toContain('CAPTURE_MESSAGE=');
+  });
+
+  it('delivers a complete literal open_id unchanged without contact lookup', () => {
+    const identifier = 'ou_0123456789abcdef0123456789abcdef';
+    const result = send('unique', identifier);
+    expect(result.status, String(result.stderr)).toBe(0);
+    expect(String(result.stdout)).toContain(`<at id=${identifier}></at>`);
+    expect(String(result.stdout)).not.toContain('CONTACT_LOOKUP=');
+  });
+
   it('delivers a real mention when contact lookup misses but the chat name is unique', () => {
     const result = send('unique');
     expect(result.status, String(result.stderr)).toBe(0);

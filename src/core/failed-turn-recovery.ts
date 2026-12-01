@@ -236,6 +236,7 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
     errorCode: `${ds.usageLimit.kind}_limited`,
   }, {
     userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput,
+    isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
     hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
     codexAppInput: ds.lastCodexAppInput,
     attachments: ds.session.lastAttachments, trustedCaller: caller, silent: isSilentScheduledTurn(ds, turnId),
@@ -328,6 +329,7 @@ export function recordFailedTurnTerminal(
     ?? (originalTurnId ? failedTurnCrossChatOrigin(ds.session, originalTurnId) : undefined);
   const record = buildFailedTurnRecord({ ...terminal, status: terminal.status }, {
     userPrompt: ds.lastUserPrompt, cliInput: ds.lastCliInput,
+    isFollowUp: ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp,
     hookEnvelope: ds.lastHookEnvelope ?? ds.session.lastHookEnvelope,
     codexAppInput: ds.lastCodexAppInput,
     attachments: ds.session.lastAttachments, trustedCaller: context.caller, silent: context.silent,
@@ -512,9 +514,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             larkAppId: target.larkAppId, chatId: target.chatId, cliId: target.session.cliId,
             locale: localeForBot(target.larkAppId), turnId, codexAppText: codexAppInput?.text,
             attachments: record.attachments,
+            isRefork: true,
           })
           : {
             content: record.cliInput,
+            ...(record.isFollowUp ? { isFollowUp: true as const } : {}),
             ...(codexAppInput ? { codexAppInput } : {}),
             ...(record.attachments?.length ? { attachments: structuredClone(record.attachments) } : {}),
           };

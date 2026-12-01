@@ -1,3 +1,4 @@
+import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -1008,9 +1009,14 @@ export interface BackgroundWaitCardLabel {
 }
 
 export interface ActivityCardLabel {
+  waiting?: SessionWaiting;
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
+  todos?: RemoteRunnerTurnTodos;
+  /** Idle replacement label may co-occur on a combined label object. */
+  idleLabel?: IdleCardLabel;
 }
 
 /** 普通轮次因暂态模型服务故障中断、自动续跑正在等上游恢复（续跑处于 backoff）。
@@ -1046,7 +1052,8 @@ export interface IdleTodosCardLabel {
 
 /** 卡头的替代标签：idle 专用的 {@link IdleCardLabel}、{@link IdleTodosCardLabel}、
  *  {@link RecoveryWaitCardLabel}、{@link BackgroundWaitCardLabel}、
- *  {@link ActivityCardLabel}、{@link StartupStageCardLabel} 或 {@link WorkingElapsedCardLabel}。 */
+ *  {@link ActivityCardLabel}、{@link StartupStageCardLabel}、{@link WorkingElapsedCardLabel}
+ *  或 {@link WaitingCardLabel}。各字段可跨接口共存，消费侧按 `in` 守卫分别提取。 */
 export type StreamCardLabel =
   | IdleCardLabel
   | IdleTodosCardLabel
@@ -1054,7 +1061,15 @@ export type StreamCardLabel =
   | ActivityCardLabel
   | RecoveryWaitCardLabel
   | StartupStageCardLabel
-  | WorkingElapsedCardLabel;
+  | WorkingElapsedCardLabel
+  | WaitingCardLabel;
+
+/** #4053 等待原因标签（无执行活动时）；可与 Remote Runner TODO / idle 替代标签共存。 */
+export interface WaitingCardLabel {
+  waiting: SessionWaiting;
+  todos?: RemoteRunnerTurnTodos;
+  idleLabel?: IdleCardLabel;
+}
 
 const KNOWN_STARTUP_STAGES: ReadonlySet<string> = new Set(REMOTE_RUNNER_STARTUP_STAGES);
 
@@ -1100,6 +1115,13 @@ function renderRemoteTurnTodosMarkdown(
   return [header, ...lines].join('\n');
 }
 
+function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): SessionWaiting | undefined {
+  if (!label || typeof label !== 'object' || !('waiting' in label)) return undefined;
+  const waiting = normalizeSessionWaiting(label.waiting);
+  if (!waiting || !sessionWaitingMatchesCardStatus(waiting.reason, status)) return undefined;
+  return waiting;
+}
+
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
   if (status !== 'idle' || !label || typeof label !== 'object' || !('recoveryAt' in label)) return undefined;
@@ -1130,6 +1152,16 @@ export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: bo
 /** Header status label for a streaming/snapshot card. Shared by the live card
  *  and the private snapshot so the two never drift. */
 function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState | undefined, locale?: Locale, idleLabel?: boolean | StreamCardLabel): string {
+  const waiting = waitingCardLabel(status, idleLabel);
+  // cli_start keeps the canonical starting header (「启动中…」/「Starting…」):
+  // restored/not-yet-initialized cards and the #4067 restored-card contract
+  // rely on that exact status label. The wait reason/elapsed/hint still render
+  // in the botmux_stream_waiting body line below.
+  if (waiting && waiting.reason !== 'cli_start'
+    && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
+      && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
+    return t(`card.wait.${waiting.reason}`, undefined, locale);
+  }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
   const recoveryWait = recoveryWaitLabel(status, idleLabel);
@@ -1196,6 +1228,9 @@ function pushStreamBody(
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
+  const waiting = waitingCardLabel(status, activity);
+  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''
@@ -1888,7 +1923,7 @@ export interface RepoSelectRecovery {
   opening?: boolean;
 }
 
-function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery): string {
+function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery, recent: readonly ProjectInfo[] = []): string {
   const currentMarker = t('card.repo.current_marker', undefined, locale);
   const options = projects.map((p, i) => {
     const currentTag = p.path === currentPath ? currentMarker : '';
@@ -1987,6 +2022,18 @@ function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | und
       {
         tag: 'hr',
       },
+      ...(recent.length > 0 ? [{
+        tag: 'action',
+        actions: [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: t('card.repo.recent', undefined, locale) },
+          options: recent.map(p => ({
+            text: { tag: 'plain_text', content: `${p.name} (${p.branch})` },
+            value: p.path,
+          })),
+          value: { key: 'repo_switch', root_id: rootMessageId ?? '' },
+        }],
+      }] : []),
       // A recovery card is published with whatever the scan finds, possibly
       // nothing; it then offers manual entry (below) instead of an empty select.
       ...(options.length > 0 || !recovery ? [{
@@ -2166,13 +2213,20 @@ export const REPO_SELECT_CARD_MAX_BYTES = 80_000;
  *  `/repo <N>` indexes through lastRepoScan, so a visible option means the same
  *  thing before and after a truncation. The scanner sorts repos ahead of
  *  worktrees, so in practice the tail that goes is worktrees. */
-export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery): string {
+export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery, recent?: readonly ProjectInfo[]): string {
+  let shortcuts = recent;
   const render = (visible: number): string =>
-    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery);
+    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery, shortcuts);
   const fits = (json: string): boolean => Buffer.byteLength(json, 'utf-8') <= REPO_SELECT_CARD_MAX_BYTES;
 
   const full = render(projects.length);
   if (fits(full)) return full;
+  // Optional shortcuts must leave enough room for a usable scanner result.
+  if (shortcuts?.length && !fits(render(1))) {
+    shortcuts = undefined;
+    const regular = render(projects.length);
+    if (fits(regular)) return regular;
+  }
 
   // Largest head slice that fits. Option size varies (name, branch, path), so
   // search rather than divide by an assumed per-option cost. Floor at 1: an

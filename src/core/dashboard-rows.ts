@@ -9,6 +9,7 @@ import type { WorkspaceMetadata } from './workspace-metadata.js';
 // module so worker-pool can import the composer without pulling in the IPC
 // server (which itself imports worker-pool — that would be a cycle).
 import type { DaemonSession } from './types.js';
+import { sessionWaiting, type SessionWaiting } from './session-waiting.js';
 import type { SessionLastTurn } from './session-task-status.js';
 import type { CodexAppDispatchLedgerEntry, ReplyTargetEntry, Session, StreamStatus } from '../types.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -38,6 +39,7 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  waiting?: SessionWaiting | null;
   /** Current-turn execution observation (working rows only). */
   executionActivity?: ExecutionActivity;
   /** Display-only latest activity: the last routed input or a later real CLI
@@ -399,6 +401,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
   const topicLink = sessionThreadLink(ds.session, brand);
   const topicId = sessionThreadId(ds.session);
   const executionActivity = sessionExecutionActivity(ds);
+  const waiting = sessionWaiting(ds);
   const lastMessageAt = sessionLastActivityAtMs(ds.session) || ds.lastMessageAt;
   const lastActivityAt = Math.max(lastMessageAt || 0, executionActivity?.lastProgressAtMs ?? 0);
   const status: SessionRow['status'] = ds.session.queued
@@ -439,6 +442,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     lastMessageAt,
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
     ...(executionActivity ? { executionActivity } : {}),
+    waiting: waiting ?? null,
     workingDir: ds.workingDir,
     chatId: ds.chatId,
     chatType: ds.chatType,

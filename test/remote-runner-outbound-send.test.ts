@@ -132,7 +132,7 @@ process.stdout.write(JSON.stringify({ success: true, messageId: 'om_explicit_men
       content: '请查看',
       responseKind: 'auxiliary',
       mention: 'explicit',
-      mentions: ['ou_target:Target', 'target@example.com:Target by email'],
+      mentions: ['ou_b8c81b8315f2047c211d72974c326615:Target', 'target@example.com:Target by email'],
     }, {
       sessionId: 'session-explicit',
       turnId: 'turn-explicit',
@@ -143,7 +143,7 @@ process.stdout.write(JSON.stringify({ success: true, messageId: 'om_explicit_men
     expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual([
       'send', '--remote-runner-outbound',
       '--response-kind', 'auxiliary',
-      '--mention', 'ou_target:Target',
+      '--mention', 'ou_b8c81b8315f2047c211d72974c326615:Target',
       '--mention', 'target@example.com:Target by email',
       '--content-file', expect.any(String),
       '--session-id', 'session-explicit',
@@ -169,7 +169,7 @@ process.stdout.write(JSON.stringify({ success: true, messageId: 'om_final' }) + 
       content: '最终正文',
       responseKind: 'final',
       mention: 'explicit',
-      mentions: ['ou_target:Target'],
+      mentions: ['ou_b8c81b8315f2047c211d72974c326615:Target'],
     }, {
       sessionId: 'session-final',
       turnId: 'turn-final',
@@ -180,7 +180,7 @@ process.stdout.write(JSON.stringify({ success: true, messageId: 'om_final' }) + 
     expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual([
       'send', '--remote-runner-outbound',
       '--response-kind', 'final',
-      '--mention', 'ou_target:Target',
+      '--mention', 'ou_b8c81b8315f2047c211d72974c326615:Target',
       '--content-file', expect.any(String),
       '--session-id', 'session-final',
     ]);
