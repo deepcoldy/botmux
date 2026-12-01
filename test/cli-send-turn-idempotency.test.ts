@@ -294,6 +294,58 @@ describe('botmux send per-turn final idempotency', () => {
   }
 
   it.each([
+    ['image', (f: { root: string }, attempt: number, bytes: string) => ['--images', restage(f, attempt, 'image.png', bytes)]],
+    ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
+    ['video', (f: { root: string }, attempt: number, bytes: string) => [
+      '--videos', restage(f, attempt, 'replay.mp4', bytes),
+      '--video-covers', restage(f, attempt, 'cover.png', `cover-${bytes}`),
+    ]],
+  ] as const)('replays a promoted final with a restaged %s attachment', (_kind, attach) => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      const first = f.run('auxiliary', 'answer with attachment', attach(f, 1, 'same-bytes'));
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests.length).toBeGreaterThan(0);
+      const committed = new TurnSendLedger(f.dataDir).read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const retry = f.run('final', 'answer with attachment', attach(f, 2, 'same-bytes'));
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(JSON.parse(String(retry.result.stdout).trim().split('\n').at(-1)!))
+        .toMatchObject({ replayed: true, messageId: committed?.messageId });
+      expect(retry.requests).toEqual([]);
+
+      const changed = f.run('final', 'answer with attachment', attach(f, 3, 'other-bytes'));
+      expect(changed.result.status).toBe(2);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  it('keeps an auxiliary follow-up distinct once the promoted final is committed', () => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      expect(f.run('auxiliary', 'promoted final').result.status).toBe(0);
+      const ledger = new TurnSendLedger(f.dataDir);
+      const committed = ledger.read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const followUp = f.run('auxiliary', 'separate follow-up');
+      expect(followUp.result.status, String(followUp.result.stderr)).toBe(0);
+      expect(followUp.requests).toHaveLength(1);
+      expect(ledger.read(key)?.final).toEqual(committed);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 40_000);
+
+  it.each([
     ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
     ['video', (f: { root: string }, attempt: number, bytes: string) => [
       '--videos', restage(f, attempt, 'replay.mp4', bytes),

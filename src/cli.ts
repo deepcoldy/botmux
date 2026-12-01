@@ -14671,6 +14671,27 @@ async function cmdSend(
         dispatchAttempt: originDispatchAttempt,
       }
     : undefined;
+  try {
+    await turnSendLedger.pruneCompletedIfDue();
+  } catch (error) {
+    // Retention is maintenance, never part of send correctness. Keep the
+    // completed/in-flight records fail-closed and let this send proceed.
+    // A write-sandboxed CLI is granted only its own session directory, so the
+    // shared root sweep is expected to be refused there; unsandboxed sends and
+    // the operator command still sweep every session. Stay quiet in that case
+    // rather than print a spurious warning on every sandboxed send.
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
+      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // Decide the final role before fingerprinting any attachment for replay.
+  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
+    const prior = turnSendLedger.read(turnSendKey);
+    if (!prior?.final) {
+      effectiveResponseKind = 'final';
+    }
+  }
   // Relay staging paths and mtimes are attempt-local. Durable final replay must
   // identify attachments by bytes so the same sandbox request can recover after
   // a lost relay response without being rejected as a different attachment.
@@ -14757,26 +14778,6 @@ async function cmdSend(
       videos: durableVideoIdentities,
     },
   });
-  try {
-    await turnSendLedger.pruneCompletedIfDue();
-  } catch (error) {
-    // Retention is maintenance, never part of send correctness. Keep the
-    // completed/in-flight records fail-closed and let this send proceed.
-    // A write-sandboxed CLI is granted only its own session directory, so the
-    // shared root sweep is expected to be refused there; unsandboxed sends and
-    // the operator command still sweep every session. Stay quiet in that case
-    // rather than print a spurious warning on every sandboxed send.
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
-      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
-    const prior = turnSendLedger.read(turnSendKey);
-    if (!prior?.final) {
-      effectiveResponseKind = 'final';
-    }
-  }
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)
