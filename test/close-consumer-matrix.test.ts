@@ -327,6 +327,15 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
   },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
+  },
 };
 
 function walk(dir: string): string[] {

@@ -3373,12 +3373,12 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
     codexServiceTierBadge(effectiveCliId, ds.codexServiceTier),
     streamCardLabel(ds),
     dshRuntimeForSession(ds),
-    resolveHiddenStreamingCardButtons(botCfg),
+    resolveHiddenStreamingCardButtons(getBot(ds.larkAppId).config),
     false,
     substituteCardControlFor(ds),
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
-    resolveStreamingCardFoldedLayout(botCfg),
+    resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
