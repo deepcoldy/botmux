@@ -546,11 +546,16 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             turnId, trustedCaller: recoveredCaller, atMostOnce: true }, {
             onAdmission: admission => {
               rejected = admission === 'rejected';
-              if (admission === 'accepted') handoff?.();
+              if (admission === 'accepted') handoff?.accepted();
+              else if (admission === 'deferred') handoff?.deferred();
+              else handoff?.rejected();
             },
           });
-        if (!accepted || rejected) return setState('dispatch_unknown');
-        if (willUseLiveWorker) handoff?.();
+        if (!accepted || rejected) {
+          handoff?.rejected();
+          return setState('dispatch_unknown');
+        }
+        if (willUseLiveWorker) handoff?.accepted();
         rememberLastCliInput(target, record.userPrompt, dispatchInput, turnId);
         if (target.streamCardPending) advancePendingStreamingCardTurn(target);
         store.updateSession(target.session);

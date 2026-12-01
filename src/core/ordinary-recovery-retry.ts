@@ -161,11 +161,16 @@ export async function retryOrdinaryRecoveryNotice(
         deferDuringDeviceIsolation: false,
         onAdmission: admission => {
           rejected = admission === 'rejected';
-          if (admission === 'accepted') handoff();
+          if (admission === 'accepted') handoff.accepted();
+          else if (admission === 'deferred') handoff.deferred();
+          else handoff.rejected();
         },
       });
-    if (!accepted || rejected) throw new Error('worker refused the re-delivery');
-    if (willUseLiveWorker) handoff();
+    if (!accepted || rejected) {
+      handoff.rejected();
+      throw new Error('worker refused the re-delivery');
+    }
+    if (willUseLiveWorker) handoff.accepted();
     rememberLastCliInput(ds, userPrompt, replayed, turnId);
     const settled = updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
       if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
