@@ -89,8 +89,9 @@ describe('dashboard history pagination in Chromium', () => {
 
   it('finds an archived session by title without paging through unrelated closed sessions', async () => {
     requests.length = 0;
+    // Leave any reused hash page before mounting the app exactly once.
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions');
-    await page.reload();
     await page.getByRole('button', { name: '加载更早的已关闭会话' }).waitFor();
     await page.getByRole('searchbox').fill('monthly reconciliation');
     const match = page.getByText('Archived monthly reconciliation', { exact: true }).first();
@@ -107,8 +108,8 @@ describe('dashboard history pagination in Chromium', () => {
   it('starts archive search only when the current view includes closed sessions and keeps Bot filters applied', async () => {
     requests.length = 0;
     await page.clock.install();
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions');
-    await page.reload();
     await page.getByRole('button', { name: '加载更早的已关闭会话' }).waitFor();
     await page.getByRole('button', { name: '表格', exact: true }).click();
     await page.getByRole('searchbox').fill('monthly reconciliation');
