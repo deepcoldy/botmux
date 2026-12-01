@@ -2,7 +2,7 @@
 import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
-import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
+import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
@@ -857,6 +857,7 @@ import {
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
 import { registerScratchView, scratchViewPath, scratchLinuxMappings } from './services/scratch-host-view.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from './services/atomcode-sessions.js';
 import {
   reconcileSandboxTreeFlavour,
   recordedSandboxTreeFlavour,
@@ -3265,13 +3266,11 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   }
   if ((resolvedDelivery.responseKind ?? 'final') === 'final') {
     const terminal = trustedResultTerminalObservation(response.messageIds);
-    send({
-      type: 'explicit_reply_observed',
-      turnId: identity.turnId,
-      messageId: terminal.messageId,
-      responseKind: 'final',
-      terminalCarrier: terminal.terminalCarrier,
-    });
+    notifyExplicitRepliesObserved(identity.turnId, [{
+      sentAtMs: Date.now(), deliveryKind: 'current_session_send', turnId: identity.turnId,
+      messageId: terminal.messageId, responseKind: 'final', terminalCarrier: terminal.terminalCarrier,
+      ...(identity.dispatchAttempt !== undefined ? { dispatchAttempt: identity.dispatchAttempt } : {}),
+    }], identity.dispatchAttempt);
   }
   return {
     delivered: true as const,
@@ -3503,6 +3502,7 @@ function refreshCliPluginGeneration(
     replacesPriorGeneration: cfg.resume === true,
     hostMcpEnabled: !cfg.bytedcliContainment,
     hostReadOnlyMcpTools: cfg.bytedcliContainment?.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     promptInjection: cfg.promptInjection,
     compactCatalog: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
@@ -3594,7 +3594,7 @@ async function prepareCliPluginGenerationAndGateway(
     if ((cfg.backendType ?? config.daemon.backendType) === 'tmux') {
       assertManagedTmuxInstanceIdentity(cfg);
     }
-    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
       const gateway = adapter.mcpGateway;
       const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
       const report = withFileLockSync(instanceConfig, () => ensureGatewayEntry({
@@ -3605,7 +3605,7 @@ async function prepareCliPluginGenerationAndGateway(
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
-  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostReadOnlyMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools);
+  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostRestrictedMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools, cfg.protectedMcpPolicy);
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
     try {
@@ -3674,7 +3674,7 @@ async function prepareCliPluginGenerationAndGateway(
  *  inject the per-turn host-signed caller — the reattach path must not lose it. */
 async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<void> {
   const strictConfig = lastInitConfig?.bytedcliContainment;
-  if (strictConfig) assertHostReadOnlyMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools);
+  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, lastInitConfig?.protectedMcpPolicy);
   sessionMcpGatewayHost = await startSessionMcpGatewayHost({
     sessionId,
     dataDir: config.session.dataDir,
@@ -3689,6 +3689,20 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
           const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
           return !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId)
             && approvedReadOnlyTools(global.bytedcliBroker?.hostReadOnlyMcpTools, pluginId).includes(toolName);
+        } catch { return false; }
+      },
+      authorizeProtected: (pluginId: string, capabilityId: string, identity: GatewayTrustedTurnIdentity): boolean => {
+        try {
+          const cfg = lastInitConfig;
+          if (!cfg || !isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope)) return false;
+          const frozen = cfg.protectedMcpPolicy?.capabilities.find(capability => capability.id === capabilityId
+            && capability.allowedPluginIds.includes(pluginId));
+          const global = readGlobalConfig({ fresh: true });
+          const live = global.protectedMcpCapabilities?.[capabilityId];
+          const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+          return !!frozen && live?.enabled === true && live.allowedPluginIds.includes(pluginId)
+            && live.containmentProfile === frozen.containmentProfile && live.principal === frozen.principal
+            && !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId);
         } catch { return false; }
       },
     } } : {}),
@@ -10101,10 +10115,12 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   const sessionOrigin = workerSessionEventScope?.origin(identity.turnId, identity.dispatchAttempt)
     ?? (binding && identity.turnId && identity.turnId === currentBotmuxTurnId
       ? { bindingId: binding.bindingId, runtime: binding.runtime, execution: workerSessionEventScope?.executionForTurn(identity.turnId, identity.dispatchAttempt) } : undefined);
+  const protectedExecutionActive = !lastInitConfig?.bytedcliContainment
+    || isCurrentReadOnlyMcpExecution({ ...identity, sessionOrigin }, workerSessionEventScope);
   return {
     ...identity,
     protectedMcpContainmentActiveCapabilityIds: [
-      ...localProtectedMcpContainmentActiveCapabilityIds,
+      ...(protectedExecutionActive ? localProtectedMcpContainmentActiveCapabilityIds : []),
     ],
     ...(sessionOrigin ? { sessionOrigin } : {}),
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
@@ -16110,12 +16126,27 @@ function currentTurnHasFinalEvidence(): boolean {
 function notifyExplicitRepliesObserved(
   turnId: string,
   markers: readonly BridgeSendMarker[],
+  resultDispatchAttempt?: number,
 ): void {
   for (const marker of markers) {
+    // A borrowed superseded final proves the successor's result, not a hybrid
+    // of successor turnId and predecessor attempt. Only an exact own-identity
+    // marker keeps its attempt; legacy and older-attempt markers use the result.
+    const ownExactIdentity = marker.turnId === turnId && marker.dispatchAttempt === resultDispatchAttempt;
+    const dispatchAttempt = ownExactIdentity ? marker.dispatchAttempt : resultDispatchAttempt;
     send({
       type: 'explicit_reply_observed',
       turnId,
       ...(marker.messageId ? { messageId: marker.messageId } : {}),
+      ...(marker.attachmentsExpected !== undefined ? { attachmentsExpected: marker.attachmentsExpected } : {}),
+      ...(marker.deliveryReceipt ? { deliveryReceipt: marker.deliveryReceipt } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(marker.deliveryKind ? { deliveryKind: marker.deliveryKind } : {}),
+      ...(marker.targetChatId ? { targetChatId: marker.targetChatId } : {}),
+      ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
+      ...(marker.targetSessionId ? { targetSessionId: marker.targetSessionId } : {}),
+      ...(marker.terminalIndependent ? { terminalIndependent: true as const } : {}),
+      ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
     });
@@ -16214,6 +16245,7 @@ function deliverRemoteTurnFinal(
   notifyExplicitRepliesObserved(
     turnId,
     attributableExplicitReplyMarkersForTurnWindow(turnId, gateInput, undefined, markers, adoptMode),
+    dispatchAttempt,
   );
   if (shouldSuppressBridgeEmit(gateInput, undefined, markers, adoptMode, replyDeliveryMode())) {
     log(
@@ -18035,9 +18067,16 @@ function localPassthroughClaudePreStartBlocksReady(): boolean {
   return true;
 }
 
-function deferClaudePtyReadyWhileStarting(): boolean {
+function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartEvidence): boolean {
+  if (expectedWrite) {
+    if (idleDetector !== expectedWrite.detector || backend !== expectedWrite.backend
+      || cliSpawnGeneration !== expectedWrite.key.cliGeneration) return false;
+    // A fast turn may already have reached the transcript before this status.
+    try { bridgeIngest(); } catch { /* best effort */ }
+  }
   const current = currentClaudePtyStartEvidence();
   if (!current) return false;
+  if (expectedWrite && (current.head !== expectedWrite.head || current.writeAt !== expectedWrite.writeAt)) return false;
   const { head, key, writeAt, webAtWrite, interruptAtWrite } = current;
   const remainingMs = writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now();
   if (remainingMs <= 0 || webAtWrite !== webTerminalInputGeneration
@@ -19390,6 +19429,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
+      turn.dispatchAttempt,
     );
 
     const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
@@ -24298,7 +24338,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     for (const marker of [...supersededFinalMarkers, ...foldedHostFinalMarkers]) {
       if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
     }
-    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers);
+    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers, turn.dispatchAttempt);
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
     }
@@ -30258,6 +30298,7 @@ async function handleTrustedCodexAppMarker(
         attributableExplicitReplyMarkersForTurnWindow(
           turnId, gateInput, completedAtMs + 5_001, suppressMarkers, false,
         ),
+        dispatchAttempt,
       );
       suppressDelivery = suppressDelivery || shouldSuppressBridgeEmit(
         gateInput,
@@ -35400,6 +35441,11 @@ async function flushPending(): Promise<void> {
         markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
         });
+        if (claudeBridgeActive && idleDetector) {
+          const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
+          idleDetector.noteClaudePtyWrite(start && start.head.turnId === item.turnId
+            ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
+        }
         resetFinalTransitionRetryBackoff();
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
@@ -40254,7 +40300,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : join(botHome, 'codex', 'config.toml');
@@ -41392,7 +41438,11 @@ async function spawnCliBody(
     && !effectiveCliSessionId
     && cliAdapter.resumeRequiresCliSessionId === true;
   let tier1ProbeFalse = false;
-  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId) {
+  // AtomCode sessions created in scratch mode live inside the per-session COW
+  // overlay, which is mounted later in spawnCli; probing the host ATOMCODE_HOME
+  // here would falsely demote valid scratch resumes (Tier 2 still guards loops).
+  const skipTier1ScratchProbe = shouldSkipAtomcodeScratchResumeProbe(effectiveCliId, scratchRequested);
+  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
@@ -41438,6 +41488,15 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    if (effectiveCliId === 'atomcode') {
+      // AtomCode creates its replacement ACP session lazily on the next turn;
+      // clear the stale wire ID now so an interim /cd, /model, or /restart
+      // cannot resurrect the dropped conversation or trigger redundant notices.
+      cfg.cliSessionId = undefined;
+      if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+        lastInitConfig.cliSessionId = undefined;
+      }
+    }
     if (cfg.cliId === 'zcode') {
       // The recorded native conversation is gone; let the hook bind the new one
       // instead of silently discarding every later identity/receipt event.
@@ -42133,6 +42192,7 @@ async function spawnCliBody(
     backendType: effectiveBackendType, cliId: cfg.cliId, sandbox: sandboxMode,
     hostMcpRuntime: mcpRuntimeManifest, hostMcpEntries: mcpRuntimeManifest?.entries.length,
     hostReadOnlyMcpTools: cfg.bytedcliContainment.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     identityModel: childIdentityModel, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback });
   if (process.env.SESSION_DATA_DIR) {
     send({
@@ -45942,7 +46002,7 @@ async function spawnCliBody(
     claudeTranscriptTurnEnd.reset();
     wireIdleDetectorBusyTransition(idleDetector, `${cliName()} PTY`);
     idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
-      log('Prompt detected (idle)');
+      log(`Prompt detected (idle) source=${evidenceSource}`);
       // Snapshot-only backends (ZMX) must complete one authoritative refresh
       // before a turn is declared idle, or a final burst lands after finalize.
       const idleBackend = backend;
@@ -51306,6 +51366,12 @@ function emitTurnTerminal(
 }
 
 function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
+  if (msg.type === 'ready' || msg.type === 'screen_update' || msg.type === 'screenshot_uploaded') {
+    // A warm reattach observes the SAME live CLI; a fresh spawn never carries
+    // this marker. The daemon uses it to carry prompt-cache keep-alive
+    // attribution across the Node worker replacement before projecting status.
+    return lastSpawnPersistentReattach ? { ...msg, persistentReattach: true } : msg;
+  }
   if (msg.type !== 'final_output') return msg;
   // Signed Codex finals already freeze the native completion instant. Other
   // bridges sample their exact turn before emitTurnTerminal consumes the clock.
