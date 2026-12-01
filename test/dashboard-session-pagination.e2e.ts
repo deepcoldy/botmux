@@ -74,8 +74,8 @@ describe('dashboard history pagination in Chromium', () => {
   it('offers a targeted retry after the link lookup fails and opens the same session', async () => {
     requests.length = 0;
     failSingleSessionRead = true;
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions?session=s-0069');
-    await page.reload();
     const retry = page.getByRole('button', { name: '重试打开会话' });
     await retry.waitFor({ timeout: 3000 });
     expect(new URL(page.url()).hash).toBe('#/sessions?session=s-0069');
@@ -96,13 +96,13 @@ describe('dashboard history pagination in Chromium', () => {
     let releaseRead!: () => void;
     holdSingleSessionRead = new Promise(resolve => { releaseRead = resolve; });
     try {
+      await page.goto('about:blank');
       await page.goto('http://pagination.test/#/sessions?session=s-0070&from=fixture');
-      await page.reload();
       await expect.poll(() => requests).toContain('?view=single&sessionId=s-0070');
       await page.getByRole('button', { name: '忽略会话链接' }).click();
       releaseRead();
       await page.waitForFunction(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.has('s-0070'));
-      expect(await page.getByRole('dialog').filter({ hasText: 'Fixture session 70' }).count()).toBe(0);
+      expect(await page.locator('#drawer[open]').count()).toBe(0);
       expect(await page.locator('.sessions-link-feedback').count()).toBe(0);
       expect(new URL(page.url()).hash).toBe('#/sessions?from=fixture');
     } finally {
@@ -114,8 +114,8 @@ describe('dashboard history pagination in Chromium', () => {
   it('starts with 69 active and 50 closed rows, loads one history page per click, and resolves old deep links', async () => {
     requests.length = 0;
     failSingleSessionRead = false;
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions');
-    await page.reload();
     const more = page.getByRole('button', { name: '加载更早的已关闭会话' });
     await more.waitFor();
     expect(requests).toEqual(['?view=board']);
@@ -136,8 +136,8 @@ describe('dashboard history pagination in Chromium', () => {
     await page.waitForFunction(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.size === 169);
     expect(requests).toHaveLength(2);
     expect(requests[1]).toContain('view=closed&cursor=');
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions?session=s-0069');
-    await page.reload();
     await page.waitForFunction(() => (window as unknown as { fixtureStore?: { sessions: Map<string, unknown> } }).fixtureStore?.sessions.has('s-0069'));
     expect(requests).toContain('?view=single&sessionId=s-0069');
     await page.getByText('Fixture session 69', { exact: true }).first().waitFor();
