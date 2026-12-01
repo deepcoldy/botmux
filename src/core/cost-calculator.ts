@@ -81,6 +81,16 @@ export interface SessionUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   costCny?: number;
+  /**
+   * Claude Code only: true when the latest `system/compact_boundary` marker is
+   * later in the transcript than the last main-chain context usage. In the
+   * window after `/compact` and before the next API response the statusline
+   * emits all-zero `current_usage` with the SAME session id/path, while
+   * `context.usedTokens` is still the pre-compact measurement; aggregation
+   * must not feed that stale value into a placeholder-zero fallback. False
+   * once a post-compact usage exists, and always absent/false for other CLIs.
+   */
+  contextCompactResetPending?: boolean;
 }
 
 /** What `SessionUsageSnapshot.context` was measured from, for `botmux observe`.
@@ -277,6 +287,14 @@ interface TokenUsageAggregate {
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
   compactions: number;
+  /** Monotonic fold ordinal of every Claude entry line (order within one read). */
+  lineOrdinal: number;
+  /** Fold ordinal of the latest `system/compact_boundary` marker (0 = none). */
+  lastCompactBoundaryOrdinal: number;
+  /** Fold ordinal of the latest main-chain assistant usage that set
+   *  `latestContextUsage` (0 = none). Comparing the two ordinals tells whether
+   *  the last context measurement predates the latest compact reset. */
+  lastContextUsageOrdinal: number;
   latestCodexUsageSource: UsageSourceRecord | null;
   latestContextUsageSource: UsageSourceRecord | null;
   modelSource: UsageSourceRecord | null;
@@ -353,6 +371,9 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestContextUsage: null,
     latestContextAtMs: null,
     compactions: 0,
+    lineOrdinal: 0,
+    lastCompactBoundaryOrdinal: 0,
+    lastContextUsageOrdinal: 0,
     latestCodexUsageSource: null,
     latestContextUsageSource: null,
     modelSource: null,
@@ -365,12 +386,16 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
 /** Claude Code / Seed: one JSONL line per content block; blocks of the same
  *  turn repeat the same message.id and usage snapshot — count once per id. */
 function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry: any): void {
+  agg.lineOrdinal += 1;
   // A compaction leaves exactly one system/compact_boundary marker (the summary
   // and the post-compact messages are separate lines), so each marker is one
   // compaction. It does not touch the latest context measurement: the next
-  // assistant message supersedes it.
+  // assistant message supersedes it. The marker's fold ordinal is recorded so
+  // callers can tell the post-/compact all-zero statusline window (same native
+  // session identity, but the last usage is pre-compact) from a live session.
   if (entry?.type === 'system' && entry?.subtype === 'compact_boundary') {
     agg.compactions++;
+    agg.lastCompactBoundaryOrdinal = agg.lineOrdinal;
     return;
   }
   // A *real* new prompt starts a new user turn → reset the per-turn delta.
@@ -422,6 +447,7 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   if (contextTokens > 0 && entry.isSidechain !== true) {
     agg.latestContextUsage = { usedTokens: contextTokens };
     agg.latestContextAtMs = entryTimestampMs(entry);
+    agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
   if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
@@ -1810,6 +1836,12 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     context: agg?.latestContextUsage ?? null,
     tokens: read?.result ?? null,
     turnTokens,
+    // Compact-order signal is only folded for the Claude transcript dialect
+    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // shape stays exactly as before.
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+      ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
+      : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.
     // Keep other CLIs unchanged: Relay-family transcript model strings may
     // be internal routing codes and intentionally never surface on cards.
