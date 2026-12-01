@@ -116,7 +116,7 @@ import { initWorkerPool, __testOnly_setupWorkerHandlers, __testOnly_resetRestart
 import type { DaemonSession } from '../src/core/types.js';
 import { getBot } from '../src/bot-registry.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER } from '../src/core/worker-stderr-ring.js';
-import { sandboxNamespaceNotice } from '../src/core/system-bwrap.js';
+import { sandboxNamespaceNotice } from '../src/core/system-bwrap-notice.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { RESTART_WINDOW_MS } from '../src/core/restart-policy.js';
 
