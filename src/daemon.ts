@@ -50,7 +50,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
 import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
-import { createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
+import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
 import { resolveWorkerAdmissionOwner, WorkerAdmissionOwnerAlerts } from './core/worker-admission-owner-alert.js';
 import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
 import { deliverPublishedReport, type ReportDeliveryResponse } from './core/report-publication.js';
@@ -234,6 +234,7 @@ import {
 } from './services/durable-session-facade.js';
 import { durableSessionShadowProjection } from './services/durable-session-shadow.js';
 import {
+  setDurablePrimaryInboxClaimsPaused,
   startDurableLarkPrimaryRuntime,
   type DurableLarkPrimaryRuntime,
 } from './services/durable-lark-primary-runtime.js';
@@ -292,6 +293,11 @@ import {
   startDurableConfigReloadWatcher,
   type DurableConfigReloadWatcher,
 } from './services/durable-config-reload-watcher.js';
+import { durableReplicaPoolEnvConfig } from './services/durable-replica-pool.js';
+import {
+  startDurableReplicaPoolRuntime,
+  type DurableReplicaPoolRuntime,
+} from './services/durable-replica-pool-runtime.js';
 import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
@@ -558,6 +564,7 @@ import {
 import { runtimeInstallationKey } from './adapters/cli/runtime.js';
 import * as scheduler from './core/scheduler.js';
 import { applyManagedScheduleUpdate, readManagedScheduleUpdate } from './core/schedule-managed-update.js';
+import { buildMessageTriggerRunPrompt, handleScheduleMessageTrigger } from './core/schedule-message-trigger.js';
 import {
   buildUntilDoneRunPrompt,
   isAutoCompletedSchedule,
@@ -969,6 +976,7 @@ import {
   resolvePairedSpawnBackendType,
   type PersistentBackendType,
 } from './core/persistent-backend.js';
+import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
@@ -1284,6 +1292,8 @@ import {
 import { runCompletionProposalContinuation } from './core/completion-proposal-continuation.js';
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
 import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
+import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
+import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
@@ -7593,11 +7603,20 @@ function idleAutoCompactContextTokens(ds: DaemonSession): number | undefined {
   const effectiveCliId = ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
   if (effectiveCliId === 'claude-code') {
     try {
-      const tokens = statuslineContextTokens(config.session.dataDir, ds.session.sessionId, Date.now());
+      const tokens = statuslineContextTokens(config.session.dataDir, ds.session.sessionId, Date.now(), {
+        claudeSession: {
+          claudeSessionId:
+            ds.session.cliSessionId
+            ?? ds.session.adoptedFrom?.sessionId
+            ?? ds.adoptedFrom?.sessionId
+            ?? ds.session.sessionId,
+        },
+      });
       if (tokens !== undefined) return tokens;
     } catch { /* fall through to the transcript */ }
   }
-  const used = getDaemonSessionUsageSnapshot(ds, effectiveCliId, { fresh: true }).context?.usedTokens;
+  const snapshot = getDaemonSessionUsageSnapshot(ds, effectiveCliId, { fresh: true });
+  const used = snapshot.quota?.contextUsedTokens ?? snapshot.context?.usedTokens;
   return typeof used === 'number' && Number.isFinite(used) && used > 0 ? used : undefined;
 }
 
@@ -11645,6 +11664,45 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       error: 'schedule_delegation_commit_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+});
+
+// Host-private helper only. No untrusted-origin aperture and no CLI-supplied
+// principal, destination, approval fact or OAuth credential fallback.
+ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  let body: ProtectedToolConfirmationRequest;
+  try { body = await readJsonBody<ProtectedToolConfirmationRequest>(req, 32 * 1024); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_tool_confirmation' }); }
+  const challenge = req.headers[PROTECTED_TOOL_CHALLENGE_HEADER];
+  if (!validProtectedToolChallenge(challenge) || !selfV3BootInstanceId || !req.socket.localPort) {
+    return jsonRes(res, 403, { ok: false, error: 'invalid_tool_confirmation' });
+  }
+  const target = { larkAppId: selfDaemonLarkAppId ?? '', ipcPort: req.socket.localPort, bootInstanceId: selfV3BootInstanceId };
+  const requestBody = JSON.stringify(body);
+  const ds = body?.caller?.sessionId ? findActiveBySessionId(body.caller.sessionId) : undefined;
+  const authority = captureProtectedToolAuthority({ session: ds, expectedAppId: selfDaemonLarkAppId ?? null,
+    getSession: () => findActiveBySessionId(body.caller.sessionId), responseAlive: () => !res.destroyed,
+    getPolicy: () => ds && getBot(ds.larkAppId).config });
+  if (!ds || !authority) {
+    return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
+  }
+  const { caller, isCurrent } = authority;
+  try {
+    const result = await confirmProtectedToolRequest(body, { caller, isCurrent,
+      ask: (questions, answererOpenId, timeoutMs) => registerAskForResponse({
+        larkAppId: caller.appId, sessionId: caller.sessionId, chatId: ds.chatId,
+        rootMessageId: ds.session.scope === 'chat' ? null : (ds.session.rootMessageId ?? null),
+        chatType: ds.chatType, originKind: 'explicit', literalPrompt: true, questions, answererOpenId, timeoutMs,
+      }, res),
+    });
+    if (!res.destroyed) {
+      res.setHeader(PROTECTED_TOOL_RESPONSE_HEADER, signProtectedToolResponse({ secret: loadDaemonIpcSecret(),
+        challenge, requestBody, responseBody: JSON.stringify(result), status: 200, target }));
+      return jsonRes(res, 200, result);
+    }
+  } catch {
+    if (!res.destroyed) return jsonRes(res, 403, { ok: false, error: 'tool_confirmation_denied' });
   }
 });
 
@@ -27862,6 +27920,19 @@ function fastToggleUnsupportedBackend(ds: DaemonSession | undefined): boolean {
   return ds.initConfig?.codexRpcInput === true;
 }
 
+/** Remote CLIs such as Riff route unknown slash commands as ordinary tasks.
+ * Before a session exists, resolve the same backend and RPC policy used at launch. */
+function unsupportedForwardedFastReply(cmd: string, botCfg: BotConfig, ds?: DaemonSession): string | undefined {
+  if (cmd !== '/fast') return undefined;
+  // Old restored sessions may have only the frozen CLI. Remote CLIs always
+  // spawn on their paired backend, even after the bot switches to a local CLI.
+  const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+  const unsupported = ds ? fastToggleUnsupportedBackend(ds) || isRemoteCliId(cliId)
+    : isRemoteBackendType(resolvePairedSpawnBackendType(cliId, undefined, botCfg.backendType, config.daemon.backendType))
+      || resolveBotCodexRpcInput(botCfg, config.codexRpcInputDefault);
+  if (unsupported) return tr('daemon.fast_unsupported_backend', undefined, localeForBot(botCfg.larkAppId));
+}
+
 /** Three-state is-bot for a turn's SENDER (candidate display, not routing):
  *  true = provably a bot (platform sender_type app/bot, OR a known peer via the
  *  foreign-bot signal); false = provably human (sender_type === 'user'); and
@@ -28068,6 +28139,10 @@ function deliverPassthroughToExistingSession(
   },
 ): boolean {
   const turnId = turn.turnId ?? turn.messageId;
+  // Capture this before maintenance changes the reply target or clears the prior turn's evidence.
+  const maintenanceInheritsListenerCompletion = turn.requireSafeComposer === true
+    && ds.messageListenerCompletedTurnId !== undefined
+    && canAutoCloseMessageListenerSession(ds, ds.messageListenerCompletedTurnId);
   if (cmd === '/btw' && (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId
     ?? getBot(larkAppId).config.cliId) === 'antigravity') {
     const loc = localeForBot(larkAppId);
@@ -28175,6 +28250,10 @@ function deliverPassthroughToExistingSession(
       logger.warn(`[${anchor.substring(0, 12)}] Passthrough ${cmd} was not accepted by the worker`);
       restoreBinding();
       return false;
+    }
+    // Maintenance may carry an already-valid close forward, never create one after failure.
+    if (ds.session.messageListenerAutoClose && (!turn.requireSafeComposer || maintenanceInheritsListenerCompletion)) {
+      ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
     }
     // The worker has the turn from here on: report delivery before the
     // bookkeeping below, so a throw in beginNewTurn (e.g. a transient session
@@ -30282,10 +30361,11 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // grant 限制闸对**认不出**的 `/xxx` 同样要查（改造前 parseSlashCommandInvocation 成功即查，
   // 与命令是否注册无关）：受限成员的 CLI 自定义斜杠命令不能绕过这道闸进 CLI。
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
-    const restrictedText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, slashDecision.cmd);
-    if (restrictedText) {
+    const replyText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, slashDecision.cmd)
+      ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg);
+    if (replyText) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
-        .sessionReply(anchor, restrictedText, 'text', larkAppId);
+        .sessionReply(anchor, replyText, 'text', larkAppId);
       return true;
     }
   }
@@ -34695,10 +34775,11 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   }
   // grant 限制闸对认不出的 `/xxx` 同样要查（与新话题入口、改造前一致）。
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
-    const restrictedText = grantRestrictedSlashCommandText(larkAppId, existingDs?.chatId ?? chatId, senderOpenId, slashDecision.cmd);
-    if (restrictedText) {
+    const replyText = grantRestrictedSlashCommandText(larkAppId, existingDs?.chatId ?? chatId, senderOpenId, slashDecision.cmd)
+      ?? unsupportedForwardedFastReply(slashDecision.cmd, getBot(larkAppId).config, existingDs);
+    if (replyText) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
-        .sessionReply(anchor, restrictedText, 'text', larkAppId);
+        .sessionReply(anchor, replyText, 'text', larkAppId);
       return true;
     }
   }
@@ -35278,6 +35359,33 @@ export function __testOnly_resetDocCommentClaims(): void {
  * 显式绑定模式沿用绑定会话；文档原生 watch 按 commentId 创建可独立关闭的会话，
  * 关闭单个评论会话不会停止整篇文档监听。
  */
+/**
+ * Inbound bot @-mention → message-triggered scheduled task (see
+ * core/schedule-message-trigger.ts). Reads tasks from the host authority store
+ * only; with the store unavailable nothing matches and the message keeps its
+ * ordinary route. A blacklisted sender keeps the ordinary (silent) refusal.
+ */
+async function handleScheduleMessageTriggerInbound(
+  input: Parameters<NonNullable<EventHandlers['handleScheduleMessageTrigger']>>[0],
+): Promise<boolean> {
+  const appId = input.larkAppId;
+  const store = scheduleAuthorityStore;
+  if (!store || !store.isInitialized(appId)) return false;
+  if (evaluateBotTalk(appId, input.chatId, input.sender.openId ?? input.sender.appId,
+    input.sender.unionId, input.sender.appId).reason === 'blocked') return false;
+  return handleScheduleMessageTrigger(input, {
+    listTasks: () => scheduler.getRuntimeTasks().filter(task => (task.larkAppId ?? appId) === appId),
+    getRecord: taskId => store.getRecord(appId, taskId),
+    fire: (taskId, fire) => scheduler.fireTaskByMessage(taskId, fire, appId),
+    reply: async text => {
+      try { await replyMessage(appId, input.messageId, text, 'text'); }
+      catch (err) { logger.warn(`[schedule-message-trigger:${appId}] notice failed: ${err}`); }
+    },
+    text: (key, vars) => tr(key, vars, localeForBot(appId)),
+    log: line => logger.info(`[schedule-message-trigger:${appId}] ${line}`),
+  });
+}
+
 async function handleDocComment(ctx: DocCommentContext): Promise<boolean> {
   return withBotTurnAdmission(
     ctx.larkAppId,
@@ -36132,6 +36240,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const durablePrimaryEventRuntimes: LarkEventDispatcherRuntime[] = [];
   const durablePrimaryRuntimeByApp = new Map<string, DurableLarkPrimaryRuntime>();
   const durableConfigReloadWatchers: DurableConfigReloadWatcher[] = [];
+  const replicaPoolConfig = durableCoordinationRuntime?.mode === 'primary'
+    ? durableReplicaPoolEnvConfig(process.env, 'daemon')
+    : undefined;
+  let durableReplicaPoolRuntime: DurableReplicaPoolRuntime | undefined;
+  let daemonShuttingDown = false;
+  const syncPrimaryInboxClaims = (): void | Promise<void> => {
+    const shouldPause = daemonShuttingDown || Boolean(durableReplicaPoolRuntime?.shouldPauseClaims());
+    return setDurablePrimaryInboxClaimsPaused(durablePrimaryRuntimes, shouldPause);
+  };
   const durableSessionFacade = durableCoordinationRuntime?.mode === 'shadow'
     ? createDurableSessionFacade({ store: durableCoordinationRuntime.store })
     : undefined;
@@ -37447,7 +37564,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       } catch (err) {
         logger.error(`[retry] failed to record lastFailedTurn for ${terminal.turnId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (recordMessageListenerTurnTerminal(ds, terminal)) {
+      if (recordMessageListenerTurnTerminal(ds, terminal, context.workerGeneration)) {
         scheduleMessageListenerAutoClose(ds);
       }
     },
@@ -38453,6 +38570,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       })).ok,
       handlePrincipalLaneMessage: (data, ctx, ownsSession) =>
         handlePrincipalLaneLiveMessage(data, ctx, ownsSession),
+      handleScheduleMessageTrigger: input => handleScheduleMessageTriggerInbound(input),
       handleBotAdded: (chatId, operatorOpenId, appId) => withBotTurnAdmission(
         appId,
         () => handleBotAdded(chatId, operatorOpenId, appId),
@@ -38736,6 +38854,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           primaryRuntime = startDurableLarkPrimaryRuntime({
             store: durableCoordinationRuntime.store,
             larkAppId: cfg.larkAppId,
+            inboxInitiallyPaused: replicaPoolConfig?.enabled === true,
             handleCanonical: eventRuntime.processDurableMessage,
             resolveOrderingKey: ({ eventType, data }) => {
               const raw = data && typeof data === 'object' ? data as Record<string, any> : undefined;
@@ -39174,6 +39293,48 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         },
       });
     });
+    if (replicaPoolConfig?.enabled) {
+      durableReplicaPoolRuntime = startDurableReplicaPoolRuntime({
+        store: durableCoordinationRuntime.store,
+        ownerId: `replica-pool-daemon:${replicaPoolConfig.replicaId}:${cfg.larkAppId}:${getDaemonBootId()}`,
+        replicaId: replicaPoolConfig.replicaId,
+        larkAppId: cfg.larkAppId,
+        heartbeatMs: replicaPoolConfig.heartbeatMs,
+        ttlMs: replicaPoolConfig.ttlMs,
+        ...(replicaPoolConfig.maxSessions !== undefined ? { maxSessions: replicaPoolConfig.maxSessions } : {}),
+        ...(replicaPoolConfig.loadSkewThreshold !== undefined
+          ? { loadSkewThreshold: replicaPoolConfig.loadSkewThreshold }
+          : {}),
+        sampleMetrics: () => {
+          let activeTurns = 0;
+          for (const ds of activeSessions.values()) {
+            if (ds.worker && !ds.worker.killed && ds.activeInteractiveTurn) activeTurns += 1;
+          }
+          // Include provider claim calls and admitted rows whose worker is not
+          // established yet. Overlap with an interactive turn is deliberately
+          // conservative: zero remains the drain quiescence invariant.
+          const inFlightAdmissions = durablePrimaryRuntimes.reduce(
+            (total, runtime) => total + runtime.inbox.inFlightClaims(),
+            0,
+          );
+          return {
+            activeSessions: getActiveCount(),
+            activeTurns: activeTurns + inFlightAdmissions,
+          };
+        },
+        onClaimGateChange: decision => {
+          logger.info(
+            `[replica-pool:${replicaPoolConfig.replicaId}] claim gate updated `
+            + `(pause=${decision.pauseClaims}, reason=${decision.reason}, status=${decision.effectiveStatus}, `
+            + `gen=${decision.appliedControlGeneration})`,
+          );
+          // Close every gate synchronously through the same production helper
+          // exercised by the overlap tests; await only actual admissions.
+          return syncPrimaryInboxClaims();
+        },
+        onWarn: message => logger.warn(`[replica-pool] ${message}`),
+      });
+    }
   } else {
     useOrdinaryOutputDelivery();
   }
@@ -39689,7 +39850,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       throw new Error('schedule authority record missing; refusing unregistered task');
     }
     if (authority.state !== 'active' && !(authority.state === 'paused'
-      && executionContext.trigger === 'dashboard'
+      && (executionContext.trigger === 'dashboard' || executionContext.trigger === 'message')
       && isManualScheduleRun(authority.task, executionContext.runId))) {
       throw new Error(`schedule authority state is ${authority.state}; refusing run`);
     }
@@ -39751,6 +39912,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           ...(errorDetails?.error !== undefined ? { error: errorDetails.error } : {}),
           ...(targetResults !== undefined ? { targetResults } : {}),
           ...(deliveryFailureBaseline ? { deliveryFailureBaseline } : {}),
+          ...(executionContext.triggerMessageId ? { triggerMessageId: executionContext.triggerMessageId } : {}),
         }, effectiveAppId);
       } catch (error) {
         logger.warn(
@@ -39777,7 +39939,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           executionContext.runId,
           iso => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() }),
         );
-        const runPrompt = [additionalPrompt, untilDonePrompt].filter(Boolean).join('\n\n') || undefined;
+        // A message-fired run is told which message fired it; its text and
+        // attachment list ride along as encoded untrusted data.
+        const messageTriggerPrompt = executionContext.trigger === 'message' && executionContext.triggerMessageId
+          ? buildMessageTriggerRunPrompt({ messageId: executionContext.triggerMessageId,
+            senderId: executionContext.triggerSenderId,
+            content: executionContext.triggerMessageContent,
+            attachments: executionContext.triggerMessageAttachments })
+          : undefined;
+        const runPrompt = [additionalPrompt, untilDonePrompt, messageTriggerPrompt].filter(Boolean).join('\n\n') || undefined;
 
         const assertExecutionCurrent = async (targetTask: typeof task, turnId: string) => {
           // Re-read after preconditions/admission waits. A human can
@@ -40566,7 +40736,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    for (const runtime of durablePrimaryRuntimes) runtime.inbox.pauseClaims();
+    daemonShuttingDown = true;
+    syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that
     // started just before shutdown must not park a worker the shutdown path is
     // already fencing.
@@ -40585,7 +40756,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (!initialShutdownFleet.ok) {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${initialShutdownFleet.error}`);
       return;
     }
@@ -40631,7 +40803,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${reason}`);
     };
 
@@ -40974,6 +41147,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const watcher of durableConfigReloadWatchers) {
       await watcher.stop().catch(() => watcher.terminate());
     }
+    const replicaPoolStop = await durableReplicaPoolRuntime?.stop(Math.min(2_000, remainingBudget()));
+    if (replicaPoolStop?.kind === 'timed_out') {
+      logger.warn('[replica-pool] runtime stop timed out');
+    }
     setDurableConfigCoordinator(undefined);
     await durableInboxShadowConsumer?.stop(remainingBudget());
     const durableSessionStop = await durableSessionFacade?.stop(remainingBudget());
@@ -41017,7 +41194,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     );
     if (!mutationResult.acquired) {
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(
         `Daemon remains online: could not acquire exclusive shutdown mutation lease `
         + `(${mutationResult.reason})`,

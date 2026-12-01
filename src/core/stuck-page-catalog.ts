@@ -113,6 +113,12 @@ export const STUCK_PAGE_CATALOG: Readonly<Record<StuckPageType, StuckPageSpec>> 
   },
   // agy's tool permission dialog: approving runs a command, and its other
   // rows persist allow rules — no key from a card.
+  'claude auto mode billing': {
+    descriptionKey: 'card.stuck.page.claude_auto_mode_billing',
+    // Continuing may resume a pending tool action: the notice is surfaced,
+    // never acknowledged automatically or through a generic approval key.
+    options: [],
+  },
   'antigravity permission': {
     descriptionKey: 'card.stuck.page.antigravity_permission',
     options: [],

@@ -46,15 +46,32 @@ export async function discoverPiLocalModels(options?: {
     const providers = object(object(parseConfig(buffer.toString('utf8', 0, bytesRead)))?.providers);
     const models = new Set<string>();
     for (const [provider, value] of Object.entries(providers ?? {})) {
-      if (!provider || /[\s/\x00-\x1f\x7f]/.test(provider)) continue;
-      const entries = object(value)?.models;
-      if (!Array.isArray(entries)) continue;
+      // Pi rejects the whole file when a declared provider/model is malformed.
+      // A provider can also configure built-ins without declaring any models.
+      const config = object(value);
+      if (!config) return null;
+      const entries = config.models;
+      if (entries === undefined) continue;
+      if (!Array.isArray(entries)) return null;
+      const ids: string[] = [];
+      let selectableProvider = provider.length > 0 && !/[\s/\x00-\x1f\x7f]/.test(provider);
       for (const entry of entries) {
         const model = object(entry);
-        if (typeof model?.id !== 'string' || !model.id || /[\s\x00-\x1f\x7f]/.test(model.id)
+        if (typeof model?.id !== 'string' || !model.id) return null;
+        for (const limit of [model.contextWindow, model.maxTokens]) {
+          if (limit === undefined) continue;
+          if (typeof limit !== 'number' || !Number.isFinite(limit)) return null;
+          // Pi 1.0 rejects only this provider for a non-positive count. Pi 1.3
+          // rejects the file. With no version probe, preserve unrelated choices.
+          if (limit <= 0) selectableProvider = false;
+        }
+        // Valid non-chat models and names unsupported by the picker do not
+        // invalidate their siblings. They simply are not selectable here.
+        if (/[\s\x00-\x1f\x7f]/.test(model.id)
           || model.type !== undefined && model.type !== 'chat') continue;
-        models.add(`${provider}/${model.id}`);
+        ids.push(model.id);
       }
+      if (selectableProvider) for (const id of ids) models.add(`${provider}/${id}`);
     }
     return models.size ? [...models] : null;
   } catch {
