@@ -304,15 +304,25 @@ export function doubaoLiveUser(path: string,
   if (!proof || typeof proof.uuid !== 'string' || !/^[a-f0-9]{64}$/.test(proof.hash) || !Number.isFinite(proof.timestampMs)) return;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
   try {
+    // The proof UUID is the exact heading byte offset. Seek there instead of
+    // rejecting the whole long-lived session at an aggregate-size threshold;
+    // only the claimed latest section needs to be read and validated.
+    const prefix = `${assignment}:`;
+    if (!proof.uuid.startsWith(prefix)) return;
+    const rawOffset = proof.uuid.slice(prefix.length);
+    if (!/^\d+$/.test(rawOffset)) return;
+    const offset = Number(rawOffset);
     const size = statSync(assignment).size;
-    if (size > 4 * 1024 * 1024) return;
-    const window = readJsonlWindow(assignment, 0, size);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size
+      || size - offset > DOUBAO_EXPORT_MAX_ROW_BYTES) return;
+    const window = readJsonlWindow(assignment, offset, size);
     if (window.pendingTail) return;
-    const sections = parseAssignmentSections(assignment, window.completeText, 0);
+    const sections = parseAssignmentSections(assignment, window.completeText, offset);
     const latest = sections.at(-1);
     // An exact previously attributed native record also covers opening/solo
-    // prompts, which intentionally have no message_location envelope.
-    return latest?.event && !latest.incomplete
+    // prompts, which intentionally have no message_location envelope. Reject
+    // any successor section or malformed/trailing bytes around the target.
+    return sections.length === 1 && latest?.event && !latest.incomplete
       && latest.event.uuid === proof.uuid
       && latest.event.timestampMs === proof.timestampMs
       && createHash('sha256').update(latest.event.text).digest('hex') === proof.hash
