@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -1033,7 +1034,7 @@ function ScheduleRunLogDialog(props: {
 // 中文自然语言。服务端仍是最终校验者。
 
 type ScheduleCheck =
-  | { ok: true; preview?: string }
+  | { ok: true; preview?: string; usesHostClock?: true }
   | { ok: false; error: string };
 
 const CRON_TEMPLATES: Array<{ label: string; expr: string }> = [
@@ -1080,10 +1081,13 @@ export function checkSchedule(
     return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
   }
 
-  // ISO 时间戳 — one-shot
+  // A date alone is UTC. An unqualified date + time is parsed in the daemon's
+  // host zone, which may differ from both the browser and scheduleTimeZone.
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
+      const hasInstant = /^\d{4}-\d{2}-\d{2}$/.test(s) || /(?:Z|GMT|UTC|[+-]\d{2}:?\d{2})$/i.test(s);
+      if (!hasInstant) return { ok: true, usesHostClock: true };
       return { ok: true, preview: fmtScheduleDate(dt.toISOString(), timeZone) };
     }
   }
@@ -1744,6 +1748,8 @@ export function ScheduleFormModal(props: {
   onSubmit(data: ScheduleFormData): void;
 }) {
   const { editing, tr, bots, open, scheduleTimeZone } = props;
+  const scheduleInputId = useId();
+  const scheduleDescriptionId = `${scheduleInputId}-description`;
   const locale = useDashboardLocale();
   const chatPickerRef = useRef<HTMLDivElement | null>(null);
   const chatPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -2220,9 +2226,9 @@ export function ScheduleFormModal(props: {
           ) : null}
         </label>
         <div className="schedule-form-field">
-          <span className="schedule-form-label">
+          <label className="schedule-form-label" htmlFor={scheduleInputId}>
             {tr('schedules.form.schedule')} <i className="req" aria-hidden="true">*</i>
-          </span>
+          </label>
           <div className="schedule-templates" role="group" aria-label={tr('schedules.form.templates')}>
             {CRON_TEMPLATES.map(t => (
               <button
@@ -2236,19 +2242,23 @@ export function ScheduleFormModal(props: {
             ))}
           </div>
           <input
+            id={scheduleInputId}
             type="text"
             value={schedule}
+            aria-describedby={scheduleDescriptionId}
             onChange={e => { setSchedule(e.target.value); setScheduleTouched(true); }}
             placeholder={tr('schedules.form.scheduleHelp')}
             required
             aria-invalid={scheduleInvalid || undefined}
           />
           {scheduleInvalid ? (
-            <small className="schedule-form-error-inline">{check.error}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-error-inline">{check.error}</small>
           ) : schedulePreview ? (
-            <small className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
           ) : (
-            <small className="schedule-form-help">{tr('schedules.form.scheduleHelp')}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-help">
+              {tr(check.ok && check.usesHostClock ? 'schedules.form.hostClockHelp' : 'schedules.form.scheduleHelp')}
+            </small>
           )}
         </div>
         <label className="schedule-form-field">
