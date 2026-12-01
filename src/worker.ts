@@ -17676,6 +17676,10 @@ const claudeOpenTurnWatchdog = new ClaudeOpenTurnWatchdog({
 });
 let claudeOpenTurnWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let claudeAwaitingMarkerSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+let claudeOpenTurnHeldRelease: {
+  backend: SessionBackend;
+  onBoundedRelease: (boundTurn: BridgePendingTurn, savedSource: string, action: ClaudeOpenTurnEvaluateAction) => void;
+} | null = null;
 let claudeUserPromptSubmittedTurnId: string | undefined;
 let claudeUserPromptSubmittedDispatchAttempt: number | undefined;
 
@@ -17971,6 +17975,9 @@ function stopClaudeOpenTurnWatchdogTimers(): void {
 function disarmClaudeOpenTurnWatchdog(): void {
   stopClaudeOpenTurnWatchdogTimers();
   claudeOpenTurnWatchdog.reset();
+  if (typeof claudeOpenTurnHeldRelease !== 'undefined') {
+    claudeOpenTurnHeldRelease = null;
+  }
 }
 
 function noteClaudeOpenTurnUserStop(turnId?: string, dispatchAttempt?: number): void {
@@ -18101,6 +18108,7 @@ function maybeHoldOpenClaudeTurn(
   evidenceSource: string,
   observedBackend: SessionBackend,
   onBoundedRelease: (boundTurn: BridgePendingTurn, savedSource: string, action: ClaudeOpenTurnEvaluateAction) => void,
+  opts: { forceHold?: boolean } = {},
 ): boolean {
   const openTurn = openClaudeLifecycleTurn();
   if (!openTurn) return false;
@@ -18110,15 +18118,19 @@ function maybeHoldOpenClaudeTurn(
     || evidence.apiRequestInFlight
     || evidence.awaitingPostToolAssistant;
   // Authoritative OSC 7501 `idle` wins over a bare open turn that shows no
-  // active tool/API continuation in the transcript.
-  if (evidenceSource === 'program-status' && !hasStrongInFlightProof) return false;
+  // active tool/API continuation in the transcript (unless restoring a hold
+  // that was already armed across a Stop-hook reopen).
+  if (!opts.forceHold && evidenceSource === 'program-status' && !hasStrongInFlightProof) return false;
   // An explicit final `botmux send` with no active tool/API continuation
   // settles immediately so explicit_final_delivered stays fast and accurate.
-  if (!hasStrongInFlightProof && openClaudeTurnHasExplicitFinalSend(openTurn)) return false;
+  if (!opts.forceHold && !hasStrongInFlightProof && openClaudeTurnHasExplicitFinalSend(openTurn)) return false;
 
   const obs = captureClaudeOpenTurnObservation(openTurn, observedBackend);
   const alreadyHolding = claudeOpenTurnWatchdog.isHoldingFor(obs.turnKey);
   if (!alreadyHolding) stopClaudeOpenTurnWatchdogTimers();
+  if (typeof claudeOpenTurnHeldRelease !== 'undefined') {
+    claudeOpenTurnHeldRelease = { backend: observedBackend, onBoundedRelease };
+  }
   claudeOpenTurnWatchdog.hold(obs, evidenceSource);
   if (!alreadyHolding && busyReadyLogThrottle.shouldLog('claude-open-turn', openTurn.turnId)) {
     log(`Holding ${evidenceSource} idle for open Claude turn ${openTurn.turnId.substring(0, 8)} `
@@ -18218,6 +18230,27 @@ function reconcileClaudeOpenTurnWatchdogAfterIngest(): void {
   const boundKey = claudeOpenTurnWatchdog.boundTurnKey();
   const openTurn = openClaudeLifecycleTurn();
   if (openTurn && claudeOpenTurnKey(openTurn) === boundKey) {
+    if (claudeOpenTurnWatchdog.getPhase() === 'awaiting-marker-redrive') {
+      // A turn previously awaiting `turn_duration` reopened (e.g. a Stop hook
+      // returned `decision: "block"` and triggered same-turn continuation).
+      // Cancel the 6s marker safety timer immediately so it cannot release the
+      // rejected draft early; if an idle/Herdr edge was held for this turn,
+      // restore `'holding'` so bounded fallback remains armed across the rewrite.
+      const savedSource = claudeOpenTurnWatchdog.savedEvidenceSource();
+      const heldRelease = typeof claudeOpenTurnHeldRelease !== 'undefined' ? claudeOpenTurnHeldRelease : null;
+      if (savedSource !== 'transcript' && heldRelease && heldRelease.backend === backend) {
+        if (maybeHoldOpenClaudeTurn(savedSource, heldRelease.backend, heldRelease.onBoundedRelease, { forceHold: true })) {
+          return;
+        }
+        // Only declined when the CLI process is already dead (`cliAlive === false`):
+        // release the held edge immediately instead of stranding the turn open.
+        disarmClaudeOpenTurnWatchdog();
+        heldRelease.onBoundedRelease(openTurn, savedSource, 'release-dead');
+        return;
+      }
+      disarmClaudeOpenTurnWatchdog();
+      return;
+    }
     claudeOpenTurnWatchdog.noteIngestProgress(captureClaudeOpenTurnObservation(openTurn, backend));
     return;
   }
@@ -18979,9 +19012,9 @@ function bridgeMarkPendingTurn(
   return turnId;
 }
 
-function bridgeDrainAndMaybeEmit(opts: { releaseHeldTerminals?: boolean } = {}): void {
+function bridgeDrainAndMaybeEmit(opts: { releaseHeldTerminals?: boolean; skipIngest?: boolean } = {}): void {
   if (!bridgeJsonlPath) return;
-  bridgeIngest();
+  if (!opts.skipIngest) bridgeIngest();
   emitReadyTurns(opts);
   refreshOrcaClaudeWebHistory();
   // Prune AFTER emit so a path is only retired once its turn has actually
@@ -45188,9 +45221,11 @@ async function spawnCliBody(
   // advance bridge attribution. Both screen-idle and authoritative Herdr status
   // must preserve this ordering.
   const observedBackend = backend;
-  const drainBridges = (): void => {
+  const drainBridges = (opts?: { skipClaudeIngest?: boolean }): void => {
     if (bridgeJsonlPath) {
-      try { bridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Bridge emit error: ${err.message}`); }
+      try {
+        bridgeDrainAndMaybeEmit(opts?.skipClaudeIngest ? { skipIngest: true } : undefined);
+      } catch (err: any) { log(`Bridge emit error: ${err.message}`); }
     }
     if (codexBridgeFallbackActive()) {
       try { codexBridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Codex bridge emit error: ${err.message}`); }
@@ -45209,7 +45244,11 @@ async function spawnCliBody(
       try { bridgeIngest(); } catch (err: any) { log(`Bridge ingest error: ${err.message}`); }
     }
     const source = evidenceSource ?? 'screen';
-    if (maybeHoldOpenClaudeTurn(source, observedBackend, (boundTurn, savedSource, action) => {
+    const onBoundedRelease = (
+      boundTurn: BridgePendingTurn,
+      savedSource: string,
+      action: ClaudeOpenTurnEvaluateAction,
+    ): void => {
       if (backend !== observedBackend) return;
       clearSubmittedClaudeTurnIf(boundTurn.turnId);
       if (boundTurn.dispatchAttempt !== undefined) {
@@ -45232,10 +45271,54 @@ async function spawnCliBody(
       if (openClaudeLifecycleTurn() === undefined && !bridgeQueue.hasActiveOrQueuedHead?.()) {
         markReadyFromEvidence(savedSource);
       }
-    })) {
+    };
+    if (maybeHoldOpenClaudeTurn(source, observedBackend, onBoundedRelease)) {
       return;
     }
-    drainBridges();
+    // Check `awaitingHead` BEFORE `drainBridges()`, and skip a second unguarded
+    // `bridgeIngest()` inside `drainBridges()`: otherwise a Stop-hook reopen
+    // landing between the two ingests would bypass `maybeHoldOpenClaudeTurn()`
+    // and let `emitReadyTurns({})` pop and forward the rejected draft.
+    const awaitingHead = bridgeJsonlPath && !lastInitConfig?.adoptMode ? bridgeQueue.peek()[0] : undefined;
+    if (awaitingHead && !awaitingHead.isLocal && !awaitingHead.rateLimited
+      && !awaitingHead.restoredFromJournal && !awaitingHead.carriedAcrossGeneration
+      && bridgeQueue.isStopHookReopenedOpen(awaitingHead)) {
+      // A visible null-stop_reason rewrite chunk clears the queue's transient
+      // in-flight evidence. Do not let an authoritative OSC idle (or an
+      // explicit-send fast path) turn that into permission to drain and ready:
+      // the sticky reopened state keeps the SAME bounded watchdog episode alive
+      // until the rewritten terminal, with the normal dead/timeout exits.
+      if (cliProcessAliveFromBackend(observedBackend) === false) {
+        onBoundedRelease(awaitingHead, source, 'release-dead');
+        return;
+      }
+      if (maybeHoldOpenClaudeTurn(source, observedBackend, onBoundedRelease, { forceHold: true })) {
+        return;
+      }
+      // The guards above prove a live open head, so a declined force-hold is
+      // unexpected. Fail closed rather than emitting a partial rewrite.
+      idleDetector?.reset();
+      return;
+    }
+    if (awaitingHead && !awaitingHead.isLocal && !awaitingHead.rateLimited
+      && !awaitingHead.restoredFromJournal && !awaitingHead.carriedAcrossGeneration
+      && bridgeQueue.isAwaitingDurationMarker(awaitingHead)
+      && !bridgeQueue.isFreshHeadAwaitingMarker(awaitingHead)
+      && cliProcessAliveFromBackend(observedBackend) !== false) {
+      const awaitingKey = claudeOpenTurnKey(awaitingHead);
+      if (awaitingKey) {
+        reconcileClaudeOpenTurnWatchdogAfterIngest();
+        if (claudeOpenTurnWatchdog.isAwaitingMarkerRedriveFor(awaitingKey)) {
+          claudeOpenTurnHeldRelease = { backend: observedBackend, onBoundedRelease };
+          if (claudeOpenTurnWatchdog.savedEvidenceSource() === 'transcript') {
+            claudeOpenTurnWatchdog.enterAwaitingMarkerRedrive(awaitingKey, source);
+          }
+        }
+      }
+      idleDetector?.reset();
+      return;
+    }
+    drainBridges({ skipClaudeIngest: true });
     markReadyFromEvidence(evidenceSource);
   };
   // Claude redraws its prompt (and its hooks report done) while the records
