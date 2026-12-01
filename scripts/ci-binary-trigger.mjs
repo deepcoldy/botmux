@@ -860,6 +860,10 @@ export function extractModuleDependencies(source, { isTest = false } = {}) {
       urlRelativeSpecs.push({
         spec: m[2],
         spawnContext: hasSpawnCallContext(clean, m.index, fileHasSpawn),
+        // A URL directly handed to readFileSync is a source-text read, not a
+        // runtime module edge; every other test URL reference is conservative
+        // runtime (spawn/import/eval entry), see buildReverseDependencyGraph.
+        readContext: hasReadFileCallContext(clean, m.index),
       });
     }
 
@@ -867,11 +871,23 @@ export function extractModuleDependencies(source, { isTest = false } = {}) {
     while ((m = REPO_LITERAL_RE.exec(clean)) !== null) {
       const lit = m[2];
       if (lit.startsWith('dist/')) {
+        // Built artifacts are executed by spawned harnesses; map them to the
+        // corresponding src path and keep them as runtime edges.
         runtimeRepoPaths.push(`src/${lit.slice('dist/'.length)}`);
-      } else if (hasSpawnCallContext(clean, m.index, fileHasSpawn)) {
-        runtimeRepoPaths.push(lit);
-      } else {
+      } else if (hasReadFileCallContext(clean, m.index)) {
+        // Pure source-text reads (readFileSync(...)) do not execute the module;
+        // keep the direct-only asset-reader optimization so text-harness tests
+        // are not pulled into every transitive change.
         directRepoPaths.push(lit);
+      } else {
+        // Conservative default for test references to repo source paths: they
+        // may be spawn/eval/snippet entry references (execFileAsync,
+        // runRepoSnippet, resolve() constants, ...) whose callee is not
+        // enumerable here. Link as a runtime edge so the transitive BFS from
+        // an upstream dependency change reaches the test (R2 review #4266:
+        // src/im/wecom/protocol/identity-challenge.ts ->
+        // src/cli/wecom/identify.ts -> test/wecom-identify-entry.test.ts).
+        runtimeRepoPaths.push(lit);
       }
     }
 
@@ -983,13 +999,16 @@ export function buildReverseDependencyGraph(cwd = process.cwd()) {
     }
 
     if (isTest) {
-      for (const { spec, spawnContext } of deps.urlRelativeSpecs) {
+      for (const { spec, readContext } of deps.urlRelativeSpecs) {
         const target = resolveModuleTarget(relPath, spec, fileSet);
         if (!target) continue;
-        if (target.startsWith('test/') || spawnContext) {
-          addToMapSet(revRuntime, target, relPath);
-        } else {
+        if (readContext) {
+          // readFileSync(new URL(...)): source-text read, direct-only reader.
           addToMapSet(directAssetReaders, target, relPath);
+        } else {
+          // Any other test URL reference to a repo module is a conservative
+          // runtime edge (the URL may locate a spawned/imported entry).
+          addToMapSet(revRuntime, target, relPath);
         }
       }
 

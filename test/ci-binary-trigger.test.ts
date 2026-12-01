@@ -1295,6 +1295,49 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.vitestTargetFiles).not.toContain('test/widget-type-only.test.ts');
   });
 
+  it('links non-import entry references (runRepoSnippet/resolve literals) as runtime edges so upstream changes reach boundary tests', () => {
+    // R2 回归（PR #4266 review 6136660082）：真实红链
+    // src/im/wecom/protocol/identity-challenge.ts -> src/cli/wecom/identify.ts
+    // -> test/wecom-identify-entry.test.ts（经 runRepoSnippet 子进程执行，
+    // 入口路径是 resolve('src/cli/wecom/identify.ts') 字面量，不是 import）。
+    // 旧实现把这类非 readFile 字面量放进 directAssetReaders，而该表只对改动
+    // 根文件播种、不参与 BFS 传递，导致上游依赖改动时漏掉唯一守边界的测试。
+    const root = makeTempDir('vitest-entry-edge-');
+    writeRel(root, 'src/im/wecom/protocol/identity-challenge.ts', 'export const runIdentityChallenge = () => 1;\n');
+    writeRel(root, 'src/cli/wecom/identify.ts', [
+      "import { runIdentityChallenge } from '../../im/wecom/protocol/identity-challenge.js';",
+      'export const runWecomIdentifyCommand = () => runIdentityChallenge();',
+      '',
+    ].join('\n'));
+    // 非 import 的子进程/片段入口引用：分类器只做文本扫描，夹具内容无需可编译。
+    writeRel(root, 'test/wecom-identify-entry.test.ts', [
+      "import { runRepoSnippet } from './helpers/resolved-modules.js';",
+      "const entry = resolve('src/cli/wecom/identify.ts');",
+      'await runRepoSnippet("import(" + JSON.stringify(entry) + ")", home);',
+      '',
+    ].join('\n'));
+    // 纯 readFileSync 文本读取入口源码的测试：保持 direct-only，传递链上不纳入。
+    writeRel(root, 'test/entry-source-text.test.ts', [
+      "import { readFileSync } from 'node:fs';",
+      "const source = readFileSync('src/cli/wecom/identify.ts', 'utf8');",
+      'void source;',
+      '',
+    ].join('\n'));
+
+    const graph = buildReverseDependencyGraph(root);
+    expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
+    expect(graph.directAssetReaders.get('src/cli/wecom/identify.ts')?.has('test/entry-source-text.test.ts')).toBe(true);
+
+    const result = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+    });
+    expect(result.vitestMode).toBe('targeted');
+    expect(result.vitestTargetFiles).toContain('test/wecom-identify-entry.test.ts');
+    expect(result.vitestTargetFiles).not.toContain('test/entry-source-text.test.ts');
+  });
+
   it('auto-falls back to vitest_mode=full on high fan-out (>120 tests), deleted src, or untraceable src', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
@@ -1338,5 +1381,20 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(trace.untraceableSrcFiles).toEqual([]);
     expect(trace.affectedTests).toContain('test/agent-workbench-style.test.ts');
     expect(trace.affectedTests).toContain('test/dashboard-dropdown-menu.test.ts');
+
+    // R2 回归（review 6136660082）：真实仓库里非 import 的入口引用必须是运行时
+    // 边；上游依赖改动时，入口边界测试要么在目标清单里，要么闭包过大触发 full。
+    expect(graph.revRuntime.get('src/cli/wecom/identify.ts')?.has('test/wecom-identify-entry.test.ts')).toBe(true);
+    const wecomRes = classifyVitestTestMode(['src/im/wecom/protocol/identity-challenge.ts'], { cwd: ROOT, graph });
+    expect(
+      wecomRes.vitestMode === 'full'
+      || wecomRes.vitestTargetFiles.includes('test/wecom-identify-entry.test.ts'),
+    ).toBe(true);
+    expect(graph.revRuntime.get('src/cli.ts')?.has('test/local-bot-create.test.ts')).toBe(true);
+    const argCliRes = classifyVitestTestMode(['src/cli/arg-utils.ts'], { cwd: ROOT, graph });
+    expect(
+      argCliRes.vitestMode === 'full'
+      || argCliRes.vitestTargetFiles.includes('test/local-bot-create.test.ts'),
+    ).toBe(true);
   });
 });
