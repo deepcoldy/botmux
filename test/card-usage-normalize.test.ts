@@ -12,6 +12,7 @@ describe('normalizeCardUsageSnapshot — quota 白名单', () => {
       tokens: { in: 1, out: 2 },
       quota: {
         contextPercent: 23,
+        contextUsedTokens: 234_500,
         contextWindowTokens: 1_000_000,
         fiveHourPercent: 18,
         fiveHourResetsAtMs: 1_788_000_000_000,
@@ -24,6 +25,7 @@ describe('normalizeCardUsageSnapshot — quota 白名单', () => {
       tokens: { in: 1, out: 2 },
       quota: {
         contextPercent: 23,
+        contextUsedTokens: 234_500,
         contextWindowTokens: 1_000_000,
         fiveHourPercent: 18,
         fiveHourResetsAtMs: 1_788_000_000_000,
@@ -43,6 +45,7 @@ describe('normalizeCardUsageSnapshot — quota 白名单', () => {
         sevenDayPercent: 7,              // 合法
         fiveHourResetsAtMs: Number.NaN,  // NaN ⇒ 丢
         sevenDayResetsAtMs: '123',       // 字符串 ⇒ 丢
+        contextUsedTokens: 0,            // 必须 > 0 ⇒ 丢
         contextWindowTokens: 0,          // 必须 > 0 ⇒ 丢
       },
     });

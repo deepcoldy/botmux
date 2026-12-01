@@ -32,7 +32,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
@@ -4947,6 +4947,23 @@ export interface EventHandlers {
   /** Validate a syntactically valid topic header before routing mutates scope.
    * The daemon supplies the same semantic resolver used by handleNewTopic. */
   validateTopicHeader?: (header: import('../../core/topic-header.js').TopicHeader, larkAppId: string) => boolean | Promise<boolean>;
+  /** A bot sender @-mentioned this bot in a group. When the message matches a
+   *  scheduled task's message trigger (`schedule update --on-message-from`),
+   *  the daemon fires that task — running as the task creator, never as the
+   *  sending bot — and returns true; the dispatcher then opens no ordinary turn
+   *  for it. false leaves the message on the ordinary bot-message path. See
+   *  core/schedule-message-trigger.ts. */
+  handleScheduleMessageTrigger?: (input: {
+    larkAppId: string;
+    chatId: string;
+    chatType: 'group' | 'p2p';
+    messageId: string;
+    sender: { openId?: string; unionId?: string; appId?: string };
+    /** Plain text of the message (mention placeholders removed); used for the
+     *  trigger's content filter and handed to the run as untrusted data. */
+    content?: string;
+    attachments?: Array<{ type: 'image' | 'file' | 'video'; key: string; name: string }>;
+  }) => Promise<boolean>;
   /** Optional live principal-lane adapter. It runs after dispatcher trust and
    * message-shape gates but before the legacy chat-anchor serializer. Returning
    * false preserves the legacy path byte-for-byte. */
@@ -6854,6 +6871,39 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, undefined);
+        // A bot @ that matches a scheduled task's message trigger fires that
+        // task (as its creator) instead of opening a bot-identity turn. Anything
+        // the handler does not claim continues below unchanged.
+        if (explicitlyMentionedThisBot && chatType === 'group' && handlers.handleScheduleMessageTrigger) {
+          let consumed = false;
+          try {
+            const msgType = message.message_type ?? message.msg_type;
+            consumed = await handlers.handleScheduleMessageTrigger({
+              larkAppId, chatId, chatType, messageId,
+              sender: {
+                openId: sender.sender_id?.open_id,
+                unionId: senderUnionId,
+                appId: sender.sender_id?.app_id,
+              },
+              content: extractListenerMessageText(message).replace(/@_user_\d+/g, '').replace(/[ \t]+/g, ' ').trim(),
+              attachments: typeof message.content === 'string' && msgType
+                ? extractResources(msgType, message.content)
+                  .map(resource => ({ type: resource.type, key: resource.key, name: resource.name }))
+                : [],
+            });
+          } catch (err) {
+            logger.error(`[schedule-message-trigger:${larkAppId}] evaluation failed; ordinary routing kept: ${err}`);
+          }
+          if (consumed) {
+            logger.info(
+              `[schedule-message-trigger:${larkAppId}] bot message handed to scheduled task(s) `
+              + `chat=${chatId.substring(0, 12)} msg=${messageId.substring(0, 12)}`,
+            );
+            return primary
+              ? { kind: 'ignored', reason: 'handed to a message-triggered scheduled task' }
+              : undefined;
+          }
+        }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
           ? await decideRoutingWithSource(larkAppId, message)
