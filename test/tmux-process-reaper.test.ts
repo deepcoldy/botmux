@@ -123,6 +123,66 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 30_000);
 
+  it('does not settle on a stale registry history ref while a new live pending client awaits a late server', async () => {
+    // Kimi R5 P2: candidates.refs merges append-only registeredServers()
+    // history. A dead old server's row must NOT count as this pass's handled
+    // server; otherwise settled=true early, the loop ignores a fresh live
+    // pending intent, and cleanup deletes the root while the late new server
+    // comes up alive (the R3 deleted-root window reopens).
+    const dir = root('/tmp/bmx-reaper-stale-ref-');
+    const socket = join(dir, 'tmux-0', 'default');
+    mkdirSync(dirname(socket), { recursive: true });
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+
+    // A provably dead stale history row for this socket (old server gone).
+    const stale = spawn('sleep', ['0.2'], { stdio: 'ignore' });
+    children.add(stale);
+    await once(stale, 'exit');
+
+    // A new live announcing client with a fresh pending intent.
+    const liveClient = spawn('sleep', ['30'], { stdio: 'ignore' });
+    children.add(liveClient);
+    writeFileSync(serverLog,
+      `${stale.pid}\tstale-start-identity|tmux: server\t${socket}\n`
+      + `pending\t${socket}\t${liveClient.pid}\n`);
+
+    // The late binder runs in a detached process: the SUT is synchronous and
+    // blocks the event loop between settle polls.
+    const starter = spawn('bash', ['-c', `sleep 0.4; mkdir -p ${JSON.stringify(dirname(socket))}; exec tmux -S ${JSON.stringify(socket)} new-session -d -s stale-late sleep 60`], {
+      stdio: 'ignore',
+      detached: true,
+      env: { ...process.env, TMUX: undefined, TMUX_PANE: undefined },
+    });
+    starter.unref();
+
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+    const startedAt = Date.now();
+    let result: ReturnType<typeof killPrivateTmuxServerSettled>;
+    let sutElapsed = 0;
+    try {
+      result = killPrivateTmuxServerSettled(realTmux!, socket, { env });
+      sutElapsed = Date.now() - startedAt;
+    } finally {
+      // Let the detached late binder finish its start sequence before probing.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    }
+
+    const query = spawnSync(realTmux!, ['-S', socket, 'display-message', '-p', '#{pid}'], {
+      encoding: 'utf8', env, timeout: 3_000,
+    });
+    const lateServerAlive = query.status === 0 && Number(String(query.stdout).trim()) > 1;
+
+    expect(result.tmuxFailed).toEqual([]);
+    // The correct path waits for the real late server (started ~0.4s in) and
+    // reaps it; the stale-ref bug returns in ~tens of ms and leaves it alive.
+    expect(sutElapsed).toBeGreaterThan(300);
+    expect(lateServerAlive).toBe(false);
+
+    // Best-effort survivor cleanup for the red (buggy-code) run.
+    try { killPrivateTmuxServer(realTmux!, socket, { env }); } catch { /* already gone */ }
+    if (liveClient.exitCode === null && liveClient.signalCode === null) liveClient.kill('SIGKILL');
+  }, 30_000);
+
   it('reaps through the fence registry after the custom socket directory is deleted', () => {
     const scratch = root('/tmp/bmx-reaper-scratch-');
     const fence = createTmuxFence({ ...process.env, BOTMUX_TMUX_FENCE_PARENT: scratch });
