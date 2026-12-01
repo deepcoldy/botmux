@@ -175,6 +175,17 @@ describe('controlled failed-turn recovery', () => {
       expect(target.session.lastFailedTurn?.turnId).toBe('om_next_human');
       expect(target.currentReplyTarget).toMatchObject({ rootMessageId: 'om_topic_b', turnId: 'om_next_human' });
     });
+  it('preserves follow-up provenance into a cold recovery retry', async () => {
+    ds.worker = null;
+    ds.session.lastFailedTurn.isFollowUp = true;
+
+    await recoverFailedTurn('old', request);
+
+    expect(pool.forkWorker).toHaveBeenCalledWith(ds,
+      expect.objectContaining({ content: 'original wrapped input', isFollowUp: true }),
+      expect.objectContaining({ resume: true }), expect.anything());
+  });
+
   it('replays exact input once with original user A, never the owner B', async () => {
     const first = await recoverFailedTurn('old', request);
     expect(first).toMatchObject({ ok: true, state: 'accepted', sessionId: 'old', originalTurnId: 'om_failed' });

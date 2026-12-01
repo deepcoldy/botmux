@@ -20,7 +20,7 @@
  * path may instead provide `transferOwnerUnionId`; this service resolves that
  * tenant-stable ID into the creator app's open_id before transfer.
  */
-import { createChat, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers } from './groups-store.js';
+import { createChat, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers, getChatBotCount } from './groups-store.js';
 import type { ChatMode } from './groups-store.js';
 import type { GroupAvatarMode } from './group-creation-options.js';
 import { listChatBotMembers, resolveAllowedUsersWithMap, resolveUnionIdFromOpenIdStrict, sendMessage } from '../im/lark/client.js';
@@ -131,6 +131,11 @@ export interface CreateGroupResult {
    *  pulled in. Absent when no steward applied. Never part of invalidBotIds:
    *  a steward that could not join does not make the group incomplete. */
   stewardJoins?: StewardJoinResult[];
+  /** Set when the post-invite read-back found fewer bots in the chat than the
+   *  invites reported as accepted (creator included). Absent when the counts
+   *  agree or the read-back itself failed. Stewards join later and are not
+   *  counted on either side. */
+  botCountMismatch?: { expected: number; actual: number };
 }
 
 export interface TransferGroupOwnerOpts {
@@ -207,6 +212,20 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   const invalidBots = new Set(r.invalidBotIds);
   const joinedBotIds = Array.from(new Set([creatorLarkAppId, ...normalizedLarkAppIds]))
     .filter(id => !invalidBots.has(id));
+
+  // Read back what actually joined: an accepted invite is not proof of
+  // membership (Feishu has answered code 0 with empty invalid lists while the
+  // bot never appeared). Only a definite shortfall is reported; a failed
+  // read-back stays silent rather than inventing a problem.
+  let botCountMismatch: CreateGroupResult['botCountMismatch'];
+  if (otherBots.length > 0) {
+    let actual: number | undefined;
+    try { actual = await getChatBotCount(opts.creatorLarkAppId, r.chatId); } catch { actual = undefined; }
+    if (actual !== undefined && actual < joinedBotIds.length) {
+      botCountMismatch = { expected: joinedBotIds.length, actual };
+      logger.warn(`[create-group] ${r.chatId}: invites accepted for ${joinedBotIds.length} bot(s) but chat has ${actual}`);
+    }
+  }
 
   // Optional decoration must never delay inviting the requested teammates.
   // Avatar runs now (after invites, before owner transfer) so the chat already
@@ -537,5 +556,6 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
     ...(opts.ensureBotCollaboration ? { collaborationError } : {}),
     ...(customization ? { customization } : {}),
     ...(stewardJoins.length ? { stewardJoins } : {}),
+    ...(botCountMismatch ? { botCountMismatch } : {}),
   };
 }

@@ -119,6 +119,8 @@ import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
+import { CardBehaviorExample } from './card-behavior-example.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
 import {
@@ -7587,6 +7589,13 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     <section className="bd-section" aria-busy={busy !== null}>
       <h3 className="bd-section-title">{tr('botDefaults.sectionCard')}</h3>
       <div className="bd-card-settings">
+        {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
+          cliId={bot.cliId ?? 'claude-code'}
+          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+            && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
+          separateStatus={!disableStreaming}
+          reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
+        />}
         <section className="bd-card-setting-group" data-card-feedback-group>
           <h4 className="bd-card-setting-heading">{tr('botDefaults.cardFeedbackGroup')}</h4>
           <div className="bd-row bd-card-display">
@@ -8593,8 +8602,6 @@ function SessionModeSection(props: {
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
   const [chatManagerSharedTopicStatus, setChatManagerSharedTopicStatus] = useState<StatusMessage>(null);
-  const [groupSecretary, setGroupSecretary] = useState(props.bot.groupSecretaryEnabled === true);
-  const [groupSecretaryStatus, setGroupSecretaryStatus] = useState<StatusMessage>(null);
 
   useEffect(() => {
     setP2p(normalizeP2pMode(props.bot.p2pMode));
@@ -8613,9 +8620,6 @@ function SessionModeSection(props: {
   useEffect(() => {
     setChatManagerSharedTopic(props.bot.chatManagerSharedTopic === true);
   }, [props.bot.chatManagerSharedTopic]);
-  useEffect(() => {
-    setGroupSecretary(props.bot.groupSecretaryEnabled === true);
-  }, [props.bot.groupSecretaryEnabled]);
 
   async function saveP2p(next: string): Promise<void> {
     const mode = normalizeP2pMode(next);
@@ -8849,19 +8853,6 @@ function SessionModeSection(props: {
         }}
       />
       <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={chatManagerSharedTopicStatus} attr={{ 'data-chat-manager-shared-topic-status': '' }} /></div>
-
-      <ToggleRow
-        checked={groupSecretary}
-        disabled={busy === 'groupSecretary'}
-        dataAction="toggle-group-secretary"
-        title={tr('botDefaults.groupSecretaryTitle')}
-        help={tr('botDefaults.groupSecretaryHelp')}
-        onChange={checked => {
-          setGroupSecretary(checked);
-          void saveCardMode('groupSecretary', { groupSecretaryEnabled: checked }, setGroupSecretaryStatus);
-        }}
-      />
-      <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={groupSecretaryStatus} attr={{ 'data-group-secretary-status': '' }} /></div>
 
       <footer className="bd-session-mode-footer">{tr('botDefaults.sessionModeFooter')}</footer>
 

@@ -456,6 +456,23 @@ export async function deleteChat(
   }
 }
 
+/**
+ * Fresh bot member count (`bot_count` of chat.get); undefined when the lookup
+ * fails or the field is missing. Used to read back invites: Feishu can answer a
+ * member-add with code 0 and no invalid ids while nobody actually joined.
+ */
+export async function getChatBotCount(larkAppId: string, chatId: string): Promise<number | undefined> {
+  const client = getBotClient(larkAppId);
+  try {
+    const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    if (res.code !== 0 && res.code !== undefined) return undefined;
+    const n = Number(res.data?.bot_count);
+    return Number.isInteger(n) && n >= 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Fresh (uncached) chat name; undefined when the lookup fails. */
 export async function getChatName(larkAppId: string, chatId: string): Promise<string | undefined> {
   const client = getBotClient(larkAppId);
