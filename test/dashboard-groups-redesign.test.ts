@@ -16,6 +16,8 @@ import {
   type GroupBot,
   type GroupChat,
 } from '../src/dashboard/web/groups.js';
+import { toast } from '../src/dashboard/web/toast.js';
+import { confirm } from '../src/dashboard/web/confirm-modal.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
@@ -288,6 +290,95 @@ describe('ManageDialog — overview matrix drives the per-bot pane', () => {
     expect(panel(renderer, 'bots').props.hidden).toBe(false);
     expect(visiblePane(renderer)).toEqual(['cli_b']);
   });
+});
+
+describe('ManageDialog — leave receipts', () => {
+  it.each([
+    ['all refused', [{ larkAppId: 'cli_a', ok: false, error: 'not_in_chat' }, { larkAppId: 'cli_b', ok: false, error: 'daemon_offline' }], 'error', false],
+    ['partly completed', [{ larkAppId: 'cli_a', ok: true }, { larkAppId: 'cli_b', ok: false, error: 'daemon_offline' }], 'warning', false],
+    ['unconfirmed empty receipt', [], 'error', false],
+    ['a missing item', [{ larkAppId: 'cli_a', ok: true }], 'warning', false],
+    ['conflicting replies for one bot', [{ larkAppId:'cli_a', ok:true }, { larkAppId:'cli_a', ok:false },
+        {larkAppId:'cli_b', ok:true}], 'warning', false],
+    ['confirmed exit with a malformed cleanup envelope', [
+      { larkAppId: 'cli_a', ok: true, closedSessions: {} }, { larkAppId: 'cli_b', ok: false },
+    ], 'warning', false],
+    ['confirmed exit with a malformed cleanup row', [
+      { larkAppId: 'cli_a', ok: true, closedSessions: [null] }, { larkAppId: 'cli_b', ok: true },
+    ], 'warning', true],
+    ['confirmed with incomplete session cleanup', [
+      { larkAppId: 'cli_a', ok: true, closedSessions: [{ ok: false }] }, { larkAppId: 'cli_b', ok: true },
+    ], 'warning', true],
+    ['all confirmed', [{ larkAppId: 'cli_a', ok: true }, { larkAppId: 'cli_b', ok: true }], 'success', true],
+  ] as const)('%s', async (_name, result, kind, close) => {
+    const writes: string[] = [];
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    vi.mocked(toast).mockClear();
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') { writes.push(url); return json({ result }); }
+      return json({});
+    }));
+    let view!: TestRenderer.ReactTestRenderer;
+    const onClose = vi.fn();
+    const room = chat([member('cli_a'), member('cli_b')]);
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      for (const input of view.root.findAllByProps({ name: 'leave-bot' })) {
+        await act(async () => input.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+      }
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(writes).toEqual(['/api/groups/oc_src/leave']);
+      expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('cli_b'), { kind });
+      expect(onClose).toHaveBeenCalledTimes(close ? 1 : 0);
+      if (!close) {
+        const boxes = view.root.findAllByProps({ name: 'leave-bot' });
+        expect(boxes.filter(box => box.props.checked).map(box => box.props.value))
+          .toEqual(['cli_a','cli_b'].filter(id => {
+            const replies = result.filter(item => item.larkAppId === id);
+            return replies.length !== 1 || !replies[0]?.ok;
+          }));
+      }
+    } finally { await act(async () => view.unmount()); }
+  });
+  it('requests a single confirmation, permits retry after cancel, and submits once across duplicate clicks', async () => {
+    const room = chat([member('cli_a')]);
+    const writes: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      writes.push(JSON.parse(init.body as string));
+      return json({ result: [{ larkAppId: 'cli_a', ok: true }] });
+    }));
+    const ask = vi.mocked(confirm);
+    ask.mockClear();
+    let resolve!: (answer: boolean) => void;
+    ask.mockImplementation(() => new Promise<boolean>(done => { resolve = done; }));
+    const onClose = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      await act(async () => view.root.findByProps({ name: 'leave-bot' }).props.onChange({ currentTarget: { checked: true } }));
+      for (const [attempt, answer] of [false, true].entries()) {
+        const button = view.root.findByProps({ id: 'g-leave-btn' });
+        await act(async () => { button.props.onClick(); button.props.onClick(); });
+        expect(ask).toHaveBeenCalledTimes(attempt + 1);
+        expect(writes).toEqual([]);
+        await act(async () => resolve(answer));
+      }
+      expect(writes).toEqual([{ larkAppIds: ['cli_a'] }]);
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      ask.mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
 });
 
 describe('ManageDialog — tabs show their content directly', () => {
