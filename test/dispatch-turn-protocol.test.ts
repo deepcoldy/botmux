@@ -105,8 +105,9 @@ describe('dispatch completion protocol as hidden turn context', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
-  it('drops the pending record when the post fails, so nothing can bind later', async () => {
-    await expect(deliver(async () => { throw new Error('reply failed'); })).rejects.toThrow('reply failed');
+  it('drops the pending record when the provider definitively rejects the post', async () => {
+    const rejected = Object.assign(new Error('reply rejected'), { response: { status: 403 } });
+    await expect(deliver(async () => { throw rejected; })).rejects.toBe(rejected);
     expect(JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'))).toEqual({});
   });
 

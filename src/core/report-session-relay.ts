@@ -20,11 +20,6 @@ export function sameReportProvenance(a: ReportProvenance, b: ReportProvenance | 
   return a.kind === 'live' && b.kind === 'live' && a.capability === b.capability;
 }
 
-export class ReportProvenanceStaleError extends Error {
-  override name = 'ReportProvenanceStaleError';
-  constructor() { super('turn_provenance_stale'); }
-}
-
 export const REPORT_SESSION_RELAY_ROUTE = '/api/report-relay';
 export const REPORT_SESSION_RELAY_MAX_BYTES = 256 * 1024;
 

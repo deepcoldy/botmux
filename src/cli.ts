@@ -20053,6 +20053,15 @@ async function cmdReport(rest: string[]): Promise<void> {
       process.exit(1);
     }
     const triggerBody: any = await response.json().catch(() => ({}));
+    const recordRelayedReportMarker = (receipt: Parameters<typeof recordSuccessfulReportMarker>[0]): void => {
+      // A wake may authenticate the session, but it did not produce the
+      // historical dispatch result and must keep its own empty-final fallback.
+      const origin = triggerBody?.reportOrigin;
+      if (reportContext?.sessionId === sid && origin && origin.turnId === reportContext.turnId
+        && origin.dispatchAttempt === reportContext.dispatchAttempt) {
+        recordSuccessfulReportMarker(receipt);
+      }
+    };
     if (response.status === 409 && triggerBody?.error === 'workflow_handoff_root') {
       // A workflow node's handoff: status / summary go to the run instead.
       await postWorkflowNodeReport({
@@ -20094,7 +20103,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         process.exit(1);
       }
       const notice = describeReportRelayFallback(relayFallback);
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         messageId: triggerBody.publishedMessageId,
         targetChatId: s.chatId,
         ...(typeof publicationTarget?.rootMessageId === 'string'
@@ -20136,7 +20145,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           console.error(JSON.stringify({ success: false, error: 'report_reply_receipt_incomplete' }));
           process.exit(1);
         }
-        recordSuccessfulReportMarker({ messageId: triggerBody.publishedMessageId,
+        recordRelayedReportMarker({ messageId: triggerBody.publishedMessageId,
           targetChatId: triggerBody.publicationTarget.chatId,
           targetRootMessageId: triggerBody.publicationTarget.rootMessageId,
           dispatchRootId: dispatchRootCandidate });
@@ -20146,7 +20155,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           messageTarget: triggerBody.publicationTarget, relayDelivered: false }));
         return;
       }
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         ...(typeof triggerBody.publishedMessageId === 'string'
           ? { messageId: triggerBody.publishedMessageId }
           : {}),

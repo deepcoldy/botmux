@@ -53,7 +53,7 @@ import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMee
 import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
 import { resolveWorkerAdmissionOwner, WorkerAdmissionOwnerAlerts } from './core/worker-admission-owner-alert.js';
 import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
-import { deliverPublishedReport, type ReportDeliveryResponse } from './core/report-publication.js';
+import { deliverPublishedReport, ReportProvenanceStaleError, type ReportDeliveryResponse } from './core/report-publication.js';
 import {
   REPORT_SOURCE_REPLY_ROUTE,
   deliverReportSourceReply,
@@ -700,7 +700,6 @@ import {
   wantsReportRelayFallbackOnMissingTarget,
   REPORT_SESSION_RELAY_MAX_BYTES,
   REPORT_SESSION_RELAY_ROUTE,
-  ReportProvenanceStaleError,
   sameReportProvenance,
   verifyReportRelaySource,
   type ReportRelayFallbackBlockedBy,
@@ -12279,6 +12278,9 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
   }
   const reportRoot = admitted.dispatchRoot;
   const sourceSessionId = admitted.current.sessionId;
+  // This is attribution, not a capability. The CLI may credit its own turn
+  // only when it matches the daemon's selected report origin.
+  const reportOrigin = { turnId: admitted.provenance.turnId, dispatchAttempt: admitted.provenance.attempt };
   const entryBinding = (snapshot: Record<string, unknown>) =>
     (snapshot[reportRoot] as { reportBinding?: unknown } | undefined)?.reportBinding;
   const signedBinding = JSON.stringify(entryBinding(registry));
@@ -12318,8 +12320,13 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
     const replyContext = ds.session.turnReplyContexts?.[turnId];
     // A historical report must not use a wake turn's recipient or fall back
     // to the group because the original private recipient evidence was lost.
-    if (privateReplyEnabled(ds.session) && admitted.provenance.kickoffDeliveryId && !replyContext) {
-      throw new ReportProvenanceStaleError();
+    if (privateReplyEnabled(ds.session) && admitted.provenance.kickoffDeliveryId) {
+      const sender = replyContext?.requesterOpenId ?? replyContext?.replyTargetSenderOpenId;
+      const senderIsBot = replyContext?.requesterIsBot
+        ?? (replyContext?.requesterOpenId ? false : replyContext?.replyTargetSenderIsBot);
+      // Bot kickoffs retain their existing group route. For a human, require
+      // the exact captured recipient rather than falling back to a recent quote.
+      if (senderIsBot !== true && !sender?.startsWith('ou_')) throw new ReportProvenanceStaleError();
     }
     return sessionReply(sessionAnchorId(ds), card, 'interactive', ds.larkAppId, turnId, {
       sourceSessionId, uuid, beforeWrite,
@@ -12348,16 +12355,16 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
     const unpublished = (failure: Record<string, unknown>) => jsonRes(res, relayed.status, {
       ...relayed.body, ok: false, relayFallback: { ...relayFailure, published: false, ...failure },
     });
+    const stale = () => jsonRes(res, 403, { ok: false, error: 'turn_provenance_stale' });
     const fallback = authorizeReportRelayFallbackPublication(authorizeInput());
     if (!fallback.ok) {
+      if (fallback.error === 'turn_provenance_stale') return stale();
       return unpublished({
         publicationError: fallback.error,
         ...(fallback.blockedBy ? { blockedBy: fallback.blockedBy } : {}),
       });
     }
-    if (!sameReportProvenance(admitted.provenance, fallback.provenance)) {
-      return unpublished({ publicationError: 'turn_provenance_stale' });
-    }
+    if (!sameReportProvenance(admitted.provenance, fallback.provenance)) return stale();
     const bot = getBot(ds.larkAppId).config;
     const blockedBy: ReportRelayFallbackBlockedBy | undefined = bot.privateCard
       ? 'private_card'
@@ -12377,12 +12384,14 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
         syncProject,
       });
     } catch (error) {
+      if (error instanceof ReportProvenanceStaleError) return stale();
       return unpublished({
         publicationError: error instanceof TopicSendError ? error.code
           : error instanceof Error ? error.message : String(error),
       });
     }
     if (published.status < 200 || published.status >= 300 || published.body.ok !== true) {
+      if (published.status === 403 && published.body.error === 'turn_provenance_stale') return stale();
       return unpublished({
         publicationError: published.body.error,
         ...(published.body.publishedMessageId ? { publishedMessageId: published.body.publishedMessageId } : {}),
@@ -12391,6 +12400,7 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
     }
     return jsonRes(res, 200, {
       ...published.body,
+      reportOrigin,
       relayFallback: { ...relayFailure, published: true },
       publicationTarget: { mode: 'thread', rootMessageId: fallback.dispatchRoot, chatId: fallback.chatId },
     });
@@ -12496,7 +12506,9 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
       if (undelivered) {
         return await publishRelayFallback(undelivered, relayed, () => postProjectUpdate(decision.target));
       }
-      return jsonRes(res, relayed.status, relayed.body);
+      return jsonRes(res, relayed.status, {
+        ...relayed.body, ...(relayed.body.ok === true ? { reportOrigin } : {}),
+      });
     }
     if (publication && (!ds || getBot(ds.larkAppId).config.privateCard
       || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly }))) {
@@ -12515,15 +12527,18 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
     }) : await relay();
     return jsonRes(res, delivered.status, {
       ...delivered.body,
+      ...(delivered.body.ok === true ? { reportOrigin } : {}),
       ...(publication ? { publicationTarget: decision.publishTo === 'chat'
         ? { mode: 'top-level', chatId: ds!.chatId }
         : { mode: 'thread', rootMessageId: decision.dispatchRoot, chatId: ds!.chatId } } : {}),
     });
   } catch (error) {
+    if (error instanceof ReportProvenanceStaleError) {
+      return jsonRes(res, 403, { ok: false, error: error.message });
+    }
     return jsonRes(res, 502, {
       ok: false,
-      error: error instanceof TopicSendError || error instanceof ReportProvenanceStaleError
-        ? error instanceof TopicSendError ? error.code : error.message : 'orchestrator_daemon_unreachable',
+      error: error instanceof TopicSendError ? error.code : 'orchestrator_daemon_unreachable',
       detail: error instanceof Error ? error.message : String(error),
     });
   }

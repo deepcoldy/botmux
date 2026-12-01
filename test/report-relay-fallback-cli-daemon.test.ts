@@ -39,6 +39,7 @@ import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import { UNDELIVERED_REPORT_RELAY_REASON_TEXT } from '../src/core/report-session-relay.js';
 import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
+import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import { loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
@@ -214,12 +215,16 @@ describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
 
   // A dispatch kickoff into ROOT that this daemon posted and bound (the hidden
   // completion protocol record) — daemon-side proof that ROOT is a dispatch topic.
-  const bindKickoff = () => deliverWithDispatchTurnProtocol({
-    dataDir: data, secret: loadOrCreateDispatchReportBindingSecret(data),
-    sourceAppId: 'cli_lead', chatId: CHAT, rootId: ROOT, targetAppIds: [APP],
-    protocol: { dispatchRoot: ROOT, resultDelivery: 'relay', sameTopicSendEnabled: false },
-    send: async () => 'om_kickoff',
-  });
+  const bindKickoff = async () => {
+    await deliverWithDispatchTurnProtocol({
+      dataDir: data, secret: loadOrCreateDispatchReportBindingSecret(data),
+      sourceAppId: 'cli_lead', chatId: CHAT, rootId: ROOT, targetAppIds: [APP],
+      protocol: { dispatchRoot: ROOT, resultDelivery: 'relay', sameTopicSendEnabled: false },
+      send: async () => 'om_kickoff',
+    });
+    ds.session.workerGeneration = 1;
+    expect(recordDispatchInputCommit(ds.session, 'om_kickoff', 1)).toBe(true);
+  };
 
   it('treats an auto-inferred root exactly like a named one: marked card in the dispatch topic', async () => {
     writeFileSync(join(data, 'orchestrate-dispatch.json'), '{}');

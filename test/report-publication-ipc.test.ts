@@ -310,14 +310,16 @@ describe('report publication IPC', () => {
     expect(result).toMatchObject({ status: 200, body: { publishedMessageId: 'om_reply',
       publicationTarget: { mode: 'thread', rootMessageId: 'om_dispatch', chatId: CHAT } } });
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
-      expect.any(String), expect.objectContaining({ sessionId: 'source' }));
+      expect.any(String), expect.objectContaining({ sessionId: 'source' }),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     expect(mocks.send).not.toHaveBeenCalled();
   });
   it('publishes at the authenticated task chat top level', async () => {
     expect(await report({ publishTo: 'chat' })).toMatchObject({ status: 200, body: {
       publishedMessageId: 'om_top', publicationTarget: { mode: 'top-level', chatId: CHAT },
     } });
-    expect(mocks.send).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive', expect.any(String), expect.any(Object));
+    expect(mocks.send).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive', expect.any(String), expect.any(Object),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     expect(mocks.reply).not.toHaveBeenCalled();
   });
   it.each(['privateCard', 'apiOnly'] as const)('refuses %s before publishing or journaling', async flag => {
@@ -396,7 +398,8 @@ describe('relay fallback publication (#2262)', () => {
     } });
     expect(mocks.reply).toHaveBeenCalledTimes(1);
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
-      expect.any(String), expect.objectContaining({ sessionId: 'source' }));
+      expect.any(String), expect.objectContaining({ sessionId: 'source' }),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     // The notice leads the card; the original report follows it unchanged.
     const [notice, ...rest] = publishedCardBlocks();
     expect(notice).toContain(`未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}`);
