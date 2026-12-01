@@ -644,6 +644,71 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.logs.join('')).not.toContain('Re-queued 1 started input(s) for the fresh CLI');
   }, 150_000);
 
+  it('retires the started carry on the real prompt edge after a ready-gate settle published ready early (readyHook)', async () => {
+    // R3 finding: with the SessionStart ready-gate armed, the soft timeout
+    // leaves the timeout marker in place (the gate still holds). The later
+    // gate settle calls markPromptReady() through the marker else-if (notice
+    // only) and latches isPromptReady before the genuine screen-prompt edge;
+    // the C3 third else is then unreachable because markPromptReady dedupes at
+    // the isPromptReady guard. The carry retirement must still happen on the
+    // real evidence edge (dedup re-entry), while a crash before that edge
+    // still leaves the queue for fresh requeue (covered by the readyHook=false
+    // direction-A test).
+    const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true, readyHook: true });
+    await waitUntil(() => w.logs.join('').includes('Ready gate armed'), w.logs, 15_000);
+
+    // CLI#0: release the gate and reveal the prompt, then consume the turn.
+    child!.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+    w.showPrompt();
+    await waitUntil(() => w.readies() >= 1, w.logs, 30_000);
+    const previous = 'summarize the changes';
+    child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
+    await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
+    await new Promise(done => setTimeout(done, 1_500));
+
+    // CLI#0 crashes → CLI#1 resume with the gate armed and no prompt marker.
+    w.hidePrompt();
+    let exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.processInput(1) !== undefined, w.logs, 15_000);
+
+    // CLI#1 soft timeout while the gate still holds: the marker is retained and
+    // the timeout settlement is skipped.
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+
+    // SessionStart opens the gate and the real prompt is shown. The gate
+    // settle publishes ready via the marker branch; the screen idle edge must
+    // still retire the started carry on dedup re-entry.
+    child!.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+    w.showPrompt();
+    await waitUntil(() => w.logs.join('').includes('Resumed conversation already holds 1 started input(s); not re-delivering them'), w.logs, 20_000);
+
+    // CLI#1 crashes after confirming (the ready edge reset the restart budget).
+    exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.processInput(2) !== undefined, w.logs, 15_000);
+
+    // CLI#2 (resume, count 1) dies before prompt → count 2 → CLI#3 tier-2 FRESH.
+    exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs, 30_000);
+    await waitUntil(() => w.processInput(3) !== undefined, w.logs, 15_000);
+
+    // CLI#3 fresh: release its gate and reveal the prompt. The recovery note
+    // may be delivered, but the old started input must not be replayed.
+    child!.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+    w.showPrompt();
+    await waitUntil(() => (w.processInput(3) ?? '').includes(TURN_NOTE), w.logs, 30_000);
+    expect(w.processInput(3) ?? '').not.toContain(previous);
+    expect(w.logs.join('')).not.toContain('Re-queued 1 started input(s) for the fresh CLI');
+  }, 180_000);
+
   it('reads the Claude transcript at the bridge baseline, names the killed background task, and says it once per worker', async () => {
     // Killed a minute ago: within any time bound, so only the per-worker
     // dedupe keeps the next crash from reporting it again.

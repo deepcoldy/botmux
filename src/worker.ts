@@ -13631,6 +13631,14 @@ let pendingRestartInterruption: InterruptedWork | undefined;
 // A timeout can hand readiness to a busy-screen probe; only that same
 // resumed process may settle the prior CLI's interruption when it is released.
 let firstPromptTimeoutRestartGeneration: number | undefined;
+// Generation whose resumed CLI still owes the started carry-over retirement at
+// a REAL prompt evidence edge. Armed for restart-scan-eligible resume spawns;
+// the retirement is one-shot and generation-safe. A ready-gate settle / hard-cap
+// release may publish prompt-ready early (latching isPromptReady) before the
+// genuine screen-prompt edge; the dedup re-entry still retires the queue. If
+// the CLI dies before that edge, the flag is not consumed and the fresh-spawn
+// path re-queues the carry.
+let restartCarryRetireGeneration: number | undefined;
 /** The last input written to the CLI: the turn a standalone restart note
  *  continues when nothing else is queued. */
 let lastWrittenCliInput: PendingCliInput | undefined;
@@ -14137,21 +14145,28 @@ function settleTimeoutRestartBeforeFlush(): void {
 
 function settleRestartAtFirstPrompt(promptConfirmed = true): void {
   firstPromptTimeoutRestartGeneration = undefined;
-  // Inputs that already started belong to the resumed conversation, so on a
-  // CONFIRMED first prompt their tracker copies are retired here (the resumed
-  // transcript already holds them). On an UNCONFIRMED timeout release we must
-  // not drain this list: the timeout only permits type-ahead writes, it does
-  // not prove this generation reached its prompt. If that resumed CLI then dies
-  // before the prompt and the next spawn is a tier-2 FRESH demotion (two
-  // consecutive restart budgets), spawnCli re-queues exactly these started
-  // carry-over inputs because the fresh transcript has no history of them
-  // (worker spawn path, `takeStartedCarryOver`). Draining them on the timeout
-  // would silently lose the user's turn in that timeout × crash overlap.
-  if (promptConfirmed) {
-    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
-  }
+  // This settles only the interruption NOTICE / note delivery. The started
+  // carry-over queue is retired separately by
+  // retireStartedCarryForConfirmedPrompt() at a REAL prompt confirmation, so an
+  // unconfirmed timeout / ready-gate / hard-cap release never consumes it: if
+  // that resumed CLI dies before the real prompt, the tier-2 fresh spawn must
+  // still re-queue the started inputs.
   deliverRestartInterruptionNote(promptConfirmed);
+}
+
+/**
+ * Retire the predecessor's started carry-over once THIS resume generation's
+ * real prompt is confirmed. The tracker drain is idempotent and the generation
+ * gate makes the action one-shot. Called from the accepted first-ready branch
+ * and from the isPromptReady dedup re-entry on evidence-bearing edges, so a
+ * ready-gate settle / hard-cap release that published ready early cannot
+ * strand the queue past the genuine screen-prompt edge.
+ */
+function retireStartedCarryForConfirmedPrompt(): void {
+  if (restartCarryRetireGeneration !== cliSpawnGeneration) return;
+  restartCarryRetireGeneration = undefined;
+  const resumedStarted = inflightInputs.takeStartedCarryOver().length;
+  if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
 }
 
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
@@ -31726,6 +31741,11 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       && typeof tryReconcilePendingAntigravityFoldedTurns === 'function') {
       tryReconcilePendingAntigravityFoldedTurns('prompt_ready_reentry');
     }
+    // A ready-gate settle / hard-cap release may have published readiness
+    // earlier (latching isPromptReady) before the genuine evidence-bearing
+    // prompt edge arrives (idle/PTY passes source). Retire this generation's
+    // started carry on that real edge even though the ready latch is set.
+    if (source !== undefined) retireStartedCarryForConfirmedPrompt();
     return;  // guard against duplicate calls
   }
   stopStructuredStartGraceRecheck();
@@ -32048,6 +32068,7 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     clearPostHookEvidenceFallback();
     renderer?.markNewTurn();  // exclude history replay from streaming card
     settleRestartAtFirstPrompt();
+    retireStartedCarryForConfirmedPrompt();
     if (requeuedInflightAtSpawn > 0) {
       // Informational: the daemon shows it only on a backend-outage card (the
       // outcome of the turn the outage cut); ordinary restarts stay silent.
@@ -32065,15 +32086,11 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     // The first-prompt timeout released the type-ahead flush without publishing
     // prompt-ready (the branch above only covers the timeout's own forced
     // markReady fallback). This is the generation's first ACCEPTED prompt-ready
-    // edge after that release (all startup/selector/fence guards passed): the
-    // resumed conversation now holds the inputs whose turns had started in the
-    // dead predecessor, so retire the started-carry queue here. The timeout
-    // notice settlement deliberately did not consume it while the prompt was
-    // unconfirmed; if this edge never arrives because the CLI crashes first,
-    // the queue stays in InflightInputTracker and the fresh-spawn path
-    // re-queues it.
-    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+    // edge after that release (all startup/selector/fence guards passed), so
+    // retire the started carry at the real confirmation. If this edge never
+    // arrives because the CLI crashes first, the queue is not consumed and the
+    // fresh-spawn path re-queues it.
+    retireStartedCarryForConfirmedPrompt();
   }
   sandboxWrapperAwaitingFirstPrompt = undefined;
   // Kimi: publish the finished turn's last activity before its idle edge.
@@ -44216,6 +44233,7 @@ async function spawnCliBody(
     && !plannedAutoModelResume;
   if (restartInterruptionScanEligible) {
     restartInterruptionScanBeforeMs = spawnStartedAtMs;
+    restartCarryRetireGeneration = cliSpawnGeneration;
   }
   // A late same-named pane was reused, so the relay never ran to consume its plan.
   if (actuallyReattachedPersistent) programStatusRelayPlanCleanup?.();
