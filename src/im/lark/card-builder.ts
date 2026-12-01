@@ -1240,6 +1240,8 @@ export function buildStreamingCard(
   foldedLayout = true,
   /** Safe daemon-owned startup diagnosis (never raw terminal output). */
   startupFailureReason?: string,
+  /** Omitted for static/frozen cards that have no live owner to accept a pin. */
+  moreActionsPinned?: boolean,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -1325,8 +1327,8 @@ export function buildStreamingCard(
   // card PATCHes). The low-frequency controls live in a native Feishu
   // collapsible_panel with a titled header — an unlabelled overflow "⋯" icon
   // was not discoverable on mobile. The panel expands locally in the client
-  // (no callback/state needed); its items are one-shot actions, so collapsing
-  // back on the next streaming PATCH is harmless.
+  // even for a read-only viewer. A separate operator action can pin this
+  // session's initial expanded state across streaming PATCHes.
   const keysAvailable = displayMode === 'screenshot' && !isRemoteCliId(cliId);
   const primaryMode = coordinationModeIsPrimary();
   if (foldedLayout && keysAvailable && !primaryMode) {
@@ -1449,10 +1451,17 @@ export function buildStreamingCard(
         })),
       });
     }
+    const canPin = moreActionsPinned !== undefined && !!cardNonce && !primaryMode;
     foldedMorePanelElements = [...panelRows];
+    if (canPin) {
+      foldedMorePanelElements.unshift(callbackButton(
+        t(moreActionsPinned ? 'card.btn.unpin_more_actions' : 'card.btn.pin_more_actions', undefined, locale),
+        'default', { action: 'pin_more_actions', desired: moreActionsPinned ? 'closed' : 'open', ...actionBase },
+      ));
+    }
     elements.push({
       tag: 'collapsible_panel',
-      expanded: false,
+      expanded: canPin && moreActionsPinned === true,
       margin: '6px 0px 0px 0px',
       header: {
         title: { tag: 'plain_text', content: t('card.btn.more_actions', undefined, locale) },

@@ -23,10 +23,11 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
-  refreshStreamingCardUsage,
+  refreshStreamingCardUsage, buildStreamingCardJson,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { mergeDashboardConfig } from '../src/global-config.js';
@@ -112,6 +113,103 @@ async function screenUpdate(status: 'working' | 'idle' | 'limited', backgroundTa
 function patchedHeaders(): string[] {
   return mocks.patch.mock.calls.map(([request]) => JSON.parse(request.data.content).header.title.content as string);
 }
+
+describe('More Actions on a live streaming card', () => {
+  const owner = 'ou_panel_owner';
+  function morePanel(card: string) {
+    return JSON.parse(card).elements.find((entry: any) => entry.tag === 'collapsible_panel');
+  }
+  function pinValue(panel: any) {
+    return panel.elements.find((entry: any) => entry.value?.action === 'pin_more_actions')?.value;
+  }
+  function click(value: Record<string, string>, user = owner, cardId = 'om_card') {
+    return handleCardAction({ action: { value }, operator: { open_id: user },
+      context: { open_message_id: cardId } }, { activeSessions, sessionReply, lastRepoScan: new Map() }, APP);
+  }
+  beforeEach(() => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'disabled');
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      replyCardMode: 'legacy', allowedUsers: [owner] });
+  });
+
+  it('pins the native panel across screen PATCHes and clears it on an explicit unpin', async () => {
+    const initial = morePanel(buildStreamingCardJson(ds));
+    expect(initial.expanded).toBe(false);
+    const pin = pinValue(initial);
+    expect(pin?.desired).toBe('open');
+    await click(pin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).toBe(true);
+    expect(morePanel(mocks.patch.mock.calls.at(-1)![0].data.content).expanded).toBe(true);
+    const previousPatches = mocks.patch.mock.calls.length;
+    await screenUpdate('idle');
+    expect(mocks.patch.mock.calls.length).toBeGreaterThan(previousPatches);
+    const refreshed = morePanel(mocks.patch.mock.calls.at(-1)![0].data.content);
+    expect(refreshed.expanded).toBe(true);
+    await click(pinValue(refreshed));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(morePanel(mocks.patch.mock.calls.at(-1)![0].data.content).expanded).toBe(false);
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+  });
+
+  it('does not pin in memory after a failed store write and can persist the same click on retry', async () => {
+    const pin = pinValue(morePanel(buildStreamingCardJson(ds)));
+    const dataDir = config.session.dataDir;
+    // A non-owner reader cannot bootstrap a missing database. This fails
+    // before updateSession can restore the cached row from durable storage.
+    try {
+      config.session.dataDir = join(home, 'unavailable');
+      sessionStore.init(APP, { owner: false });
+      const result = await click(pin);
+      expect(result?.toast?.type).toBe('warning');
+      expect(morePanel(buildStreamingCardJson(ds)).expanded).toBe(false);
+      expect(mocks.patch).not.toHaveBeenCalled();
+    } finally {
+      config.session.dataDir = dataDir;
+      sessionStore.init(APP);
+    }
+    await click(pin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    sessionStore.init(APP, { owner: false });
+    const restored = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    expect(morePanel(buildStreamingCardJson({ ...ds, session: restored })).expanded).toBe(true);
+  });
+
+  it('delivers the later unpin after an earlier PATCH still in flight', async () => {
+    const slow = Promise.withResolvers<{ code: number }>();
+    mocks.patch.mockImplementationOnce(() => slow.promise);
+    try {
+      const pin = pinValue(morePanel(buildStreamingCardJson(ds)));
+      await click(pin);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledOnce());
+      const pinned = morePanel(mocks.patch.mock.calls[0][0].data.content);
+      expect(pinned.expanded).toBe(true);
+      await click(pinValue(pinned));
+      expect(mocks.patch).toHaveBeenCalledOnce();
+      expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).toBe(false);
+    } finally {
+      slow.resolve({ code: 0 });
+    }
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(mocks.patch.mock.calls.map(([req]) => morePanel(req.data.content).expanded)).toEqual([true, false]);
+  });
+
+  it('keeps the native panel readable without accepting a pin from a viewer or a stale card', async () => {
+    const panel = morePanel(buildStreamingCardJson(ds));
+    expect(panel.header.title.content).toBeTruthy();
+    const pin = pinValue(panel);
+    expect(pin?.desired).toBe('open');
+    await click(pin, 'ou_viewer');
+    await click(pin, owner, 'om_frozen');
+    await click({ ...pin, card_nonce: 'old' });
+    expect(mocks.patch).not.toHaveBeenCalled();
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    expect(pinValue(morePanel(buildStreamingCardJson(ds)))).toBeUndefined();
+    await click(pin);
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+});
 
 function patchedWaitingContent(): string | undefined {
   const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);

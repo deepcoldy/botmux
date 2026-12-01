@@ -1230,6 +1230,8 @@ export interface Session {
   displayMode?: DisplayMode;
   /** Whether the streaming card's terminal-key grid is expanded (persisted). */
   streamKeysPanelOpen?: boolean;
+  /** Shared initial state of the native More Actions panel on live cards. */
+  streamMoreActionsPinned?: boolean;
   /** Latest uploaded screenshot image_key, persisted so card can re-render after restart. */
   currentImageKey?: string;
   currentTurnTitle?: string;

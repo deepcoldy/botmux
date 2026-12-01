@@ -4634,6 +4634,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          ds.session.streamMoreActionsPinned === true,
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5409,6 +5411,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          isFrozenClick ? undefined : ds.session.streamMoreActionsPinned === true,
         );
         return { cardJson, unavailable };
       };
@@ -5548,6 +5552,36 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return;
     }
 
+    // Native header clicks are local to each viewer. Only this explicit
+    // operator action changes the default shared by future card refreshes.
+    if (actionType === 'pin_more_actions') {
+      const loc = localeForBot(larkAppId);
+      if (!ds || coordinationModeIsPrimary() || ds.session.status !== 'active'
+        || !resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config)
+        || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })
+        || isSessionTransferring(ds) || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)
+        || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value?.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (value.desired !== 'open' && value.desired !== 'closed')) {
+        return { toast: { type: 'warning', content: t('card.action.more_panel_unavailable', undefined, loc) } };
+      }
+      const pinned = value.desired === 'open';
+      if ((ds.session.streamMoreActionsPinned === true) !== pinned) {
+        const previous = ds.session.streamMoreActionsPinned;
+        ds.session.streamMoreActionsPinned = pinned;
+        try { sessionStore.updateSession(ds.session); }
+        catch {
+          if (previous === undefined) delete ds.session.streamMoreActionsPinned;
+          else ds.session.streamMoreActionsPinned = previous;
+          return { toast: { type: 'warning', content: t('card.session_settings.save_failed', undefined, loc) } };
+        }
+      }
+      const card = buildStreamingCardJson(ds);
+      if (scheduleCardPatch(ds, card, undefined, { userInitiated: true })) {
+        return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, loc) } };
+      }
+      return { toast: { type: 'info', content: t('card.action.more_panel_saved', undefined, loc) } };
+    }
+
     // Terminal-key grid expand/collapse. Pure daemon render state — no worker
     // IPC, unlike display toggles: apply the state the clicked card asked for,
     // persist it, then PATCH the live card through the same serialized queue.
@@ -5647,6 +5681,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          ds.session.streamMoreActionsPinned === true,
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -5746,6 +5782,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          ds.session.streamMoreActionsPinned === true,
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6059,6 +6097,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          ds.session.streamMoreActionsPinned === true,
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

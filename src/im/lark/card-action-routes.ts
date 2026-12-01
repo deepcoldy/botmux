@@ -293,6 +293,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['toggle_stream', NO_META],
   ['toggle_display', NO_META],
   ['toggle_keys_panel', NO_META],
+  ['pin_more_actions', { denyToastKey: 'card.action.more_panel_denied' }],
   ['export_text', NO_META],
   ['term_action', NO_META],
   ['refresh_screenshot', NO_META],
