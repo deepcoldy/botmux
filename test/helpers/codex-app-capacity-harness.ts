@@ -22,6 +22,7 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
     parseScheduledTurnId: () => null, mintScheduledContinuationTurnId: () => undefined,
     isSilentScheduledTurn: () => false, armSilentScheduledTurn: vi.fn(), disarmSilentScheduledTurn: vi.fn(),
     sessionStore: { updateSession: persist, updateDeploymentContinuation: vi.fn() }, sendWorkerInput: send, forkWorker: send,
+    linkRecoveryOutcomeContinuation: () => undefined,
     // sendWorkerSessionInput also cancels any deployment continuation on stop /
     // new input (#2442); these recovery tests have no continuation, so stub the
     // authority as absent and the cancel as a no-op.
@@ -48,5 +49,5 @@ export function appRecoveryHarness(config: Record<string, any> = {}, sessionOver
     afterWorkerIpcBootstrap: (_worker: any, run: any) => run(),
   });
   ds.worker.send = vi.fn();
-  return { ds, botCfg, attached, send, prepare, persist, warn, fail, stop };
+  return { ds, botCfg, attached, send, prepare, persist, warn, fail, stop, scope };
 }

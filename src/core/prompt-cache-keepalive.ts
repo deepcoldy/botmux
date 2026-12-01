@@ -128,9 +128,10 @@ export function runPromptCacheKeepaliveSweep(
     });
     if (!verdict.due) continue;
     const text = buildPromptCacheKeepalivePrompt(ds.initConfig?.locale);
+    const workerGeneration = ds.workerGeneration;
     if (!opts.send(ds, text)) continue;
     const state = ds.promptCacheKeepalive ?? { pings: 0, idleSinceAt: ds.idleSinceAt! };
-    ds.promptCacheKeepalive = { ...state, inFlightSince: now };
+    ds.promptCacheKeepalive = { ...state, inFlightSince: now, inFlightWorkerGeneration: workerGeneration };
     sent += 1;
     opts.log(
       `[prompt-cache] keep-alive ${state.pings + 1}/${policy.keepalive.maxPings} → ${sessionId.slice(0, 8)} `
@@ -155,8 +156,25 @@ export function notePromptCacheKeepaliveResult(ds: DaemonSession, injected: bool
 
 /** A keep-alive prompt was typed and its busy period has not ended yet. */
 export function promptCacheKeepaliveInFlight(ds: DaemonSession, now = Date.now()): boolean {
-  const since = ds.promptCacheKeepalive?.inFlightSince;
-  return since !== undefined && now - since < KEEPALIVE_IN_FLIGHT_STALE_MS;
+  const state = ds.promptCacheKeepalive;
+  // The sweep still observes its cooldown if delivery was never acknowledged.
+  // Only the receiving worker can attribute a busy screen to that ping.
+  return state?.inFlightSince !== undefined && state.inFlightWorkerGeneration === ds.workerGeneration
+    && now - state.inFlightSince < KEEPALIVE_IN_FLIGHT_STALE_MS;
+}
+
+/** A replacement worker proved it reattached the same persistent CLI, so the
+ *  keep-alive that CLI is still running belongs to this worker generation too.
+ *  Without this evidence the generation fence stays in force: a cold-spawned
+ *  CLI's real work must not inherit the previous CLI's in-flight marker. */
+export function notePromptCacheKeepalivePersistentReattach(
+  ds: DaemonSession,
+  persistentReattach: boolean | undefined,
+): void {
+  if (!persistentReattach) return;
+  const state = ds.promptCacheKeepalive;
+  if (!state || state.inFlightSince === undefined || state.inFlightWorkerGeneration === ds.workerGeneration) return;
+  ds.promptCacheKeepalive = { ...state, inFlightWorkerGeneration: ds.workerGeneration };
 }
 
 /**

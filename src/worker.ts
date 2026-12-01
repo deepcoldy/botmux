@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
-import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
+import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
@@ -571,6 +571,7 @@ import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingA
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
 import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
@@ -3265,13 +3266,11 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   }
   if ((resolvedDelivery.responseKind ?? 'final') === 'final') {
     const terminal = trustedResultTerminalObservation(response.messageIds);
-    send({
-      type: 'explicit_reply_observed',
-      turnId: identity.turnId,
-      messageId: terminal.messageId,
-      responseKind: 'final',
-      terminalCarrier: terminal.terminalCarrier,
-    });
+    notifyExplicitRepliesObserved(identity.turnId, [{
+      sentAtMs: Date.now(), deliveryKind: 'current_session_send', turnId: identity.turnId,
+      messageId: terminal.messageId, responseKind: 'final', terminalCarrier: terminal.terminalCarrier,
+      ...(identity.dispatchAttempt !== undefined ? { dispatchAttempt: identity.dispatchAttempt } : {}),
+    }], identity.dispatchAttempt);
   }
   return {
     delivered: true as const,
@@ -3503,6 +3502,7 @@ function refreshCliPluginGeneration(
     replacesPriorGeneration: cfg.resume === true,
     hostMcpEnabled: !cfg.bytedcliContainment,
     hostReadOnlyMcpTools: cfg.bytedcliContainment?.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     promptInjection: cfg.promptInjection,
     compactCatalog: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
@@ -3594,7 +3594,7 @@ async function prepareCliPluginGenerationAndGateway(
     if ((cfg.backendType ?? config.daemon.backendType) === 'tmux') {
       assertManagedTmuxInstanceIdentity(cfg);
     }
-    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
       const gateway = adapter.mcpGateway;
       const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
       const report = withFileLockSync(instanceConfig, () => ensureGatewayEntry({
@@ -3605,7 +3605,7 @@ async function prepareCliPluginGenerationAndGateway(
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
-  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostReadOnlyMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools);
+  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostRestrictedMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools, cfg.protectedMcpPolicy);
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
     try {
@@ -3674,7 +3674,7 @@ async function prepareCliPluginGenerationAndGateway(
  *  inject the per-turn host-signed caller — the reattach path must not lose it. */
 async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<void> {
   const strictConfig = lastInitConfig?.bytedcliContainment;
-  if (strictConfig) assertHostReadOnlyMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools);
+  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, lastInitConfig?.protectedMcpPolicy);
   sessionMcpGatewayHost = await startSessionMcpGatewayHost({
     sessionId,
     dataDir: config.session.dataDir,
@@ -3689,6 +3689,20 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
           const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
           return !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId)
             && approvedReadOnlyTools(global.bytedcliBroker?.hostReadOnlyMcpTools, pluginId).includes(toolName);
+        } catch { return false; }
+      },
+      authorizeProtected: (pluginId: string, capabilityId: string, identity: GatewayTrustedTurnIdentity): boolean => {
+        try {
+          const cfg = lastInitConfig;
+          if (!cfg || !isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope)) return false;
+          const frozen = cfg.protectedMcpPolicy?.capabilities.find(capability => capability.id === capabilityId
+            && capability.allowedPluginIds.includes(pluginId));
+          const global = readGlobalConfig({ fresh: true });
+          const live = global.protectedMcpCapabilities?.[capabilityId];
+          const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+          return !!frozen && live?.enabled === true && live.allowedPluginIds.includes(pluginId)
+            && live.containmentProfile === frozen.containmentProfile && live.principal === frozen.principal
+            && !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId);
         } catch { return false; }
       },
     } } : {}),
@@ -10101,10 +10115,12 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   const sessionOrigin = workerSessionEventScope?.origin(identity.turnId, identity.dispatchAttempt)
     ?? (binding && identity.turnId && identity.turnId === currentBotmuxTurnId
       ? { bindingId: binding.bindingId, runtime: binding.runtime, execution: workerSessionEventScope?.executionForTurn(identity.turnId, identity.dispatchAttempt) } : undefined);
+  const protectedExecutionActive = !lastInitConfig?.bytedcliContainment
+    || isCurrentReadOnlyMcpExecution({ ...identity, sessionOrigin }, workerSessionEventScope);
   return {
     ...identity,
     protectedMcpContainmentActiveCapabilityIds: [
-      ...localProtectedMcpContainmentActiveCapabilityIds,
+      ...(protectedExecutionActive ? localProtectedMcpContainmentActiveCapabilityIds : []),
     ],
     ...(sessionOrigin ? { sessionOrigin } : {}),
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
@@ -16090,12 +16106,27 @@ function currentTurnHasFinalEvidence(): boolean {
 function notifyExplicitRepliesObserved(
   turnId: string,
   markers: readonly BridgeSendMarker[],
+  resultDispatchAttempt?: number,
 ): void {
   for (const marker of markers) {
+    // A borrowed superseded final proves the successor's result, not a hybrid
+    // of successor turnId and predecessor attempt. Only an exact own-identity
+    // marker keeps its attempt; legacy and older-attempt markers use the result.
+    const ownExactIdentity = marker.turnId === turnId && marker.dispatchAttempt === resultDispatchAttempt;
+    const dispatchAttempt = ownExactIdentity ? marker.dispatchAttempt : resultDispatchAttempt;
     send({
       type: 'explicit_reply_observed',
       turnId,
       ...(marker.messageId ? { messageId: marker.messageId } : {}),
+      ...(marker.attachmentsExpected !== undefined ? { attachmentsExpected: marker.attachmentsExpected } : {}),
+      ...(marker.deliveryReceipt ? { deliveryReceipt: marker.deliveryReceipt } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(marker.deliveryKind ? { deliveryKind: marker.deliveryKind } : {}),
+      ...(marker.targetChatId ? { targetChatId: marker.targetChatId } : {}),
+      ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
+      ...(marker.targetSessionId ? { targetSessionId: marker.targetSessionId } : {}),
+      ...(marker.terminalIndependent ? { terminalIndependent: true as const } : {}),
+      ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
     });
@@ -16194,6 +16225,7 @@ function deliverRemoteTurnFinal(
   notifyExplicitRepliesObserved(
     turnId,
     attributableExplicitReplyMarkersForTurnWindow(turnId, gateInput, undefined, markers, adoptMode),
+    dispatchAttempt,
   );
   if (shouldSuppressBridgeEmit(gateInput, undefined, markers, adoptMode, replyDeliveryMode())) {
     log(
@@ -19377,6 +19409,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
+      turn.dispatchAttempt,
     );
 
     const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
@@ -20561,6 +20594,9 @@ function structuredBridgeIngestPath(
 ): StructuredBridgeDrainResult {
   const spec = bridgeSpecFor(lastInitConfig?.cliId);
   if (spec) {
+    if (structuredBridgeIs('doubao') && doubaoExportOwnsTerminals(config.session.dataDir, path)) {
+      structuredBridgeDriverState = { ...(structuredBridgeDriverState as object ?? {}), exportOnly: true };
+    }
     const result = spec.drain(path, offset, {
       // adoptMode gates the drainer's bare-sentinel synthesis: adopt posts
       // transcript text verbatim, so a synthesised token would leak into Lark.
@@ -20906,6 +20942,7 @@ function codexBridgeStartTimer(): void {
       // completion created by that replay in the same call stack.
       try {
         pruneExpiredStructuredHeadsAndEmit('structured bridge tick');
+        if (structuredBridgeIs('doubao')) void doubaoExportRecovery.tick();
       } catch (err: any) {
         log(`Codex bridge tick expiry error: ${err.message}`);
       }
@@ -20920,6 +20957,74 @@ function codexBridgeStartTimer(): void {
       }
     }
   }, 1000);
+}
+
+function doubaoExportRecoveryAvailable(): boolean {
+  return structuredBridgeIs('doubao') && !lastInitConfig?.adoptMode && !!codexBridgeRolloutPath
+    && !!inputDeliveryObservedCliSessionId && !!cliAdapter && !!backend && !cliRestartInProgress
+    && lastResolvedSandboxMode !== 'scratch' && backendScreenEvidenceIsAuthoritativeForMutation()
+    && typeof cliAdapter.screenShowsNoPendingInput === 'function';
+}
+
+function currentDoubaoExportRecoveryView(): DoubaoRecoveryView | undefined {
+  if (!doubaoExportRecoveryAvailable()) return;
+  const nativeId = inputDeliveryObservedCliSessionId;
+  const activeBackend = backend;
+  const adapter = cliAdapter;
+  const path = codexBridgeRolloutPath;
+  if (!nativeId || !activeBackend || !adapter || !path) return;
+  // PTY has no native capture. Keep box rules in xterm's viewport: Doubao's
+  // structural composer recognizer deliberately refuses display-cleaned text.
+  let screen = '';
+  try {
+    screen = activeBackend.captureViewport?.() ?? activeBackend.captureCurrentScreen?.()
+      ?? renderer?.rawSnapshot({ preserveFormatting: true }) ?? '';
+  } catch { /* Capture failure leaves recovery ineligible and the legacy watchdog active. */ }
+  const idle = backendScreenEvidenceIsAuthoritativeForMutation()
+    && adapter.screenShowsNoPendingInput?.(screen) === true;
+  return {
+    path, sessionId: nativeId,
+    generation: `${cliSpawnGeneration}:${cliInterruptGeneration}:${webTerminalInputGeneration}`,
+    quietKey: JSON.stringify([lastStructuredBridgeActivityAtMs, ptyOutputGeneration.snapshot()]),
+    idle, legacyTimeout: replyDeliveryMode() === 'transcript' || zeroPromptTerminalSync(),
+    syncLocalTurns: zeroPromptTerminalSync(), turns: codexBridgeQueue.peek()
+  };
+}
+
+const doubaoExportRecovery = new DoubaoExportRecovery({
+  view: currentDoubaoExportRecoveryView,
+  readExport: (nativeId, frontier) => exportDoubaoSession(cliAdapter!.resolvedBin, nativeId, {
+    cwd: lastInitConfig?.workingDir,
+    env: { ...redactChildEnv(process.env), ...lastInitConfig?.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+    targetIndex: frontier.index, rowCount: frontier.queryCount,
+  }).catch(error => {
+    log(`Doubao export failed: ${error.message}`);
+    throw error;
+  }),
+  commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
+  settle: settleDoubaoExportTurn,
+  expire: expireDoubaoExportTurn,
+});
+
+function expireDoubaoExportTurn(turn: CodexPendingTurn): boolean {
+  maybeSettleMissingStructuredFinal({ turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt });
+  return turn.finalText !== undefined || !codexBridgeQueue.peek().includes(turn);
+}
+
+function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefined): void {
+  turn.finalText = answer ?? '';
+  if (answer === undefined) {
+    turn.terminalStatus = 'ambiguous';
+    turn.terminalErrorCode = 'doubao_reply_not_collected';
+  }
+  checkpointStructuredBridgeRecovery();
+  if (answer === undefined) send({
+    type: 'turn_display_retired', turnId: turn.turnId,
+    ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+    message: t('worker.doubao_reply_not_collected')
+  });
+  emitReadyCodexTurns();
+  redriveRejectedStructuredReady();
 }
 
 function hermesBridgeAttach(mode: 'baseline-existing' | 'fresh-empty'): void {
@@ -21190,6 +21295,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             const procStart = pid ? readProcessStartIdentity(pid) : undefined;
             if (pid && procStart && nativeSessionId && doubaoTrajectoryPathForSession(nativeSessionId) === rolloutPath) {
               doubaoRestoredRuntimeIdentity = { pid, procStart, nativeSessionId };
+              // Reattach starts without an observed id. This native proof is
+              // also sufficient for read-only export, without another submit.
+              inputDeliveryObservedCliSessionId = nativeSessionId;
             }
           }
           if (restoredLiveOwner) log(`Doubao live execution restored (turn=${restored.turnId}, attempt=${restored.dispatchAttempt ?? 'none'})`);
@@ -23706,9 +23814,24 @@ function structuredMissingFinalTarget(): StructuredMissingFinalTarget | undefine
 /** Give late transcript bytes the first chance, then retire ONLY the exact
  *  still-idle owner whose wait expired. No CLI-specific recovery is attempted:
  *  the user is told to read the native terminal instead of guessing a reply. */
-function maybeSettleMissingStructuredFinal(): void {
+function maybeSettleMissingStructuredFinal(expectedDoubaoTurn?: Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>): void {
   const target = structuredMissingFinalTarget();
-  if (!structuredMissingFinalWatchdog.observe(target?.key)) return;
+  if (expectedDoubaoTurn) {
+    // The export recovery's 60s deadline authorizes ONE exact ordinary turn to
+    // enter the established notice/ACK/terminal settlement below.
+    if (!doubaoExportRecoveryAvailable() || !target
+      || target.turn.turnId !== expectedDoubaoTurn.turnId
+      || target.turn.dispatchAttempt !== expectedDoubaoTurn.dispatchAttempt) return;
+  } else {
+    if (doubaoExportRecoveryAvailable() && currentDoubaoExportRecoveryView()?.idle === true) {
+      // Do not let the generic 20s watchdog race the export owner's 60s window.
+      // If capture is unavailable, however, there is no active recovery window:
+      // retain the legacy bounded settlement instead of disabling both paths.
+      structuredMissingFinalWatchdog.observe(undefined);
+      return;
+    }
+    if (!structuredMissingFinalWatchdog.observe(target?.key)) return;
+  }
   let drainCompleted = false;
   try { drainCompleted = codexBridgeIngest(); } catch (err: any) {
     // A read error is not evidence that the final is absent. Keep the owner and
@@ -23730,6 +23853,17 @@ function maybeSettleMissingStructuredFinal(): void {
     return;
   }
   const { turn } = current;
+  // Retiring a terminal-less Doubao head makes a later id-less final
+  // ambiguous. Both watchdogs must commit the same source barrier first.
+  const doubaoRecovery = structuredBridgeIs('doubao') && !lastInitConfig?.adoptMode && lastResolvedSandboxMode !== 'scratch';
+  if (doubaoRecovery) {
+    try { commitDoubaoExportMode(config.session.dataDir, codexBridgeRolloutPath!); }
+    catch {
+      log('Doubao terminal-source checkpoint failed; keeping the missing-final owner');
+      structuredMissingFinalWatchdog.observe(undefined);
+      return;
+    }
+  }
   // Legacy send markers have no exact turn id: bound their attribution before
   // the drop can advance/replay the next started successor.
   const nextBoundaryMs = codexBridgeQueue.peek().slice(1)
@@ -23758,8 +23892,8 @@ function maybeSettleMissingStructuredFinal(): void {
   try { checkpointCodexAdoptRecovery(true); } catch (error) { checkpointError = error; }
   try { checkpointStructuredBridgeRecovery(true); } catch (error) { checkpointError ??= error; }
   log(`Structured transcript stayed idle without a final for turn ${turn.turnId}; ending the wait and directing the user to the Web terminal`);
-  if (turn.dispatchAttempt !== undefined) {
-    emitTurnTerminal(turn.turnId, 'ambiguous', 'structured_final_not_collected', turn.dispatchAttempt);
+  if (turn.dispatchAttempt !== undefined || (doubaoRecovery && !retireSilently)) {
+    emitTurnTerminal(turn.turnId, 'ambiguous', doubaoRecovery ? 'doubao_reply_not_collected' : 'structured_final_not_collected', turn.dispatchAttempt);
   }
   retireStructuredTurnAttribution([...(dropped.supersededTurns ?? []), dropped]);
   if (turn.dispatchAttempt === undefined && retireSilently) {
@@ -24234,7 +24368,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     for (const marker of [...supersededFinalMarkers, ...foldedHostFinalMarkers]) {
       if (!observedExplicitMarkers.includes(marker)) observedExplicitMarkers.push(marker);
     }
-    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers);
+    notifyExplicitRepliesObserved(turn.turnId, observedExplicitMarkers, turn.dispatchAttempt);
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       usageLimitTracker.noteTurnCompleted(turnOutcome);
     }
@@ -27053,8 +27187,34 @@ function sendTermActionOnce(target: SessionBackend, key: TermActionKey): void | 
  *  Esc in the Web terminal) is NOT an explicit stop: in the TUI it often just
  *  dismisses a menu (e.g. /model), and retiring there would swallow the still
  *  running turn's answer. */
+/** Prepare before sending the managed stop key, not after an irreversible
+ * interrupt. A failed checkpoint leaves the stop unconfirmed and retryable. */
+async function waitForDoubaoSubmissionBeforeStop(turnId: string | undefined): Promise<void> {
+  // The input transaction releases its write lock before the caller publishes
+  // the receipt's SID/path. Stop must wait for that caller's bookkeeping too.
+  while (turnId && cliSubmissionInFlight?.item.turnId === turnId
+    && cliSubmissionInFlight.generation === cliSpawnGeneration) {
+    await new Promise<void>(resolve => setTimeout(resolve, 25));
+  }
+}
+
+function prepareDoubaoStopBarrier(turnId: string | undefined, dispatchAttempt?: number): void {
+  if (lastInitConfig?.cliId !== 'doubao' || !structuredBridgeIs('doubao') || !turnId || lastInitConfig?.adoptMode
+    || lastResolvedSandboxMode === 'scratch' || !inputDeliveryObservedCliSessionId || !codexBridgeRolloutPath) return;
+  const target = codexBridgeQueue.peek().find(turn => turn.turnId === turnId
+    && (dispatchAttempt === undefined || turn.dispatchAttempt === dispatchAttempt)
+    && turn.finalText === undefined);
+  if (target) {
+    // A failed directory fsync can leave a visible marker after rename.
+    // Existence is not evidence that the preceding attempt was durable.
+    commitDoubaoExportMode(config.session.dataDir, codexBridgeRolloutPath);
+  }
+}
+
 function retireDoubaoBridgeTurnOnInterrupt(turnId: string | undefined, dispatchAttempt?: number): boolean {
   if (!structuredBridgeIs('doubao') || !turnId) return false;
+  // Both callers prepared the barrier before the irreversible key write.
+  // Do not perform another fallible checkpoint after key delivery.
   const target = codexBridgeQueue.peek().find(turn =>
     turn.turnId === turnId
     && (dispatchAttempt === undefined || turn.dispatchAttempt === dispatchAttempt)
@@ -27175,6 +27335,7 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   const targetBackend = backend;
   const lifetime = cliLifetimeNonce;
   if (codexCliEffortOperation) await cancelCodexCliEffort();
+  if (requestedKey === 'ctrlc' && lastInitConfig?.cliId === 'doubao') await waitForDoubaoSubmissionBeforeStop(currentBotmuxTurnId);
   if (backend !== targetBackend || cliLifetimeNonce !== lifetime || nativeSessionForkPending()) return;
   const isHalfPage = key === 'half_page_up' || key === 'half_page_down';
 
@@ -27212,6 +27373,10 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
       async () => {
         if (nativeSessionForkPending()) return false;
         if (criticalInterrupt) {
+          if (requestedKey === 'ctrlc' && lastInitConfig?.cliId === 'doubao') {
+            if (backend !== targetBackend || cliLifetimeNonce !== lifetime || nativeSessionForkPending()) return false;
+            prepareDoubaoStopBarrier(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
+          }
           return sendCriticalControlKey(key, () => {
             // Never retry an old interrupt into a replacement CLI generation.
             if (backend !== targetBackend || nativeSessionForkPending()) return true;
@@ -27399,6 +27564,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   const targetBackend = backend;
   const lifetime = cliLifetimeNonce;
   if (codexCliEffortOperation) await cancelCodexCliEffort();
+  if (lastInitConfig?.cliId === 'doubao') await waitForDoubaoSubmissionBeforeStop(turnId);
   if (backend !== targetBackend || cliLifetimeNonce !== lifetime || !isCurrentExact()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
@@ -27411,6 +27577,10 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   try {
     delivered = await runAfterAmbiguousSubmissionWrites(targetBackend, async () => {
       if (backend !== targetBackend || !isCurrentExact()) return false;
+      if (lastInitConfig?.cliId === 'doubao') {
+        if (backend !== targetBackend || cliLifetimeNonce !== lifetime || !isCurrentExact()) return false;
+        prepareDoubaoStopBarrier(turnId, currentBotmuxDispatchAttempt);
+      }
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
         return sendTermActionOnce(targetBackend, interruptKey);
@@ -30194,6 +30364,7 @@ async function handleTrustedCodexAppMarker(
         attributableExplicitReplyMarkersForTurnWindow(
           turnId, gateInput, completedAtMs + 5_001, suppressMarkers, false,
         ),
+        dispatchAttempt,
       );
       suppressDelivery = suppressDelivery || shouldSuppressBridgeEmit(
         gateInput,
@@ -30564,6 +30735,18 @@ function settleBackendScreenBeforeIdle(
 /** Submission writes must surface ZMX's explicit false result, while its
  * best-effort navigation/startup keystrokes keep their non-throwing contract. */
 function adapterInputHandle(target: SessionBackend): PtyHandle {
+  if (lastInitConfig?.cliId === 'doubao' && target instanceof PtyBackend) {
+    return {
+      write: data => target.write(data),
+      captureViewportAsync: async () => {
+        const screen = renderer;
+        if (backend !== target || !screen) return '';
+        await screen.writeAndFlush('');
+        return backend === target && renderer === screen
+          ? screen.rawSnapshot({ preserveFormatting: true }) : '';
+      },
+    };
+  }
   return target instanceof ZmxBackend
     ? strictInputHandle(target)
     : target;
@@ -34970,6 +35153,7 @@ async function flushPending(): Promise<void> {
       const writeAdapter = cliAdapter;
       const writeRpcEngine = codexRpcEngine;
       const writeInterruptGeneration = cliInterruptGeneration;
+      const writeWebInputGeneration = webTerminalInputGeneration;
       const writeContinuationIsCurrent = (): boolean => (
         cliSpawnGeneration === writeGeneration
         && backend === writeBackend
@@ -35615,9 +35799,20 @@ async function flushPending(): Promise<void> {
           recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
-          const nativeGuard = lastInitConfig?.cliId === 'traex' ? traexQuestionSubmitGuard(item) : undefined;
+          const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
+            ? traexQuestionSubmitGuard(item)
+            : lastInitConfig?.cliId === 'doubao' ? {
+              current: () => writeContinuationIsCurrent()
+                && !closeRequested
+                && cliInterruptGeneration === writeInterruptGeneration
+                && webTerminalInputGeneration === writeWebInputGeneration
+                && !webTerminalInputWireDirty(),
+              blocked: async () => undefined,
+              maxWaitMs: 0,
+              pollMs: 0,
+            } : undefined;
           const writeSteerFence = reattachSteerFence;
-          const submitGuard = nativeGuard && writeSteerFence ? {
+          const submitGuard = lastInitConfig?.cliId === 'traex' && nativeGuard && writeSteerFence ? {
             ...nativeGuard,
             // TraeX's adapter awaits picker setup before beforeWrite. Keep
             // authority/commit preparation at that last pre-paste boundary.
@@ -40195,7 +40390,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : join(botHome, 'codex', 'config.toml');
@@ -41873,7 +42068,6 @@ async function spawnCliBody(
     promptCacheTtl: cfg.promptCacheTtl,
     solo: cfg.solo,
     leadOnly: cfg.leadOnly,
-    hideLocalAddresses: cfg.hideLocalAddresses === true,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
     modelProviderBaseUrlOverride: codexProtectedProviderBridge
@@ -42087,6 +42281,7 @@ async function spawnCliBody(
     backendType: effectiveBackendType, cliId: cfg.cliId, sandbox: sandboxMode,
     hostMcpRuntime: mcpRuntimeManifest, hostMcpEntries: mcpRuntimeManifest?.entries.length,
     hostReadOnlyMcpTools: cfg.bytedcliContainment.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     identityModel: childIdentityModel, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback });
   if (process.env.SESSION_DATA_DIR) {
     send({
@@ -51260,6 +51455,12 @@ function emitTurnTerminal(
 }
 
 function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
+  if (msg.type === 'ready' || msg.type === 'screen_update' || msg.type === 'screenshot_uploaded') {
+    // A warm reattach observes the SAME live CLI; a fresh spawn never carries
+    // this marker. The daemon uses it to carry prompt-cache keep-alive
+    // attribution across the Node worker replacement before projecting status.
+    return lastSpawnPersistentReattach ? { ...msg, persistentReattach: true } : msg;
+  }
   if (msg.type !== 'final_output') return msg;
   // Signed Codex finals already freeze the native completion instant. Other
   // bridges sample their exact turn before emitTurnTerminal consumes the clock.

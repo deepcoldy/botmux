@@ -50,7 +50,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
 import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
-import { createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
+import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
 import { resolveWorkerAdmissionOwner, WorkerAdmissionOwnerAlerts } from './core/worker-admission-owner-alert.js';
 import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
 import { deliverPublishedReport, type ReportDeliveryResponse } from './core/report-publication.js';
@@ -218,6 +218,8 @@ import { broadcastFoldBackgroundUpdatesToWorkers, registerFoldBackgroundUpdatesC
 import { getSkillFeedbackStore } from './services/skill-feedback-store.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
+import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
+import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
@@ -235,6 +237,7 @@ import {
 } from './services/durable-session-facade.js';
 import { durableSessionShadowProjection } from './services/durable-session-shadow.js';
 import {
+  setDurablePrimaryInboxClaimsPaused,
   startDurableLarkPrimaryRuntime,
   type DurableLarkPrimaryRuntime,
 } from './services/durable-lark-primary-runtime.js';
@@ -293,6 +296,11 @@ import {
   startDurableConfigReloadWatcher,
   type DurableConfigReloadWatcher,
 } from './services/durable-config-reload-watcher.js';
+import { durableReplicaPoolEnvConfig } from './services/durable-replica-pool.js';
+import {
+  startDurableReplicaPoolRuntime,
+  type DurableReplicaPoolRuntime,
+} from './services/durable-replica-pool-runtime.js';
 import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
@@ -28142,6 +28150,10 @@ function deliverPassthroughToExistingSession(
   },
 ): boolean {
   const turnId = turn.turnId ?? turn.messageId;
+  // Capture this before maintenance changes the reply target or clears the prior turn's evidence.
+  const maintenanceInheritsListenerCompletion = turn.requireSafeComposer === true
+    && ds.messageListenerCompletedTurnId !== undefined
+    && canAutoCloseMessageListenerSession(ds, ds.messageListenerCompletedTurnId);
   if (cmd === '/btw' && (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId
     ?? getBot(larkAppId).config.cliId) === 'antigravity') {
     const loc = localeForBot(larkAppId);
@@ -28249,6 +28261,10 @@ function deliverPassthroughToExistingSession(
       logger.warn(`[${anchor.substring(0, 12)}] Passthrough ${cmd} was not accepted by the worker`);
       restoreBinding();
       return false;
+    }
+    // Maintenance may carry an already-valid close forward, never create one after failure.
+    if (ds.session.messageListenerAutoClose && (!turn.requireSafeComposer || maintenanceInheritsListenerCompletion)) {
+      ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
     }
     // The worker has the turn from here on: report delivery before the
     // bookkeeping below, so a throw in beginNewTurn (e.g. a transient session
@@ -36239,6 +36255,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const durablePrimaryEventRuntimes: LarkEventDispatcherRuntime[] = [];
   const durablePrimaryRuntimeByApp = new Map<string, DurableLarkPrimaryRuntime>();
   const durableConfigReloadWatchers: DurableConfigReloadWatcher[] = [];
+  const replicaPoolConfig = durableCoordinationRuntime?.mode === 'primary'
+    ? durableReplicaPoolEnvConfig(process.env, 'daemon')
+    : undefined;
+  let durableReplicaPoolRuntime: DurableReplicaPoolRuntime | undefined;
+  let daemonShuttingDown = false;
+  const syncPrimaryInboxClaims = (): void | Promise<void> => {
+    const shouldPause = daemonShuttingDown || Boolean(durableReplicaPoolRuntime?.shouldPauseClaims());
+    return setDurablePrimaryInboxClaimsPaused(durablePrimaryRuntimes, shouldPause);
+  };
   const durableSessionFacade = durableCoordinationRuntime?.mode === 'shadow'
     ? createDurableSessionFacade({ store: durableCoordinationRuntime.store })
     : undefined;
@@ -37228,6 +37253,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         input.messageId,
       ),
     },
+    (label, authority) => {
+      const session = findActiveBySessionId(authority.sessionId)?.session
+        ?? sessionStore.getSession(authority.sessionId);
+      return sanitizeLocalAddressText(
+        label,
+        localAddressContextForBot(authority.larkAppId, session?.workingDir),
+      );
+    },
   );
   const scheduleMessageListenerAutoClose = createMessageListenerAutoCloseScheduler({
     mutate: (ds, action) => runDetachedBotTurnMutation(ds.larkAppId, action),
@@ -37554,7 +37587,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       } catch (err) {
         logger.error(`[retry] failed to record lastFailedTurn for ${terminal.turnId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (recordMessageListenerTurnTerminal(ds, terminal)) {
+      if (recordMessageListenerTurnTerminal(ds, terminal, context.workerGeneration)) {
         scheduleMessageListenerAutoClose(ds);
       }
     },
@@ -38844,6 +38877,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           primaryRuntime = startDurableLarkPrimaryRuntime({
             store: durableCoordinationRuntime.store,
             larkAppId: cfg.larkAppId,
+            inboxInitiallyPaused: replicaPoolConfig?.enabled === true,
             handleCanonical: eventRuntime.processDurableMessage,
             resolveOrderingKey: ({ eventType, data }) => {
               const raw = data && typeof data === 'object' ? data as Record<string, any> : undefined;
@@ -39282,6 +39316,48 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         },
       });
     });
+    if (replicaPoolConfig?.enabled) {
+      durableReplicaPoolRuntime = startDurableReplicaPoolRuntime({
+        store: durableCoordinationRuntime.store,
+        ownerId: `replica-pool-daemon:${replicaPoolConfig.replicaId}:${cfg.larkAppId}:${getDaemonBootId()}`,
+        replicaId: replicaPoolConfig.replicaId,
+        larkAppId: cfg.larkAppId,
+        heartbeatMs: replicaPoolConfig.heartbeatMs,
+        ttlMs: replicaPoolConfig.ttlMs,
+        ...(replicaPoolConfig.maxSessions !== undefined ? { maxSessions: replicaPoolConfig.maxSessions } : {}),
+        ...(replicaPoolConfig.loadSkewThreshold !== undefined
+          ? { loadSkewThreshold: replicaPoolConfig.loadSkewThreshold }
+          : {}),
+        sampleMetrics: () => {
+          let activeTurns = 0;
+          for (const ds of activeSessions.values()) {
+            if (ds.worker && !ds.worker.killed && ds.activeInteractiveTurn) activeTurns += 1;
+          }
+          // Include provider claim calls and admitted rows whose worker is not
+          // established yet. Overlap with an interactive turn is deliberately
+          // conservative: zero remains the drain quiescence invariant.
+          const inFlightAdmissions = durablePrimaryRuntimes.reduce(
+            (total, runtime) => total + runtime.inbox.inFlightClaims(),
+            0,
+          );
+          return {
+            activeSessions: getActiveCount(),
+            activeTurns: activeTurns + inFlightAdmissions,
+          };
+        },
+        onClaimGateChange: decision => {
+          logger.info(
+            `[replica-pool:${replicaPoolConfig.replicaId}] claim gate updated `
+            + `(pause=${decision.pauseClaims}, reason=${decision.reason}, status=${decision.effectiveStatus}, `
+            + `gen=${decision.appliedControlGeneration})`,
+          );
+          // Close every gate synchronously through the same production helper
+          // exercised by the overlap tests; await only actual admissions.
+          return syncPrimaryInboxClaims();
+        },
+        onWarn: message => logger.warn(`[replica-pool] ${message}`),
+      });
+    }
   } else {
     useOrdinaryOutputDelivery();
   }
@@ -40683,7 +40759,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    for (const runtime of durablePrimaryRuntimes) runtime.inbox.pauseClaims();
+    daemonShuttingDown = true;
+    syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that
     // started just before shutdown must not park a worker the shutdown path is
     // already fencing.
@@ -40702,7 +40779,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (!initialShutdownFleet.ok) {
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${initialShutdownFleet.error}`);
       return;
     }
@@ -40748,7 +40826,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
       setSessionLifecycleShutdown(false);
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(`Daemon remains online: ${reason}`);
     };
 
@@ -41091,6 +41170,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const watcher of durableConfigReloadWatchers) {
       await watcher.stop().catch(() => watcher.terminate());
     }
+    const replicaPoolStop = await durableReplicaPoolRuntime?.stop(Math.min(2_000, remainingBudget()));
+    if (replicaPoolStop?.kind === 'timed_out') {
+      logger.warn('[replica-pool] runtime stop timed out');
+    }
     setDurableConfigCoordinator(undefined);
     await durableInboxShadowConsumer?.stop(remainingBudget());
     const durableSessionStop = await durableSessionFacade?.stop(remainingBudget());
@@ -41134,7 +41217,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     );
     if (!mutationResult.acquired) {
       shuttingDown = false;
-      for (const runtime of durablePrimaryRuntimes) runtime.inbox.resumeClaims();
+      daemonShuttingDown = false;
+      syncPrimaryInboxClaims();
       logger.error(
         `Daemon remains online: could not acquire exclusive shutdown mutation lease `
         + `(${mutationResult.reason})`,

@@ -5,7 +5,7 @@
 // restart, so user-visible activity time must also be persisted on Session.
 import * as sessionStore from '../services/session-store.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from './dashboard-rows.js';
+import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import { buildSessionMessagePreview } from './session-message-preview.js';
 import { holdLastTurnThrough, isMaintenanceTurnId, turnStartedAt } from './turn-outcome.js';
 import type { DaemonSession } from './types.js';
@@ -91,6 +91,11 @@ export function publishClosedSessionPatch(
   closedAt?: number,
   extraPatch?: { tokenUsage: unknown },
 ): void {
+  // Closing is a lifecycle exit for the startup restore diagnostic too: drop the
+  // boot-local marker so a later close→resume cannot resurrect it. The patch
+  // also carries restoreFailed:null because browser stores shallow-merge
+  // session.update patches and would otherwise keep the stale true field.
+  setDashboardRestoreFailure(sessionId, false);
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
@@ -99,6 +104,7 @@ export function publishClosedSessionPatch(
         status: 'closed',
         waiting: null,
         closedAt: closedAt ?? Date.now(),
+        restoreFailed: null,
         ...extraPatch,
         previewUserText: null,
         previewBotText: null,
@@ -245,6 +251,7 @@ export function clearAgentAttention(ds: DaemonSession): boolean {
 }
 
 export function announceSessionRow(ds: DaemonSession): void {
+  setDashboardRestoreFailure(ds.session.sessionId, false);
   dashboardEventBus.publish({
     type: 'session.spawned',
     body: { session: composeRowFromActive(ds) },
