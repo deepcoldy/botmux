@@ -6165,6 +6165,9 @@ function refreshHookReviewInputHold(snapshot: string, opts: { settled?: boolean 
   hookReviewInputHoldRevision += 1;
   if (blocked) {
     log('Blocking page visible — holding queued input until it is resolved');
+    // A restored Claude session may already be parked here without any new
+    // input write. Arm once per appearance, not on every capture frame.
+    if (cliAdapter?.stuckPageFamily === 'claude') stuckDetector?.arm();
     // Kimi's cache-expiry menu: one menu event per appearance (the hold's
     // own lifecycle), decided by core/kimi-cache-expiry.ts.
     if (cliAdapter?.stuckPageFamily === 'kimi') kimiCacheExpiry?.menuShown();
@@ -6250,6 +6253,9 @@ function notifyHookReviewInputHold(freshScreen?: string): void {
     : cliAdapter?.stuckPageFamily === 'antigravity'
       ? `⚠️ ${cliName()} 正在终端显示选择菜单（提问或权限确认）。为避免消息被菜单当成按键、误选选项，`
         + 'BotMux 已暂存后续消息；请先在 Web 终端完成选择，恢复普通输入框后会自动投递。'
+    : cliAdapter?.stuckPageFamily === 'claude'
+      ? `⚠️ ${cliName()} 正停在 Claude Code 的 auto mode 计费兼容提示页（底部提示为 Enter to continue · Esc to cancel）。`
+        + '按 Enter 可能恢复待执行的工具动作，BotMux 不会代按；后续消息已暂存，请在 Web 终端或原终端阅读提示后自行选择继续或取消，页面消失后会自动投递。'
       : `⚠️ ${cliName()} 正在显示 Hook 审核菜单。为避免消息误触“Trust all”或被菜单吞掉，`
         + 'BotMux 已暂存后续消息；请先在终端完成 Hook 选择，恢复普通输入框后会自动投递。';
   send({
@@ -26586,11 +26592,10 @@ function startStuckDetector(): void {
       // resize. A stale hook-review screen may sit just above the real viewport,
       // so never raise a key-driving stuck card from this observer.
       if (!backendScreenEvidenceIsAuthoritativeForMutation()) return false;
-      // Scope gate: only adapters that declare the codex_core blocking pages
-      // (Codex, TRAE CLI, CoCo). Other CLIs (Claude Code, Kimi, ...) must
-      // never see the codex-family t/Enter/Esc card, even if their output
-      // happens to contain the same strings.
-      if (!adapterRendersCodexFamilyStuckPages()) return false;
+      // Only codex-family pages and the exact Claude billing notice are timed
+      // here. Classification still follows the adapter family, so Claude never
+      // receives Codex trust keys and other CLIs retain their existing policy.
+      if (!adapterRendersCodexFamilyStuckPages() && cliAdapter?.stuckPageFamily !== 'claude') return false;
       // Only warn if the CLI is not at its idle prompt AND no TUI prompt card
       // is already posted. A long legitimate turn (model thinking, tool calls)
       // must not trigger this.
@@ -26613,6 +26618,7 @@ function startStuckDetector(): void {
       send(stuckDetectorWarning(elapsedMs, matchedLabel));
     },
     getSnapshot: () => lastAnalyzerSnapshot || renderer?.rawSnapshot() || '',
+    matchSnapshot: snapshot => classifyStuckPage(snapshot, cliAdapter?.stuckPageFamily),
   });
 }
 
@@ -37147,6 +37153,7 @@ function startScreenUpdates(): void {
   // watermark — there we must capture every tick (see shouldCaptureScreen).
   let lastSnapshotPtyActivity = -1;
   let lastSnapshotGridRevision = observedPaneGridRevision;
+  let lastSentClaudeBillingPrompt: boolean | undefined;
   const sample = () => {
     const sampleSequence = ++screenSampleSequence;
     const capacityBackend = backend;
@@ -37363,6 +37370,10 @@ function startScreenUpdates(): void {
       // the last bytes. The tick's screen catches it within one interval, so
       // a parked turn's menu event opens without waiting for the screen-idle
       // veto (core/kimi-cache-expiry.ts).
+      if (cliAdapter?.stuckPageFamily === 'claude' && backendScreenEvidenceIsAuthoritativeForMutation()) {
+        const tickScreen = lastAnalyzerSnapshot || renderer?.rawSnapshot() || '';
+        if (tickScreen) refreshHookReviewInputHold(tickScreen);
+      }
       if (cliAdapter?.stuckPageFamily === 'kimi' && backendScreenEvidenceIsAuthoritativeForMutation()) {
         const tickScreen = lastAnalyzerSnapshot || renderer?.rawSnapshot() || '';
         if (tickScreen) refreshHookReviewInputHold(tickScreen);
@@ -37436,7 +37447,12 @@ function startScreenUpdates(): void {
       const usageLimitTurnIdentity = usageAware.usageLimit
         ? JSON.stringify([effectiveUsageTurnId, effectiveUsageAttempt, sampleSubmitGeneration])
         : '';
-      if (snapshot.changed || usageAware.status !== lastSentStatus || expiredQuotaKey !== lastSentExpiredQuotaKey
+      const billingScreen = lastAnalyzerSnapshot || renderer?.rawSnapshot() || '';
+      const claudeBillingPrompt = cliAdapter?.stuckPageFamily === 'claude'
+        && backendScreenEvidenceIsAuthoritativeForMutation() && billingScreen.trim()
+        ? classifyStuckPage(billingScreen, 'claude') === 'claude auto mode billing' : undefined;
+      if (snapshot.changed || claudeBillingPrompt !== lastSentClaudeBillingPrompt
+        || usageAware.status !== lastSentStatus || expiredQuotaKey !== lastSentExpiredQuotaKey
         || usageLimitEvidence !== lastSentUsageLimitEvidence
         || usageLimitTurnIdentity !== lastSentUsageLimitTurnIdentity
         || usageAware.usageLimitRecovery !== lastSentRecovery
@@ -37448,6 +37464,7 @@ function startScreenUpdates(): void {
         || modelRequestClock.boundClaudeSessionId !== lastSentModelRequestSessionId
         || awaySummaryFocus.isActive !== lastSentAwaySummaryPending) {
         lastSentStatus = usageAware.status;
+        lastSentClaudeBillingPrompt = claudeBillingPrompt;
         lastSentExpiredQuotaKey = expiredQuotaKey;
         lastSentUsageLimitEvidence = usageLimitEvidence;
         lastSentUsageLimitTurnIdentity = usageLimitTurnIdentity;
@@ -37466,6 +37483,7 @@ function startScreenUpdates(): void {
           type: 'screen_update',
           content: snapshot.content,
           ...usageAware,
+          ...(claudeBillingPrompt !== undefined ? { claudeBillingPromptActive: claudeBillingPrompt } : {}),
           ...backgroundWaitPayload(),
           ...modelRequestPayload(),
           turnId: screenTurn.turnId,

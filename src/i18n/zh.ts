@@ -551,6 +551,7 @@ export const messages: Record<string, string> = {
   'card.stuck.page.antigravity_question': 'Antigravity 在终端弹出了自己的提问菜单（这次没能转成飞书提问卡）。菜单会把输入当按键，所以后续消息已暂扣。要作答请打开 Web 终端选择；不需要回答时可按「Esc 跳过这个问题」，模型会收到「用户跳过」。',
   'card.stuck.page.antigravity_permission': 'Antigravity 正在终端等待工具权限确认（批准会执行命令，部分选项会写入长期放行规则），卡片不提供按键。后续消息已暂扣，请打开 Web 终端确认。',
   'card.stuck.key.antigravity_skip_question': 'Esc 跳过这个问题',
+  'card.stuck.page.claude_auto_mode_billing': 'Claude Code 正停在 auto mode 分类器计费兼容提示，等待终端确认，不是在执行任务。继续后可能恢复待执行的工具动作；卡片不提供自动确认按键。请在原可操作终端阅读提示，再决定继续或取消；只读隔离与权限规则不变。',
   'card.stuck.page.unknown': '未识别的页面：卡片不提供按键，请打开 Web 终端查看并手动处理。',
   'card.stuck.screen_tail': '终端末尾：',
   'card.stuck.hint.initiator': '本轮发起人或管理员可以点下面的按键；标注「仅管理员」的按键只有管理员能点。也可以打开 Web 终端手动处理。',
