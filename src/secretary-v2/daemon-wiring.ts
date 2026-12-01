@@ -60,7 +60,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
           && getBotUnionId(dataDir, cfg.larkAppId) === unionId)
         .map(cfg => cfg.larkAppId),
       rosters: [
-        ...cachedFederationHubRosters(dataDir, { maxAgeMs: FEDERATION_HUB_ROSTER_MAX_AGE_MS }),
+        ...cachedFederationHubRosters(dataDir, { maxAgeMs: FEDERATION_HUB_ROSTER_MAX_AGE_MS, staleIfExpired: true }),
         ...hostedFederationRosters(dataDir, { excludeAppId: larkAppId }),
       ],
     }),
@@ -143,11 +143,18 @@ export function uniqueBotAppIdForUnionId(
   sources: { local?: string[]; rosters: Array<{ bots: Array<{ appId: string; unionId?: string; stale?: boolean }> }> },
 ): string | undefined {
   if (!unionId) return undefined;
-  const candidates = new Set<string>(sources.local ?? []);
+  const fresh = new Set<string>(sources.local ?? []);
+  const known = new Set<string>(fresh);
   for (const hub of sources.rosters) {
-    for (const bot of hub.bots) if (bot.unionId === unionId && !bot.stale) candidates.add(bot.appId);
+    for (const bot of hub.bots) if (bot.unionId === unionId) {
+      // stale 只撤销放行，不抹掉冲突证据：否则某部署过期后，另一个 appId 会错误继承其身份。
+      known.add(bot.appId);
+      if (!bot.stale) fresh.add(bot.appId);
+    }
   }
-  return candidates.size === 1 ? [...candidates][0] : undefined;
+  if (known.size !== 1 || fresh.size !== 1) return undefined;
+  const [candidate] = [...fresh];
+  return known.has(candidate) ? candidate : undefined;
 }
 
 /**
@@ -186,6 +193,7 @@ export function secretaryFactsForInbound(input: {
       ...(senderType ? { senderType } : {}),
       ...(typeof sender.sender_id?.union_id === 'string' ? { unionId: sender.sender_id.union_id } : {}),
       ...(typeof sender.sender_id?.open_id === 'string' ? { openId: sender.sender_id.open_id } : {}),
+      ...(typeof sender.sender_id?.app_id === 'string' && sender.sender_id.app_id ? { appId: sender.sender_id.app_id } : {}),
     },
   };
 }
@@ -232,6 +240,7 @@ export function secretaryFactsForLiveTurn(input: {
       ...(record.senderType ? { senderType: record.senderType } : {}),
       ...(record.unionId ? { unionId: record.unionId } : {}),
       ...(record.openId ? { openId: record.openId } : {}),
+      ...(record.appId ? { appId: record.appId } : {}),
       // 宿主回合身份里的来源（例如失败回合自动恢复）优先：那不是一次新的真人动作。
       ...(caller?.source ? { source: caller.source } : {}),
     },

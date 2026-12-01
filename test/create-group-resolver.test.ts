@@ -22,6 +22,7 @@ import {
 import { config } from '../src/config.js';
 import {
   createGroupCompletionStatus,
+  mergeTeamBotMatches,
   parseCreateGroupCliArgs,
   parseOwnerNoticeCommand,
   runOwnerNoticeCommand,
@@ -584,5 +585,27 @@ describe('resolveTeamBotRefs (bots on other deployments)', () => {
     expect(r.matched).toEqual([]);
     expect(r.ambiguous.map(a => [a.ref, a.candidates.map(c => c.larkAppId)])).toEqual([['twin', ['cli_twin_a', 'cli_twin_b']]]);
     expect(r.invalid).toEqual(['nobody']);
+  });
+
+  it('reclassifies team hits configured locally and never lets an alias duplicate a selected local app', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const configs = [{ larkAppId: 'cli_creator', cliId: 'claude-code' }, { larkAppId: 'cli_local', cliId: 'codex' }];
+    const resolved = resolveBotRefs(
+      ['cli_creator', 'cli_local', 'Hub alias', 'Remote'],
+      configs,
+      [{ larkAppId: 'cli_creator', botName: 'Creator' }],
+    );
+    expect(resolved.larkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(resolved.invalid).toEqual(['Hub alias', 'Remote']);
+    const team = resolveTeamBotRefs(resolved.invalid, [
+      { larkAppId: 'cli_local', botName: 'Hub alias', source: 'platform:default' },
+      { larkAppId: 'cli_remote', botName: 'Remote', source: 'federation:default/remote' },
+    ]);
+    const merged = mergeTeamBotMatches(resolved.larkAppIds, team.matched, configs);
+    expect(merged.localLarkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(merged.remoteBots.map(bot => bot.larkAppId)).toEqual(['cli_remote']);
+
+    // 只写团队别名时也应认出它其实是本机 bot，不能误报“至少要有一个本机 bot”。
+    expect(mergeTeamBotMatches([], team.matched, configs)).toMatchObject({ localLarkAppIds: ['cli_local'] });
   });
 });

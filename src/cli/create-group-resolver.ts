@@ -561,3 +561,22 @@ export function resolveTeamBotRefs(refs: string[], directory: TeamDirectoryEntry
   }
   return { matched, ambiguous, invalid };
 }
+
+/** 团队名册也可能含本部署 bot：本机身份以 bots.json/已选 local appId 为准，两路统一按 appId 去重。 */
+export function mergeTeamBotMatches(
+  selectedLocalAppIds: readonly string[],
+  teamMatches: readonly TeamDirectoryEntryForResolve[],
+  botConfigs: ReadonlyArray<{ larkAppId: string }>,
+): { localLarkAppIds: string[]; remoteBots: TeamDirectoryEntryForResolve[] } {
+  const configuredLocal = new Set(botConfigs.map(bot => bot.larkAppId));
+  const localLarkAppIds = [...selectedLocalAppIds];
+  const remoteBots: TeamDirectoryEntryForResolve[] = [];
+  const seen = new Set(localLarkAppIds);
+  for (const match of teamMatches) {
+    if (seen.has(match.larkAppId)) continue;
+    seen.add(match.larkAppId);
+    if (configuredLocal.has(match.larkAppId)) localLarkAppIds.push(match.larkAppId);
+    else remoteBots.push(match);
+  }
+  return { localLarkAppIds, remoteBots };
+}

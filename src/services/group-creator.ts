@@ -180,10 +180,10 @@ export async function transferGroupOwner(opts: TransferGroupOwnerOpts): Promise<
 
 export async function createGroupWithBots(opts: CreateGroupOpts): Promise<CreateGroupResult> {
   const creatorLarkAppId = opts.creatorLarkAppId.trim();
-  const remoteLarkAppIds = new Set((opts.remoteLarkAppIds ?? []).map(id => id.trim()).filter(Boolean));
-  const normalizedLarkAppIds = Array.from(
-    new Set([...opts.larkAppIds, ...remoteLarkAppIds].map(id => id.trim()).filter(Boolean)),
-  );
+  const explicitLocalAppIds = new Set(opts.larkAppIds.map(id => id.trim()).filter(Boolean));
+  // local 是调用方的显式选择；重叠的 remote 标记不得把它从本机初始化名单里吞掉。
+  const remoteLarkAppIds = new Set((opts.remoteLarkAppIds ?? []).map(id => id.trim()).filter(id => id && !explicitLocalAppIds.has(id)));
+  const normalizedLarkAppIds = Array.from(new Set([...explicitLocalAppIds, ...remoteLarkAppIds]));
   // Filter creator out of the bot invite list. createChat does this defensively
   // too, but doing it here makes the service contract explicit and keeps
   // invalidBotIds reporting stable across underlying API changes.

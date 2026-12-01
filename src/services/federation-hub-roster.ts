@@ -19,11 +19,22 @@ function currentHubMembership(dataDir: string, saved: RemoteMembership): RemoteM
 }
 
 const rosterCache = new Map<string, { roster: FederationHubRoster; receivedAt: number; expires: number; fetcher: typeof fetch }>();
-export function cachedFederationHubRosters(dataDir: string, options: { maxAgeMs?: number } = {}): FederationHubRoster[] {
+export function cachedFederationHubRosters(
+  dataDir: string,
+  options: { maxAgeMs?: number; staleIfExpired?: boolean } = {},
+): FederationHubRoster[] {
   return listMemberships(dataDir).flatMap(membership => {
-    const cached = rosterCache.get(JSON.stringify([dataDir, membership.hubUrl, membership.teamId]));
-    return cached && (options.maxAgeMs === undefined || cached.receivedAt + options.maxAgeMs > Date.now())
-      && currentHubMembership(dataDir, cached.roster.membership) ? [cached.roster] : [];
+    const key = JSON.stringify([dataDir, membership.hubUrl, membership.teamId]);
+    const cached = rosterCache.get(key);
+    if (cached && currentHubMembership(dataDir, cached.roster.membership)
+      && (options.maxAgeMs === undefined || cached.receivedAt + options.maxAgeMs > Date.now())) {
+      return [cached.roster];
+    }
+    if (!options.staleIfExpired) return [];
+    // 鉴权用途不能把过期/刷新中的 last-known 当成消失：整份只作 stale 冲突证据，不提供 fresh 候选。
+    const known = cached?.roster ?? lastVerifiedRosters.get(key);
+    if (!known || !currentHubMembership(dataDir, known.membership)) return [];
+    return [{ ...known, bots: known.bots.map(bot => ({ ...bot, stale: true })) }];
   });
 }
 /** 本机所属的每个 hub 是否都有新鲜名单：任何一个缺失或过期都算需要刷新。 */

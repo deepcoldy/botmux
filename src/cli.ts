@@ -20424,7 +20424,7 @@ botmux create-group — 用一组机器人新建飞书群
   if (resolved.invalid.length > 0) {
     const { fetchTeamBotDirectory, hasAnyTeamDirectorySource } = await import('./services/team-bot-directory.js');
     if (hasAnyTeamDirectorySource(dataDir)) {
-      const { resolveTeamBotRefs } = await import('./cli/create-group-resolver.js');
+      const { resolveTeamBotRefs, mergeTeamBotMatches } = await import('./cli/create-group-resolver.js');
       const team = resolveTeamBotRefs(resolved.invalid, await fetchTeamBotDirectory(dataDir));
       if (team.ambiguous.length > 0) {
         for (const a of team.ambiguous) {
@@ -20433,7 +20433,9 @@ botmux create-group — 用一组机器人新建飞书群
         }
         process.exit(1);
       }
-      remoteBots = team.matched;
+      const merged = mergeTeamBotMatches(resolved.larkAppIds, team.matched, botConfigs);
+      resolved.larkAppIds = merged.localLarkAppIds;
+      remoteBots = merged.remoteBots;
       resolved.invalid = team.invalid;
     }
   }

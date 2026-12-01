@@ -19,6 +19,7 @@ const OWNER_UNION = 'on_owner';
 const OWNER_OPEN = 'ou_owner';
 const DM = 'oc_dm';
 const GROUP = 'oc_group';
+const OTHER = 'oc_other';
 const TOPIC = 'om_topic1';
 const EXEC = { appId: 'cli_exec', name: 'Exec' };
 
@@ -138,6 +139,84 @@ describe('secretary v2 group title status', () => {
     updateTaskInStore(ctx, { ref: a.ref, actorKind: 'owner', by: 'owner', status: 'waiting_you' });
     await syncSecretaryGroupTitles(deps, { enabled: true });
     expect(names.get(GROUP)).toBe('【等你决定】出行简报');
+  });
+
+  it('re-reads state after an async name read so an old snapshot never renames backwards', async () => {
+    const { ctx, deps, names, renames } = setup();
+    ensureNodeInStore(ctx, { kind: 'group', chatId: GROUP, name: '出行简报' });
+    const task = createTaskInStore(ctx, { nodeId: GROUP, title: 'a', assignee: EXEC }).task;
+    const chatName = deps.chatName;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    let reads = 0;
+    deps.chatName = async chatId => {
+      if (++reads === 1) { started(); await gate; }
+      return chatName(chatId);
+    };
+
+    const oldSync = syncSecretaryGroupTitles(deps, { enabled: true });
+    await reading;
+    updateTaskInStore(ctx, { ref: task.ref, actorKind: 'owner', by: 'owner', status: 'waiting_you' });
+    const newSync = syncSecretaryGroupTitles(deps, { enabled: true });
+    release();
+    await Promise.all([oldSync, newSync]);
+
+    // 旧快照即使恢复得再晚也只能按最新状态收尾；不允许出现一次中间回退再靠下轮修复。
+    expect(renames).toEqual([{ chatId: GROUP, newName: '【等你决定】出行简报', expected: '出行简报' }]);
+    expect(names.get(GROUP)).toBe('【等你决定】出行简报');
+    expect(loadGroupTitles(boardDirFor(ctx.dataDir, APP, OWNER_UNION)).groups[GROUP]?.label).toBe('等你决定');
+  });
+
+  it('serializes overlapping per-chat syncs and preserves both chat records through completion', async () => {
+    const { ctx, deps, names } = setup();
+    ensureNodeInStore(ctx, { kind: 'group', chatId: GROUP, name: '项目甲' });
+    ensureNodeInStore(ctx, { kind: 'group', chatId: OTHER, name: '项目乙' });
+    names.set(OTHER, '项目乙');
+    const a = createTaskInStore(ctx, { nodeId: GROUP, title: 'a', assignee: EXEC }).task;
+    createTaskInStore(ctx, { nodeId: OTHER, title: 'b', assignee: EXEC });
+    const chatName = deps.chatName;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    let reads = 0;
+    deps.chatName = async chatId => {
+      reads += 1;
+      if (reads === 1) { started(); await gate; }
+      return chatName(chatId);
+    };
+
+    const first = syncSecretaryGroupTitles(deps, { enabled: true, chatIds: [GROUP] });
+    await reading;
+    const second = syncSecretaryGroupTitles(deps, { enabled: true, chatIds: [OTHER] });
+    await Promise.resolve();
+    expect(reads).toBe(1); // 第二个同 board 同步必须排队，不得与第一个整文件读写交叠。
+    release();
+    await Promise.all([first, second]);
+
+    const boardDir = boardDirFor(ctx.dataDir, APP, OWNER_UNION);
+    expect(Object.keys(loadGroupTitles(boardDir).groups).sort()).toEqual([GROUP, OTHER].sort());
+    updateTaskInStore(ctx, { ref: a.ref, actorKind: 'owner', by: 'owner', status: 'done' });
+    await syncSecretaryGroupTitles(deps, { enabled: true, chatIds: [GROUP] });
+    expect(names.get(GROUP)).toBe('【已完成】出行简报');
+    expect(loadGroupTitles(boardDir).groups[GROUP]?.label).toBe('已完成');
+  });
+
+  it('recovers a managed prefix as 已完成 after the title record is lost', async () => {
+    const { ctx, deps, names } = setup();
+    ensureNodeInStore(ctx, { kind: 'group', chatId: GROUP, name: '出行简报' });
+    const task = createTaskInStore(ctx, { nodeId: GROUP, title: 'a', assignee: EXEC }).task;
+    await syncSecretaryGroupTitles(deps, { enabled: true });
+    expect(names.get(GROUP)).toBe('【进行中 0/1】出行简报');
+    const boardDir = boardDirFor(ctx.dataDir, APP, OWNER_UNION);
+    rmSync(join(boardDir, 'group-titles.json'));
+
+    updateTaskInStore(ctx, { ref: task.ref, actorKind: 'owner', by: 'owner', status: 'done' });
+    await syncSecretaryGroupTitles(deps, { enabled: true });
+    expect(names.get(GROUP)).toBe('【已完成】出行简报');
+    expect(loadGroupTitles(boardDir).groups[GROUP]?.label).toBe('已完成');
   });
 
   it('reads the on/off switch from the environment, default on', () => {

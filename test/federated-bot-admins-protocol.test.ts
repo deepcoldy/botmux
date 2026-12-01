@@ -214,5 +214,9 @@ describe('independent positive-admin dispatch protocol', () => {
     expect(cachedFederationHubRosters(viewer, { maxAgeMs: 90_000 })).toHaveLength(1);
     vi.advanceTimersByTime(90_000);
     expect(cachedFederationHubRosters(viewer, { maxAgeMs: 90_000 })).toEqual([]);
+    const expired = cachedFederationHubRosters(viewer, { maxAgeMs: 90_000, staleIfExpired: true });
+    expect(expired).toHaveLength(1);
+    expect(expired[0]!.bots.length).toBeGreaterThan(0);
+    expect(expired[0]!.bots.every(bot => bot.stale === true)).toBe(true);
   });
 });

@@ -5,7 +5,7 @@
  * 只认、只改自己加的前缀：成员手动起的群名主体原样保留。
  */
 import { join } from 'node:path';
-import { readJsonStrict, writeJsonAtomic } from './fs-atomic.js';
+import { readJsonStrict, withDirLock, writeJsonAtomic } from './fs-atomic.js';
 import type { SecretaryStateFile, SecretaryTask } from './types.js';
 
 export const GROUP_TITLE_MAX_CHARS = 50;
@@ -68,6 +68,16 @@ export function saveGroupTitles(boardDir: string, file: GroupTitlesFile): void {
   writeJsonAtomic(join(boardDir, GROUP_TITLE_FILE), file);
 }
 
+/** 在 board 锁内重读并按 chat 合并，避免整文件覆盖抹掉其它群刚写入的记录。 */
+export function mergeGroupTitles(boardDir: string, updates: ReadonlyMap<string, GroupTitleRecord>): void {
+  if (updates.size === 0) return;
+  withDirLock(boardDir, () => {
+    const latest = loadGroupTitles(boardDir);
+    for (const [chatId, record] of updates) latest.groups[chatId] = record;
+    saveGroupTitles(boardDir, latest);
+  });
+}
+
 /** 默认开；设 BOTMUX_SECRETARY_GROUP_TITLE=off（或 0/false）关闭。 */
 export function groupTitleEnabledFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   const v = (env.BOTMUX_SECRETARY_GROUP_TITLE ?? '').trim().toLowerCase();
@@ -78,15 +88,19 @@ export function groupTitleEnabledFromEnv(env: NodeJS.ProcessEnv = process.env): 
  * 本轮该把群名改成什么。返回 null 表示不动：
  * - 群里从没有过活跃任务（也没被本功能管过）；
  * - 状态和上次写上去的一样；
+ * - 状态和上次写上去的一样；
  * - 上次因权限等原因写不上去，且状态没变。
+ * 记录丢失时，当前群名上的本功能前缀仍证明它被管理过：活跃任务清空后应收尾为已完成。
  */
 export function desiredGroupTitleLabel(
   state: SecretaryStateFile,
   chatId: string,
   record: GroupTitleRecord | undefined,
+  currentName?: string,
 ): GroupTitleLabel | null {
   const live = groupTitleLabel(state, chatId);
-  const label: GroupTitleLabel | null = live ?? (record ? '已完成' : null);
+  const hasManagedPrefix = currentName !== undefined && stripStatusPrefix(currentName) !== currentName;
+  const label: GroupTitleLabel | null = live ?? (record || hasManagedPrefix ? '已完成' : null);
   if (!label) return null;
   if (record && record.label === label) return null;
   return label;

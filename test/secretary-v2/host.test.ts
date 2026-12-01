@@ -112,7 +112,7 @@ function execFacts(chatId: string, topicId?: string): SecretaryTurnFacts {
   return {
     sessionId: 'sess', turnId: `om_turn_${turnSeq}`, workerGeneration: 1, chatId,
     ...(topicId ? { topicId } : {}),
-    caller: { senderType: 'bot', unionId: EXEC_UNION, openId: 'ou_exec_bot' },
+    caller: { senderType: 'bot', unionId: EXEC_UNION, openId: 'ou_exec_bot', appId: EXEC_APP },
   };
 }
 
@@ -649,7 +649,7 @@ describe('secretary v2 review r1: live target checks, topic roots, schedules, ex
     const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP });
     const ref = String(created.data?.ref);
     expect(await codeOf(run(world, ownerFacts(DM), { action: 'nudge', ref, text: 'x', mentions: ['ou_exec_bot'] }))).toBe('nudge_mention_out_of_scope');
-    const event = { sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION } }, message: { message_id: 'om_said', chat_id: GROUP, chat_type: 'group' } };
+    const event = { sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION, app_id: EXEC_APP } }, message: { message_id: 'om_said', chat_id: GROUP, chat_type: 'group' } };
     await secretaryBoardContextForTurn(world.deps, secretaryFactsForInbound({ data: event, chatId: GROUP, scope: 'chat', anchor: GROUP }));
     expect((await run(world, ownerFacts(DM), { action: 'nudge', ref, text: 'x', mentions: ['ou_exec_bot'] })).data?.messageId).toBeTruthy();
   });
@@ -675,6 +675,11 @@ describe('secretary v2 review r1: live target checks, topic roots, schedules, ex
     expect(uniqueBotAppIdForUnionId(EXEC_UNION, { local: [EXEC_APP, 'cli_other'], rosters: [roster(EXEC_APP)] })).toBeUndefined();
     expect(uniqueBotAppIdForUnionId(EXEC_UNION, { rosters: [roster(EXEC_APP), roster('cli_other')] })).toBeUndefined();
     expect(uniqueBotAppIdForUnionId(EXEC_UNION, { rosters: [{ bots: [{ appId: EXEC_APP, unionId: EXEC_UNION, stale: true }] }] })).toBeUndefined();
+    // stale 只撤销该候选，不得抹掉已知冲突、让剩余 app 继承其 unionId。
+    expect(uniqueBotAppIdForUnionId(EXEC_UNION, { rosters: [
+      roster(EXEC_APP),
+      { bots: [{ appId: 'cli_stale_conflict', unionId: EXEC_UNION, stale: true }] },
+    ] })).toBeUndefined();
     expect(uniqueBotAppIdForUnionId('', { local: [EXEC_APP], rosters: [] })).toBeUndefined();
   });
 
@@ -684,7 +689,7 @@ describe('secretary v2 review r1: live target checks, topic roots, schedules, ex
     world.deps.botAppIdForUnionId = unionId => uniqueBotAppIdForUnionId(unionId, { rosters: [{ bots: [{ appId: EXEC_APP, unionId: EXEC_UNION }] }] });
     await run(world, ownerFacts(DM), { action: 'task.new', title: 'exec job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
     const event = {
-      sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION } },
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION, app_id: EXEC_APP } },
       message: { message_id: 'om_bot_reply', root_id: TOPIC, parent_id: TOPIC, thread_id: `omt_${TOPIC}`, chat_id: GROUP, chat_type: 'group', message_type: 'text' },
     };
     // 普通群 shared 模式：话题回复折叠进 chat 会话，路由锚点是群。
@@ -693,7 +698,31 @@ describe('secretary v2 review r1: live target checks, topic roots, schedules, ex
     expect(board).toContain('scope=executor_task');
     expect(board).toContain('exec job');
     const live = secretaryFactsForLiveTurn({ larkAppId: APP, sessionId: 'sess', chatId: GROUP, workerGeneration: 1, origin: { turnId: 'om_bot_reply' } });
-    expect(live).toMatchObject({ topicId: TOPIC, caller: { senderType: 'bot', unionId: EXEC_UNION } });
+    expect(live).toMatchObject({ topicId: TOPIC, caller: { senderType: 'bot', unionId: EXEC_UNION, appId: EXEC_APP } });
+  });
+
+  it('fails closed when the signed bot app id is missing or contradicts the union roster', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.deps.botAppIdForUnionId = unionId => uniqueBotAppIdForUnionId(unionId, { rosters: [{ bots: [{ appId: EXEC_APP, unionId: EXEC_UNION }] }] });
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'exec job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const ref = String(created.data?.ref);
+    for (const [kind, stampedAppId] of [['missing', undefined], ['mismatch', 'cli_other']] as const) {
+      const event = {
+        sender: { sender_type: 'app', sender_id: {
+          open_id: 'ou_exec_bot', union_id: EXEC_UNION,
+          ...(stampedAppId ? { app_id: stampedAppId } : {}),
+        } },
+        message: { message_id: `om_${kind}`, root_id: TOPIC, parent_id: TOPIC, thread_id: `omt_${TOPIC}`, chat_id: GROUP, chat_type: 'group', message_type: 'text' },
+      };
+      const facts = secretaryFactsForInbound({ data: event, chatId: GROUP, scope: 'chat', anchor: GROUP });
+      expect(facts.caller?.appId).toBe(stampedAppId);
+      expect(await secretaryBoardContextForTurn(world.deps, facts)).toBe('');
+      const live = secretaryFactsForLiveTurn({ larkAppId: APP, sessionId: 'sess', chatId: GROUP, workerGeneration: 1, origin: { turnId: `om_${kind}` } });
+      if (!live) throw new Error('inbound record missing');
+      expect(live.caller?.appId).toBe(stampedAppId);
+      expect(await codeOf(run(world, live, { action: 'task.update', ref, note: kind }))).toBe('secretary_unauthorized');
+    }
   });
 });
 
@@ -836,7 +865,7 @@ describe('secretary v2 review r3 (Alex): nudge final checks, batch binding, loca
 
   it('never falls back to a learned open_id when a local executor cannot be verified', async () => {
     const { world, ref } = await setup();
-    const event = { sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION } }, message: { message_id: 'om_said2', chat_id: GROUP, chat_type: 'group' } };
+    const event = { sender: { sender_type: 'app', sender_id: { open_id: 'ou_exec_bot', union_id: EXEC_UNION, app_id: EXEC_APP } }, message: { message_id: 'om_said2', chat_id: GROUP, chat_type: 'group' } };
     await secretaryBoardContextForTurn(world.deps, secretaryFactsForInbound({ data: event, chatId: GROUP, scope: 'chat', anchor: GROUP }));
     world.deps.localBotOpenIdInChat = async () => ({ local: true as const }); // 本机 Bot，但实时映射失败
     expect(await codeOf(run(world, ownerFacts(DM), { action: 'nudge', ref, text: 'x', mentions: ['ou_exec_bot'] }))).toBe('nudge_mention_out_of_scope');
@@ -847,6 +876,28 @@ describe('secretary v2 review r3 (Alex): nudge final checks, batch binding, loca
 });
 
 describe('secretary v2 review: task batch compare-and-swap', () => {
+  it.each(['mismatch', 'missing'] as const)('rejects executor appId %s at the final pre-write recheck', async drift => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const ref = String(created.data?.ref);
+    const facts = execFacts(GROUP, TOPIC);
+    let calls = 0;
+    const drifting = () => {
+      if (++calls === 3) {
+        return { ...facts, caller: { ...facts.caller, appId: drift === 'mismatch' ? 'cli_forged' : undefined } };
+      }
+      return facts;
+    };
+    expect(await codeOf(run(world, drifting, { action: 'task.update', ref, status: 'delivered', note: drift })))
+      .toBe('secretary_turn_stale');
+    expect(calls).toBe(3);
+    const task = loadSecretaryState({ dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION })
+      .nodes[`${GROUP}/${TOPIC}`]!.tasks[0]!;
+    expect(task.status).toBe('doing');
+    expect(task.log.some(entry => entry.text === drift)).toBe(false);
+  });
+
   it('rejects a delayed executor update that lands after the owner closed and reopened the task', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
