@@ -3287,11 +3287,11 @@ describe('Claude background-task wake turns', () => {
   });
 
   it('marker-less wake keeps a pre-text tool response open across its same-ID visible suffix', () => {
-    // Kimi R2 P2-1: while a background wake is armed, a text-less leading
-    // tool_use must buffer the response id and pending tool ids; the first
-    // visible suffix synthesises the headless wake turn and must correlate
-    // back to that tool block. Otherwise the suffix is accepted as completed
-    // while the tool has not returned.
+    // While a background wake is armed, a text-less leading tool_use must
+    // buffer the response id and pending tool ids; the first visible suffix
+    // synthesises the headless wake turn and must correlate back to that tool
+    // block. Otherwise the suffix is accepted as completed while the tool has
+    // not returned.
     const q = new BridgeTurnQueue();
     markLark(q, 'om_wake_split_tool', '盯一下后台任务');
     const t = Date.now();
@@ -3346,6 +3346,95 @@ describe('Claude background-task wake turns', () => {
       terminalOutcome: { status: 'completed' },
     });
     expect(wake?.assistantUuids).toEqual(['w2-wake-suffix', 'w2-wake-final']);
+  });
+
+  it('marker-less wake resets the pre-text tool response identity at a new api-request boundary', () => {
+    // A text-less tool response is buffered on the armed wake. Its tool result
+    // arrives, then an authoritative main-thread api-request starts the next
+    // model request. A final that reuses the same message id (proxy id reuse)
+    // after that boundary must settle as the new response instead of being
+    // correlated as a sibling of the pre-request tool block.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_request_boundary', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3b-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3b-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3b-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3b' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3b-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_r3_request_boundary']);
+
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3b</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3b-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'api-request', id: 'req-new-r3b', timestamp: isoAt(t + 1_300), querySource: 'repl_main_thread' } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3b-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r3_request_boundary',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r3b-wake-final']);
+  });
+
+  it('reconciles a pre-text tool result against the armed wake buffer before suffix synthesis', () => {
+    // When the tool result lands while the wake is still in its text-less
+    // pre-text phase, its tool id must leave the wake buffer so the headless
+    // turn synthesised from the later same-response suffix does not inherit a
+    // stale unmatched-tool count.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r3_result_align', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r3c-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r3c-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r3c-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r3c' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r3c-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r3c</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'user', uuid: 'r3c-wake-result', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r3c-wake-suffix', parentUuid: 'r3c-wake-tool', timestamp: isoAt(t + 1_300), isSidechain: false,
+      message: { id: 'w1', role: 'assistant', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const head = q.peek()[0];
+    expect(head).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r3_result_align' });
+    expect(q.getOpenTurnEvidence(head!).unmatchedToolUseCount).toBe(0);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
   });
 
   it('a wake cut by a provider error before any text lends nothing to a later headless turn (marker-writing transcript)', () => {

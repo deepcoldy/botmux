@@ -1430,6 +1430,11 @@ export class BridgeTurnQueue {
           }
         } else if (this.recentUnobservedTurn) {
           this.recentUnobservedTurn.toolResponseId = undefined;
+        } else if (this.pendingBackgroundWake) {
+          // The api-request is an authoritative new model request boundary;
+          // the wake pre-text buffer must not carry the previous response's
+          // tool identity into the next response's visible suffix.
+          this.pendingBackgroundWake.toolResponseId = undefined;
         }
         continue;
       }
@@ -1531,6 +1536,13 @@ export class BridgeTurnQueue {
                 this.extendRecentUnobservedChain(uuid, ev);
               } else {
                 this.recentUnobservedTurn = null;
+              }
+            } else if (!this.collecting && this.pendingBackgroundWake) {
+              // A pre-text tool result for a tool block buffered on the armed
+              // wake reconciles its id so the headless turn synthesised from
+              // the later visible suffix does not inherit a stale pending id.
+              for (const toolUseId of userToolResultIds(ev)) {
+                this.pendingBackgroundWake.pendingToolUseIds.delete(toolUseId);
               }
             }
           } else {
@@ -1893,8 +1905,8 @@ export class BridgeTurnQueue {
           this.onLocalTurnStarted?.(headless);
           // Restore the text-less wake-leading tool blocks' response identity
           // and pending tool ids so the triggering visible suffix correlates
-          // with them instead of being treated as a fresh terminal response
-          // (Kimi R2 P2-1). Ordinary headless turns have no armed wake.
+          // with them instead of being treated as a fresh terminal response.
+          // Ordinary headless turns have no armed wake.
           if (wake && (wake.toolResponseId !== undefined || wake.pendingToolUseIds.size > 0)) {
             const seededLive = this.liveStateFor(headless);
             seededLive.toolResponseId = wake.toolResponseId;
@@ -1941,9 +1953,9 @@ export class BridgeTurnQueue {
           // entries to the anchor observer while the wake stays a pure
           // non-terminal Monitor mid-stream event. Preserve the split-response
           // identity and tool ids so the first visible suffix that synthesises
-          // the headless wake turn correlates back to these blocks (R2 P2-1:
-          // without this the suffix is accepted as completed while the tool
-          // has not returned).
+          // the headless wake turn correlates back to these blocks; without
+          // this the suffix is accepted as completed while the tool has not
+          // returned.
           const wakeBuffer = this.pendingBackgroundWake;
           wakeBuffer.toolResponseId = claudeToolResponseId(ev, wakeBuffer.toolResponseId);
           for (const toolId of toolIds) wakeBuffer.pendingToolUseIds.add(toolId);
