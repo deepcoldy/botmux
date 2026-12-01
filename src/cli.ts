@@ -7460,7 +7460,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -7799,6 +7799,62 @@ async function cmdContinuation(argv: string[]): Promise<void> {
     return;
   }
   console.log(JSON.stringify({ ok: true, ...body.state }));
+}
+
+/** `botmux self-continue --prompt "继续发布"`：在自己的活动轮次里，为同一个会话
+ *  排入下一轮。与 `continuation`（只读任务续租）不同，它是给「已经获授权、但这一轮
+ *  没法把话送回原会话」的 agent 用的受管入口：校验同轮次能力、只投自己这张会话，
+ *  并受会话级预算（15 分钟 3 次）约束，超预算直接拒绝，避免自我循环。
+ *  仅支持普通非 adopt 的 Lark thread/chat/p2p 会话之真人即时活动轮；bot、定时/恢复回合
+ *  以及 principal-lane、deferred/doc/HTTP/headless 等虚拟锚点明确拒绝。 */
+async function cmdSelfContinue(argv: string[]): Promise<void> {
+  const { parseSelfContinueArgs } = await import('./cli/self-continue-args.js');
+  const parsed = parseSelfContinueArgs(argv);
+  if (!parsed.ok) {
+    console.error('用法: botmux self-continue --prompt "继续发布" [--once-key <幂等键>]');
+    process.exitCode = 2;
+    return;
+  }
+  const { prompt, onceKey } = parsed;
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId || !ctx.turnId) {
+    console.error('✗ self-continue 只能由当前 BotMux 会话的活动轮次调用');
+    process.exitCode = 1;
+    return;
+  }
+  let discoveredPort: number | undefined;
+  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error('✗ 无法定位当前会话的 daemon');
+    process.exitCode = 1;
+    return;
+  }
+  const response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'self-continue', {
+    prompt,
+    originTurnId: ctx.turnId,
+    ...(ctx.dispatchAttempt !== undefined ? { originDispatchAttempt: ctx.dispatchAttempt } : {}),
+    ...(onceKey ? { idempotencyKey: onceKey } : {}),
+  });
+  const body = await response.json().catch(() => ({})) as {
+    ok?: boolean;
+    error?: string;
+    sessionId?: string;
+    turnId?: string;
+    retryAfterMs?: number;
+  };
+  if (!response.ok || !body.ok) {
+    const retry = body.retryAfterMs ? `（${Math.max(1, Math.ceil(body.retryAfterMs / 60_000))} 分钟后可再试）` : '';
+    console.error(`✗ self-continue 被拒绝: ${body.error ?? `HTTP ${response.status}`}${retry}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    sessionId: body.sessionId,
+    turnId: body.turnId,
+    note: '已排入本会话下一轮，本轮结束后自动执行',
+  }));
 }
 
 /** `botmux preview <port>` registers a reachable loopback Web service for the
@@ -12130,9 +12186,10 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   const allowedFlags = new Set([
     '--title', '--bot-app', '--chat-id', '--into', '--steer', '--session-mode',
     '--brief', '--brief-file', '--session-id', '--delegate', '--no-delegate',
-    // Task-tree card metadata, relayed verbatim; the host re-exec's cmdDispatch
-    // validates --kind's enum and --task-url's https itself.
-    '--kind', '--task-id', '--task-url',
+    // Result routing and task-tree card metadata are relayed verbatim; the host
+    // re-exec's cmdDispatch (and validateRelayRequest) validate the enums and
+    // --task-url's https themselves.
+    '--result-delivery', '--kind', '--task-id', '--task-url',
   ]);
   const unsupportedFlags = [...new Set(rest
     .filter(token => token.startsWith('--'))
@@ -12189,9 +12246,10 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   if (rest.includes('--steer')) flags.push('--steer');
   const relaySessionMode = parsedRelayArgs.ok ? parsedRelayArgs.value.sessionMode : undefined;
   if (relaySessionMode !== undefined) flags.push('--session-mode', relaySessionMode);
-  // Task-tree metadata is single-value (cmdDispatch keeps the first occurrence);
-  // forward only that one so the host re-exec sees the same effective argv.
-  for (const flag of ['--kind', '--task-id', '--task-url'] as const) {
+  // Task-tree metadata and result delivery are single-value (cmdDispatch keeps
+  // the first occurrence); forward only that one so the host re-exec sees the
+  // same effective argv. The host validator / cmdDispatch check the enums.
+  for (const flag of ['--kind', '--task-id', '--task-url', '--result-delivery'] as const) {
     const value = argValue(rest, flag);
     if (value !== undefined) flags.push(flag, value);
   }
@@ -18905,7 +18963,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   if (resultDelivery !== 'relay' && (standby || botSpecs.length > 0 || parsedBotApps.length === 0
     || parsedBotApps.some(item => botConfigs.find(cfg => cfg.larkAppId === item.appId)?.promptInjection === 'none'))) {
-    console.error('公开结果投递需要使用 --bot-app 派发实际任务，目标须启用默认提示注入；零注入模式使用自动回传。');
+    // This gate runs before any Feishu write or chatGrant, so the rejection is
+    // provably pre-effect. Emit a structured receipt (the human wording stays in
+    // detail): assign's topic fallback only retries a candidate when the child
+    // proves nothing was posted via transportState:'failed' without a root id,
+    // which lets the chain skip an incompatible zero-injection target and try
+    // the next healthy candidate instead of stopping on a plain-text exit.
+    console.error(JSON.stringify({
+      success: false,
+      errorCode: 'RESULT_DELIVERY_TARGET_UNSUPPORTED',
+      transportState: 'failed',
+      acceptanceState: 'not_requested',
+      detail: '公开结果投递需要使用 --bot-app 派发实际任务，目标须启用默认提示注入；零注入模式使用自动回传。',
+    }));
     process.exit(1);
   }
   if (resultDelivery === 'reply' && (intoRoot || repo || hasLaunchOverride || parsedBotApps.length !== 1
@@ -24540,6 +24610,7 @@ switch (command) {
   case 'term-link': await cmdTermLink(process.argv.slice(3)); break;
   case 'preview': await cmdPreview(process.argv.slice(3)); break;
   case 'continuation': await cmdContinuation(process.argv.slice(3)); break;
+  case 'self-continue': await cmdSelfContinue(process.argv.slice(3)); break;
   case 'schedule': {
     // A refused or failed schedule operation is reported as one line, not as
     // the runtime's uncaught-error stack.

@@ -53491,6 +53491,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             replyTurnId: msg.replyTurnId,
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,
+            ...(msg.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             linkRefMode: msg.linkRefMode,
             codexAppDispatchId: msg.codexAppDispatchId,
             queuedActivationToken: msg.queuedActivationToken,
