@@ -63,7 +63,7 @@ import {
   parseByteRange,
 } from './decision-board/files.js';
 import type { CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
-import { botHomeForSessionDataDir, botUsesIsolatedCodexHome, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
+import { botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
 import { readTurnRegistration } from './trigger-registration.js';
 import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
@@ -14941,7 +14941,7 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
     agentsPath,
     agentsExists: existsSync(agentsPath),
     hostAgentsPath,
-    hostAgentsExists: existsSync(hostAgentsPath),
+    hostAgentsExists: hasReadableHostCodexAgents(hostAgentsPath),
   });
 }));
 
@@ -14950,13 +14950,26 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
 // AGENTS.md likewise when the host has one.
 // Only for bots whose new sessions use the isolated CODEX_HOME; running
 // sessions keep the config their Codex already loaded.
-ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (_req, res) => {
+ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res) => {
+  const appId = cachedLarkAppId;
+  let expectedHostAgents: boolean | undefined;
+  try {
+    const body = await readJsonBody<{ expectedHostAgents?: unknown }>(req, 4096);
+    if (body?.expectedHostAgents !== undefined) {
+      if (typeof body.expectedHostAgents !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents' });
+      expectedHostAgents = body.expectedHostAgents;
+    }
+  } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  if (cachedLarkAppId !== appId) return jsonRes(res, 409, { ok: false, error: 'bot_binding_changed' });
   let cfg;
-  try { cfg = getBot(cachedLarkAppId).config; } catch { return jsonRes(res, 404, { ok: false, error: 'bot_not_found' }); }
+  try { cfg = getBot(appId).config; } catch { return jsonRes(res, 404, { ok: false, error: 'bot_not_found' }); }
   if (!botUsesIsolatedCodexHome(cfg)) return jsonRes(res, 409, { ok: false, error: 'codex_home_not_isolated' });
   try {
-    const result = resyncIsolatedCodexConfig({ botHome: botHomeForSessionDataDir(config.session.dataDir, cachedLarkAppId) });
-    if (!result.ok) return jsonRes(res, result.error === 'host_config_missing' ? 404 : 409, result);
+    const result = resyncIsolatedCodexConfig({ botHome: botHomeForSessionDataDir(config.session.dataDir, appId), expectedHostAgents });
+    if (!result.ok) {
+      const status = result.error === 'host_config_missing' ? 404 : result.error === 'agents_resync_unconfirmed' ? 500 : 409;
+      return jsonRes(res, status, result);
+    }
     jsonRes(res, 200, result);
   } catch (error) {
     jsonRes(res, 500, { ok: false, error: 'resync_failed', message: (error as Error).message });
