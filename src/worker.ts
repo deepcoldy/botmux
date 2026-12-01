@@ -32061,6 +32061,19 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   } else if (firstPromptTimeoutRestartGeneration !== undefined && firstPromptTimeoutRestartGeneration === cliSpawnGeneration) {
     // The hard-cap fallback can call markPromptReady without a visible composer.
     settleRestartAtFirstPrompt(false);
+  } else {
+    // The first-prompt timeout released the type-ahead flush without publishing
+    // prompt-ready (the branch above only covers the timeout's own forced
+    // markReady fallback). This is the generation's first ACCEPTED prompt-ready
+    // edge after that release (all startup/selector/fence guards passed): the
+    // resumed conversation now holds the inputs whose turns had started in the
+    // dead predecessor, so retire the started-carry queue here. The timeout
+    // notice settlement deliberately did not consume it while the prompt was
+    // unconfirmed; if this edge never arrives because the CLI crashes first,
+    // the queue stays in InflightInputTracker and the fresh-spawn path
+    // re-queues it.
+    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
+    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
   }
   sandboxWrapperAwaitingFirstPrompt = undefined;
   // Kimi: publish the finished turn's last activity before its idle edge.

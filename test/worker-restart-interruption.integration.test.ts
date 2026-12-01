@@ -587,6 +587,63 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.processInput(2)).toContain(previous);
   }, 120_000);
 
+  it('retires the started carry at the post-timeout confirmed prompt so a later fresh fallback does not replay it', async () => {
+    // Reverse overlap (R2 finding): the soft timeout settles the notice while the
+    // prompt is unconfirmed and (correctly) keeps startedCarryOver. When that same
+    // resumed CLI later reaches its REAL prompt, the carry must be retired then.
+    // If it is not, a later crash chain that ends in a tier-2 FRESH spawn
+    // re-queues the old started input and re-runs a turn the resumed
+    // conversation already owned (invariant guarded by the Pi test
+    // "once a resumed CLI is up on that turn, a later fresh fallback does not
+    // re-deliver it").
+    const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
+    w.showPrompt();
+    await waitUntil(() => w.readies() >= 1, w.logs);
+    const previous = 'summarize the changes';
+    child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
+    await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
+    await new Promise(done => setTimeout(done, 1_500));
+
+    // CLI#0 crashes → restart → CLI#1 resume (restart count 1), delayed prompt.
+    w.hidePrompt();
+    let exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+
+    // CLI#1 hits the soft timeout and settles the interruption notice.
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.notices().length > 0, w.logs, 10_000);
+
+    // CLI#1 then confirms its real prompt: the started carry must be retired.
+    w.showPrompt();
+    await waitUntil(() => w.readies() >= 2, w.logs, 20_000);
+    await waitUntil(() => w.logs.join('').includes('Resumed conversation already holds 1 started input(s); not re-delivering them'), w.logs, 10_000);
+
+    // CLI#1 crashes after confirming (the ready edge reset the restart budget).
+    exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.processInput(2) !== undefined, w.logs, 15_000);
+
+    // CLI#2 (resume, count 1) dies before its prompt → restart count 2 → CLI#3 tier-2 FRESH.
+    exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs, 30_000);
+    await waitUntil(() => w.processInput(3) !== undefined, w.logs, 15_000);
+
+    // CLI#3 reaches its prompt and gets the recovery note, but the original
+    // started input must NOT be replayed (CLI#1 already owned that turn).
+    w.showPrompt();
+    await waitUntil(() => w.readies() >= 3, w.logs, 30_000);
+    await waitUntil(() => (w.processInput(3) ?? '').includes(TURN_NOTE), w.logs, 20_000);
+    expect(w.processInput(3) ?? '').not.toContain(previous);
+    expect(w.logs.join('')).not.toContain('Re-queued 1 started input(s) for the fresh CLI');
+  }, 150_000);
+
   it('reads the Claude transcript at the bridge baseline, names the killed background task, and says it once per worker', async () => {
     // Killed a minute ago: within any time bound, so only the per-worker
     // dedupe keeps the next crash from reporting it again.

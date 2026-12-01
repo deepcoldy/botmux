@@ -57,7 +57,7 @@ function harness(opts: {
     queuedTurnAdvanceConsumedForPrompt: undefined,
     ptyOutputGeneration: { snapshot: () => 1 }, queuedTypeAheadTurns: opts.queuedTypeAheadTurns ?? [], promptReadyEdges: 0,
     decideQueuedReadyTransition,
-    inflightInputs: { onTurnComplete: vi.fn() },
+    inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: vi.fn(() => []) },
     backgroundTaskTracker: { pendingTurnAgents: () => opts.backgroundAgents ?? 0 },
     structuredBridgeIs: (id: string) => cliId === id,
     antigravityBridgeState: () => agyState,
