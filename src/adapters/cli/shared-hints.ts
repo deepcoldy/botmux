@@ -74,18 +74,16 @@ function feedbackResponseKindHint(locale?: Locale): string {
   return t('ai.routing.feedback_response_kind', undefined, locale);
 }
 
-/** Lark presentation rules shared by system prompts, opening/refork envelopes,
- *  and service-user prompts. The Feishu emphasis line is declared once per
- *  session (system prompt for `injectsSessionContext` CLIs, opening/refork for
- *  others) rather than repeated on every follow-up; the one-line local-address
- *  reminder rides only when `BotConfig.hideLocalAddresses` is enabled (and is
- *  the only line still sent on live follow-ups so toggling it takes effect
- *  immediately without restarting active sessions). */
-export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false): string {
-  return [
-    t('ai.followup.feishu_safe_emphasis', undefined, locale),
-    ...(hideLocalAddresses ? [t('ai.followup.no_local_addresses', undefined, locale)] : []),
-  ].join('\n');
+/** Feishu presentation emphasis line shared by the system-prompt routing block
+ *  (injectsSessionContext CLIs), opening/refork envelopes and the service-user
+ *  prompt path. After the #4081 dedup refactor the line is declared once per
+ *  session rather than repeated on every follow-up. The former
+ *  `hideLocalAddresses` one-line prompt rule (`ai.followup.no_local_addresses`)
+ *  was removed by maintainer decision in #4068: host-path/local-address safety
+ *  is enforced by deterministic output sanitization (local-address policy and
+ *  card-command sanitizers), not by model prose. */
+export function feishuReplyPresentationGuidance(locale?: Locale): string {
+  return t('ai.followup.feishu_safe_emphasis', undefined, locale);
 }
 
 /** Multiline/JSON-escaping rule plus a real, copy-pasteable quoted-heredoc
@@ -226,7 +224,6 @@ export function buildBotmuxShellHints(
   cliId?: CliId,
   opts: {
     sessionKind?: WorkflowSessionKind;
-    hideLocalAddresses?: boolean;
     hasNativeSkillChannel?: boolean;
     /** See core/attention-send-capability.ts. Undefined preserves the legacy
      *  standalone-builder behavior; every production caller supplies it. */
@@ -308,7 +305,6 @@ export function buildBotmuxShellHints(
       locale,
     )));
   }
-  if (opts.hideLocalAddresses) hints.push(escapeXmlTagLikeTokens(t('ai.routing.no_local_addresses', undefined, locale)));
   return hints;
 }
 
@@ -529,11 +525,6 @@ export function buildBotmuxSystemPromptText(opts: {
   solo?: boolean;
   /** Lead-only chat manager: append the lead-only role block. */
   leadOnly?: boolean;
-  /** BotConfig.hideLocalAddresses frozen for this session: append the full
-   *  local-address rule to the routing block. Required for the same reason as
-   *  `cliId`: a producer that left it out would silently drop the rule for a
-   *  bot that turned it on. */
-  hideLocalAddresses: boolean | undefined;
   /** The adapter building this prompt. Required (not optional) so every
    *  producer states it: CLI-specific lines key off it, and a producer that
    *  left it out would silently lose them. Today only `claude-code` adds one
@@ -541,7 +532,7 @@ export function buildBotmuxSystemPromptText(opts: {
    *  same text as before the field existed. */
   cliId: CliId | undefined;
 }): string {
-  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId, hideLocalAddresses } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
   const humanBlockerKeys = humanBlockerHintKeys({
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -661,10 +652,13 @@ export function buildBotmuxSystemPromptText(opts: {
       hiddenContextDefense(locale),
       ...whiteboardRouting,
     ];
+  // #4081: the Feishu emphasis line is declared once in the session system
+  // prompt for injectsSessionContext CLIs. The former gated
+  // `ai.routing.no_local_addresses` line was removed by #4068 (address safety
+  // lives in deterministic sanitization now).
   if (!noTransport && cliId !== 'mira') {
-    routingInner.push(escapeXmlTagLikeTokens(feishuReplyPresentationGuidance(locale, false)));
+    routingInner.push(escapeXmlTagLikeTokens(feishuReplyPresentationGuidance(locale)));
   }
-  if (!noTransport && hideLocalAddresses) routingInner.push(prose('ai.routing.no_local_addresses'));
   // Trigger-user auth: this session acts with ONE person's credentials, and the
   // token store on disk holds everyone else's. Nothing in the OS stops a curious
   // agent from reading those files today, so the boundary is stated here.

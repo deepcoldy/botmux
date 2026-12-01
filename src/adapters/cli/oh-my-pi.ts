@@ -206,7 +206,6 @@ export function createOhMyPiAdapter(
       noTransport,
       attentionSendSupported,
       solo,
-      hideLocalAddresses,
       skillPluginDir,
       env,
       promptInjection,
@@ -240,7 +239,6 @@ export function createOhMyPiAdapter(
         larkToolAppId,
         replyDelivery: effectiveReplyDelivery,
         solo,
-        hideLocalAddresses,
         // A native gateway's core gives this CLI no built-in plugin dir, which
         // is where it found the ask skill; it gets the ask hint here instead.
         builtinSkillBlock: builtinSkillsOffered() ? undefined : nativeGatewayAskHintBlock(locale),

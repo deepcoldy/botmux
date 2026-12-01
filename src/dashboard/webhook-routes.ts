@@ -222,19 +222,22 @@ function pickAllowedHeaders(req: IncomingMessage, allowlist: string[]): Record<s
   return out;
 }
 
-/** Resolve the connector-owned topic seed once at the trusted webhook edge.
+/** Resolve connector-owned presentation once at the trusted webhook edge.
  * The request body can never override this presentation setting. */
 export function connectorTriggerPresentation(
   connector: ConnectorDefinition,
 ): TriggerRequest['presentation'] | undefined {
+  const presentation: TriggerRequest['presentation'] = connector.hideThinking === true && connector.target.kind === 'turn'
+    ? { thinking: 'hidden' }
+    : undefined;
   const mode = connector.topicMessage?.mode ?? 'default';
-  if (mode === 'none') return { topicMessage: null };
-  if (mode !== 'custom') return undefined;
+  if (mode === 'none') return { ...presentation, topicMessage: null };
+  if (mode !== 'custom') return presentation;
   const text = connector.topicMessage?.text?.trim();
-  if (!text) return undefined;
+  if (!text) return presentation;
   const source = connector.promptEnvelope.sourceName || connector.name;
   const resolved = text.replaceAll('{source}', source);
-  return { topicMessage: Array.from(resolved).slice(0, 200).join('') };
+  return { ...presentation, topicMessage: Array.from(resolved).slice(0, 200).join('') };
 }
 
 interface ConnectorMentionIdentityDeps {
@@ -278,9 +281,10 @@ export async function resolveConnectorTriggerPresentation(
   payload: unknown,
   resolveMentions: ResolveConnectorMentionIdentities = defaultResolveMentionIdentities,
 ): Promise<TriggerRequest['presentation'] | undefined> {
-  if (connector.topicMessage?.mode !== 'template') return connectorTriggerPresentation(connector);
+  const presentation = connectorTriggerPresentation(connector);
+  if (connector.topicMessage?.mode !== 'template') return presentation;
   const topicMessage = await renderConnectorTopicTemplate(connector, payload, resolveMentions);
-  return topicMessage ? { topicMessage } : undefined;
+  return topicMessage ? { ...presentation, topicMessage } : presentation;
 }
 
 /** Headers accepted as an inbound idempotency key, in priority order.

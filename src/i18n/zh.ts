@@ -35,6 +35,7 @@ export const messages: Record<string, string> = {
   'cmd.effort.usage': '/effort <low|medium|high|xhigh|max|ultra> [任务] — 修改 Codex 推理强度；任务可同一行或换行附带，强度确认后再投递。CLI 从下一轮生效；App 更新当前轮需启用 step_model_switching（默认关闭，档位以模型为准）',
   'cmd.effort.task_not_submitted': '附带任务未投递：推理强度修改未确认、会话已变化或输入通道不可用。任务已保留在原消息，请重试本条任务。任务：{task}',
   'cmd.effort.cli_next_turn': '当前会话的推理强度已设为 {effort}，从下一轮生效；正在执行的这一轮保持原强度。',
+  'cmd.effort.shared_adopt': '此会话正在共享接管，推理强度由来源会话管理。请在来源会话中调整。',
   'cmd.effort.cli_menu_unavailable': '当前无法安全操作 Codex CLI 模型菜单（可能有未发送草稿、其它菜单、输入操作或不支持的后端）。请保留草稿，关闭其它菜单后重试；也可手动使用 /model。',
   'cmd.effort.applied': '后续轮次的推理强度已设为 {effort}，服务端已接受当前轮更新。若当前轮还有后续推理步骤，可取用新设置；已经发出的模型请求保持原参数。',
   'cmd.effort.future_only': '后续轮次的推理强度已设为 {effort}；当前轮未确认更新（可能已结束或接口不可用）。',
@@ -543,7 +544,7 @@ export const messages: Record<string, string> = {
   'card.stuck.page.hook_review_level1': 'Hook 审核列表：列出的 hook 需要审核，审核前不会运行。',
   'card.stuck.page.hook_review_level2': '单个 hook 的审核页：决定是否信任这个 hook。',
   'card.stuck.page.migration_menu': 'CLI 迁移选择：询问是否从旧配置迁移。',
-  'card.stuck.page.session_lock': '会话被占用：另一进程持有写锁。请核对终端中的 Owner PID，正常退出持锁的那份会话后再按 R 重试；不要盲删锁文件或结束未知进程。',
+  'card.stuck.page.session_lock': '会话被占用：另一进程持有写锁。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后再按 R 重试；不要盲删锁文件或结束未知进程。',
   'card.stuck.key.retry_session_lock': '占用解除后重试（R）',
   'card.stuck.page.kimi_cache_expiry': 'Kimi 的「缓存已过期」菜单：会话闲置超过了缓存时长，Kimi 在问下一条消息怎么发。「压缩后继续」就是菜单默认高亮的 Compact and continue：先压缩上下文，再继续处理被拦下的消息。在「更多操作」里打开「缓存过期自动压缩」后，以后由 BotMux 自动选这一项。',
   'card.stuck.page.kimi_cache_expiry_moved': 'Kimi 的「缓存已过期」菜单，但高亮已不在 Compact and continue 上。Enter 会选中当前高亮项（可能开新会话或改 Kimi 设置），所以卡片不提供按键，请打开 Web 终端选择。',
@@ -1536,7 +1537,6 @@ export const messages: Record<string, string> = {
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
   'ai.routing.intro': '你在飞书（Lark）会话中。用户看不到终端输出，必须用 `botmux send` 发送回复。',
-  'ai.routing.no_local_addresses': '用户在自己的飞书客户端阅读回复，无法访问开发机文件或本机服务。所有回复、进度、协作说明和卡片禁止携带开发机绝对路径、文件协议或本机服务地址；技能只写名称，源码使用仓库相对引用，交付文件使用附件或真实可访问链接，没有链接时说明交付状态，禁止编造地址。',
   'card.local_address.internal_file': '【内部文件】',
   'card.local_address.unavailable_link': '（未提供可访问链接）',
   'worker.final_output_local_address_rejected': '结果卡包含无法供用户访问的本机跳转地址，完整结果未发送。已停止原样重试。',
@@ -1646,7 +1646,6 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。最终答复已成功交付时，终端无正文是正常的，不要重复发送；发送结果未知先核对。只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.feishu_safe_emphasis': '短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。',
-  'ai.followup.no_local_addresses': '回复里不要放开发机路径、文件协议或本机服务地址，文件用附件或可访问链接。',
   // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：这是程序发起的请求-应答，无飞书
   // 会话、无其它 bot 协作，也不该 botmux send。哨兵语义只在本轮内容里的
   // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它），
@@ -2247,6 +2246,12 @@ export const messages: Record<string, string> = {
   'daemon.cmd_requires_session': '{cmd} 需要在已有会话内使用（先发一条普通消息启动 CLI）。',
   'daemon.cmd_allowed_users_only': '⚠️ {cmd} 是管理命令，仅 allowedUsers 可执行。需要授权请让 owner 把你加入该 Bot 的 allowedUsers（Dashboard 或 bots.json）。',
   'daemon.download_failed_need_login': '⚠️ 部分图片/文件下载失败（缺少下载图片/文件的用户授权）。请在话题中发送 /login --scope im:resource 授权后重新发送（这项授权可能需要企业管理员审批）。',
+  'schedule.message_trigger.fired': '📨 已转交定时任务「{name}」({id}) 处理，按任务创建人的身份执行。',
+  'schedule.message_trigger.queued': '⏳ 定时任务「{name}」({id}) 正在执行，本条已排队，当前执行结束后补跑一次。',
+  'schedule.message_trigger.rate_limited_day': '⚠️ 定时任务「{name}」({id}) 触发过于频繁（24 小时内最多 {max} 次），本条未触发。',
+  'schedule.message_trigger.queue_full': '⚠️ 定时任务「{name}」({id}) 正在执行且已有一条排队，本条未触发，请稍后重发。',
+  'schedule.message_trigger.rate_limited': '⚠️ 定时任务「{name}」({id}) 触发过于频繁（每小时最多 {max} 次），本条未触发。',
+  'schedule.message_trigger.refused': '⚠️ 定时任务「{name}」({id}) 当前不能由消息触发（任务已结束、缺少创建人身份或触发条件已失效），本条未处理。',
   'daemon.prompt_gate_denied': '🚫 本条消息被前置校验拦截，未提交给 CLI。',
   'daemon.prompt_gate_denied_reason': '🚫 本条消息被前置校验拦截，未提交给 CLI：{reason}',
   'daemon.plugin_command_unavailable': '⚠️ 插件指令 {cmd} 暂不可用，请稍后重试或联系 bot 管理员。',
@@ -2294,7 +2299,7 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_cli': '当前 CLI（{cli}）没有推理档位开关',
   'daemon.topic_header_effort_unsupported_model': '模型 {model} 不支持推理档位 {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': '当前 CLI（{cli}）恢复会话时会沿用会话内的思考档位，`/model` 与 `/effort` 不能一起固定；请只固定模型，或单独用 `/effort` 设置新话题的默认档位',
-  'daemon.fast_unsupported_backend': '⚠️ 这个会话的后端下 /fast 切不了 Codex 档位（RPC 输入模式 / Riff 的对话不走终端，按键到不了执行端）。卡片徽标仍会如实反映 Codex 实际运行的档位。',
+  'daemon.fast_unsupported_backend': '⚠️ 这个会话的后端下 /fast 切不了 Codex 档位。只有通过本地 Codex 终端输入命令时才支持切换；远端任务和 RPC 输入都不支持。',
   'daemon.antigravity_btw_usage': '用法：/btw <问题>，问题最多 4000 个字符。',
   'daemon.antigravity_btw_unavailable': '/btw 需要当前聊天中已启动、使用本机交互终端的 Antigravity 会话。',
   'daemon.antigravity_btw_busy': '终端正在接收输入、显示选择界面或处理另一条旁问。请稍后重发 /btw。',
@@ -2881,6 +2886,7 @@ export const messages: Record<string, string> = {
   'worker.cli_flag_needs_upgrade': '⚠️ 本机 {cliName} 是 {version}，低于 {minVersion}，不支持启动参数 {flag}，这次启动已经去掉了它（旧版本没有 hooks 信任确认这一步，启动不受影响）。建议升级到 {minVersion} 或更新的版本；PATH 上装了多份时，请确认 bot 实际用的是哪一份（`which -a traex traecli`）。',
   'worker.cli_rejected_argument': '⚠️ {cliName} 启动失败：它不认识启动参数 {flag}（unexpected argument），一般是 CLI 版本太旧。请把 {cliName} 升级到最新版；PATH 上装了多份时，请确认 bot 用的是新版（`which -a traex traecli`）。',
   'worker.traex_resume_target_in_default_home': '⚠️ 这个话题上次的 TRAE 会话（{sessionId}）记在默认目录 {defaultHome} 里，但这个 bot 现在的 TRAE_HOME 是 {traeHome}，TRAE 在新目录里找不到这个会话，这次可能接不上之前的上下文。botmux 不会去读旧目录（在那里找到的会话，TRAE 也恢复不了）。要继续旧会话，可以把那条会话的记录迁到新目录，或者去掉这个 bot 的 TRAE_HOME；不需要的话直接继续用即可。',
+  'worker.doubao_reply_not_collected': '⚠️ Doubao 已回到空闲状态，但 botmux 未能在等待窗口内安全回收这一轮的最终回答。请在 Web 终端查看结果；不要仅因未收到正文就重复执行任务。',
   'worker.structured_turn_not_collected': '⚠️ 这条消息已经发给 {cliName}，但它的会话记录（transcript）里一直没出现这一轮，botmux 采集不到本轮回复，结论不会自动转发到群里。{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
   'worker.structured_final_not_collected': '⚠️ 这一轮已在 {cliName} 的会话记录中开始，但持续等待后仍没拿到最终回答，botmux 已结束本轮等待，不会自动转发其它内容。请在 Web 终端查看本轮最终回答；确认没被处理再重发。',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ 这条消息已经发给 {cliName}，但系统拒绝 botmux 读取 {cliName} 进程（pid {pid}）打开的文件（权限被拒，{code}），定位不到它的会话记录（transcript），采集不到本轮回复，结论不会自动转发到群里。{hint}{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
@@ -3075,7 +3081,7 @@ export const messages: Record<string, string> = {
   'submitDiag.interactive_menu': '⚠️ 消息没有进入模型：{cliName} 停在等待键盘选择的界面\n阶段：输入提交\n错误码：submit_unconfirmed\n终端当前停在需要键盘选择的界面（更新、数据迁移、hooks review 或确认框等），这条消息没有进入模型。\n请打开 Web 终端完成选择，或按 Esc 取消该界面后再重发；BotMux 不会替你做选择。\n原消息：{preview}',
   'submitDiag.draft_parked': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功。\n请打开 Web 终端按 Enter 提交；若确认不需要执行，再回到飞书重发。\n原消息：{preview}',
   'submitDiag.draft_parked_held': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功；在它被提交或清空之前，后续消息先暂存，不会贴进输入框。\n请打开 Web 终端：要执行就按 Enter 提交，回复照常转发到这里；不需要就清空输入框，暂存的后续消息随后发出。不要在飞书重发这一条，否则可能执行两次。\n原消息：{preview}',
-  'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请核对终端中的 Owner PID，正常退出持锁的那份会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
+  'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
   // ─── schedulePos: 定时任务「本任务专属话题」执行位置（opt-in 任务级隔离） ─────
   'schedulePos.positionNote': '执行位置：本任务专属话题（首次触发时自动创建；同一任务之后每次触发都在该话题内继续，不同任务各自独立、互不串扰；仅支持单个群聊）',
   'schedulePos.cardDeliveryTask': '专属话题（本任务独立）',

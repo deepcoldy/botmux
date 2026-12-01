@@ -79,14 +79,13 @@ import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
-import { hideLocalAddressesFor } from '../im/lark/local-address-switch.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import type { CliLaunchMode } from './cli-launch-mode.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { clearSessionPreviewTarget } from './session-preview-registry.js';
-import { composeRowFromActive, composeRowFromPersistedActive } from './dashboard-rows.js';
+import { composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import {
   composeSpawnCodexAppContext,
   composeSpawnUserContent,
@@ -1654,7 +1653,6 @@ function buildNewTopicBlocks(
       ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery, attentionSupported)
       : buildBotmuxShellHints(locale, noTransport, replyDelivery, cliId, {
         sessionKind,
-        hideLocalAddresses: hideLocalAddressesFor(opts?.larkAppId),
         hasNativeSkillChannel: Boolean(adapter.skillsDir || adapter.pluginDir),
         attentionSendSupported: attentionSupported,
       });
@@ -1756,10 +1754,10 @@ function buildNewTopicBlocks(
   // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
   // once in their system prompt / runner instructions; inline-prompt CLIs get
   // it once here on the opening turn (and on cold refork) instead of repeating
-  // it on every follow-up. buildBotmuxShellHints already appends the full
-  // no_local_addresses rule when hideLocalAddresses is enabled.
+  // it on every follow-up. The former hideLocalAddresses prompt rule was
+  // removed by #4068 (deterministic sanitization owns address safety).
   const formattingBlock = !adapter.injectsSessionContext && !noTransport && cliId !== 'mira'
-    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale, compactTraexRpcContext ? hideLocalAddressesFor(opts?.larkAppId) : false)}</botmux_formatting>`
+    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale)}</botmux_formatting>`
     : '';
   const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
@@ -2144,16 +2142,14 @@ function followUpFormattingBlock(
   state: { noTransport: boolean; injectsSessionContext: boolean },
 ): string {
   if (state.noTransport || opts?.cliId === 'mira') return '';
-  const hideLocal = hideLocalAddressesFor(opts?.larkAppId);
+  // #4068 removed the opt-in hideLocalAddresses prompt reminder by maintainer
+  // decision: host-path/local-address safety is owned by deterministic output
+  // sanitization (local-address policy + card-command sanitizers), not prompt
+  // prose. The static Feishu emphasis line is declared once per session (system
+  // prompt routing for injectsSessionContext CLIs, the opening turn for the
+  // rest) and is re-declared here only on a cold refork of a non-injecting CLI.
   if (opts?.isRefork && !opts.isAdoptMode && !state.injectsSessionContext) {
-    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocal)}</botmux_formatting>`;
-  }
-  // Ordinary follow-ups omit the static Feishu emphasis rule (declared once at
-  // session start via system prompt or opening turn). Keep only the opt-in
-  // hideLocalAddresses one-line reminder so toggling the switch takes effect
-  // immediately on already-running sessions.
-  if (hideLocal) {
-    return `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, opts?.locale)}</botmux_formatting>`;
+    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale)}</botmux_formatting>`;
   }
   return '';
 }
@@ -2376,7 +2372,7 @@ export function buildFollowUpContent(
   ) {
     const formattingGuidance = sessionIsNoTransport(opts.larkAppId, opts.chatId) || opts.cliId === 'mira'
       ? undefined
-      : feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId));
+      : feishuReplyPresentationGuidance(opts.locale);
     return buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       formattingGuidance,
@@ -3396,6 +3392,7 @@ export async function restoreActiveSessions(
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined } = {},
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
+  for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
   try {
     reconcileClosedSessionTurns(config.session.dataDir,
       new Set(sessions.filter(session => session.status === 'closed').map(session => session.sessionId)));
@@ -4386,6 +4383,17 @@ export async function restoreActiveSessions(
         + `durable row retained and daemon startup continuing: `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
+      if (!runtimeWinnerFor(session.sessionId)) {
+        try {
+          const current = sessionStore.getSessionFresh(session.sessionId);
+          if (current?.status === 'active') {
+            setDashboardRestoreFailure(current.sessionId, true);
+            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current) } });
+          }
+        } catch (readError) {
+          logger.warn(`Could not display restore failure for ${session.sessionId.substring(0, 8)}: ${String(readError)}`);
+        }
+      }
       continue;
     }
   }
@@ -5312,7 +5320,11 @@ export async function resumeSession(
   // Flip connected dashboards back to active for every recovery path (close
   // card, /resume, /adopt <id>, HTTP, durable control). `null`, not undefined,
   // so the SSE patch actually clears closedAt. Idempotent with callers that
-  // also publish.
+  // also publish. The startup restore-failure marker is boot-local diagnostic
+  // state: a successful resume means the row is live again, so clear the
+  // server Set and explicitly null the client field (shallow patch merge would
+  // otherwise retain restoreFailed:true and show the failure on the active row).
+  setDashboardRestoreFailure(sessionId, false);
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
@@ -5320,6 +5332,7 @@ export async function resumeSession(
       patch: {
         status: 'active',
         closedAt: null,
+        restoreFailed: null,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },
@@ -5485,7 +5498,7 @@ export async function executeScheduledTask(
     /** Persisted turn id for a deferred retry. Must be reused verbatim so the
      *  retry is the same logical turn and cannot double-deliver a target. */
     turnId?: string;
-    trigger?: 'scheduler' | 'dashboard';
+    trigger?: 'scheduler' | 'dashboard' | 'message';
     /** Called immediately before the input is handed to a worker, after the
      *  caller persisted the target's `dispatching` state. Returning `false`
      *  means that durable admission did not land; the fire must stop before any
