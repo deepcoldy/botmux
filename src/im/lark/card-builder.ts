@@ -1085,7 +1085,16 @@ function renderRemoteTurnTodosMarkdown(
   const header = `**${t('card.turn_todos.title', { done: todos.done, total: todos.total }, locale)}**`;
   const lines = todos.items.map(item => {
     const icon = item.status === 'completed' ? '✅' : item.status === 'in_progress' ? '🔄' : '⏳';
-    const safe = escapeMd(item.text).replace(/<at\b[^>]*>/gi, '@').replace(/<\/?[^>]+>/g, '');
+    // Provider todo text is untrusted. Convert mention tags to a literal '@'
+    // and remove EVERY angle bracket (complete sanitization, same idiom as
+    // plainTitle) before markdown escaping, so no tag-like sequence — including
+    // malformed ones without a closing '>' — can reach the card markup.
+    const safe = escapeMd(
+      item.text
+        .replace(/<at\b[^>]*>/gi, '@')
+        .replace(/<\/at\s*>/gi, '')
+        .replace(/[<>]/g, ''),
+    );
     return `${icon} ${safe}`;
   });
   return [header, ...lines].join('\n');
