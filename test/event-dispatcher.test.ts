@@ -313,6 +313,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
 import { writeGroupCollaborationMode } from '../src/services/group-collaboration-mode-store.js';
@@ -7793,6 +7794,35 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
     expect(calls).toHaveLength(silent ? 0 : 1);
+  });
+
+  it('substitute-silenced owner reply still runs the secretary-v2 owner alert observer', async () => {
+    // Review 6133780355 (R4): secretary v2's observer clears escalations on the
+    // owner's ANY reply, including messages that the substitute silence rule
+    // drops before session routing. The observer must run before the silence
+    // early-return; otherwise a silenced owner reply never clears an escalation.
+    const observerSpy = vi.spyOn(secretaryV2Command, 'observeSecretaryV2OwnerMessage');
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never', substituteMode: {
+      enabled: true, targets: [USER_OPEN_ID, 'ou_sub'].map(openId => ({ openId })),
+      ignoreMentionsBetweenTargets: true,
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const mentions = [{ key: '@_user_0', name: 'ou_sub', id: { open_id: 'ou_sub' } }];
+    const event = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, mentions,
+      content: JSON.stringify({ text: '@_user_0 help' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // The substitute silence still suppresses session routing...
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    // ...but the secretary-v2 owner-reply observer must still fire exactly once.
+    expect(observerSpy).toHaveBeenCalledTimes(1);
+    expect(observerSpy).toHaveBeenCalledWith(MY_APP_ID, expect.objectContaining({
+      sender: expect.objectContaining({ sender_type: 'user' }),
+    }), expect.any(String));
+    observerSpy.mockRestore();
   });
 
   it('substituteMode: direct @bot still answers when @target misses keywords', async () => {
