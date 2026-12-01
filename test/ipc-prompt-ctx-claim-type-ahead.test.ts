@@ -79,6 +79,87 @@ it.each(['revoked', 'stale'] as const)('returns a native wake only after the cor
   }
 });
 
+it.each([
+  { turnId: 'om_successor', capability: 'b'.repeat(64), policyCapability: 'session-policy' },
+  { turnId: 'om_old_turn', capability: 'b'.repeat(64), policyCapability: 'session-policy' },
+])('rejects a revoked native wake when another live origin replaces the old one (%s)', async (replacement) => {
+  const worker = new EventEmitter();
+  const ds = {
+    session: { sessionId: 'native-wake-owner-change', status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: { turnId: 'om_old_turn', capability: 'a'.repeat(64), policyCapability: 'session-policy' } as { turnId: string; capability: string; policyCapability: string } | undefined,
+    workerGeneration: 1,
+    worker: Object.assign(worker, { connected: true, killed: false, send(message: { nativeWake: { requestId: string } }) {
+      worker.emit('message', { type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked' });
+      setTimeout(() => { ds.managedTurnOrigin = replacement; }, 20);
+    } }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
+  const prompt = '<task-notification>\n<task-id>fixture-task</task-id>';
+  const res = await claim('native-wake-owner-change', prompt, prompt, ['fixture-task']);
+  expect(res.status).toBe(503);
+  expect(await res.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+});
+
+it('allows a revoked wake after live authority becomes the exact policy-only revocation residue', async () => {
+  const worker = new EventEmitter();
+  const origin = {
+    turnId: 'om_old_turn', capability: 'a'.repeat(64), policyCapability: 'session-policy',
+  };
+  const ds = {
+    session: { sessionId: 'native-wake-policy-residue', status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: origin as typeof origin | { capability: string; policyCapability: string } | undefined,
+    workerGeneration: 1,
+    worker: Object.assign(worker, { connected: true, killed: false, send(message: { nativeWake: { requestId: string } }) {
+      worker.emit('message', { type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked' });
+      setTimeout(() => {
+        ds.managedTurnOrigin = { capability: 'c'.repeat(64), policyCapability: 'session-policy' };
+      }, 20);
+    } }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
+  const prompt = '<task-notification>\n<task-id>fixture-task</task-id>';
+  const res = await claim('native-wake-policy-residue', prompt, prompt, ['fixture-task']);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ ok: true });
+});
+
+it('rejects a native wake when its worker is unavailable', async () => {
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+    session: { sessionId: 'native-wake-no-worker', status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: { turnId: 'om_old_turn', capability: 'a'.repeat(64) },
+    worker: null,
+  } as unknown as import('../src/core/types.js').DaemonSession);
+  const prompt = '<task-notification>\n<task-id>fixture-task</task-id>';
+  const res = await claim('native-wake-no-worker', prompt, prompt, ['fixture-task']);
+  expect(res.status).toBe(503);
+  expect(await res.json()).toMatchObject({ error: 'native_wake_worker_unavailable' });
+});
+
+it('rejects an invalid native task list without consuming the matching IM context', async () => {
+  const worker = new EventEmitter();
+  const send = vi.fn();
+  const ds = {
+    session: { sessionId: 'native-wake-invalid', status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: { turnId: 'om_old_turn', capability: 'a'.repeat(64) },
+    workerGeneration: 1,
+    worker: Object.assign(worker, { connected: true, killed: false, send }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
+  const prompt = `<task-notification>\n${Array.from({ length: 17 }, (_, i) => `<task-id>task-${i}</task-id>`).join('\n')}\n<status>completed</status>`;
+  writePromptContext('native-wake-invalid', 'om_old_turn', prompt, 'IM context');
+  const taskIds = Array.from({ length: 17 }, (_, i) => `task-${i}`);
+
+  const native = await claim('native-wake-invalid', prompt, prompt, taskIds);
+  expect(native.status).toBe(503);
+  expect(await native.json()).toMatchObject({ error: 'native_wake_invalid_request' });
+  expect(send).not.toHaveBeenCalled();
+
+  // The failed native request did not pop the sidecar or emit an ordinary submit.
+  const ordinary = await claim('native-wake-invalid', prompt);
+  expect(ordinary.status).toBe(200);
+  expect(await ordinary.json()).toEqual({ ok: true, envelope: 'IM context' });
+});
+
 describe('prompt-ctx claim for a type-ahead message', () => {
   it('returns the queued turn\'s own envelope while the earlier turn is still running', async () => {
     const ds = {

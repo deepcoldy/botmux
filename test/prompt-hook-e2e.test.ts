@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -122,6 +123,23 @@ async function runUserPromptHook(opts: {
   });
 }
 
+async function withFakeDaemon(status: number, run: (port: number) => Promise<void>): Promise<void> {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: status === 403 ? 'origin_unproven' : 'test_failure' }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await run((server.address() as { port: number }).port);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}
+
 describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bots.json)', () => {
   let rootDir: string;
   let homeDir: string;
@@ -219,6 +237,62 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(JSON.parse(ordinary.stdout).hookSpecificOutput.additionalContext).toBe('IM context');
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.calls[1]?.[0]).toEqual({ type: 'prompt_submitted', fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) });
+  });
+
+  it.each([200, 400, 403, 404, 500, 503])('blocks a recognized native wake after an unconfirmed daemon HTTP %s', async (status) => {
+    const sessionId = `e2e-native-http-${status}`;
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    await withFakeDaemon(status, async ipcPort => {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId, ipcPort, prompt, promptId, nativeWakePromptId: promptId,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('Botmux could not check this background wake');
+    });
+  });
+
+  it('blocks a recognized native wake on a dead IPC port while an ordinary prompt stays fail-open', async () => {
+    const sessionId = 'e2e-native-dead-port';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>failed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1 };
+    const native = await runUserPromptHook({ ...hook, prompt, promptId, nativeWakePromptId: promptId });
+    expect(native.status).toBe(2);
+    expect(native.stderr).toContain('Botmux could not check this background wake');
+
+    const ordinary = await runUserPromptHook({ ...hook, prompt: 'ordinary input' });
+    expect(ordinary.status).toBe(0);
+    expect(ordinary.stdout).toBe('');
+  });
+
+  it('blocks a native wake when the sandbox origin capability remains stale after retries', async () => {
+    const sessionId = 'e2e-native-stale-capability';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const worker = new EventEmitter();
+    const send = vi.fn();
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: 'om_current', capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const relayDir = join(rootDir, 'stale-relay');
+    mkdirSync(relayDir, { recursive: true });
+    writeFileSync(join(relayDir, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
+      sessionId, capability: '0'.repeat(64), turnId: 'om_stale', ipcPort: handle!.port,
+    }), { mode: 0o600 });
+
+    const result = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, relayDir,
+      prompt, promptId, nativeWakePromptId: promptId,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('Botmux could not check this background wake');
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('runs default-on opening + skill rekey + follow-up LinkRef rekey + legacy bots.json compat end-to-end', async () => {

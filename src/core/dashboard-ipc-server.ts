@@ -3624,6 +3624,20 @@ function nativeWakeTaskIds(input: unknown): string[] | undefined {
   return [...new Set<string>(input)];
 }
 
+/** Normal live revocation retains only the session-lifetime policy lookup and
+ * rotates the anonymous live token. That exact callerless residue is not a
+ * successor turn; any additional field fails closed. */
+function isPolicyOnlyRevocationResidue(
+  current: DaemonSession['managedTurnOrigin'],
+  previous: DaemonSession['managedTurnOrigin'],
+): boolean {
+  return !!current && !!previous?.policyCapability
+    && !!current.capability && current.capability !== previous.capability
+    && current.policyCapability === previous.policyCapability
+    && Object.keys(current).every(key => key === 'capability'
+      || key === 'policyCapability' || key === 'originChannelId');
+}
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -3660,8 +3674,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     ? body.prefix.slice(0, 64)
     : undefined;
   const w = ds?.worker;
-  const wakeTasks = prefix?.startsWith('<task-notification>') && ds?.session.cliId === 'claude-code'
-    ? nativeWakeTaskIds(body?.nativeWakeTaskIds) : undefined;
+  // Presence of this field is native intent. Invalid native input must never
+  // fall through to the ordinary claim/pop path and consume an IM envelope.
+  const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
+  const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
+  if (nativeWakeRequested && (!wakeTasks
+    || !prefix?.startsWith('<task-notification>') || ds?.session.cliId !== 'claude-code')) {
+    return jsonRes(res, 503, { ok: false, error: 'native_wake_invalid_request' });
+  }
   if (wakeTasks) {
     if (!w || w.killed || w.connected === false || ds?.session.status !== 'active') {
       return jsonRes(res, 503, { ok: false, error: 'native_wake_worker_unavailable' });
@@ -3697,6 +3717,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       }
       if (!currentWorker() || oldOriginIsLive()) {
         return jsonRes(res, 503, { ok: false, error: 'native_wake_revocation_unconfirmed' });
+      }
+      // A successor (or a rotated turn-bearing capability) is not proof that
+      // the old wake became callerless. Releasing it could run A under B's turn.
+      if (ds.managedTurnOrigin && !isPolicyOnlyRevocationResidue(ds.managedTurnOrigin, owner)) {
+        return jsonRes(res, 503, { ok: false, error: 'native_wake_owner_changed' });
       }
     }
     // The wake cannot claim an IM envelope, even when its text matches a

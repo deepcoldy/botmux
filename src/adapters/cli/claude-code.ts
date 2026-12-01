@@ -1181,7 +1181,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, reattach, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, hideLocalAddresses }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, hideLocalAddresses }) {
       const args: string[] = [];
       if (resume) {
         args.push('--resume', resumeSessionId ?? sessionId);
@@ -1304,7 +1304,10 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
-      if (variant.id === 'claude-code' && !reattach && supportsClaudeNativeWakeMod(cliVersion)) {
+      // A predicted persistent reattach does not consume these args. Keeping the
+      // Mod in them lets Zellij's authoritative reattach→fresh fallback launch
+      // with the same wake protection instead of reusing an unprotected argv.
+      if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
         const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
         if (wakeMod) args.push('--plugin-dir', wakeMod);
       }

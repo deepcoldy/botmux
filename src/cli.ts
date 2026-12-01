@@ -21852,7 +21852,9 @@ async function cmdUserPromptHook(): Promise<void> {
   } catch { /* 非 JSON → no-op */ }
   if (!prompt) process.exit(0);
 
-  let nativeWakeTransportFailed = false;
+  // A recognized native wake is allowed only by a final 200 from the daemon's
+  // native branch. Ordinary prompts never consult this flag and stay fail-open.
+  let nativeWakeConfirmed = false;
 
   // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
@@ -21895,7 +21897,6 @@ async function cmdUserPromptHook(): Promise<void> {
           ? staticIpcPort
           : resolveDaemonIpcPort(claim?.ipcPort ?? discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
         if (!attemptPort) {
-          nativeWakeTransportFailed = !!nativeWakeTaskIds;
           return new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 });
         }
         const init = {
@@ -21906,11 +21907,23 @@ async function cmdUserPromptHook(): Promise<void> {
         const response = await (hostSecret
           ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
           : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
-        if (nativeWakeTaskIds && response.status === 503) nativeWakeTransportFailed = true;
+        // Retryable 403/404 responses do not confirm anything. A later native
+        // 200 replaces an earlier failure; an ordinary envelope is never a
+        // valid native acknowledgement.
+        if (nativeWakeTaskIds) {
+          nativeWakeConfirmed = false;
+          if (response.status === 200) {
+            try {
+              const ack = await response.clone().json() as { ok?: unknown; envelope?: unknown };
+              nativeWakeConfirmed = ack?.ok === true && ack.envelope === undefined;
+            } catch { /* a malformed native acknowledgement is not a success */ }
+          }
+        }
         return response;
       },
     });
-    if (envelope) {
+    if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
+    if (envelope && !nativeWakeTaskIds) {
       const payload = JSON.stringify({
         hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: envelope },
       });
@@ -21922,8 +21935,8 @@ async function cmdUserPromptHook(): Promise<void> {
       if (typeof timer.unref === 'function') timer.unref();
       return;
     }
-  } catch { nativeWakeTransportFailed = !!nativeWakeTaskIds; }
-  if (nativeWakeTransportFailed) {
+  } catch { nativeWakeConfirmed = false; }
+  if (nativeWakeTaskIds && !nativeWakeConfirmed) {
     process.stderr.write('Botmux could not check this background wake with its worker.\n');
     process.exit(2);
   }
