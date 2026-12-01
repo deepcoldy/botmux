@@ -453,26 +453,32 @@ export interface AntigravityTranscriptState {
     stepHints?: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[];
   };
   /** True when the latest substantive record in the current turn was an
-   *  ERROR_MESSAGE or ERROR. Cleared only by a subsequent planner/tool/task
-   *  recovery record with a strictly newer logical `step_index`; preserved
-   *  across no-ops and out-of-order older records so a later explicit
-   *  USER_INPUT does not misclassify an unrecovered error turn as superseded. */
+   *  ERROR_MESSAGE, ERROR, or failed PLANNER_RESPONSE. Cleared only by a
+   *  subsequent planner/tool/task recovery record with a strictly newer
+   *  logical `step_index`; preserved across no-ops and out-of-order older
+   *  records so a later explicit USER_INPUT does not misclassify an
+   *  unrecovered error turn as superseded. */
   endedWithError?: boolean;
-  /** Logical `step_index` of the latched ERROR_MESSAGE/ERROR record when all
-   *  latched errors in the current turn carried numeric steps. */
+  /** Logical `step_index` of the latched error record when all latched errors
+   *  in the current turn carried numeric steps. */
   errorStep?: number;
   /** True when the active error latch merged both step-indexed and unindexed
-   *  ERROR records in the current turn, making recovery order uncomparable
+   *  error records in the current turn, making recovery order uncomparable
    *  and disqualifying the pure-legacy step-less content fallback. */
   errorLatchMixed?: boolean;
 }
+
+/** Terminal error code emitted when a newer explicit `USER_INPUT` arrives
+ *  while an Antigravity turn has pending background work (or an open adopt
+ *  sourceTurnId) and no unrecovered error is latched. */
+export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
 
 /** Real background-task launches emit GENERIC with status RUNNING (and optional
  *  leading `Created At:` metadata before the launch header line). Completed or
  *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
  *  run_command can quote historical transcript/log text containing the same
  *  phrase and must never latch a phantom pending task. Only status-less
- *  legacy records fall back to matching the header line. */
+ *  legacy records fall back to matching the header line. (PR #4063) */
 const BACKGROUND_TASK_HEADER_LINE_RE = /^(?:Created At: [^\r\n]+\r?\n|\r?\n)*([^\r\n]+)/i;
 const BACKGROUND_TASK_PHRASE_RE = /^(?:Tool is |Command )?running as a background task\b/i;
 const BACKGROUND_TASK_ID_RE = /\b(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
@@ -559,7 +565,7 @@ function recordStepIndex(obj: any): number | undefined {
     : undefined;
 }
 
-/** Preserve an active ERROR latch unless a recovery record proves a strictly
+/** Preserve an active error latch unless a recovery record proves a strictly
  *  newer logical `step_index`. Missing, mixed, or non-newer steps stay
  *  conservative so out-of-order older or uncomparable records never mask a
  *  real error. */
@@ -582,6 +588,33 @@ function errorLatchState(
       ? { errorLatchMixed: true }
       : state.errorStep !== undefined
         ? { errorStep: state.errorStep }
+        : {}),
+  };
+}
+
+function latchErrorState(
+  state: AntigravityTranscriptState,
+  step: number | undefined,
+  turn: Pick<AntigravityTranscriptState, 'sourceTurnId'>,
+): AntigravityTranscriptState {
+  const mixed = state.endedWithError === true && (
+    state.errorLatchMixed === true
+    || (state.errorStep === undefined) !== (step === undefined)
+  );
+  const nextErrorStep = mixed
+    ? undefined
+    : state.endedWithError && state.errorStep !== undefined && step !== undefined
+      ? Math.max(state.errorStep, step)
+      : step;
+  return {
+    ...turn,
+    ...subagentState(state.pendingSubagentIds),
+    ...ignoredDaemonTaskState(state),
+    endedWithError: true,
+    ...(mixed
+      ? { errorLatchMixed: true }
+      : nextErrorStep !== undefined
+        ? { errorStep: nextErrorStep }
         : {}),
   };
 }
@@ -1039,19 +1072,19 @@ function foldRecord(
     const pending = hasAntigravityPendingTasks(state);
     if (state.provisionalFinal && !pending) {
       events.push(state.provisionalFinal);
-    } else if (state.sourceTurnId || pending) {
+    } else if (state.sourceTurnId || pending || state.endedWithError) {
       // Managed states have no native id; the queue's current collecting owner
       // receives this abort. Adopt states route by their exact sourceTurnId.
-      // When the prior turn ended on an unrecovered ERROR_MESSAGE/ERROR, keep
-      // the abort untyped (`structured_turn_aborted`) so the real failure still
-      // surfaces; otherwise tag it `antigravity_turn_superseded` so
-      // turn-failure-notice treats newer-input supersession as silent.
+      // When the prior turn ended on an unrecovered error, keep the abort
+      // untyped (`structured_turn_aborted`) so the real failure stays distinct
+      // from a clean folded/superseded follow-up (and is never silently
+      // HOL-dropped even after ERROR cleared command waits).
       events.push({
         uuid: `${uuid}:abort`,
         timestampMs,
         kind: 'turn_aborted',
         text: '',
-        ...(state.endedWithError ? {} : { terminalErrorCode: 'antigravity_turn_superseded' }),
+        ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
         ...turn,
       });
     }
@@ -1072,6 +1105,9 @@ function foldRecord(
   }
 
   if (type === 'PLANNER_RESPONSE') {
+    if (obj.status === 'ERROR' || obj.status === 'FAILED') {
+      return latchErrorState(state, step, turn);
+    }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
@@ -1145,6 +1181,14 @@ function foldRecord(
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
       };
     }
+    if (obj.status !== undefined && obj.status !== 'DONE') {
+      return {
+        ...turn,
+        ...pendingState(state),
+        ...daemonHintState(state),
+        ...errorLatchState(state),
+      };
+    }
     const text = typeof obj.content === 'string' ? obj.content : '';
     if (!text.trim() || (adoptMode && !state.sourceTurnId)) {
       // Empty content-only step: the "model output must contain either output
@@ -1156,8 +1200,13 @@ function foldRecord(
     const legacySteplessContent = !state.errorLatchMixed
       && state.errorStep === undefined
       && step === undefined;
+    // A pure legacy ERROR -> DONE content sequence is the recovery signal that
+    // the live quiet flush already accepts. Clear its latch when this NEW
+    // candidate is created; mixed/indexed errors retain the strict newer-step
+    // requirement, and an error still discards any older candidate outright.
+    const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
     if (nextErrorLatch.endedWithError && !legacySteplessContent) {
-      // An active ERROR latch blocks content-only candidates unless logical
+      // An active error latch blocks content-only candidates unless logical
       // recovery is proven (`step > errorStep`) or both records are pure
       // legacy step-less entries (never mixed with an indexed error). Ignore
       // stale/uncomparable candidates so neither quiet flush nor a later
@@ -1176,7 +1225,7 @@ function foldRecord(
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
-      ...nextErrorLatch,
+      ...acceptedErrorLatch,
     };
   }
 
@@ -1291,12 +1340,13 @@ function foldRecord(
         withCommandResult = replaceCommandState(state, commandState({ ...state, unmatchedDoneSteps }));
       }
     }
+    const isErrorGeneric = obj.status === 'ERROR' || obj.status === 'FAILED';
     return {
       ...turn,
       ...pendingState(withCommandResult),
       ...subagentState([...new Set([...(state.pendingSubagentIds ?? []), ...ids])]),
       ...daemonHintState(state),
-      ...errorLatchState(state, step),
+      ...(isErrorGeneric ? errorLatchState(state) : errorLatchState(state, step)),
     };
   }
 
@@ -1363,30 +1413,21 @@ function foldRecord(
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
-      ...errorLatchState(state, step),
+      // Error-latch recovery across an async task/subagent callback is mode
+      // dependent (merge of PR #4054 and PR #4133):
+      //  - adopt mode observes the user's own CLI; a waking callback carrying a
+      //    strictly newer logical step is forward progress and clears the latch
+      //    so a later explicit follow-up is classified as a clean supersession
+      //    (PR #4054, antigravity-subagent-adopt latch test);
+      //  - managed botmux sessions own the Lark delivery path; async callbacks
+      //    are not model recovery from a fatal ERROR, so the latch stays until
+      //    the planner itself resumes at a strictly newer step (PR #4133's
+      //    post-fold ERROR + late callback fail-closed regression).
+      ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
     };
   }
   if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
-    const mixed = state.endedWithError === true && (
-      state.errorLatchMixed === true
-      || (state.errorStep === undefined) !== (step === undefined)
-    );
-    const nextErrorStep = mixed
-      ? undefined
-      : state.endedWithError && state.errorStep !== undefined && step !== undefined
-        ? Math.max(state.errorStep, step)
-        : step;
-    return {
-      ...turn,
-      ...subagentState(state.pendingSubagentIds),
-      ...ignoredDaemonTaskState(state),
-      endedWithError: true,
-      ...(mixed
-        ? { errorLatchMixed: true }
-        : nextErrorStep !== undefined
-          ? { errorStep: nextErrorStep }
-          : {}),
-    };
+    return latchErrorState(state, step, turn);
   }
 
   // CHECKPOINT / TASK_NOTIFICATION / unknown types neither confirm nor cancel;
@@ -1470,6 +1511,208 @@ export function drainAntigravityTranscript(
     state = ignoredDaemonTaskState(state);
   }
   return { events, newOffset, pendingTail, state };
+}
+
+export interface AntigravityRestartScanResult {
+  events: CodexBridgeEvent[];
+  /** True when the bounded pre-restart tail holds pending background work,
+   *  an unrecovered error, a torn trailing record, or unclosed non-final
+   *  activity (used when `fromOffset > 0` truncated the opening `USER_INPUT`). */
+  hasUnclosedTailActivity: boolean;
+  /** The exact pre-restart candidate this scan actually flushed, plus the
+   *  complete-line offset at which it was verified. A cold-recovery ingest may
+   *  flush only this identity; a post-restart candidate must await its own
+   *  viewport-confirmed quiet tick. */
+  flushedTrailingFinal?: { uuid: string; offset: number };
+  state: AntigravityTranscriptState;
+}
+
+/**
+ * Read-only restart-interruption scan for an Antigravity transcript tail.
+ *
+ * Unlike live incremental draining (which holds a trailing content-only
+ * `PLANNER_RESPONSE` in `state.provisionalFinal` until a quiet viewport tick),
+ * cold-resume scanning runs after the previous CLI process has already exited
+ * (e.g. after a clean `manual_suspend`). Folding only records strictly before
+ * `beforeMs` and flushing a clean trailing `provisionalFinal` (no pending
+ * background tasks/subagents, no unrecovered error, no torn trailing record)
+ * lets `antigravityRestartTurnOpen` see the real completion boundary without
+ * masking genuine mid-turn crashes, pending waits, or errors.
+ */
+const RESTART_CROSS_TURN_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function drainAntigravityTranscriptForRestartScan(
+  path: string,
+  fromOffset: number,
+  beforeMs: number,
+): AntigravityRestartScanResult {
+  const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
+  if (step.kind !== 'read') {
+    return { events: [], hasUnclosedTailActivity: false, state: {} };
+  }
+
+  const { size, completeText } = step.window;
+  let pendingTail = step.window.pendingTail;
+  let newOffset = step.window.newOffset;
+
+  const events: CodexBridgeEvent[] = [];
+  let state: AntigravityTranscriptState = {};
+  let sawPostRestartRecord = false;
+  let sawUnclosedActivitySinceLastClose = false;
+  // Concrete non-daemon background tasks and subagents launched before a folded
+  // USER_INPUT still belong to the live CLI process until they complete, are
+  // explicitly killed, or are cancelled. Track them across folded turns so a
+  // crash/suspend right after a folded follow-up reply does not hide an open
+  // background task launched by the host turn.
+  const openCrossTurnTasks = new Map<string, number>();
+  const openCrossTurnSubagents = new Map<string, number>();
+
+  const consumeRecord = (lineStart: number, obj: any): void => {
+    const explicitTs = typeof obj?.created_at === 'string' ? Date.parse(obj.created_at) : Number.NaN;
+    const hasExplicitTs = Number.isFinite(explicitTs);
+    if (hasExplicitTs && !(explicitTs < beforeMs)) {
+      sawPostRestartRecord = true;
+      return;
+    }
+    if (!hasExplicitTs && sawPostRestartRecord) {
+      return;
+    }
+    const foldTs = hasExplicitTs ? explicitTs : Math.min(beforeMs - 1, Date.now());
+    const prevState = state;
+    const prevEventsLen = events.length;
+    const type = obj?.type;
+
+    if (isBackgroundTaskRunningRecord(obj) && !isDaemonBackgroundRecord(obj, prevState.pendingDaemonHints)) {
+      const tid = backgroundTaskId(obj);
+      if (tid) openCrossTurnTasks.set(tid, foldTs);
+    } else if (type === 'GENERIC' && obj.status === 'DONE') {
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      for (const sid of createdSubagentIds(content)) openCrossTurnSubagents.set(sid, foldTs);
+    } else if (type === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls)) {
+      for (const call of obj.tool_calls) {
+        const name = call?.name ?? call?.function?.name;
+        const args = toolCallArguments(call);
+        const action = decodeArgumentValue(args?.Action);
+        if (name === 'manage_task' && action === 'kill') {
+          const tid = decodeArgumentValue(args?.TaskId);
+          if (typeof tid === 'string' && tid.trim()) openCrossTurnTasks.delete(tid.trim());
+        } else if (name === 'manage_subagents') {
+          if (action === 'kill_all') {
+            openCrossTurnSubagents.clear();
+          } else if (action === 'kill') {
+            const cids = decodeArgumentValue(args?.ConversationIds);
+            if (Array.isArray(cids)) {
+              for (const cid of cids) {
+                if (typeof cid === 'string') openCrossTurnSubagents.delete(cid);
+              }
+            }
+          }
+        }
+      }
+    } else if (type === 'SYSTEM_MESSAGE') {
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      const header = systemMessageHeader(content);
+      const sender = header.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
+      const payload = header
+        ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
+        : systemMessagePayload(content);
+      const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
+      const terminalTaskId = taskSender ? sender : legacyMatch?.[1];
+      if (!header && !legacyMatch) {
+        const trimmedPayload = payload.trim();
+        if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+          openCrossTurnTasks.clear();
+          openCrossTurnSubagents.clear();
+        } else if (!/^Reminder:/i.test(trimmedPayload)
+          && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)
+          && openCrossTurnTasks.size === 1
+          && openCrossTurnSubagents.size === 0
+          && !hasAntigravityPendingTasks(state)) {
+          // A sender-less single-task notice is attributable only when the map
+          // contains the sole outstanding task and the current folded turn has
+          // no anonymous/named work or subagent that the notice could mean.
+          openCrossTurnTasks.clear();
+        }
+      } else {
+        if (sender) openCrossTurnSubagents.delete(sender);
+        if (terminalTaskId) openCrossTurnTasks.delete(terminalTaskId);
+      }
+    }
+
+    state = foldRecord(path, lineStart, obj, foldTs, events, state, false);
+
+    // If a non-USER_INPUT step legitimately settled a legacy command task via
+    // foreground recovery (not merely reset by a folded USER_INPUT), retire its
+    // cross-turn entry as well.
+    if (type !== 'USER_INPUT' && prevState.pendingTaskIds?.length) {
+      for (const tid of prevState.pendingTaskIds) {
+        if (!state.pendingTaskIds?.includes(tid) && !hasUnresolvedRecoveredTask(state)) {
+          openCrossTurnTasks.delete(tid);
+        }
+      }
+    }
+
+    if (events.slice(prevEventsLen).some(ev => ev.kind === 'assistant_final' || ev.kind === 'turn_aborted')) {
+      sawUnclosedActivitySinceLastClose = false;
+    }
+    if (
+      type === 'PLANNER_RESPONSE'
+      || type === 'GENERIC'
+      || type === 'ERROR_MESSAGE'
+      || type === 'ERROR'
+      || (type === 'SYSTEM_MESSAGE' && state !== prevState)
+    ) {
+      sawUnclosedActivitySinceLastClose = true;
+    }
+  };
+
+  for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
+    let obj: any;
+    try { obj = JSON.parse(line); } catch { continue; }
+    consumeRecord(lineStart, obj);
+  }
+
+  if (pendingTail.length > 0) {
+    try {
+      const obj = JSON.parse(pendingTail);
+      consumeRecord(newOffset, obj);
+      newOffset = size;
+      pendingTail = '';
+    } catch {
+      // Torn trailing record.
+    }
+  }
+
+  const hasOpenCrossTurnWork = [...openCrossTurnTasks.values(), ...openCrossTurnSubagents.values()]
+    .some(atMs => beforeMs - atMs <= RESTART_CROSS_TURN_TASK_MAX_AGE_MS);
+  const hasOldProcessPendingTail = pendingTail.length > 0 && !sawPostRestartRecord;
+  let flushedTrailingFinal: { uuid: string; offset: number } | undefined;
+  if (
+    state.provisionalFinal
+    && !hasOldProcessPendingTail
+    && !hasAntigravityPendingTasks(state)
+    && !hasOpenCrossTurnWork
+    && !state.endedWithError
+  ) {
+    flushedTrailingFinal = { uuid: state.provisionalFinal.uuid, offset: newOffset };
+    events.push(state.provisionalFinal);
+    state = ignoredDaemonTaskState(state);
+    sawUnclosedActivitySinceLastClose = false;
+  }
+
+  const hasUnclosedTailActivity = hasAntigravityPendingTasks(state)
+    || hasOpenCrossTurnWork
+    || state.endedWithError === true
+    || hasOldProcessPendingTail
+    || sawUnclosedActivitySinceLastClose;
+
+  return {
+    events,
+    hasUnclosedTailActivity,
+    ...(flushedTrailingFinal ? { flushedTrailingFinal } : {}),
+    state,
+  };
 }
 
 /** Read a completed native side turn by its receipt's conversation ID. Refuse

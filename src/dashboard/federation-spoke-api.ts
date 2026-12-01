@@ -21,8 +21,11 @@ import { formatUrlHost } from '../core/dashboard-url.js';
 import { jsonRes } from './http.js';
 import { buildTeamRoster, type LiveBot } from '../services/team-roster.js';
 import { buildFederatedRoster } from '../services/federation-roster.js';
+import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from '../services/federated-bot-admins.js';
 import { getDeploymentIdentity, setDeploymentName } from '../services/deployment-identity.js';
 import { addMembership, listMemberships, removeMembership } from '../services/federation-membership-store.js';
+import { refreshFederationHubRosters } from '../services/federation-hub-roster.js';
+import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import type { FederatedBot } from '../services/federation-store.js';
 import { ensureDefaultTeam, DEFAULT_TEAM_ID, listTeams, createTeam, deleteTeam, getTeam, setTeamFeedbackPolicy } from '../services/team-store.js';
 import { listTeamGroups, recordTeamGroup } from '../services/team-groups-store.js';
@@ -194,7 +197,9 @@ function localBots(dataDir: string, live?: LiveBot[]): FederatedBot[] {
     // owner (union_id+name) federated so the hub can pull owners into 拉群
     ownerUnionId: b.owner?.unionId,
     ownerName: b.owner?.name,
-    // botUnionId: not needed — 拉群 adds bots by app_id (larkAppId), see docs
+    botUnionId: getBotUnionId(dataDir, b.larkAppId),
+    adminUnionIds: advertisedBotAdminUnions(dataDir, b.larkAppId),
+    dispatchAdminUnionIds: advertisedDispatchAdminUnions(dataDir, b.larkAppId),
   }));
 }
 
@@ -342,7 +347,7 @@ export async function handleFederationSpokeApi(
 ): Promise<boolean> {
   const path = url.pathname;
   const LOCAL = new Set(['/api/team/local', '/api/team/local-invite', '/api/team/rename-deployment', '/api/team/federated-group',
-    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind',
+    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind', '/api/team/federation-status',
     '/api/team/hosted']);
   const REMOTE = new Set(['/api/team/join-remote', '/api/team/remote-roster', '/api/team/sync-remote', '/api/team/leave-remote', '/api/team/remote-group',
     '/api/team/remote-board', '/api/team/remote-board-move']);
@@ -355,6 +360,14 @@ export async function handleFederationSpokeApi(
   const fetcher = deps.fetcher ?? fetch;
   const method = req.method ?? 'GET';
   const live = deps.liveBots?.(); // live registry bots (authoritative over bots-info.json)
+
+  if (path === '/api/team/federation-status' && method === 'GET') {
+    jsonRes(res, 200, { ok: true, memberships: listMemberships(dataDir).map(member => ({
+      teamId: member.teamId, teamName: member.teamName, hubDeploymentId: member.hubDeploymentId,
+      hubIdentityConflict: member.hubIdentityConflict === true,
+    })) });
+    return true;
+  }
 
   // Edit a LOCAL bot's capability label / team role (federated bots are read-only
   // — they're owned by another deployment and synced over). Local bots only.
@@ -661,6 +674,7 @@ export async function handleFederationSpokeApi(
       return true;
     }
     addMembership(dataDir, { hubUrl, teamId: j.teamId, teamName: j.teamName, syncToken: j.syncToken, deploymentId: me.deploymentId, delegationToken });
+    await refreshFederationHubRosters(dataDir, fetcher as typeof fetch);
     jsonRes(res, 200, { ok: true, hubUrl, teamId: j.teamId, teamName: j.teamName });
     return true;
   }
