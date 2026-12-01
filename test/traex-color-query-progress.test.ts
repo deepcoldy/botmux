@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { isTerminalColorQueryOnly } from '../src/core/terminal-color-query.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
-import { StuckDetector } from '../src/utils/stuck-detector.js';
+import { classifyStuckPage, StuckDetector } from '../src/utils/stuck-detector.js';
 import { createUsageLimitTracker } from '../src/utils/usage-limit-tracker.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -27,6 +27,10 @@ it.each([
     renderer: null, refreshHookReviewInputHold: noop, isTmuxMode: true, isPipeMode: false,
     handleVisibleStartupInteraction: () => true,
     config: { stuckDetector: { enabled: true, timeoutMs: 16_000 } }, stopStuckDetector: noop, stuckDetector: null as StuckDetector | null,
+    // Merged master (#4059) makes startStuckDetector pass a matchSnapshot
+    // closure that calls the imported classifyStuckPage; the worker-function
+    // harness resolves free identifiers from this scope, so inject the real one.
+    classifyStuckPage,
     StuckDetector, adapterRendersCodexFamilyStuckPages: () => true, backendScreenEvidenceIsAuthoritativeForMutation: () => true,
     isPromptReady: false, tuiPromptBlocking: false, USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS: 15_000,
     lastAnalyzerSnapshot: readFileSync('test/fixtures/stuck-pages/traex-0.213.1-hooks-startup-menu.txt', 'utf8'),
