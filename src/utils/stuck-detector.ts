@@ -137,9 +137,9 @@ export type HookReviewPageType = 'hook review startup' | 'hook review level 1' |
  *  different row, so that page offers no key at all. */
 export type KimiCacheExpiryPageType = 'kimi cache expiry' | 'kimi cache expiry moved';
 export type StuckPageType = HookReviewPageType | 'cli migration menu' | 'session lock' | KimiCacheExpiryPageType
-  | AntigravityBlockingPageType;
+  | AntigravityBlockingPageType | 'claude auto mode billing';
 /** CliAdapter.stuckPageFamily: which CLI's blocking pages a screen is read as. */
-export type StuckPageFamily = 'codex-family' | 'kimi' | 'antigravity';
+export type StuckPageFamily = 'codex-family' | 'kimi' | 'antigravity' | 'claude';
 
 export function isKimiCacheExpiryPage(pageType: string | undefined): pageType is KimiCacheExpiryPageType {
   return pageType === 'kimi cache expiry' || pageType === 'kimi cache expiry moved';
@@ -237,6 +237,17 @@ function isSessionLockScreen(snapshot: string): boolean {
  *  key. */
 export function classifyStuckPage(snapshot: string, family: StuckPageFamily = 'codex-family'): StuckPageType | undefined {
   if (!snapshot) return undefined;
+  if (family === 'claude') {
+    const rows = activeViewport(snapshot);
+    if (!/^Enter to continue · Esc to cancel$/.test(rows.at(-1)?.trim() ?? '')) return undefined;
+    const region = rows.join('\n').replace(/\s+/g, ' ');
+    return region.includes("We're changing auto mode to no longer charge for classifier requests in Claude Code.")
+      && region.includes("this session isn't eligible because your requests go through")
+      && region.includes("which isn't compatible with this update.")
+      && region.includes('its classifier requests are billed as before.')
+      && region.includes('https://code.claude.com/docs/en/auto-mode-classifier-billing')
+      ? 'claude auto mode billing' : undefined;
+  }
   if (family === 'kimi') {
     const menu = matchKimiCacheExpiryMenu(snapshot);
     if (!menu) return undefined;
@@ -278,6 +289,8 @@ export interface StuckDetectorCallbacks {
   onStuck: (elapsedMs: number, matchedLabel?: string) => void;
   /** Optional: return the current terminal snapshot for pattern matching. */
   getSnapshot?: () => string;
+  /** Adapter-family classifier; legacy callers retain Codex-family matching. */
+  matchSnapshot?: (snapshot: string) => string | undefined;
 }
 
 export class StuckDetector {
@@ -341,6 +354,6 @@ export class StuckDetector {
 
   private matchSnapshot(): string | undefined {
     const snap = this.callbacks.getSnapshot?.();
-    return snap ? classifyStuckPage(snap) : undefined;
+    return snap ? (this.callbacks.matchSnapshot ?? classifyStuckPage)(snap) : undefined;
   }
 }

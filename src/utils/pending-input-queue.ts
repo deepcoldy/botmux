@@ -18,6 +18,10 @@ export interface PendingCliInput {
    *  `content` if the item is written through a plain-text transport instead. */
   traexSkillCatalog?: string;
   traexSkillCatalogDigest?: string;
+  /** Fingerprint of the plugin Skill catalog embedded inside this opening
+   *  prompt; promoted to deliveredPluginSkillCatalogFingerprint only after
+   *  this item crosses the CLI submission boundary without failing. */
+  skillCatalogFingerprint?: string;
   /** The real user turn represented by `content` when delivery uses a short
    * adapter command. Transcript bridges fingerprint this value, while the PTY
    * receives `content`. */
@@ -315,23 +319,25 @@ export function shouldDeferInitialPromptForArgLimit(opts: {
 }
 
 /** Resolve the physical first-prompt transport after worker defer policy is
- * known. A transformed argv prompt can provide a short deferred command while
- * retaining the original text for bridge attribution. Other adapters keep the
- * legacy behavior: argv when not deferred, original text in the queue when
- * deferred. */
+ * known. Non-argv adapters always deliver through the post-start queue rather
+ * than argv. A transformed argv prompt can provide a short deferred command
+ * while retaining the original text for bridge attribution. Legacy callers
+ * that omit `passesInitialPromptViaArgs` keep the historical argv-unless-defer
+ * behavior. */
 export function resolveInitialPromptDelivery(opts: {
   originalPrompt?: string;
   preparedArg?: string;
   preparedDeferredContent?: string;
   defer: boolean;
   willReattachPersistent?: boolean;
+  passesInitialPromptViaArgs?: boolean;
 }): {
   argvPrompt?: string;
   queuedContent?: string;
   logicalContent?: string;
 } {
   if (!opts.originalPrompt) return {};
-  if (!opts.defer) {
+  if (!opts.defer && opts.passesInitialPromptViaArgs !== false) {
     return { argvPrompt: opts.preparedArg ?? opts.originalPrompt };
   }
   const queuedContent = opts.willReattachPersistent
@@ -342,6 +348,43 @@ export function resolveInitialPromptDelivery(opts: {
     ...(queuedContent !== opts.originalPrompt
       ? { logicalContent: opts.originalPrompt }
       : {}),
+  };
+}
+
+/** Explicit opening-prompt outcome exported by spawnCli so the init handler
+ * never relies on implicit in-place mutation of the original `msg` object. */
+export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
+  effectiveInitialPrompt: string;
+  effectivePromptCodexAppInput?: TCodexAppInput;
+  effectiveInitialSkillCatalogFingerprint?: string;
+}
+
+/** Resolve the authoritative opening-turn prompt, structured input, and
+ * embedded skill-catalog fingerprint consumed by the worker `init` handler
+ * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
+ * then the module-level last-spawn state, falling back to the incoming `init`
+ * payload only when neither was produced (e.g. legacy test stubs). */
+export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
+  spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
+  lastSpawnEffectiveInitialPrompt?: string;
+  lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
+  lastSpawnInitialSkillCatalogFingerprint?: string;
+  fallbackPrompt: string;
+  fallbackPromptCodexAppInput?: TCodexAppInput;
+  fallbackPendingSkillCatalogFingerprint?: string;
+}): SpawnEffectiveInitialPrompt<TCodexAppInput> {
+  if (opts.spawnResult) {
+    return {
+      effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
+      effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
+      effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+    };
+  }
+  return {
+    effectiveInitialPrompt: opts.lastSpawnEffectiveInitialPrompt ?? opts.fallbackPrompt,
+    effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
+    effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
+      ?? opts.fallbackPendingSkillCatalogFingerprint,
   };
 }
 
