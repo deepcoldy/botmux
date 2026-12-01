@@ -338,24 +338,47 @@ function SkillRowView(props: {
 function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
   const [json, setJson] = useState('');
   const [preview, setPreview] = useState<any>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<'preview' | 'apply' | null>(null);
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current += 1; }, []);
+  const edit = (value: string) => {
+    revision.current += 1;
+    setJson(value);
+    setPreview(null);
+    setPending(null);
+  };
 
   const doPreview = async (apply: boolean) => {
-    setBusy(true);
+    if (pending || (apply && !preview)) return;
+    const version = revision.current;
+    setPending(apply ? 'apply' : 'preview');
     try {
       const res = await requestJson(czPath('/api/customization/import', props.scope), {
         method: 'POST', headers: czJsonHeaders(props.scope),
         body: JSON.stringify({ json, apply }),
       });
-      if (apply && res.applied) { props.onApplied(res.snapshot); props.onClose(); return; }
-      setPreview(res.preview);
-    } catch (e: any) { props.onError(e?.message ?? '导入失败'); }
-    finally { setBusy(false); }
+      if (apply) {
+        if (res?.applied !== true) throw new Error('服务端未确认导入，请核对当前配置');
+        props.onApplied(res.snapshot);
+        if (version === revision.current) props.onClose();
+      } else if (version === revision.current) {
+        setPreview(res.preview);
+      }
+    } catch (e: any) {
+      if (version === revision.current) props.onError(e?.message ?? '导入失败');
+    } finally {
+      if (version === revision.current) setPending(null);
+    }
   };
 
   const onFile = (f: File) => {
+    if (pending === 'apply') return;
+    edit('');
+    const version = revision.current;
     const reader = new FileReader();
-    reader.onload = () => { setJson(String(reader.result ?? '')); setPreview(null); };
+    reader.onload = () => {
+      if (revision.current === version) edit(String(reader.result ?? ''));
+    };
     reader.readAsText(f);
   };
 
@@ -370,9 +393,9 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
             onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) onFile(f); }}
           >
             拖入 .json 文件，或点此选择
-            <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
+            <input type="file" disabled={pending === 'apply'} accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
           </label>
-          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} onChange={e => { setJson(e.target.value); setPreview(null); }} />
+          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
               <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 无变化 {preview.summary.unchanged}</div>
@@ -389,8 +412,8 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
         <footer>
           <button className="cz-btn cz-btn-ghost" onClick={props.onClose}>取消</button>
           {preview
-            ? <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
-            : <button className="cz-btn cz-btn-primary" disabled={busy || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
+            ? <button className="cz-btn cz-btn-primary" disabled={!!pending} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
+            : <button className="cz-btn cz-btn-primary" disabled={!!pending || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
         </footer>
       </div>
     </div>
