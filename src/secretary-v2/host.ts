@@ -9,8 +9,9 @@
 
 import { containsTraeLoginSecret } from '../services/trae-login-message.js';
 import { randomUUID } from 'node:crypto';
-import { disableBinding, enableBinding, getBinding } from './bindings.js';
-import { nodeIdFor } from './fs-atomic.js';
+import { boardDirFor, disableBinding, enableBinding, getBinding } from './bindings.js';
+import { desiredGroupTitleLabel, groupTitleEnabledFromEnv, loadGroupTitles, saveGroupTitles, withStatusPrefix } from './group-title.js';
+import { formatBeijingIso, nodeIdFor } from './fs-atomic.js';
 import {
   authorizeOperation,
   canViewNode,
@@ -110,6 +111,11 @@ export interface SecretaryV2HostDeps {
   canOperate(openId: string, unionId: string | undefined): boolean;
   messageText(message: any): string;
   now?(): Date;
+  /**
+   * 群名状态前缀用：只在群名仍是 `expectedOldName` 时改成 `newName`（比较并交换，不覆盖成员刚改的名）。
+   * 未提供时不改群名。
+   */
+  renameChat?(chatId: string, newName: string, expectedOldName: string): Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 /** daemon 从当前会话读出的、宿主实证的本回合事实。 */
@@ -440,6 +446,57 @@ export function escalationMessageText(intent: EscalationIntent, ownerOpenId: str
   if (intent.reason) lines.push(`最近进展：${safe(intent.reason, 240)}`);
   lines.push(intent.level === 'dm' ? '直接在这里回复我就行。' : '在这里或回到话题里回复都可以。');
   return lines.join('\n');
+}
+
+/**
+ * 把各任务群的整体状态写进群名前缀（【进行中 n/m】/【等你决定】/【待验收】/【已完成】）。
+ * 宿主在改总账后和定时扫描时调用；只在状态变化时改名，失败不影响记账。
+ */
+export async function syncSecretaryGroupTitles(
+  deps: SecretaryV2HostDeps,
+  opts: { chatIds?: string[]; enabled?: boolean } = {},
+): Promise<{ renamed: string[]; skipped: string[] }> {
+  const renamed: string[] = [];
+  const skipped: string[] = [];
+  if (!(opts.enabled ?? groupTitleEnabledFromEnv()) || !deps.renameChat) return { renamed, skipped };
+  const binding = liveBinding(deps);
+  if (!binding) return { renamed, skipped };
+  const state = loadStateIfAny(deps, binding);
+  if (!state) return { renamed, skipped };
+  const boardDir = boardDirFor(deps.dataDir, binding.secretaryAppId, binding.ownerUnionId);
+  const titles = loadGroupTitles(boardDir);
+  const only = opts.chatIds ? new Set(opts.chatIds) : null;
+  const now = formatBeijingIso(deps.now?.() ?? new Date());
+  let dirty = false;
+  for (const node of Object.values(state.nodes)) {
+    if (node.kind !== 'group' || node.archived) continue;
+    if (only && !only.has(node.chatId)) continue;
+    const record = titles.groups[node.chatId];
+    const label = desiredGroupTitleLabel(state, node.chatId, record);
+    if (!label) continue;
+    try {
+      const current = await deps.chatName(node.chatId);
+      if (current === null) { skipped.push(node.chatId); continue; }
+      const next = withStatusPrefix(current, label);
+      const result = next === current ? { ok: true as const } : await deps.renameChat(node.chatId, next, current);
+      if (result.ok) {
+        titles.groups[node.chatId] = { title: next, label, updatedAt: now };
+        renamed.push(node.chatId);
+        dirty = true;
+      } else if (result.error === 'permission_denied' || result.error === 'bot_not_in_chat') {
+        // 没权限：同一状态不再反复尝试，状态变了再试。
+        titles.groups[node.chatId] = { title: record?.title ?? current, label, updatedAt: now, blocked: true };
+        skipped.push(node.chatId);
+        dirty = true;
+      } else {
+        skipped.push(node.chatId); // name_changed / 限流 / 网络：下轮再试
+      }
+    } catch {
+      skipped.push(node.chatId);
+    }
+  }
+  if (dirty) saveGroupTitles(boardDir, titles);
+  return { renamed, skipped };
 }
 
 /**

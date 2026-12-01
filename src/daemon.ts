@@ -82,7 +82,7 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readPeerCrossRef } from './services/peer-cross-ref-store.js';
 import { botsInfoObjectEntries, isBotsInfoNameEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { readBotsInfoJson } from './services/bots-info-cache.js';
-import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn } from './secretary-v2/host.js';
+import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn, syncSecretaryGroupTitles } from './secretary-v2/host.js';
 import { createSecretaryV2Deps, secretaryFactsForInbound, secretaryFactsForLiveTurn } from './secretary-v2/daemon-wiring.js';
 import { getBinding as getSecretaryV2Binding } from './secretary-v2/bindings.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
@@ -10544,6 +10544,11 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
       deps: createSecretaryV2Deps(ds.larkAppId, config.session.dataDir),
       liveFacts,
     }, action);
+    if (action.action === 'task.new' || action.action === 'task.update' || action.action === 'task.reopen' || action.action === 'node.attach') {
+      // 总账变了：顺手把群名状态前缀同步一下（失败不影响本次命令的结果）。
+      void syncSecretaryGroupTitles(createSecretaryV2Deps(ds.larkAppId, config.session.dataDir))
+        .catch(error => logger.warn(`[secretary-v2] group title sync failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (error) {
     const code = error instanceof SecretaryV2Error ? error.code : 'secretary_action_failed';
@@ -39512,6 +39517,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }
       })
       .catch(error => logger.warn(`[secretary-v2] escalation failed: ${error instanceof Error ? error.message : String(error)}`))
+      // 定时兜底：自动完成、升级等不经命令的状态变化也同步到群名前缀。
+      .then(() => syncSecretaryGroupTitles(createSecretaryV2Deps(cfg.larkAppId, config.session.dataDir)))
+      .then(r => { if (r?.renamed.length) logger.info(`[secretary-v2] group title: ${r.renamed.join(',')}`); })
+      .catch(error => logger.warn(`[secretary-v2] group title sync failed: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => { escalatingSecretaryV2 = false; });
   };
   const secretaryV2EscalationTimer = setInterval(escalateSecretaryV2, 2 * 60_000);

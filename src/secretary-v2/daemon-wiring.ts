@@ -4,6 +4,7 @@
  * 只读宿主状态，不改 botmux 原有链路的任何行为。
  */
 
+import { renameChat } from '../services/groups-store.js';
 import {
   findCurrentChatUserMembers,
   getChatName,
@@ -90,6 +91,10 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
     },
     sessionGroupOrigin: chatId => getSessionGroup(chatId)?.originChatId,
     chatName: chatId => getChatName(larkAppId, chatId),
+    renameChat: async (chatId, newName, expectedOldName) => {
+      const result = await renameChat(larkAppId, chatId, newName, { expectedOldName });
+      return result.ok ? { ok: true as const } : { ok: false as const, error: result.error };
+    },
     canOperate: (openId, unionId) => canOperate(larkAppId, undefined, openId, unionId),
     messageText: message => {
       try { return parseApiMessage(message).content.trim(); } catch { return ''; }
