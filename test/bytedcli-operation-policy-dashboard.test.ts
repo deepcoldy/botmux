@@ -51,6 +51,16 @@ async function panel(initial:any, status:any, presets:any={presets:[],issues:[]}
   const control=(action:string)=>renderer.root.findByProps({'data-action':action});
   return {requests,reads,renderer,control,close:async()=>{await act(async()=>renderer.unmount());}};
 }
+it('keeps host Git pushes personal while allowing an explicit administrator denial',async()=>{
+ const p=await panel(full,summary());try{
+  const push=p.control('bytedcli-policy-git.push');
+  expect(push.findAllByType('option').map(o=>o.props.value)).toEqual(['','actor','deny']);
+  expect(p.control('bytedcli-effective-git.push').props['data-identity']).toBe('actor');
+  await act(async()=>push.props.onChange({currentTarget:{value:'deny'}}));
+  expect(p.requests.at(-1).bytedcliOperationPolicy.rules['git.push']).toBe('deny');
+  expect(p.control('bytedcli-effective-git.push').props['data-enabled']).toBe(false);
+ }finally{await p.close();}
+});
 it('command controls expose true effect and the global floor; writes expose explicit machine exceptions',async()=>{
  const p=await panel(full,summary());try{
   const read=p.control('bytedcli-policy-codebase.mr.list');expect(read.props.value).toBe('machine');

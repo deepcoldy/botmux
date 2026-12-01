@@ -22,6 +22,8 @@ export const LARK_CODE_USER_SCOPE_MISSING = 99991679;
 export const LARK_CODE_FREQUENCY_LIMITED = 99991400;
 /** open_id 属于另一个飞书应用（app-scoped），换用同一应用重试永远修不好。 */
 export const LARK_CODE_CROSS_APP_OPEN_ID = 99992361;
+/** OpenAPI 请求字段格式校验失败（例如非法的 user_id / open_id 参数）。 */
+export const LARK_CODE_FIELD_VALIDATION_FAILED = 99992402;
 /** Contact API：参数非法 / 无此用户（确定性失败）。 */
 export const LARK_CODE_CONTACT_INVALID_PARAM = 40001;
 export const LARK_CODE_CONTACT_NO_SUCH_USER = 41012;
@@ -30,8 +32,18 @@ export const LARK_CODE_CONTACT_NOT_VISIBLE = 41050;
 
 /** 消息 API 内部错误；合并转发请求 user_card_content 时可触发。 */
 export const LARK_CODE_MESSAGE_INTERNAL_ERROR = 2200;
+/** Message send/reply request has an invalid parameter. */
+export const LARK_CODE_MESSAGE_INVALID_PARAM = 230001;
+/** 机器人不在这个群里（被移出，或从没进过）。 */
+export const LARK_CODE_BOT_NOT_IN_CHAT = 230002;
 /** 目标消息已撤回。 */
 export const LARK_CODE_MESSAGE_WITHDRAWN = 230011;
+/** 目标用户不在机器人可用范围内，或已离职/被停用（单聊确定性拒收）。 */
+export const LARK_CODE_USER_OUT_OF_AVAILABILITY = 230013;
+/** 当前群配置不允许发言（全员禁言 / 仅群主或指定成员可发言）。 */
+export const LARK_CODE_CHAT_SEND_RESTRICTED = 230018;
+/** 目标话题 / 线程不存在。 */
+export const LARK_CODE_TOPIC_NOT_FOUND = 230019;
 /** 目标消息已删除。 */
 export const LARK_CODE_MESSAGE_DELETED = 230110;
 /** 超出租户设置的消息撤回时限。 */
@@ -49,6 +61,10 @@ export const LARK_CODE_CARD_CONTENT_REJECTED = 230099;
 /** 消息内容超出长度上限（"The length of the message content reaches its limit."），
  *  同一份内容重试永远发不出去。 */
 export const LARK_CODE_MESSAGE_CONTENT_TOO_LONG = 230025;
+/** Alias for {@link LARK_CODE_MESSAGE_CONTENT_TOO_LONG}. */
+export const LARK_CODE_MESSAGE_CONTENT_TOO_LARGE = LARK_CODE_MESSAGE_CONTENT_TOO_LONG;
+/** 群已解散。 */
+export const LARK_CODE_CHAT_DISBANDED = 232009;
 /** ephemeral/v1/send 的目标是话题群 / thread 会话（临时卡片只支持普通 group）。 */
 export const LARK_CODE_EPHEMERAL_NOT_GROUP = 18053;
 /** ephemeral/v1/delete 的目标临时卡片已删除。 */
@@ -150,4 +166,38 @@ export function extractLarkBusinessCode(err: unknown): number | undefined {
   const structured = structuredLarkCode(err);
   if (structured !== undefined && Number.isFinite(structured)) return structured;
   return larkCodeFromMessage((err as ErrorLike)?.message);
+}
+
+const CHAT_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
+  LARK_CODE_BOT_NOT_IN_CHAT,
+  LARK_CODE_CHAT_DISBANDED,
+]);
+
+/**
+ * 机器人已不在群里、或群已解散：对这个群的发送、回复、读历史重试也不会变，
+ * 且飞书未创建任何消息。返回命中的业务码，否则 undefined。
+ */
+export function larkChatUnavailableCode(err: unknown): number | undefined {
+  const code = extractLarkBusinessCode(err);
+  return code !== undefined && CHAT_UNAVAILABLE_CODES.has(code) ? code : undefined;
+}
+
+/** Whether a Feishu send/reply/patch error specifically reports an invalid user
+ *  mention resource (`230099` + `ErrCode: 100290` / `invalid user resource`, or
+ *  `99992361` cross-app `open_id`). */
+export function isInvalidUserResourceLarkError(err: unknown): boolean {
+  const code = extractLarkBusinessCode(err);
+  if (code === LARK_CODE_CROSS_APP_OPEN_ID) return true;
+  if (code !== LARK_CODE_CARD_CONTENT_REJECTED) return false;
+  const record = err && typeof err === 'object' ? err as Record<string, unknown> : undefined;
+  const response = record?.response && typeof record.response === 'object'
+    ? record.response as Record<string, unknown>
+    : undefined;
+  const data = response?.data && typeof response.data === 'object'
+    ? response.data as Record<string, unknown>
+    : undefined;
+  const detail = [data?.msg, record?.larkMsg, record?.message]
+    .filter((item): item is string => typeof item === 'string')
+    .join('\n');
+  return /\bErrCode:\s*100290\b/i.test(detail) || /\binvalid user resource\b/i.test(detail);
 }

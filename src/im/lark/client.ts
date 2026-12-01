@@ -2,7 +2,7 @@ import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendEr
 import { closeSync, constants as fsConstants, openSync, readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, renameSync, unlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join, sep } from 'node:path';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { Client } from '@larksuiteoapi/node-sdk';
@@ -47,8 +47,19 @@ import {
   type DefinitiveContactErrorCode,
 } from './lark-errors.js';
 import type { ChatContext } from '../../types.js';
-import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, type ResourceStream } from './resource-range-download.js';
+import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, ResourceTooLargeError, type ResourceStream } from './resource-range-download.js';
 import { fdWriteAll } from './async-fd.js';
+import {
+  bindCardKitSnapshotId,
+  deleteCardSnapshot,
+  deleteCardSnapshotElement,
+  insertCardSnapshotElements,
+  patchCardSnapshotElement,
+  recordCardSnapshot,
+  replaceCardSnapshotElement,
+  updateCardSnapshotByCardId,
+  updateCardSnapshotElementContent,
+} from '../../dashboard/session-history-card-cache.js';
 
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
@@ -424,6 +435,7 @@ export async function sendMessage(
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
+    if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -497,6 +509,12 @@ export async function replyMessage(
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    if (msgType === 'interactive') {
+      recordCardSnapshot(replyId, body, {
+        larkAppId,
+        ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
+      });
+    }
     logger.info(`Replied ${replyId} to message ${messageId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: messageId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -652,6 +670,63 @@ export async function removeReaction(larkAppId: string, messageId: string, react
     }
     logger.info(`Removed reaction ${reactionId} from message ${messageId}`);
   });
+}
+
+export interface LarkMessageReactionItem {
+  reactionId?: string;
+  emojiType: string;
+  operatorId?: string;
+  operatorType?: string;
+  actionTime?: string;
+}
+
+/**
+ * List emoji reactions on a message via `im.v1.messageReaction.list` (routed
+ * through `larkGet` to avoid empty-GET-body 411s). Caps at 2 pages (100 items)
+ * so high-traffic reactions never stall history rendering.
+ */
+export async function listMessageReactions(
+  larkAppId: string,
+  messageId: string,
+  options?: LarkRequestOptions,
+): Promise<LarkMessageReactionItem[]> {
+  assertLarkTransport(larkAppId, 'listMessageReactions');
+  const c = getBotClient(larkAppId);
+  const items: LarkMessageReactionItem[] = [];
+  let pageToken: string | undefined;
+  const MAX_PAGES = 2;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    options?.signal?.throwIfAborted();
+    const res = await larkGet(
+      c,
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      {
+        page_size: 50,
+        user_id_type: 'open_id',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      },
+      options,
+    );
+    if (res?.code !== 0) {
+      throw larkApiError('list message reactions', res);
+    }
+    for (const raw of res.data?.items ?? []) {
+      const emojiType = typeof raw?.reaction_type?.emoji_type === 'string'
+        ? raw.reaction_type.emoji_type.trim()
+        : '';
+      if (!emojiType) continue;
+      items.push({
+        ...(typeof raw?.reaction_id === 'string' ? { reactionId: raw.reaction_id } : {}),
+        emojiType,
+        ...(typeof raw?.operator?.operator_id === 'string' ? { operatorId: raw.operator.operator_id } : {}),
+        ...(typeof raw?.operator?.operator_type === 'string' ? { operatorType: raw.operator.operator_type } : {}),
+        ...(typeof raw?.action_time === 'string' ? { actionTime: raw.action_time } : {}),
+      });
+    }
+    if (!res.data?.has_more || !res.data?.page_token) break;
+    pageToken = res.data.page_token;
+  }
+  return items;
 }
 
 /**
@@ -1082,10 +1157,14 @@ export async function scanChatMemberPages(
  * UI degrades gracefully rather than rendering "undefined". For p2p chats the
  * returned name may be an empty string; treat that as "no display name" and
  * also fall back. */
-export async function getChatName(larkAppId: string, chatId: string): Promise<string | null> {
+export async function getChatName(
+  larkAppId: string,
+  chatId: string,
+  options?: LarkRequestOptions,
+): Promise<string | null> {
   try {
     const c = getBotClient(larkAppId);
-    const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {}, options);
     if (res.code !== 0) return null;
     const name = String(res.data?.name ?? '').trim();
     return name.length > 0 ? name : null;
@@ -1282,6 +1361,16 @@ export function getCachedChatMode(larkAppId: string, chatId: string): ChatMode |
   return undefined;
 }
 
+/** The last topology this process learned for a chat, however old, and whether it is still within the TTL. */
+export function getLastKnownChatMode(
+  larkAppId: string,
+  chatId: string,
+): { mode: ChatMode; fresh: boolean } | undefined {
+  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
+  if (!cached) return undefined;
+  return { mode: cached.mode, fresh: Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS };
+}
+
 /** Like {@link getCachedChatMode}, but only returns modes proven by a successful
  *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
  *  the chat is flat, so feature gates that must fail closed use this. */
@@ -1338,6 +1427,7 @@ export async function deleteMessage(
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return outcomeFor(res.code);
       }
+      deleteCardSnapshot(messageId);
       return true;
     } catch (err) {
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
@@ -1555,11 +1645,12 @@ export async function updateMessage(
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     if (beforeWrite) await beforeWrite(topicLookup.lookup);
     const c = getBotClient(larkAppId);
+    const stampedContent = stampBotmuxCallbackMarkers(cardJson);
     let res: any;
     try {
       res = await c.im.v1.message.patch({
         path: { message_id: messageId },
-        data: { content: stampBotmuxCallbackMarkers(cardJson) },
+        data: { content: stampedContent },
       });
     } catch (err: any) {
       const code = getLarkErrorCode(err);
@@ -1576,6 +1667,7 @@ export async function updateMessage(
       if (res.code === LARK_CODE_MESSAGE_UPDATE_EXPIRED) throw new MessageUpdateExpiredError(messageId);
       throw larkApiError('update message', res);
     }
+    recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
   });
 }
@@ -1638,6 +1730,7 @@ export async function resolveCardKitId(larkAppId: string, messageId: string): Pr
     }
     const cardId = res.data?.card_id;
     if (!cardId) throw new Error('CardKit id conversion returned no card_id');
+    bindCardKitSnapshotId(cardId, messageId);
     return cardId;
   });
 }
@@ -1664,6 +1757,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
       if (response.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
       throw larkApiError('update CardKit card', response);
     }
+    updateCardSnapshotByCardId(cardId, content, messageId);
   });
 }
 
@@ -1724,6 +1818,7 @@ export async function updateCardStreamElementContent(
     if (res.code !== 0) {
       throw larkApiError('stream CardKit element content', res);
     }
+    updateCardSnapshotElementContent(cardId, elementId, content, messageId);
   });
 }
 
@@ -1749,6 +1844,7 @@ export async function patchCardStreamElement(
     if (res.code !== 0) {
       throw larkApiError('patch CardKit element', res);
     }
+    patchCardSnapshotElement(cardId, elementId, partialElement, messageId);
   });
 }
 
@@ -1785,6 +1881,7 @@ export async function insertCardElements(
       },
     });
     if (res.code !== 0) throw larkApiError('insert CardKit elements', res);
+    insertCardSnapshotElements(cardId, placement, elements, messageId);
   });
 }
 
@@ -1807,6 +1904,7 @@ export async function replaceCardElement(
       data: { element: JSON.stringify(element), sequence, uuid },
     });
     if (res.code !== 0) throw larkApiError('replace CardKit element', res);
+    replaceCardSnapshotElement(cardId, elementId, element, messageId);
   });
 }
 
@@ -1827,6 +1925,7 @@ export async function deleteCardElement(
       data: { sequence, uuid },
     });
     if (res.code !== 0) throw larkApiError('delete CardKit element', res);
+    deleteCardSnapshotElement(cardId, elementId, messageId);
   });
 }
 
@@ -1987,7 +2086,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -2031,10 +2130,13 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   for (const [index, candidateId] of messageIds.entries()) {
     resourceMessageId = candidateId;
     try {
-      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard);
+      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes);
       logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
       return;
     } catch (appErr: any) {
+      // A caller-imposed local limit is not a provider permission failure. Never
+      // retry it with another message id or borrow a historical user's token.
+      if (appErr instanceof ResourceTooLargeError) throw appErr;
       // SDK errors can contain a one-shot JSON stream. Decode it once for both
       // ownership and size classification.
       const errorCode = await getResourceErrorCode(appErr);
@@ -2055,7 +2157,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
           headers: { Range: `bytes=${start}-${end}` },
           responseType: 'stream',
           timeout: 30_000,
-        }), savePath, guard);
+        }), savePath, guard, { maxBytes: options?.maxBytes });
         logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
@@ -2098,7 +2200,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   const { accessToken: userToken, scopes: granted } = resolved;
 
   try {
-    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard);
+    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes);
   } catch (err) {
     // 只认飞书明确返回的「用户身份缺 scope」（99991679）：HTTP 400/403 还可能是资源
     // 撤回、跨租户或 file-not-in-msg，不能因为 token 没记 im:resource 就推人去授权。
@@ -2153,7 +2255,7 @@ export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard 
   if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
 }
 
-async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard): Promise<void> {
+async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
@@ -2165,7 +2267,7 @@ async function downloadWithAppToken(larkAppId: string, messageId: string, fileKe
     params: { type },
     responseType: 'stream',
   });
-  await writeResourceToDisk(res, savePath, guard);
+  await writeResourceToDisk(res, savePath, guard, maxBytes);
 }
 
 function resourceDownloadHttpError(message: string, status: number, body: string): Error {
@@ -2183,7 +2285,7 @@ function resourceDownloadHttpError(message: string, status: number, body: string
   return Object.assign(new Error(message), { status, code, missingScopes });
 }
 
-async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard): Promise<void> {
+async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   const url = `${larkHosts(brand).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${userToken}` },
@@ -2208,7 +2310,7 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
         stream.statusCode = partial.status;
         stream.headers = { 'content-range': partial.headers.get('content-range') ?? undefined };
         return stream;
-      }, savePath, guard);
+      }, savePath, guard, { maxBytes });
       return;
     }
     // 401 = token 本身失效。其它响应先保留原始资源错误；只有结构化 99991679
@@ -2218,7 +2320,19 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
     }
     throw resourceDownloadHttpError(`Resource download failed: HTTP ${res.status} ${body}`, res.status, body);
   }
+  const announcedBytes = Number(res.headers?.get?.('content-length'));
+  if (maxBytes !== undefined && Number.isSafeInteger(announcedBytes) && announcedBytes > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new ResourceTooLargeError(maxBytes, announcedBytes);
+  }
   const buf = Buffer.from(await res.arrayBuffer());
+  // The history proxy disables user-token fallback, but keep the generic byte
+  // limit correct for other callers too. Content-Length prechecks avoid the
+  // large allocation when the server declares it; this check handles omissions
+  // and lies before any bytes are published to disk.
+  if (maxBytes !== undefined && buf.length > maxBytes) {
+    throw new ResourceTooLargeError(maxBytes, buf.length);
+  }
   await writeViaRename(savePath, async (fd) => { await fdWriteAll(fd, buf); }, guard);
 }
 
@@ -2262,9 +2376,12 @@ async function writeViaRename(savePath: string, write: (fd: number) => Promise<v
   }
 }
 
-async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard): Promise<void> {
+async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
   await writeViaRename(savePath, async (fd) => {
     if (res instanceof Buffer) {
+      if (maxBytes !== undefined && res.length > maxBytes) {
+        throw new ResourceTooLargeError(maxBytes, res.length);
+      }
       await fdWriteAll(fd, res);
       return;
     }
@@ -2292,6 +2409,9 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     try {
       for await (const chunk of iterable) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+        if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+          throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+        }
         await fdWriteAll(fd, buffer, position);
         position += buffer.length;
       }
@@ -3002,6 +3122,11 @@ interface MessagePageScan {
   /** Cancellation signal: forwarded to every page request and checked before the
    *  next page is fetched, so an aborted scan stops paging immediately. */
   signal?: AbortSignal;
+  /** Chat containers only: Lark `start_time` / `end_time` (seconds) bounds. */
+  startTimeMs?: number;
+  endTimeMs?: number;
+  /** Awaited before every page request (e.g. a caller-side request pacer). */
+  beforePage?: () => Promise<void>;
 }
 
 /**
@@ -3020,9 +3145,20 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
   let pageToken: string | undefined;
   do {
     scan.signal?.throwIfAborted();
+    if (scan.beforePage) {
+      await scan.beforePage();
+      scan.signal?.throwIfAborted();
+    }
+    const timeBounds = scan.containerType === 'chat' ? {
+      ...(Number.isFinite(scan.startTimeMs)
+        ? { start_time: String(Math.floor((scan.startTimeMs as number) / 1000)) } : {}),
+      ...(Number.isFinite(scan.endTimeMs)
+        ? { end_time: String(Math.ceil((scan.endTimeMs as number) / 1000)) } : {}),
+    } : {};
     const res = await larkGet(c, '/open-apis/im/v1/messages', {
       container_id_type: scan.containerType,
       container_id: scan.containerId,
+      ...timeBounds,
       page_size: scan.pageSize,
       sort_type: 'ByCreateTimeDesc',
       with_sender_name: 'true',
@@ -3094,6 +3230,230 @@ export async function listChatMessages(
   );
 }
 
+export interface SessionHistoryPageOptions {
+  scope: 'chat' | 'thread';
+  chatId: string;
+  rootMessageId?: string;
+  limit?: number;
+  pageToken?: string;
+}
+
+export interface SessionHistoryPageResult {
+  messages: any[];
+  hasMore: boolean;
+  pageToken?: string;
+  threadId?: string;
+}
+
+export class InvalidSessionHistoryCursorError extends Error {
+  constructor() {
+    super('Invalid or expired session history page token');
+    this.name = 'InvalidSessionHistoryCursorError';
+  }
+}
+
+// Cursors are process-bound so a daemon restart safely invalidates an open
+// modal instead of accepting a client-supplied container id. HMAC authentication
+// is essential: base64 alone would let a caller substitute another thread id and
+// turn history pagination into a cross-topic read primitive.
+const SESSION_HISTORY_CURSOR_HMAC_KEY = randomBytes(32);
+const SESSION_HISTORY_CURSOR_PREFIX = 'shc1.';
+const SESSION_HISTORY_CURSOR_MAX_CHARS = 8192;
+
+interface SessionHistoryCursorPayload {
+  v: 1;
+  appId: string;
+  scope: 'chat' | 'thread';
+  chatId: string;
+  rootMessageId: string;
+  containerType: 'chat' | 'thread';
+  containerId: string;
+  filterRootId: string;
+  pageToken: string;
+}
+
+function sessionHistoryCursorSignature(encoded: string): string {
+  return createHmac('sha256', SESSION_HISTORY_CURSOR_HMAC_KEY).update(encoded).digest('base64url');
+}
+
+function encodeSessionHistoryCursor(
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+  binding: { containerType: 'chat' | 'thread'; containerId: string; filterRootId?: string },
+  pageToken: string,
+): string {
+  const payload: SessionHistoryCursorPayload = {
+    v: 1,
+    appId: larkAppId,
+    scope: options.scope,
+    chatId: options.chatId,
+    rootMessageId: options.scope === 'chat' ? '' : (options.rootMessageId ?? ''),
+    containerType: binding.containerType,
+    containerId: binding.containerId,
+    filterRootId: binding.filterRootId ?? '',
+    pageToken,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${SESSION_HISTORY_CURSOR_PREFIX}${encoded}.${sessionHistoryCursorSignature(encoded)}`;
+}
+
+function decodeSessionHistoryCursor(
+  rawToken: string,
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+): { binding: { containerType: 'chat' | 'thread'; containerId: string; filterRootId?: string }; pageToken: string } {
+  const invalid = (): never => { throw new InvalidSessionHistoryCursorError(); };
+  if (!rawToken || rawToken.length > SESSION_HISTORY_CURSOR_MAX_CHARS || !rawToken.startsWith(SESSION_HISTORY_CURSOR_PREFIX)) invalid();
+  const parts = rawToken.slice(SESSION_HISTORY_CURSOR_PREFIX.length).split('.');
+  if (parts.length !== 2) invalid();
+  const [encoded, signature] = parts;
+  if (!encoded || !signature || !/^[A-Za-z0-9_-]+$/.test(encoded) || !/^[A-Za-z0-9_-]+$/.test(signature)) invalid();
+  const expectedSignature = sessionHistoryCursorSignature(encoded);
+  const actualBytes = Buffer.from(signature, 'utf8');
+  const expectedBytes = Buffer.from(expectedSignature, 'utf8');
+  if (actualBytes.length !== expectedBytes.length || !timingSafeEqual(actualBytes, expectedBytes)) invalid();
+
+  let payload: SessionHistoryCursorPayload;
+  try {
+    payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionHistoryCursorPayload;
+  } catch { return invalid(); }
+  const expectedRoot = options.scope === 'chat' ? '' : (options.rootMessageId ?? '');
+  if (!payload || payload.v !== 1
+    || payload.appId !== larkAppId || payload.scope !== options.scope
+    || payload.chatId !== options.chatId || payload.rootMessageId !== expectedRoot
+    || typeof payload.containerId !== 'string' || !payload.containerId
+    || typeof payload.pageToken !== 'string' || !payload.pageToken
+    || typeof payload.filterRootId !== 'string') invalid();
+
+  if (options.scope === 'chat') {
+    if (payload.containerType !== 'chat' || payload.containerId !== options.chatId
+      || payload.filterRootId !== '' || expectedRoot !== '') invalid();
+  } else if (payload.containerType === 'chat') {
+    if (payload.containerId !== options.chatId || payload.filterRootId !== expectedRoot || !expectedRoot) invalid();
+  } else if (payload.containerType === 'thread') {
+    if (!/^omt_[A-Za-z0-9_-]+$/.test(payload.containerId) || payload.filterRootId !== '' || !expectedRoot) invalid();
+  } else invalid();
+
+  return {
+    binding: {
+      containerType: payload.containerType,
+      containerId: payload.containerId,
+      ...(payload.filterRootId ? { filterRootId: payload.filterRootId } : {}),
+    },
+    pageToken: payload.pageToken,
+  };
+}
+
+/**
+ * Fetch one cursor-paginated window of messages for a session (newest -> oldest
+ * on the wire, returned chronologically oldest -> newest).
+ *
+ * Unlike `listContainerTail`, this never slices mid-page so the returned
+ * `pageToken` lines up with the exact oldest returned message (zero gaps or
+ * duplicates when loading earlier pages).
+ */
+export async function listSessionMessagesPage(
+  larkAppId: string,
+  options: SessionHistoryPageOptions,
+): Promise<SessionHistoryPageResult> {
+  const c = getBotClient(larkAppId);
+  const targetLimit = Math.min(Math.max(Math.floor(options.limit ?? 50), 1), 200);
+  const protection = new ProtectedResultStore(config.session.dataDir);
+
+  let containerType: 'chat' | 'thread' = 'chat';
+  let containerId = options.chatId;
+  let filterByRootId: string | undefined;
+  const rawPageToken = options.pageToken?.trim() || undefined;
+  let cursor: string | undefined;
+
+  if (rawPageToken) {
+    // Reuse the exact query selected by the first page. Re-resolving the root
+    // here could turn a transient thread lookup failure into a chat/thread
+    // container switch while retaining an upstream cursor for the old query.
+    const decoded = decodeSessionHistoryCursor(rawPageToken, larkAppId, options);
+    containerType = decoded.binding.containerType;
+    containerId = decoded.binding.containerId;
+    filterByRootId = decoded.binding.filterRootId;
+    cursor = decoded.pageToken;
+  } else if (options.scope !== 'chat') {
+    if (!options.rootMessageId) {
+      // Fail closed: never widen a thread-scoped session missing rootMessageId to the full chat.
+      return { messages: [], hasMore: false };
+    }
+    const resolvedThreadId = await resolveThreadId(c, options.rootMessageId);
+    if (resolvedThreadId) {
+      containerType = 'thread';
+      containerId = resolvedThreadId;
+    } else {
+      filterByRootId = options.rootMessageId;
+    }
+  }
+  const threadId = containerType === 'thread' ? containerId : undefined;
+
+  const collected: any[] = [];
+  let hasMore = false;
+  const maxRequests = filterByRootId ? 12 : Math.ceil(targetLimit / LARK_MESSAGE_LIST_MAX_PAGE);
+
+  for (let reqIdx = 0; reqIdx < maxRequests; reqIdx++) {
+    const remaining = targetLimit - collected.length;
+    if (remaining <= 0) break;
+    // Once we have found topic matches in chat-filter fallback mode, stop scanning
+    // after 6 pages so we stay responsive while preserving cursor pagination.
+    if (filterByRootId && reqIdx >= 6 && collected.length > 0) break;
+    const requestSize = filterByRootId
+      ? LARK_MESSAGE_LIST_MAX_PAGE
+      : Math.min(remaining, LARK_MESSAGE_LIST_MAX_PAGE);
+    const res = await larkGet(c, '/open-apis/im/v1/messages', {
+      container_id_type: containerType,
+      container_id: containerId,
+      page_size: requestSize,
+      sort_type: 'ByCreateTimeDesc',
+      with_sender_name: 'true',
+      ...(cursor ? { page_token: cursor } : {}),
+    });
+    if (res.code !== 0) {
+      throw larkApiError(containerType === 'thread' ? 'list thread messages' : 'list chat messages', res);
+    }
+    const pageItems = (res.data?.items ?? []).map((item: unknown) =>
+      protection.redactMessage(item, containerType === 'chat' ? containerId : undefined),
+    );
+    if (filterByRootId) {
+      for (const item of pageItems) {
+        if (item.message_id === filterByRootId || item.root_id === filterByRootId) {
+          collected.push(item);
+        }
+      }
+    } else {
+      collected.push(...pageItems);
+    }
+    const nextToken = typeof res.data?.page_token === 'string' && res.data.page_token.trim()
+      ? res.data.page_token.trim()
+      : undefined;
+    hasMore = Boolean(res.data?.has_more && nextToken);
+    cursor = hasMore ? nextToken : undefined;
+    if (!hasMore) break;
+    if (collected.length >= targetLimit) break;
+  }
+
+  collected.reverse();
+  if (filterByRootId) {
+    collected.sort((a, b) => (a.create_time ?? '').localeCompare(b.create_time ?? ''));
+  }
+
+  return {
+    messages: collected,
+    hasMore,
+    ...(hasMore && cursor ? {
+      pageToken: encodeSessionHistoryCursor(larkAppId, options, {
+        containerType,
+        containerId,
+        filterRootId: filterByRootId,
+      }, cursor),
+    } : {}),
+    ...(threadId ? { threadId } : {}),
+  };
+}
+
 export interface ChatMessageScanOptions {
   /** Lark page size per request. Clamped to the API max of 50. */
   pageSize?: number;
@@ -3106,6 +3466,13 @@ export interface ChatMessageScanOptions {
    * current message has been included in the returned chronological list.
    */
   stopAfter?: (message: any, seenCount: number) => boolean;
+  /** Only messages created at/after this time (Lark `start_time`, second precision:
+   *  floored, so callers still filter the exact millisecond bound themselves). */
+  startTimeMs?: number;
+  /** Only messages created at/before this time (Lark `end_time`, ceiled to seconds). */
+  endTimeMs?: number;
+  /** Awaited before every page request; lets a caller pace a large scan. */
+  beforePage?: () => Promise<void>;
 }
 
 /** Scan chat-container messages newest -> oldest until the caller's stop
@@ -3124,6 +3491,9 @@ export async function listChatMessagesUntil(
     containerType: 'chat', containerId: chatId, pageSize, errorAction: 'list chat messages',
     timeoutMs: options.timeoutMs,
     signal: options.signal,
+    startTimeMs: options.startTimeMs,
+    endTimeMs: options.endTimeMs,
+    beforePage: options.beforePage,
   })) {
     for (const item of items) {
       allMessages.push(item);

@@ -56,12 +56,12 @@ function isHistoryAppIndexEntry(entry: BotsInfoObjectEntry): entry is HistoryApp
  * directly when present; otherwise use the chat-member projection, then enrich
  * it with bots-info avatar metadata.
  */
-export function enrichHistorySenders(
-  messages: HistoryMessage[],
+export function enrichHistorySenders<T extends HistoryMessage>(
+  messages: T[],
   humans: ReadonlyMap<string, HistoryHumanProfile | null>,
   botMembers: readonly HistoryBotMember[],
   botInfos: unknown,
-): Array<HistoryMessage & { senderName?: string; senderAvatar?: string; senderBotAppId?: string }> {
+): Array<T & { senderName?: string; senderAvatar?: string; senderBotAppId?: string }> {
   const objectRows = botsInfoObjectEntries(botInfos);
   const normalizeHistoryInfo = (info: BotsInfoObjectEntry): HistoryBotInfo => ({
     ...(typeof info.larkAppId === 'string' && info.larkAppId.trim()

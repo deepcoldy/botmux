@@ -373,4 +373,54 @@ describe('atomcode-runner', () => {
     expect(cotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
     expect(cotEntries.some(e => e.kind === 'thinking' && e.text === '未到边界的尾部思考')).toBe(false);
   });
+
+  it('emits runtime and reasoning_observed markers after thread and follows live config_option_update changes', async () => {
+    const r = startRunner(['--model', 'codingplan/glm-5', '--effort', 'high']);
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    r.send('runtime-update', 'turn-runtime', 1);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-runtime'));
+
+    const all = markers(r.h.stdout);
+    const threadIdx = all.findIndex(m => m.kind === 'thread');
+    const firstRuntimeIdx = all.findIndex(m => m.kind === 'runtime');
+    const firstEffortIdx = all.findIndex(m => m.kind === 'reasoning_observed');
+    expect(threadIdx).toBeGreaterThanOrEqual(0);
+    expect(firstRuntimeIdx).toBeGreaterThan(threadIdx);
+    expect(firstEffortIdx).toBeGreaterThan(threadIdx);
+
+    expect(all.filter(m => m.kind === 'runtime').map(m => m.payload)).toEqual([
+      { threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'high' },
+      { threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'max' },
+      { threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5' },
+    ]);
+    expect(all.filter(m => m.kind === 'reasoning_observed').map(m => m.payload)).toEqual([
+      { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
+      { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'max' },
+      { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: null },
+    ]);
+  });
+
+  it('replays the settled runtime snapshot on the next warm turn for a replacement worker reattaching to the surviving runner', async () => {
+    // Default fixture scenario: plain prompts emit no config_option_update and
+    // the runner keeps the ACP connection warm (default idle timeout). Under a
+    // persistent backend a replacement worker can attach to this same runner;
+    // the runner-side change dedupe would stay silent on turn 2 without the
+    // warm-turn replay, leaving the new worker's cleared daemon card empty.
+    const r = startRunner(['--model', 'codingplan/glm-5', '--effort', 'high']);
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    r.send('replay-turn-one', 'turn-replay-1', 1);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-replay-1'));
+
+    r.send('replay-turn-two', 'turn-replay-2', 2);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-replay-2'));
+
+    const snapshot = { threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'high' };
+    expect(markers(r.h.stdout).filter(m => m.kind === 'runtime').map(m => m.payload)).toEqual([snapshot, snapshot]);
+    expect(markers(r.h.stdout).filter(m => m.kind === 'reasoning_observed').map(m => m.payload)).toEqual([
+      { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
+      { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
+    ]);
+  });
 });

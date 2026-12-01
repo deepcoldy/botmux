@@ -4,13 +4,15 @@ import { randomUUID } from 'node:crypto';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   decodeBytedcliBase64, parseBytedcliExecRequest, parseBytedcliExecResponse,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, isBytedcliWriteLike } from '../core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
   readonly sessionId:string;readonly port:number;readonly requestId?:string;readonly argv:readonly string[];
   readonly stdout:(buffer:Buffer)=>void;readonly stderr:(buffer:Buffer)=>void;
   readonly stdin?:NodeJS.ReadableStream;readonly signal?:AbortSignal;readonly timeoutMs?:number;
+  /** Already-snapshotted bytes from the Git client; still parsed by the wire schema. */
+  readonly inputs?: BytedcliExecInputs;
 }
 function snapshotFile(path:string,limit:number):Buffer{
   const fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
@@ -80,7 +82,7 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
   const timer=setTimeout(abort,Math.min(180_000,options.timeoutMs??180_000));
   try{
     if(!Number.isSafeInteger(options.port)||options.port<1||options.port>65535)throw new Error('invalid_request');
-    const snapshot=await snapshotInputs(options.argv,options.stdin,controller.signal);
+    const snapshot=options.inputs ? { argv: options.argv, inputs: options.inputs } : await snapshotInputs(options.argv,options.stdin,controller.signal);
     const operation=parseBytedcliOperation(snapshot.argv,snapshot.inputs);effect=operation.effect;
     const request=parseBytedcliExecRequest({schema:BYTEDCLI_EXEC_SCHEMA,sessionId:options.sessionId,requestId,argv:snapshot.argv,...(snapshot.inputs?{inputs:snapshot.inputs}:{})});
     const body=JSON.stringify(request);if(Buffer.byteLength(body)>BYTEDCLI_EXEC_LIMITS.httpBodyBytes)throw new Error('input_limit');
@@ -91,13 +93,18 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
     const verified = response.commandDeclarations ? parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations) : operation;
     if(verified.id !== operation.id || response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
+    if (operation.execution === 'host-git' && response.outcome !== 'rejected' && response.effectiveIdentity.kind !== 'actor') throw new Error('response_unverified');
     options.stdout(decodeBytedcliBase64(response.stdoutBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     if(response.errorCode)options.stderr(Buffer.from(`bytedcli: ${response.errorCode} (requestId=${requestId})\n`));
-    return response.exitCode;
-  }catch{
+    return operation.execution==='host-git' && response.outcome==='write_outcome_unknown'?75:response.exitCode;
+  }catch(error){
     const unknown=submitted&&isBytedcliWriteLike(effect);
-    options.stderr(Buffer.from(`bytedcli: ${unknown?'write_outcome_unknown':'broker_request_failed'} (requestId=${requestId})\n`));
+    // A local grammar refusal never reached the host. Do not diagnose it as
+    // a broken broker, or echo arbitrary exception text (which may be private).
+    const code = !submitted && error instanceof BytedcliOperationPolicyError
+      ? error.code : unknown ? 'write_outcome_unknown' : 'broker_request_failed';
+    options.stderr(Buffer.from(`bytedcli: ${code} (requestId=${requestId})\n`));
     return unknown?75:77;
   }finally{clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
 }
@@ -110,6 +117,14 @@ export async function runBytedcliExecEntry(args:readonly string[],env:NodeJS.Pro
     if(args[index]==='--'){index++;break;}
     if(args[index]==='--session-id'){sessionId=args[++index]??'';continue;}
     if(args[index]==='--ipc-port'){port=Number(args[++index]);continue;}
+    if(args[index]==='--git-push'){
+      const realGit=args[++index]??'';
+      let gitHost:string|undefined;
+      if(args[index+1]==='--git-host'){index++;gitHost=args[++index];}
+      if(args[++index]!=='--')return 77;
+      const {runGitPushClient}=await import('./git-push.js');
+      return runGitPushClient({sessionId,port,realGit,gitHost,argv:args.slice(index+1),stdout:b=>process.stdout.write(b),stderr:b=>process.stderr.write(b)});
+    }
     break;
   }
   return runBytedcliExecClient({sessionId,port,argv:args.slice(index),stdout:b=>process.stdout.write(b),stderr:b=>process.stderr.write(b)});

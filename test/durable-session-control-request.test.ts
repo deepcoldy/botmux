@@ -79,7 +79,7 @@ describe('trusted-host durable Session control request', () => {
       expect(event).toMatchObject({
         eventId: 'trusted-host.session-control:cli_test:session-1:7:close',
         lane: 'session-control',
-        partitionKey: 'lark-session-control:cli_test:session-1',
+        partitionKey: 'lark-session-control:cli_test:interactive:session-1',
         payload: {
           type: 'botmux.session.control',
           source: 'trusted-host',
@@ -137,8 +137,9 @@ describe('trusted-host durable Session control request', () => {
   it('finds a canonical Session by id when the replica has no local routing row', async () => {
     const closed = record('closed', 9);
     const listSessions = vi.fn(async () => ({ records: [closed] }));
+    const readSession = vi.fn(async () => closed);
     const store = {
-      readSession: vi.fn(),
+      readSession,
       listSessions,
       enqueueInbox: vi.fn(),
     } as unknown as DurableCoordinationStore;
@@ -151,7 +152,58 @@ describe('trusted-host durable Session control request', () => {
         action: 'close',
       },
     })).resolves.toEqual({ ok: true, outcome: 'closed', alreadyClosed: true });
-    expect(listSessions).toHaveBeenCalledWith({ limit: 256 });
-    expect(store.readSession).not.toHaveBeenCalled();
+    expect(listSessions).toHaveBeenCalledWith({
+      limit: 256,
+      larkAppId: 'cli_test',
+      sessionId: 'session-1',
+      omitHistory: true,
+    });
+    expect(readSession).toHaveBeenCalledWith('om_root::cli_test');
+  });
+
+  it('returns closing instead of timeout when a close control is queued past the wait window, while resume still times out', async () => {
+    let clock = 100;
+    const store = {
+      readSession: vi.fn(async () => record('active', 5)),
+      enqueueInbox: vi.fn(async () => ({ kind: 'inserted' as const })),
+    } as unknown as DurableCoordinationStore;
+
+    await expect(requestDurableSessionControl({
+      store,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'close',
+      },
+      timeoutMs: 100,
+      pollIntervalMs: 50,
+      now: () => clock,
+      wait: async ms => { clock += ms; },
+    })).resolves.toEqual({
+      ok: true,
+      outcome: 'closing',
+      pending: true,
+      operationId: 'trusted-host.session-control:cli_test:session-1:5:close',
+    });
+
+    clock = 100;
+    const closedStore = {
+      readSession: vi.fn(async () => record('closed', 5)),
+      enqueueInbox: vi.fn(async () => ({ kind: 'inserted' as const })),
+    } as unknown as DurableCoordinationStore;
+    await expect(requestDurableSessionControl({
+      store: closedStore,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: 'om_root::cli_test',
+        sessionId: 'session-1',
+        action: 'resume',
+      },
+      timeoutMs: 100,
+      pollIntervalMs: 50,
+      now: () => clock,
+      wait: async ms => { clock += ms; },
+    })).resolves.toEqual({ ok: false, error: 'durable_control_timeout' });
   });
 });

@@ -192,6 +192,9 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
     'sandboxNetwork',
     'sandboxNetworkPolicy',
     'sandboxWithholdBotSecret',
+    'scratchStorage',
+    'scratchTmpfsSizeMb',
+    'scratchDenyPaths',
     'workingDir',
   ]);
   const snapshots = new Map<string, BotSnapshot>();
@@ -252,10 +255,43 @@ export function parseFrozenBotSnapshots(raw: unknown, dag?: V3Dag): Map<string, 
         throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].modelBackendVariant is not supported for ${obj.cliId}`);
       }
     }
-    for (const field of ['sandbox', 'sandboxNetwork'] as const) {
-      if (obj[field] !== undefined && typeof obj[field] !== 'boolean') {
-        throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].${field} must be a boolean`);
-      }
+    if (obj.sandboxNetwork !== undefined && typeof obj.sandboxNetwork !== 'boolean') {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].sandboxNetwork must be a boolean`);
+    }
+    // botToSnapshot freezes sandbox as true or the 'scratch' mode (the
+    // BotSnapshot contract also allows 'off'/'oncall'); the old boolean-only
+    // check rejected the legitimate sandbox:'scratch' replay and made the
+    // reconstruction branch unreachable (#3833).
+    if (
+      obj.sandbox !== undefined
+      && typeof obj.sandbox !== 'boolean'
+      && !['off', 'oncall', 'scratch'].includes(obj.sandbox as string)
+    ) {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].sandbox must be a boolean or one of off/oncall/scratch`);
+    }
+    // Scratch fields are only meaningful (and only ever frozen) together with
+    // sandbox:'scratch'; validate their shapes fail-closed for operator-edited
+    // artifacts and reject inconsistent combinations.
+    const hasScratchFields = obj.scratchStorage !== undefined
+      || obj.scratchTmpfsSizeMb !== undefined
+      || obj.scratchDenyPaths !== undefined;
+    if (hasScratchFields && obj.sandbox !== 'scratch') {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].scratch* fields require sandbox:"scratch"`);
+    }
+    if (obj.scratchStorage !== undefined && obj.scratchStorage !== 'tmpfs' && obj.scratchStorage !== 'disk') {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].scratchStorage must be tmpfs or disk`);
+    }
+    if (
+      obj.scratchTmpfsSizeMb !== undefined
+      && (typeof obj.scratchTmpfsSizeMb !== 'number' || !Number.isInteger(obj.scratchTmpfsSizeMb) || obj.scratchTmpfsSizeMb <= 0)
+    ) {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].scratchTmpfsSizeMb must be a positive integer`);
+    }
+    if (
+      obj.scratchDenyPaths !== undefined
+      && (!Array.isArray(obj.scratchDenyPaths) || !(obj.scratchDenyPaths as unknown[]).every((item) => typeof item === 'string'))
+    ) {
+      throw new Error(`bots.snapshot.json[${JSON.stringify(key)}].scratchDenyPaths must be a string array`);
     }
     for (const field of ['sandboxHidePaths', 'sandboxReadonlyPaths'] as const) {
       if (
