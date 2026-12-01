@@ -33,6 +33,9 @@ import { ctrlChord, hostTerminalKeyBytes, type HostTerminalKey } from './host-te
 
 export type { HostTerminalKey } from './host-terminal-keys.js';
 import { copyText } from './clipboard.js';
+import { decodeTerminalClipboard } from './host-terminal-clipboard.js';
+import { toast } from './toast.js';
+import { t } from './ui.js';
 
 export type HostTerminalStatus = 'starting' | 'connecting' | 'open' | 'reconnecting' | 'exited' | 'failed';
 export type RendererMode = 'webgl' | 'dom';
@@ -201,6 +204,7 @@ export class HostTerminalView {
   private touchX = 0;
   private touchCarry = 0;
   private resizeObserver: ResizeObserver;
+  private clipboardRequest = 0;
 
   constructor(
     readonly target: HostTerminalTarget,
@@ -232,6 +236,14 @@ export class HostTerminalView {
       event.preventDefault();
       window.open(uri, '_blank', 'noopener,noreferrer');
     }));
+    this.term.parser.registerOscHandler(52, data => {
+      if (this.canCopyFromTerminal()) {
+        const text = decodeTerminalClipboard(data);
+        if (text) void this.copyFromTerminal(text);
+      }
+      // Clipboard permission prompts must not stall xterm parsing / PTY acks.
+      return true;
+    });
     // onData 同时承载两种字节：用户输入（按键 / 粘贴 / 鼠标上报）和 xterm 对程序查询
     // （DA / DSR / OSC 颜色…）的自动应答。后者不能接管尺寸、不能吃掉粘滞 Ctrl——否则一个
     // 只是在旁观的浏览器会因为程序发了个查询就把 PTY 尺寸抢走。xterm 只在内部 coreService
@@ -307,6 +319,54 @@ export class HostTerminalView {
   }
 
   focus(): void { this.term.focus(); }
+
+  private canCopyFromTerminal(): boolean {
+    return !this.disposed && this.active && this.element.isConnected && this.owner
+      && this.replaying === 0 && this.parseGen === this.connGen
+      && this.ws?.readyState === WebSocket.OPEN && !document.hidden && document.hasFocus();
+  }
+
+  private async copyFromTerminal(text: string): Promise<void> {
+    const generation = this.connGen;
+    const request = ++this.clipboardRequest;
+    const current = () => generation === this.connGen && request === this.clipboardRequest
+      && this.canCopyFromTerminal();
+    const copy = async (manual: boolean): Promise<boolean> => {
+      try {
+        // Automatic requests use the async API only: an unfocused temporary
+        // textarea can steal focus / dismiss the mobile keyboard. The explicit
+        // button may use the existing legacy / manual-copy fallback.
+        if (manual) return await copyText(text, t('terminal.clipboard.manual'), this.element);
+        if (!navigator.clipboard?.writeText) return false;
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const copied = await copy(false);
+    if (!current()) return;
+    if (copied) {
+      toast(t('terminal.clipboard.copied'), { kind: 'success' });
+      return;
+    }
+    toast(t('terminal.clipboard.request', { count: text.length }), {
+      duration: 15_000,
+      action: {
+        label: t('terminal.clipboard.copy'),
+        onClick: () => {
+          if (!current()) return;
+          void copy(true).then(ok => {
+            if (!current()) return;
+            this.term.focus();
+            toast(t(ok ? 'terminal.clipboard.copied' : 'terminal.clipboard.failed'), {
+              kind: ok ? 'success' : 'error',
+            });
+          });
+        },
+      },
+    });
+  }
 
   /**
    * 触屏补丁：
