@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { isLinuxZombie, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
 import { scrubExternalMemberEnv } from '../../utils/child-env.js';
+import { scrubSessionTempEnv } from '../session-temp.js';
 import { pidNotProvablyGone } from '../../utils/process-alive.js';
 import { signalAttestedFleetProcess } from '../fleet-process-identity.js';
 import { pidAlive } from '../fleet-supervisor.js';
@@ -222,6 +223,7 @@ function launchSupervisor(): void {
   const fd = openSync(join(pluginSupervisorDir(), 'supervisor.log'), 'a', 0o600);
   const env = { ...process.env };
   scrubExternalMemberEnv(env);
+  scrubSessionTempEnv(env);
   delete env.BUN_BE_BUN;
   try {
     const child = spawn(resolved.command, resolved.args, {

@@ -16,6 +16,7 @@ import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { readFleetState, mutateFleetState } from '../src/core/fleet-state-store.js';
 import { resolveTopicIndexSpec, waitFleetOnline } from '../src/core/fleet-runtime.js';
+import { sessionTempDir } from '../src/core/session-temp.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { pathToFileURL } from 'node:url';
 import { readTopicStatus } from '../src/services/topic-search/status.js';
@@ -1416,6 +1417,7 @@ setInterval(() => {}, 1000);
     const root = tmp();
     const statePath = join(root, 'fleet.json');
     const dump = join(root, 'env.json');
+    const sessionScratch = sessionTempDir(join(root, 'data'), 'sess-1');
     const poisoned: NodeJS.ProcessEnv = {
       CODEX_HOME: '/some/bot/home',                       // sibling CLI home
       CLAUDE_CONFIG_DIR: '/some/bot/claude',
@@ -1424,6 +1426,9 @@ setInterval(() => {}, 1000);
       BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET: 'top-secret', // app secret
       NO_COLOR: '1',                                      // invoker terminal
       BOTMUX_SESSION_ID: 'sess-1',                        // turn identity
+      TMPDIR: sessionScratch,                             // ephemeral session scratch
+      TMP: sessionScratch,
+      TEMP: sessionScratch,
       // resolveFleetDaemonEnv pins this for EVERY supervised member, so a real
       // external member always arrives carrying it. Telling a third-party service
       // that 90 means "clean exit" is exactly what the old pm2 path refused to do.
@@ -1445,6 +1450,7 @@ setInterval(() => {}, 1000);
           BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET: 'manifest-secret',
           BOTMUX_PM2_GRACEFUL_EXIT_CODE: '90',
           NO_COLOR: '1',
+          TMPDIR: sessionScratch,
         },
       },
     };
@@ -1459,6 +1465,7 @@ setInterval(() => {}, 1000);
     for (const key of [
       'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'BOTMUX_WORKFLOW',
       'BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET', 'NO_COLOR', 'BOTMUX_SESSION_ID',
+      'TMPDIR', 'TMP', 'TEMP',
       // The graceful-exit sentinel: our own private handshake, never handed to a
       // third-party program (the pm2 path stripped it too).
       'BOTMUX_PM2_GRACEFUL_EXIT_CODE',

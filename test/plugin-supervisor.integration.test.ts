@@ -20,6 +20,7 @@ import {
 } from '../src/core/fleet-process-identity.js';
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { sessionTempDir } from '../src/core/session-temp.js';
 import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -494,5 +495,39 @@ describe('plugin services on the built-in supervisor', () => {
         await exited;
       }
     }
+  }, 30_000);
+
+  it('scrubs session-scoped TMPDIR/TMP/TEMP when launched from an agent session but keeps operator TMPDIR', async () => {
+    const sessionScratch = sessionTempDir(join(home, '.botmux', 'data'), 'sess-origin');
+    vi.stubEnv('TMPDIR', sessionScratch);
+    vi.stubEnv('TMP', sessionScratch);
+    vi.stubEnv('TEMP', sessionScratch);
+    fixture('from-session');
+    expect((await startPluginServices(['from-session']))[0].action).toBe('started');
+    await ready('from-session');
+    const seenSession = JSON.parse(readFileSync(join(home, 'from-session.ready'), 'utf8'));
+    expect(seenSession.env.TMPDIR).toBeUndefined();
+    expect(seenSession.env.TMP).toBeUndefined();
+    expect(seenSession.env.TEMP).toBeUndefined();
+
+    // Tear down the supervisor so the next launch starts fresh with an operator TMPDIR.
+    const state = readFleetState(pluginSupervisorStatePath());
+    if (state && state.supervisorPid > 1 && pidAlive(state.supervisorPid)) {
+      process.kill(state.supervisorPid, 'SIGTERM');
+      await until(() => !pidAlive(state.supervisorPid), 'supervisor shutdown for operator tmpdir check');
+    }
+
+    const operatorTmp = join(home, 'operator-tmp');
+    mkdirSync(operatorTmp, { recursive: true });
+    vi.stubEnv('TMPDIR', operatorTmp);
+    vi.stubEnv('TMP', operatorTmp);
+    vi.stubEnv('TEMP', operatorTmp);
+    fixture('from-operator');
+    expect((await startPluginServices(['from-operator']))[0].action).toBe('started');
+    await ready('from-operator');
+    const seenOperator = JSON.parse(readFileSync(join(home, 'from-operator.ready'), 'utf8'));
+    expect(seenOperator.env.TMPDIR).toBe(operatorTmp);
+    expect(seenOperator.env.TMP).toBe(operatorTmp);
+    expect(seenOperator.env.TEMP).toBe(operatorTmp);
   }, 30_000);
 });
