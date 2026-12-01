@@ -1260,6 +1260,11 @@ export class BackgroundTaskTracker {
       this.toolResponseId = undefined;
       this.mainTurnOpen = true;
     } else if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev) || isClaudeStopHookContinuationEvent(ev)) {
+      // A Stop-hook forced continuation (blocking feedback, continuation
+      // attachment, or blocking summary) is a response boundary: drop the
+      // pre-continuation split-response identity so a reused-id final closes
+      // the main turn instead of sticking to the old tool response.
+      if (isClaudeStopHookContinuationEvent(ev)) this.toolResponseId = undefined;
       this.mainTurnOpen = true;
     } else if (isClaudeTurnDurationEvent(ev)) {
       this.toolResponseId = undefined;

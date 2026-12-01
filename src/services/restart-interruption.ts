@@ -264,6 +264,10 @@ export function claudeInterruptedWork(
       toolResponseId = undefined;
       turnOpen = true;
     } else if (isClaudeStopHookContinuationEvent(ev)) {
+      // Stop-hook forced continuation begins a new response (feedback,
+      // continuation attachment, or blocking summary); reset the split-response
+      // identity so a reused-id final is judged as the continuation's terminal.
+      toolResponseId = undefined;
       turnOpen = true;
     } else if (isAssistant) {
       toolResponseId = claudeToolResponseId(ev, toolResponseId);
