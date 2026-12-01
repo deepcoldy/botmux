@@ -36,24 +36,42 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function isTerminalRun(run: MessageListenerRunPreviewRecord): boolean {
+  return run.results.every(result =>
+    result.state === 'replied' || result.state === 'completed' || result.state === 'failed');
+}
+
+function deleteRun(runId: string, run: MessageListenerRunPreviewRecord): void {
+  runs.delete(runId);
+  for (const result of run.results) {
+    if (result.triggerId) turnIndex.delete(result.triggerId);
+  }
+}
+
 function prune(): void {
   const cutoff = Date.now() - RUN_TTL_MS;
   for (const [runId, run] of runs) {
-    if (Date.parse(run.updatedAt) < cutoff) {
-      runs.delete(runId);
-      for (const result of run.results) {
-        if (result.triggerId) turnIndex.delete(result.triggerId);
+    // A batch with rows still in flight can outlive the TTL (long agent turns
+    // or delayed worker events). Evicting it here would drop the record and its
+    // turnIndex before the terminal event arrives, so the completion could
+    // never be written back and the page would stay on a stale pending state.
+    if (!isTerminalRun(run)) continue;
+    if (Date.parse(run.updatedAt) < cutoff) deleteRun(runId, run);
+  }
+  // Capacity pressure reclaims finished runs first (Map insertion order makes
+  // the first terminal candidate the oldest). Active runs are never evicted:
+  // their turnIndex still has to route the eventual lifecycle event.
+  while (runs.size > MAX_RUNS) {
+    let oldestTerminalRunId: string | undefined;
+    for (const [runId, run] of runs) {
+      if (isTerminalRun(run)) {
+        oldestTerminalRunId = runId;
+        break;
       }
     }
-  }
-  while (runs.size > MAX_RUNS) {
-    const oldest = runs.keys().next().value;
-    if (oldest === undefined) break;
-    const run = runs.get(oldest);
-    runs.delete(oldest);
-    for (const result of run?.results ?? []) {
-      if (result.triggerId) turnIndex.delete(result.triggerId);
-    }
+    if (oldestTerminalRunId === undefined) break;
+    const run = runs.get(oldestTerminalRunId);
+    if (run) deleteRun(oldestTerminalRunId, run);
   }
 }
 
