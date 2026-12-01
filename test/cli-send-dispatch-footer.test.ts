@@ -23,7 +23,7 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const APP = 'cli_test';
 const SESSION = 'sid_dispatched';
 const ROOT = 'om_dispatch_root';
-const DISPATCHER = 'ou_dispatcher_bot';
+const DISPATCHER = 'ou_2bf4681b4515b53e63cbf7b3f805d7b4';
 const HUMAN = 'ou_human_reviewer';
 
 interface FooterRun { card: any; raw: string; stderr: string }

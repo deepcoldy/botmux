@@ -31,7 +31,8 @@ import { commandSpec, isBuiltinMentionlessInvocation } from '../../core/command-
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
@@ -42,9 +43,11 @@ import { isTeamBot, recordTeamBot } from '../../services/team-bots-store.js';
 import { isPlatformTeamBotTrustedBy, isPlatformHallChat, isPlatformTeamMember, isTeamGroupChatFor, isLegacyTeamGroupChat } from '../../services/platform-team-store.js';
 import { getBotUnionId, recordBotUnionId, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
+import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
 import { docWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
+import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
 import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
   BOTMUX_REQUIRED_SCOPES,
@@ -71,8 +74,6 @@ import { autoInviteOwnerOnGroupJoin } from '../../services/groups-store.js';
 import { tryHandleReplyModeCommand } from './reply-mode-command.js';
 import { tryHandleChatTabsCommand } from './chat-tabs-command.js';
 import { tryHandleMentionModeCommand } from './mention-mode-command.js';
-import { tryHandleSecretaryCommand } from './secretary-command.js';
-import { observeGroupSecretaryMessage } from '../../services/group-secretary-runtime.js';
 import { assistantGroupIsMultiUser, assistantSoloGroupOwnerCheck, tryHandleAssistantCommand, tryHandleAssistantMultiUserGroup } from './assistant-command.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission } from '../../core/assistant-spawn.js';
 import { isChatManager } from '../../services/chat-manager.js';
@@ -109,7 +110,7 @@ import { buildSummaryCommandPrompt, type SummaryChatKind, type SummaryCommandMat
 import { DEFAULT_SUMMARY_PROMPT, summaryRangeFromBotConfig } from '../../services/summary-range-store.js';
 import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isP2pForceTopicRoot, recordP2pForceTopicRoot } from '../../services/p2p-force-topic-store.js';
-import { evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
+import { evaluateMessageListenerWithDocumentTitles, extractListenerMessageText, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
 import {
   parseVcMeetingPushEvent,
   VC_BOT_MEETING_ACTIVITY_EVENT,
@@ -150,6 +151,7 @@ import {
   isLarkFrequencyLimited,
   PrimaryRecoveryPacer,
 } from './primary-recovery-pacer.js';
+import { BotLoopBreaker, botLoopKey } from '../../services/bot-loop-breaker.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -791,6 +793,7 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
 
 async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boolean): Promise<void> {
   const bot = getBot(larkAppId);
+  const vcObservationId = beginVcScopeObservation();
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand).openApi;
   try {
@@ -955,17 +958,26 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
             `[${larkAppId}] vcMeetingAgent 已启用但缺 ${missingVc.length} 项 VC 权限：${summary}。` +
             `会议智能体入会/读事件可能失败。请到权限管理开通，并确认事件订阅页包含 ${VC_MEETING_BOT_EVENTS.join(', ')}。`,
           );
-          const adminVc = getAdminOpenId(bot);
-          if (adminVc) {
+        }
+        const adminVc = getAdminOpenId(bot);
+        await notifyVcMissingScopesOnce({
+          dataDir: config.session.dataDir,
+          larkAppId,
+          adminOpenId: adminVc,
+          missingScopes: missingVc.map(scope => scope.name),
+          observationId: vcObservationId,
+          notify: async () => {
+            if (!adminVc) return false;
             const lines = missingVc.map((s, i) => `${i + 1}. **${s.desc}** (\`${s.name}\`)\n   ${buildScopeDeepLink(bot.config.larkAppId, s.name, brand)}`).join('\n\n');
-            await dmAdmin(larkAppId, adminVc,
+            return dmAdmin(larkAppId, adminVc,
               `⚠️ 机器人 "${bot.botName ?? larkAppId}" 已启用 \`vcMeetingAgent\`，但缺少会议智能体所需权限：\n\n${lines}\n\n` +
-              `另外请确认开发者后台「事件订阅」里已添加这 3 个事件：${eventList}\n\n` +
+              `另外请确认开发者后台「事件订阅」里已添加这 ${VC_MEETING_BOT_EVENTS.length} 个事件：${eventList}\n\n` +
               `事件订阅页：${eventSubUrl}\n\n` +
-              `注意：飞书目前没有公开 API 可自动确认这 3 个事件是否已订阅/发布；缺事件时 daemon 只会收不到 push，不会有运行时错误。开通 + 发布后执行 \`botmux restart\`。`,
+              `注意：飞书目前没有公开 API 可自动确认这 ${VC_MEETING_BOT_EVENTS.length} 个事件是否已订阅/发布；缺事件时 daemon 只会收不到 push，不会有运行时错误。开通 + 发布后执行 \`botmux restart\`。`,
               `missing vc-meeting scopes: ${missingVc.map(s => s.name).join(',')}`);
-          }
-        } else {
+          },
+        });
+        if (missingVc.length === 0) {
           logger.info(
             `[${larkAppId}] vcMeetingAgent VC 权限齐全；请确保后台事件订阅页已添加 ${VC_MEETING_BOT_EVENTS.join(', ')} ` +
             `并已发布（无法自动检测）：${eventSubUrl}`,
@@ -973,7 +985,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         }
       }
     } catch (err: any) {
-      logger.debug(`[${larkAppId}] vc-meeting readiness check errored: ${err?.message ?? err}`);
+      logger.warn(`[${larkAppId}] vc-meeting readiness check errored: ${err?.message ?? err}`);
     }
 
     if (!isCurrent()) return;
@@ -2766,6 +2778,7 @@ export const TALK_REASONS = [
   'oncall',
   'peer',
   'sameOwnerBot',
+  'federatedSameOwnerBot',
   'teamBot',
   'teamMember',
   'allowedChatGroup',
@@ -3021,6 +3034,9 @@ export function evaluateTalk(
   if (isTrustedSameOwnerSiblingBot(config.session.dataDir, larkAppId, senderUnionId)) {
     return { allowed: true, reason: 'sameOwnerBot' };
   }
+  if (bot.config.trustSameOwnerBots !== false && trustsFederatedSameOwnerBot(
+    config.session.dataDir, larkAppId, bot.config.allowedUsers, senderUnionId,
+  )) return { allowed: true, reason: 'federatedSameOwnerBot' };
   // 跨部署团队 peer bot（旧版联邦学来的 union_id / 平台 roster 下发的 union_id）——
   // 与 isKnownPeerBot 兄弟 bot 对等的 talk 放行。没有这一腿，外部 bot 闸门
   //（isTrustedTeamBotSender）放进来的团队 bot 消息会在 enforceMessageQuotaForCliInput
@@ -4908,6 +4924,23 @@ export interface EventHandlers {
   /** Validate a syntactically valid topic header before routing mutates scope.
    * The daemon supplies the same semantic resolver used by handleNewTopic. */
   validateTopicHeader?: (header: import('../../core/topic-header.js').TopicHeader, larkAppId: string) => boolean | Promise<boolean>;
+  /** A bot sender @-mentioned this bot in a group. When the message matches a
+   *  scheduled task's message trigger (`schedule update --on-message-from`),
+   *  the daemon fires that task — running as the task creator, never as the
+   *  sending bot — and returns true; the dispatcher then opens no ordinary turn
+   *  for it. false leaves the message on the ordinary bot-message path. See
+   *  core/schedule-message-trigger.ts. */
+  handleScheduleMessageTrigger?: (input: {
+    larkAppId: string;
+    chatId: string;
+    chatType: 'group' | 'p2p';
+    messageId: string;
+    sender: { openId?: string; unionId?: string; appId?: string };
+    /** Plain text of the message (mention placeholders removed); used for the
+     *  trigger's content filter and handed to the run as untrusted data. */
+    content?: string;
+    attachments?: Array<{ type: 'image' | 'file' | 'video'; key: string; name: string }>;
+  }) => Promise<boolean>;
   /** Optional live principal-lane adapter. It runs after dispatcher trust and
    * message-shape gates but before the legacy chat-anchor serializer. Returning
    * false preserves the legacy path byte-for-byte. */
@@ -6445,8 +6478,6 @@ export function createLarkEventDispatcherRuntime(
       // 编辑事件走 processMessageUpdatedEvent 时已按「确认过的群类型」采集过（或判定不采集），
       // 这里不再二次处理，避免用回落猜测的 chat_type 把查不到群类型的编辑也收进去。
       if (chatType === 'group' && !data.__groupContextHandled) ingestGroupContextEvent(larkAppId, data);
-      // 群秘书旁听（/secretary on 的群）：只喂判定引擎，不改变下面的唤醒 / 权限判定，永不抛出。
-      if (chatType === 'group') observeGroupSecretaryMessage(data);
 
       // Bot-originated messages — bots historically only post inside threads
       // (their own thread replies). With chat-scope sessions a bot can also
@@ -6460,6 +6491,11 @@ export function createLarkEventDispatcherRuntime(
       // 日志。
       const senderType = sender?.sender_type;
       const isBotSenderType = senderType === 'app' || senderType === 'bot';
+      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零 Bot↔Bot 计数。
+      if (senderType === 'user' && !data.__durableRecovery && message.message_type !== 'merge_forward') {
+        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(botLoopKey(chatId, message.root_id)); }
+        catch (err) { logger.warn(`[bot-loop:${larkAppId}] reset failed: ${err}`); }
+      }
       const appTargets = getBot(larkAppId).config.substituteMode;
       const selfOpenId = getBot(larkAppId).botOpenId;
       if (appTargets?.enabled && appTargets.targets.some(target => target.appId)
@@ -6563,6 +6599,39 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, undefined);
+        // A bot @ that matches a scheduled task's message trigger fires that
+        // task (as its creator) instead of opening a bot-identity turn. Anything
+        // the handler does not claim continues below unchanged.
+        if (explicitlyMentionedThisBot && chatType === 'group' && handlers.handleScheduleMessageTrigger) {
+          let consumed = false;
+          try {
+            const msgType = message.message_type ?? message.msg_type;
+            consumed = await handlers.handleScheduleMessageTrigger({
+              larkAppId, chatId, chatType, messageId,
+              sender: {
+                openId: sender.sender_id?.open_id,
+                unionId: senderUnionId,
+                appId: sender.sender_id?.app_id,
+              },
+              content: extractListenerMessageText(message).replace(/@_user_\d+/g, '').replace(/[ \t]+/g, ' ').trim(),
+              attachments: typeof message.content === 'string' && msgType
+                ? extractResources(msgType, message.content)
+                  .map(resource => ({ type: resource.type, key: resource.key, name: resource.name }))
+                : [],
+            });
+          } catch (err) {
+            logger.error(`[schedule-message-trigger:${larkAppId}] evaluation failed; ordinary routing kept: ${err}`);
+          }
+          if (consumed) {
+            logger.info(
+              `[schedule-message-trigger:${larkAppId}] bot message handed to scheduled task(s) `
+              + `chat=${chatId.substring(0, 12)} msg=${messageId.substring(0, 12)}`,
+            );
+            return primary
+              ? { kind: 'ignored', reason: 'handed to a message-triggered scheduled task' }
+              : undefined;
+          }
+        }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
           ? await decideRoutingWithSource(larkAppId, message)
@@ -6850,6 +6919,16 @@ export function createLarkEventDispatcherRuntime(
         if (chatType === 'p2p' && forcedTopic) {
           recordP2pForceTopicRoot(larkAppId, messageId, chatId);
         }
+        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：同一话题自上次真人发言以来，30 分钟内点名本 Bot 的 Bot 消息超过上限就丢弃。
+        if (!substituteTrigger && !data.__durableRecovery && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
+          let admitted = true;
+          try { admitted = BotLoopBreaker.open(config.session.dataDir, larkAppId).admitBotMessage(botLoopKey(chatId, message.root_id), messageId); }
+          catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
+          if (!admitted) {
+            logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns since the last human message`);
+            return;
+          }
+        }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
         const routedCtx = { ...ctx, chatId, messageId, chatType, larkAppId, replyRootId, substituteTrigger };
         // Only substitute turns add a post-wait check; ordinary direct mentions
@@ -6984,7 +7063,10 @@ export function createLarkEventDispatcherRuntime(
         return commandConsumed();
       }
 
-      if (await tryHandleSecretaryCommand(larkAppId, message, senderOpenId, isAllowed)) {
+      // Secretary v2：主人本人回复即消警（在 @ 闸之前，不 @ 秘书的回复也算；不改路由）。
+      observeSecretaryV2OwnerMessage(larkAppId, data, config.session.dataDir);
+
+      if (await tryHandleSecretaryV2Command(larkAppId, message, sender, config.session.dataDir)) {
         return commandConsumed();
       }
 
