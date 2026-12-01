@@ -767,6 +767,7 @@ export class HostTerminalWorkspace {
   private listeners = new Set<Listener>();
   private webglOrder: HostTerminalView[] = [];
   private synced = false;
+  private pendingInventories = new Set<Set<string>>();
   private visibilityBound = false;
 
   subscribe(fn: Listener): () => void {
@@ -797,16 +798,21 @@ export class HostTerminalWorkspace {
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
   async syncFromServer(): Promise<void> {
     this.synced = true;
+    // A list taken before a local tab was removed can still contain its old terminal.
+    const retired = new Set<string>();
+    this.pendingInventories.add(retired);
     let terminals: HostTerminalInfo[] = [];
     try {
       terminals = (await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API)).terminals;
     } catch {
       this.synced = false;
       return;
+    } finally {
+      this.pendingInventories.delete(retired);
     }
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
-      if (known.has(info.id)) continue;
+      if (known.has(info.id) || retired.has(info.id)) continue;
       const view = this.createView(info.target);
       view.bind(info);
       if (!this.activeUid) this.activeUid = view.uid;
@@ -909,6 +915,7 @@ export class HostTerminalWorkspace {
   private removeView(view: HostTerminalView): void {
     const index = this.views.indexOf(view);
     if (index < 0) return;
+    if (view.id) for (const retired of this.pendingInventories) retired.add(view.id);
     const wasActive = view.uid === this.activeUid;
     this.views.splice(index, 1);
     this.webglOrder = this.webglOrder.filter(v => v !== view);
