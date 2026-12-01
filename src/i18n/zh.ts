@@ -1339,6 +1339,7 @@ export const messages: Record<string, string> = {
   'cmd.relay.m1_final_all_fresh': '🚀 新群已建好，机器人都已邀请。\n📋 来源：{sourceChat}\n本次没有可迁移的源会话——@ 任意机器人开始新对话即可。',
   'cmd.relay.created': '✅ 已创建群「{name}」并接力会话\n👉 {link}\n\n{report}',
   'cmd.relay.report_leader_ok': '• {bot}（当前会话）已接力',
+  'cmd.relay.report_leader_reply_mode': '尚未确认能在新群顶层接上 {bot} 的原会话。若要在群里继续，请对 {bot} 执行 /reply-mode chat-topic。',
   'cmd.relay.report_leader_no_session': '• {bot}（当前会话）— 跳过（无活跃会话）',
   'cmd.relay.report_leader_failed': '• {bot}（当前会话）— 接力失败：{error}',
   'cmd.relay.report_peer_ok': '• {bot} 已接力',

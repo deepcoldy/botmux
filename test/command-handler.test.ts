@@ -12184,8 +12184,11 @@ describe('handleCommand', () => {
         sendInvocationOrders.push(mockedSend.mock.invocationCallOrder.at(-1)!);
         return 'final-m1-id';
       });
-      vi.mocked(wp.transferSession).mockImplementation(async () => {
+      vi.mocked(wp.transferSession).mockImplementation(async (_id, chatId) => {
         xferInvocationOrders.push(vi.mocked(wp.transferSession).mock.invocationCallOrder.at(-1)!);
+        ds.session.chatId = chatId;
+        ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
+        deps.activeSessions.set(sessionKey(chatId, LARK_APP_ID), ds);
         return { ok: true };
       });
 

@@ -236,10 +236,18 @@ export function setChatReplyMode(
   return serializeReplyModeWrite(larkAppId, () => setChatReplyModeNow(larkAppId, chatId, mode));
 }
 
+/** A successful /relay --create moves the creator's real session to the
+ * group anchor. Pin only an inherited mode that would miss that anchor.
+ * An explicit policy chosen while the group was being created wins. */
+export function pinCreatedRelayChatMode(larkAppId: string, chatId: string, stillAtDestination: () => boolean) {
+  return serializeReplyModeWrite(larkAppId, () => setChatReplyModeNow(larkAppId, chatId, 'chat-topic', stillAtDestination));
+}
+
 async function setChatReplyModeNow(
   larkAppId: string,
   chatId: string,
   mode: ChatReplyMode,
+  stillAtRelayDestination?: () => boolean,
 ): Promise<({ ok: true; mode: ChatReplyMode } & ChatReplyModeState) | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -248,6 +256,10 @@ async function setChatReplyModeNow(
   // 悄悄改变这个群。恢复继承只走 clearChatReplyMode（`/reply-mode inherit`）。
   const r = await rmwBotEntry<Record<string, ChatReplyMode>>(larkAppId, (entry) => {
     const next = normalizeChatReplyModeMap(entry.chatReplyModes);
+    if (stillAtRelayDestination && (!stillAtRelayDestination() || next[chatId]
+      || normalizeChatReplyMode(entry.regularGroupReplyMode) !== 'new-topic')) {
+      return { write: false, result: next };
+    }
     next[chatId] = mode;
     entry.chatReplyModes = next;
     return { write: true, result: next };
@@ -255,11 +267,15 @@ async function setChatReplyModeNow(
   if (!r.ok) return { ok: false, reason: r.reason };
 
   const othersResynced = !sameModesExcept(bot.config.chatReplyModes, r.result, chatId);
+  const sameTarget = bot.config.chatReplyModes?.[chatId] === r.result[chatId];
   bot.config.chatReplyModes = r.result;
-  logger.info(`[reply-mode:${larkAppId}] chat=${chatId} mode=${mode}${othersResynced ? ' (resynced other chats from disk)' : ''}`);
-  // 磁盘快照若同时改变了其它群（bots.json 被外部改过），按整表失效而不只本群。
-  publishReplyPolicyChanged(othersResynced ? undefined : chatId);
-  return { ok: true, mode, ...getChatReplyModeState(larkAppId, chatId) };
+  const state = getChatReplyModeState(larkAppId, chatId);
+  if (!stillAtRelayDestination || !sameTarget || othersResynced) {
+    logger.info(`[reply-mode:${larkAppId}] chat=${chatId} mode=${state.effective}${othersResynced ? ' (resynced other chats from disk)' : ''}`);
+    // 磁盘快照若同时改变了其它群（bots.json 被外部改过），按整表失效而不只本群。
+    publishReplyPolicyChanged(othersResynced ? undefined : chatId);
+  }
+  return { ok: true, mode: state.effective, ...state };
 }
 
 /** 删除群级覆盖，让本群重新跟随 Bot 默认。幂等：没有覆盖时 cleared=false。 */
