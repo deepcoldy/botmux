@@ -176,7 +176,7 @@ botmux session invoke cancel --bot <larkAppId> --request-id job-001
 
 - `--bot` 这里要写 **larkAppId**。
 - 要求比较严：机器人得是 [Core-only 模式](/api-core-only)的专用机器人，不开沙盒、不配额外环境变量等；目前只有部分 CLI 支持（Claude Code、Codex、OpenCode、Pi 等）。是否可用以 `capabilities` 返回的 `supported` 为准。
-- `deadlineMs`（100–300000）到了会真正停止推理；`--wait-ms`（最多 300000）只控制命令等多久。
+- `deadlineMs`（100–300000）到了会真正停止推理；`--wait-ms`（最多 300000）只控制命令等多久。 正数等待时间也覆盖结果读取。到期时若已确认本次请求仍在运行，命令返回最近的 `running` 结果；若未收到有效结果，退出码为 1。`start` 从提交被接受后开始等待。如需再次查询，使用同一请求 ID 执行 `result`。
 - Schema 只支持常用关键字（`type` `properties` `required` `additionalProperties` `items` `enum` `description`），对象必须写全 `required` 且 `additionalProperties: false`。
 - 输出始终是一行 JSON。状态为 `running` 或 `completed` 时退出码 0，其它为 1。
 

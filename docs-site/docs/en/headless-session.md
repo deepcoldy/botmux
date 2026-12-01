@@ -176,7 +176,7 @@ Key points:
 
 - `--bot` must be the **larkAppId** here.
 - The requirements are strict: the bot must be a dedicated [Core-only](/en/api-core-only) bot without sandbox, extra env vars, and so on; only some CLIs support it so far (Claude Code, Codex, OpenCode, Pi, and a few others). The `supported` field from `capabilities` is the source of truth.
-- `deadlineMs` (100–300000) actually stops inference when reached; `--wait-ms` (up to 300000) only controls how long the command waits.
+- `deadlineMs` (100–300000) actually stops inference when reached; `--wait-ms` (up to 300000) only controls how long the command waits. A positive wait budget includes result reads. When it expires, the command returns the last confirmed `running` result if one was received. With no confirmed result it exits with code 1. After `start` the budget begins when the submission has been accepted. To check again, use `result` with the same request ID.
 - The schema supports a small set of keywords (`type` `properties` `required` `additionalProperties` `items` `enum` `description`); objects must list every property in `required` and set `additionalProperties: false`.
 - Output is always one line of JSON. Exit code is 0 when the state is `running` or `completed`, otherwise 1.
 
