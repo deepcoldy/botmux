@@ -223,7 +223,9 @@ function launchSupervisor(): void {
   const fd = openSync(join(pluginSupervisorDir(), 'supervisor.log'), 'a', 0o600);
   const env = { ...process.env };
   scrubExternalMemberEnv(env);
-  scrubSessionTempEnv(env);
+  // Resolve any relative TMPDIR against the cwd the supervisor child is spawned
+  // with (botmuxHome), matching the fleet boundary's cwd-aware scrub.
+  scrubSessionTempEnv(env, botmuxHome());
   delete env.BUN_BE_BUN;
   try {
     const child = spawn(resolved.command, resolved.args, {

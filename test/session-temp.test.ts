@@ -342,13 +342,56 @@ describe('scrubSessionTempEnv', () => {
     }
   });
 
-  it('leaves malformed hub lookalikes and blank values untouched', () => {
+  it('leaves POSIX backslash filenames and malformed hub lookalikes untouched', () => {
+    // On POSIX backslash is a legal filename character, not a separator: these
+    // strings must not be recognised as the session-tmp layout.
+    const backslashPaths = [
+      '/srv/operator\\.cache\\botmux\\session-tmp\\custom',
+      '/tmp/bm0/00112233\\aabbccdd\\0011223344556677',
+    ];
+    for (const path of backslashPaths) {
+      const env = { TMPDIR: path, TMP: path, TEMP: path };
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `backslash path ${path} must be preserved`).toBe(path);
+    }
     const lookalike = '/tmp/bm0/not-hex/zz/qq';
     const env: NodeJS.ProcessEnv = { TMPDIR: lookalike, TMP: '   ', TEMP: '' };
     scrubSessionTempEnv(env);
     expect(env.TMPDIR).toBe(lookalike);
     expect(env.TMP).toBe('   ');
     expect(env.TEMP).toBe('');
+  });
+
+  it.skipIf(!process.getuid)('validates hub hex segments against the current uid', () => {
+    const hub = `/tmp/bm${process.getuid!()}`;
+    const malformed = `${hub}/not-hex/zz/qq`;
+    const malformedEnv = { TMPDIR: malformed };
+    scrubSessionTempEnv(malformedEnv);
+    expect(malformedEnv.TMPDIR).toBe(malformed);
+
+    const wellFormed = `${hub}/00112233/aabbccdd/0011223344556677`;
+    const wellFormedEnv = { TMPDIR: wellFormed };
+    scrubSessionTempEnv(wellFormedEnv);
+    expect(wellFormedEnv.TMPDIR).toBeUndefined();
+  });
+
+  it.skipIf(!process.getuid)('resolves relative values against the supplied child cwd', () => {
+    const suffix = `bm${process.getuid!()}/d8576815/ada5f69d/abe633f3a47a2758`;
+    // A manifest pairing cwd=/tmp with this relative value resolves to the real
+    // session scratch in the child; the scrub must use that cwd base.
+    const poisoned = { TMPDIR: suffix, TMP: suffix, TEMP: suffix };
+    scrubSessionTempEnv(poisoned, '/tmp');
+    for (const key of KEYS) expect(poisoned[key], 'relative session spelling under child cwd must be stripped').toBeUndefined();
+
+    // A relative value resolving to an ordinary directory is kept.
+    const ordinary = { TMPDIR: './operator-tmp' };
+    scrubSessionTempEnv(ordinary, '/tmp');
+    expect(ordinary.TMPDIR).toBe('./operator-tmp');
+
+    // Absolute values are recognised structurally regardless of the cwd base.
+    const absolute = { TMPDIR: `/tmp/${suffix}` };
+    scrubSessionTempEnv(absolute, '/nonexistent-scrub-cwd');
+    expect(absolute.TMPDIR).toBeUndefined();
   });
 });
 

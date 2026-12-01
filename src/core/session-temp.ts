@@ -597,6 +597,8 @@ export function applySessionTempEnv(env: NodeJS.ProcessEnv, path: string): void 
 }
 
 const SESSION_TEMP_ENV_KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
+const HEX8_SEGMENT = /^[0-9a-f]{8}$/;
+const HEX16_SEGMENT = /^[0-9a-f]{16}$/;
 
 /**
  * Recognise a session scratch path from its deterministic layout, independent
@@ -617,18 +619,31 @@ const SESSION_TEMP_ENV_KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
  *     `/tmp/bm<uid>/<cacheAlias8>/<profile8>/<sessionKey16>`, where
  *     `<cacheAlias8>` is the per-HOME hash of the cache root and cannot be
  *     recomputed from the scrubber's own HOME.
+ *
+ * Separator handling is platform-native: the path has already been through
+ * `resolve`, and on POSIX a backslash is a legal filename character rather
+ * than a separator, so segment splitting uses `sep` only.
  */
 function isSessionTempScratchPath(path: string): boolean {
-  if (/(?:^|[\\/])\.cache[\\/]botmux[\\/]session-tmp(?:[\\/]|$)/.test(path)) return true;
+  const parts = path.split(sep);
+  // Backing cache spelling: .../.cache/botmux/session-tmp/... at any depth.
+  const cacheIndex = parts.lastIndexOf('session-tmp');
+  if (cacheIndex >= 2 && parts[cacheIndex - 1] === 'botmux' && parts[cacheIndex - 2] === '.cache') {
+    return true;
+  }
+  // Short-alias spelling under the uid-private hub:
+  // /tmp/bm<uid>/<cacheAlias8>/<profile8>/<sessionKey16>[/<descendants>].
   const hub = sessionTempHub();
-  if (!hub) return false;
-  const rel = relative(hub, path);
-  if (!rel || rel.startsWith('..')) return false;
-  const parts = rel.split(/[\\/]/).filter(Boolean);
-  return parts.length >= 3
-    && /^[0-9a-f]{8}$/.test(parts[0])
-    && /^[0-9a-f]{8}$/.test(parts[1])
-    && /^[0-9a-f]{16}$/.test(parts[2]);
+  if (hub) {
+    const hubParts = hub.split(sep);
+    if (parts.length > hubParts.length && hubParts.every((part, index) => parts[index] === part)) {
+      const rest = parts.slice(hubParts.length);
+      if (rest.length >= 3 && HEX8_SEGMENT.test(rest[0]) && HEX8_SEGMENT.test(rest[1]) && HEX16_SEGMENT.test(rest[2])) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -642,13 +657,20 @@ function isSessionTempScratchPath(path: string): boolean {
  * Matching is two-layered: the roots derived from the current HOME cover the
  * ordinary same-HOME boundary, and {@link isSessionTempScratchPath} recognises
  * the layout across a per-bot HOME override where the two HOMEs differ.
+ *
+ * `cwd` is the working directory the spawned child will use. A plugin manifest
+ * may pair a relative TMPDIR with its own absolute `cwd`
+ * (`FleetBotSpec.external.cwd`); the relative value must be resolved against
+ * that cwd rather than the scrubber process's cwd, or a relative session
+ * spelling resolves to the real scratch only in the child and evades the
+ * check. Defaults to the scrubber's own cwd.
  */
-export function scrubSessionTempEnv(env: NodeJS.ProcessEnv): void {
+export function scrubSessionTempEnv(env: NodeJS.ProcessEnv, cwd: string = process.cwd()): void {
   const roots = [sessionTempRoot(), sessionTempCacheRoot()];
   for (const key of SESSION_TEMP_ENV_KEYS) {
     const value = env[key]?.trim();
     if (!value) continue;
-    const path = resolve(value);
+    const path = resolve(cwd, value);
     const underCurrentRoots = roots.some(root => path === root || path.startsWith(`${root}${sep}`));
     if (underCurrentRoots || isSessionTempScratchPath(path)) delete env[key];
   }

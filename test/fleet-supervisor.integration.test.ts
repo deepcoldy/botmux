@@ -1418,6 +1418,12 @@ setInterval(() => {}, 1000);
     const statePath = join(root, 'fleet.json');
     const dump = join(root, 'env.json');
     const sessionScratch = sessionTempDir(join(root, 'data'), 'sess-1');
+    // Hub-relative spelling of the same scratch, for the relative-TMPDIR +
+    // manifest cwd bypass: resolved against the child's cwd (/tmp) it is the
+    // session scratch, while resolving against the supervisor cwd misses it.
+    const sessionTmpRelativeToTmp = sessionScratch.startsWith('/tmp/')
+      ? sessionScratch.slice('/tmp/'.length)
+      : sessionScratch;
     const poisoned: NodeJS.ProcessEnv = {
       CODEX_HOME: '/some/bot/home',                       // sibling CLI home
       CLAUDE_CONFIG_DIR: '/some/bot/claude',
@@ -1438,19 +1444,23 @@ setInterval(() => {}, 1000);
     const svc: FleetBotSpec = {
       name: 'botmux-plugin-env', appId: '', botIndex: -1, logBaseName: 'plugin-env',
       external: {
+        // The manifest pins its own spawn cwd, different from the supervisor's
+        // cwd; the relative TMPDIR below must be resolved against THIS cwd.
+        cwd: '/tmp',
         command: process.execPath,
         args: ['-e', `require('fs').writeFileSync(${JSON.stringify(dump)}, JSON.stringify(process.env));`
           + `process.on('SIGTERM',()=>process.exit(90)); setInterval(()=>{},1000);`],
         // A manifest that TRIES to revive scrubbed keys. The scrub runs after this
         // merge, so it must win: otherwise a plugin could point itself at a
-        // sibling bot's CLI home just by naming it here.
+        // sibling bot's CLI home just by naming it here. The TMPDIR value is a
+        // RELATIVE session spelling paired with cwd=/tmp (R3 bypass probe).
         env: {
           PLUGIN_OWN: 'set-by-manifest',
           CLAUDE_CONFIG_DIR: '/manifest/claude',
           BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET: 'manifest-secret',
           BOTMUX_PM2_GRACEFUL_EXIT_CODE: '90',
           NO_COLOR: '1',
-          TMPDIR: sessionScratch,
+          TMPDIR: sessionTmpRelativeToTmp,
         },
       },
     };
