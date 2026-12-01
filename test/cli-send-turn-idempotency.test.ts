@@ -345,6 +345,37 @@ describe('botmux send per-turn final idempotency', () => {
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   }, 40_000);
 
+  it('replays a promoted empty-body pure-file final after the relay restages identical bytes', () => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      // An attachment-only file send has no body text; the file-only inspection
+      // records the content marker `file-only:sha256:<hash>` as part of the
+      // replay identity. Role promotion must happen before that inspection too,
+      // otherwise the promoted first record and an explicit-final retry build
+      // different content identities for the same bytes.
+      const first = f.run('auxiliary', '', ['--files', restage(f, 1, 'report.md', 'same-bytes')]);
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests.length).toBeGreaterThan(0);
+      const committed = new TurnSendLedger(f.dataDir).read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const retry = f.run('final', '', ['--files', restage(f, 2, 'report.md', 'same-bytes')]);
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(JSON.parse(String(retry.result.stdout).trim().split('\n').at(-1)!))
+        .toMatchObject({ replayed: true, messageId: committed?.messageId });
+      expect(retry.requests).toEqual([]);
+
+      const changed = f.run('final', '', ['--files', restage(f, 3, 'report.md', 'other-bytes')]);
+      expect(changed.result.status).toBe(2);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
   it.each([
     ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
     ['video', (f: { root: string }, attempt: number, bytes: string) => [
