@@ -49,6 +49,9 @@ it('keeps the created group and identifies unreadable source roles and unconfirm
     expect(text).toContain('oc_created');
     expect(text).toContain('Chat roles copied: 1, failed: 5');
     for(const id of ['cli_b','cli_c','cli_e','cli_f','cli_g']) expect(text).toContain(id);
+    // 哨兵错误必须渲染成可读的逐项提示，不能把内部错误码或畸形回执透给用户。
+    expect(text).toContain('Could not read the role in the source group.');
+    expect(text).toContain('The save could not be confirmed. Check the role in the new group.');
     expect(writes.sort()).toEqual(['POST /api/groups/create','PUT /api/roles/cli_a/oc_created','PUT /api/roles/cli_c/oc_created','PUT /api/roles/cli_g/oc_created']);
   } finally { await browser.close(); }
 },20000);
