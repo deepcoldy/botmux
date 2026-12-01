@@ -40,6 +40,8 @@ import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { REPORT_SOURCE_REPLY_ROUTE, buildReportReplyContext } from '../src/core/report-source-reply.js';
 import { authorizeReportSessionRelayRequest, deliverReportSessionRelay } from '../src/core/report-session-relay.js';
+import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
+import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import {
   UNDELIVERED_REPORT_RELAY_REASON_TEXT,
   type UndeliveredReportRelayReason,
@@ -89,14 +91,43 @@ afterEach(async () => {
   sessions.clear(); setActiveSessionsRegistry(undefined); config.session.dataDir = originalDataDir;
   rmSync(sandbox, { recursive: true, force: true });
 });
-async function report(overrides: Record<string, unknown> = {}) {
-  const response = await fetch(`http://127.0.0.1:${server.port}/api/report-relay`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+async function report(overrides: Record<string, unknown> = {}, trusted = false) {
+  const path = '/api/report-relay';
+  const headers = { 'content-type': 'application/json' };
+  const response = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+    method: 'POST', headers: trusted ? daemonIpcAuthHeaders({ secret: 'test-ipc-secret', port: server.port,
+      method: 'POST', path, headers }) : headers,
     body: JSON.stringify({ sessionId: 'source', dispatchRoot: 'om_dispatch', content: '## Result\nDone',
       originCapability: CAP, delivery: 'publish', ...overrides }),
   });
   return { status: response.status, body: await response.json() as any };
 }
+async function kickoff(messageId: string, targetAppId = APP) {
+  await deliverWithDispatchTurnProtocol({ dataDir: root,
+    secret: loadOrCreateDashboardSecret(dispatchReportBindingSecretPath(root)),
+    sourceAppId: 'cli_lead', chatId: CHAT, rootId: 'om_dispatch', targetAppIds: [targetAppId],
+    protocol: { dispatchRoot: 'om_dispatch', resultDelivery: 'relay', sameTopicSendEnabled: false },
+    send: async () => messageId,
+  });
+}
+function acceptKickoff(messageId: string) {
+  ds.session.workerGeneration = 1;
+  expect(recordDispatchInputCommit(ds.session, messageId, 1)).toBe(true);
+}
+
+ describe('dispatch report continuity IPC', () => {
+  it('relays after the live origin is cleared, using the exact accepted signed kickoff', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    ds.managedTurnOrigin = undefined;
+    expect(await report({ delivery: 'relay', originCapability: undefined }, true)).toMatchObject({
+      status: 200, body: { reportTarget: { sessionId: 'lead', larkAppId: 'cli_lead' } },
+    });
+    expect(mocks.fetch.mock.calls.filter(([, path]) => path === '/api/trigger')).toHaveLength(1);
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+});
+
 function journals() {
   const dir = join(root, 'report-deliveries');
   return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.json')) : [];
