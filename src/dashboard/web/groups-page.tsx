@@ -1709,13 +1709,17 @@ export function ManageDialog(props: {
       toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
       if (confirmed.size) {
         setLeaveSelection(current => new Set([...current].filter(id => !confirmed.has(id))));
-        try {
-          await props.onReloadGroups({ force: true });
-        } catch {
-          if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
-        }
-        if (isMounted() && complete) props.onClose();
       }
+      // 只要拿到了逐机器人的有效回执就强制刷新群名册：全部失败（典型是后端
+      // membership 探测返回 not_in_chat，说明界面成员缓存已陈旧）时也要让列表
+      // 与真实成员状态收敛；陈旧勾选由 [chat.memberBots] 的裁剪 effect 清除。
+      // 窗口仍只在全部勾选都确认时关闭。
+      try {
+        await props.onReloadGroups({ force: true });
+      } catch {
+        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      }
+      if (isMounted() && complete) props.onClose();
     } catch (err) {
       if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
     } finally {

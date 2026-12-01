@@ -301,8 +301,8 @@ describe('ManageDialog — leave receipts', () => {
     ['conflicting replies for one bot', [{ larkAppId:'cli_a', ok:true }, { larkAppId:'cli_a', ok:false },
         {larkAppId:'cli_b', ok:true}], 'warning', false],
     ['confirmed exit with a malformed cleanup envelope', [
-      { larkAppId: 'cli_a', ok: true, closedSessions: {} }, { larkAppId: 'cli_b', ok: false },
-    ], 'warning', false],
+      { larkAppId: 'cli_a', ok: true, closedSessions: {} }, { larkAppId: 'cli_b', ok: true },
+    ], 'warning', true],
     ['confirmed exit with a malformed cleanup row', [
       { larkAppId: 'cli_a', ok: true, closedSessions: [null] }, { larkAppId: 'cli_b', ok: true },
     ], 'warning', true],
@@ -478,8 +478,126 @@ describe('ManageDialog — leave receipts', () => {
       await flush();
       await flush();
       expect(onReloadGroups).toHaveBeenCalledOnce();
-      expect(toast).toHaveBeenLastCalledWith('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      // 不钉提示文案：断言最后一条提示是字符串且级别为 warning，
+      // 且成功回执（success）先于刷新失败警告出现；刷新 reject 不阻断关闭。
+      const toastCalls = vi.mocked(toast).mock.calls;
+      const lastToast = toastCalls[toastCalls.length - 1];
+      expect(typeof lastToast[0]).toBe('string');
+      expect(lastToast[1]).toEqual({ kind: 'warning' });
+      expect(toastCalls.some(call => call[1]?.kind === 'success')).toBe(true);
       expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
+  it('prefers the HTTP status over a success-shaped result body on a non-2xx response', async () => {
+    const room = chat([member('cli_a'), member('cli_b')]);
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      // HTTP 500 但携带外观成功的逐机器人回执：状态守卫必须先于回执解析生效。
+      return { ok: false, status: 500, json: async () => ({
+        result: [{ larkAppId: 'cli_a', ok: true }, { larkAppId: 'cli_b', ok: true }],
+      }) };
+    }));
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      for (const input of view.root.findAllByProps({ name: 'leave-bot' })) {
+        await act(async () => input.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+      }
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      const toastCalls = vi.mocked(toast).mock.calls;
+      const lastToast = toastCalls[toastCalls.length - 1];
+      expect(lastToast[1]).toEqual({ kind: 'error' });
+      expect(String(lastToast[0])).toContain('HTTP 500');
+      expect(toastCalls.some(call => call[1]?.kind === 'success')).toBe(false);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(view.root.findAllByProps({ name: 'leave-bot' }).map(box => box.props.checked)).toEqual([true, true]);
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
+  it('reports a 2xx response whose body lacks a result array as unconfirmed', async () => {
+    const room = chat([member('cli_a')]);
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      return json({ unexpected: true }); // 200，但没有 result 数组
+    }));
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      await act(async () => view.root.findByProps({ name: 'leave-bot' }).props.onChange({ currentTarget: { checked: true } }));
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      const toastCalls = vi.mocked(toast).mock.calls;
+      const lastToast = toastCalls[toastCalls.length - 1];
+      expect(lastToast[1]).toEqual({ kind: 'error' });
+      expect(String(lastToast[0])).toContain('HTTP 200');
+      expect(onClose).not.toHaveBeenCalled();
+      expect(view.root.findByProps({ name: 'leave-bot' }).props.checked).toBe(true);
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
+  it('refreshes the roster after stale not_in_chat receipts so retries do not loop on the stale id', async () => {
+    const room = chat([member('cli_a')]);
+    let posts = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      posts += 1;
+      return json({ result: [{ larkAppId: 'cli_a', ok: false, error: 'not_in_chat' }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    // 模拟父组件强制刷新后拿到的新快照：陈旧成员已不在群。
+    const onReloadGroups = vi.fn(async () => {
+      room.memberBots = [];
+      return { chats: [room], bots: BOTS };
+    });
+    let view!: TestRenderer.ReactTestRenderer;
+    const renderDialog = () => React.createElement(ManageDialog, { chat: room, tr, onClose, onReloadGroups });
+    await act(async () => { view = TestRenderer.create(renderDialog()); });
+    try {
+      await act(async () => view.root.findByProps({ name: 'leave-bot' }).props.onChange({ currentTarget: { checked: true } }));
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(posts).toBe(1);
+      expect(onReloadGroups).toHaveBeenCalledOnce();
+      expect(vi.mocked(toast).mock.calls[vi.mocked(toast).mock.calls.length - 1][1]).toEqual({ kind: 'error' });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // 父组件以刷新后的名册重渲染：陈旧复选框消失，选择裁剪 effect 收敛状态。
+      await act(async () => { view.update(renderDialog()); });
+      await flush();
+      expect(view.root.findAllByProps({ name: 'leave-bot' })).toHaveLength(0);
+
+      // 再次触发：陈旧 id 已不在在群集合，不会再发出第二个 POST。
+      const button = view.root.findByProps({ id: 'g-leave-btn' });
+      await act(async () => { button.props.onClick(); });
+      await flush();
+      expect(posts).toBe(1);
+      expect(onClose).not.toHaveBeenCalled();
     } finally {
       vi.mocked(confirm).mockResolvedValue(false);
       await act(async () => view.unmount());
