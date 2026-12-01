@@ -464,8 +464,13 @@ async function lookupResult(
       return signal?.aborted ? { ...(last ?? failed), timedOut: true } : failed;
     }
     const status = response.status;
+    // A state receipt is only trusted when it is positively bound to the
+    // requested trigger: every trigger-result state branch (since the feature
+    // shipped in v3.22) echoes the trigger id, so a missing or different id
+    // means the response cannot be attributed to this query and must fail
+    // closed instead of reporting another turn's outcome.
     const valid = response.ok && body?.ok === true
-      && (body.triggerId === undefined || body.triggerId === triggerId)
+      && body.triggerId === triggerId
       && typeof body.state === 'string' && ['running', 'completed', 'failed', 'interrupted', 'not_found'].includes(body.state);
     const diagnostic = body?.ok === false && (body.triggerId === undefined || body.triggerId === triggerId) ? body : null;
     const result: TriggerResponse = valid && body ? body : {

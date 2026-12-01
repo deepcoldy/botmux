@@ -101,7 +101,7 @@ it('returns a malformed lookup error immediately without polling it as a running
 }, 30000);
 
 it('recovers a transient read failure and keeps polling a healthy running task', async () => {
-  replies = [[503, { ok: false, error: 'temporarily unavailable' }], [200, { ok: true, state: 'running' }], [200, { ok: true, state: 'completed', output: { content: 'done' } }]];
+  replies = [[503, { ok: false, error: 'temporarily unavailable' }], [200, { ok: true, state: 'running', triggerId }], [200, { ok: true, state: 'completed', triggerId, output: { content: 'done' } }]];
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('missing test port');
   const probe = await fetch(`http://127.0.0.1:${address.port}/`);
@@ -132,6 +132,14 @@ it('does not expose a mismatched result or accidentally look up the latest turn 
 
 it('keeps an HTTP failure with a misleading completed body out of the caller output', async () => {
   replies = [[503, { ok: true, state: 'completed', triggerId, output: { content: 'unconfirmed output' } }]];
+  const result = await cli('result', id);
+  expect(result).toMatchObject({ code: 1, body: { ok: false } });
+  expect(result.body).not.toHaveProperty('output');
+  expect(requests).toEqual([get]);
+}, 30000);
+
+it('rejects a completed receipt that omits the requested trigger id instead of trusting an unbound turn', async () => {
+  replies = [[200, { ok: true, state: 'completed', output: { content: 'unbound turn output' } }]];
   const result = await cli('result', id);
   expect(result).toMatchObject({ code: 1, body: { ok: false } });
   expect(result.body).not.toHaveProperty('output');
