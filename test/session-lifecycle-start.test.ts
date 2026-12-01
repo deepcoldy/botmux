@@ -306,6 +306,8 @@ import {
   sendWorkerInput,
   admitQueuedActivationTail,
   setActiveSessionsRegistry,
+  getCurrentCliVersion,
+  setCurrentCliVersion,
   suspendWorker,
   currentGatewayCallerOpenId,
   __testOnly_setSuspendBackingVerifier,
@@ -362,6 +364,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
+import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
 
 // 上面那些钩子和配置都按 homedir() 落盘：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
@@ -8533,6 +8536,36 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
       trustedCaller: replyBot,
       queueAfterActiveTurn: true,
     }));
+  });
+});
+
+describe('OpenCode 2 nightly worker init', () => {
+  it.each(['managed', 'adopted', 'unprobed'])('reads the installation selected for a %s launch', mode => {
+    const bin = join(REPO, 'fixture-oc2-' + mode);
+    const runtimeKey = runtimeInstallationKey({ cliId: 'opencode2', cliPathOverride: bin });
+    const previous = getCurrentCliVersion(runtimeKey);
+    const previousFallback = getCurrentCliVersion();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode2', cliPathOverride: bin, wrapperCli: undefined }));
+    try {
+      if (mode !== 'unprobed') setCurrentCliVersion('2 v0.0.0-next-16334', runtimeKey);
+      setCurrentCliVersion('2 v0.0.0-beta-17823');
+      const ds = makeDs();
+      if (mode === 'adopted') {
+        ds.adoptedFrom = { source: 'tmux', tmuxTarget: 'work:0.0', originalCliPid: 4242, sessionId: 'ses_fixture', cliId: 'opencode2', cwd: REPO };
+        expect(forkAdoptWorker(ds)).toBe('accepted');
+      } else {
+        expect(forkWorker(ds, 'hello', false)).toBe(true);
+      }
+      const child = forkMock.mock.results.at(-1)!.value;
+      if (mode !== 'adopted') child.emit('message', { type: 'ready', port: 3456, token: 'fixture' });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init', cliId: 'opencode2', cliPathOverride: bin,
+        cliVersion: mode === 'unprobed' ? 'unknown' : '2 v0.0.0-next-16334',
+      }));
+    } finally {
+      setCurrentCliVersion(previous, runtimeKey);
+      setCurrentCliVersion(previousFallback);
+    }
   });
 });
 
