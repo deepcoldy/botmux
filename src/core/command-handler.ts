@@ -6024,6 +6024,13 @@ export async function handleCommand(
         const adoptBotEnv = botCliId === 'atomcode'
           ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
           : undefined;
+        const targetedAtomcodeCollect = Boolean(directTarget && botCliId === 'atomcode');
+        const collectOpts = (adoptBotEnv || targetedAtomcodeCollect)
+          ? {
+              ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
+              ...(targetedAtomcodeCollect ? { targetId: directTarget } : {}),
+            }
+          : undefined;
         const candidates = await collectAdoptCandidates(
           botCliId,
           botCfgForAdopt?.cliPathOverride,
@@ -6031,7 +6038,7 @@ export async function handleCommand(
           discoverResumableSessionsForBot,
           ADOPT_RESUME_LIMIT,
           botCfgForAdopt?.cliRuntime?.executable,
-          adoptBotEnv ? { botEnv: adoptBotEnv } : undefined,
+          collectOpts,
         );
         const sessions = candidates.sessions;
         const resumable = candidates.resumable;
@@ -6052,10 +6059,9 @@ export async function handleCommand(
           break;
         }
 
-        // A direct `/adopt <id>` must still reach the ID-precise re-query below
-        // when the bounded first collection is empty (e.g. newer candidates starve
-        // the scan caps); that block replies not-found if the precise lookup also
-        // misses. The picker card (no direct target) keeps the empty-list reply.
+        // Keep the `pane_not_found` reply (rather than `no_sessions`) when a
+        // direct `/adopt <id>` misses; the picker card (no direct target) keeps
+        // the empty-list reply.
         if (!directTarget && sessions.length === 0 && resumable.length === 0) {
           await sessionReply(rootId, t('cmd.adopt.no_sessions', undefined, loc));
           break;
@@ -6077,33 +6083,14 @@ export async function handleCommand(
             break;
           }
           // Fall back to a resumable session matched by its CLI-native id (or bare
-          // native AtomCode id, which `atomcode resume` prints without the `acp-` prefix).
-          let resumeTarget = resumable.find(r =>
+          // native AtomCode id, which `atomcode resume` prints without the `acp-`
+          // prefix). For AtomCode, `collectAdoptCandidates` above already narrowed
+          // the disk query directly to `directTarget` with the exact `liveSessionIds`
+          // exclusion set so targets beyond the 20-entry picker cap are reached in a
+          // single pass without an upfront full-store scan.
+          const resumeTarget = resumable.find(r =>
             r.cliSessionId === directTarget
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
-          // The listing above is capped at ADOPT_RESUME_LIMIT for the picker/card
-          // budget, but an explicit `/adopt <id>` is a precise lookup: a target
-          // older than the first page must still be importable. Re-query the
-          // AtomCode adapter with the exact id; it narrows its scan to that id
-          // (same managed-id exclusion and origin/cwd validation) instead of a
-          // full unbounded scan.
-          if (!resumeTarget && botCliId === 'atomcode') {
-            const precise = await discoverResumableSessionsForBot(
-              botCliId,
-              botCfgForAdopt?.cliPathOverride,
-              activeSessions,
-              ADOPT_RESUME_LIMIT,
-              // Reuse the exact live-pane exclusion set from the first collection:
-              // an external running pane's native id is not in activeSessions, so
-              // omitting it here would re-import the live session as history.
-              candidates.liveSessionIds,
-              adoptBotEnv,
-              directTarget,
-            );
-            resumeTarget = precise.find(r =>
-              r.cliSessionId === directTarget
-              || r.cliSessionId === `acp-${directTarget}`);
-          }
           if (resumeTarget) {
             if (ds) await startResumeImportSession(resumeTarget, ds, deps, larkAppId);
             break;
@@ -8518,7 +8505,7 @@ export async function discoverResumableSessionsForBot(
       targetId?: string;
     } = { limit, exclude };
     if (botEnv) options.env = botEnv;
-    if (targetId) options.targetId = targetId;
+    if (targetId !== undefined) options.targetId = targetId;
     return await adapter.listResumableSessions(options);
   } catch {
     return [];

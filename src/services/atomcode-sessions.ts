@@ -406,13 +406,19 @@ async function isRealDirectoryAsync(path: string): Promise<boolean> {
   }
 }
 
-async function readRegularFileBoundedAsync(path: string, maxBytes: number): Promise<string | null> {
+async function readRegularFileBoundedAsync(
+  path: string,
+  maxBytes: number,
+  skipDirCheck = false,
+): Promise<string | null> {
   let handle: fs.FileHandle | undefined;
   try {
-    const bucketDir = dirname(path);
-    const sessionsDir = dirname(bucketDir);
-    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
-      return null;
+    if (!skipDirCheck) {
+      const bucketDir = dirname(path);
+      const sessionsDir = dirname(bucketDir);
+      if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+        return null;
+      }
     }
     handle = await fs.open(
       path,
@@ -447,13 +453,18 @@ type EventsAdoptInspection =
  *  descriptor. Validates newline-terminated line 1 `header` (rejecting UTF-8 BOM),
  *  checks the FIRST meaningful `user_message` for BotMux origin markers, and returns
  *  its cleaned text as the fallback title. */
-async function inspectAtomcodeEventsForAdopt(eventsPath: string): Promise<EventsAdoptInspection> {
+async function inspectAtomcodeEventsForAdopt(
+  eventsPath: string,
+  skipDirCheck = false,
+): Promise<EventsAdoptInspection> {
   let handle: fs.FileHandle | undefined;
   try {
-    const bucketDir = dirname(eventsPath);
-    const sessionsDir = dirname(bucketDir);
-    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
-      return { kind: 'skip' };
+    if (!skipDirCheck) {
+      const bucketDir = dirname(eventsPath);
+      const sessionsDir = dirname(bucketDir);
+      if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+        return { kind: 'skip' };
+      }
     }
     handle = await fs.open(
       eventsPath,
@@ -462,7 +473,10 @@ async function inspectAtomcodeEventsForAdopt(eventsPath: string): Promise<Events
     const st = await handle.stat();
     if (!st.isFile() || st.size <= 0) return { kind: 'skip' };
 
-    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size, MIN_READ_CHUNK_BYTES), 64 * 1024));
+    // Header + first user_message nearly always fit in the first 4 KB; start
+    // small to avoid over-reading 64 KB on every `.events` file, and grow to
+    // 64 KB only if the first chunk does not yield a verdict.
+    let buf = Buffer.allocUnsafe(Math.min(st.size, MIN_READ_CHUNK_BYTES));
     let totalBytes = 0;
     let lineCount = 0;
     let reachedEof = false;
@@ -526,6 +540,15 @@ async function inspectAtomcodeEventsForAdopt(eventsPath: string): Promise<Events
         const verdict = processLine(line, true);
         if (verdict) return verdict;
       }
+
+      if (buf.length < 64 * 1024 && totalBytes !== st.size) {
+        const nextSize = totalBytes < st.size
+          ? Math.min(Math.max(st.size - totalBytes, MIN_READ_CHUNK_BYTES), 64 * 1024)
+          : 64 * 1024;
+        if (nextSize > buf.length) {
+          buf = Buffer.allocUnsafe(nextSize);
+        }
+      }
     }
 
     // Handle a complete trailing non-header line without a final newline when EOF was reached.
@@ -582,6 +605,9 @@ export async function discoverAtomcodeSessions(opts: {
   if (!Number.isFinite(opts.limit) || opts.limit <= 0) return [];
   const targetNativeId = opts.targetId !== undefined ? normalizeAdoptTargetId(opts.targetId) : null;
   if (opts.targetId !== undefined && !targetNativeId) return [];
+  if (targetNativeId && (opts.exclude?.has(`acp-${targetNativeId}`) || opts.exclude?.has(targetNativeId))) {
+    return [];
+  }
 
   const effectiveEnv = opts.env ?? process.env;
   const effectiveDataDir = opts.dataDir?.trim()
@@ -599,51 +625,81 @@ export async function discoverAtomcodeSessions(opts: {
   }
 
   // Phase 1: parallel stat-only sweep across buckets (zero JSON reads yet).
+  // When `targetNativeId` is set, skip `fs.readdir(bucketDir)` completely and
+  // directly `lstat` `<bucketDir>/<targetNativeId>.index` per bucket.
   const rawByNativeId = new Map<string, RawIndexEntry[]>();
   const validBuckets = bucketDirents.filter(b => b.isDirectory() && isValidBucketName(b.name));
 
-  await Promise.all(validBuckets.map(async (bucket) => {
-    const bucketDir = join(sessionsRoot, bucket.name);
-    let fileDirents;
-    try {
-      fileDirents = await fs.readdir(bucketDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    await Promise.all(fileDirents.map(async (file) => {
-      // Dirent.isFile() returns false for symlinks.
-      if (!file.isFile() || !file.name.endsWith('.index')) return;
-      const nativeId = file.name.slice(0, -'.index'.length);
-      if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
-      // Precise direct-ID lookup: ignore every other session's index.
-      if (targetNativeId && nativeId !== targetNativeId) return;
-      const wireId = `acp-${nativeId}`;
-      if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
-
-      const indexPath = join(bucketDir, file.name);
+  if (targetNativeId) {
+    const targetWireId = `acp-${targetNativeId}`;
+    const targetIndexName = `${targetNativeId}.index`;
+    const targetEventsName = `${targetNativeId}.events`;
+    await Promise.all(validBuckets.map(async (bucket) => {
+      const bucketDir = join(sessionsRoot, bucket.name);
+      const indexPath = join(bucketDir, targetIndexName);
       let indexStat;
       try {
         indexStat = await fs.lstat(indexPath);
       } catch {
         return;
       }
-      if (!indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
+      if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
         return;
       }
       const entry: RawIndexEntry = {
-        nativeId,
-        wireId,
+        nativeId: targetNativeId,
+        wireId: targetWireId,
         bucketDir,
         indexPath,
-        eventsPath: join(bucketDir, `${nativeId}.events`),
+        eventsPath: join(bucketDir, targetEventsName),
         mtimeMs: indexStat.mtimeMs,
       };
-      const group = rawByNativeId.get(nativeId);
+      const group = rawByNativeId.get(targetNativeId);
       if (group) group.push(entry);
-      else rawByNativeId.set(nativeId, [entry]);
+      else rawByNativeId.set(targetNativeId, [entry]);
     }));
-  }));
+  } else {
+    await Promise.all(validBuckets.map(async (bucket) => {
+      const bucketDir = join(sessionsRoot, bucket.name);
+      let fileDirents;
+      try {
+        fileDirents = await fs.readdir(bucketDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      await Promise.all(fileDirents.map(async (file) => {
+        // Dirent.isFile() returns false for symlinks.
+        if (!file.isFile() || !file.name.endsWith('.index')) return;
+        const nativeId = file.name.slice(0, -'.index'.length);
+        if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
+        const wireId = `acp-${nativeId}`;
+        if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
+
+        const indexPath = join(bucketDir, file.name);
+        let indexStat;
+        try {
+          indexStat = await fs.lstat(indexPath);
+        } catch {
+          return;
+        }
+        if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
+          return;
+        }
+        const entry: RawIndexEntry = {
+          nativeId,
+          wireId,
+          bucketDir,
+          indexPath,
+          eventsPath: join(bucketDir, `${nativeId}.events`),
+          mtimeMs: indexStat.mtimeMs,
+        };
+        const group = rawByNativeId.get(nativeId);
+        if (group) group.push(entry);
+        else rawByNativeId.set(nativeId, [entry]);
+      }));
+    }));
+  }
 
   // Order unique native IDs by their newest `.index` mtime so Phase 2 inspects
   // only the freshest candidates.
@@ -658,25 +714,41 @@ export async function discoverAtomcodeSessions(opts: {
       b.maxMtimeMs - a.maxMtimeMs
       || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
-  // Phase 2: bounded lazy inspection. Keep a wide cap on cheap `.index` metadata
-  // filters (so hundreds of subagent/empty `.index` files never starve valid
-  // external sessions) and a tighter cap specifically on `.events` stream reads.
+  // Phase 2: bounded lazy inspection in ordered parallel batches. Keep a wide
+  // cap on cheap `.index` metadata filters (so hundreds of subagent/empty
+  // `.index` files never starve valid external sessions) and a tighter cap
+  // specifically on `.events` stream reads. Processing batches strictly in
+  // `orderedGroups` order preserves exact deterministic caps and results.
   const targetPool = Math.max(opts.limit * 3, 30);
   const maxIndexInspected = Math.max(opts.limit * 50, 1_000);
   const maxEventsInspected = Math.max(opts.limit * 10, 100);
-  const collected: ResumableSession[] = [];
-  let indexInspected = 0;
-  let eventsInspected = 0;
-
-  for (const { entries } of orderedGroups) {
-    if (collected.length >= targetPool || indexInspected >= maxIndexInspected || eventsInspected >= maxEventsInspected) {
-      break;
+  const PHASE2_BATCH_SIZE = 12;
+  const verifiedBuckets = new Map<string, Promise<boolean>>();
+  const workingDirExists = new Map<string, Promise<boolean>>();
+  const checkBucketRealDir = (bucketDir: string): Promise<boolean> => {
+    let cached = verifiedBuckets.get(bucketDir);
+    if (!cached) {
+      cached = isRealDirectoryAsync(bucketDir);
+      verifiedBuckets.set(bucketDir, cached);
     }
-    indexInspected += 1;
+    return cached;
+  };
+  const checkWorkingDirExists = (workingDir: string): Promise<boolean> => {
+    let cached = workingDirExists.get(workingDir);
+    if (!cached) {
+      cached = directoryExists(workingDir);
+      workingDirExists.set(workingDir, cached);
+    }
+    return cached;
+  };
 
+  const inspectCandidateGroup = async (
+    entries: RawIndexEntry[],
+  ): Promise<{ inspectedEvents: boolean; session: ResumableSession | null }> => {
     const parsedValid: Array<{ entry: RawIndexEntry; data: Record<string, unknown> }> = [];
     for (const entry of entries) {
-      const raw = await readRegularFileBoundedAsync(entry.indexPath, MAX_ATOMCODE_INDEX_BYTES);
+      if (!(await checkBucketRealDir(entry.bucketDir))) continue;
+      const raw = await readRegularFileBoundedAsync(entry.indexPath, MAX_ATOMCODE_INDEX_BYTES, true);
       if (!raw) continue;
       const parsed = parseAtomcodeIndexRecord(raw, entry.nativeId);
       if (!parsed) continue;
@@ -685,37 +757,68 @@ export async function discoverAtomcodeSessions(opts: {
       // locations as ambiguous, so drop it unconditionally.
       if (parsedValid.length >= 2) break;
     }
-    if (parsedValid.length !== 1) continue;
+    if (parsedValid.length !== 1) return { inspectedEvents: false, session: null };
 
     const { entry, data } = parsedValid[0]!;
     // Restrict /adopt to native interactive user sessions (skip subagent/scheduled/internal).
-    if (data.owner !== undefined && data.owner !== 'native') continue;
-    if (data.origin !== undefined && data.origin !== 'manual') continue;
+    if (data.owner !== undefined && data.owner !== 'native') return { inspectedEvents: false, session: null };
+    if (data.origin !== undefined && data.origin !== 'manual') return { inspectedEvents: false, session: null };
     // Fast-skip empty sessions that never recorded any messages.
-    if (data.message_count === 0) continue;
+    if (data.message_count === 0) return { inspectedEvents: false, session: null };
 
     const workingDir = resumableWorkingDir(data);
-    if (!workingDir) continue;
+    if (!workingDir) return { inspectedEvents: false, session: null };
 
-    eventsInspected += 1;
-    const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath);
-    if (eventsResult.kind !== 'ok') continue;
+    const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath, true);
+    if (eventsResult.kind !== 'ok') return { inspectedEvents: true, session: null };
 
-    if (!(await directoryExists(workingDir))) continue;
+    if (!(await checkWorkingDirExists(workingDir))) return { inspectedEvents: true, session: null };
 
     const nativeTitle = (data.user_renamed === true || data.ai_named === true)
       && typeof data.name === 'string'
       ? truncateTitle(data.name)
       : '';
     const title = nativeTitle || truncateTitle(eventsResult.firstUserPrompt);
-    if (!title) continue;
+    if (!title) return { inspectedEvents: true, session: null };
 
-    collected.push({
-      cliSessionId: entry.wireId,
-      cwd: workingDir,
-      title,
-      lastActivityAt: resolveActivityMs(data, entry.mtimeMs),
-    });
+    return {
+      inspectedEvents: true,
+      session: {
+        cliSessionId: entry.wireId,
+        cwd: workingDir,
+        title,
+        lastActivityAt: resolveActivityMs(data, entry.mtimeMs),
+      },
+    };
+  };
+
+  const collected: ResumableSession[] = [];
+  let indexInspected = 0;
+  let eventsInspected = 0;
+  let cursor = 0;
+
+  while (
+    cursor < orderedGroups.length
+    && collected.length < targetPool
+    && indexInspected < maxIndexInspected
+    && eventsInspected < maxEventsInspected
+  ) {
+    const remainingIndex = maxIndexInspected - indexInspected;
+    const remainingEvents = maxEventsInspected - eventsInspected;
+    const batchCount = Math.min(PHASE2_BATCH_SIZE, orderedGroups.length - cursor, remainingIndex, remainingEvents);
+    const batch = orderedGroups.slice(cursor, cursor + batchCount);
+    cursor += batchCount;
+
+    const results = await Promise.all(batch.map(group => inspectCandidateGroup(group.entries)));
+    for (const res of results) {
+      indexInspected += 1;
+      if (res.inspectedEvents) eventsInspected += 1;
+      if (res.session) {
+        collected.push(res.session);
+        if (collected.length >= targetPool) break;
+      }
+      if (indexInspected >= maxIndexInspected || eventsInspected >= maxEventsInspected) break;
+    }
   }
 
   return collected

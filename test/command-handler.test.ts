@@ -10168,13 +10168,11 @@ describe('handleCommand', () => {
 
           expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
           expect(ds.session.cliSessionId).toBe('acp-old-native');
-          // The capped collection stays the first call without targetId...
+          // Direct `/adopt <id>` on AtomCode narrows straight to targetId in one call
+          // without paying an upfront full-store capped scan.
+          expect(list).toHaveBeenCalledTimes(1);
           expect(list.mock.calls[0]![0].limit).toBe(20);
-          expect(list.mock.calls[0]![0].targetId).toBeUndefined();
-          // ...and the direct miss triggers one ID-precise re-query carrying the bare id.
-          const precise = list.mock.calls.find(call => call[0].targetId === 'old-native');
-          expect(precise).toBeTruthy();
-          expect(precise?.[0].limit).toBe(20);
+          expect(list.mock.calls[0]![0].targetId).toBe('old-native');
         } finally {
           resumeStore.list = undefined;
           if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);

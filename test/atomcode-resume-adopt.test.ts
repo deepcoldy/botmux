@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -815,5 +815,77 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
     const precise = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'old-target' });
     expect(precise.map(r => r.cliSessionId)).toEqual(['acp-old-target']);
     expect(precise[0]?.title).toBe('Old valid target');
+  });
+
+  it('targeted lookup skips per-bucket readdir, short-circuits on exclude, handles >4KB events growth, and forwards targetId through collectAdoptCandidates', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-alpha',
+      nativeId: 'direct-hit',
+      indexOverrides: { updated_at: 50_000 },
+      eventsRaw: [
+        JSON.stringify({ header: { version: 15, id: 'direct-hit', created_at: 1, cwd: workDir } }),
+        JSON.stringify({ seq: 1, event: { kind: 'system_note', text: 'p'.repeat(12_000) } }),
+        JSON.stringify({ seq: 2, event: { kind: 'user_message', turn: 1, text: 'Past 4KB buffer growth prompt' } }),
+      ].join('\n') + '\n',
+    });
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-beta',
+      nativeId: 'unrelated-other',
+      indexOverrides: { updated_at: 60_000 },
+      userMessages: ['Unrelated'],
+    });
+
+    // 1. Targeted lookup reads sessionsRoot once and NEVER calls fs.readdir on bucket subdirectories.
+    const readdirSpy = vi.spyOn(fsp, 'readdir');
+    try {
+      const hit = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-direct-hit' });
+      expect(hit.map(r => ({ id: r.cliSessionId, title: r.title }))).toEqual([
+        { id: 'acp-direct-hit', title: 'Past 4KB buffer growth prompt' },
+      ]);
+      const readdirPaths = readdirSpy.mock.calls.map(c => String(c[0]));
+      expect(readdirPaths).toEqual([join(home, 'sessions')]);
+
+      // 2. Excluded targetId short-circuits before touching the filesystem at all.
+      readdirSpy.mockClear();
+      expect(await discoverAtomcodeSessions({
+        limit: 20, dataDir: home, targetId: 'acp-direct-hit', exclude: new Set(['acp-direct-hit']),
+      })).toEqual([]);
+      expect(await discoverAtomcodeSessions({
+        limit: 20, dataDir: home, targetId: 'direct-hit', exclude: new Set(['direct-hit']),
+      })).toEqual([]);
+      expect(readdirSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+    }
+
+    // 3. Ambiguous multi-bucket duplicate is still dropped on targeted direct-lstat lookup.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-beta',
+      nativeId: 'direct-hit',
+      indexOverrides: { updated_at: 55_000 },
+      userMessages: ['Duplicate copy in second bucket'],
+    });
+    expect(await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-direct-hit' })).toEqual([]);
+
+    // 4. collectAdoptCandidates forwards options.targetId to discoverResumable.
+    let forwardedTarget: string | undefined;
+    await collectAdoptCandidates(
+      'atomcode',
+      undefined,
+      new Map(),
+      async (_cliId, _path, _active, _limit, _exclude, _env, targetId) => {
+        forwardedTarget = targetId;
+        return [];
+      },
+      20,
+      undefined,
+      { targetId: 'acp-direct-hit', enrichLive: async s => s },
+    );
+    expect(forwardedTarget).toBe('acp-direct-hit');
   });
 });

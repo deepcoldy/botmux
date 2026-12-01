@@ -39,6 +39,10 @@ export interface CollectAdoptCandidatesOptions {
   /** Effective bot env for adapters whose on-disk session store relocates with
    *  per-bot env (for example `ATOMCODE_HOME`). */
   botEnv?: NodeJS.ProcessEnv;
+  /** Exact session target for direct `/adopt <id>` lookup. Forwarded to
+   *  `discoverResumable` so adapters that support ID-targeted lookup avoid a
+   *  full on-disk store scan before matching the target. */
+  targetId?: string;
   /** Live-name enrichment, injectable for tests. */
   enrichLive?: (
     sessions: LiveAdoptableSession[],
@@ -79,6 +83,7 @@ export async function collectAdoptCandidates(
     limit?: number,
     extraExclude?: ReadonlySet<string>,
     botEnv?: NodeJS.ProcessEnv,
+    targetId?: string,
   ) => Promise<ResumableSession[]>,
   resumeLimit: number,
   /** Exact live-process identity asserted only by a structured cliRuntime.
@@ -127,9 +132,11 @@ export async function collectAdoptCandidates(
   const enriched = enrichLive(sessions, { deadlineMs: options.deadlineMs });
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
-    ? options.botEnv
-      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
-      : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
+    ? options.targetId !== undefined
+      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      : options.botEnv
+        ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
   return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
 }
