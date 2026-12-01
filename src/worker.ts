@@ -506,7 +506,8 @@ import { terminalInputSubmits, wrapBracketedPaste } from './adapters/cli/tui-inp
 import { WebTerminalInputController, WebTerminalInputWireState } from './core/web-terminal-input-controller.js';
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
-import { refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { refreshCodexTerminalSession, codexTerminalSessionIsBound, codexNativeComposerState } from './services/codex-terminal-session.js';
+import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
 import {
@@ -23795,6 +23796,49 @@ function notifyUncollectedStructuredTurns(turns: readonly CodexPendingTurn[]): v
 
 let pendingStructuredCaptureRetirement: Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'> | undefined;
 
+// Object identity, not just the turn ID: a requeue/restored mark cannot
+// inherit what the old mark saw. No terminal bytes leave this worker.
+const preStartDiagnosticReaders = new WeakMap<CodexPendingTurn, () => PreStartDiagnostic | undefined>();
+
+function prepareCodexPreStartDiagnostic(
+  target: TmuxPipeBackend,
+  turnId: string,
+  input: string,
+  writeIsCurrent: () => boolean,
+): (() => void) | undefined {
+  // Only an isolated foreground submission with no older mark can attribute
+  // a new error. Restored, adopt, RPC, durable and type-ahead paths don't arm.
+  const [mark, other] = codexBridgeQueue.peek();
+  if (!mark || other || mark.turnId !== turnId || mark.started || mark.isLocal
+    || mark.restoredFromJournal || mark.dispatchAttempt !== undefined
+    || currentBotmuxTurnId !== turnId || currentBotmuxDispatchAttempt !== undefined) return;
+  const pid = target.cliPid;
+  const lifetime = cliLifetimeNonce;
+  const writes = cliGenerationTurnWrites;
+  const web = webTerminalInputGeneration;
+  const raw = rawInputWriteGeneration;
+  const interrupt = cliInterruptGeneration;
+  const grid = observedPaneGridRevision;
+  const current = () => writeIsCurrent() && target.cliPid === pid
+    && cliLifetimeNonce === lifetime && cliGenerationTurnWrites === writes
+    && webTerminalInputGeneration === web && rawInputWriteGeneration === raw
+    && cliInterruptGeneration === interrupt && observedPaneGridRevision === grid
+    && currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt === undefined;
+  const before = target.capturePreStartDiagnosticFrame();
+  if (!before || codexNativeComposerState(before, { allowCodex0146Hints: true }) !== 'empty') return;
+  const classify = armPreStartDiagnostic(before, input);
+  return () => {
+    if (!current()) return;
+    preStartDiagnosticReaders.set(mark, () => {
+      if (!current() || mark.started || mark.passedBySuccessor || mark.finalText !== undefined
+        || mark.taskStartedRollbackAtMs !== undefined) return;
+      const after = target.capturePreStartDiagnosticFrame();
+      return after && codexNativeComposerState(after, { allowCodex0146Hints: true }) === 'empty'
+        ? classify(after) : undefined;
+    });
+  };
+}
+
 /** Retired structured inputs must also leave the process-tree send queue.
  * Otherwise a later `botmux send` can promote an already-ended steer and
  * measure its old execution window, including idle time between turns. */
@@ -23904,10 +23948,13 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
           settledByTerminal.add(turn);
         } else if (!turn.isLocal && turn.turnId) {
           if (typeof send === 'function') {
+            const preStartDiagnostic = typeof preStartDiagnosticReaders === 'undefined' ? undefined
+              : preStartDiagnosticReaders.get(turn)?.();
             send({
               type: 'turn_input_superseded',
               turnId: turn.turnId,
-              reason: 'structured_pre_start_expired',
+              reason: turn.passedBySuccessor ? 'bridge_head_of_line_dropped' : 'structured_pre_start_expired',
+              ...(preStartDiagnostic ? { preStartDiagnostic } : {}),
               rememberTerminal: false,
             });
           }
@@ -32704,11 +32751,13 @@ function notifyAmbiguousSubmissionRecovery(
  *  fast transcript append; a failed write must undo only an UNSTARTED mark.
  *  Cleanup itself does not synthesize ready: an unverified mark never blocks,
  *  and any verified pre-start lease is bounded and owns its expiry re-drive. */
-function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number): void {
+function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, diagnoseNoStart = false): void {
   if (!bridgeTurnId) return;
   structuredTurnsWithSubmitNotice.delete(bridgeTurnId);
   const dropped = bridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
   const droppedStructured = codexBridgeQueue.dropPendingTurn(bridgeTurnId, dispatchAttempt);
+  const preStartDiagnostic = diagnoseNoStart && droppedStructured && typeof preStartDiagnosticReaders !== 'undefined'
+    ? preStartDiagnosticReaders.get(droppedStructured)?.() : undefined;
   if (dropped) {
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
     journalBridgeTurnClear(bridgeTurnId, dispatchAttempt);
@@ -35639,6 +35688,10 @@ async function flushPending(): Promise<void> {
             pendingMessages.unshift(item);
           }
           deferredQueueOwned = writeAdapter.writeInputDefersPreparation === true;
+          const tracePreStart = writeAdapter.id === 'codex' && !lastInitConfig?.adoptMode
+            && !durableWrite && !isScheduledWrite && codexBridgeActive
+            && writeBackend instanceof TmuxPipeBackend;
+          let acknowledgePreStartPaste: (() => void) | undefined;
           const transaction = await runAmbiguousSubmissionTransaction(
             writeBackend,
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
@@ -35696,9 +35749,16 @@ async function flushPending(): Promise<void> {
                   const committedIndex = pendingMessages.indexOf(item);
                   if (committedIndex < 0) return false;
                   pendingMessages.splice(committedIndex, 1);
+                  if (tracePreStart && bridgeTurnId && bridgeTurnId === item.turnId
+                    && cliSubmissionInFlight?.composerOwned) {
+                    acknowledgePreStartPaste = prepareCodexPreStartDiagnostic(
+                      writeBackend, bridgeTurnId, submittedText, writeContinuationIsCurrent,
+                    );
+                  }
                   return true;
                 } } : {}),
                 onInputPrepared: content => { submittedText = content; },
+                ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
                 ...(lastInitConfig?.cliId === 'codex'
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),

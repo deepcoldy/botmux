@@ -36,19 +36,40 @@ function classify(line: string): PreStartDiagnostic | undefined {
  * visible, a changed suffix/body/redraw alone cannot prove a new error. */
 export function visiblePreStartDiagnostics(viewport: string): Set<PreStartDiagnostic> {
   const codes = new Set<PreStartDiagnostic>();
-  for (const row of viewport.split('\n').slice(-24)) {
+  for (const row of viewport.split('\n')) {
     const code = classify(row);
     if (code) codes.add(code);
   }
   return codes;
 }
 
-export function newPreStartDiagnostic(
-  before: ReadonlySet<PreStartDiagnostic>, viewport: string, submittedInput: string,
-): PreStartDiagnostic | undefined {
-  // An echoed/pasted prompt can itself contain an error-looking line. Reject
-  // any class also found in the submitted text, even if the TUI added a border.
-  const echoed = new Set(submittedInput.split(/\r?\n/).map(classify));
-  return viewport.split('\n').slice(-24).reverse().map(classify)
-    .find(code => code !== undefined && !before.has(code) && !echoed.has(code));
+/** Exact input can wrap in the terminal, so also reject a class that could
+ * appear in any wrapped row of the submitted prompt. */
+function echoedDiagnosticCategories(input: string): ReadonlySet<PreStartDiagnostic> {
+  const codes = new Set<PreStartDiagnostic>();
+  for (const match of input.matchAll(/(?:API Error:\s*|(?:Error: )?unexpected status\s+)(?:401|403|429|5[0-9]{2})(?=\s|:|$)/gi)) {
+    const code = classify(match[0]);
+    if (code) codes.add(code);
+  }
+  return codes;
+}
+
+export type PreStartDiagnosticFrame = {
+  viewport: string;
+  cursor: { x: number; y: number };
+  pane: string;
+};
+
+/** Keep only categories between the paste and the expiry/read-back. The caller
+ * provides an exact-turn authority fence, independently of the native frame. */
+export function armPreStartDiagnostic(before: PreStartDiagnosticFrame, input: string): (
+  after: PreStartDiagnosticFrame,
+) => PreStartDiagnostic | undefined {
+  const pane = before.pane;
+  const excluded = visiblePreStartDiagnostics(before.viewport);
+  for (const code of echoedDiagnosticCategories(input)) excluded.add(code);
+  return after => after.pane === pane
+    ? after.viewport.split('\n').slice(-24).reverse().map(classify)
+      .find(code => code !== undefined && !excluded.has(code))
+    : undefined;
 }

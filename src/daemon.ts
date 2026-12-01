@@ -32898,8 +32898,6 @@ async function handleThreadReplyAdmitted(
     return;
   }
 
-  if (ds) noteTurnInputActivity(ds, parsed.messageId, turnInputOrder);
-
   // Download attachments
   const effectiveAppId = ds?.larkAppId ?? larkAppId;
   // Same value the turn record below is built from; read here because the
@@ -32932,6 +32930,9 @@ async function handleThreadReplyAdmitted(
   // where the caller is often not the session owner).
   const callerOpenId = inboundSenderOpenId;
   if (ds) {
+    // Resource preparation can still abort. Publish the exact newer input only
+    // once it reaches the same admission boundary as the activity clock.
+    noteTurnInputActivity(ds, parsed.messageId, turnInputOrder);
     markSessionActivity(ds, Date.now(), { human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp });
     // quoteTargetId changes every inbound message (always a new message_id), so
     // — unlike lastCallerOpenId — persist unconditionally. Powers `botmux send`'s
