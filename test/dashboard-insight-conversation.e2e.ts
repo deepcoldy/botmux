@@ -21,6 +21,7 @@ function reply(route: Route, texts: string[] = [], hasMore = false, nextOffset =
   return route.fulfill({ json: { ok: true, conversation: { messages, total: nextOffset + Number(hasMore), hasMore, nextOffset } } });
 }
 
+// 非文本断言：CSS 仅交给 Chromium 渲染，不断言其文本
 describe('Insights conversation replay in Chromium', () => {
   let browser: Browser;
   let page: Page;
