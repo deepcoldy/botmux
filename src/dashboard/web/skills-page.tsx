@@ -1531,15 +1531,16 @@ export function SkillsPage() {
     [skillGraph],
   );
 
+  const inventoryReady = !loading && !loadError;
   const headingActions = (
     <div className="page-heading-actions skills-heading-actions">
       <div className="skills-metric-strip">
-        <span><small>{tr('skills.metricInstalled')}</small><strong>{skills.length}</strong></span>
-        <span><small>{tr('skills.metricPacks')}</small><strong>{packsKnown ? packs.length : '—'}</strong></span>
-        <span><small>{tr('skills.metricBots')}</small><strong>{configuredBotCount}/{bots.length}</strong></span>
-        <span><small>{tr('skills.metricAttached')}</small><strong>{attachedSkillRefCount}</strong></span>
+        <span><small>{tr('skills.metricInstalled')}</small><strong>{inventoryReady ? skills.length : '—'}</strong></span>
+        <span><small>{tr('skills.metricPacks')}</small><strong>{inventoryReady && packsKnown ? packs.length : '—'}</strong></span>
+        <span><small>{tr('skills.metricBots')}</small><strong>{inventoryReady ? `${configuredBotCount}/${bots.length}` : '—'}</strong></span>
+        <span><small>{tr('skills.metricAttached')}</small><strong>{inventoryReady ? attachedSkillRefCount : '—'}</strong></span>
       </div>
-      <div className="skills-issue-strip" role="group" aria-label={tr('skills.issuesLabel')}>
+      {inventoryReady && <div className="skills-issue-strip" role="group" aria-label={tr('skills.issuesLabel')}>
         {danglingSkills.length > 0 && (
           <button
             type="button"
@@ -1572,17 +1573,17 @@ export function SkillsPage() {
             onClick={() => navigateTo({ tab: 'bots', focusBotIds: botsWithIssues })}
           >{tr('skills.issueBotsMissing', { count: botsWithIssues.length })}</button>
         )}
-        {!loading && packsKnown && danglingSkills.length === 0 && unassignedPackIds.length === 0 && botsWithIssues.length === 0 && (
+        {packsKnown && danglingSkills.length === 0 && unassignedPackIds.length === 0 && botsWithIssues.length === 0 && (
           <span className="skills-issue-badge skills-issue-ok" data-skills-healthy>{tr('skills.issueNone')}</span>
         )}
-      </div>
+      </div>}
       <RefreshIconButton id="skills-refresh" label={tr('skills.refresh')} busy={loading} disabled={loading} onClick={() => void refresh()} />
     </div>
   );
 
   const body = (
     <div className="skills-page-stack">
-      {loading ? <LoadingState label={tr('common.loading')} /> : loadError ? <p className="hint-warn">{loadError}</p> : (
+      {loading ? <LoadingState label={tr('common.loading')} /> : loadError ? <p className="hint-warn" role="alert">{loadError}</p> : (
         <>
           {packsError && (
             <p className="hint-warn" data-packs-error role="alert">

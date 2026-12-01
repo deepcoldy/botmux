@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { t } from '../ui.js';
 import type { BotRow, DeliveryMode, NativeSkillGroup, ProjectTrustMode, SkillPackRow, SkillRow } from './types.js';
 
 export interface SkillsData {
@@ -25,11 +26,35 @@ export interface SkillsData {
   setDelivery: React.Dispatch<React.SetStateAction<DeliveryMode>>;
 }
 
+function isStringList(value: unknown): boolean {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+function isSkillRow(row: SkillRow | null): boolean {
+  return typeof row?.name === 'string' && !!row.name.trim()
+    && (row.displayName == null || typeof row.displayName === 'string')
+    && (row.description == null || typeof row.description === 'string')
+    && (row.tags == null || isStringList(row.tags));
+}
+
+function isNativeGroup(group: NativeSkillGroup | null): boolean {
+  return typeof group?.cliId === 'string' && typeof group.rootDir === 'string'
+    && (group.label == null || typeof group.label === 'string')
+    && Array.isArray(group.skills) && group.skills.every(isSkillRow);
+}
+
+function isBotRow(row: BotRow | null): boolean {
+  return typeof row?.larkAppId === 'string' && !!row.larkAppId.trim()
+    && (row.botName == null || typeof row.botName === 'string')
+    && (row.skills?.include == null || isStringList(row.skills.include));
+}
+
 /** Single fetch + refresh cycle for the whole skills page. All four tabs read
  * from this state; no tab issues its own list fetch, so there is exactly one
  * copy of skills/packs/bots and one refresh() that keeps them consistent. */
 export function useSkillsData(options: { apiUnavailableText: string }): SkillsData {
-  const mountedRef = useRef(true);
+  const mounted = useRef(true);
+  const latestRead = useRef(0);
   const [skills, setSkills] = useState<SkillRow[]>([]);
   const [nativeSkillGroups, setNativeSkillGroups] = useState<NativeSkillGroup[]>([]);
   const [bots, setBots] = useState<BotRow[]>([]);
@@ -44,6 +69,8 @@ export function useSkillsData(options: { apiUnavailableText: string }): SkillsDa
   apiUnavailableTextRef.current = options.apiUnavailableText;
 
   const refresh = useCallback(async () => {
+    if (!mounted.current) return;
+    const read = ++latestRead.current;
     setLoading(true);
     try {
       const [skillsRes, botsRes, packsRes] = await Promise.all([
@@ -60,10 +87,18 @@ export function useSkillsData(options: { apiUnavailableText: string }): SkillsDa
         throw new Error(error === 'not_found_yet' || error === 'not_found' ? apiUnavailableTextRef.current : error);
       }
       if (!botsRes.ok) throw new Error(botsBody?.error ?? `bots HTTP ${botsRes.status}`);
-      if (!mountedRef.current) return;
-      setSkills(Array.isArray(skillsBody.skills) ? skillsBody.skills as SkillRow[] : []);
+      if (!Array.isArray(skillsBody?.skills) || !skillsBody.skills.every(isSkillRow)
+        || (skillsBody.nativeSkillGroups != null
+          && (!Array.isArray(skillsBody.nativeSkillGroups) || !skillsBody.nativeSkillGroups.every(isNativeGroup)))) {
+        throw new Error(t('skills.invalidSkillList'));
+      }
+      if (!Array.isArray(botsBody?.bots) || !botsBody.bots.every(isBotRow)) {
+        throw new Error(t('skills.invalidBotList'));
+      }
+      if (read !== latestRead.current) return;
+      setSkills(skillsBody.skills);
       setNativeSkillGroups(Array.isArray(skillsBody.nativeSkillGroups) ? skillsBody.nativeSkillGroups as NativeSkillGroup[] : []);
-      setBots(Array.isArray(botsBody.bots) ? botsBody.bots as BotRow[] : []);
+      setBots(botsBody.bots);
       // Pack failure semantics: only an explicit 404 (older daemon without the
       // pack API) means "no packs". Any other failure (network, 401/403, 5xx)
       // keeps the previous pack data and surfaces packsError — otherwise the
@@ -86,16 +121,19 @@ export function useSkillsData(options: { apiUnavailableText: string }): SkillsDa
       setDelivery(skillsBody.delivery === 'prompt' || skillsBody.delivery === 'native' ? skillsBody.delivery : 'auto');
       setLoadError(null);
     } catch (err: any) {
-      if (mountedRef.current) setLoadError(err?.message ?? String(err));
+      if (read === latestRead.current) setLoadError(err?.message ?? String(err));
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (read === latestRead.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    mountedRef.current = true;
+    mounted.current = true;
     void refresh();
-    return () => { mountedRef.current = false; };
+    return () => {
+      mounted.current = false;
+      latestRead.current += 1;
+    };
   }, [refresh]);
 
   return {
