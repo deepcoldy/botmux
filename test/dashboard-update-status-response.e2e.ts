@@ -24,7 +24,7 @@ describe('recovering from an unreadable version response', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
-  it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'late failure after a good read'] as const)(
+  it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'missing behind flag', 'late failure after a good read'] as const)(
     'keeps settings usable on %s and accepts the next valid response', async fault => {
       const page = await browser.newPage();
       page.setDefaultTimeout(3000);
@@ -45,6 +45,14 @@ describe('recovering from an unreadable version response', () => {
             return route.fulfill({ json: fault === 'missing version fields' ? { ok: true }
               : fault === 'invalid installs' ? { ...status, installs: { multiple: true, entries: null } }
               : fault === 'invalid capability' ? { ...status, updateSupported: 'false', sourceReleaseAvailable: 'false' }
+              : fault === 'unreadable runtime' ? { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] }
+              : fault === 'poisoned backup field' ? { ...status, sourceReleaseBackup: { toString: null } }
+              : fault === 'poisoned runtime key' ? { ...status, cliUpdates: [{ runtimeId: { toString: null }, displayName: 'Codex', binPath: '/bin/codex' }] }
+              : fault === 'missing behind flag' ? {
+                  current: status.current, latest: '3.60.0', localDevInstall: false,
+                  updateSupported: true, updateCommand: status.updateCommand,
+                  node: status.node, installs: status.installs,
+                }
               : { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] } });
           }
           if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
@@ -62,8 +70,24 @@ describe('recovering from an unreadable version response', () => {
           await page.locator('.dashboard-version-message[role=alert]').waitFor();
           expect(await chip.textContent()).toContain('3.59.20');
           expect(await page.locator('.dashboard-version-rollback').count()).toBe(0);
+          expect(await page.locator('.dashboard-version-primary').textContent()).toContain('查看更新方式');
+          // In the retained-failure state the primary action only routes to
+          // settings; it must not POST an update.
           await page.locator('.dashboard-version-primary').click();
           await page.waitForURL('**/#/settings');
+          // The parameterized case also promises recovery on the next valid read:
+          // reopen the popover and re-check against a healthy response.
+          await chip.click();
+          await page.locator('.dashboard-version-popover').waitFor();
+          healthy = true;
+          await page.locator('.dashboard-version-refresh').click();
+          await expect.poll(
+            () => page.locator('.dashboard-version-message').first().textContent(),
+            { timeout: 5000 },
+          ).toContain('3.60.0');
+          expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
+          expect(await page.locator('.dashboard-version-rollback').count()).toBe(1);
+          expect(await page.locator('.dashboard-version-primary').textContent()).toContain('升级并重启');
           expect(errors).toEqual([]);
           expect(writes).toEqual([]);
           return;
@@ -73,6 +97,7 @@ describe('recovering from an unreadable version response', () => {
         expect(await page.locator('.dashboard-version-chip').count()).toBe(0);
         expect(errors).toEqual([]);
         if (fault === 'proxy HTML' && process.env.BOTMUX_UPDATE_STATUS_SCREENSHOT) {
+          // 非文本断言：以下真实 CSS 仅作为样式夹具注入截图页面，测试不断言其源码文本。
           for (const name of ['design-tokens.css', 'style.css']) await page.addStyleTag({ content: readFileSync('src/dashboard/web/' + name, 'utf8') });
           await card.screenshot({ path: process.env.BOTMUX_UPDATE_STATUS_SCREENSHOT });
         }

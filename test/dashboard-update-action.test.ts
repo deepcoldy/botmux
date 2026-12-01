@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  hasDashboardVersionData,
   updateAndRestartBotmux,
   updateResponseNeedsRestart,
   updateActionErrorCode,
@@ -385,5 +386,113 @@ describe('pollUpdateStatus', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('hasDashboardVersionData — malformed version responses', () => {
+  // Shape produced by GET /api/update/status (src/dashboard.ts route) with all
+  // optional sections populated.
+  const validStatus = () => ({
+    current: '3.59.20',
+    latest: '3.60.0',
+    behind: true,
+    versionLookupOk: true,
+    latestSource: 'public',
+    localDevInstall: false,
+    updateSupported: true,
+    rollbackSupported: true,
+    updateCommand: 'botmux update',
+    node: { version: 'v24.22.2', major: 24, required: 22, ok: true },
+    installs: {
+      multiple: false,
+      entries: [{ binPath: '/usr/local/bin/botmux', root: '/usr/local', kind: 'npm-global' }],
+    },
+    sourceReleaseAvailable: false,
+    sourceReleasePending: false,
+    cliUpdates: [{
+      cliId: 'codex',
+      runtimeId: 'codex',
+      displayName: 'Codex',
+      binPath: '/usr/bin/codex',
+      provider: 'auto',
+      managed: true,
+      current: '0.163.0',
+      latest: '0.164.0',
+      updateAvailable: true,
+      updateCommand: 'codex update',
+      lastCheckedAt: 1,
+    }],
+  });
+
+  it('accepts the full real-shaped snapshot', () => {
+    expect(hasDashboardVersionData(validStatus())).toBe(true);
+  });
+
+  it('accepts older responses that omit optional newer fields', () => {
+    const older = {
+      current: '3.50.0',
+      latest: null,
+      behind: false,
+      updateSupported: true,
+      updateCommand: null,
+      node: { version: 'v22.0.0', required: 22, ok: true },
+      installs: { multiple: false, entries: [] },
+    };
+    expect(hasDashboardVersionData(older)).toBe(true);
+  });
+
+  it('rejects non-object bodies such as a proxy HTML page or an empty object', () => {
+    expect(hasDashboardVersionData(null)).toBe(false);
+    expect(hasDashboardVersionData('<!doctype html>')).toBe(false);
+    expect(hasDashboardVersionData({ ok: true })).toBe(false);
+  });
+
+  it('requires behind to be a boolean so a half response cannot read as up to date', () => {
+    const missingBehind = validStatus();
+    delete (missingBehind as { behind?: unknown }).behind;
+    expect(hasDashboardVersionData(missingBehind)).toBe(false);
+    expect(hasDashboardVersionData({ ...validStatus(), behind: 'true' })).toBe(false);
+    expect(hasDashboardVersionData({ ...validStatus(), behind: null })).toBe(false);
+  });
+
+  it('rejects a poisoned sourceReleaseBackup whose coercion throws', () => {
+    // JSON can carry an own `toString: null`; String(value) then throws
+    // "Cannot convert object to primitive value" inside the i18n interpolation
+    // and takes the settings card down with it.
+    expect(hasDashboardVersionData({ ...validStatus(), sourceReleaseBackup: { toString: null } })).toBe(false);
+  });
+
+  it('requires cliUpdates[].runtimeId to be a string (React key coercion)', () => {
+    const entry = validStatus().cliUpdates[0];
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      cliUpdates: [{ ...entry, runtimeId: { toString: null } }],
+    })).toBe(false);
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      cliUpdates: [{ ...entry, runtimeId: 7 }],
+    })).toBe(false);
+  });
+
+  it('rejects wrong-typed capability flags, installs entries, and runtime text', () => {
+    expect(hasDashboardVersionData({ ...validStatus(), updateSupported: 'false' })).toBe(false);
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      installs: { multiple: true, entries: null },
+    })).toBe(false);
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }],
+    })).toBe(false);
+  });
+
+  it('accepts explicit null for optional text fields', () => {
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      latest: null,
+      updateCommand: null,
+      sourceReleaseBackup: null,
+      versionLookupOk: null,
+    })).toBe(true);
   });
 });
