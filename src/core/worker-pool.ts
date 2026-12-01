@@ -153,7 +153,7 @@ import {
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from '../services/statusline-snapshot.js';
-import { notePromptCacheKeepaliveResult, notePromptCacheKeepaliveScreenStatus, promptCacheKeepaliveInFlight, resolvedPromptCacheTtl } from './prompt-cache-keepalive.js';
+import { notePromptCacheKeepalivePersistentReattach, notePromptCacheKeepaliveResult, notePromptCacheKeepaliveScreenStatus, promptCacheKeepaliveInFlight, resetPromptCacheKeepalive, resolvedPromptCacheTtl } from './prompt-cache-keepalive.js';
 import { settleAutoCompactSafeComposerRefusal } from './auto-compact.js';
 import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdleAutoCompactStretch, idleAutoCompactMinutes, invalidateIdleAutoCompactRetryForTurn, noteIdleAutoCompactDirectInput, noteIdleAutoCompactTranscriptClock, noteIdleAutoCompactRefused, noteIdleAutoCompactScreenStatus, noteIdleAutoCompactTurnEnded, supportsIdleAutoCompact } from './idle-auto-compact.js';
 import { parseUnattendedInputRefusal } from './unattended-input-refusal.js';
@@ -27440,6 +27440,7 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored ready from stale/transferring worker generation`);
           break;
         }
+        notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         startupState.ready = true;
         startupState.onPreReadyExit = undefined;
         ds.workerReady = true;
@@ -28994,6 +28995,10 @@ function setupWorkerHandlers(
         // Any real screen frame supersedes the post-terminal fallback: the card
         // is once again driven by live worker evidence.
         if (!ownsLifecycleMutation()) break;
+        // Explicit human work outranks warm-reattach inference. Reset even if an
+        // earlier frame already rebound the old marker to this worker generation.
+        if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
+        else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
@@ -29842,6 +29847,7 @@ function setupWorkerHandlers(
           );
           break;
         }
+        if (ownsLifecycleMutation()) notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         const shotProvenTurn = provenScreenTurnId(
           frameVerdict.source.turnId,
           frameVerdict.source.dispatchAttempt,
