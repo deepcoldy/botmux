@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from './helpers/node-ws.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
@@ -341,7 +341,7 @@ setInterval(() => {}, 1_000);
       ws.once('open', () => { clearTimeout(timer); resolvePromise(); });
       ws.once('error', err => { clearTimeout(timer); rejectPromise(err); });
     });
-    await expect.poll(() => [...viewers]).toEqual([true]);
+    await vi.waitFor(() => expect(viewers).toEqual([true]));
     const secondViewer = new WebSocket(ws.url);
     await new Promise<void>((resolve, reject) => {
       secondViewer.once('open', resolve);
@@ -362,7 +362,7 @@ setInterval(() => {}, 1_000);
     });
     expect(viewers).toEqual([true]);
     secondViewer.close();
-    await expect.poll(() => [...viewers]).toEqual([true, false]);
+    await vi.waitFor(() => expect(viewers).toEqual([true, false]));
 
     // P1-5: a READ socket authorized by a bound capability is closed at the
     // capability's signed expiresAt — read streams no longer outlive their

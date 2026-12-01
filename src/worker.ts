@@ -47216,13 +47216,13 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         return;
       }
       wsClients.add(ws);
+      heartbeat.watch(ws);
       if (wsClients.size === 1) send({ type: 'terminal_viewer_presence', connected: true });
       ws.once('close', () => {
         if (wsClients.delete(ws) && wsClients.size === 0) {
           send({ type: 'terminal_viewer_presence', connected: false });
         }
       });
-      heartbeat.watch(ws);
       // A person is looking at the terminal now.
       awaySummaryFocus.restore('web terminal opened');
       const allowReadOnlyRemoteScroll = canHandleReadOnlyRemoteScroll();
