@@ -30382,6 +30382,7 @@ button.skills-issue-badge:hover {
   min-height: 0;
   overflow: hidden;
 }
+.agent-workbench-page.has-link-status { grid-template-rows: auto minmax(0, 1fr); }
 
 .wb-desktop-layout {
   display: grid;
@@ -31229,6 +31230,16 @@ a.wb-session-row-action { text-decoration: none; }
 /* Keep wheel momentum inside the list: at the boundary it would otherwise chain
    to the host document, which in the Feishu WebView reads as endless scrolling. */
 .wb-session-list { overscroll-behavior: contain; }
+.wb-linked-session-status {
+  flex: none;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  color: var(--text-1);
+  background: var(--bg-l2);
+}
+.wb-linked-session-status p { margin: 0; }
+.wb-linked-session-status button { margin-top: 6px; }
 
 /* Terminal closed: use the whole column we were given rather than leaving a
    dead band beside a 300px rail — the session list is the entire product here. */
