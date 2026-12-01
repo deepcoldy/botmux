@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { WebTerminalInputWireState, type WebTerminalInputController } from '../src/core/web-terminal-input-controller.js';
 import { terminalInputSubmits } from '../src/adapters/cli/tui-input.js';
 import { splitTranscriptEventsByCutoff, type TranscriptEvent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
 import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
@@ -84,6 +85,7 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     lastWebTerminalInputAtMs: 0,
     webTerminalInputGeneration: 0,
     lastWebTerminalSubmitAtMs: 0,
+    lastClaudeAttachSubmit: undefined,
     webTerminalSubmitGeneration: 0,
     lastWrittenCliInput: undefined,
     claudeCompactionInputSnapshot: undefined,
@@ -102,7 +104,7 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     UNREAD_TURN_RELOCATE_RETRIES,
   });
   for (const name of [
-    'scheduleUnreadClaudeTurnLook', 'unreadClaudeTurnUndisturbed', 'recheckUnreadClaudeTurn',
+    'scheduleUnreadClaudeTurnLook', 'unreadClaudeTurnUndisturbed', 'recheckUnreadClaudeTurn', 'claudeAttachSubmittedSince',
     'notifyUnreadClaudeTurn', 'settleUnreadClaudeTurnLookOnSwitch',
   ]) {
     scope[name] = loadWorkerFunction(name, scope);
@@ -191,6 +193,63 @@ describe('worker：空闲压缩期间的输入与漏读通知', () => {
     vi.advanceTimersByTime(LONG);
     w.judge();
     expect(w.notices()).toBe(expected);
+  });
+
+  it.each([
+    ['already attached', 'direct', 'hello\r', 1],
+    ['replayed once the PTY attaches', 'replay', 'hello\r', 1],
+    ['queued and never replayed', 'queued', 'hello\r', 0],
+    ['direct write failed', 'failed', 'hello\r', 0],
+    ['stale before replay', 'stale', 'hello\r', 0],
+    ['hook arrives after the submit', 'late-hook', 'hello\r', 1],
+    ['old attach submit followed by a CLI replacement', 'replaced', 'hello\r', 0],
+    ['submit before a later maintenance span', 'early', 'hello\r', 0],
+    ['typing without Enter', 'direct', 'hello', 0],
+    ['newline inside bracketed paste', 'replay', paste('a\rb'), 0],
+  ] as const)('per-client Web attach: %s', async (_case, mode, data, notices) => {
+    const w = compactionWorker();
+    const ws = { readyState: 1, once: vi.fn() };
+    const write = vi.fn(() => { if (mode === 'failed') throw new Error('closed PTY'); });
+    const queue: unknown[] = [];
+    let current = true;
+    const wire = new WebTerminalInputWireState();
+    Object.assign(w.scope, {
+      WebSocket: { OPEN: 1 }, authedClients: new Set([ws]), workerSessionEventScope: undefined,
+      cliLifetimeNonce: 'attach', cliSpawnGeneration: 1, backend: {},
+      nativeSessionForkPending: () => false, webTerminalInputTargetCurrent: () => current,
+      webTerminalInputWireState: () => wire, cancelDeploymentForTerminalInput: async () => true,
+      codexCliEffortOperation: undefined, noteTerminalEffortInput: vi.fn(),
+      auditTerminalInput: vi.fn(), revokeDeferredClaudePtyAuthority: vi.fn(),
+      supersedeBackgroundAuthorityHold: vi.fn(), invalidateHeldForLiteralWrite: vi.fn(), recheckAfterWebInput: vi.fn(),
+    });
+    const enqueue = loadWorkerFunction<(...args: unknown[]) => 'queued'>('queueWebTerminalAttachInput', w.scope);
+    const replay = loadWorkerFunction<(...args: unknown[]) => void>('replayWebTerminalAttachInput', w.scope);
+    const connect = loadWorkerFunction<(ws: unknown, audit: undefined,
+      write: (target: unknown, data: string, owner: symbol, submits: boolean) => void | 'queued',
+    ) => WebTerminalInputController<unknown>>('makeWebTerminalInputController', w.scope);
+    const attach = connect(ws, undefined, (target, data, owner, submits) => {
+      if (mode === 'queued' || mode === 'stale' || mode === 'replay') return enqueue(ws, queue, target, data, owner, submits);
+      write();
+    });
+    const hookAt = Date.now();
+    const hookIsLate = mode === 'late-hook' || mode === 'replaced' || mode === 'early';
+    if (!hookIsLate) w.compactionSignal(hookAt);
+    if (mode !== 'early' && mode !== 'replaced') w.busy();
+    vi.advanceTimersByTime(500);
+    await attach.accept(data);
+    if (mode === 'replay' || mode === 'stale') {
+      current = mode !== 'stale';
+      replay(ws, queue, { write });
+    }
+    expect(write).toHaveBeenCalledTimes(mode === 'stale' || mode === 'queued' ? 0 : 1);
+    if (mode === 'replaced') w.scope.cliSpawnGeneration = 2;
+    vi.advanceTimersByTime(500);
+    if (hookIsLate) w.compactionSignal(mode === 'early' ? Date.now() : hookAt);
+    if (mode === 'early' || mode === 'replaced') w.busy();
+    vi.advanceTimersByTime(LONG);
+    w.judge();
+    expect(w.notices()).toBe(notices);
+    expect([w.scope.webTerminalSubmitGeneration, w.scope.lastWebTerminalSubmitAtMs]).toEqual([0, 0]);
   });
 
   it.each(['web', 'written', 'pending'])('压缩期间出现 %s 输入时仍报告漏读；重复的开始信号不重置输入快照', (input) => {
