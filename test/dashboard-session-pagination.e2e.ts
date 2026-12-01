@@ -113,6 +113,9 @@ describe('dashboard history pagination in Chromium', () => {
     await page.getByRole('button', { name: '表格', exact: true }).click();
     await page.getByRole('searchbox').fill('monthly reconciliation');
     await page.clock.runFor(350);
+    // 路由命中经 CDP 异步记入 requests；负向断言前留落账窗口，否则门控失效时
+    // 已发出的查询可能在断言之后才入数组，摘掉门控的变异会漏网。
+    await new Promise(resolve => setTimeout(resolve, 500));
     expect(requests).toEqual(['?view=board']);
 
     await page.locator('.sect-sort-trigger[aria-label="机器人"]').click();
