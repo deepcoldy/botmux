@@ -887,15 +887,6 @@
   color: var(--fh-link);
 }
 
-.fh-vote {
-  display: grid;
-  gap: 6px;
-}
-.fh-vote ul {
-  margin: 0;
-  padding-inline-start: 1.4em;
-}
-
 .fh-share-chip {
   display: inline-flex;
   align-items: center;
@@ -1411,6 +1402,15 @@
   border-radius: 8px;
   box-shadow: 0 12px 48px rgba(0, 0, 0, .55);
   object-fit: contain;
+}
+
+.fh-vote {
+  display: grid;
+  gap: 6px;
+}
+.fh-vote ul {
+  margin: 0;
+  padding-inline-start: 1.4em;
 }
 
 /* ── Mobile Responsive ────────────────────────────────────────────────────── */
