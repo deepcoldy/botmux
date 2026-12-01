@@ -46,12 +46,15 @@ async function openTerminal(page: Page) {
 
 const info = { id: 'existing', label: 'Build monitor', target: { kind: 'tmux', session: 'Build monitor' }, createdAt: 1, cols: 80, rows: 24, clients: 0 };
 
-it.each(['unavailable', 'malformed'] as const)('recovers an existing terminal after a %s first inventory without creating one', async fault => {
+it.each(['unavailable', 'malformed', 'bad-shape'] as const)('recovers an existing terminal after a %s first inventory without creating one', async fault => {
   const page = await browser.newPage();
   try {
     const { reads, writes, errors } = await openTerminal(page);
     if (fault === 'unavailable') await reads[0].fulfill({ status: 503 });
-    else await reads[0].fulfill({ contentType: 'text/html', body: '<h1>temporarily offline</h1>' });
+    else if (fault === 'bad-shape') {
+      // HTTP 200 且是合法 JSON，但行结构/目标通不过 readHostTerminalInventory 的校验。
+      await reads[0].fulfill({ json: { terminals: [{ id: 'bad-row', target: { kind: 'mystery' } }] } });
+    } else await reads[0].fulfill({ contentType: 'text/html', body: '<h1>temporarily offline</h1>' });
     const retry = page.getByRole('button', { name: '重新读取终端' });
     await retry.waitFor({ timeout: 2000 });
     if (process.env.BOTMUX_TERM_READ_SCREENSHOT && fault === 'unavailable') {
