@@ -229,8 +229,12 @@ describe('dispatch-policy route: origin claim and output-sink gate', () => {
     && node.expression.expression.getText(ipcSource) === 'ipcRoute'
     && node.expression.arguments[1]?.getText(ipcSource) === "'/api/sessions/:sessionId/project-dispatch-policy'") as ts.ExpressionStatement;
   const auth = ipcSource.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'sessionCliIpcAuth')!;
+  // sessionCliIpcAuth 现为跨模块导出（self-continue 路由在 daemon.ts 复用）；本评测把
+  // 切片放进 new Function 的 with(scope) 作用域，需按 dispatch-legacy-prime /
+  // dispatch-thread-id 同款约定剥掉 export 修饰，否则 ESNext 转译保留 export 会语法错误。
+  const authCode = auth.getText(ipcSource).replace(/^export\s+/, '');
   const policyCode = ts.transpileModule(
-    `${auth.getText(ipcSource)}\nconst handler = ${(route.expression as ts.CallExpression).arguments[2]!.getText(ipcSource)}`,
+    `${authCode}\nconst handler = ${(route.expression as ts.CallExpression).arguments[2]!.getText(ipcSource)}`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } },
   ).outputText;
   const policy = (ds: any, body: Record<string, unknown>, trustedHost: boolean) => {
