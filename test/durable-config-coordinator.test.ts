@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
+import {
+  attributedWriterId,
+  createDurableConfigCoordinator,
+  parseAttributedWriterId,
+} from '../src/services/durable-config-coordinator.js';
 import {
   assertDurableConfigMutationAllowed,
   runDurableConfigMutation,
   setDurableConfigCoordinator,
+  withConfigActor,
 } from '../src/services/durable-config-mutation.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { invalidateGlobalConfigCache, mergeGlobalConfig } from '../src/global-config.js';
@@ -19,7 +24,10 @@ function contentSha256(path: string): string {
 }
 
 function pathSha256(path: string): string {
-  return createHash('sha256').update(resolve(path)).digest('hex');
+  const normalized = resolve(path);
+  return createHash('sha256')
+    .update(join(realpathSync(dirname(normalized)), basename(normalized)))
+    .digest('hex');
 }
 
 async function seedLegacyRecord(
@@ -270,6 +278,94 @@ describe('durable config coordinator', () => {
     });
     invalidateGlobalConfigCache();
     expect(JSON.parse(readFileSync(path, 'utf8')).repoPickerMode).toBe('repos');
+    await store.close();
+  });
+
+  it('reconciles external content drift only with both exact hashes and records actor attribution in the audit record', async () => {
+    const { path, store, coordinator } = fixture();
+    setDurableConfigCoordinator(coordinator);
+    await withConfigActor({ via: 'dashboard', id: 'ou_admin1' }, () => runDurableConfigMutation({
+      scope: 'global',
+      path,
+      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+    }));
+    const committedSha = contentSha256(path);
+    // Simulate out-of-band edit causing content drift.
+    writeFileSync(path, '{"lang":"zh"}\n');
+    const driftedSha = contentSha256(path);
+    expect(await coordinator.inspect({ scope: 'global', path })).toMatchObject({
+      status: 'content_drift',
+      committedSha256: committedSha,
+      fileSha256: driftedSha,
+    });
+    await expect(coordinator.reconcile({
+      scope: 'global',
+      path,
+      expectedCommittedSha256: '0'.repeat(64),
+      expectedFileSha256: driftedSha,
+    })).rejects.toThrow('durable_config_reconcile_committed_sha_mismatch');
+
+    const reconciled = await coordinator.reconcile({
+      scope: 'global',
+      path,
+      expectedCommittedSha256: committedSha,
+      expectedFileSha256: driftedSha,
+      actor: { via: 'config-repair', id: 'ops@example.com' },
+    });
+    expect(reconciled).toMatchObject({ status: 'in_sync', committedSha256: driftedSha });
+
+    const record = await store.readAuxiliaryState('auxiliary::config-cas::global');
+    const audit = (record?.value as { audit?: Array<{ outcome: string; writerId: string }> } | undefined)?.audit ?? [];
+    expect(audit.map(entry => ({ outcome: entry.outcome, actor: parseAttributedWriterId(entry.writerId).actor }))).toEqual([
+      { outcome: 'committed', actor: { via: 'dashboard', id: 'ou_admin1' } },
+      { outcome: 'reconciled_external', actor: { via: 'config-repair', id: 'ops@example.com' } },
+    ]);
+    expect(parseAttributedWriterId(attributedWriterId('owner-1', { via: 'cli', id: 'u1' }))).toEqual({
+      ownerId: 'owner-1',
+      actor: { via: 'cli', id: 'u1' },
+    });
+    await store.close();
+  });
+
+  it('rebinds path identity atomically with or without content drift reconciliation', async () => {
+    const { path, store, coordinator } = fixture();
+    await coordinator.run({
+      scope: 'global',
+      path,
+      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+    });
+    const movedPath = join(dirname(path), 'moved-config.json');
+    writeFileSync(movedPath, '{"lang":"zh"}\n');
+    const inspected = await coordinator.inspect({ scope: 'global', path: movedPath });
+    expect(inspected.status).toBe('path_mismatch');
+
+    // Pure rebind refuses when content also drifted.
+    await expect(coordinator.rebindPath({
+      scope: 'global',
+      path: movedPath,
+      expectedRecordRevision: inspected.recordRevision!,
+      expectedBoundPathSha256: inspected.boundPathSha256!,
+      expectedCurrentPathSha256: inspected.currentPathSha256,
+      expectedCommittedSha256: inspected.committedSha256!,
+      expectedFileSha256: inspected.fileSha256,
+    })).rejects.toThrow('durable_config_rebind_content_drift');
+
+    // Combined rebind + reconcile succeeds atomically.
+    const recovered = await coordinator.rebindPath({
+      scope: 'global',
+      path: movedPath,
+      expectedRecordRevision: inspected.recordRevision!,
+      expectedBoundPathSha256: inspected.boundPathSha256!,
+      expectedCurrentPathSha256: inspected.currentPathSha256,
+      expectedCommittedSha256: inspected.committedSha256!,
+      expectedFileSha256: inspected.fileSha256,
+      reconcileContent: true,
+    });
+    expect(recovered).toMatchObject({
+      status: 'in_sync',
+      boundPathSha256: inspected.currentPathSha256,
+      committedSha256: inspected.fileSha256,
+    });
     await store.close();
   });
 });
