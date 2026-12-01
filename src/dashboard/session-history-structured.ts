@@ -628,7 +628,18 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
     return rawContent ? parseInlineTextParts(rawContent, mentions) : [];
   }
   if (!isPlainObject(parsed)) return [];
-  const { title, content } = resolvePostBody(parsed);
+  const legacy = resolvePostBody(parsed);
+  const { title } = legacy;
+  // Feishu GET flattens Markdown tables and lists into legacy text paragraphs.
+  // Keep the typed projection for mentions, links and media with download keys.
+  const rich = parsed.content_v2;
+  const textOnly = mentions.length === 0 && legacy.content.length > 0 && legacy.content.every(row =>
+    Array.isArray(row) && row.every(node => isPlainObject(node) && node.tag === 'text'
+      && (node.style === undefined || (Array.isArray(node.style) && node.style.length === 0))));
+  const originalMarkdown = Array.isArray(parsed.content) && textOnly && Array.isArray(rich) && rich.length > 0
+    && rich.every(row => Array.isArray(row) && row.length === 1 && isPlainObject(row[0])
+      && row[0].tag === 'md' && typeof row[0].text === 'string' && row[0].text.trim());
+  const content = originalMarkdown ? rich : legacy.content;
   const parts: HistoryMessagePart[] = [];
   if (typeof title === 'string' && title.trim()) {
     parts.push({ type: 'title', text: title.trim() });
