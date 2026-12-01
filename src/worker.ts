@@ -41597,7 +41597,10 @@ async function spawnCliBody(
   // namespaced BOTMUX_LARK_APP_ID injected below; the worker keeps its own
   // bare creds (forkWorker) for lark-upload. See utils/child-env.ts.
   const childEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
-  delete childEnv[CLAUDE_NATIVE_WAKE_MARKER];
+  // Literal key equal to CLAUDE_NATIVE_WAKE_MARKER: this env block is
+  // source-sliced and vm-evaluated by worker-protected-egress-observability
+  // test, whose sandbox does not provide the module import binding.
+  delete childEnv['BOTMUX_CLAUDE_NATIVE_WAKE'];
   // Pair the CLI with the helper from the SAME frozen release. Without this
   // the CLI may lazily locate a helper next to the mutable install entry,
   // which can already be the next version.
