@@ -309,6 +309,58 @@ export async function recordTurnOutcome(
 }
 
 /**
+ * 普通（无 dispatchAttempt）飞书轮的 pre-start lease 在 transcript 出现该轮开始之前
+ * 到期：bridge 已经永远收不到这一轮的回复，且 worker 不会为它发 turn_terminal。
+ * 用这个错误码把本轮结果直接记成中断；线程里的告知仍走既有的 user_notify，不在此处发任何消息。
+ */
+export const NO_TRANSCRIPT_START_ERROR_CODE = 'no_transcript_start';
+
+/**
+ * 普通轮 pre-start lease 到期时，把本轮持久化成 `interrupted / no_transcript_start`。
+ * 丢弃事实只在「这一轮仍确切代表会话现状」时有效， freshness / exact-turn 守卫：
+ *  - 维护轮（自动压缩）、Wait/async/HTTP 等被排除的轮不进群，不能顶掉可见结果；VC 接收会话无任务板；
+ *  - 必须精确命中当前 currentTurnId 与 dispatch high-water 的同一 attempt
+ *    （同 turnId 的数字 attempt 重投是另一段在跑的活）；
+ *  - 这一轮若已拿到自己的 terminal，交给 recordTurnOutcome 的更强结算，不覆盖；
+ *  - 已有结果若与本轮同属一个 absorption 合并组（例如 host 轮已交付），或仍是代表现状的更新一轮结果，
+ *    绝不降级。
+ * 不持久化任何终端画面内容：证据只有错误码这一允许名单事实。
+ */
+export function recordUnstartedTurnExpiry(
+  ds: DaemonSession,
+  claim: { turnId: string; dispatchAttempt?: number; now?: () => number },
+): SessionLastTurn | undefined {
+  if (ds.session.vcMeetingReceiver || !claim.turnId) return undefined;
+  const { turnId } = claim;
+  if (isTurnOutcomeExcluded(ds, turnId)) return undefined;
+  if (ds.currentTurnId !== turnId) return undefined;
+  const currentAttempt = ds.turnDispatchAttemptHighWater?.turnId === turnId
+    ? ds.turnDispatchAttemptHighWater.dispatchAttempt
+    : undefined;
+  if (currentAttempt !== claim.dispatchAttempt) return undefined;
+  // 只有「确实存在且 attempt 精确匹配」的 terminal 才有更强结算；没有 terminal 时
+  // terminal?.dispatchAttempt 也是 undefined，不能让它与普通轮的 undefined attempt 误判相等。
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  if (terminal && terminal.dispatchAttempt === claim.dispatchAttempt) return undefined;
+  const current = normalizeLastTurn(ds.session.lastTurn);
+  if (current) {
+    if (sameMergedTurnGroup(ds, current.turnId, turnId)) return undefined;
+    if (resultStillCurrent(ds, current)) return undefined;
+  }
+  const at = (claim.now ?? Date.now)();
+  const startedAt = turnStarts.get(ds)?.get(turnId);
+  heldBackNoOutput.delete(ds);
+  const lastTurn: SessionLastTurn = {
+    turnId,
+    outcome: 'interrupted',
+    at,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    errorCode: NO_TRANSCRIPT_START_ERROR_CODE,
+  };
+  return commitLastTurn(ds, lastTurn) ? lastTurn : undefined;
+}
+
+/**
  * 最终回复的送达回执晚于结果落盘（投递重试超过等待上限、transcript 滞后补发）时，
  * 把同一轮的「无最终输出」补成「已交付」。只认完全相同的 turnId，且那一轮是正常结束的：
  * 失败、取消的轮即使后来送达了什么，也不是交付。

@@ -815,6 +815,9 @@ import { planChatManagerMutation } from './lead-only.js';
 import { changeChatManager, getChatManagerStatus, setChatManagerLeadOnly } from '../services/chat-manager.js';
 import type { DaemonToWorker, ScheduledTask, ParsedSchedule, ScheduleExecutionPosition, Session } from '../types.js';
 import { sessionAnchorId, isHttpVirtualSession, isHeadlessSessionChatId, larkTransportEnabled, type DaemonSession } from './types.js';
+import { OBSERVE_TERMINAL_TAIL_ROUTE } from '../services/observe-terminal-tail-ipc.js';
+import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
+import { readWorkerObserveTerminalTail } from './worker-pool.js';
 import { isRemoteBackendSession, persistentBackendTargetForSession, probePersistentBackendTarget } from './persistent-backend.js';
 import { recoverFailedTurn, parseFailedTurnRecoveryRequest } from './failed-turn-recovery.js';
 import { projectCoreOnlyHostFacts } from './core-only-host-facts.js';
@@ -2686,6 +2689,19 @@ ipcRoute('GET', '/api/sessions/:sessionId/workspace', async (req, res, params) =
   const force = new URL(req.url!, 'http://localhost').searchParams.get('force') === '1';
   const workspace = await resolveWorkspace(workingDir ?? '', backend, force);
   jsonRes(res, 200, { workingDir, workspace });
+});
+
+// Separate from the dashboard/session-row routes: neither dashboard nor the
+// session relay forwards this host-only path. No terminal data enters a row.
+ipcRoute('GET', OBSERVE_TERMINAL_TAIL_ROUTE, async (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const lines = parseObserveTailLines(params.lines);
+  if (lines === undefined) return jsonRes(res, 400, { error: 'invalid_tail_lines' });
+  const ds = findActiveBySessionId(params.sessionId);
+  const tail = ds ? await readWorkerObserveTerminalTail(ds, lines) : undefined;
+  if (tail === undefined) return jsonRes(res, 503, { error: 'terminal_tail_unavailable' });
+  jsonRes(res, 200, { lines: tail });
 });
 
 ipcRoute('GET', '/api/sessions/:sessionId', (_req, res, params) => {

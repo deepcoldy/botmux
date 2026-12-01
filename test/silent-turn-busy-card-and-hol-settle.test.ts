@@ -140,6 +140,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 
 import { config } from '../src/config.js';
 import { updateMessage } from '../src/im/lark/client.js';
+import * as sessionStore from '../src/services/session-store.js';
 import {
   cachedStreamingCardStatus,
   hasUnsettledAcceptedInput,
@@ -1437,6 +1438,74 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists interrupted/no_transcript_start only for an ordinary pre-start expiry of the exact current turn', async () => {
+    const getSession = vi.mocked(sessionStore.getSession);
+    const updateSession = vi.mocked(sessionStore.updateSession);
+    // The handler test harness mocks the store without rows; the outcome commit
+    // requires an active stored row, mirroring the production guard.
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const expiryWrites = () => updateSession.mock.calls
+      .map(call => call[0] as { lastTurn?: { errorCode?: string } })
+      .filter(session => session.lastTurn?.errorCode === 'no_transcript_start');
+
+    try {
+      // Positive: ordinary (attempt-less) current turn, pre-start lease expiry.
+      const ds = setupDs({ streamCardId: CARD, currentTurnId: 'om_lease_expiry', lastScreenStatus: 'working' });
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_lease_expiry' });
+      updateSession.mockClear();
+      (ds.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_lease_expiry',
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+      expect(expiryWrites()).toHaveLength(1);
+      expect(expiryWrites()[0]!.lastTurn).toMatchObject({
+        turnId: 'om_lease_expiry', outcome: 'interrupted', errorCode: 'no_transcript_start',
+      });
+      killWorker(ds);
+
+      // Negative: the lease expired on a turn that is no longer the exact current turn.
+      const ds2 = setupDs({ streamCardId: CARD, currentTurnId: 'om_running_next', lastScreenStatus: 'working' });
+      (ds2.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_stale_expiry' });
+      updateSession.mockClear();
+      (ds2.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_stale_expiry',
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds2);
+
+      // Negative: durable attempts keep their own ambiguous terminal settlement.
+      const ds3 = setupDs({ streamCardId: CARD, currentTurnId: 'om_durable_expiry', lastScreenStatus: 'working' });
+      (ds3.worker as any).emit('message', {
+        type: 'turn_input_committed', turnId: 'om_durable_expiry', dispatchAttempt: 1,
+      });
+      updateSession.mockClear();
+      (ds3.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_durable_expiry', dispatchAttempt: 1,
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds3);
+
+      // Negative: other superseded reasons never write this outcome for the current turn.
+      const ds4 = setupDs({ streamCardId: CARD, currentTurnId: 'om_rate_limited', lastScreenStatus: 'working' });
+      (ds4.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_rate_limited' });
+      updateSession.mockClear();
+      (ds4.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_rate_limited', reason: 'bridge_rate_limited',
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds4);
+    } finally {
+      getSession.mockReset();
     }
   });
 });

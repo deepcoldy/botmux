@@ -941,6 +941,7 @@ import {
 } from './core/kimi-cache-expiry.js';
 import { isAllowedStuckKeySequence, redactStuckPageTail, stuckScreenTail } from './core/stuck-page-catalog.js';
 import { turnFailureDiagnostics } from './services/turn-failure-diagnostics.js';
+import { parseObserveTailLines } from './services/observe-terminal-tail.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
 import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven } from './utils/transient-snapshot.js';
@@ -55640,9 +55641,45 @@ function clearDeferredSessionReady(): void {
   for (const entry of deferredSessionReady.splice(0)) clearTimeout(entry.timer);
 }
 
+let observeTailReadInFlight = false;
+async function readObserveTerminalTail(msg: Extract<DaemonToWorker, { type: 'observe_terminal_tail' }>): Promise<void> {
+  if (msg.sessionId !== sessionId) return;
+  const target = backend;
+  const lifetime = cliLifetimeNonce;
+  const epoch = cliRestartEpoch;
+  const lines = parseObserveTailLines(msg.lines);
+  const isCurrent = (): boolean => (
+    sessionId === msg.sessionId && backend === target && cliLifetimeNonce === lifetime && cliRestartEpoch === epoch
+    && !cliRestartInProgress && !closeRequested && !closeRequestInFlightId && !preparedCloseRequestId
+    && !shutdownDetachRequestId && !fatalWorkerErrorPending && !parentExitShutdown
+  );
+  let tail: string[] | undefined;
+  if (lines !== undefined && target?.captureRecentText && !observeTailReadInFlight && isCurrent()) {
+    observeTailReadInFlight = true;
+    try {
+      const rows = await target.captureRecentText(lines, {
+        ...process.env, ...lastInitConfig?.env, BOTMUX_LARK_APP_SECRET: lastInitConfig?.larkAppSecret ?? process.env.BOTMUX_LARK_APP_SECRET,
+      });
+      if (isCurrent()) tail = rows;
+    } catch {
+      // Errors from terminal tools may include captured output. Never log them.
+    } finally {
+      observeTailReadInFlight = false;
+    }
+  }
+  if (process.connected) {
+    const reply: WorkerToDaemon = { type: 'observe_terminal_tail_result', requestId: msg.requestId, sessionId: msg.sessionId,
+      ...(tail === undefined ? {} : { lines: tail }) };
+    try { process.send?.(reply, () => {}); } catch { /* parent disconnected */ }
+  }
+}
+
 function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   const msg = raw as DaemonToWorker;
   if (!msg || typeof msg !== 'object') return;
+  // Host-only observation intentionally bypasses the command lifecycle and
+  // must never restore focus, publish worker state or write to the terminal.
+  if (msg.type === 'observe_terminal_tail') return readObserveTerminalTail(msg);
   const binding = workerSessionEventScope?.currentBinding();
   if (workerSessionEventScope && msg.type !== 'init') {
     const admission = admitSessionCommand(msg.type, msg.sessionCommand, binding?.runtime ?? binding?.proposedRuntime, msg.type === 'restart' ? msg.attemptId : undefined);

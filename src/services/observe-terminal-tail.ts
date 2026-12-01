@@ -1,0 +1,273 @@
+/**
+ * Bounded, sanitized capture of a terminal pane's RECENT text for diagnostic
+ * surfaces (observe/adopt helpers, stalled-session cards). Leaf module: it
+ * imports nothing from worker/daemon, so the parsing/sanitizing contract is
+ * unit-testable in isolation and reusable across backends.
+ *
+ * Safety model, in execution order:
+ *   1. strip terminal/SSH-multiplexer control sequences (OSC, DCS/APC, CSI,
+ *      bare ESC, C0/C1 control bytes) — every pattern is linear and only
+ *      DELETES bytes, so stripping can never expand the text;
+ *   2. mask secrets on the FULL captured text (PEM blocks, provider token
+ *      shapes, credential assignments, URL userinfo, every long enough value
+ *      found in the supplied environment) — sanitizing BEFORE clipping means a
+ *      secret can never survive merely because it sat above the line cutoff;
+ *   3. only then split into lines, keep the recent `lines` window, and apply
+ *      the per-line / total output budgets.
+ *
+ * Every mask substitutes a fixed placeholder that is no longer than most
+ * matched secrets, and all output caps are hard, so a hostile or huge pane
+ * cannot produce an unbounded response.
+ */
+
+import { maskFailureText } from '../workflows/v3/draft-failure.js';
+
+/** Default recent-window size when a caller omits/invalidates the count. */
+export const OBSERVE_TAIL_DEFAULT_LINES = 200;
+/** Hard ceiling for any requested line count. */
+export const OBSERVE_TAIL_MAX_LINES = 1000;
+/** Hard floor; counts below one are rejected rather than silently emptied. */
+export const OBSERVE_TAIL_MIN_LINES = 1;
+/** Per-line output cap; longer lines are truncated (never wrapped, never
+ *  expanded with an ellipsis, so the cap is exact). */
+export const OBSERVE_TAIL_MAX_LINE_CHARS = 2000;
+/** Hard cap on the returned UTF-8 rows (including one separator per row). When exceeded,
+ *  the OLDEST surviving lines are dropped first so recency is preserved. */
+export const OBSERVE_TAIL_MAX_BYTES = 256 * 1024;
+/** Native read deadline shared by the backend implementations. A hung
+ *  multiplexer client is SIGKILL-killed at this bound instead of stalling the
+ *  worker event loop. */
+export const OBSERVE_TAIL_READ_TIMEOUT_MS = 2000;
+/** Native read maxBuffer: the capture process itself can never emit more
+ *  than this, so the sanitizer's input is always bounded upstream. */
+export const OBSERVE_TAIL_MAX_BUFFER_BYTES = 1024 * 1024;
+
+/** At most this many environment values become mask needles. */
+const ENV_NEEDLE_MAX_COUNT = 512;
+/** Generic (non-sensitive-named) env values shorter than this are not masked:
+ *  keeps short structural values (paths, flags, ports) from blanking output. */
+const ENV_NEEDLE_GENERIC_MIN_LEN = 16;
+/** Values of sensitive-named variables only need to beat this bar. */
+const ENV_NEEDLE_SENSITIVE_MIN_LEN = 4;
+/** Needles longer than this are matched on this prefix only (still masks the
+ *  bulk of a long secret while bounding regex work). */
+const ENV_NEEDLE_MAX_LEN = 1024;
+
+const REDACTED = '[REDACTED]';
+const REDACTED_PEM = '[REDACTED-PEM]';
+
+const SENSITIVE_NAME_RE = /token|secret|passw(?:or)?d|api[_-]?key|credential|auth|private/i;
+
+/**
+ * Structural, non-secret environment variables whose values routinely appear
+ * in ordinary shell output. They are skipped as mask needles ONLY because
+ * their names are not credential-shaped: a sensitive-looking name always
+ * wins (see SENSITIVE_NAME_RE), e.g. `DB_PASSWORD_PATH` is still masked.
+ */
+const STRUCTURAL_ENV_NAMES = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'LANG', 'LC_ALL',
+  'LC_CTYPE', 'TERM', 'TZ', 'HOSTNAME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
+  'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR', 'EDITOR', 'PAGER', 'COLORTERM',
+]);
+
+/** Provider/credential token shapes, mirroring the proven backstop set in
+ *  core/stuck-page-catalog.ts plus a few common provider prefixes. Every
+ *  pattern is a fixed-shape linear regex. */
+const TOKEN_SHAPES: readonly RegExp[] = [
+  /\bBearer\s+\S+/gi,
+  /\bgh[pousr]_[A-Za-z0-9_]{8,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{8,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{8,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?/g,
+  /\bsk-[A-Za-z0-9_-]{8,}/g,
+];
+
+/** `NAME=value` / `NAME: value` assignments whose NAME is credential-shaped,
+ *  including an optional leading `export `. Keeps the label, hides the value. */
+const CREDENTIAL_ASSIGNMENT_RE =
+  /(\b(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)\S+/gi;
+
+/** URL userinfo (`scheme://user:secret@host`). Keeps scheme/user, hides the
+ *  password component. */
+const URL_USERINFO_RE = /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g;
+
+/** A complete PEM private-key block. */
+const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+/** An unterminated PEM header (capture cut mid-block): hide to end of text. */
+const PEM_UNCLOSED_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+
+export interface SanitizeObserveTailOptions {
+  /**
+   * Environment whose values are treated as secrets and masked wherever they
+   * appear in the tail. The worker passes `process.env` merged with the
+   * session's init env: a token handed to the CLI never comes back out of a
+   * diagnostic, even when no credential-shape regex would recognise it.
+   * Values below the length/entropy bars (see ENV_NEEDLE_* constants) are
+   * ignored so structural variables cannot blank ordinary output.
+   */
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Parse a tail line count coming from either an IPC numeric field or a
+ * decimal string (CLI/HTTP query parameter).
+ *
+ *   - safe positive integers (or decimal strings consisting only of digits)
+ *     are accepted within the configured bounds;
+ *   - floats, negatives, zero, NaN/Infinity, empty/non-decimal strings and
+ *     any other type resolve to `undefined` so the caller can fall back to
+ *     its own default instead of issuing a malformed native read.
+ */
+export function parseObserveTailLines(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < OBSERVE_TAIL_MIN_LINES || value > OBSERVE_TAIL_MAX_LINES) return undefined;
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < OBSERVE_TAIL_MIN_LINES || parsed > OBSERVE_TAIL_MAX_LINES) return undefined;
+    return parsed;
+  }
+  return undefined;
+}
+
+/** Coerce an already-numeric count for internal callers: invalid input falls
+ *  back to {@link OBSERVE_TAIL_DEFAULT_LINES} instead of failing the read. */
+export function clampObserveTailLines(lines: number): number {
+  if (!Number.isSafeInteger(lines) || lines < OBSERVE_TAIL_MIN_LINES) return OBSERVE_TAIL_DEFAULT_LINES;
+  return Math.min(lines, OBSERVE_TAIL_MAX_LINES);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface EnvNeedles {
+  /** Values that fit the needle cap: matched literally. */
+  exact: string[];
+  /** Prefixes of values longer than the cap: the regex extends the mask over
+   *  the rest of the token so the truncated tail cannot stay exposed. */
+  prefix: string[];
+}
+
+/** Build the bounded list of env-value mask needles. Pure and deterministic. */
+function envNeedles(env: Record<string, string | undefined> | undefined): EnvNeedles {
+  const needles: EnvNeedles = { exact: [], prefix: [] };
+  if (!env) return needles;
+  let count = 0;
+  for (const [name, raw] of Object.entries(env)) {
+    if (count >= ENV_NEEDLE_MAX_COUNT) break;
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    const sensitive = SENSITIVE_NAME_RE.test(name);
+    if (!sensitive && STRUCTURAL_ENV_NAMES.has(name)) continue;
+    const minLen = sensitive ? ENV_NEEDLE_SENSITIVE_MIN_LEN : ENV_NEEDLE_GENERIC_MIN_LEN;
+    if (value.length < minLen) continue;
+    // Generic needles must contain a letter: pure numbers/flags/symbols are
+    // too likely to be ordinary output.
+    if (!sensitive && !/[A-Za-z]/.test(value)) continue;
+    count += 1;
+    if (value.length > ENV_NEEDLE_MAX_LEN) {
+      needles.prefix.push(value.slice(0, ENV_NEEDLE_MAX_LEN));
+    } else {
+      needles.exact.push(value);
+    }
+  }
+  // Longest first so a compound value never leaves its longer prefix exposed.
+  needles.exact.sort((a, b) => b.length - a.length);
+  needles.prefix.sort((a, b) => b.length - a.length);
+  return needles;
+}
+
+/**
+ * Sanitize a raw terminal capture into a bounded array of recent plaintext
+ * lines. Never throws: any internal failure degrades to an empty result
+ * rather than crashing the diagnostic path.
+ *
+ * Returns at most `lines` lines (clamped to {@link OBSERVE_TAIL_MAX_LINES},
+ * defaulting to {@link OBSERVE_TAIL_DEFAULT_LINES} when invalid), each no
+ * longer than {@link OBSERVE_TAIL_MAX_LINE_CHARS}, with the joined result
+ * within {@link OBSERVE_TAIL_MAX_BYTES}.
+ */
+export function sanitizeObserveTerminalTail(
+  text: string,
+  lines: number,
+  opts?: SanitizeObserveTailOptions,
+): string[] {
+  try {
+    if (typeof text !== 'string' || text.length === 0) return [];
+    const count = clampObserveTailLines(Number.isFinite(lines) ? lines : NaN);
+
+    // ── Step 1: strip control sequences/bytes (deletions only) ──────────────
+    let clean = text
+      // OSC (titles, OSC-8 hyperlinks, OSC-52 clipboard — the last one can
+      // itself carry secrets, so the whole sequence is removed, not decoded).
+      .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x9c|\x1b\\)?/g, '')
+      // DCS (tmux -CC control protocol), APC/SOS/PM blocks.
+      .replace(/(?:\x1b[\x50\x58\x5e\x5f]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x9c|\x1b\\)?/g, '')
+      // CSI/SGR and cursor sequences.
+      .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '')
+      // Remaining fixed-length ESC commands.
+      .replace(/\x1b[ -/]*[@-~]/g, '')
+      // Any lone ESC byte.
+      .replace(/\x1b/g, '')
+      // C0 controls except TAB and LF; DEL (0x7f) and the C1 range.
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+      // Normalize CRLF / lone CR to LF.
+      .replace(/\r\n?/g, '\n');
+
+    // ── Step 2: mask secrets on the FULL text (before any clipping) ─────────
+    clean = clean
+      .replace(PEM_BLOCK_RE, REDACTED_PEM)
+      .replace(PEM_UNCLOSED_RE, REDACTED_PEM);
+    for (const shape of TOKEN_SHAPES) {
+      shape.lastIndex = 0;
+      clean = clean.replace(shape, REDACTED);
+    }
+    clean = clean
+      .replace(CREDENTIAL_ASSIGNMENT_RE, `$1${REDACTED}`)
+      .replace(URL_USERINFO_RE, `$1${REDACTED}`);
+    const needles = envNeedles(opts?.env);
+    for (const needle of needles.exact) {
+      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    }
+    for (const prefix of needles.prefix) {
+      // Extend over the rest of the whitespace-delimited token: the env value
+      // exceeded ENV_NEEDLE_MAX_LEN, so matching only its prefix would leave
+      // the secret's tail in the output. `\S*` adds no backtracking.
+      clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
+    }
+
+    // Reuse failure-diagnostic masking for wrapped values, quoted credentials,
+    // and signed URL query strings. Normalize remaining tabs after masking.
+    clean = maskFailureText(clean).replace(/\t/g, ' ');
+
+    // ── Step 3: split, clip to the recent window, enforce output budgets ────
+    const rows = clean.split('\n').map(row => row.trimEnd());
+    while (rows.length > 0 && rows[rows.length - 1] === '') rows.pop();
+    const windowed = rows.slice(-count).map(row => (
+      row.length > OBSERVE_TAIL_MAX_LINE_CHARS ? row.slice(0, OBSERVE_TAIL_MAX_LINE_CHARS).replace(/[\uD800-\uDBFF]$/, '') : row
+    ));
+
+    // Drop oldest rows until the joined text fits the total budget. A single
+    // over-long row can never fit (it is already capped at MAX_LINE_CHARS,
+    // which is below MAX_OUTPUT_CHARS), so at least the newest row survives.
+    let total = 0;
+    let keepFrom = 0;
+    for (let i = windowed.length - 1; i >= 0; i -= 1) {
+      const addition = Buffer.byteLength(windowed[i]!) + 1;
+      if (total + addition > OBSERVE_TAIL_MAX_BYTES) {
+        keepFrom = i + 1;
+        break;
+      }
+      total += addition;
+    }
+    return windowed.slice(keepFrom);
+  } catch {
+    // A diagnostic helper must never take down the worker with it.
+    return [];
+  }
+}

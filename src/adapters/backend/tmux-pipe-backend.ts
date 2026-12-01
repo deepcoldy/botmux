@@ -56,6 +56,12 @@ import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
+import {
+  clampObserveTailLines,
+  OBSERVE_TAIL_MAX_BUFFER_BYTES,
+  OBSERVE_TAIL_READ_TIMEOUT_MS,
+  sanitizeObserveTerminalTail,
+} from '../../services/observe-terminal-tail.js';
 
 function shellescape(s: string): string {
   // Single-quote-escape, replacing internal ' with '\''
@@ -2918,6 +2924,47 @@ export class TmuxPipeBackend implements SessionBackend {
           reject(error);
         } else resolve(this.exited ? '' : stdout);
       });
+    });
+  }
+
+  /** Bounded, sanitized read of the pane's recent scrollback (see
+   *  SessionBackend.captureRecentText). One `capture-pane -p -S -<N>`: the
+   *  negative start line asks tmux for only the last N rows of history plus
+   *  the visible pane, never the full scrollback. Plain text (no `-e`) since
+   *  the sanitizer strips control sequences anyway. Never rejects. */
+  captureRecentText(lines: number, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
+    if (this.exited) return Promise.resolve(undefined);
+    const count = clampObserveTailLines(lines);
+    return new Promise((resolve) => {
+      execFile(
+        'tmux',
+        [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget, '-S', `-${count}`],
+        {
+          encoding: 'utf8',
+          timeout: OBSERVE_TAIL_READ_TIMEOUT_MS,
+          killSignal: 'SIGKILL',
+          maxBuffer: OBSERVE_TAIL_MAX_BUFFER_BYTES,
+          env: tmuxEnv(),
+        },
+        (error, stdout) => {
+          if (error) {
+            // Native errors can contain terminal output; never log them.
+            resolve(undefined);
+            return;
+          }
+          if (this.exited) {
+            resolve(undefined);
+            return;
+          }
+          const raw = String(stdout ?? '');
+          if (raw.length === 0) {
+            resolve(undefined);
+            return;
+          }
+          const rows = sanitizeObserveTerminalTail(raw, count, { env });
+          resolve(rows.length > 0 ? rows : undefined);
+        },
+      );
     });
   }
 
