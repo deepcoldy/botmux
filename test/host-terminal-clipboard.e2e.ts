@@ -140,19 +140,21 @@ describe('Dashboard host terminal clipboard', () => {
   });
 
   it('offers a copy button on denial without blocking output, and retries inside the click', async () => {
+    const text = 'manual 🦀';
     await page.evaluate(() => {
       const write = navigator.clipboard.writeText.bind(navigator.clipboard);
       let count = 0;
-      navigator.clipboard.writeText = text => ++count === 1
-        ? Promise.reject(new DOMException('Denied', 'NotAllowedError')) : write(text);
+      navigator.clipboard.writeText = value => ++count === 1
+        ? Promise.reject(new DOMException('Denied', 'NotAllowedError')) : write(value);
     });
-    await output(osc('manual 中文') + '\r\noutput continues');
+    await output(osc(text) + '\r\noutput continues');
     await page.locator('.toast-action').waitFor();
+    expect(await page.locator('.toast-message').textContent()).toContain(`${[...text].length}`);
     expect(await clipboard()).toBe('original clipboard');
     expect(await page.evaluate(() => (window as any).view.term.buffer.active.getLine(1).translateToString(true)))
       .toContain('output continues');
     await page.locator('.toast-action').click();
-    await expect.poll(clipboard).toBe('manual 中文');
+    await expect.poll(clipboard).toBe(text);
     expect(await page.locator('.xterm-helper-textarea').evaluate(el => el === document.activeElement)).toBe(true);
   });
 
@@ -224,5 +226,53 @@ describe('Dashboard host terminal clipboard', () => {
     expect(await clipboard()).toBe('original clipboard');
     await output(osc('new output'));
     await expect.poll(clipboard).toBe('new output');
+  });
+
+  it('converges to the newest text when an older write finishes last', async () => {
+    await page.evaluate(() => {
+      const write = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = text => {
+        if (text === 'first') {
+          return new Promise((resolve, reject) => {
+            (window as any).finishFirst = () => write(text).then(resolve, reject);
+          });
+        }
+        return write(text);
+      };
+    });
+    await output(osc('first'));
+    await page.waitForFunction(() => typeof (window as any).finishFirst === 'function');
+    await output(osc('second'));
+    await expect.poll(clipboard).toBe('second');
+    await page.evaluate(() => (window as any).finishFirst());
+    await expect.poll(clipboard).toBe('second');
+  });
+
+  it('keeps every same-connection manual copy button usable', async () => {
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'));
+    });
+    await output(osc('first'));
+    await page.locator('.toast-action').waitFor();
+    await output(osc('second'));
+    await expect.poll(() => page.locator('.toast-action').count()).toBe(2);
+    await page.locator('.toast-action').first().click();
+    await expect.poll(clipboard).toBe('first');
+    // Positive control: the newer button still copies its own text too.
+    await page.locator('.toast-action').last().click();
+    await expect.poll(clipboard).toBe('second');
+  });
+
+  it('offers manual copy when clipboard permission stays pending', async () => {
+    await page.evaluate(() => {
+      (window as any).nativeWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = () => new Promise(() => {});
+    });
+    await output(osc('pending fallback'));
+    await page.locator('.toast-action').waitFor({ timeout: 8_000 });
+    expect(await clipboard()).toBe('original clipboard');
+    await page.evaluate(() => { navigator.clipboard.writeText = (window as any).nativeWrite; });
+    await page.locator('.toast-action').click();
+    await expect.poll(clipboard).toBe('pending fallback');
   });
 });

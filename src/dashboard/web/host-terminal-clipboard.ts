@@ -10,7 +10,8 @@ export function decodeTerminalClipboard(data: string): string | null {
   if (!encoded || encoded === '?' || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return null;
   try {
     const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // A leading BOM is an encoding marker, not part of the selected text.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
   } catch {
     return null;
   }

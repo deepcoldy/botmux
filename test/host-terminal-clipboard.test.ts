@@ -9,6 +9,8 @@ describe('host terminal OSC 52 payloads', () => {
       expect(decodeTerminalClipboard(`${selection};${encoded}`)).toBe(text);
     }
     expect(decodeTerminalClipboard('c;YQ')).toBe('a');
+    // Treat a leading BOM as an encoding marker rather than clipboard content.
+    expect(decodeTerminalClipboard('c;77u/QQ==')).toBe('A');
   });
 
   it('ignores queries, empty clears and unsupported selections', () => {
