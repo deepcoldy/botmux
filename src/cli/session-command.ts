@@ -380,6 +380,15 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
   const record = sessionRecord(parsed.session);
   if (!record) return fail(`headless session not found: ${parsed.session}`, parsed.json);
 
+  // Validate local input before creating a chat or binding the session.
+  let prompt: string;
+  try {
+    prompt = summaryPrompt(parsed);
+  } catch (error) {
+    return fail(`cannot read summary prompt file: ${error instanceof Error ? error.message : String(error)}`, parsed.json, 2);
+  }
+  if (!prompt.trim()) return fail('summary prompt is empty', parsed.json, 2);
+
   let chatId = parsed.chatId;
   let createGroup: Record<string, unknown> | undefined;
   if (parsed.createGroup) {
@@ -430,7 +439,7 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
     '--session',
     parsed.session,
     '--prompt',
-    summaryPrompt(parsed),
+    prompt,
     '--wait',
     '--json',
   ];
