@@ -259,6 +259,46 @@ describe('Codex-compatible runtime editor', () => {
     return { renderer, root: renderer.root, patchBot };
   }
 
+  it('edits a local launcher, preserves it on failure and explicitly clears it', async () => {
+    const puts: any[] = [];
+    let fail = true;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'PUT') return { ok: true, json: async () => ({ models: [], source: 'static' }) };
+      const body = JSON.parse(String(init.body)); puts.push(body);
+      return { ok: !fail, status: fail ? 500 : 200, json: async () => fail
+        ? { error: 'fixture_save_failed' }
+        : { ok: true, cliId: 'codex', selectionKey: 'codex', model: '', wrapperCli: body.wrapperCli } };
+    }));
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    expect(root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = () => root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    const command = '"/opt/My Tools/launcher" --account "work profile"';
+    act(() => input().props.onChange({ currentTarget: { value: command } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(input().props.value).toBe(command);
+    expect(puts[0]).toMatchObject({ cliId: 'codex', wrapperCli: command });
+    fail = false;
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('codex'));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(puts.at(-1)).toMatchObject({ replaceCliSelection: true });
+  });
+
+  it('does not offer launcher writes to old daemons and blocks invalid commands before PUT', async () => {
+    const request = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ models: [], source: 'static' }) }));
+    vi.stubGlobal('fetch', request);
+    const old = renderAgent({ cliId: 'codex' });
+    expect(old.root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    act(() => input.props.onChange({ currentTarget: { value: '"unclosed' } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(root.findByProps({ 'data-input': 'agentLauncherCommand' }).props['aria-invalid']).toBe(true);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  });
+
   it('sends the Codex profile only when edited, and resets touched state after authoritative clear', async () => {
     const original = globalThis.fetch;
     const requests: any[] = [];

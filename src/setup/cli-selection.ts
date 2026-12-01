@@ -26,6 +26,7 @@ import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { CODEX_REASONING_EFFORTS } from '../services/codex-reasoning-effort.js';
 import { AIDEN_CODEX_SHELL_CONFIG_FILE_ENV } from '../services/aiden-codex-shim.shared.js';
+import { parseLauncherCommand } from '../core/cli-launcher-command.js';
 
 /** 一个用户可选项；wrapperCli 不为空时表示它以该前缀启动（如 `aiden x claude`）。 */
 export interface CliSelectOption {
@@ -307,9 +308,9 @@ export function resolveCliSelection(key: string): ResolvedCliSelection {
 
 // ─── 运行时：通用 wrapperCli 启动前缀（无 wrapper 脚本）────────────────────────
 
-/** 按空格把 wrapperCli 前缀拆成 token（首 token 为 bin）。 */
+/** Split the launcher prefix into literal argv, including quoted paths/values. */
 export function parseWrapperCli(wrapperCli: string): string[] {
-  return wrapperCli.trim().split(/\s+/).filter(Boolean);
+  return parseLauncherCommand(wrapperCli);
 }
 
 /** 识别启动器用的前缀 token：首 token 只取文件名，写成绝对路径（`/opt/aiden/bin/aiden x claude`）

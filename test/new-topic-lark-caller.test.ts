@@ -89,6 +89,12 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     autoCreateSender:{openId:'ou_real_sender',type:'user'},codexAppSteerable:false,
     autoCreateAcceptedInput:undefined,
+    // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
+    // with createSession / currentTurnTitle / startAutoWorktreePending). The eval
+    // only binds this fixture's deps, so supply the same truncated title derived
+    // from the fixture parsed.content (the two auto-create cases use no opening
+    // replacement and no forward seed).
+    autoCreateTitle:(options.replaceOpening ? '' : 'new ticket').substring(0, 50),
     ownerOpenId:'ou_real_sender',
     threadTrustedCaller:verifiedCaller,
   }) : newTopic({

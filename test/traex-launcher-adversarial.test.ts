@@ -660,6 +660,7 @@ describe('TraeX lease lifecycle', () => {
     const lease = {
       snapshot: { snapshot: false, comboKey: '', traexPath: '/adopted/traex' },
       release: vi.fn(async () => {}), abandon: vi.fn(async () => {}), markRunning: vi.fn(async () => {}),
+      markUnknown: vi.fn(async () => {}),
     };
     const scope: Record<string, any> = {
       traexLaunchUsesSharedRuntimeGate: (cfg: any) => !cfg.wrapperCli && cfg.cliLaunchMode !== 'forge-traex',
@@ -667,7 +668,7 @@ describe('TraeX lease lifecycle', () => {
       releaseDirForExecutable: (path: string) => `${path}/..`,
       resolveTraexChildHome: () => '/home/trae', botInjectedEnv: () => ({}),
       isTraexProcess: () => true, readProcessStartIdentity: (pid: number) => `birth-${pid}`,
-      readRunningExeIdentity: () => undefined,
+      captureTraexRunningPidContentIdentity: vi.fn(async () => undefined),
       daemonBirthIdentity: () => ({ daemonPid: 123 }),
       acquireTraexRuntimeOccupancy: vi.fn(async () => ({ kind: 'granted', lease })),
       startTraexSpawnLeaseHeartbeat: vi.fn(), traexRuntimeLeaseContext: undefined,
@@ -688,6 +689,9 @@ describe('TraeX lease lifecycle', () => {
     expect(scope.acquireTraexRuntimeOccupancy).toHaveBeenCalledWith(expect.objectContaining({
       existingRuntime: true, cliPid: 456, cliStart: 'birth-456', fixedPath: true,
     }));
+    expect(scope.captureTraexRunningPidContentIdentity).toHaveBeenCalledWith(456, 'birth-456');
+    await vi.waitFor(() => expect(lease.markUnknown).toHaveBeenCalledWith(456, 'birth-456'));
+    expect(lease.markRunning).not.toHaveBeenCalled();
     await expect(register({ ...cfg, wrapperCli: '/wrapper' })).resolves.toBeUndefined();
     expect(scope.acquireTraexRuntimeOccupancy).toHaveBeenCalledTimes(1);
   });

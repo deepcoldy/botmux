@@ -84,6 +84,27 @@ export async function isInChat(larkAppId: string, chatId: string): Promise<boole
   }
 }
 
+/** 230002 机器人不在群，232009 群已解散。 */
+const BOT_OUT_OF_CHAT_CODES: ReadonlySet<number> = new Set([230002, 232009]);
+
+/**
+ * 机器人在不在群里，只在飞书明确回答时给 true/false；限流、网络错误等拿不准时给 undefined，
+ * 让调用方别把「查不到」当成「不在群」。
+ */
+export async function botInChat(larkAppId: string, chatId: string): Promise<boolean | undefined> {
+  try {
+    const res: any = await larkGet(
+      getBotClient(larkAppId),
+      `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`,
+    );
+    if (res.code === 0 || res.code === undefined) return !!res.data?.is_in_chat;
+    return BOT_OUT_OF_CHAT_CODES.has(res.code) ? false : undefined;
+  } catch (error) {
+    const code = getLarkErrorCode(error);
+    return code !== undefined && BOT_OUT_OF_CHAT_CODES.has(code) ? false : undefined;
+  }
+}
+
 /**
  * Whether a chat is gone for this bot, only on an explicit answer: a dissolved
  * chat still answers with chat_status `dissolved`/`dissolved_save`, and a chat
@@ -433,6 +454,23 @@ export async function deleteChat(
     return { ok: true };
   } catch (e: any) {
     return { ok: false, error: e?.message ?? String(e) };
+  }
+}
+
+/**
+ * Fresh bot member count (`bot_count` of chat.get); undefined when the lookup
+ * fails or the field is missing. Used to read back invites: Feishu can answer a
+ * member-add with code 0 and no invalid ids while nobody actually joined.
+ */
+export async function getChatBotCount(larkAppId: string, chatId: string): Promise<number | undefined> {
+  const client = getBotClient(larkAppId);
+  try {
+    const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    if (res.code !== 0 && res.code !== undefined) return undefined;
+    const n = Number(res.data?.bot_count);
+    return Number.isInteger(n) && n >= 0 ? n : undefined;
+  } catch {
+    return undefined;
   }
 }
 
