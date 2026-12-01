@@ -78,14 +78,16 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const executable = launch.cliRuntime ? runtimePathOverride(launch.cliRuntime)
     : launch.cliPathOverride ?? (inheritsLaunchShape ? botExecutable : undefined);
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
+  const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && cliId === bot.cliId
+  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;
-  // A one-shot probe cannot target a per-session account/profile. Unknown
-  // launchers must not substitute the host's native CLI catalogue either.
-  const canProbe = !session.cliInstanceBinding && !session.existingAppServerEndpoint
+  // A one-shot probe cannot target a per-session account/profile or an
+  // externally launched adopt target. Unknown launchers must not substitute
+  // the host's native CLI catalogue either.
+  const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
     && !session.codexProfile && !configDir && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
   return { key, matchesBot, canProbe };
@@ -105,9 +107,11 @@ export { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN };
 async function detectPickerModels(key: string, botConfig: BotConfig | undefined): Promise<readonly string[] | null> {
   try {
     const probe = modelCatalogProbeContext(key, botConfig, process.env);
+    if (!probe.canProbe) return null;
     return await detectModels(key, {
       runtimeContext: probe.runtimeContext,
       probeEnv: probe.probeEnv,
+      probeSettingsEnv: probe.probeSettingsEnv,
       runtimeExecutable: probe.runtimeExecutable,
       adapterFactory: requestedCliId => createCliAdapterSync(
         requestedCliId,
@@ -115,6 +119,21 @@ async function detectPickerModels(key: string, botConfig: BotConfig | undefined)
       ),
     });
   } catch { return null; }
+}
+
+function pickerUsesBotModels(config: BotConfig, matchesBot: boolean): boolean {
+  return matchesBot && botAcceptsLaunchModel(config)
+    && (!isTtadkWrapper(config.wrapperCli) || ttadkAcceptsModel(config.wrapperCli));
+}
+
+function sessionHasCustomOnlyCatalogue(ds: DaemonSession): boolean {
+  try {
+    const config = getBot(ds.larkAppId).config;
+    return config.customModelsOnly === true
+      && pickerUsesBotModels(config, sessionModelCatalogueContext(ds, config).matchesBot);
+  } catch {
+    return false;
+  }
 }
 
 async function resolvedPickerModels(
@@ -128,18 +147,21 @@ async function resolvedPickerModels(
   };
   const before = getBot(appId).config;
   const launch = context(before);
-  const live = launch.canProbe ? await detectPickerModels(launch.key, launch.matchesBot ? before : undefined) : null;
+  const customOnly = before.customModelsOnly && pickerUsesBotModels(before, launch.matchesBot);
+  const live = launch.canProbe && !customOnly
+    ? await detectPickerModels(launch.key, launch.matchesBot ? before : undefined)
+    : null;
   const config = getBot(appId).config;
   const current = context(config);
+  const useConfigured = pickerUsesBotModels(config, current.matchesBot);
+  const custom = useConfigured ? config.customModels ?? [] : [];
+  const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
+  if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
   const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot && current.canProbe;
   const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
-  const useConfigured = current.matchesBot && botAcceptsLaunchModel(config)
-    && (!isTtadkWrapper(config.wrapperCli) || ttadkAcceptsModel(config.wrapperCli));
-  const custom = useConfigured ? config.customModels ?? [] : [];
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
     .filter((model): model is string => !!model && !models.includes(model));
-  const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   return [...new Set([...custom, ...fallback, ...models].filter(accepts))];
 }
 
@@ -237,7 +259,7 @@ export function buildSessionModelPickerCard(
       ] : [{ tag: 'div', text: { tag: 'plain_text', content: loc === 'en'
         ? 'Choosing a model saves a topic pin. Higher-priority launch overrides remain in effect; otherwise the CLI restarts with conversation history and background terminal tasks stop.'
         : '选择模型会保存话题固定；存在更高优先级覆盖时保留覆盖，否则重启 CLI 并保留对话上下文，后台终端任务会停止。' } }]),
-      {
+      ...(safeModels.length ? [{
         tag: 'action',
         actions: [{
           tag: 'select_static',
@@ -253,7 +275,8 @@ export function buildSessionModelPickerCard(
           })),
           value: { action, ...binding },
         }],
-      },
+      }] : [{ tag: 'markdown', content: t(sessionHasCustomOnlyCatalogue(ds)
+        ? 'card.reply_actions.custom_models_empty' : 'card.reply_actions.model_empty', undefined, loc) }]),
       ...(startupModelOverride ? [{ tag: 'div', text: { tag: 'plain_text',
         content: t('card.session_settings.startup_model_override', undefined, loc) } }] : []),
       ...(pin ? [
@@ -323,12 +346,8 @@ export async function showSessionModelPicker(
     return;
   }
   const models = data.models.filter(model => MODEL_SLUG_PATTERN.test(model));
-  const render = (recipient?: string) => models.length > 0
-    ? buildSessionModelPickerCard(ds, rootId, models,
-      ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, 'session_model_pick', data.load, recipient)
-    : JSON.stringify({ config: { wide_screen_mode: true }, elements: [
-      { tag: 'markdown', content: t('card.reply_actions.model_empty', undefined, loc) },
-    ] });
+  const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, models,
+    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, 'session_model_pick', data.load, recipient);
   await deliverSessionModelPicker(ds, operatorOpenId, render, card => reply(rootId, card, 'interactive'));
 }
 
@@ -342,12 +361,22 @@ export function defaultModelChoices(appId: string): Promise<readonly string[]> {
 }
 
 export async function defaultModelPickerData(appId: string) {
-  const cfg = getBot(appId).config;
-  const key = defaultModelSelectionKey(appId);
-  const [models, load] = await Promise.all([
-    defaultModelChoices(appId), pickerLoad(key, cfg),
-  ]);
-  return { models, load };
+  for (;;) {
+    const cfg = getBot(appId).config;
+    const key = defaultModelSelectionKey(appId);
+    const pickerSnapshot = JSON.stringify([
+      cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels,
+    ]);
+    const [models, load] = await Promise.all([
+      defaultModelChoices(appId), pickerLoad(key, cfg),
+    ]);
+    const current = getBot(appId).config;
+    const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
+    // A strict-to-append flip may have skipped the runtime probe on the first
+    // pass. Never pair choices from one picker configuration with another.
+    if (pickerSnapshot !== JSON.stringify([customModelsOnly, current.customModels])) continue;
+    return { models: customModelsOnly ? current.customModels ?? [] : models, load, customModelsOnly };
+  }
 }
 
 export function buildDefaultModelPickerCard(
@@ -358,12 +387,14 @@ export function buildDefaultModelPickerCard(
   selectionKey: string,
   reasoning?: { cliId: string; effort?: string },
   load?: ModelPickerLoad,
+  customModelsOnly = false,
 ): string {
   const safe = [...models].filter(model => DEFAULT_MODEL_VALUE_PATTERN.test(model));
-  if (currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
+  if (!customModelsOnly && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
   const choices = [{ text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
     ...limitModelOptions(safe, currentModel, true).map(model => ({ text: modelOptionLabel(model, load, loc), value: model }))];
-  const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel : CONFIG_UNSET;
+  const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel
+    : customModelsOnly && currentModel ? undefined : CONFIG_UNSET;
   const efforts = reasoning ? reasoningEffortsForCliModel(reasoning.cliId, currentModel) : [];
   const effortControls = reasoning && isConfigurableReasoningCliId(reasoning.cliId) ? [
     { tag: 'div', text: { tag: 'plain_text', content: t('card.models.effort_title', undefined, loc) } },
@@ -382,7 +413,7 @@ export function buildDefaultModelPickerCard(
     { tag: 'markdown', content: t('card.models.default_title', undefined, loc) },
     { tag: 'div', text: { tag: 'plain_text', content: t('card.models.default_effect', undefined, loc) } },
     { tag: 'action', actions: [{ tag: 'select_static',
-      initial_option: initial,
+      ...(initial !== undefined ? { initial_option: initial } : {}),
       placeholder: { tag: 'plain_text', content: currentModel || t('card.models.cli_default', undefined, loc) },
       options: choices.map(c => ({ text: { tag: 'plain_text', content: c.text }, value: c.value })),
       value: { action: 'models_default_pick', lark_app_id: appId, selection_key: selectionKey, loc },
@@ -410,7 +441,7 @@ export async function showDefaultModelPicker(
     return;
   }
   const selectionKey = defaultModelSelectionKey(appId);
-  const { models, load } = await defaultModelPickerData(appId);
+  const { models, load, customModelsOnly } = await defaultModelPickerData(appId);
   // Reading the catalogue can yield; re-read defaults and permission for display.
   const current = getBot(appId);
   if (!current.resolvedAllowedUsers.includes(operatorOpenId)) {
@@ -421,5 +452,6 @@ export async function showDefaultModelPicker(
     await reply(rootId, t('card.models.changed', undefined, loc));
     return;
   }
-  await reply(rootId, buildDefaultModelPickerCard(appId, models, current.config.model, loc, selectionKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load), 'interactive');
+  await reply(rootId, buildDefaultModelPickerCard(appId, models, current.config.model, loc, selectionKey,
+    { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly), 'interactive');
 }

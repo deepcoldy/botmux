@@ -6,13 +6,13 @@ import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.js';
 import { cocoCacheRoot } from '../../services/coco-paths.js';
-import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
+import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
 import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
 import { traexHistoryMatchDelta } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
 import { traeMigrationDoneMarkers } from './traex.js';
-import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, CliModelDetectionOptions, PtyHandle, StructuredBridgeSpec } from './types.js';
 
 /** Legacy global submit log — CoCo / traecli <0.201.5 appends one JSON line
  *  here on every successful user submit across all sessions (mode:"user").
@@ -50,7 +50,7 @@ function currentFileSize(path: string): number {
  *  whole lines, but only accept lines whose END is past `fromByte` (newly
  *  written / spanning the baseline) so a stale earlier record that happens to
  *  share the prefix can't produce a false positive. */
-function historyDeltaContains(path: string, fromByte: number, prefix: string): boolean {
+function historyDeltaContains(path: string, fromByte: number, expectedContent: string): boolean {
   if (!existsSync(path)) return false;
   let size: number;
   try { size = statSync(path).size; } catch { return false; }
@@ -88,7 +88,7 @@ function historyDeltaContains(path: string, fromByte: number, prefix: string): b
       if (line.includes('"mode":"user"')) {
         try {
           const parsed = JSON.parse(line);
-          if (typeof parsed.content === 'string' && parsed.content.startsWith(prefix)) {
+          if (typeof parsed.content === 'string' && parsed.content === expectedContent) {
             return true;
           }
         } catch {
@@ -111,18 +111,12 @@ async function waitForConfirm(confirm: () => boolean, timeoutMs: number): Promis
   return false;
 }
 
-/** First 40 chars of the original content — used as a prefix match against
- *  the JSON-decoded `content` field of each user-mode line in history.jsonl.
- *  Compare against decoded strings, NOT against raw file bytes: CoCo's Go
- *  marshaller HTML-escapes `<`, `>`, `&` so a JSON-encoded marker wouldn't
- *  match the stored bytes. 40 chars is unique enough across concurrent bots. */
-function submitPrefix(content: string): string {
-  return content.slice(0, 40);
-}
+/** Compare against JSON-decoded full content (not a 40-char prefix) so
+ *  concurrent CoCo sessions whose follow-ups start with identical boilerplate
+ *  (`<botmux_reminder>` / `<role>`) never falsely confirm each other's submit. */
 
-/** CoCo events.jsonl. No `spawn` / `adopt` policy: its path is deterministic from the
- *  botmux session id (attached even before the file exists) and adopt must warn when
- *  the session directory is already gone, so both keep dedicated worker branches. */
+/** CoCo has dedicated worker branches for the live pane's native session at spawn
+ *  and the missing session directory warning on adopt. */
 export const cocoBridgeSpec: StructuredBridgeSpec = {
   drain: (path, offset) => drainCocoEvents(path, offset),
   locate: {
@@ -174,10 +168,10 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     sandboxWritableFiles: env => [traeInstallationIdPath(env)],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, model, disableCliBypass, hideRateLimitModelNudge }) {
+    buildArgs({ sessionId, resume, resumeSessionId, model, disableCliBypass, hideRateLimitModelNudge }) {
       const args: string[] = [];
       if (resume) {
-        args.push('--resume', sessionId);
+        args.push('--resume', cocoResumeSessionId(sessionId, resumeSessionId));
       } else {
         args.push('--session-id', sessionId);
       }
@@ -193,8 +187,8 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
 
-    buildResumeCommand({ sessionId }) {
-      return `coco --resume ${sessionId}`;
+    buildResumeCommand({ sessionId, cliSessionId }) {
+      return `coco --resume ${cocoResumeSessionId(sessionId, cliSessionId)}`;
     },
 
     async writeInput(pty: PtyHandle, content: string) {
@@ -256,14 +250,13 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       const traeHistory = traeHistoryPath();
       const baseByteLegacy = currentFileSize(legacyHistoryPath);
       const baseByteTrae = currentFileSize(traeHistory);
-      const prefix = submitPrefix(content);
 
       // Submit confirmation is ownership-INDEPENDENT: any full-content match
       // in either global submit log proves the Enter committed (mirrors the
       // traex adapter's anyMatch rationale — a foreign-first line or absent
       // pid must never suppress the confirmation).
       const submitConfirmed = (): boolean =>
-        historyDeltaContains(legacyHistoryPath, baseByteLegacy, prefix)
+        historyDeltaContains(legacyHistoryPath, baseByteLegacy, content)
         || traexHistoryMatchDelta(traeHistory, baseByteTrae, content).found;
 
       try {
@@ -360,8 +353,12 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     // 仅 dashboard 在用户选中 coco 时按需调用，不在 daemon/worker 启动路径上；
     // 任何异常（spawn 失败/超时/输出非法）一律 fail-soft 返回 null，picker
     // 回退到上面的 modelChoices。
-    async detectModels(): Promise<readonly string[] | null> {
-      return detectModelsViaExec(this.resolvedBin, ['debug', 'models'], parseDebugModelsJson);
+    // 命令始终按 login shell 解析（resolvedBin）。子进程环境默认沿用本进程；
+    // 只有调用方声明 isolatedEnv（为另行启动的 core 探测，如企微托管 core）
+    // 时才改用传入的 env，不让本进程的环境（含网关凭据）进探测子进程。
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      const env = options?.isolatedEnv ? options.env : undefined;
+      return detectModelsViaExec(this.resolvedBin, ['debug', 'models'], parseDebugModelsJson, env);
     },
   };
 }

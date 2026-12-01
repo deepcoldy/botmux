@@ -116,6 +116,9 @@ export interface SessionEventContext {
   sequence: number;
   scope: ContractScope;
   bindingId?: string;
+  /** Pre-binding launch waits retain the runtime that was current when the
+   * wait began, solely as an episode fence. It never grants runtime authority. */
+  runtimeWaitOrigin?: { runtime?: RuntimeRef };
 }
 export type ContractEvent =
   | { type: 'worker_bound'; worker: WorkerRef }
@@ -133,7 +136,9 @@ export type ContractEvent =
   /** A successor worker re-attached the very CLI process `from` ran in, with
    * the same native conversation, and that process now is `runtime`. */
   | { type: 'execution_reattached'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef }
-  | { type: 'execution_terminal'; execution: ExecutionRef; runtime: RuntimeRef; status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling'; evidence: string; errorCode?: string }
+  /** Native terminals carry their runtime. A current worker may instead cancel
+   *  an exactly identified, superseded input before any runtime was bound. */
+  | { type: 'execution_terminal'; execution: ExecutionRef; runtime?: RuntimeRef; status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling'; evidence: string; errorCode?: string }
   | { type: 'execution_output'; execution: ExecutionRef; output: NonNullable<ExecutionContract['output']>; delivery?: ExecutionContract['deliveries'][number] }
   | { type: 'control_requested'; operation: ControlOperation }
   | { type: 'control_started'; operationId: string }

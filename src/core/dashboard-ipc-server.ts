@@ -1,3 +1,26 @@
+import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
+import { recoveryOutcomeView } from './recovery-outcome.js';
+import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
+import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
+import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
+import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
+import {
+  EXPECTED_CORE_BOOT_HEADER,
+  NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
+  NATIVE_GATEWAY_ROUTE_PATTERNS,
+  type NativeGatewayAskCallbackResponse,
+  type NativeGatewayAsksResponse,
+  type NativeGatewayCoreProfileResponse,
+  type NativeGatewayProgressResponse,
+  type NativeGatewayReminderStateResponse,
+  type NativeGatewaySourceIdentity,
+} from './native-gateway-contract.js';
+import { applyNativeGatewayCoreProfile } from './native-gateway-core-profile.js';
+import { nativeGatewayCoreCredential } from './native-gateway-credential.js';
+import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './runtime-mode.js';
+import {projectCoreOnlyReminderState} from './core-only-reminder-state.js';
+import { getTerminalAdvertisedPort } from './terminal-url.js';
+import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
@@ -46,7 +69,7 @@ import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
 import { resolveWorkspace } from './workspace-metadata.js';
 // src/core/dashboard-ipc-server.ts
-import { canOperate } from '../im/lark/event-dispatcher.js';
+import { canOperate, canTalk } from '../im/lark/event-dispatcher.js';
 import { resolveRunAs } from './run-as.js';
 import {
   DASHBOARD_SCHEDULE_CREATOR_HEADER,
@@ -111,7 +134,7 @@ import {
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
-import { loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
+import { catalogExecutableIdentity, loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
 import { resolvePairedBackendId } from './remote-cli-ids.js';
 import {
@@ -126,6 +149,7 @@ import {
   tmuxServersEnvView,
 } from './session-env-host.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
+import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
 import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
@@ -176,7 +200,7 @@ import { parseGroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
-import { isValidRiffBaseUrl, isValidRiffSandboxCluster } from '../adapters/backend/riff-backend.js';
+import { isValidRiffAgent, isValidRiffBaseUrl, isValidRiffSandboxCluster } from '../adapters/backend/riff-backend.js';
 import { probeScratchCapability } from '../adapters/backend/scratch-capability.js';
 import { ensureBackendAvailable } from '../services/backend-availability.js';
 import type { BackendType } from '../adapters/backend/types.js';
@@ -197,19 +221,21 @@ import {
 } from '../cli/current-actor.js';
 import {
   CURRENT_EXECUTION_ROUTE,
+  CURRENT_EXECUTION_GIT_WEBHOOK_FIELD,
   CURRENT_EXECUTION_CLI_FIELD,
   CURRENT_EXECUTION_ORIGIN_FIELD,
   CURRENT_EXECUTION_SCHEMA,
   CURRENT_EXECUTION_IDENTITY_ROUTE,
   CURRENT_EXECUTION_IDENTITY_SCHEMA,
 } from '../cli/current-execution.js';
-import { isBytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
-import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
+import { isBytedcliIdentityRegion, isBytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
+import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS } from '../platform/credential-grant-budget.js';
 import { resolveDaemonCurrentExecution } from './current-execution.js';
 import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execution-mode.js';
 import { getDashboardAdminOpenIds } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
+  attestPreDispatchGitPeer,
   currentTurnPeerAttestationStable,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
@@ -256,6 +282,22 @@ import { defaultReplyDeliveryFor, effectiveReplyDelivery, supportsTranscriptRepl
 import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery } from '../services/feedback-policy-resolver.js';
 import { prepareReplyCardNativeThinking, replyCardDispatchAttempt } from './turn-reply-card.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
+import {
+  createTurnReplyQuotaTracker,
+  openRelayedTurnReplyRequest,
+  parseRelayedTurnReplyAuthHeaders,
+  recordRelayedTurnReply,
+  RELAYED_TURN_REPLY_BODY_TIMEOUT_MS,
+  RELAYED_TURN_REPLY_HEADERS,
+  RELAYED_TURN_REPLY_MAX_BYTES,
+  RELAYED_TURN_REPLY_MAX_IN_FLIGHT,
+  RELAYED_TURN_REPLY_MAX_IN_FLIGHT_PER_SESSION,
+  RELAYED_TURN_REPLY_ROUTE,
+  signRelayedTurnReplyResponse,
+  verifyRelayedTurnReplyRequestProof,
+  type RelayedTurnReplyKey,
+  type RelayedTurnReplyRequestAuth,
+} from './relayed-turn-reply.js';
 import { FEEDBACK_SEND_LEASE_ROUTE, handleFeedbackSendLeaseRelay } from '../services/feedback-send-lease-relay.js';
 import { resolveNamespaceLocalPid } from './pid-namespace-peer.js';
 import {
@@ -278,6 +320,17 @@ import {
   parseDeferredTopicClaimRequest,
 } from './deferred-topic-claim.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import type { DurableConfigScope } from '../services/durable-config-coordinator.js';
+import {
+  CONFIG_ACTOR_HEADER,
+  decodeConfigActorHeader,
+  inspectDurableConfig,
+  rebindAndReconcileDurableConfig,
+  rebindDurableConfigPath,
+  reconcileDurableConfig,
+  withConfigActor,
+} from '../services/durable-config-mutation.js';
+import { groupContextSettingsStorePath } from '../services/group-context-settings-store.js';
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
@@ -290,7 +343,7 @@ import {
 import { normalizeQuotaFallbackChainConfig } from '../services/quota-fallback-chain.js';
 import { setDefaultLocale, localeForBot, t } from '../i18n/index.js';
 import { isLocale, type Locale } from '../i18n/types.js';
-import { readGlobalConfig, isDispatchTaskTreeCardEnabled, isWorkflowFeatureEnabled, workflowNodeExecutorMode, repoPickerScanOptions } from '../global-config.js';
+import { globalConfigPath, readGlobalConfig, isDispatchTaskTreeCardEnabled, isWorkflowFeatureEnabled, workflowNodeExecutorMode, repoPickerScanOptions } from '../global-config.js';
 import { archiveCodexForCleanup, codexCleanupArchiveEnabled } from '../services/codex-cleanup-archive.js';
 import {
   clearChatReplyMode,
@@ -310,7 +363,8 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession } from './worker-pool.js';
+import { sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
   cancelReadonlyTaskContinuationExplicit,
@@ -324,7 +378,8 @@ import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
 import { isSessionStopped } from './session-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
-import { deliverAuthLink, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
@@ -334,7 +389,7 @@ import { safeRequirementUrl } from './dispatch-task-tree.js';
 import { createDispatchTaskTreeCards, isTaskTreeCardGone, type TaskTreeOrchestrator } from '../services/dispatch-task-tree-card.js';
 import { listDispatchTreeSessionRows } from '../services/dispatch-task-tree-sessions.js';
 import { knownBotAppIds } from '../services/known-bot-app-ids.js';
-import { deleteMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listThreadMessages, listChatMessages, listChatMessagesUntil, listChatBotMembers, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail, type ChatBotMember } from '../im/lark/client.js';
+import { deleteMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
 import { fillNativeTopicId, isNativeTopicId } from './native-topic-id.js';
 import { parseProjectCoordinatorAction } from '../services/project-coordinator.js';
 import { createGroupMessageRecallService } from '../services/group-message-recall-lark.js';
@@ -382,7 +437,7 @@ import {
   readGroupCollaborationMode,
 } from '../services/group-collaboration-mode-store.js';
 import { publishNativeTopicLinkPatchForSession } from './session-activity.js';
-import { parseApiMessage, cardContentHasUpgradeFallback, resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
+import { resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
 import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot } from './session-manager.js';
 import { reconcileResumedStreamingCard } from './resume-streaming-card.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
@@ -467,10 +522,19 @@ import {
 } from '../services/headless-session-store.js';
 import { resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
-import { agentSaveProbePlan, probeAgentSaveAvailability, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
+import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
-import { enrichHistorySenders } from '../dashboard/history-senders.js';
-import { seedSessionHistoryIdentity } from '../dashboard/session-history-identity.js';
+import {
+  handleSessionHistoryGet,
+  handleSessionHistoryMediaGet,
+  handleSessionHistoryMergeForwardGet,
+  handleSessionHistoryReactionsGet,
+  type SessionHistoryRouteDeps,
+} from '../dashboard/session-history-structured.js';
+import {
+  handleImUserBridgeStatusRequest,
+  handleSendAsUserRequest,
+} from '../dashboard/im-user-bridge-api.js';
 import {
   validateCodexAppManagedSendOrigin,
 } from '../utils/codex-app-dispatch-ledger.js';
@@ -480,6 +544,7 @@ import {
   sessionWakeAcquireTimeoutMs,
 } from './session-wake-deadline.js';
 import {
+  hasNonActivationSessionMutationOwnership,
   hasProtectedSessionMutationOwnership,
   protectedSessionMutationReasons,
 } from './session-mutation-guard.js';
@@ -574,6 +639,8 @@ export function setCrossPrincipalInterruptionDisableHandler(
 export interface DurableSessionSendRequest {
   daemonSession: DaemonSession;
   turnId: string;
+  /** Captured before async delivery from the exact scheduled live origin. */
+  frozenScheduledTurnId?: string;
   target: DurableLarkOutboxTarget;
   content: string;
   msgType: string;
@@ -610,6 +677,7 @@ export type DurableSessionLifecycleResult =
       residual: { reason?: string; taskId?: string };
       alreadyClosed?: boolean;
     }
+  | { ok: true; outcome: 'closing'; pending: true; operationId: string }
   | { ok: false; error: string };
 
 let durableSessionLifecycleHandler: ((
@@ -638,10 +706,13 @@ import {
   getBotName,
   type SessionRow,
 } from './dashboard-rows.js';
-import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
+import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation-presets.js';
+import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
+import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -651,8 +722,11 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { recallProvenIdentityContent, refreshSessionIdentity, sessionIdentityMaterialPresent } from './cli-identity.js';
-import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
+import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
   onlyOwnerSpoke,
@@ -685,12 +759,18 @@ import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { currentLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
-import { capabilityOfTool } from './identity-policy.js';
-import { reasonTag, platformAuthorizeUrl } from './platform-credential-source.js';
+import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
+import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
+import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
+import { createProductionBytedcliBroker, type BytedcliBroker, type BytedcliHostLayout } from './bytedcli-broker.js';
+import { bytedcliSessionWasStrict, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
+import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
+import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl } from './platform-credential-source.js';
+import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
 import { requestUnattendedAuthorization, noticeUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider } from './capability-authorization.js';
-import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
+import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
 import { boundLarkPlatformPolicy, platformAuthRequestRedirect, resolveBoundLarkUserCredential } from './lark-tool-platform-credential.js';
 import type { ReplyStyleConfig } from '../im/lark/reply-card-style.js';
 import {
@@ -773,6 +853,7 @@ type HeadlessReasoningEffort = NonNullable<HeadlessSessionRecord['reasoningEffor
 export interface IpcServerHandle {
   port: number;
   close: () => Promise<void>;
+  retireBytedcliSession: (sessionId: string, workerGeneration?: number) => Promise<void>;
 }
 
 export type Handler = (
@@ -806,6 +887,24 @@ export function ipcRoute(method: string, path: string, handler: Handler): void {
     '^' + path.replace(/:([a-zA-Z]+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$',
   );
   routes.push({ method: method.toUpperCase(), pattern, keys, handler });
+}
+
+/**
+ * EXPECTED_CORE_BOOT_HEADER pins a request to one boot of a core-only
+ * service (a native gateway / its Dashboard sends it so a restarted core, or a
+ * different daemon now owning the port, can never act on a stale session id).
+ * Requests without the header — every fleet caller — pass unchanged. A request
+ * carrying it passes only on a core-only service whose current boot id matches;
+ * any other daemon, including a fleet daemon, answers 409 rather than serve a
+ * caller that expected a specific core.
+ */
+function coreBootMismatch(
+  header: string | string[] | undefined,
+  coreOnly: boolean,
+  bootId: string,
+): boolean {
+  if (header === undefined) return false;
+  return !coreOnly || header !== bootId;
 }
 
 const groupSendStorePath = (larkAppId: string): string => join(config.session.dataDir, `group-sends-${larkAppId}.json`);
@@ -921,6 +1020,7 @@ function ipcErrorText(err: unknown): string {
 function rejectProtectedSessionMutation(
   res: ServerResponse,
   values: readonly (DaemonSession | Session)[],
+  opts: { allowActivationReplay?: boolean } = {},
 ): boolean {
   const bySessionId = new Map<string, {
     sessionId: string;
@@ -930,6 +1030,7 @@ function rejectProtectedSessionMutation(
     reasons: ReturnType<typeof protectedSessionMutationReasons>;
   }>();
   for (const value of values) {
+    if (opts.allowActivationReplay && !hasNonActivationSessionMutationOwnership(value)) continue;
     const session = 'session' in value ? value.session : value;
     const reasons = protectedSessionMutationReasons(value);
     if (reasons.length === 0) continue;
@@ -958,6 +1059,151 @@ function rejectProtectedSessionMutation(
   });
   return true;
 }
+
+function durableConfigScope(value: string | null): DurableConfigScope | undefined {
+  return value === 'bots' || value === 'global' || value === 'group-context' ? value : undefined;
+}
+
+function durableConfigPath(scope: DurableConfigScope): string {
+  if (scope === 'bots') return requireConfigPath();
+  if (scope === 'global') return globalConfigPath();
+  return groupContextSettingsStorePath();
+}
+
+function durableConfigErrorStatus(error: string): number {
+  if (error === 'durable_config_coordinator_unavailable') return 503;
+  if (error.startsWith('durable config ')) return 400;
+  if (error.includes('_mismatch') || error.includes('_content_drift') || error.includes('_not_drifted')
+      || error.includes('_uninitialized') || error.includes('_requires_committed_v2')
+      || error === 'durable_config_busy') return 409;
+  return 500;
+}
+
+ipcRoute('GET', '/api/durable-config-cas', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'durable_config_cas_unauthorized' });
+  }
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const scope = durableConfigScope(url.searchParams.get('scope'));
+  if (!scope) return jsonRes(res, 400, { ok: false, error: 'invalid_scope' });
+  try {
+    const inspection = await inspectDurableConfig({ scope, path: durableConfigPath(scope) });
+    jsonRes(res, 200, { ok: true, inspection });
+  } catch (error) {
+    const detail = ipcErrorText(error);
+    jsonRes(res, durableConfigErrorStatus(detail), { ok: false, error: detail });
+  }
+}));
+
+ipcRoute('POST', '/api/durable-config-cas', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'durable_config_cas_unauthorized' });
+  }
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const scope = durableConfigScope(url.searchParams.get('scope'));
+  if (!scope) return jsonRes(res, 400, { ok: false, error: 'invalid_scope' });
+  const body = await readJsonBodyOrBadJson<{
+    expectedCommittedSha256?: unknown;
+    expectedFileSha256?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  if (typeof body.expectedCommittedSha256 !== 'string'
+      || typeof body.expectedFileSha256 !== 'string') {
+    return jsonRes(res, 400, { ok: false, error: 'expected_hashes_required' });
+  }
+  try {
+    const inspection = await reconcileDurableConfig({
+      scope,
+      path: durableConfigPath(scope),
+      expectedCommittedSha256: body.expectedCommittedSha256,
+      expectedFileSha256: body.expectedFileSha256,
+    });
+    jsonRes(res, 200, { ok: true, inspection });
+  } catch (error) {
+    const detail = ipcErrorText(error);
+    jsonRes(res, durableConfigErrorStatus(detail), { ok: false, error: detail });
+  }
+}));
+
+ipcRoute('POST', '/api/durable-config-cas/rebind-path', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'durable_config_cas_unauthorized' });
+  }
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const scope = durableConfigScope(url.searchParams.get('scope'));
+  if (!scope) return jsonRes(res, 400, { ok: false, error: 'invalid_scope' });
+  const body = await readJsonBodyOrBadJson<{
+    expectedRecordRevision?: unknown;
+    expectedBoundPathSha256?: unknown;
+    expectedCurrentPathSha256?: unknown;
+    expectedCommittedSha256?: unknown;
+    expectedFileSha256?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  if (!Number.isSafeInteger(body.expectedRecordRevision)
+      || Number(body.expectedRecordRevision) < 1
+      || typeof body.expectedBoundPathSha256 !== 'string'
+      || typeof body.expectedCurrentPathSha256 !== 'string'
+      || typeof body.expectedCommittedSha256 !== 'string'
+      || typeof body.expectedFileSha256 !== 'string') {
+    return jsonRes(res, 400, { ok: false, error: 'expected_rebind_proof_required' });
+  }
+  try {
+    const inspection = await rebindDurableConfigPath({
+      scope,
+      path: durableConfigPath(scope),
+      expectedRecordRevision: Number(body.expectedRecordRevision),
+      expectedBoundPathSha256: body.expectedBoundPathSha256,
+      expectedCurrentPathSha256: body.expectedCurrentPathSha256,
+      expectedCommittedSha256: body.expectedCommittedSha256,
+      expectedFileSha256: body.expectedFileSha256,
+    });
+    jsonRes(res, 200, { ok: true, inspection });
+  } catch (error) {
+    const detail = ipcErrorText(error);
+    jsonRes(res, durableConfigErrorStatus(detail), { ok: false, error: detail });
+  }
+}));
+
+ipcRoute('POST', '/api/durable-config-cas/rebind-and-reconcile', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { ok: false, error: 'durable_config_cas_unauthorized' });
+  }
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const scope = durableConfigScope(url.searchParams.get('scope'));
+  if (!scope) return jsonRes(res, 400, { ok: false, error: 'invalid_scope' });
+  const body = await readJsonBodyOrBadJson<{
+    expectedRecordRevision?: unknown;
+    expectedBoundPathSha256?: unknown;
+    expectedCurrentPathSha256?: unknown;
+    expectedCommittedSha256?: unknown;
+    expectedFileSha256?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  if (!Number.isSafeInteger(body.expectedRecordRevision)
+      || Number(body.expectedRecordRevision) < 1
+      || typeof body.expectedBoundPathSha256 !== 'string'
+      || typeof body.expectedCurrentPathSha256 !== 'string'
+      || typeof body.expectedCommittedSha256 !== 'string'
+      || typeof body.expectedFileSha256 !== 'string') {
+    return jsonRes(res, 400, { ok: false, error: 'expected_rebind_reconcile_proof_required' });
+  }
+  try {
+    const inspection = await rebindAndReconcileDurableConfig({
+      scope,
+      path: durableConfigPath(scope),
+      expectedRecordRevision: Number(body.expectedRecordRevision),
+      expectedBoundPathSha256: body.expectedBoundPathSha256,
+      expectedCurrentPathSha256: body.expectedCurrentPathSha256,
+      expectedCommittedSha256: body.expectedCommittedSha256,
+      expectedFileSha256: body.expectedFileSha256,
+    });
+    jsonRes(res, 200, { ok: true, inspection });
+  } catch (error) {
+    const detail = ipcErrorText(error);
+    jsonRes(res, durableConfigErrorStatus(detail), { ok: false, error: detail });
+  }
+}));
 
 ipcRoute('POST', SUPERVISOR_SHUTDOWN_ROUTE, async (req, res) => {
   // CONTRACT: accepting a shutdown here is an intentional stop. External
@@ -1162,6 +1408,10 @@ async function readBoundedJsonBodyWithRaw<T = unknown>(
     }
   }
   return await new Promise<{ body: T; raw: Buffer }>((resolve, reject) => {
+    if (req.aborted || req.destroyed) {
+      reject(new Error('request aborted'));
+      return;
+    }
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
@@ -1171,6 +1421,7 @@ async function readBoundedJsonBodyWithRaw<T = unknown>(
       req.off('end', onEnd);
       req.off('error', onError);
       req.off('aborted', onAborted);
+      req.off('close', onClose);
     };
     const fail = (err: Error) => {
       if (settled) return;
@@ -1204,6 +1455,9 @@ async function readBoundedJsonBodyWithRaw<T = unknown>(
     };
     const onError = (err: Error) => fail(err);
     const onAborted = () => fail(new Error('request aborted'));
+    const onClose = () => {
+      if (!req.readableEnded) fail(new Error('request aborted'));
+    };
     const timer = setTimeout(
       () => fail(new IpcBodyTimeoutError('request body timed out')),
       timeoutMs,
@@ -1213,6 +1467,7 @@ async function readBoundedJsonBodyWithRaw<T = unknown>(
     req.once('end', onEnd);
     req.once('error', onError);
     req.once('aborted', onAborted);
+    req.once('close', onClose);
   });
 }
 
@@ -1302,8 +1557,11 @@ function routeHasPublicAccess(method: string, pathname: string): boolean {
  * Core-only ONLY: the exact riff-facing routes that bypass the trusted-host HMAC
  * when the daemon runs headless in riff's sandbox. Everything else STILL requires
  * the HMAC (codex P1: authRequired:false opened all 96 IPC routes — a co-resident
- * model turn could read/perturb sessions, scheduler, mutations). This is a tight
- * allowlist of drive-my-own-turn + poll-my-own-output surfaces:
+ * model turn could read/perturb sessions, scheduler, mutations). A native gateway
+ * core holding its gateway's credential requires the HMAC on these as well (the
+ * credential, or the Dashboard secret where NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS
+ * allows it). This is a tight allowlist of drive-my-own-turn + poll-my-own-output
+ * surfaces:
  *   POST /api/trigger                              (start a turn)
  *       · options.steer=true authorizes a best-effort native turn/steer into
  *         a live codex-app turn; same drive-my-own-turn trust surface, no extra
@@ -1326,6 +1584,15 @@ function routeIsCoreOnlyPublic(method: string, pathname: string): boolean {
       || /^\/api\/sessions\/[^/]+\/host-facts$/.test(pathname);
   }
   return false;
+}
+
+const NATIVE_GATEWAY_EXCLUSIVE_ROUTES = NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS.map(pattern => new RegExp(
+  '^' + pattern.replace(/:([a-zA-Z]+)/g, '([^/]+)') + '$',
+));
+
+/** Whether `pathname` is a route only the native gateway calls (any method). */
+function routeIsNativeGatewayExclusive(pathname: string): boolean {
+  return NATIVE_GATEWAY_EXCLUSIVE_ROUTES.some(route => route.test(pathname));
 }
 
 export function routeHasNarrowUntrustedAuth(method: string, pathname: string): boolean {
@@ -1362,7 +1629,9 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // forge readiness or an ask for that session.
   if (method === 'POST' && pathname === '/api/session-ready') return true;
   if (method === 'POST' && pathname === '/api/claude-compaction-start-v1') return true;
-  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/cli-resolved')) return true;
+  // All three handleAskRequest spellings (legacy, form and no-deadline), plus
+  // cli-resolved, authenticate through that same session-scoped capability.
+  if (method === 'POST' && (pathname === '/api/asks' || pathname === '/api/asks/form-v1' || pathname === '/api/asks/no-deadline-v1' || pathname === '/api/asks/cli-resolved')) return true;
   // The dsh-tui wrapper plugin's structured end-of-turn report (`botmux
   // __turn-idle-v2`) runs INSIDE the CLI process, so it cannot read the host
   // secret either. The handler verifies this session's rotating per-turn
@@ -1380,7 +1649,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|durable-send|turn-delivery|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|durable-send|turn-delivery|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -1418,6 +1687,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // capability because those are writable by an unconfined same-UID Agent.
   if (method === 'POST' && pathname === CURRENT_ACTOR_ROUTE) return true;
   if (method === 'POST' && pathname === CURRENT_EXECUTION_ROUTE) return true;
+  if (method === 'POST' && pathname === BYTEDCLI_EXEC_ROUTE) return true;
   // Same lineage proof as current-execution; the reply carries identity env
   // CONTENT, so it is admitted only through this exact route.
   if (method === 'POST' && pathname === CURRENT_EXECUTION_IDENTITY_ROUTE) return true;
@@ -1462,6 +1732,41 @@ function trustedHostAuthorized(
     : { ok: false, reason: verified.reason ?? 'unauthorized' };
 }
 
+// Trusted-host only: no entry in the core-only public route allowlist.
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
+  let apiOnly = false;
+  try { apiOnly = getBot(cachedLarkAppId).config.apiOnly === true; } catch { /* fail closed */ }
+  if (!isCoreOnlyProcess() || !apiOnly) return jsonRes(res, 404, { ok: false });
+  const sid = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId');
+  const ds = sid ? findActiveBySessionId(sid) : undefined;
+  const worker = ds?.worker;
+  // Only a live worker of this bot's session has a terminal to prove.
+  const workerLive = !!ds
+    && ds.larkAppId === cachedLarkAppId
+    && worker?.connected === true
+    && !worker.killed
+    && worker.exitCode === null
+    && worker.signalCode === null;
+  const terminal = workerLive && sid && worker?.pid
+    ? {
+      sessionId: sid,
+      workerPid: worker.pid,
+      workerProcessStart: readDurableProcessIdentity(worker.pid),
+      proxyPort: getTerminalAdvertisedPort(),
+    }
+    : undefined;
+  const identity: NativeGatewaySourceIdentity = {
+    ok: true,
+    coreOnly: true,
+    coreBotId: cachedLarkAppId,
+    bootInstanceId: getDaemonBootId(),
+    pid: process.pid,
+    processStart: readDurableProcessIdentity(process.pid),
+    ...(terminal ? { terminal } : {}),
+  };
+  return jsonRes(res, 200, identity);
+});
+
 ipcRoute('GET', '/__health', (_req, res) => {
   jsonRes(res, 200, { ok: true });
 });
@@ -1483,6 +1788,10 @@ export function __testOnly_resetManagedOriginRuntimeAuthState(): void {
   managedOriginPreauthInFlight = 0;
   nativeSubagentRuntimePreauthInFlight = 0;
   nativeSubagentRuntimeNonceStore = createNativeSubagentRuntimeNonceStore();
+  relayedTurnReplyInFlight = 0;
+  relayedTurnReplySessionInFlight.clear();
+  relayedTurnReplyQuota.clear();
+  relayedTurnReplyResultCache.clear();
 }
 /** @internal test-only: override runtime nonce-store behavior for capacity tests. */
 export function __testOnly_setNativeSubagentRuntimeNonceStore(
@@ -1705,12 +2014,34 @@ ipcRoute('POST', MANAGED_ORIGIN_ATTEST_ROUTE, async (req, res) => {
   }
 });
 
+const requestBytedcliBrokers = new WeakMap<IncomingMessage, BytedcliBroker>();
+ipcRoute('POST', BYTEDCLI_EXEC_ROUTE, (req, res) => requestBytedcliBrokers.get(req)!.handle(req, res));
+
+/** Sticky host session fence: disabling the live policy cannot reopen a
+ * ByteCloud export to a process launched under strict policy. */
+function strictBytecloudExportRefused(sessionId: string, appId?: string): boolean {
+  const ds = findActiveBySessionId(sessionId);
+  const row = ds?.session ?? sessionStore.getOwnedSession(sessionId);
+  if (ds && bytedcliSessionWasStrict(ds) || row?.bytecloudBrokerStrict || bytecloudExportBlocked(config.session.dataDir, sessionId)) return true;
+  try {
+    const policy = getBot(ds?.larkAppId ?? appId ?? row?.larkAppId ?? '').config.triggerUserAuth;
+    if (!bytecloudBrokerEnabled(policy)) return false;
+    if (ds) markBytedcliStrictSession(ds);
+    try {
+      bytecloudExportBlocked(config.session.dataDir, sessionId, policy);
+      if (ds) sessionStore.updateSession(ds.session);
+    } catch { /* Refuse even if durable storage is unavailable. */ }
+    return true;
+  } catch { return false; }
+}
+
 // Like current-actor, even a host-signed request must prove the live socket peer.
 // This route does not resolve a human identity or grant an action permission.
 ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
   const blocked = { schema: CURRENT_EXECUTION_SCHEMA, status: 'blocked', error: 'current_execution_unverified' };
   let body: unknown;
-  try { body = await readBoundedJsonBody(req, 1024, 1000); }
+  let rawBody: Buffer;
+  try { const parsed = await readBoundedJsonBodyWithRaw(req, 1024, 1000); body = parsed.body; rawBody = parsed.raw; }
   catch (error) {
     if (error instanceof IpcBodyTooLargeError || error instanceof IpcBodyTimeoutError) {
       closeUntrustedRequestAfterResponse(req, res);
@@ -1723,16 +2054,39 @@ ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
   // Opt-in, so a CLI with the original strict key check never sees new keys.
   const fields = (body as Record<string, unknown>).fields;
   const includeOrigin = Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_ORIGIN_FIELD);
-  const peer = await resolveLoopbackPeerProcesses({
-    remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
-  });
-  if (!peer.ok) return jsonRes(res, 403, blocked);
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-execution', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) return jsonRes(res, 403, blocked);
   const document = resolveDaemonCurrentExecution(
     { sessionId, peer: peer.peer, findSession: findActiveBySessionId },
     { includeOrigin, includeCli: Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_CLI_FIELD),
       cliExecution: ds => sessionCliExecutionInfo(ds, getBot(ds.larkAppId).config,
         getDashboardAdminOpenIds(ds.larkAppId)) },
   );
+  if (Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_GIT_WEBHOOK_FIELD)) {
+    // An independent background job retains its existing credentials even
+    // while the parent session executes a different person's Webhook.
+    const background = resolveRegisteredBackgroundContext({
+      sessionDataDir: config.session.dataDir, sessionId, peer: peer.peer,
+    });
+    if (background) return jsonRes(res, 200, { sessionId, larkAppId: background.larkAppId, gitTurn: 'legacy' });
+    if (!document) {
+      const ds = findActiveBySessionId(sessionId);
+      const turnId = ds?.managedTurnOrigin?.turnId;
+      if (ds && turnId && isWebhookCredentialTurn(turnId)) {
+        const before = webhookGitPreDispatchProcesses(ds, turnId);
+        if (before && attestPreDispatchGitPeer({ sessionId, peer: peer.peer, findSession: () => ds }, before)) {
+          return jsonRes(res, 200, { sessionId, larkAppId: ds.larkAppId, gitTurn: 'legacy' });
+        }
+      }
+      return jsonRes(res, 403, blocked);
+    }
+    const identityTurn = document.identityTurnId ?? document.turnId;
+    const webhook = isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurn);
+    if (webhook && identityTurn !== document.turnId) return jsonRes(res, 403, blocked);
+    return jsonRes(res, 200, {
+      sessionId, larkAppId: document.larkAppId, gitTurn: webhook ? document.turnId : 'legacy',
+    });
+  }
   return document ? jsonRes(res, 200, document) : jsonRes(res, 403, blocked);
 });
 
@@ -1807,7 +2161,8 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   });
   const grantDeadline = Date.now() + GRANT_WAIT_CAP_MS;
   let body: unknown;
-  try { body = await readBoundedJsonBody(req, 1024, 1000); }
+  let rawBody: Buffer;
+  try { const parsed = await readBoundedJsonBodyWithRaw(req, 1024, 1000); body = parsed.body; rawBody = parsed.raw; }
   catch (error) {
     if (error instanceof IpcBodyTooLargeError || error instanceof IpcBodyTimeoutError) {
       closeUntrustedRequestAfterResponse(req, res);
@@ -1825,16 +2180,20 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   const tool: IdentityRouteTool | '' = (identityRouteTools as readonly string[]).includes(toolValue)
     ? toolValue as IdentityRouteTool : '';
   const region = record?.region;
+  const codebase = record?.codebase;
+  const needsCodebase = record?.needsCodebase === true;
   if (!sessionId || !tool || (record?.as !== undefined && typeof record.as !== 'string')
-    || (region !== undefined && (tool !== 'bytedcli' || !isBytedcliOverseasRegion(region)))) {
+    || (record?.needsCodebase !== undefined && (record.needsCodebase !== true || (tool !== 'bytedcli' && tool !== 'bitscli')))
+    || (region !== undefined && (tool !== 'bytedcli' || !isBytedcliIdentityRegion(region)))
+    || (codebase !== undefined && (tool !== 'bytedcli' || codebase !== true || region !== undefined))) {
     return jsonRes(res, 400, blocked('invalid_request'));
   }
   const requestedAs = record?.as as string | undefined;
-  const peer = await resolveLoopbackPeerProcesses({
-    remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
-  });
-  if (!peer.ok) {
-    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', peer.reason);
+  const strictExport = () => tool !== 'lark-cli' && strictBytecloudExportRefused(sessionId);
+  if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-execution-identity', findActiveBySessionId);
+  if (!peer.ok || peer.current?.() === false) {
+    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', peer.ok ? 'relay_stale' : peer.reason);
     return jsonRes(res, 403, blocked('peer_unresolved'));
   }
   let proofRefusal: string | undefined;
@@ -1899,6 +2258,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const originCapability = ds.managedTurnOrigin?.capability;
     const callerOpenId = ds.managedTurnOrigin?.callerOpenId;
     const executionStillCurrent = () => {
+      if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.worker !== worker || !worker
         || worker.killed || worker.connected === false || ds.workerGeneration !== document.workerGeneration
@@ -1915,6 +2275,40 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return false;
       }
     };
+    if (tool !== 'lark-cli' && (isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurnId))) {
+      if (document.turnId !== identityTurnId || requestedAs !== undefined
+        || !capabilityOn(policy, 'bytecloud')) return jsonRes(res, 403, blocked('unattended_turn'));
+      const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
+      const exchangeUrl = policy?.gitTokenExchangeUrl;
+      let verifiedUnionId: string | undefined;
+      const webhookExecutionStillCurrent = (unionId: string): boolean => {
+        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        try {
+          const livePolicy = currentPolicy();
+          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)
+            || !canOperate(ds.larkAppId, ds.chatId, callerOpenId, unionId)) return false;
+          verifiedUnionId = unionId;
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const env = await renderWebhookToolCredential({
+        tool, turnId: identityTurnId, sessionId, dataDir, appId: liveAppId, openId: callerOpenId,
+        needsCodebase: requiresCodebase,
+        region: region === 'cn' || isBytedcliOverseasRegion(region) ? region : undefined,
+        exchangeUrl,
+        executionStillCurrent: webhookExecutionStillCurrent,
+      });
+      if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+      if (peer.current?.() === false || !executionStillCurrent() || (verifiedUnionId && !webhookExecutionStillCurrent(verifiedUnionId))) {
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
+      return jsonRes(res, 200, {
+        schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
+        sessionId, larkAppId: document.larkAppId, tool, identityTurnId, env,
+      });
+    }
     await retryTransientTurnIdentity({
       sessionDataDir: config.session.dataDir, sessionId, turnId: speakerTurnId,
       tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
@@ -1922,6 +2316,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       // treats a throwing reader as a refusal to publish.
       currentPolicy,
     });
+    if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     let env = recallProvenIdentityContent(config.session.dataDir, sessionId, speakerTurnId, tool);
     if (!env) {
       // The turn's identity may still be on its way (a new session's opening
@@ -1930,14 +2325,55 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       await awaitTurnIdentityPublication(config.session.dataDir, sessionId);
       env = recallProvenIdentityContent(config.session.dataDir, sessionId, speakerTurnId, tool);
     }
-    if (env && region && !delegation) {
-      await retryMissingRegionalGrant({
-        sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, region, speakerOpenId: choice.speaker?.openId,
+    const credential = tool === 'codebase' || codebase ? 'codebase' : tool === 'bitscli' ? 'default' : region;
+    if (env && credential && !delegation) {
+      const refresh = {
+        sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
+        currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
+      };
+      const credentials = tool === 'bitscli' ? ['default', 'codebase'] as const : [credential] as const;
+      const renewals = await Promise.all(credentials.map(credential => refreshExpiredPlatformBytedcli({ ...refresh, credential })));
+      if (renewals[0] === 'untracked' && isBytedcliOverseasRegion(region)) {
+        await retryMissingRegionalGrant({ ...refresh, region });
+      }
+      if (!executionStillCurrent() || renewals.includes('superseded')) return jsonRes(res, 403, blocked('lineage_unproven'));
+      if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
+      if (renewals.includes('regional_authorization_required')) return jsonRes(res, 403, blocked('bytecloud_region_authorization_required'));
+      if (renewals.includes('codebase_authorization_required')) return jsonRes(res, 403, blocked('codebase_grant_authorization_required'));
+      env = recallProvenIdentityContent(dataDir, sessionId, speakerTurnId, tool);
+      const consent = renewals.includes('consent_missing');
+      if (consent || renewals.includes('not_authorized')) {
+        // Refuse this command without overwriting the turn's other credentials.
+        // The existing wrapper flow can ask the platform for authorization.
+        const hint = t(consent ? 'trigger_user_auth.denied_platform_consent' : 'trigger_user_auth.denied_platform_login',
+          { tool, provider: 'ByteCloud' }, localeForBot(liveAppId));
+        env = renderIdentityEnv({ tool, mode: 'denied', turnId: speakerTurnId,
+          openId: choice.speaker?.openId, message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
+      } else if (renewals.includes('unavailable') || (tool === 'bitscli' && hasExpiredPlatformBitscliCredential(refresh))) {
+        return jsonRes(res, 503, blocked('bytecloud_grant_unavailable'));
+      }
+    }
+    if (env && tool === 'lark-cli') {
+      const renewed = await refreshPlatformLarkGrant({
+        sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
         currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
       });
-      if (!executionStillCurrent()) return jsonRes(res, 403, blocked('lineage_unproven'));
-      env = recallProvenIdentityContent(dataDir, sessionId, speakerTurnId, tool);
+      if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
+      if (renewed === 'unavailable') return jsonRes(res, 503, blocked('lark_grant_unavailable'));
+      if (renewed === 'denied') return jsonRes(res, 403, blocked('lark_grant_denied'));
+      if (renewed === 'ready') env = recallProvenIdentityContent(dataDir, sessionId, speakerTurnId, tool);
+      if (renewed === 'not_authorized' || renewed === 'consent_missing') {
+        const consent = renewed === 'consent_missing';
+        const locale = localeForBot(liveAppId);
+        const hint = t(consent ? 'trigger_user_auth.denied_platform_consent' : 'trigger_user_auth.denied_platform_login',
+          { tool, provider: t('trigger_user_auth.provider_lark', undefined, locale) }, locale);
+        env = renderIdentityEnv({ tool, mode: 'denied', turnId: speakerTurnId, openId: choice.speaker?.openId,
+          message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
+      }
     }
+    if (strictExport() || !executionStillCurrent()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     if (env) {
       return jsonRes(res, 200, {
         schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
@@ -1948,6 +2384,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const detachedFromLive = requestedAs !== undefined ? null : await resolveDetachedScheduledExecutionIdentity({
       sessionDataDir: config.session.dataDir, sessionId, tool, peer: peer.peer,
     });
+    if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     if (detachedFromLive) {
       return jsonRes(res, 200, {
         schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
@@ -1966,6 +2403,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   const detached = await resolveDetachedScheduledExecutionIdentity({
     sessionDataDir: config.session.dataDir, sessionId, tool, peer: peer.peer,
   });
+  if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
   if (detached) {
     return jsonRes(res, 200, {
       schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
@@ -2014,8 +2452,10 @@ for (const route of [BACKGROUND_REGISTRATION_ROUTE, BACKGROUND_REVOKE_ROUTE]) {
 
 ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
   let body: { sessionId?: unknown; expectedScheduledTurnId?: unknown };
+  let rawBody: Buffer;
   try {
-    body = await readBoundedJsonBody(req, 1_024, 1_000);
+    const parsed = await readBoundedJsonBodyWithRaw<typeof body>(req, 1_024, 1_000);
+    body = parsed.body; rawBody = parsed.raw;
   } catch (err) {
     if (err instanceof IpcBodyTooLargeError || err instanceof IpcBodyTimeoutError) {
       closeUntrustedRequestAfterResponse(req, res);
@@ -2033,12 +2473,8 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
     && body.expectedScheduledTurnId.length <= 256
     ? body.expectedScheduledTurnId
     : undefined;
-  const peer = await resolveLoopbackPeerProcesses({
-    remoteAddress: req.socket.remoteAddress,
-    remotePort: req.socket.remotePort,
-    localPort: req.socket.localPort,
-  });
-  if (!sessionId || !peer.ok) {
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-actor', findActiveBySessionId);
+  if (!sessionId || !peer.ok || peer.current?.() === false) {
     return jsonRes(res, 403, {
       schema: 'botmux.current-actor.v2',
       status: 'blocked',
@@ -2415,7 +2851,22 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-ready', async (req, res, p
   const attempt = body?.dispatchAttempt;
   const boundAttempt = typeof turnId === 'string' ? replyCardDispatchAttempt(ds, turnId) : undefined;
   if (attempt !== boundAttempt) return jsonRes(res, 409, { ok: false, error: 'reply_attempt_changed' });
-  if (typeof turnId !== 'string' || turnId !== ds.currentTurnId
+  const turnMatchesSession = (target: typeof ds | undefined): boolean => {
+    if (!target || typeof turnId !== 'string') return false;
+    if (turnId === target.currentTurnId) return true;
+    if (sameMergedTurnGroup(target, turnId, target.currentTurnId)) return true;
+    // Allow the still-running capturing turn while a queued follow-up awaits it,
+    // but never an already-terminated turn whose stale captureIdentity has not
+    // yet been replaced by a newer write.
+    if (target.replyCardRunningTurnId !== turnId
+      || target.terminalIdentityTurnIds?.has(turnId)
+      || (target.lastTurnTerminalTurnId === turnId && target.lastTurnTerminalDispatchAttempt === attempt)) {
+      return false;
+    }
+    const capture = currentCaptureIdentity(target);
+    return capture?.turnId === turnId && capture.dispatchAttempt === attempt;
+  };
+  if (typeof turnId !== 'string' || !turnMatchesSession(ds)
     || (attempt !== undefined && (!Number.isSafeInteger(attempt) || Number(attempt) < 1))) {
     return jsonRes(res, 409, { ok: false, error: 'reply_turn_changed' });
   }
@@ -2424,7 +2875,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-ready', async (req, res, p
   if (!sessionCliIpcAuth(req, current, params.sessionId, body).ok || (current && replyCardDispatchAttempt(current, turnId) !== attempt)) {
     return jsonRes(res, 409, { ok: false, error: 'reply_attempt_changed' });
   }
-  if (current !== ds || current?.currentTurnId !== turnId || current?.session.status === 'closed') {
+  if (current !== ds || !turnMatchesSession(current) || current?.session.status === 'closed') {
     return jsonRes(res, 409, { ok: false, error: 'reply_turn_changed' });
   }
   // The CLI persists this with the barrier; absent (older daemon) means the
@@ -2462,6 +2913,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/durable-send', async (req, res, param
     const result = await durableSessionSendHandler({
       daemonSession: ds,
       turnId: body.turnId,
+      ...(ds.managedTurnOrigin?.turnId === body.turnId
+        ? { frozenScheduledTurnId: body.turnId }
+        : {}),
       target: target as DurableLarkOutboxTarget,
       content: body.content,
       msgType: body.msgType,
@@ -2624,12 +3078,265 @@ ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_DELIVERY_ROUTE}`, asyn
       feedback,
       teamId: ds ? resolveFeedbackTeamId({ dataDir: config.session.dataDir, chatId: ds.chatId }) : undefined,
     });
+    if (result.ok && ds && turnId && ds.managedTurnOrigin === origin) {
+      const binding = turnResultBinding(ds, turnId, origin?.dispatchAttempt, ds.workerGeneration);
+      observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
+        channel: 'im', platform: 'lark', status: typeof body.attachmentsExpected === 'number' && body.attachmentsExpected > 0 ? 'partial' : 'delivered',
+        messages: [{ messageId: body.messageId as string, kind: 'primary' }],
+      });
+    }
     return result.ok
       ? jsonRes(res, 200, result)
       : jsonRes(res, result.status, { ok: false, error: result.error });
   } catch (error) {
     return jsonRes(res, 409, { ok: false, error: error instanceof Error ? error.message : String(error) });
   }
+});
+
+let relayedTurnReplyInFlight = 0;
+const relayedTurnReplySessionInFlight = new Map<string, number>();
+const relayedTurnReplyQuota = createTurnReplyQuotaTracker();
+
+interface RelayedTurnReplyCacheEntry {
+  state: 'pending' | 'done' | 'failed';
+  expiresAt: number;
+  raw?: string;
+}
+const RELAYED_TURN_REPLY_RESULT_CACHE_TTL_MS = 10 * 60_000;
+const RELAYED_TURN_REPLY_FAILURE_TTL_MS = 30_000;
+const RELAYED_TURN_REPLY_RESULT_CACHE_MAX_KEYS = 1024;
+const relayedTurnReplyResultCache = new Map<string, RelayedTurnReplyCacheEntry>();
+
+function pruneRelayedTurnReplyResultCache(now = Date.now()): void {
+  for (const [key, entry] of relayedTurnReplyResultCache) {
+    if (entry.expiresAt <= now) relayedTurnReplyResultCache.delete(key);
+  }
+  while (relayedTurnReplyResultCache.size > RELAYED_TURN_REPLY_RESULT_CACHE_MAX_KEYS) {
+    const oldest = relayedTurnReplyResultCache.keys().next().value;
+    if (oldest === undefined) break;
+    relayedTurnReplyResultCache.delete(oldest);
+  }
+}
+
+/** Host-side structured turn-reply writer for an isolated CLI that cannot open
+ *  the shared `<DATA_DIR>/session-turns/turns.sqlite` store directly.
+ *  Authenticates and applies pre-body rate & per-session/global in-flight
+ *  bounds BEFORE buffering any body bytes, then synchronously re-verifies the
+ *  live origin after reading the bounded JSON body (zero TOCTOU). */
+ipcRoute('POST', `/api/sessions/:sessionId/${RELAYED_TURN_REPLY_ROUTE}`, async (req, res, params) => {
+  if (req.aborted || req.destroyed || res.destroyed) return;
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const headerClaim = parseRelayedTurnReplyAuthHeaders(req.headers);
+  const ds = findActiveBySessionId(params.sessionId);
+  const candidateKey: RelayedTurnReplyKey | undefined = headerClaim.keyKind === 'capability'
+    && ds?.managedTurnOrigin?.capability
+    ? { kind: 'capability', material: ds.managedTurnOrigin.capability }
+    : headerClaim.keyKind === 'host' && trustedHost && trustedHostRequestSecrets.get(req)
+      ? { kind: 'host', material: trustedHostRequestSecrets.get(req)! }
+      : undefined;
+  const authenticated = candidateKey && verifyRelayedTurnReplyRequestProof({
+    key: candidateKey,
+    sessionId: params.sessionId,
+    auth: headerClaim,
+  });
+  const signer = authenticated && headerClaim.turnId && headerClaim.requestNonce
+    ? { key: candidateKey!, auth: headerClaim as RelayedTurnReplyRequestAuth }
+    : undefined;
+  const replyRaw = (status: number, raw: string): void => {
+    if (signer) {
+      res.setHeader(
+        RELAYED_TURN_REPLY_HEADERS.responseProof,
+        signRelayedTurnReplyResponse({
+          key: signer.key,
+          sessionId: params.sessionId,
+          turnId: signer.auth.turnId,
+          dispatchAttempt: signer.auth.dispatchAttempt,
+          requestNonce: signer.auth.requestNonce,
+          status,
+          raw,
+        }),
+      );
+    }
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(raw);
+  };
+  const reply = (status: number, body: Record<string, unknown>): void => {
+    replyRaw(status, JSON.stringify(body));
+  };
+  if (!authenticated || !signer) {
+    closeUntrustedRequestAfterResponse(req, res);
+    return reply(403, { ok: false, error: 'origin_unproven' });
+  }
+  if (!ds || ds.session.status === 'closed') {
+    if (trustedHost) {
+      drainRequest(req);
+      return reply(404, { ok: false, error: 'session_not_active' });
+    }
+    closeUntrustedRequestAfterResponse(req, res);
+    return reply(403, { ok: false, error: 'origin_unproven' });
+  }
+  const initialTurnId = ds.managedTurnOrigin?.turnId;
+  if (!initialTurnId) {
+    if (trustedHost) drainRequest(req);
+    else closeUntrustedRequestAfterResponse(req, res);
+    return reply(409, { ok: false, error: 'turn_unbound' });
+  }
+  if (signer.auth.turnId !== initialTurnId) {
+    if (trustedHost) drainRequest(req);
+    else closeUntrustedRequestAfterResponse(req, res);
+    return reply(409, { ok: false, error: 'turn_mismatch' });
+  }
+
+  // Exact replay gets the already-authenticated result without reading the body
+  // or consuming another pre-body request slot. The cached 200 acknowledges the
+  // ORIGINAL authenticated payload hash; changed bytes have no committed effect.
+  // Pending duplicates coalesce to a retryable 503 instead of becoming another
+  // slow body / in-flight occupant.
+  pruneRelayedTurnReplyResultCache();
+  const resultCacheKey = JSON.stringify([
+    params.sessionId,
+    signer.key.kind,
+    signer.auth.turnId,
+    signer.auth.requestNonce,
+    signer.auth.payloadSha256,
+  ]);
+  const cached = relayedTurnReplyResultCache.get(resultCacheKey);
+  if (cached?.state === 'done' && cached.raw !== undefined) {
+    relayedTurnReplyResultCache.delete(resultCacheKey);
+    relayedTurnReplyResultCache.set(resultCacheKey, cached);
+    if (trustedHost) drainRequest(req);
+    else closeUntrustedRequestAfterResponse(req, res);
+    return replyRaw(200, cached.raw);
+  }
+  if (cached) {
+    if (trustedHost) drainRequest(req);
+    else closeUntrustedRequestAfterResponse(req, res);
+    return reply(503, {
+      ok: false,
+      error: cached.state === 'pending' ? 'turn_reply_in_progress' : 'turn_reply_retry_required',
+    });
+  }
+  const preQuota = relayedTurnReplyQuota.admitPreBodyRequest(params.sessionId, initialTurnId);
+  if (!preQuota.ok) {
+    if (trustedHost) drainRequest(req);
+    else closeUntrustedRequestAfterResponse(req, res);
+    return reply(429, { ok: false, error: preQuota.error });
+  }
+  const sessionInFlight = relayedTurnReplySessionInFlight.get(params.sessionId) ?? 0;
+  if (!trustedHost && (
+    relayedTurnReplyInFlight >= RELAYED_TURN_REPLY_MAX_IN_FLIGHT
+    || sessionInFlight >= RELAYED_TURN_REPLY_MAX_IN_FLIGHT_PER_SESSION
+  )) {
+    closeUntrustedRequestAfterResponse(req, res);
+    return reply(429, { ok: false, error: 'too_many_turn_reply_requests' });
+  }
+
+  if (!trustedHost) {
+    relayedTurnReplyInFlight += 1;
+    relayedTurnReplySessionInFlight.set(params.sessionId, sessionInFlight + 1);
+  }
+  const pendingCacheEntry: RelayedTurnReplyCacheEntry = {
+    state: 'pending',
+    expiresAt: Date.now() + RELAYED_TURN_REPLY_RESULT_CACHE_TTL_MS,
+  };
+  relayedTurnReplyResultCache.set(resultCacheKey, pendingCacheEntry);
+  pruneRelayedTurnReplyResultCache();
+  let body: unknown;
+  try {
+    body = await readBoundedJsonBody<unknown>(
+      req,
+      RELAYED_TURN_REPLY_MAX_BYTES,
+      RELAYED_TURN_REPLY_BODY_TIMEOUT_MS,
+    );
+  } catch (error) {
+    if (req.aborted || req.destroyed || res.destroyed) return;
+    if (error instanceof IpcBodyTooLargeError) {
+      closeUntrustedRequestAfterResponse(req, res);
+      return reply(413, { ok: false, error: 'body_too_large' });
+    }
+    if (error instanceof IpcBodyTimeoutError) {
+      closeUntrustedRequestAfterResponse(req, res);
+      return reply(408, { ok: false, error: 'body_timeout' });
+    }
+    return reply(400, { ok: false, error: 'bad_json' });
+  } finally {
+    if (relayedTurnReplyResultCache.get(resultCacheKey) === pendingCacheEntry) {
+      // A failed/aborted request leaves a short retry tombstone, not a terminal
+      // 400 cache: exact replays stop consuming pre-body quota, while the real
+      // client can immediately reseal the same replies under a fresh nonce.
+      relayedTurnReplyResultCache.set(resultCacheKey, {
+        state: 'failed',
+        expiresAt: Date.now() + RELAYED_TURN_REPLY_FAILURE_TTL_MS,
+      });
+    }
+    if (!trustedHost) {
+      relayedTurnReplyInFlight = Math.max(0, relayedTurnReplyInFlight - 1);
+      const remaining = (relayedTurnReplySessionInFlight.get(params.sessionId) ?? 1) - 1;
+      if (remaining > 0) relayedTurnReplySessionInFlight.set(params.sessionId, remaining);
+      else relayedTurnReplySessionInFlight.delete(params.sessionId);
+    }
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return reply(400, { ok: false, error: 'bad_json' });
+  }
+
+  // Zero-TOCTOU post-read re-verification: synchronous from here to SQLite commit.
+  const currentDs = findActiveBySessionId(params.sessionId);
+  if (!currentDs || currentDs !== ds || currentDs.session.status === 'closed') {
+    return reply(
+      trustedHost ? 404 : 403,
+      { ok: false, error: trustedHost ? 'session_not_active' : 'origin_unproven' },
+    );
+  }
+  const currentOrigin = currentDs.managedTurnOrigin;
+  if (!currentOrigin?.turnId) {
+    return reply(
+      trustedHost ? 409 : 403,
+      { ok: false, error: trustedHost ? 'turn_mismatch' : 'origin_unproven' },
+    );
+  }
+  if (currentOrigin.turnId !== initialTurnId) {
+    return reply(409, { ok: false, error: 'turn_mismatch' });
+  }
+  if (signer.key.kind === 'capability') {
+    const postAuth = verifyRelayedTurnReplyRequestProof({
+      key: { kind: 'capability', material: currentOrigin.capability },
+      sessionId: params.sessionId,
+      auth: headerClaim,
+    });
+    if (!postAuth) {
+      return reply(403, { ok: false, error: 'origin_unproven' });
+    }
+  }
+
+  const plaintext = openRelayedTurnReplyRequest({
+    key: signer.key,
+    sessionId: params.sessionId,
+    auth: signer.auth,
+    body,
+  });
+  if (!plaintext) {
+    return reply(400, { ok: false, error: 'invalid_turn_reply' });
+  }
+  const result = recordRelayedTurnReply({
+    ds: currentDs,
+    body: plaintext as unknown as Record<string, unknown>,
+    dataDir: config.session.dataDir,
+    quota: relayedTurnReplyQuota,
+    quotaSlot: preQuota.slot,
+  });
+  if (result.ok) {
+    const raw = JSON.stringify(result);
+    relayedTurnReplyResultCache.set(resultCacheKey, {
+      state: 'done',
+      expiresAt: Date.now() + RELAYED_TURN_REPLY_RESULT_CACHE_TTL_MS,
+      raw,
+    });
+    pruneRelayedTurnReplyResultCache();
+    return replyRaw(200, raw);
+  }
+  return reply(result.status, { ok: false, error: result.error });
 });
 
 /** Feedback send lease for an isolated CLI that cannot take it in-process
@@ -3271,6 +3978,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/failure-recovery', (req, res, params) 
     turnId: failure.turnId, failedAt: failure.failedAt, errorCode: failure.errorCode,
     originalTurnId: failure.originalTurnId ?? failure.turnId,
     actorBound: !!failure.trustedCaller, recovery: failure.recovery,
+    ...(failure.recovery ? { outcome: recoveryOutcomeView(failure, row!.larkAppId ?? '', params.sessionId) } : {}),
   } });
 });
 
@@ -3359,7 +4067,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) =
       message: t('cmd.restart.remote_unsupported', undefined, localeForBot(ds.larkAppId)),
     });
   }
-  if (rejectProtectedSessionMutation(res, [ds])) return;
+  if (rejectProtectedSessionMutation(res, [ds], { allowActivationReplay: true })) return;
   // A correlated restart (IM /restart, card, crash auto-restart, an earlier
   // click) is still in flight. Joining it would silently drop what this click
   // is for — the operator usually just saved env / model / tool binding, and
@@ -3388,7 +4096,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) =
   // still-alive pane, so the revive is a real relaunch rather than a reattach
   // to the wedged CLI — and its result can update the status card.
   const revived = !ds.worker || ds.worker.killed;
-  const restart = requestSessionRestart(ds, dashboardRestartObserver(ds));
+  const restart = requestSessionRestart(ds, dashboardRestartObserver(ds), { allowUnconfirmedActivationReplay: true });
   if (!restart) return jsonRes(res, 409, { ok: false, error: 'session_transferring' });
   if (restart.startFailure) {
     return jsonRes(res, 502, { ok: false, error: ipcErrorText(restart.startFailure.error) });
@@ -4013,6 +4721,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res,
     }
     const actor = { sessionId: ds.session.sessionId, larkAppId: ds.larkAppId, chatId: ds.chatId,
       scope: 'chat' as const, ownerKey, authorizedSourceOwnerKey, sourceAuthorizationStillValid, turnId: turn,
+      repostOnExpired: directHuman,
       authorizationStillValid: () => findActiveBySessionId(params.sessionId) === ds
         && ds.managedTurnOrigin === admittedOrigin && ds.managedTurnOrigin?.capability === admittedCapability
         && ds.managedTurnOrigin?.turnId === turn
@@ -4625,8 +5334,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
+    || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
     || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
@@ -4656,8 +5366,67 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
+    if (body.machineCredential === true) {
+      const machineExecutionInput = ds && peer?.ok
+        ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId, allowScheduledToolActor: true }
+        : undefined;
+      const machineExecution = machineExecutionInput ? attestCurrentExecutionLoopbackPeer(machineExecutionInput) : null;
+      if (ds && !machineExecution) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+      const identityTurnId = ds?.managedTurnOrigin?.identityTurnId;
+      const headlessShape = JSON.stringify(ds?.session.headless);
+      const machineTargetSessionChatId = ds?.session.chatId ?? detachedScheduled?.session.chatId;
+      const machineWithheld = (cfg: typeof bot, background = detachedScheduled): boolean => cfg.assistantMode === true
+        || ds?.session.sandboxWithholdBotSecret === true || background?.session.sandboxWithholdBotSecret === true
+        || background?.ds?.session.sandboxWithholdBotSecret === true;
+      if (machineWithheld(bot)) return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_withheld' });
+      let identity: Awaited<ReturnType<typeof resolveMachineLarkUserCredential>>;
+      const controller = new AbortController();
+      const onClose = () => { if (!res.writableEnded) controller.abort(); };
+      res.once('close', onClose);
+      try { identity = await resolveMachineLarkUserCredential({ signal: controller.signal }); }
+      catch (error) {
+        return jsonRes(res, 409, { ok: false,
+          code: error instanceof MachineLarkCredentialError ? error.code : 'lark_machine_user_config_unavailable',
+          error: error instanceof MachineLarkCredentialError ? error.message : '本机 lark-cli 用户登录不可用；不要申请触发者授权。' });
+      }
+      finally { res.removeListener('close', onClose); }
+      // A refresh can await across an operator edit, session stop or transport change.
+      try {
+        const live = getBot(targetLarkAppId!).config;
+        // Stored sessions are read as new objects. Reacquire the complete target,
+        // rather than validating a job id and then using its earlier session.
+        const liveBackground = !ds && backgroundInput ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+        const targetMatches = (candidate: Pick<DaemonSession, 'session' | 'larkAppId' | 'chatId'>): boolean =>
+          candidate.larkAppId === targetLarkAppId && candidate.chatId === targetChatId
+          && candidate.session.sessionId === params.sessionId && candidate.session.chatId === machineTargetSessionChatId;
+        if (machineWithheld(live, liveBackground)) return jsonRes(res, 403, { ok: false, error: 'lark_tool_machine_identity_withheld' });
+        const targetStillValid = ds
+          ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+            && !!machineExecution && !!machineExecutionInput && currentTurnPeerAttestationStable(machineExecution, machineExecutionInput)
+            && ds.managedTurnOrigin?.identityTurnId === identityTurnId
+            && JSON.stringify(ds.session.headless) === headlessShape
+            && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
+            && ds.session.chatId === targetSessionChatId
+            && (!isHeadlessSessionChatId(ds.chatId) || validHeadlessSession)
+            && (validHeadlessSession || !sessionTransportDisabled(ds))
+          : !!liveBackground && liveBackground.job.id === detachedScheduled?.job.id
+            && targetMatches(liveBackground) && !liveBackground.session.headless
+            && (!liveBackground.ds || (targetMatches(liveBackground.ds) && !liveBackground.ds.session.headless))
+            && !sessionTransportDisabled(liveBackground);
+        if (!targetStillValid || live.apiOnly === true || !larkUserNative(live.triggerUserAuth)
+          || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
+          return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
+        }
+        if (liveBackground?.session.protectedResults === true || liveBackground?.ds?.session.protectedResults === true) {
+          return jsonRes(res, 403, { ok: false, error: 'protected_result_credential_export_denied' });
+        }
+      } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
+      if (refuseProtectedCredential()) return;
+      return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
+    }
     return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true });
   }
+  if (body.machineCredential === true) return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
   if (body.mode === 'user' && validHeadlessSession) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_user_transport_required' });
   }
@@ -5148,12 +5917,78 @@ async function handleProviderAuthRequest(
     return refuse('platform_credentials', 'ByteCloud identity comes from the platform and this host is not bound to it');
   }
   if (bound) {
+    const worker = ds.worker;
+    const generation = ds.workerGeneration;
+    const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+    const dataDir = config.session.dataDir;
+    const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
+    const executionStillCurrent = () => {
+      const live = ds.managedTurnOrigin;
+      if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
+        || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
+        || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
+        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== callerOpenId
+        || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
+      if (as === undefined) return true;
+      try {
+        return governedSpeakers({ policy: currentPolicy(), tool: provider === 'lark-cli' ? 'lark-cli' : 'bytedcli',
+          sessionDataDir: dataDir, sessionId, origin: live })
+          ?.some(speaker => speaker.openId === openId && speaker.turnId === publishedTurnId) ?? false;
+      } catch { return false; }
+    };
+    const routeDeadline = Date.now() + PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS;
+    const grantDeadline = Math.min(routeDeadline, Date.now() + GRANT_WAIT_CAP_MS);
+    const larkRefresh = { sessionDataDir: dataDir, sessionId, turnId: publishedTurnId, speakerOpenId: openId,
+      currentPolicy, executionStillCurrent };
+    const larkAuthorization = provider === 'lark-cli' ? platformLarkAuthorization(larkRefresh) : undefined;
+    const larkAuthorizationFence = larkAuthorization?.stillAllowed;
+    const refuseStaleLarkAuthorization = () => jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
+    const refreshBytedcli = ({ afterPlatformReady = false } = {}) => {
+      // A ready answer authorizes one immediate re-ask, past the previous
+      // refusal's cooldown. It gets its own grant window, bounded by this
+      // request's overall route budget so the CLI can still receive an answer.
+      const deadline = afterPlatformReady ? Math.min(routeDeadline, Date.now() + GRANT_WAIT_CAP_MS) : grantDeadline;
+      return refreshExpiredPlatformBytedcli({
+        sessionDataDir: dataDir, sessionId, turnId: publishedTurnId, speakerOpenId: openId,
+        currentPolicy, executionStillCurrent, waitMs: deadline - Date.now(), force: afterPlatformReady,
+      });
+    };
+    const renewalUnavailable = (superseded: boolean) => jsonRes(res, 200, { ok: true, provider, status: 'unavailable',
+      message: t(superseded ? 'provider_auth.ready_bytedcli_superseded' : 'provider_auth.ready_bytedcli_unavailable', undefined, loc) });
+    const renewalDenied = () => jsonRes(res, 409, { ok: false, status: 'refused', error: 'platform_denied',
+      message: t('provider_auth.platform_team_required', undefined, loc) });
+    const bindingKey = provider === 'bytedcli' && published ? activePlatformCredentialBindingKey() : undefined;
+    const authEpoch = provider === 'bytedcli' && published ? readCliAuthEpoch(openId) : undefined;
+    const publishedBytedcliSnapshot = () => recallProvenIdentitySnapshot(dataDir, sessionId, publishedTurnId, 'bytedcli');
+    const originalSnapshot = provider === 'bytedcli' && published ? publishedBytedcliSnapshot() : undefined;
+    const canRequestRenewalAuthorization = () => {
+      try {
+        if (!executionStillCurrent() || activePlatformCredentialBindingKey() !== bindingKey
+          || readCliAuthEpoch(openId) !== authEpoch || publishedBytedcliSnapshot() !== originalSnapshot) return false;
+        const policy = currentPolicy();
+        return capabilityOn(policy, 'bytecloud') && credentialSourceOf(policy, 'bytecloud') !== 'local'
+          && !getLarkToolDelegation(dataDir, sessionId, turnId);
+      } catch { return false; }
+    };
+    let needsRenewalAuthorization = false;
     if (provider === 'bytedcli' && published?.('bytedcli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
-      return jsonRes(res, 200, { ok: true, provider, status: 'ready', message: t('provider_auth.ready_bytedcli_already', undefined, loc) });
+      const renewed = await refreshBytedcli();
+      if (!executionStillCurrent()) return renewalUnavailable(true);
+      if (renewed === 'ready' || renewed === 'untracked') {
+        return jsonRes(res, 200, { ok: true, provider, status: 'ready', message: t('provider_auth.ready_bytedcli_already', undefined, loc) });
+      }
+      if (renewed === 'denied') return renewalDenied();
+      if (renewed !== 'not_authorized' && renewed !== 'consent_missing') return renewalUnavailable(renewed === 'superseded');
+      needsRenewalAuthorization = true;
     }
-    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId });
+    const asked = await askPlatformToAuthorize({ botConfig: cfg, openId,
+      ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : larkAuthorization),
+    });
+    if (needsRenewalAuthorization && !canRequestRenewalAuthorization()) return renewalUnavailable(true);
+    if (larkAuthorizationFence?.() === false) return refuseStaleLarkAuthorization();
     if (asked.kind === 'legacy') {
-      const delivered = await deliverPlatformAuthorization(ds, cfg, openId, platformUrl, provider as AuthProvider | 'lark-cli', published);
+      const delivered = await deliverPlatformAuthorization(ds, cfg, openId, platformUrl,
+        provider as AuthProvider | 'lark-cli', published, larkAuthorizationFence);
       return jsonRes(res, 200, { ok: true, provider, ...delivered });
     }
     if (asked.kind === 'ready') {
@@ -5162,12 +5997,29 @@ async function handleProviderAuthRequest(
         sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId, tool: provider as TriggerUserAuthTool,
         force: true, currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
       });
+      // The card endpoint reports authorization, while readiness also requires
+      // a usable JWT in this turn, including if the recovery just published it.
+      if (provider === 'bytedcli' && published?.('bytedcli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
+        const renewed = await refreshBytedcli({ afterPlatformReady: true });
+        if (!executionStillCurrent()) return renewalUnavailable(true);
+        if (renewed === 'denied') return renewalDenied();
+        if (renewed !== 'ready' && renewed !== 'untracked') return renewalUnavailable(renewed === 'superseded');
+      }
+      if (provider === 'lark-cli' && published?.('lark-cli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
+        const renewed = await refreshPlatformLarkGrant({ ...larkRefresh,
+          waitMs: Math.min(routeDeadline - Date.now(), GRANT_WAIT_CAP_MS), force: true });
+        if (renewed === 'superseded' || larkAuthorizationFence?.() === false) return refuseStaleLarkAuthorization();
+        if (renewed === 'denied') return renewalDenied();
+        if (renewed !== 'ready' && renewed !== 'untracked') return jsonRes(res, 200, { ok: true, provider, status: 'unavailable',
+          message: t('trigger_user_auth.denied_platform_unavailable_retryable',
+            { tool: provider, provider: t('trigger_user_auth.provider_lark', undefined, loc) }, loc) });
+      }
       const effective = recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, provider as TriggerUserAuthTool)
         ?.includes("BOTMUX_IDENTITY_MODE='user'");
       return jsonRes(res, 200, { ok: true, provider, status: 'ready',
         message: t(effective ? 'provider_auth.platform_ready_now' : 'provider_auth.platform_ready', undefined, loc) });
     }
-    return jsonRes(res, 200, { ok: true, provider, ...await platformCardOutcome(ds, asked) });
+    return jsonRes(res, 200, { ok: true, provider, ...await platformCardOutcome(ds, asked, larkAuthorizationFence) });
   }
   const localBytecloudPolicyCurrent = provider === 'bytedcli' ? () => {
     try {
@@ -5206,6 +6058,30 @@ async function handleProviderAuthRequest(
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
 
+/** Only the broker's frozen attended actor can request this notification. */
+async function requestBrokerActorAuthorization(
+  {authority,signal}: Pick<import('./bytedcli-executor.js').BytedcliExecutionRequest,'authority'|'signal'>,
+): Promise<{status:import('./provider-auth-request.js').ProviderAuthStatus}> {
+  const ds = findActiveBySessionId(authority.sessionId);
+  const openId = authority.personalAuthOpenId;
+  if (!ds || ds.larkAppId !== authority.botAppId || !openId) return {status:'unavailable'};
+  return requestBytedcliActorAuthorization(authority,signal,{
+    botConfig:()=>getBot(ds.larkAppId).config,
+    bindingKey:activePlatformCredentialBindingKey,platformPage:platformAuthorizeUrl,
+    locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
+    local:{
+      bytedcliAuthorized:async person=>{
+        const pending=pendingBytedcliChallenge(person);
+        if (pending && (await completeBytedcliLogin(person,pending)).state === 'authorized') return true;
+        const {state}=await describeBytedcliAuth(person);
+        return state === 'unknown' ? 'unknown' : state === 'authorized';
+      },startBytedcliLogin,
+    },
+    deliver:(text,command,isCurrent)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command),
+    platformOutcome:(asked,isCurrent)=>platformCardOutcome(ds,asked,isCurrent),
+  });
+}
+
 /**
  * What the agent and the conversation learn after the platform was asked for an
  * authorization card. The card itself is the platform bot's direct message to
@@ -5240,12 +6116,13 @@ async function platformCardOutcome(
  * whatever else the person lacks in the same message. The agent only ever
  * gets the delivery outcome.
  */
-function authLinkDeliverer(
+export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
-  published: PublishedIdentity, isCurrent?: () => boolean,
+  published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
 ): (text: string, privateCommand: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
-  const privateChat = ds.chatType === 'p2p';
+  const privateChat = ds.chatType === 'p2p' && !directCard;
+  const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
   return async (text, privateCommand) => {
     const others = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
@@ -5257,8 +6134,9 @@ function authLinkDeliverer(
       locale: loc,
       privateCommand,
       replyInPlace: content => replyInSession(ds, content, isCurrent),
-      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to, content),
-      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card) }),
+      sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
+        directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
+      ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
       isCurrent,
     }).catch(err => {
       logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
@@ -5917,12 +6795,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/project', async (req, res, params) =>
   if (action.action === 'report' && action.expectedAttachment && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   }
+  // Report relay traffic always leaves publication to sync. Only a caller
+  // that opts into immediate recovery on the control path can repost inline.
+  const cardPublication = action.action === 'report'
+    ? 'deferred' : body?.cardPublication === 'repost' ? 'repost' : 'patch';
   try {
     const project = await projectCoordinator.run({
       dataDir: config.session.dataDir,
       chatId: ds.chatId,
       larkAppId: ds.larkAppId,
       coordinatorSessionId: ds.session.sessionId,
+      cardPublication,
     }, action, action.action === 'report' && action.expectedAttachment ? () => {
       const record = readProjectAttachmentRecord(config.session.dataDir, ds.chatId, action.dispatchRoot);
       const source = record && sessionStore.getSession(record.source.sessionId);
@@ -5938,6 +6821,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/project', async (req, res, params) =>
         || mode?.mode !== 'project' || mode.coordinatorAppId !== ds.larkAppId
         || !mode.workerAppIds?.includes(record.source.larkAppId)) throw new Error('project_attachment_revision_conflict');
     } : undefined);
+    if (cardPublication === 'deferred') projectCardRuntimeObserver?.(ds.chatId);
     if (action.action === 'init') {
       await refreshProjectImportCardsForChat({
         coordinatorAppId: ds.larkAppId,
@@ -6790,6 +7674,7 @@ ipcRoute('POST', '/api/project-groups/:chatId/refresh-card', async (_req, res, p
       chatId,
       larkAppId: cachedLarkAppId,
       coordinatorSessionId: project.coordinatorSessionId,
+      cardPublication: 'repost',
     }, { action: 'refresh' });
     return jsonRes(res, 200, { ok: true, project: refreshed });
   } catch (error) {
@@ -7295,7 +8180,7 @@ function buildAsyncTriggerLookupResponse(
   // on explicit /write-link request). buildTerminalUrl carries ?viewToken=
   // inline; the write token is never included. Closed/restored sessions have no
   // live worker terminal, so no stale URL is ever advertised.
-  if (process.env.BOTMUX_CORE_ONLY === '1' && ds && ds.workerPort && ds.workerViewToken) {
+  if (isCoreOnlyProcess() && ds && ds.workerPort && ds.workerViewToken) {
     resolved.readOnlyUrl = buildTerminalUrl(ds, { viewScope: 'worker' });
     resolved.viewToken = ds.workerViewToken;
   }
@@ -7826,81 +8711,75 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
   jsonRes(res, 200, { ok: true, mode: result.mode });
 }, { ok: false, reason: 'larkAppId_not_set' }));
 
-// 会话历史：实时拉取该会话所在话题/群的飞书消息（与 botmux history 同链路，
-// 消息体不落盘），给 dashboard 的会话历史弹窗。复杂卡片的「请升级」兜底文本
-// 用 message.get 的完整表示补齐；merge_forward 保持占位符（原型不展开）。
-ipcRoute('GET', '/api/sessions/:sessionId/history', async (req, res, params) => {
-  const session = findSessionRecord(params.sessionId);
-  if (!session) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
-  const appId = session.larkAppId || cachedLarkAppId;
-  if (!appId) return jsonRes(res, 422, { ok: false, error: 'no_lark_app' });
-  // No-transport session (apiOnly bot or HTTP virtual chat) has no Feishu chat
-  // history — listChatMessages/listThreadMessages would dial Feishu with a
-  // synthetic chatId. Return empty history instead of making the network call.
-  if (!larkTransportEnabled({ chatId: session.chatId, apiOnly: getBot(appId).config.apiOnly })) {
-    return jsonRes(res, 200, { ok: true, messages: [], hint: 'no_feishu_transport' });
-  }
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '80', 10) || 80, 1), 200);
-  try {
-    const raw = session.scope === 'chat'
-      ? await listChatMessages(appId, session.chatId, limit)
-      : await listThreadMessages(appId, session.chatId, session.rootMessageId, limit);
-    const messages = await Promise.all(raw.map(async (m: any) => {
-      const parsed = parseApiMessage(m);
-      if (parsed.msgType === 'interactive' && cardContentHasUpgradeFallback(parsed.content)) {
-        const merged = await resolveMergedCardContent(appId, parsed.messageId).catch(() => null);
-        if (merged) parsed.content = merged.text;
-      }
-      return {
-        messageId: parsed.messageId,
-        senderId: parsed.senderId,
-        senderType: parsed.senderType,
-        // 服务端返回的发送者名（with_sender_name=true，bot 也有）。enrich 阶段
-        // 本地花名册/contact 解析不到时兜底用它——第三方 bot 不再是一串 open_id。
-        ...(parsed.senderName ? { senderName: parsed.senderName } : {}),
-        msgType: parsed.msgType,
-        content: parsed.content,
-        // Lark create_time 是毫秒 epoch 字符串——规范成数字，前端 new Date 直接用
-        createTime: Number(parsed.createTime) || undefined,
-      };
-    }));
-    // 真人发送者补名字+头像（contact API，带缓存；不在可见范围的回退占位）
-    const senders = new Map<string, { name: string; avatarUrl?: string } | null>();
-    await Promise.all(
-      [...new Set(messages.filter(m => m.senderType === 'user' && m.senderId).map(m => m.senderId))]
-        .map(async id => { senders.set(id, await getUserProfile(appId, id)); }),
-    );
-    // Bot sender ids are scoped to the observing app. Reuse the chat-member
-    // resolver (cross-ref + observed bot roster) instead of assuming every
-    // non-user message came from the bot that owns this dashboard session.
-    const resolvedBotMembers: ChatBotMember[] = await listChatBotMembers(appId, session.chatId).catch(() => [] as ChatBotMember[]);
-    let botInfosRaw: unknown;
+// 会话历史（结构化飞书消息、游标分页、表情回应、合并转发展开、鉴权媒体代理）。
+// 全部实现集中在 src/dashboard/session-history-structured.ts，这里只做薄路由挂载。
+const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
+  findSessionRecord: sessionId => findSessionRecord(sessionId),
+  resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
+  isTransportEnabled: (session, appId) => {
     try {
-      botInfosRaw = JSON.parse(readFileSync(join(config.session.dataDir, 'bots-info.json'), 'utf8'));
-    } catch { /* missing/corrupt cache degrades to name/open_id placeholders */ }
-    // listChatBotMembers can be temporarily unavailable during startup. Always
-    // retain a local self-bot fallback so its own messages still have identity.
-    let self: ReturnType<typeof getBot> | undefined;
+      return larkTransportEnabled({ chatId: session.chatId, apiOnly: getBot(appId).config.apiOnly });
+    } catch {
+      return larkTransportEnabled({ chatId: session.chatId, apiOnly: false });
+    }
+  },
+  readBotInfosRaw: () => {
     try {
-      self = getBot(appId);
-    } catch { /* session record may outlive a removed bot config */ }
-    const { botMembers, botInfos } = seedSessionHistoryIdentity(
-      appId,
-      self,
-      resolvedBotMembers,
-      botInfosRaw,
-    );
+      return JSON.parse(readFileSync(join(config.session.dataDir, 'bots-info.json'), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  },
+  getSelfIdentity: appId => {
+    try {
+      return getBot(appId);
+    } catch {
+      return undefined;
+    }
+  },
+  errorText: err => ipcErrorText(err),
+};
 
-    jsonRes(res, 200, {
-      ok: true,
-      scope: session.scope ?? 'thread',
-      ownerOpenId: session.ownerOpenId,
-      messages: enrichHistorySenders(messages, senders, botMembers, botInfos),
-    });
-  } catch (err: any) {
-    jsonRes(res, 502, { ok: false, error: ipcErrorText(err) });
+ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
+  handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/history/reactions', (req, res, params) =>
+  handleSessionHistoryReactionsGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (req, res, params) =>
+  handleSessionHistoryMergeForwardGet(req, res, params.sessionId, params.messageId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', (req, res, params) =>
+  handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps),
+);
+
+const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => {
+  const ports = new Set<number>();
+  if (typeof req.socket?.localPort === 'number' && req.socket.localPort > 0) ports.add(req.socket.localPort);
+  for (const ds of getActiveSessionsRegistry()?.values() ?? []) {
+    if (typeof ds.workerPort === 'number' && ds.workerPort > 0) ports.add(ds.workerPort);
   }
+  return ports;
+};
+
+ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  await handleImUserBridgeStatusRequest(req, res, url, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/send-as-user', async (req, res, params) => {
+  await handleSendAsUserRequest(req, res, params.sessionId, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
 });
 
 // Authenticated host API; deliberately outside the core-only public allowlist.
@@ -7922,11 +8801,193 @@ ipcRoute('GET', '/api/sessions/:sessionId/trigger-result', (req, res, params) =>
 });
 
 /**
+ * The exact live execution a native gateway may act for: `triggerId` must be
+ * the pending turn of an apiOnly HTTP virtual session of this core-only
+ * service's own bot, running on the current worker generation under the live
+ * managed origin.
+ *
+ * The ask projection and decisions built on this require trusted-host HMAC even
+ * in core-only mode — never add these routes to the unauthenticated core-only
+ * allowlist. Identity is asserted only by the authenticated gateway after its
+ * own callback ACL, never by Desktop or a worker session capability.
+ */
+function currentNativeGatewayAskOrigin(
+  sessionId: string,
+  triggerId: string,
+): { origin: NativeGatewayAskOrigin; appId: string; chatId: string } | undefined {
+  const ds = findActiveBySessionId(sessionId);
+  let apiOnly = false;
+  try {
+    apiOnly = !!cachedLarkAppId && getBot(cachedLarkAppId).config.apiOnly === true;
+  } catch { /* fail closed */ }
+  if (!isCoreOnlyProcess() || !apiOnly || !ds || ds.larkAppId !== cachedLarkAppId
+    || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId)) {
+    return;
+  }
+  const progress = projectCoreOnlyProgress(ds, triggerId);
+  if (!progress) return;
+  // A dispatch attempt is numbered per turn: it identifies this trigger's
+  // execution only while the live managed origin is this very turn.
+  const managedOrigin = ds.managedTurnOrigin;
+  if (managedOrigin?.turnId !== triggerId) return;
+  return {
+    origin: {
+      sessionId,
+      turnId: triggerId,
+      workerGeneration: progress.workerGeneration,
+      dispatchAttempt: managedOrigin.dispatchAttempt,
+    },
+    appId: ds.larkAppId,
+    chatId: ds.chatId,
+  };
+}
+
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.asks, (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const values = url.searchParams.getAll('triggerId');
+  if (values.length !== 1 || url.searchParams.size !== 1 || !values[0] || values[0].length > 256) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
+  }
+  const current = currentNativeGatewayAskOrigin(params.sessionId, values[0]);
+  res.setHeader('cache-control', 'no-store');
+  const body: NativeGatewayAsksResponse = {
+    ok: true,
+    asks: current ? nativeGatewayAskSnapshots(current.origin, current.appId, current.chatId) : [],
+  };
+  return jsonRes(res, 200, body);
+});
+
+ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.asks, async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res);
+  if (body === BAD_JSON) return;
+  const origin = body.origin as NativeGatewayAskOrigin | undefined;
+  const current = currentNativeGatewayAskOrigin(params.sessionId, origin?.turnId ?? '');
+  if (!current) return jsonRes(res, 409, { ok: false, error: 'stale_execution' });
+  const outcome = nativeGatewayAskDecision(body, current.origin, current.appId, current.chatId);
+  const response: NativeGatewayAskCallbackResponse = { ok: true, outcome };
+  return jsonRes(res, 200, response);
+});
+
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.progress, (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  const ds = findActiveBySessionId(params.sessionId);
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const values = url.searchParams.getAll('triggerId');
+  const triggerId = values.length === 1 ? values[0] : '';
+  let apiOnly = false;
+  try { apiOnly = !!cachedLarkAppId && getBot(cachedLarkAppId).config.apiOnly === true; } catch { /* fail closed */ }
+  if (!apiOnly || !cachedLarkAppId || !ds || ds.larkAppId !== cachedLarkAppId
+    || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId)) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
+  }
+  if (!triggerId || triggerId.length > 256 || url.searchParams.size !== 1) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
+  }
+  const progress = projectCoreOnlyProgress(ds, triggerId);
+  let usage: ReturnType<typeof getDaemonSessionUsageSnapshot> | undefined;
+  if (progress) {
+    try { usage = getDaemonSessionUsageSnapshot(ds); } catch { /* no observed usage */ }
+  }
+  // `usage` copies the card usage snapshot's context, cumulative tokens and
+  // turn delta, in the shape CoreOnlyProgressUsage declares.
+  const body: NativeGatewayProgressResponse = {
+    ok: true,
+    progress: progress
+      ? {
+        ...progress,
+        ...(ds.activeModel ? { model: ds.activeModel } : {}),
+        ...(usage
+          ? { usage: { context: usage.context, tokens: usage.tokens, turnTokens: usage.turnTokens ?? null } }
+          : {}),
+      }
+      : null,
+  };
+  return jsonRes(res, 200, body);
+});
+
+/** Native recipient reminders remain trusted-host only, like native gateway progress. */
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.reminderState, (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  const ds = findActiveBySessionId(params.sessionId);
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const values = url.searchParams.getAll('triggerId');
+  const triggerId = values.length === 1 ? values[0] : '';
+  let apiOnly = false;
+  try { apiOnly = !!cachedLarkAppId && getBot(cachedLarkAppId).config.apiOnly === true; } catch { /* fail closed */ }
+  if (!apiOnly || !cachedLarkAppId || !ds || ds.larkAppId !== cachedLarkAppId
+    || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId)) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
+  }
+  if (!triggerId || triggerId.length > 256 || url.searchParams.size !== 1) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
+  }
+  let observed = ds;
+  if (!ds.latestAsyncTriggerId) {
+    // Restored dormant workers can lack the in-memory latest pointer. Only a
+    // strict, bot-owned durable latest receipt may replace that missing fact.
+    const receipt = asyncTriggerStore.lookupStrict(params.sessionId);
+    if (receipt?.ownerLarkAppId !== cachedLarkAppId || receipt.triggerId !== triggerId) {
+      const none: NativeGatewayReminderStateResponse = { ok: true, reminder: null };
+      return jsonRes(res, 200, none);
+    }
+    observed = { ...ds, latestAsyncTriggerId: receipt.triggerId };
+  }
+  const body: NativeGatewayReminderStateResponse = {
+    ok: true,
+    reminder: projectCoreOnlyReminderState(observed, triggerId) ?? null,
+  };
+  return jsonRes(res, 200, body);
+});
+
+/**
+ * After a native gateway core took a new core profile: close the sessions frozen
+ * on a CLI the bot no longer runs, with the sweep a Feishu bot's Agent save runs
+ * (POST /api/bots/:larkAppId/cli). Sessions it skips (protected ownership, a
+ * routing transfer) or fails to close stay as they are; only the counts are
+ * logged, the per-session refusal or residual is logged by the sweep itself.
+ */
+async function closeSessionsOfReplacedAgent(larkAppId: string): Promise<void> {
+  const swept = await closeCliMismatchedSessionsForBot(larkAppId);
+  logger.info(
+    `[native-gateway] core profile replaced; new sessions use the new settings; `
+    + `sessions on a previous agent: closed=${swept.closed} residual=${swept.residual} failed=${swept.failed}`,
+  );
+}
+
+/**
+ * The gateway's configuration changed: the core settings new sessions use
+ * (core/native-gateway-core-profile.ts). Exists only in a native gateway core;
+ * there the server-wide gate admits it with the gateway's own credential alone
+ * (NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS).
+ *
+ * Like a Feishu bot's Agent save, the profile is replaced and the sessions of a
+ * replaced CLI are closed inside one exclusive bot turn mutation, and the answer
+ * follows both: no turn is admitted in between, and a turn the gateway sends
+ * after this answer never reaches a session of the previous CLI.
+ */
+ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.coreProfile, async (req, res) => {
+  if (!isNativeGatewayCoreProcess() || !cachedLarkAppId) return jsonRes(res, 404, { ok: false, error: 'not_found' });
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBodyOrBadJson(req, res, 1024 * 1024);
+  if (body === BAD_JSON) return;
+  const larkAppId = cachedLarkAppId;
+  return withBotTurnMutation(larkAppId, async () => {
+    const result = applyNativeGatewayCoreProfile(larkAppId, body);
+    if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.error });
+    if (result.changed) await closeSessionsOfReplacedAgent(larkAppId);
+    const response: NativeGatewayCoreProfileResponse = { ok: true, changed: result.changed };
+    return jsonRes(res, 200, response);
+  });
+});
+
+/**
  * core-only 会话宿主事实：供嵌入方读取会话、CLI、后端、worker 与 native session 状态。
  *
- * 路由只在 startIpcServer({ coreOnlyPublicRoutes:true }) 时免 HMAC；普通 fleet 仍需可信
- * host 鉴权。即使在 core-only 下也只允许本 daemon 的 apiOnly HTTP virtual session，且
- * 永不返回 tmux socket、worker token、PID、环境变量或任意终端写 capability。
+ * 路由只在 startIpcServer({ coreOnlyPublicRoutes:true }) 时免 HMAC（持有网关凭据的原生网关
+ * core 除外）；普通 fleet 仍需可信 host 鉴权。即使在 core-only 下也只允许本 daemon 的
+ * apiOnly HTTP virtual session，且永不返回 tmux socket、worker token、PID、环境变量或任意终端写 capability。
  */
 ipcRoute('GET', '/api/sessions/:sessionId/host-facts', (_req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
@@ -8157,7 +9218,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/rename', async (req, res, params) => 
   const source = normalizeSessionTitleSource(body.source, 'dashboard');
   const updated = updateSessionTitle(session, title, source);
   if (!updated.ok) return jsonRes(res, 400, { ok: false, error: updated.error });
-  const agentSync = active
+  const localSourceMetadata = isCoreOnlyProcess() && typeof req.headers[EXPECTED_CORE_BOOT_HEADER] === 'string';
+  const agentSync = active && !localSourceMetadata
     ? requestAgentSessionRename(active, updated.title)
     : { status: 'not_running' as const };
   jsonRes(res, 200, {
@@ -8337,6 +9399,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
       patch: {
         status: 'active',
         closedAt: null,
+        restoreFailed: null,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },
@@ -8389,7 +9452,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
     void reconcileResumedStreamingCard(
       ds,
       staleCardId,
-      cardJson => replyMessage(ds.larkAppId, rootMessageId, cardJson, 'interactive', true),
+      (cardJson, uuid) => replyMessage(ds.larkAppId, rootMessageId, cardJson, 'interactive', true, uuid),
     ).then(async (result) => {
       if (result.status === 'committed') await postResumeNotice();
     }).catch(async (err) => {
@@ -8743,7 +9806,7 @@ export interface ScheduleRow {
   createdAt: string;
   lastRunAt?: string;
   nextRunAt?: string;
-  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped' | 'deferred';
   lastError?: string;
   repeat?: { times: number | null; completed: number };
   /** until-done state, run ledger and owner notification settings. They feed
@@ -9702,9 +10765,12 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host'): Promise<void> {
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
-  const hostFieldsEndpoint = endpoint === 'host';
+  // owner-union carries `actorUnionId`, plus any host field the request also needs.
+  const ownerUnionEndpoint = endpoint === 'owner-union';
+  const webhookUser = endpoint === 'webhook-user';
+  const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
   if ((ownerActorEndpoint || hostFieldsEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
@@ -9716,9 +10782,14 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
-  const valid = validateTriggerRequest(body);
+  const valid = validateTriggerRequest(body, webhookUser);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
   if (!hostFieldsEndpoint && ownerActorEndpoint !== (valid.request.actor === 'owner')) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
+  }
+  // The Dashboard sends `actorUnionId` here so an older daemon, which would
+  // ignore the field and act as the owner anyway, answers 404 instead.
+  if (ownerUnionEndpoint && valid.request.actorUnionId === undefined) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
   // Host-only fields live on a distinct route so mixed-version fleets fail
@@ -9760,6 +10831,9 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     const result = await triggerSessionTurn(valid.request, {
       larkAppId: cachedLarkAppId, activeSessions,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
+      verifiedUserWebhook: webhookUser,
+      webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
+        ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
     });
     const status = result.ok
@@ -9773,9 +10847,11 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
         ? 409
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
-      : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved'
+      : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
         || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
         ? 403
+        : result.errorCode === 'webhook_tool_credential_unavailable'
+          ? 503
         : result.errorCode === 'session_not_found'
           ? 404
         : result.errorCode === 'wait_timeout'
@@ -9793,6 +10869,8 @@ const unboundTriggerResponse = { ok: false, errorCode: 'bot_not_found', error: '
 ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'ordinary'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
 
 // ─── Exact chat grants (talk-only) ─────────────────────────────────────────
 
@@ -11484,8 +12562,6 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     const configured = getBot(cachedLarkAppId).config.p2pMode;
     if (configured === 'thread' || configured === 'group') p2pMode = configured;
   } catch { /* default chat */ }
-  let envelopeInjection: 'auto' | 'off' = 'off';
-  try { if (getBot(cachedLarkAppId).config.envelopeInjection === 'auto') envelopeInjection = 'auto'; } catch { /* default off */ }
   // 最终回复投递方式：给 dashboard 的是**生效值**（显式配置 → 否则按 CLI 缺省，
   // doubao 缺省 transcript、其余 send）
   // + 该 CLI 的缺省值 + 当前 CLI 是否支持 transcript（dashboard 据此禁用开关并说明）。
@@ -11671,9 +12747,12 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     larkBotName = bot.botName ?? null;
   } catch { /* none */ }
   const sandboxPathsForDashboard = sandboxStore.getBotSandboxPaths(cachedLarkAppId);
+  const currentBotConfig = getBot(cachedLarkAppId).config;
   jsonRes(res, 200, {
     larkAppId: cachedLarkAppId,
-    apiOnly: getBot(cachedLarkAppId).config.apiOnly === true,
+    apiOnly: currentBotConfig.apiOnly === true,
+    commandTriggersConfigured: Boolean(currentBotConfig.commandTriggers?.commands.length),
+    blockedUsersConfigured: Boolean(currentBotConfig.blockedUsers?.length),
     botName: getBotName(),
     displayName,
     larkBotName,
@@ -11681,6 +12760,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     cliRuntime,
     cliPathOverride,
     wrapperCli,
+    localLauncherConfigSupported: true,
+    antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -11761,9 +12842,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
-    sandboxEnvForce: (() => {
-      try { const m = envSandboxMode(process.env.BOTMUX_SANDBOX); return m === 'off' ? null : m; } catch { return null; }
-    })(),
+    sandboxEnvForce: dashboardSandboxEnvForce(),
     scratchStorage: (() => { try { return getBot(cachedLarkAppId).config.scratchStorage ?? null; } catch { return null; } })(),
     scratchTmpfsSizeMb: (() => { try { return getBot(cachedLarkAppId).config.scratchTmpfsSizeMb ?? null; } catch { return null; } })(),
     scratchDenyPaths: (() => { try { return getBot(cachedLarkAppId).config.scratchDenyPaths ?? null; } catch { return null; } })(),
@@ -11826,6 +12905,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     writableTerminalLinkInCard: cardPrefs.writableTerminalLinkInCard,
     goalStatusCard: cardPrefs.goalStatusCard,
     followUpReply: cardPrefs.followUpReply,
+    foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
     privateCard: cardPrefs.privateCard,
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
@@ -11847,7 +12927,6 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     autoStartOnNewTopic: cardPrefs.autoStartOnNewTopic,
     chatManagerEnabled: cardPrefs.chatManagerEnabled,
     chatManagerSharedTopic: cardPrefs.chatManagerSharedTopic,
-    groupSecretaryEnabled: cardPrefs.groupSecretaryEnabled,
     autoStartExcludedChats: cardPrefs.autoStartExcludedChats,
     groupJoinCommandEnabled: cardPrefs.groupJoinCommandEnabled,
     groupJoinCommand: cardPrefs.groupJoinCommand,
@@ -11884,7 +12963,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     messageQuotaDefaultLimit: grantPrefs.messageQuotaDefaultLimit,
     grantDefaultDurationMs: grantPrefs.grantDefaultDurationMs,
     p2pMode,
-    envelopeInjection,
+    // Read-only compatibility field for stale Dashboard chunks: hook injection is now default-on.
+    envelopeInjection: 'auto',
     triggerUserAuth,
     larkToolBinding: getBot(cachedLarkAppId).config.larkToolBinding !== false,
     larkUserOwnerFallback: getBot(cachedLarkAppId).config.larkUserOwnerFallback !== false,
@@ -12043,14 +13123,13 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     usageDisplay?: unknown;
     showUsageQuota?: unknown;
     replyCardMode?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
-    groupSecretaryEnabled?: unknown;
     overloadAlert?: unknown; summaryMemory?: unknown; summaryMemoryPath?: unknown;
     senderTag?: unknown;
     senderTagHideEmail?: unknown;
@@ -12066,7 +13145,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     usageDisplay?: UsageDisplayMode;
     showUsageQuota?: boolean;
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; cotEnabled?: boolean;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; cotEnabled?: boolean;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
@@ -12074,7 +13153,6 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     docSubscribeDefaultMode?: 'mention-only' | 'all';
     chatManagerEnabled?: boolean;
     chatManagerSharedTopic?: boolean;
-    groupSecretaryEnabled?: boolean;
     overloadAlert?: boolean; summaryMemory?: boolean; summaryMemoryPath?: string;
     senderTag?: boolean;
     senderTagHideEmail?: boolean;
@@ -12145,6 +13223,12 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.writableTerminalLinkInCard === 'boolean') patch.writableTerminalLinkInCard = body.writableTerminalLinkInCard;
   if (typeof body.goalStatusCard === 'boolean') patch.goalStatusCard = body.goalStatusCard;
   if (typeof body.followUpReply === 'boolean') patch.followUpReply = body.followUpReply;
+  if (body.foldBackgroundUpdates !== undefined) {
+    if (typeof body.foldBackgroundUpdates !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_fold_background_updates' });
+    }
+    patch.foldBackgroundUpdates = body.foldBackgroundUpdates;
+  }
   if (typeof body.privateCard === 'boolean') patch.privateCard = body.privateCard;
   if (typeof body.replyCardActions === 'boolean') patch.replyCardActions = body.replyCardActions;
   if (typeof body.replyCardNextStep === 'boolean') patch.replyCardNextStep = body.replyCardNextStep;
@@ -12185,7 +13269,6 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.autoStartOnNewTopic === 'boolean') patch.autoStartOnNewTopic = body.autoStartOnNewTopic;
   if (typeof body.chatManagerEnabled === 'boolean') patch.chatManagerEnabled = body.chatManagerEnabled;
   if (typeof body.chatManagerSharedTopic === 'boolean') patch.chatManagerSharedTopic = body.chatManagerSharedTopic;
-  if (typeof body.groupSecretaryEnabled === 'boolean') patch.groupSecretaryEnabled = body.groupSecretaryEnabled;
   if (body.autoStartExcludedChats !== undefined) {
     if (!Array.isArray(body.autoStartExcludedChats) || body.autoStartExcludedChats.some(id => typeof id !== 'string' || !/^oc_[a-zA-Z0-9]+$/.test(id.trim()))) {
       return jsonRes(res, 400, { ok: false, error: 'invalid_auto_start_excluded_chats' });
@@ -12612,6 +13695,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     cliId?: unknown;
     replaceCliSelection?: unknown;
+    wrapperCli?: unknown;
     model?: unknown;
     modelBackendVariant?: unknown;
     reasoningEffort?: unknown;
@@ -12644,7 +13728,6 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   let nextProfile: string | undefined;
   try { requestedProfile = normalizeCodexProfile(body.codexProfile); }
   catch { return jsonRes(res, 400, { ok: false, error: 'codex_profile_invalid_name' }); }
-  const requestedSelection = selected;
   const rpcFieldPresent = Object.prototype.hasOwnProperty.call(body, 'codexRpcInput');
   if (rpcFieldPresent && body.codexRpcInput !== null && typeof body.codexRpcInput !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_codex_rpc_input' });
@@ -12709,7 +13792,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   // Per-bot dsh / MiniMax runner timeout (`--turn-timeout-ms`). The
   // field is optional in the body, so distinguish absent (preserve) from
   // present-but-empty (clear → watchdog disabled) like reasoningEffort does.
-  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax';
+  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax' || selected.cliId === 'atomcode';
   const turnTimeoutFieldPresent = Object.prototype.hasOwnProperty.call(body, 'turnTimeoutMs');
   let nextTurnTimeoutMs: number | undefined;
   if (turnTimeoutFieldPresent && body.turnTimeoutMs !== null && body.turnTimeoutMs !== '') {
@@ -12787,6 +13870,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     return jsonRes(res, 400, { ok: false, error: err instanceof AgentSaveProbeError ? err.code : 'invalid_cli_runtime', message: ipcErrorText(err) });
   }
   const probeResult = await probeAgentSaveAvailability(preflight);
+  const probeExecutable = probeResult.availability.resolvedPath;
+  const probeExecutableIdentity = probeExecutable ? catalogExecutableIdentity(probeExecutable) : undefined;
   let runtimeProbeFailure: { error: string; message?: string } | undefined;
   // An inconclusive shell probe cannot reject an rc-only executable or run
   // its bare name without that shell. The worker's launch preflight decides.
@@ -12819,20 +13904,25 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     : null;
   // Codex: the Dashboard offers levels from this runtime's live catalogue
   // (`codex debug models`), so the save judges the pair against the same
-  // catalogue; a wrapper or profile picks its own provider, and without a
-  // resolved binary there is nothing to ask — both keep the static table.
+  // catalogue. Custom launchers are probed through their actual command;
+  // profiles, registered gateways and unresolved runtimes retain their policies.
   const preflightProfile = profilePresent
     ? requestedProfile
     : typeof preflightEntry.codexProfile === 'string' && preflightEntry.codexProfile.trim() ? preflightEntry.codexProfile : undefined;
+  const customWrapperCatalog = preflight.selection.wrapperCli
+    && selectionKeyForBot(preflight.selection.cliId, preflight.selection.wrapperCli) === preflight.selection.cliId
+    && !preflight.runtime && !preflightEntry.readIsolation && preflightEntry.codexAuthSync !== 'isolated';
   const preflightCodexCatalog = isCodexReasoningCliId(preflight.selection.cliId) && preflightEffort
-    && !preflight.selection.wrapperCli && !preflightProfile && probeResult.availability.resolvedPath
-    ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env })
+    && (!preflight.selection.wrapperCli || customWrapperCatalog) && !preflightProfile && probeResult.availability.resolvedPath
+    ? await loadCodexServiceTierCatalog({ cliBin: probeResult.availability.resolvedPath, env: preflight.env,
+      wrapperCli: preflight.selection.wrapperCli, model })
     : null;
   const preflightTier = supportsServiceTier
     ? (serviceTierFieldPresent ? serviceTier ?? undefined : preflightEntry.serviceTier)
     : undefined;
-  const preflightTierResult = preflightTier && preflightTier !== 'default' && !preflight.selection.wrapperCli
-    ? await validateCodexServiceTier({ cliBin: probeResult.availability.resolvedPath ?? 'codex', env: preflight.env, model, serviceTier: preflightTier })
+  const preflightTierResult = preflightTier && preflightTier !== 'default' && (!preflight.selection.wrapperCli || customWrapperCatalog)
+    ? await validateCodexServiceTier({ cliBin: probeResult.availability.resolvedPath ?? 'codex', env: preflight.env, model, serviceTier: preflightTier,
+      wrapperCli: preflight.selection.wrapperCli })
     : undefined;
 
   return withBotTurnMutation(larkAppId, async () => {
@@ -12869,9 +13959,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // Runtime edits explicitly choose a distribution (null chooses the official
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
-      selected = !selectionChanged && !runtimeFieldPresent
-        ? { cliId: requestedSelection.cliId, wrapperCli: entry.wrapperCli, cliLaunchMode: entry.cliLaunchMode }
-        : requestedSelection;
+      selected = resolveAgentSaveSelection(entry, key, body);
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
@@ -12935,6 +14023,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       }
       const lockedPlan = agentSaveProbePlan(entry, key, body, process.env);
       if (lockedPlan.fingerprint !== preflight.fingerprint
+        || (probeExecutable && catalogExecutableIdentity(probeExecutable) !== probeExecutableIdentity)
         || (supportsServiceTier && (serviceTierFieldPresent ? serviceTier ?? undefined : entry.serviceTier) !== preflightTier)) {
         return { write: false, result: { error: 'agent_probe_changed', message: '启动配置在检测期间已变化，请重新保存。' } };
       }
@@ -12984,9 +14073,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         return { write: false, result: { error: 'codex_profile_unsupported_service_tier' } };
       }
       if (effectiveServiceTier && effectiveServiceTier !== 'default') {
-        // A bare Codex catalog cannot attest a wrapper-selected provider/profile.
-        // Never execute arbitrary wrappers or hooks as a capability probe.
-        if (selected.wrapperCli) return { write: false, result: { error: 'service_tier_catalog_unavailable' } };
+        // The preflight catalogue uses the same saved launcher and environment.
+        if (selected.wrapperCli && !customWrapperCatalog) return { write: false, result: { error: 'service_tier_catalog_unavailable' } };
         const tierCheck = preflightTierResult ?? { ok: false as const, error: 'catalog_unavailable' as const };
         if (!tierCheck.ok) {
           return { write: false, result: {
@@ -13041,6 +14129,18 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         && (model || undefined) === (typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined)
         && nextReasoningEffort === entry.reasoningEffort
         && !catalogReasoningEffortsForModel(model, effortCatalog);
+      // The live-catalogue confirmation gate is Codex-only: the launcher model
+      // probe and capabilityStatus exist only for Codex-compatible launchers.
+      // Other configurable-reasoning CLIs with a custom launcher keep their
+      // existing static-table validation below (review #4033 P2-2).
+      if (selected.cliId === 'codex'
+        && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
+        && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
+        return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
+      }
+      if (selected.cliId === 'codex' && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId && savedPairUnchanged) {
+        availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
+      }
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&
         !(fixedTraexEfforts ? fixedTraexEfforts.includes(nextReasoningEffort)
@@ -13215,6 +14315,15 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     } else if (bot.config.backendType && isRemoteBackendType(bot.config.backendType)) {
       bot.config.backendType = undefined;
     }
+    if (selected.cliId === 'claude-code') {
+      try {
+        (await import('./worker-pool.js')).ensureCliEnv?.(
+          'claude-code',
+          bot.config.cliPathOverride,
+          { configDir: bot.config.cliConfigDir },
+        );
+      } catch { /* best-effort */ }
+    }
 
     // 热切后立刻清掉本 bot 名下失配的存量会话——否则它们冻结的旧 CLI 会被下一条
     // 消息 lazy resume 复活，要等下次 daemon 重启才被 restore 守卫清理。
@@ -13254,6 +14363,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // rejected above; retain the legacy cleared flag for older clients.
       readIsolation: bot.config.readIsolation === true,
       readIsolationSupported: readIsolationEnforceableFor(bot.config),
+      // The summary must follow the just-saved CLI/backend pairing without a full page reload.
+      localSandboxApplies: localSandboxApplies(
+        resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'pty',
+        bot.config.mojo,
+      ),
+      effectiveSandboxMode: effectiveBotSandboxMode(bot.config),
+      sandboxEnvForce: dashboardSandboxEnvForce(),
       readIsolationCleared: false,
       codexBrowserCleared,
       agentAvailable: availability.available,
@@ -13444,15 +14560,13 @@ botConfigPutRoute<{ p2pMode?: unknown }>('/api/bot-p2p-mode', 'p2pMode', {
   respond: value => ({ ok: true, p2pMode: value ?? 'chat' }),
 });
 
-// Per-bot 每轮上下文注入方式 envelopeInjection（#794）。Body `{ envelopeInjection: 'auto'|'off'|'' }`:
-//   • 'auto' → 支持的 CLI（claude-code）把 reminder/whiteboard 经 UserPromptSubmit
-//     hook 注入为 system-reminder，user turn 只留消息本身；不支持的自动回退内联
-//   • 'off'/其它 → 内联 envelope（历史行为，默认）
-// 走 applyConfigField（与 /botconfig 同一写盘 + 热更新路径），下一个 follow-up turn 生效。
-botConfigPutRoute<{ envelopeInjection?: unknown }>('/api/bot-envelope-injection', 'envelopeInjection', {
-  normalize: body => fieldOk(body.envelopeInjection === 'auto' ? 'auto' : null),
-  respond: value => ({ ok: true, envelopeInjection: value ?? 'off' }),
-});
+// 只读兼容路由：Claude Code hook 注入已默认开启并移除实验开关，保留此路由避免
+// 升级前已打开的 Dashboard 缓存分包或旧 API 客户端收到 404/500；不改写 bots.json。
+ipcRoute('PUT', '/api/bot-envelope-injection', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson(req, res);
+  if (body === BAD_JSON) return;
+  jsonRes(res, 200, { ok: true, envelopeInjection: 'auto' });
+}));
 
 botConfigPutRoute('/api/bot-topic-unavailable-policy', 'topicUnavailablePolicy', {
   normalize: body => {
@@ -13939,9 +15053,18 @@ const TRIGGER_USER_AUTH_UI_EDITABLE_KEYS = new Set(['enabled', 'tools', 'legacyF
 // In that case preserve the saved source and delegation choice through the merge.
 
 ipcRoute('PUT', '/api/bot-trigger-user-auth', requireBoundBot(async (req, res) => {
-  let body: { triggerUserAuth?: unknown };
-  try { body = await readJsonBody<{ triggerUserAuth?: unknown }>(req); }
+  let body: { triggerUserAuth?: unknown; bytedcliOperationPreset?: unknown };
+  try { body = await readJsonBody<typeof body>(req); }
   catch { return jsonRes(res, 400, { error: 'invalid_json' }); }
+  if (body && Object.hasOwn(body, 'bytedcliOperationPreset')) {
+    if (Object.hasOwn(body, 'triggerUserAuth')) return jsonRes(res, 400, { ok: false, error: 'ambiguous_bytedcli_operation_preset' });
+    try {
+      const result = await applyPluginBytedcliOperationPreset(cachedLarkAppId, body.bytedcliOperationPreset);
+      if (result.ok) return jsonRes(res, 200, result);
+      const conflict = ['bytedcli_operation_preset_unavailable', 'bytedcli_operation_preset_changed'].includes(result.reason);
+      return jsonRes(res, conflict ? 409 : 400, { ok: false, error: result.reason });
+    } catch { return jsonRes(res, 500, { ok: false, error: 'bytedcli_operation_preset_apply_failed' }); }
+  }
   const spec = findConfigField('triggerUserAuth');
   if (!spec) return jsonRes(res, 500, { ok: false, error: 'field_unavailable' });
 
@@ -14027,6 +15150,16 @@ botConfigPutRoute<{ enabled?: unknown; autoAvoidApproval?: unknown }>('/api/bot-
   },
   respond: value => ({ ok: true, autoAvoidApproval: value !== false }),
 });
+/** Machine-wide sandbox override reported consistently by dashboard GET and agent PUT. */
+function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
+  try {
+    const mode = envSandboxMode(process.env.BOTMUX_SANDBOX);
+    return mode === 'off' ? null : mode;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The sandbox mode the worker will spawn this bot's CLI under
  * (resolveLocalSandboxMode: global BOTMUX_SANDBOX and the legacy readIsolation
@@ -14066,6 +15199,29 @@ function effectiveBotSandboxMode(cfg: BotConfig): SandboxMode {
 //   • `tools['user-token'].basis=expiry-check`：只看该人自己的 token 文件。
 // 已知过期时间才带 expiresAt / refreshExpiresAt。不回 token 内容，也不因为
 // 查询一个人而列出其他人。非法 open_id 直接 400，避免拼进文件路径。
+ipcRoute('POST', '/api/bot-bytedcli-command-discovery', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res, 1024);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'path')) {
+    return jsonRes(res, 400, {ok: false, error: 'invalid_custom_command'});
+  }
+  const controller = new AbortController(), abort = () => controller.abort();
+  req.once('aborted', abort);
+  const responseClosed = () => {if (!res.writableEnded) abort();};
+  res.once('close', responseClosed);
+  try {
+    const broker = requestBytedcliBrokers.get(req);
+    if (!broker?.commandDiscoverySupported) return jsonRes(res, 503, {ok: false, error: 'discovery_unavailable'});
+    const command = await broker.discoverCommand(body.path, controller.signal);
+    jsonRes(res, 200, {ok: true, command});
+  } catch (error) {
+    const code = error instanceof BytedcliCommandDiscoveryError ? error.code
+      : (error as Error)?.message === 'registered_command' ? 'registered_command'
+      : (error as Error)?.message === 'invalid_custom_command' ? 'invalid_custom_command' : 'discovery_unavailable';
+    jsonRes(res, code === 'busy' ? 429 : code === 'discovery_unavailable' ? 503 : 400, {ok: false, error: code});
+  } finally {req.off('aborted', abort); res.off('close', responseClosed);}
+}));
+
 ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req, res) => {
   try {
     const openIdRaw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('openId');
@@ -14089,9 +15245,20 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
     const user = openId
       ? await queryTriggerUserAuthStatus({ appId: cfg.larkAppId, brand, openId })
       : undefined;
+    // Plugin management can update bindings from another process. Use the
+    // committed membership without replacing the worker's other live settings.
+    let currentBindings: Pick<BotConfig, 'plugins'> = { plugins: [] };
+    if (getLoadedConfigProvenance() !== 'synthetic') {
+      const rawBots = await readRawConfig(requireConfigPath());
+      const botIndex = findEntryIndex(rawBots, cfg.larkAppId);
+      if (botIndex >= 0) currentBindings = { plugins: rawBots[botIndex].plugins };
+    }
     jsonRes(res, 200, {
       ok: true,
       policy,
+      bytedcliOperationPolicy: requestBytedcliBrokers.get(req)?.operationPolicyStatus(cfg.triggerUserAuth),
+      bytedcliCommandDiscoverySupported: requestBytedcliBrokers.get(req)?.commandDiscoverySupported === true,
+      bytedcliOperationPresets: readPluginBytedcliOperationPresets(currentBindings),
       authorizedCount,
       credentialSource: credentialSourceOf(policy),
       credentialSources: {
@@ -14136,7 +15303,7 @@ ipcRoute('DELETE', '/api/bot-trigger-user-auth/users/:openId', requireBoundBot(a
 /** riff 配置里 dashboard 可编辑的字段——PUT /bot-riff 只覆盖这些，其余保留。 */
 // injectStatusLines 已从 dashboard UI 移除（恒默认开启）——不在此集合中意味着
 // 存量 bots.json 值按「隐藏字段」原样保留。
-const RIFF_UI_EDITABLE_KEYS = new Set(['baseUrl', 'sandboxCluster', 'model', 'reasoningEffort', 'jwtEnv', 'systemPrompt', 'setupCommands']);
+const RIFF_UI_EDITABLE_KEYS = new Set(['baseUrl', 'sandboxCluster', 'agent', 'model', 'reasoningEffort', 'jwtEnv', 'systemPrompt', 'setupCommands']);
 
 /** 发给浏览器前脱敏：明文 jwt / env（可能含各类密钥）绝不进 dashboard 响应。 */
 function redactRiffForClient(riff: unknown): Record<string, unknown> | null {
@@ -14157,12 +15324,20 @@ botConfigPutRoute<{ riff?: unknown }>('/api/bot-riff', 'riff', {
     // 一个 model 就会静默删掉认证等隐藏配置。
     const prev = (getBot(cachedLarkAppId).config.riff ?? {}) as Record<string, unknown>;
     const preserved = Object.fromEntries(Object.entries(prev).filter(([k]) => !RIFF_UI_EDITABLE_KEYS.has(k)));
-    // Older dashboard clients do not send sandboxCluster. Preserve a valid
-    // existing selection for them; a brand-new config follows Riff's BOE
-    // default. New clients always submit the explicit dropdown value.
+    // Older dashboard clients do not send sandboxCluster or agent. Preserve a valid
+    // existing selection for them (and keep legacy hidden agent values untouched);
+    // a brand-new config follows Riff's BOE / codex defaults. New clients always
+    // submit the explicit dropdown values.
     const sandboxCluster = value.sandboxCluster ?? prev.sandboxCluster ?? 'boe';
     if (!isValidRiffSandboxCluster(sandboxCluster)) return fieldInvalid('invalid_sandbox_cluster');
-    value = { ...preserved, ...value, sandboxCluster };
+    if (value.agent !== undefined && !isValidRiffAgent(value.agent)) return fieldInvalid('invalid_agent');
+    const agent = value.agent !== undefined ? value.agent : prev.agent;
+    value = {
+      ...preserved,
+      ...value,
+      sandboxCluster,
+      ...(agent !== undefined ? { agent } : {}),
+    };
     if (!isValidRiffBaseUrl(value.baseUrl)) return fieldInvalid('invalid_base_url');
     return fieldOk(value);
   },
@@ -14957,6 +16132,10 @@ export function startIpcServer(opts: {
    * deliberate secret repair cannot strand a daemon on a stale cached key.
    * Tests that omit this option retain the lightweight in-process server. */
   authRequired?: boolean;
+  /** Trusted embedding seam: never selected by request body or Agent env. */
+  bytedcliBroker?: BytedcliBroker;
+  /** Share the daemon-frozen layout with Task4 worker isolation. */
+  bytedcliHostLayout?: BytedcliHostLayout;
   /** Daemon restore barrier.  The socket/health route may come up early so its
    * descriptor is discoverable, but every state-bearing route waits until all
    * durable session owners have been registered. */
@@ -14967,9 +16146,13 @@ export function startIpcServer(opts: {
    * port — riff's task-runner is told a fixed port and must not have the service
    * silently drift to another one. */
   maxProbe?: number;
-  /** Core-only: additionally treat the tight riff-facing route allowlist
-   * (routeIsCoreOnlyPublic) as public (no HMAC). Every OTHER route still requires
-   * the trusted-host HMAC — this does NOT disable auth wholesale (codex P1). */
+  /** Core-only: this is a core-only service. The tight riff-facing route
+   * allowlist (routeIsCoreOnlyPublic) answers 503 while restoring and is public
+   * (no HMAC) — unless this process holds its native gateway's credential
+   * (core/native-gateway-credential.ts), which requires a signature there too.
+   * Every OTHER route still requires the trusted-host HMAC — this does NOT
+   * disable auth wholesale (codex P1). Also what EXPECTED_CORE_BOOT_HEADER is
+   * matched against. */
   coreOnlyPublicRoutes?: boolean;
 }): Promise<IpcServerHandle> {
   setProjectWorkstreamPool({ findActiveBySessionId });
@@ -14983,34 +16166,65 @@ export function startIpcServer(opts: {
     },
   });
   let boundPort = opts.port;
+  const bytedcliBroker = opts.bytedcliBroker ?? createProductionBytedcliBroker({
+    daemonBootId: getDaemonBootId(), dataDir: config.session.dataDir, findSession: findActiveBySessionId,
+    policy: ds => getBot(ds.larkAppId).config.triggerUserAuth,
+    canTalk: (ds, openId, unionId) => canTalk(ds.larkAppId, ds.chatId, openId, undefined, unionId, ds.chatType),
+    identity: resolveVerifiedUserIdentity, unionIdentity: resolveVerifiedUserIdentityByUnionId,
+    schedule: (app, taskId) => scheduler.getScheduleAuthorityRecord(taskId, app),
+    requestActorAuthorization:requestBrokerActorAuthorization,
+  }, opts.bytedcliHostLayout ? freezeBytedcliHostLayout(opts.bytedcliHostLayout) : undefined);
   const server: Server = createServer(async (req, res) => {
+    requestBytedcliBrokers.set(req, bytedcliBroker);
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       const method = req.method ?? 'GET';
-      const coreOnlyPublic = opts.coreOnlyPublicRoutes === true && routeIsCoreOnlyPublic(method, url.pathname);
+      const coreOnlyRoute = opts.coreOnlyPublicRoutes === true && routeIsCoreOnlyPublic(method, url.pathname);
+      // Unsigned on a core-only service, except on a native gateway core that
+      // holds its gateway's credential: there they authenticate like any route.
+      const coreOnlyPublic = coreOnlyRoute && !nativeGatewayCoreCredential();
       const publicRoute = routeHasPublicAccess(method, url.pathname) || coreOnlyPublic;
-      // Readiness barrier (codex P1): the core-only public control routes
-      // (trigger / trigger-result / insight) must NOT enter their handlers until
-      // restore completes — a trigger during 'starting' races durable restore.
-      // Gate them at the server level so it doesn't depend on the caller probing
-      // /healthz first. /healthz itself reports 503 via its own handler.
-      if (coreOnlyPublic && coreOnlyNotReady()) {
+      // Readiness barrier (codex P1): the core-only control routes
+      // (routeIsCoreOnlyPublic) must NOT enter their handlers until restore
+      // completes — a trigger during 'starting' races durable restore. Gate
+      // them at the server level, before authentication, so it doesn't depend
+      // on the caller probing /healthz first; they answer 503 rather than wait
+      // on `ready`. /healthz itself reports 503 via its own handler.
+      if (coreOnlyRoute && coreOnlyNotReady()) {
         return jsonRes(res, 503, { ok: false, status: 'starting', error: 'core-only service is still restoring; retry after /healthz returns 200' });
       }
       const capabilityRoute = routeHasNarrowUntrustedAuth(method, url.pathname);
       if (opts.authRequired && !publicRoute) {
-        const secret = ipcAuthSecret();
-        const auth = secret
-          ? trustedHostAuthorized(req, url.pathname, boundPort, secret)
-          : { ok: false as const, reason: 'secret_unavailable' };
+        // A native gateway core that received its gateway's credential also
+        // trusts a request signed with it (core/native-gateway-credential.ts).
+        // Tried first: a failed verification records no nonce, so a request
+        // signed with the Dashboard secret still verifies below. Everywhere
+        // else there is no such credential and this is the Dashboard secret
+        // check alone.
+        const gatewaySecret = nativeGatewayCoreCredential();
+        const gatewayAuth = gatewaySecret
+          ? trustedHostAuthorized(req, url.pathname, boundPort, gatewaySecret)
+          : undefined;
+        const secret = gatewayAuth?.ok ? gatewaySecret : ipcAuthSecret();
+        const auth = gatewayAuth?.ok
+          ? gatewayAuth
+          : secret
+            ? trustedHostAuthorized(req, url.pathname, boundPort, secret)
+            : { ok: false as const, reason: 'secret_unavailable' };
         if (auth.ok) {
           trustedHostRequests.add(req);
           trustedHostRequestSecrets.set(req, secret!);
         } else if (!capabilityRoute) {
           return jsonRes(res, 401, { ok: false, error: 'unauthorized', reason: auth.reason });
         }
+        if (gatewaySecret && !gatewayAuth?.ok && routeIsNativeGatewayExclusive(url.pathname)) {
+          return jsonRes(res, 403, { ok: false, error: 'native_gateway_credential_required' });
+        }
       }
-      if (!publicRoute && opts.ready) await opts.ready;
+      if (!publicRoute && !coreOnlyRoute && opts.ready) {
+        await opts.ready;
+        if (req.aborted || req.destroyed || res.destroyed) return;
+      }
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = r.pattern.exec(url.pathname);
@@ -15026,7 +16240,14 @@ export function startIpcServer(opts: {
           }
           throw err;
         }
-        await r.handler(req, res, params);
+        const expectedCoreBoot = req.headers[EXPECTED_CORE_BOOT_HEADER];
+        if (coreBootMismatch(expectedCoreBoot, opts.coreOnlyPublicRoutes === true, getDaemonBootId())) {
+          return jsonRes(res, 409, { ok: false, error: 'core_boot_changed' });
+        }
+        const actor = isTrustedHostIpcRequest(req)
+          ? decodeConfigActorHeader(req.headers[CONFIG_ACTOR_HEADER])
+          : undefined;
+        await withConfigActor(actor, () => r.handler(req, res, params));
         return;
       }
       jsonRes(res, 404, { error: 'not_found', path: url.pathname });
@@ -15056,6 +16277,10 @@ export function startIpcServer(opts: {
     server.once('close', () => {
       workspaceRecycleRuntime.stop();
       sessionAuthRequests.disposeAndClear();
+      relayedTurnReplyInFlight = 0;
+      relayedTurnReplySessionInFlight.clear();
+      relayedTurnReplyQuota.clear();
+  relayedTurnReplyResultCache.clear();
     });
     return {
     port,
@@ -15066,17 +16291,17 @@ export function startIpcServer(opts: {
     // global fetch on a keep-alive connection, it stays open until the runtime
     // reclaims it about 6 s later, and close() waits all that time (node:http
     // clients, which every production loopback caller uses, do not leave it).
-    // Tests awaiting close() paid for that; the daemon's teardown does not await
-    // close() and exits explicitly, so shutdown itself was never held up.
-    // Closing every connection before the listener makes close() resolve at
-    // once. It also resets requests still in flight at that moment while their
-    // handlers run on — teardown callers already have to cope with that, since
-    // the daemon can exit mid-request. listen-with-probe's release path tears
-    // sockets down for the same reason.
-    close: () => new Promise<void>(r => {
+    // Daemon teardown awaits this close. Close connections before stopping the
+    // listener to avoid keep-alive delays, then cancel and join broker-owned
+    // provider/child cleanup even when an HTTP response has already finished.
+    // In-flight clients can see a reset while that owned cleanup settles.
+    retireBytedcliSession: (sessionId, generation) => bytedcliBroker.retireSession(sessionId, generation),
+    close: async () => {
       server.closeAllConnections?.();
-      server.close(() => r());
-    }),
+      const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+      await bytedcliBroker.close();
+      await stopped;
+    },
   };
   });
 }

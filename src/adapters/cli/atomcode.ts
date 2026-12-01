@@ -1,0 +1,136 @@
+import { mkdirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { resolveCommandReal } from './registry.js';
+import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
+import { writeRunnerInput } from './runner-input.js';
+import { runnerArgv0 } from '../../core/self-spawn.js';
+import { resolveRunnerPath } from './runner-path.js';
+import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
+import type { CliAdapter } from './types.js';
+
+export { atomcodeDataDir } from '../../services/atomcode-models.js';
+
+/** Long-lived framed runner reusing a session-scoped native `atomcode acp`
+ *  process across turns with automatic idle lease release. Native ACP session
+ *  IDs are persisted through the runner control channel and restored via
+ *  `session/resume` after idle release or crash/restart. */
+export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
+  const rawBin = pathOverride?.trim() || 'atomcode';
+  let cachedBin: string | undefined;
+  let dataDir = atomcodeDataDir();
+  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+
+  return {
+    id: 'atomcode',
+    resolvedBin: process.execPath,
+    get authPaths() {
+      return [dataDir];
+    },
+    get skillsDir() {
+      return join(dataDir, 'skills');
+    },
+    allowExtraArgs: false,
+    sandboxExtraExecPaths() {
+      return [nativeBin()];
+    },
+    versionCommand() {
+      return { bin: nativeBin(), args: ['--version'] };
+    },
+    buildArgs({
+      resume,
+      resumeSessionId,
+      workingDir,
+      model,
+      reasoningEffort,
+      disableCliBypass,
+      turnTimeoutMs,
+      forkSession,
+      env,
+      envUnset,
+    }) {
+      if (resume && forkSession) {
+        throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
+      }
+      // Match the eventual child boundary: removals affect inherited values
+      // only; an explicit per-session/bot `env` entry still wins over them.
+      const inheritedEnv = { ...process.env };
+      for (const key of envUnset ?? []) delete inheritedEnv[key];
+      const nativeEnv = { ...inheritedEnv, ...env };
+      dataDir = atomcodeDataDir(nativeEnv);
+      mkdirSync(dataDir, { recursive: true });
+      // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
+      // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.
+      try { dataDir = realpathSync(dataDir); } catch { /* keep resolved path */ }
+      const args = [
+        runnerArgv0('atomcode-runner', resolveRunnerPath('atomcode-runner.js', {
+          testOverrideEnv: 'BOTMUX_TEST_ATOMCODE_RUNNER_PATH',
+          fallback: 'dist',
+        })),
+        '--atomcode-bin', nativeBin(),
+        '--data-dir', dataDir,
+      ];
+      if (workingDir) args.push('--cwd', workingDir);
+      if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
+      if (model?.trim()) args.push('--model', model.trim());
+      if (reasoningEffort) args.push('--effort', reasoningEffort);
+      args.push('--permission', disableCliBypass ? 'smart' : 'full');
+      if (turnTimeoutMs && turnTimeoutMs > 0) args.push('--turn-timeout-ms', String(turnTimeoutMs));
+      return args;
+    },
+    resumeRequiresCliSessionId: true,
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env }) {
+      return atomcodeResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env });
+    },
+    listResumableSessions({ limit, exclude, env, targetId }) {
+      return discoverAtomcodeSessions({ limit, exclude, env, targetId });
+    },
+    buildResumeCommand({ cliSessionId }) {
+      if (!cliSessionId) return null;
+      // ACP wire IDs carry an `acp-` prefix; interactive `atomcode resume` expects the bare native ID.
+      const nativeId = cliSessionId.replace(/^acp-/, '');
+      return `atomcode resume '${nativeId.replace(/'/g, "'\\''")}'`;
+    },
+    buildResumeCommandEnv({ env, envUnset }) {
+      const inheritedEnv = { ...process.env };
+      for (const key of envUnset ?? []) delete inheritedEnv[key];
+      const nativeEnv = { ...inheritedEnv, ...env };
+      // Pin only an explicitly configured home. The default remains portable, and
+      // unrelated per-bot values (which may contain credentials) never enter the command.
+      if (!nativeEnv.ATOMCODE_HOME?.trim()) return undefined;
+      return { ATOMCODE_HOME: atomcodeDataDir(nativeEnv) };
+    },
+    buildResumeCommandEnvUnset({ env, envUnset }) {
+      if (env?.ATOMCODE_HOME?.trim()) return undefined;
+      return envUnset?.includes('ATOMCODE_HOME') || (env && 'ATOMCODE_HOME' in env)
+        ? ['ATOMCODE_HOME']
+        : undefined;
+    },
+    writeInput(pty, content, context) {
+      return writeRunnerInput(
+        pty,
+        '::botmux-atomcode:',
+        content,
+        undefined,
+        context?.turnId,
+        undefined,
+        undefined,
+        context?.dispatchAttempt,
+      );
+    },
+    runnerFramedInput: true,
+    reliableTurnTerminal: true,
+    supportsTypeAhead: false,
+    readyPattern: /^›\r?$/m,
+    staticBusyPattern: /\[AtomCode\] running…/,
+    staticBusyClearPattern: /^›\r?$/m,
+    deferFirstPromptTimeoutUntilReady: true,
+    systemHints: BOTMUX_SHELL_HINTS,
+    altScreen: false,
+    modelChoices: CLI_MODEL_CHOICES.atomcode,
+    detectModels(options) {
+      return detectAtomcodeModels(options);
+    },
+  };
+}

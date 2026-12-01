@@ -12,8 +12,11 @@
  */
 import {
   isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isPureToolResultUserEvent,
   isScheduledTurnStartEvent,
   isSyntheticNoModelReplyEvent,
@@ -35,6 +38,7 @@ function isMainThreadTurnClose(ev: TranscriptEvent): boolean {
   if (ev.type === 'api-request-blob') return false;
   return isClaudeTurnTerminalEvent(ev)
     || isClaudeUserInterruptEvent(ev)
+    || isClaudeStopHookStoppedContinuationEvent(ev)
     || ev.isApiErrorMessage === true
     || isSyntheticNoModelReplyEvent(ev);
 }
@@ -44,6 +48,7 @@ function isMainThreadTurnClose(ev: TranscriptEvent): boolean {
  *  non-scheduled meta lines) neither opens nor closes the turn. */
 function isMainThreadActivity(ev: TranscriptEvent): boolean {
   if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || (ev as { isSidechain?: unknown }).isSidechain === true) return false;
+  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) return true;
   const role = ev.message?.role ?? ev.type;
   if (role === 'assistant') return true;
   if (role === 'user') {

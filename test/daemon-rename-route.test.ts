@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => {
     sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
     addReaction: vi.fn(async () => 'reaction_received'),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
+    getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
     daemonRequest: vi.fn(async () => ({ status: 200, raw: '', body: { sessions: [] } })),
     resolveSender: vi.fn(async (_appId: string, openId: string | undefined, senderType: string | undefined) => (
@@ -134,6 +135,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     addReaction: mocks.addReaction,
     getChatMode: mocks.getChatMode,
     getChatModeStrict: mocks.getChatMode,
+    getChatName: mocks.getChatName,
     getChatNameAndMode: mocks.getChatNameAndMode,
   };
 });
@@ -1179,11 +1181,13 @@ describe('/rename production routing — must not pre-create a session (review P
           questions: [{ prompt: 'Hook choice?', multiSelect: false, options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
         await vi.waitFor(() => expect(h.cards).toHaveLength(2));
         const ordinary = makeEventData('om_standalone_unquoted', 'ordinary input', h.root);
+        ordinary.message.thread_id = 'omt_standalone_ask';
         await handleThreadReply(ordinary, makeCtx(h.root, 'om_standalone_unquoted'));
         expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
         expect(repliedText()).toContain('多张待答卡片');
 
         const quoted = makeEventData('om_standalone_quoted', 'answer standalone', h.root);
+        quoted.message.thread_id = 'omt_standalone_ask';
         quoted.message.parent_id = h.cards[0]!.cardMessageId ?? 'om_async_card_1';
         await handleThreadReply(quoted, makeCtx(h.root, 'om_standalone_quoted'));
         expect((await standaloneResponse).status).toBe(200);
@@ -1202,6 +1206,7 @@ describe('/rename production routing — must not pre-create a session (review P
           questions: [{ prompt: 'Hook choice?', multiSelect: false, options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }] });
         await vi.waitFor(() => expect(h.cards).toHaveLength(2));
         const ordinary = makeEventData('om_restore_unquoted', 'ordinary input', h.root);
+        ordinary.message.thread_id = 'omt_restore_ask';
         await handleThreadReply(ordinary, makeCtx(h.root, 'om_restore_unquoted'));
         expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
         expect(repliedText()).toContain('多张待答卡片');
@@ -1220,12 +1225,14 @@ describe('/rename production routing — must not pre-create a session (review P
         for (const parent of [undefined, 'om_unrelated']) {
           const id = parent ? 'om_bad_quote' : 'om_unquoted';
           const data = makeEventData(id, 'ordinary input', scope === 'thread' ? h.root : undefined);
+          if (scope === 'thread') data.message.thread_id = 'omt_async_ask';
           if (parent) data.message.parent_id = parent;
           await handleThreadReply(data, ctx(id));
           expect(listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: h.root })).toHaveLength(2);
         }
         expect(repliedText()).toContain('多张待答卡片');
         const quoted = makeEventData('om_quote_card', 'my voice', scope === 'thread' ? h.root : undefined);
+        if (scope === 'thread') quoted.message.thread_id = 'omt_async_ask';
         quoted.message.parent_id = h.cards[0].cardMessageId ?? 'om_async_card_1';
         await handleThreadReply(quoted, ctx('om_quote_card'));
         expect((await one).status).toBe(200);
@@ -1828,6 +1835,59 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(openingInput).toContain('处理这份背景');
     expect(mocks.replyMessage.mock.calls[0]?.[2]).toBe('↪️ 已转入新话题，正在处理…');
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers recent workspaces from the same human and group when a real topic opens', async () => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+    bot.resolvedAllowedUsers = [OWNER];
+    const order = ['other', 'first', 'second', 'foreign', 'third', 'fourth', 'other-bot', 'new', 'other-assistant'];
+    mocks.scanMultipleProjects.mockReturnValue(order.map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
+    const actual = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
+    actual.init(APP);
+    const rows = [
+      ['first', CHAT, OWNER, 6], ['first', CHAT, OWNER, 2], ['second', CHAT, OWNER, 5],
+      ['third', CHAT, OWNER, 4], ['fourth', CHAT, OWNER, 3], ['gone', CHAT, OWNER, 7],
+      ['foreign', CHAT, 'ou_other', 9], ['other', 'oc_elsewhere', OWNER, 9],
+    ] as const;
+    for (const [name, chat, owner, day] of rows) {
+      const row = actual.createSession(chat, 'om_history_' + name + day, name, 'group', 'thread');
+      actual.updateSession({ ...row, larkAppId: APP, ownerOpenId: owner, workingDir: '/tmp/' + name,
+        lastCliInput: 'work', lastMessageAt: `2026-11-0${day}T12:00:00Z`, status: 'closed' });
+    }
+    for (const [name, attributes] of [
+      ['other-bot', { larkAppId: 'cli_another', lastCliInput: 'work' }],
+      ['new', {}],
+      ['other-assistant', { assistantOwnerOpenId: 'ou_other', lastCliInput: 'work' }],
+    ] as const) {
+      const row = actual.createSession(CHAT, 'om_history_' + name, name, 'group', 'thread');
+      actual.updateSession({ ...row, larkAppId: APP, ownerOpenId: OWNER, workingDir: '/tmp/' + name,
+        lastMessageAt: '2026-11-09T12:00:00Z', status: 'closed', ...attributes });
+    }
+    const root = 'om_recent_picker';
+    await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
+    const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
+    const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
+    expect(switches).toHaveLength(2);
+    expect(switches[0].options.map((o: any) => o.value)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
+    expect(switches[0].value.root_id).toBe(root);
+    expect(switches[1].options.map((o: any) => o.value)).toEqual(order.map(n => '/tmp/' + n));
+  });
+
+  it('still sends the full workspace picker when recent history cannot be read', async () => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+    bot.resolvedAllowedUsers = [OWNER];
+    mocks.scanMultipleProjects.mockReturnValue(['one', 'two'].map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
+    const store = await import('../src/services/session-store.js');
+    const history = vi.spyOn(store, 'listSessions').mockImplementation(() => { throw new Error('SQLite unavailable'); });
+    try {
+      const root = 'om_recent_unavailable';
+      await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
+      const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
+      const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
+      expect(switches.map((s: any) => s.options.map((o: any) => o.value))).toEqual([['/tmp/one', '/tmp/two']]);
+    } finally { history.mockRestore(); }
   });
 
   it('no pinned cwd + bare `/t` keeps the repo picker setup flow', async () => {
@@ -3602,45 +3662,107 @@ describe('/rename production routing — must not pre-create a session (review P
     }));
   });
 
-  it('fails closed on /fast for RPC-input / Riff backends (no raw_input, clear reply)', async () => {
-    const bot = registerBot({
-      larkAppId: APP,
-      larkAppSecret: 's',
-      cliId: 'codex',
-      allowedUsers: [OWNER],
-      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-    });
-    bot.resolvedAllowedUsers = [OWNER];
-
-    // A codex session whose backend can't receive the /fast keystroke: Riff runs
-    // turns off the terminal (text+CR would become two remote tasks); RPC input
-    // mode's pane is a pure viewer. Either way the toggle can't reach the
-    // executor, so /fast must be rejected — never delivered as a no-op/junk.
-    for (const setup of [
-      (ds: any) => { ds.session.backendType = 'riff'; },
-      (ds: any) => { ds.initConfig = { type: 'init', codexRpcInput: true }; },
-    ]) {
-      activeSessions.clear();
-      mocks.replyMessage.mockClear();
-      const send = vi.fn();
-      const ds = seedLiveChatSession(send);
-      ds.session.cliId = 'codex';
-      setup(ds);
-      await handleThreadReply(
-        makeEventData('om_fast_fc', '/fast', 'om_fast_fc_root'),
-        {
-          chatId: CHAT,
-          messageId: 'om_fast_fc',
-          chatType: 'group',
-          scope: 'chat',
-          anchor: CHAT,
-          replyRootId: 'om_fast_fc_root',
-          larkAppId: APP,
-        },
-      );
-      expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
-      expect(repliedText()).toMatch(/切不了 Codex 档位|can't toggle/);
+  describe('Riff /fast at production slash ingress', () => {
+    function riffBot(extra: Record<string, unknown> = {}) {
+      const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'riff',
+        allowedUsers: [OWNER], defaultWorkingDir: '/tmp', ...extra });
+      bot.resolvedAllowedUsers = [OWNER];
     }
+
+    for (const entry of ['new-topic', 'thread'] as const) {
+      const call = async (text: string, id: string, sender = OWNER) => {
+        const root = entry === 'thread' ? 'om_riff_parent' : id;
+        const data = makeEventData(id, text, entry === 'thread' ? root : undefined);
+        data.sender.sender_id.open_id = sender;
+        const handle = entry === 'thread' ? handleThreadReply : handleNewTopic;
+        await handle(data, makeCtx(root, id));
+      };
+
+      it(`rejects /fast before creating a remote task at ${entry}`, async () => {
+        riffBot();
+        await call('/fast', 'om_riff_fast');
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+        expect(mocks.forkWorker).not.toHaveBeenCalled();
+        expect(activeSessions.size).toBe(0);
+      });
+
+      it(`preserves the grant restriction before the capability reply at ${entry}`, async () => {
+        const guest = 'ou_granted';
+        riffBot({ globalGrants: [guest], restrictGrantCommands: true });
+        await call('/fast', 'om_riff_grant', guest);
+        expect(repliedKey('cmd.grant_restricted', { cmd: '/fast' })).toBe(true);
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+      });
+    }
+
+    it('rejects /fast for a restored Riff session whose old row has only the frozen CLI', async () => {
+      const root = 'om_old_riff';
+      const ds = seedThreadSession(root, 'restored');
+      ds.hasHistory = true;
+      ds.session.cliId = 'riff';
+      await handleThreadReply(makeEventData('om_restored_riff', '/fast', root), makeCtx(root, 'om_restored_riff'));
+      expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(activeSessions.get(sessionKey(root, APP))).toBe(ds);
+    });
+
+    it.each(['/fast', '/fast on', '/fastest', '/compact', '/fast\nplease review these paths'])(
+      'keeps the frozen Riff CLI and delivers ordinary slash messages (%s)', async text => {
+        // The bot now starts local Claude sessions. The already-running session is still Riff.
+        const send = vi.fn();
+        const ds = seedLiveChatSession(send);
+        ds.session.cliId = 'riff';
+        ds.session.backendType = 'riff';
+        await handleThreadReply(makeEventData('om_frozen_riff', text, CHAT),
+          { ...makeCtx(CHAT, 'om_frozen_riff'), scope: 'chat' });
+        if (text === '/fast' || text === '/fast on') {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+          expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+        } else {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+          expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_frozen_riff' }));
+        }
+        expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+      },
+    );
+  });
+
+  it.each([
+    ['codex', 'riff', false], // Legacy frozen backend, before CLI/backend pairing.
+    ['mojo', 'mojo', false],
+    ['codex', 'tmux', true],
+    ['traex', 'tmux', true],
+  ] as const)('rejects a live /fast with cli=%s, backend=%s and RPC=%s', async (cliId, backendType, codexRpcInput) => {
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    ds.session.cliId = cliId;
+    ds.session.backendType = backendType;
+    ds.initConfig = { type: 'init', codexRpcInput } as any;
+    await handleThreadReply(makeEventData('om_fast_fc', '/fast', CHAT), {
+      ...makeCtx(CHAT, 'om_fast_fc'), scope: 'chat',
+    });
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+  });
+
+  it.each([
+    { cliId: 'codex', backendType: 'riff' }, // Launch pairing repairs a stale backend.
+    { cliId: 'traex', model: 'auto', codexRpcInput: true, traexAutoModel: { enabled: true } },
+    { cliId: 'codex', existingAppServer: { endpoint: 'ws://127.0.0.1:1' } },
+    { cliId: 'claude-code' },
+  ] as const)('preserves cold local /fast behavior for $cliId', async botConfig => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', allowedUsers: [OWNER],
+      ...botConfig } as Parameters<typeof registerBot>[0]);
+    bot.resolvedAllowedUsers = [OWNER];
+    const id = 'om_local_fast';
+    await handleNewTopic(makeEventData(id, '/fast'), makeCtx(id, id));
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+    expect(repliedText()).toMatch(/需要活跃的 CLI 进程|需要在已有会话内使用/);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
   it.each(['persisted', 'live legacy'] as const)('zero-injection %s pending-repo attachments remain on separate turns', async (snapshot) => {
@@ -5562,5 +5684,202 @@ describe('delegated slash lifecycle guards', () => {
     await vi.waitFor(() => expect(mocks.forkWorker).toHaveBeenCalledTimes(1));
     expect(mocks.forkWorker.mock.calls[0]![1]).toMatchObject({ content: '/ADOPT  reference-thread:alpha',
       trustedCaller: expect.objectContaining({ requestUserOpenId: OWNER }) });
+  });
+});
+
+describe('handleThreadReply existing chat-scope session — coalesced forwardSeedData & share_chat', () => {
+  beforeEach(resetRouteTestState);
+  it('merges share_chat (resolved name + chat_id) + <p>继续推进下</p> into ONE worker input without redundant quote hint', async () => {
+    const targetChatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    mocks.getChatName.mockResolvedValueOnce('核心研发群');
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: targetChatId }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_followup',
+        root_id: 'om_share_chat_seed',
+        parent_id: 'om_share_chat_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>继续推进下</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_share_chat_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain(`[分享群名片: 核心研发群 (${targetChatId})]`);
+    expect(delivered).toContain('<user_request>\n继续推进下\n</user_request>');
+    expect(delivered).not.toContain('<p>');
+    expect(delivered).not.toContain('om_share_chat_seed');
+    // Turn title uses the follow-up request rather than raw <forwarded_context> XML.
+    expect(ds.currentTurnTitle).toBe('继续推进下');
+  });
+
+  it('keeps a distinct quoted parent when the thread root is the coalesced seed', async () => {
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+    const seed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_quote_root_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_quote_root_target', chat_name: '研发群' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const followup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_distinct_parent_followup',
+        root_id: 'om_quote_root_seed',
+        parent_id: 'om_other_quoted_parent',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '结合引用继续处理' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(followup, {
+      chatId: CHAT,
+      messageId: 'om_distinct_parent_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: seed,
+    });
+
+    const inputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(inputs).toHaveLength(1);
+    const delivered = String(inputs[0].content ?? '');
+    expect(delivered).toContain('<forwarded_context>');
+    expect(delivered).toContain('om_other_quoted_parent');
+  });
+
+  it('degrades share_chat gracefully when getChatName fails and binds file seed resources to seedMessageId', async () => {
+    mocks.getChatName.mockRejectedValueOnce(new Error('forbidden'));
+    const send = vi.fn(() => true);
+    const ds = seedLiveChatSession(send);
+    ds.cliReady = true;
+
+    const shareSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'share_chat',
+        content: JSON.stringify({ chat_id: 'oc_private_group' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const shareFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_fail_followup',
+        root_id: 'om_share_fail_seed',
+        parent_id: 'om_share_fail_seed',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '看一下这个群' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(shareFollowup, {
+      chatId: CHAT,
+      messageId: 'om_share_fail_followup',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: shareSeed,
+    });
+
+    const firstInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(firstInputs).toHaveLength(1);
+    expect(String(firstInputs[0].content ?? '')).toContain('[分享群名片 (chat_id: oc_private_group)]');
+
+    // Also verify file forward seed binds its resource download to the seed message_id
+    mocks.downloadResources.mockClear();
+    const fileSeed = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'file',
+        content: JSON.stringify({ file_key: 'file_seed_key', file_name: 'design.pdf' }),
+        create_time: String(Date.now()),
+      },
+    };
+    const fileFollowup = {
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+      message: {
+        message_id: 'om_file_followup_id',
+        root_id: 'om_file_seed_id',
+        parent_id: 'om_file_seed_id',
+        chat_id: CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '<p>总结这份 PDF</p>' }),
+        create_time: String(Date.now()),
+      },
+    };
+
+    await handleThreadReply(fileFollowup, {
+      chatId: CHAT,
+      messageId: 'om_file_followup_id',
+      chatType: 'group',
+      scope: 'chat',
+      anchor: CHAT,
+      larkAppId: APP,
+      forwardSeedData: fileSeed,
+    });
+
+    expect(mocks.downloadResources).toHaveBeenCalledWith(
+      APP,
+      'om_file_followup_id',
+      [expect.objectContaining({ type: 'file', key: 'file_seed_key', name: 'design.pdf', messageId: 'om_file_seed_id' })],
+      OWNER,
+    );
+    const secondInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
+    expect(secondInputs).toHaveLength(2);
+    expect(String(secondInputs[1].content ?? '')).toContain('[文件 1: design.pdf]');
+    expect(String(secondInputs[1].content ?? '')).toContain('<user_request>\n总结这份 PDF\n</user_request>');
   });
 });

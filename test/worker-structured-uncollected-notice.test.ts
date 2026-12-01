@@ -5,6 +5,7 @@
  * the thread, and which are already covered by something else.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
 import { CodexBridgeQueue, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -109,6 +110,34 @@ function harness(
 }
 
 describe('worker: expired structured heads', () => {
+  it('export recovery queues an ambiguous uncollected terminal before retiring the display, and uses the shared emitter for replies', () => {
+    const queue = new CodexBridgeQueue();
+    const scope = {
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      emitReadyCodexTurns: vi.fn(() => queue.drainEmittable()),
+      redriveRejectedStructuredReady: vi.fn(),
+      send: vi.fn(), t: () => 'uncollected reply',
+    };
+    const settle = loadWorkerFunction<(turn: CodexPendingTurn, answer?: string) => void>('settleDoubaoExportTurn', scope);
+    const first: CodexPendingTurn = { turnId: 'om_missing', started: true };
+    queue.restoreDrained([first]);
+    settle(first);
+    expect(scope.checkpointStructuredBridgeRecovery).toHaveBeenCalledOnce();
+    expect(scope.emitReadyCodexTurns.mock.results[0]!.value).toEqual([
+      expect.objectContaining({ turnId: 'om_missing', finalText: '', terminalStatus: 'ambiguous', terminalErrorCode: 'doubao_reply_not_collected' }),
+    ]);
+    expect(queue.hasPendingTurn('om_missing')).toBe(false);
+    expect(scope.redriveRejectedStructuredReady).toHaveBeenCalledOnce();
+    expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_display_retired', turnId: 'om_missing' }));
+    const second: CodexPendingTurn = { turnId: 'om_answer', started: true };
+    queue.restoreDrained([second]);
+    settle(second, 'RECOVERED');
+    expect(scope.emitReadyCodexTurns.mock.results[1]!.value).toEqual([
+      expect.objectContaining({ turnId: 'om_answer', finalText: 'RECOVERED' }),
+    ]);
+    expect(scope.send).toHaveBeenCalledOnce();
+  });
+
   it('tells the thread about an ordinary Lark turn only', () => {
     const { scope, prune } = harness([
       { turnId: 'om_ordinary', started: false },
@@ -248,6 +277,37 @@ describe('worker: expired structured heads', () => {
       const idle = harness([], undefined, { cliAdapter: adapter, captureBackendScreen: vi.fn(() => heldScreen) });
       idle.prune('structured bridge tick');
       expect(idle.scope.captureBackendScreen).not.toHaveBeenCalled();
+    });
+
+    it('holds queued Cursor follow-ups while Cursor is running or displaying its follow-ups panel, even if isPromptReady is true', () => {
+      const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+      const now = Date.now();
+      const f1: CodexPendingTurn = { turnId: 'om_f1', started: false, writeSettledAtMs: now - 60_000 };
+      const f2: CodexPendingTurn = { turnId: 'om_f2', started: false, writeSettledAtMs: now - 30_000 };
+      let screen = [
+        ' ┌─ follow-ups ────┐',
+        ' │ ○ Second follow-up │',
+        ' │ enter steer · ↑ select/edit · esc cancel │',
+        ' └──────────────────┘',
+        '  → Add a follow-up                                      ctrl+c to stop',
+      ].join('\n');
+      const h = harness([f1, f2], { isPromptReady: true }, {
+        cliAdapter: cursorAdapter,
+        captureBackendScreen: vi.fn(() => screen),
+      });
+
+      h.prune('structured bridge tick');
+      expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease)
+        .toHaveBeenCalledWith(expect.any(Number), 'held-input-cap', expect.any(Function));
+      const eligibleWhileBusy = h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease.mock.calls[0][2] as (t: CodexPendingTurn) => boolean;
+      expect([eligibleWhileBusy(f1), eligibleWhileBusy(f2)]).toEqual([true, true]);
+
+      // Once Cursor settles to an empty idle composer, the hold ends cleanly.
+      h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease.mockClear();
+      screen = '  → Add a follow-up\n  Gemini 4 Carbon High · 12.9%';
+      h.scope.cliHeldInputProbe.atMs -= 1_000;
+      h.prune('structured bridge tick');
+      expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease).not.toHaveBeenCalled();
     });
   });
 

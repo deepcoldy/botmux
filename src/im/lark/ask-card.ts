@@ -94,6 +94,9 @@ export function createLarkAskCardDispatcher(
         || ask.deliveryTarget.openId !== ask.answererOpenId)) {
         throw new AskDispatchError('Confirmation card cannot be delivered: invalid document author', false);
       }
+      if (ask.literalPrompt && (ask.replyCardTarget || ask.questions.some(q => q.input || q.inputMode))) {
+        throw new AskDispatchError('Exact-intent confirmation requires a standalone choice card', false);
+      }
       if (ask.replyCardTarget) {
         try { return { messageId: await publishReplyCardAsk(ask) }; }
         catch (err) {
@@ -102,13 +105,19 @@ export function createLarkAskCardDispatcher(
         }
       }
       const { json: cardJson, promptTruncated, descriptionsTruncated, fits } = renderAskCard(ask);
+      if (ask.literalPrompt && (promptTruncated || descriptionsTruncated || !fits)) {
+        throw new AskDispatchError('Exact-intent confirmation cannot be shortened', false);
+      }
       // botmux 把 chat-scope session 的 routing anchor 也叫 rootMessageId,
       // 但在 chat-scope 下它实际是 chat_id (oc_...) 而非 message_id (om_...).
       // 飞书 /messages/{id}/reply 只接受 om_ — 用 oc_ 会 400 invalid message_id.
       // 所以这里要按前缀判断是否真的能 reply.
-      const replyRoot = ask.cardRootMessageId ?? ask.rootMessageId;
-      const canReplyToRoot = !ask.deliveryTarget &&
-        typeof replyRoot === 'string' && replyRoot.startsWith('om_');
+      const replyRoot = typeof ask.cardRootMessageId === 'string' && ask.cardRootMessageId.startsWith('om_')
+        ? ask.cardRootMessageId
+        : typeof ask.rootMessageId === 'string' && ask.rootMessageId.startsWith('om_')
+          ? ask.rootMessageId
+          : undefined;
+      const canReplyToRoot = !ask.deliveryTarget && replyRoot !== undefined;
       const sendToRecipient = (content: string, type: string, uuid?: string) => ask.deliveryTarget
         ? sendUser(ask.larkAppId, ask.deliveryTarget.openId, content, type, uuid)
         : send(ask.larkAppId, ask.chatId, content, type, uuid);
@@ -611,7 +620,7 @@ function renderAskCardWithCap(
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
   const presentation = askPresentation(ask);
-  const prompt = (text: string) => escapeQuestion(capPrompt(text, promptCap, locale));
+  const prompt = (text: string) => (ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
   const elements: Array<Record<string, unknown>> = [];
   if (ask.deliveryTarget) {
     elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
@@ -749,7 +758,9 @@ function escalateUnauthorized(
       larkAppId: ask.larkAppId,
       chatId: ask.chatId,
       cardMessageId: ask.cardMessageId,
-      rootMessageId: ask.rootMessageId,
+      rootMessageId: typeof ask.cardRootMessageId === 'string' && ask.cardRootMessageId.startsWith('om_')
+        ? ask.cardRootMessageId
+        : ask.rootMessageId,
     },
     clickerOpenId,
   );

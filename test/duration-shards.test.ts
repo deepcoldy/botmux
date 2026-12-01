@@ -73,9 +73,11 @@ describe('duration-balanced unit shards', () => {
       shard(specs: unknown[]): Promise<unknown[]>;
     };
     const specs = files.map(file => spec(file));
-    for (const index of [1, 2, 3, 4]) {
-      const ctx = { config: { root: ROOT, shard: { index, count: 4 } } };
-      expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+    for (const count of [3, 4]) {
+      for (let index = 1; index <= count; index += 1) {
+        const ctx = { config: { root: ROOT, shard: { index, count } } };
+        expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+      }
     }
   });
 

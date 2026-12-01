@@ -33,6 +33,7 @@ import { accessForPath, compileToBwrap, relocateSymlinkedBaselineRules, type FsP
 import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
 import { linuxIsolationLaunch, linuxIsolationLaunchViaArgsFile } from '../../core/linux-isolation.js';
 import {
   MCP_GATEWAY_REQUIRED_ENV,
@@ -804,7 +805,7 @@ export function coreOnlyPidNamespaceDegrade(
   opts: { credentialBearingHostChannel?: boolean } = {},
 ): boolean {
   if (opts.credentialBearingHostChannel) return false;
-  const coreOnly = process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = isCoreOnlyProcess();
   if (!coreOnly) return false;
   return coreOnlyPidNamespaceDegradeDecision({
     coreOnly,
@@ -1164,6 +1165,41 @@ function createMaskMount(leaf: string, kind: 'dir' | 'file', sink: MaskMountEntr
   }
 }
 
+/** A missing credential path must not require writes into a host system
+ * directory. Project its nearest existing parent into a private tmpfs, with
+ * existing children bound read-only. Missing children are then namespace-only
+ * mountpoints; future host files cannot appear through this directory view. */
+function strictMissingMaskProjections(policy: FsPolicy, maskMounts: readonly { path: string }[]): {
+  policy: FsPolicy;
+  directories: Map<string, { name: string; symlinkTarget?: string }[]>;
+  namespaceMasks: Set<string>;
+} {
+  const directories = new Map<string, { name: string; symlinkTarget?: string }[]>();
+  const namespaceMasks = new Set<string>();
+  const rules = [...policy.rules];
+  for (const mask of maskMounts) {
+    if (!policy.protectedDenyPaths?.some(root => root === mask.path || root.startsWith(mask.path + '/') || mask.path.startsWith(root + '/'))) continue;
+    try { lstatSync(mask.path); continue; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    let parent = dirname(mask.path);
+    while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent);
+    if (!statSync(parent).isDirectory() || accessForPath(policy.rules, parent).access !== 'readOnly') {
+      throw new Error('missing strict mask requires an exposed read-only parent');
+    }
+    if (!directories.has(parent)) {
+      const children = readdirSync(parent, { withFileTypes: true }).map(entry => ({
+        name: entry.name,
+        ...(entry.isSymbolicLink() ? { symlinkTarget: readlinkSync(join(parent, entry.name)) } : {}),
+      }));
+      directories.set(parent, children);
+      if (!rules.some(rule => rule.path === parent)) rules.push({ path: parent, access: 'readOnly', source: 'mandatory' });
+    }
+    namespaceMasks.add(mask.path);
+  }
+  rules.sort((a, b) => a.path.split('/').length - b.path.split('/').length || a.path.localeCompare(b.path));
+  return { policy: { ...policy, rules }, directories, namespaceMasks };
+}
+
 // Test-only surface for the deny-mask lifecycle (trust-boundary regression
 // coverage: manifest tamper defense, dev+ino identity, multi-level cleanup,
 // partial-create rollback).
@@ -1218,6 +1254,8 @@ export function sandboxTarOptions(inherited: string | undefined, uid: number | u
 }
 
 export function prepareDirectSandbox(opts: {
+  /** Broker credentials live on the host: PID namespace degradation is forbidden. */
+  bytedcliBroker?: boolean;
   networkPolicy?: SandboxNetworkPolicy;
   sessionId: string;
   dataDir: string;
@@ -1270,9 +1308,21 @@ export function prepareDirectSandbox(opts: {
   childTarOptions?: string;
 }): DirectSandboxSpawn | null {
   if (process.platform !== 'linux') return null;
+  if (opts.bytedcliBroker) {
+    for (const path of opts.policy.protectedDenyPaths ?? []) {
+      try {
+        if (lstatSync(path).isSymbolicLink()) throw new Error('ByteCloud broker refuses a symlink at a protected credential root');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+  }
+  // The outer network runner owns model/local-service bridges and connects to
+  // the host guard before entering bwrap. With host MCP disabled, task processes
+  // need no guard socket mount. If one is mounted, it must still match.
   if (opts.protectedHttpBridge && (!opts.networkPolicy
-    || !opts.protectedEgressSocketPath
-    || resolve(opts.protectedHttpBridge.socketPath) !== resolve(opts.protectedEgressSocketPath))) {
+    || (opts.protectedEgressSocketPath
+      && resolve(opts.protectedHttpBridge.socketPath) !== resolve(opts.protectedEgressSocketPath)))) {
     throw new Error('protected HTTP loopback bridge requires the matching guarded network sandbox');
   }
   if (opts.localServiceBridges?.length && !opts.networkPolicy) {
@@ -1353,6 +1403,22 @@ export function prepareDirectSandbox(opts: {
   const usrmergePaths = new Set(symlinks.map(link => link.path));
   for (const link of relocated.symlinks) if (!usrmergePaths.has(link.path)) symlinks.push(link);
   const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
+  if (opts.bytedcliBroker) {
+    policy.rules = policy.rules.filter(rule => {
+      if (rule.access !== 'readOnly' || !opts.policy.protectedReadOnlyPaths?.includes(rule.path)) return true;
+      try {
+        if (!lstatSync(rule.path).isSymbolicLink()) return true;
+        const parent = policy.rules.filter(other => other.path !== rule.path
+          && (rule.path.startsWith(other.path + '/') || other.path === '/'))
+          .sort((a, b) => b.path.length - a.path.length)[0];
+        if (parent?.access !== 'readOnly') throw new Error('ByteCloud executable alias has no read-only parent');
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return true;
+      }
+    });
+  }
   const filePaths = new Set<string>();
   for (const r of policy.rules) {
     if (r.access !== 'deny') continue;
@@ -1364,16 +1430,30 @@ export function prepareDirectSandbox(opts: {
     } catch { /* absent → dir-shaped mask */ }
   }
 
-  const compiled = compileToBwrap(policy, {
+  const compileOptions = {
     symlinks,
     emptyDir,
     emptiesDir: empties,
     filePaths,
     chdir: opts.chdir,
     skipPidNamespace: coreOnlyPidNamespaceDegrade({
-      credentialBearingHostChannel: !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
+      credentialBearingHostChannel: opts.bytedcliBroker === true || !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
     }),
-  });
+  };
+  let compiled = compileToBwrap(policy, compileOptions);
+  let namespaceMasks = new Set<string>();
+  if (opts.bytedcliBroker) {
+    try {
+      const projection = strictMissingMaskProjections(policy, compiled.maskMounts);
+      namespaceMasks = projection.namespaceMasks;
+      if (projection.directories.size) compiled = compileToBwrap(projection.policy, {
+        ...compileOptions, directoryProjections: projection.directories,
+      });
+    } catch (error) {
+      rollbackSandboxSetup(sessionRoot, []);
+      throw error;
+    }
+  }
   if (minimaxAlias) {
     // After tmpfs setup and before any host binds. Parent directories are
     // empty namespace scaffolding; the alias grants no additional host path.
@@ -1402,6 +1482,9 @@ export function prepareDirectSandbox(opts: {
   // path. Pre-creating a DIRECTORY for a not-yet-existing deny also blocks the
   // host from later creating a same-named FILE there — fail-closed, an accepted
   // compat cost of never leaking a denied path.
+  // Strict missing credential masks instead live under a private directory
+  // projection: bwrap creates those targets only in the namespace, so they are
+  // excluded from host creation and the host cleanup manifest.
   //
   // FAIL CLOSED: if creating a mountpoint OR persisting the manifest fails, roll
   // back everything and abort the spawn — starting the session anyway would
@@ -1410,6 +1493,7 @@ export function prepareDirectSandbox(opts: {
   const createdMasks: MaskMountEntry[] = [];
   try {
     for (const m of compiled.maskMounts) {
+      if (namespaceMasks.has(m.path)) continue;
       // createMaskMount pushes each level into createdMasks IMMEDIATELY, so a
       // mid-chain throw still leaves the partial ancestors visible for rollback.
       createMaskMount(m.path, m.kind, createdMasks);
@@ -2100,6 +2184,40 @@ export function validateRelayRequest(
  * is false → rejected here). Reads from the fd (not the path), so the inode can't
  * be swapped under us. Returns false (reject) on symlink / non-regular / any error.
  */
+/**
+ * The sandbox-side CLI copies each attachment into the outbox as
+ * `<request id>-<8 hex>-<original basename>` so concurrent sends can't collide.
+ * Recover the original basename so the uploaded file keeps the name the agent
+ * gave it; anything not carrying that exact prefix is returned unchanged.
+ */
+export function relayOriginalAttachmentName(requestId: string, outboxName: string): string {
+  const prefix = `${requestId}-`;
+  if (!outboxName.startsWith(prefix)) return outboxName;
+  const rest = outboxName.slice(prefix.length);
+  const m = /^[0-9a-f]{8}-(.+)$/.exec(rest);
+  return m ? m[1] : outboxName;
+}
+
+/**
+ * Stage one outbox file into its own private subdirectory of `staging`, under
+ * its original basename: the per-file directory keeps concurrent requests apart
+ * while the upload (which names the file after its path) shows the real name.
+ * Returns the staged path, or null when the outbox entry is not a regular file.
+ */
+export function stageRelayMedia(staging: string, outbox: string, requestId: string, slot: string, outboxName: string): string | null {
+  const dir = join(staging, `${requestId}-${slot}`);
+  try { mkdirSync(dir, { mode: 0o700 }); } catch { return null; }
+  const dest = join(dir, relayOriginalAttachmentName(requestId, outboxName));
+  if (!materializeOutboxFile(outbox, outboxName, dest)) {
+    // Same mount guard as every sandbox-tree removal: relay-staging is
+    // host-private and never bound into the sandbox, but a recursive delete
+    // must still refuse to traverse a mount point rather than rm through it.
+    removeTreeUnlessMounted(dir);
+    return null;
+  }
+  return dest;
+}
+
 export function materializeOutboxFile(outbox: string, name: string, dest: string): boolean {
   let fd: number;
   try { fd = openSync(join(outbox, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
@@ -2260,7 +2378,9 @@ export function startOutboxWatcher(
     }
     // else: the outbox was replaced while serving this request — the response
     // is dropped and the sandbox-side CLI reports its relay timeout.
-    for (const p of staged) { try { rmSync(p, { force: true }); } catch { /* */ } }
+    // Entries are either flat content/card files or per-file media dirs;
+    // all removals go through the mount-guarded helper (no bare recursive rm).
+    for (const p of staged) { removeTreeUnlessMounted(p); }
     inFlight.delete(name);
   };
 
@@ -2375,36 +2495,36 @@ export function startOutboxWatcher(
       const imagePaths: string[] = [];
       v.value.imageNames.forEach((imageName, i) => {
         if (imageBad) return;
-        const dest = join(staging, `${id}-image${i}-${imageName}`);
-        if (!materializeOutboxFile(outbox, imageName, dest)) { imageBad = true; return; }
-        staged.push(dest); imagePaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `image${i}`, imageName);
+        if (!dest) { imageBad = true; return; }
+        staged.push(dirname(dest)); imagePaths.push(dest);
       });
       if (imageBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: image not a regular file in outbox'); continue; }
       let attBad = false;
       const attPaths: string[] = [];
       v.value.attachmentNames.forEach((an, i) => {
         if (attBad) return;
-        const dest = join(staging, `${id}-att${i}-${an}`);
-        if (!materializeOutboxFile(outbox, an, dest)) { attBad = true; return; }
-        staged.push(dest); attPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `att${i}`, an);
+        if (!dest) { attBad = true; return; }
+        staged.push(dirname(dest)); attPaths.push(dest);
       });
       if (attBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: attachment not a regular file in outbox'); continue; }
       let videoBad = false;
       const videoPaths: string[] = [];
       v.value.videoNames.forEach((vn, i) => {
         if (videoBad) return;
-        const dest = join(staging, `${id}-video${i}-${vn}`);
-        if (!materializeOutboxFile(outbox, vn, dest)) { videoBad = true; return; }
-        staged.push(dest); videoPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `video${i}`, vn);
+        if (!dest) { videoBad = true; return; }
+        staged.push(dirname(dest)); videoPaths.push(dest);
       });
       if (videoBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: video not a regular file in outbox'); continue; }
       let coverBad = false;
       const videoCoverPaths: string[] = [];
       v.value.videoCoverNames.forEach((cn, i) => {
         if (coverBad) return;
-        const dest = join(staging, `${id}-video-cover${i}-${cn}`);
-        if (!materializeOutboxFile(outbox, cn, dest)) { coverBad = true; return; }
-        staged.push(dest); videoCoverPaths.push(dest);
+        const dest = stageRelayMedia(staging, outbox, id, `video-cover${i}`, cn);
+        if (!dest) { coverBad = true; return; }
+        staged.push(dirname(dest)); videoCoverPaths.push(dest);
       });
       if (coverBad) { finish(id, reqPath, name, staged, 1, '', 'relay rejected: video cover not a regular file in outbox'); continue; }
 

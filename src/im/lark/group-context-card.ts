@@ -72,6 +72,20 @@ function inlinePurposeCarrier(root: any[], marker: string): boolean {
   return false;
 }
 
+/** A turn status card has only runtime Markdown rows, so no authored block can
+ * carry the marker. Reuse the card's own notation row (usage first, otherwise
+ * the last progress/thinking/tools row) instead of appending a marker-only
+ * footer, which Lark renders as a blank line. The status row is excluded: its
+ * exact text is matched by the legacy projection. */
+function inlineRuntimePurposeCarrier(root: any[], marker: string): boolean {
+  const carriers = root.filter(node => node?.tag === 'markdown' && typeof node.content === 'string'
+    && /^botmux_turn_(?:usage|progress_\d+|thinking|tools)$/.test(node.element_id ?? ''));
+  const node = carriers.find(node => node.element_id === 'botmux_turn_usage') ?? carriers[carriers.length - 1];
+  if (!node) return false;
+  node.content = `${stripTrailingGroupContextCardPurposeMarker(node.content)}${marker}`;
+  return true;
+}
+
 /** Reuse an existing media/table text field instead of allocating a blank row. */
 function inlineMediaPurposeCarrier(value: any, marker: string, kind: 'table' | 'img'): boolean {
   if (!value || typeof value !== 'object') return false;
@@ -140,7 +154,8 @@ export function markGroupContextCardPurpose(card: string | Record<string, any>, 
   } else if (!inlinePurposeCarrier(root, marker)
     && !inlineMediaPurposeCarrier(root, mediaMarker, 'table')
     && !chartPurposeCarrier(root, purpose)
-    && !inlineMediaPurposeCarrier(root, mediaMarker, 'img')) {
+    && !inlineMediaPurposeCarrier(root, mediaMarker, 'img')
+    && !inlineRuntimePurposeCarrier(root, marker)) {
     // Unsupported custom shapes retain the compatibility carrier.
     root.push({ tag: 'markdown', element_id: REPLY_CARD_FOOTER_ELEMENT_ID, text_size: 'notation',
       content: `<font color='grey'>${marker}</font>` });
@@ -185,7 +200,7 @@ function optionButtons(node: CardNode): CardNode[] {
     && ['ask_select', 'ask_toggle'].includes(callbackValue(child)?.action));
 }
 
-const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control)(?:_\d+|_ask_\d+)?|botmux_turn_progress_\d+|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
+const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control)(?:_\d+|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_\d+|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
 
 function buttonLink(node: CardNode): string | undefined {
   const destinations = [node.url, node.multi_url?.url, node.multi_url?.pc_url, node.multi_url?.android_url, node.multi_url?.ios_url];
@@ -198,9 +213,10 @@ function buttonLink(node: CardNode): string | undefined {
 }
 
 /** An Ask's question or option as plain text: the card's own styling (colour and tag markup,
- * bold markers, Markdown escapes added for display) is not part of what was asked. */
+ * bold markers, Markdown escapes added for display) is not part of what was asked. The synthetic
+ * question number renders as `1\. ` on the card, so the escaped dot is unescaped here too. */
 function plainAskText(text: string): string {
-  return text.replace(/<\/?(?:font|text_tag)\b[^>]*>/g, '').replace(/(?<!\\)\*\*/g, '').replace(/\\([\\`*_~[\]])/g, '$1');
+  return text.replace(/<\/?(?:font|text_tag)\b[^>]*>/g, '').replace(/(?<!\\)\*\*/g, '').replace(/\\([\\`*_~[\].])/g, '$1');
 }
 
 /** Visible option text of an options region: legacy buttons, checker rows, one-click rows (their

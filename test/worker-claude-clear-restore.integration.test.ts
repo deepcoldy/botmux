@@ -45,7 +45,15 @@ describe.skipIf(!runnable)('Claude transcript rotation across a daemon restart',
     const first = h.startWorker();
     await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
     await backgroundTurn(h, first, 'R1 before the clear');
-    await passthrough(h, first, '/clear');
+    const clearTurnId = await passthrough(h, first, '/clear');
+    expect(first.messages.filter(m => m.type === 'turn_terminal' && m.turnId === clearTurnId)).toEqual([
+      expect.objectContaining({
+        type: 'turn_terminal',
+        turnId: clearTurnId,
+        status: 'completed',
+        outputDisposition: 'nothing_to_send',
+      }),
+    ]);
     await backgroundTurn(h, first, 'R2 after the clear');
     expect(readFileSync(h.transcript(h.clearSid), 'utf8')).toContain('R2 after the clear');
 
@@ -55,12 +63,40 @@ describe.skipIf(!runnable)('Claude transcript rotation across a daemon restart',
     expect(restored.notices().map(n => n.message)).not.toContain(UNREAD_NOTICE);
   }, 150_000);
 
+  it('serializes back-to-back local commands across their prompt-ready terminals', async () => {
+    const h = setup({ turnMs: 1_000 });
+    const g = h.startWorker();
+    await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');
+    const modelTurnId = 'om_model_before_clear';
+    const clearTurnId = 'om_clear_after_model';
+    g.child.send({ type: 'raw_input', content: '/model', turnId: modelTurnId });
+    g.child.send({ type: 'raw_input', content: '/clear', turnId: clearTurnId });
+
+    await g.waitFor(() => ['/model', '/clear'].every(command => h.commands().includes(command)),
+      'both native commands to execute');
+    await g.waitFor(() => [modelTurnId, clearTurnId].every(turnId => g.messages.some(m =>
+      m.type === 'turn_terminal' && m.turnId === turnId && m.status === 'completed')),
+    'both local turns to settle');
+
+    const messageIndex = (predicate: (m: (typeof g.messages)[number]) => boolean) => g.messages.findIndex(predicate);
+    const modelTerminal = messageIndex(m => m.type === 'turn_terminal' && m.turnId === modelTurnId);
+    const clearExecutionStart = messageIndex(m => m.type === 'turn_execution_started' && m.turnId === clearTurnId);
+    expect(modelTerminal).toBeGreaterThanOrEqual(0);
+    expect(clearExecutionStart).toBeGreaterThan(modelTerminal);
+    expect(g.messages.filter(m => m.type === 'turn_terminal' && (m.turnId === modelTurnId || m.turnId === clearTurnId)))
+      .toEqual([
+        expect.objectContaining({ turnId: modelTurnId, status: 'completed', outputDisposition: 'nothing_to_send' }),
+        expect.objectContaining({ turnId: clearTurnId, status: 'completed', outputDisposition: 'nothing_to_send' }),
+      ]);
+  }, 150_000);
+
   it('after /compact, the restored worker stays on the same transcript and replays nothing', async () => {
     const h = setup({ turnMs: 1_000 });
     const first = h.startWorker();
     await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
     await backgroundTurn(h, first, 'R1 before the compact');
-    await passthrough(h, first, '/compact');
+    const compactTurnId = await passthrough(h, first, '/compact');
+    expect(first.messages.filter(m => m.type === 'turn_terminal' && m.turnId === compactTurnId)).toEqual([]);
     expect(readFileSync(h.transcript(h.sessionId), 'utf8')).toContain('compact_boundary');
 
     const restored = await restart(h, first);

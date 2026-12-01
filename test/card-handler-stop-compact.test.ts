@@ -398,6 +398,20 @@ describe('compact_session card action', () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
+  it('fences AtomCode compact clicks and issues a compact turnId', async () => {
+    const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'atomcode' } });
+    const deliver = vi.fn((_ds: DaemonSession, _cmd: string, opts: { turnId?: string; onDelivered(): void }) => {
+      opts.onDelivered();
+      return true;
+    });
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(ds.cliReady).toBe(false);
+    expect(deliver.mock.calls[0]?.[2]?.turnId).toMatch(/^compact-/);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
   it('leaves MiniMax ready when delivery throws before acceptance', async () => {
     const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
     const deliver = vi.fn(() => { throw new Error('not enqueued'); });
@@ -449,6 +463,22 @@ describe('compact_session card action', () => {
     expect(typeof opts.messageId).toBe('string');
     expect(result.toast.type).toBe('success');
     expect(result.toast.content).toContain('/compact');
+  });
+
+  it('gives repeated non-ACP compact clicks distinct turn IDs on the same stable card', async () => {
+    const ds = makeDs();
+    const deliver = vi.fn();
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+
+    const first = deliver.mock.calls[0][2];
+    const second = deliver.mock.calls[1][2];
+    expect(first.messageId).toBe('om_clicked');
+    expect(second.messageId).toBe('om_clicked');
+    expect(first.turnId).toMatch(/^compact-/);
+    expect(second.turnId).toMatch(/^compact-/);
+    expect(second.turnId).not.toBe(first.turnId);
   });
 
   it('keeps the thread root as the reply root for a thread-scope session', async () => {

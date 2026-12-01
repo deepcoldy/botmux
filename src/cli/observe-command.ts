@@ -91,16 +91,17 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
   pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context.
-  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline。
+  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline|not_hosted_here。
+  not_hosted_here：指定的 Bot 不在本机（在别的机器上），本机看不到，不代表离线。
 
-context（上下文占用，仅 --session 单会话查询；Claude Code / Codex）：
+context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode）：
   { usedTokens, windowTokens|null, compactions|null, measuredAt, source }
   usedTokens    最近一次请求的提示大小（不是累计 token）。
   windowTokens  CLI 自己报的上下文窗口；Claude 取 statusline 快照（超过 10 分钟即
-                null），Codex 取 rollout 的 model_context_window；从不按模型名猜。
+                null），Codex 取 rollout、AtomCode 取 .index；从不按模型名猜。
   compactions   上下文被压缩的次数；无法可靠统计时为 null（不是 0）。
-  measuredAt    usedTokens 所在 transcript 条目的时间（epoch ms）。
-  source        claude-transcript | codex-rollout。
+  measuredAt    原生测量时间；没有逐条时间戳时取文件 mtime 上界（epoch ms）。
+  source        claude-transcript | codex-rollout | atomcode-index。
   拿不到（别的 CLI、无 transcript、尚无用量、transcript 过大）时整块缺省——
   不会填 0 或猜测值。列表模式为避免批量扫 transcript 不带 context，要读请用 --session。
 
@@ -122,7 +123,7 @@ Probe 失败不回退旧缓存；phase 目前只报 unknown。
 `;
 
 function isFailureProbe(status: ObserveProbeStatus): boolean {
-  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline';
+  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline' || status === 'not_hosted_here';
 }
 
 export async function runObserveCommand(argv: string[]): Promise<number> {

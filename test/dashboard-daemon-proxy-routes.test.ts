@@ -45,6 +45,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['GET', '/api/bots/cli_a/codex-config', '/api/bot-codex-config', 'none'],
   ['POST', '/api/bots/cli_a/codex-config/resync', '/api/bot-codex-config/resync', 'raw'],
   ['PUT', '/api/bots/cli_a/trigger-user-auth', '/api/bot-trigger-user-auth', 'raw'],
+  ['POST', '/api/bots/cli_a/bytedcli-command-discovery', '/api/bot-bytedcli-command-discovery', 'json'],
   ['PUT', '/api/bots/cli_a/lark-tool-binding', '/api/bot-lark-tool-binding', 'raw'],
   ['PUT', '/api/bots/cli_a/lark-user-owner-fallback', '/api/bot-lark-user-owner-fallback', 'raw'],
   ['PUT', '/api/bots/cli_a/auto-avoid-approval', '/api/bot-auto-avoid-approval', 'raw'],

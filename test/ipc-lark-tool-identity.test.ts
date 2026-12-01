@@ -36,6 +36,8 @@ import * as dispatchReportBinding from '../src/core/dispatch-report-binding.js';
 import { logger } from '../src/utils/logger.js';
 import { rememberExternalTriggerTurn } from '../src/core/turn-origin.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { machineLarkFixture } from './helpers/lark-machine-fixture.js';
+import * as machineProbe from '../src/services/lark-machine-user-probe.js';
 import type { TrustedCaller } from '../src/types.js';
 import {
   createProtectedLoopbackProxyAttestation,
@@ -95,6 +97,85 @@ function useRunAsTurn(allowedUsers: string[]) {
   return botConfig;
 }
 describe('session application identity route', () => {
+  describe.skipIf(process.platform !== 'linux')('machine user credential bridge', () => {
+    let fixture: ReturnType<typeof machineLarkFixture>;
+    beforeEach(() => {
+      fixture = machineLarkFixture(dir);
+      vi.stubEnv('LARKSUITE_CLI_CONFIG_DIR', fixture.configDir);
+      vi.stubEnv('LARKSUITE_CLI_DATA_DIR', fixture.dataDir);
+      vi.mocked(bots.getBot).mockReturnValue({ config: {
+        larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+        triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] }),
+      } } as any);
+    });
+    afterEach(() => vi.unstubAllEnvs());
+    const machineRequest = () => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'user', machineCredential: true }),
+    });
+    it('exports only the selected machine access token without resolving the trigger user', async () => {
+      const response = await machineRequest();
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ ok: true, mode: 'user', issuer: 'machine', appId: 'cli_machine1234',
+        credentialType: 'user_access_token', credential: 'machine-access-fixture', userName: '机器用户' });
+      expect(JSON.stringify(body)).not.toMatch(/machine-refresh-fixture|machine-app-secret-fixture|master\.key/);
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+    it('reports a missing machine login without a trigger-user authorization request', async () => {
+      const fixture = machineLarkFixture(dir);
+      fixture.config.apps[1].users = []; fixture.writeConfig();
+      const authorize = vi.spyOn(tokens, 'requestUserAuthorization');
+      const response = await machineRequest();
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: 'lark_machine_user_login_required' });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled(); expect(authorize).not.toHaveBeenCalled();
+    });
+    it('keeps protected results from exporting a machine user credential', async () => {
+      session.session.protectedResults = true;
+      const response = await machineRequest();
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ ok: false, error: 'protected_result_credential_export_denied' });
+    });
+    it('requires an attested live execution even with the correct session binding', async () => {
+      delete session.localProcessAttestation;
+      const response = await machineRequest();
+      expect(response.status).toBe(403); expect(await response.text()).not.toContain('machine-access-fixture');
+    });
+    it.each(['generation', 'turn', 'attempt', 'capability', 'identity'])(
+      'withholds a refreshed machine token after the execution changes (%s)', async change => {
+        fixture.token.expiresAt = Date.now() - 1; fixture.writeToken();
+        vi.spyOn(machineProbe, 'verifyMachineLarkUser').mockImplementation(async () => {
+          fixture.token.expiresAt = Date.now() + 3_600_000; fixture.writeToken();
+          if (change === 'generation') session.workerGeneration++;
+          if (change === 'turn') session.managedTurnOrigin.turnId = 'om_next';
+          if (change === 'attempt') session.managedTurnOrigin.dispatchAttempt = 2;
+          if (change === 'capability') session.managedTurnOrigin.capability = 'next-capability';
+          if (change === 'identity') session.managedTurnOrigin.identityTurnId = 'om_next';
+        });
+        const response = await machineRequest();
+        expect(response.status).toBe(409); expect(await response.text()).not.toContain('machine-access-fixture');
+      },
+    );
+    it.each(['policy', 'stop', 'protection', 'assistant'])(
+      'rechecks live authority after native refresh (%s)', async change => {
+        fixture.token.expiresAt = Date.now() - 1; fixture.writeToken();
+        vi.spyOn(machineProbe, 'verifyMachineLarkUser').mockImplementation(async () => {
+          fixture.token.expiresAt = Date.now() + 3_600_000; fixture.writeToken();
+          if (change === 'policy') vi.mocked(bots.getBot).mockReturnValue({ config: {
+            larkAppId: 'cli_bound', triggerUserAuth: { enabled: true, capabilities: ['lark-user'] },
+          } } as any);
+          if (change === 'stop') session.session.status = 'completed';
+          if (change === 'protection') session.session.protectedResults = true;
+          if (change === 'assistant') session.session.sandboxWithholdBotSecret = true;
+        });
+        const response = await machineRequest();
+        expect(response.status).toBe(['protection', 'assistant'].includes(change) ? 403 : 409);
+        expect(await response.text()).not.toContain('machine-access-fixture');
+        expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+      },
+    );
+  });
   it.each(['bot', 'user'])('revokes credential export if protection is enabled during %s resolution', async mode => {
     const resolve = async () => {
       session.session.protectedResults = true;
@@ -1173,17 +1254,19 @@ describe('platform-issued user credentials in a bound session', () => {
       installFakeTool();
       writeFileSync(binding.realBinary, '#!/usr/bin/env node\nif (process.argv[2] === "auth" && process.argv[3] === "status") { require("fs").appendFileSync(__filename + ".status", process.env.HOME + "\\n"); process.stdout.write(JSON.stringify({ userName: "机器\\u001b[0m用户" })); process.exit(0); }\n' + fakeLarkHelpScript() + 'process.stdout.write([process.env.HOME,process.env.LARKSUITE_CLI_CONFIG_DIR,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].map(x=>x||"").join("|"));\n');
     };
-    it('bytecloud only: the real lark-cli runs with the machine HOME and config, no credential and no authorization request', async () => {
+    it.skipIf(process.platform !== 'linux')('bytecloud only: the CLI uses a machine token and isolated config, without trigger-user authorization', async () => {
       withBot({ enabled: true, capabilities: ['bytecloud'] });
       installHomeTool();
+      const fixture = machineLarkFixture(dir);
+      vi.stubEnv('LARKSUITE_CLI_CONFIG_DIR', fixture.configDir); vi.stubEnv('LARKSUITE_CLI_DATA_DIR', fixture.dataDir);
       const requestAuth = vi.spyOn(tokens, 'requestUserAuthorization');
-      const run = await runTool(['docs', '+fetch', '--as', 'user'], ipc!.port);
+      let run: Awaited<ReturnType<typeof runTool>>;
+      try { run = await runTool(['docs', '+fetch', '--as', 'user'], ipc!.port); }
+      finally { vi.unstubAllEnvs(); }
       expect(run.code, run.err).toBe(0);
-      expect(run.out).toBe(`${process.env.HOME}|||docs +fetch --as user`);
-      expect(run.err).toContain('botmux: --as user 使用本机 lark-cli 登录（机器[0m用户）');
+      expect(run.out).toBe(`${process.env.HOME}|${binding.configDir}|machine-access-fixture|docs +fetch --as user`);
+      expect(run.err).toContain('botmux: --as user 使用本机 lark-cli 登录（机器用户）');
       expect(run.err).not.toContain('\u001b');
-      // Only the runner asks the machine's lark-cli who is logged in (with the caller's HOME); the daemon spawns nothing.
-      expect(readFileSync(`${binding.realBinary}.status`, 'utf8')).toBe(`${process.env.HOME}\n`);
       expect(tokens.resolveUserToken).not.toHaveBeenCalled();
       expect(grants).toEqual([]);
       const scope = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {

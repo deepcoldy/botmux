@@ -7,7 +7,8 @@ export interface WebTerminalInputControllerDependencies<Target> {
   isCurrent(target: Target): boolean;
   /** Run under the captured runtime, including timer and promise continuations. */
   runInTarget?<T>(target: Target, run: () => T): T;
-  write(target: Target, data: string, owner: symbol): void | boolean | 'queued';
+  /** `maySubmit` is true only for a user batch that may submit the input box. */
+  write(target: Target, data: string, owner: symbol, maySubmit?: boolean): void | boolean | 'queued';
   beforeUserInput(target: Target): Promise<boolean>;
   cancelEffort?(target: Target): Promise<void>;
   onUserInput?(target: Target, data: string, maySubmit: boolean): void;
@@ -294,7 +295,7 @@ export class WebTerminalInputController<Target> {
         this.deps.onUserInput?.(target, input.data, input.maySubmit);
         if (!owns()) { refuse(); return 'refused'; }
         attemptedWrite = true;
-        const written = this.deps.write(target, input.data, this.identity);
+        const written = this.deps.write(target, input.data, this.identity, input.maySubmit);
         if (written === false) {
           refuse();
           return 'refused';

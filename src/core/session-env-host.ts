@@ -20,8 +20,8 @@ import { readRawGlobalSessionEnv } from '../global-config.js';
 import { readSessionEnvStamp } from '../services/session-env-stamp.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import { readProcessStartIdentity } from '../utils/process-identity.js';
-import { buildSessionChildEnv, inheritBotEnv, type EnvPolicy } from './env-policy.js';
-import { identityWrapperEnvKeys, reservedSessionEnvKeys, sessionEnvLock, type SessionEnvLockContext } from './per-bot-env.js';
+import { buildSessionChildEnv, buildBotWorkerEnv, inheritBotEnv, type EnvPolicy } from './env-policy.js';
+import { identityWrapperEnvKeys, reservedSessionEnvKeys, sessionEnvLock } from './per-bot-env.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import {
@@ -37,13 +37,16 @@ import {
   type MaskedEnvValue,
   type SessionEnvRow,
 } from './session-env.js';
-import { sessionEnvLockContextForBot, sessionEnvOverlayApplies } from './session-env-resolve.js';
+import { sessionEnvLockContextForBot, sessionEnvOverlayApplies, sessionSkipsBotEnvSet } from './session-env-resolve.js';
 import type { DaemonSession } from './types.js';
 import { listActiveSessions, resolveSessionEnvForSession, sessionEnvWorkerBase } from './worker-pool.js';
 
 export interface SessionEnvViewOptions {
   /** Viewer without reveal rights: mask every value, not just credentials. */
   maskAll?: boolean;
+  /** Dedicated host input for a provider-owned core, without mutating process.env. */
+  baseEnv?: NodeJS.ProcessEnv;
+  sessions?: SessionEnvSessionInfo[];
 }
 
 function masker(opts: SessionEnvViewOptions): (key: string, value: string) => MaskedEnvValue {
@@ -67,17 +70,17 @@ export interface SessionEnvBaseline {
  * the terminal server's global env and the login shell's rcfile on top; the
  * live-session view shows those.
  */
-export function sessionEnvBaseline(policy?: EnvPolicy): SessionEnvBaseline {
+export function sessionEnvBaseline(policy?: EnvPolicy, baseEnv?: NodeJS.ProcessEnv): SessionEnvBaseline {
   const reserved = (key: string) => sessionEnvLock(key) === 'reserved';
-  const child = buildSessionChildEnv(sessionEnvWorkerBase(policy), policy);
+  const child = buildSessionChildEnv(baseEnv ? buildBotWorkerEnv(baseEnv,policy) : sessionEnvWorkerBase(policy), policy);
   const baseline: Record<string, string> = {};
   for (const [key, value] of Object.entries(child)) {
     if (value !== undefined && !reserved(key)) baseline[key] = value;
   }
-  const inherited = inheritBotEnv(process.env, policy);
+  const inherited = inheritBotEnv(baseEnv ?? process.env, policy);
   const redactedHostKeys = Object.keys(inherited).filter(k => !(k in child) && !reserved(k)).sort();
   const notInheritedKeys = policy?.mode === 'strict'
-    ? Object.keys(process.env).filter(k => !(k in inherited) && !reserved(k)).sort()
+    ? Object.keys(baseEnv ?? process.env).filter(k => !(k in inherited) && !reserved(k)).sort()
     : [];
   return { baseline, redactedHostKeys, notInheritedKeys };
 }
@@ -131,7 +134,7 @@ export function globalSessionEnvView(opts: SessionEnvViewOptions = {}): SessionE
 
 export function botSessionEnvView(bot: BotConfig, opts: SessionEnvViewOptions = {}): BotSessionEnvView {
   const ctx = sessionEnvLockContextForBot(bot);
-  const { baseline, redactedHostKeys, notInheritedKeys } = sessionEnvBaseline(bot.envPolicy);
+  const { baseline, redactedHostKeys, notInheritedKeys } = sessionEnvBaseline(bot.envPolicy,opts.baseEnv);
   const { layer: global } = globalLayerWithConflicts();
   const identityLockedKeys = identityWrapperEnvKeys(ctx);
   const backendType = effectiveBackendType(bot);
@@ -154,7 +157,7 @@ export function botSessionEnvView(bot: BotConfig, opts: SessionEnvViewOptions = 
     overlayApplies: sessionEnvOverlayApplies(backendType),
     identityLockedKeys,
     identityIgnoredKeys: identityLockedKeys.filter(k => bot.env?.[k] !== undefined),
-    sessions: sessionEnvSessions().filter(s => s.larkAppId === bot.larkAppId),
+    sessions: (opts.sessions ?? sessionEnvSessions()).filter(s => s.larkAppId === bot.larkAppId),
   };
 }
 
@@ -440,19 +443,21 @@ export function liveSessionEnvView(ds: DaemonSession, opts: SessionEnvViewOption
   if (!read.ok) return read;
   let bot: BotConfig | undefined;
   try { bot = getBot(ds.larkAppId).config; } catch { bot = undefined; }
-  const ctx: SessionEnvLockContext = bot ? sessionEnvLockContextForBot(bot) : {};
-  const composed = bot ? resolveSessionEnvForSession(ds, bot).composed : { set: {}, unset: [] };
+  const resolved = bot ? resolveSessionEnvForSession(ds, bot) : undefined;
+  const ctx = resolved?.lockContext ?? {};
+  const composed = resolved?.composed ?? { set: {}, unset: [] };
   const botLayer = bot ? botEnvLayer(bot) : { set: {}, unset: [] };
   const { baseline } = sessionEnvBaseline(bot?.envPolicy);
   const target = ds.session.persistentBackendTarget;
   const tmuxSocket = target?.backendType === 'tmux' ? target.socketName ?? null : undefined;
   const serverVars = tmuxSocket !== undefined ? readTmuxServerGlobalEnv(tmuxSocket).vars : {};
   const mask = masker(opts);
+  const appliedBotSet = sessionSkipsBotEnvSet(ds.session) ? {} : botLayer.set;
   const rows: LiveSessionEnvRow[] = Object.keys(read.env).sort().map(key => {
     const value = read.env[key]!;
     const lock = sessionEnvLock(key, ctx);
     const source: LiveSessionEnvSource = lock === 'reserved' || lock === 'identity' ? 'reserved'
-      : composed.set[key] === value ? (botLayer.set[key] === value ? 'bot' : 'global')
+      : composed.set[key] === value ? (appliedBotSet[key] === value ? 'bot' : 'global')
         : baseline[key] === value ? 'host'
           : serverVars[key] === value ? 'tmux-server'
             : 'other';
@@ -469,7 +474,7 @@ export function liveSessionEnvView(ds: DaemonSession, opts: SessionEnvViewOption
     pid: read.pid,
     backendType: sessionBackendType(ds),
     ...(tmuxSocket !== undefined ? { tmuxSocket } : {}),
-    stale: stamp === undefined || !bot ? null : stamp !== resolveSessionEnvForSession(ds, bot).fingerprint,
+    stale: stamp === undefined || !resolved ? null : stamp !== resolved.fingerprint,
     rows,
     missingSetKeys: Object.keys(composed.set).filter(k => !(k in read.env)).sort(),
   };

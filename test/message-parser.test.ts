@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -2582,5 +2582,134 @@ describe('resolveMentions & card <at id=...> tags', () => {
     const text = '```python\n    def foo():\n        return 42\n```\n<at id=ou_unknown></at>';
     const result = resolveMentions(text, []);
     expect(result).toBe('```python\n    def foo():\n        return 42\n```');
+  });
+});
+
+describe('paragraph-wrapped text unwrapping (<p>…</p>)', () => {
+  it('unwraps single and multi-paragraph <p>…</p> text in parseEventMessage, parseApiMessage, and rawPlaceholderText', () => {
+    const singleRaw = JSON.stringify({ text: '<p>继续推进下</p>' });
+    const multiRaw = JSON.stringify({ text: '<p>第一段</p><p>第二段</p>' });
+    const spacedMultiRaw = JSON.stringify({ text: '<p>a</p>\n<p>b</p>' });
+
+    expect(unwrapParagraphWrappedText('<p>继续推进下</p>')).toBe('继续推进下');
+    expect(unwrapParagraphWrappedText('<p>a</p><p>b</p>')).toBe('a\nb');
+    expect(unwrapParagraphWrappedTextContent(singleRaw)).toBe(JSON.stringify({ text: '继续推进下' }));
+    expect(unwrapParagraphWrappedTextContent(multiRaw)).toBe(JSON.stringify({ text: '第一段\n第二段' }));
+    expect(unwrapParagraphWrappedTextContent(spacedMultiRaw)).toBe(JSON.stringify({ text: 'a\nb' }));
+
+    const { parsed: singleEvent } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_p1',
+        message_type: 'text',
+        content: singleRaw,
+        chat_id: 'oc_c',
+        chat_type: 'group',
+        create_time: '1000',
+      },
+    } as any);
+    expect(singleEvent.content).toBe('继续推进下');
+    expect(parseApiMessage(makeMsg('text', { text: '<p>a</p><p>b</p>' })).content).toBe('a\nb');
+    expect(rawPlaceholderText('text', singleRaw)).toBe('继续推进下');
+    expect(extractAuthoredMessageText('text', multiRaw)).toBe('第一段\n第二段');
+  });
+
+  it('unwraps <p>/status</p> and <p>@_user_1 /status</p> so slash commands stay recognizable', () => {
+    const rawCmd = JSON.stringify({ text: '<p>/status</p>' });
+    expect(unwrapParagraphWrappedTextContent(rawCmd)).toBe(JSON.stringify({ text: '/status' }));
+
+    const rawMentionCmd = JSON.stringify({ text: '<p>@_user_1 /status</p>' });
+    const { parsed } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_pcmd',
+        message_type: 'text',
+        content: rawMentionCmd,
+        chat_id: 'oc_c',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions: [{ key: '@_user_1', name: 'BotA', id: { open_id: 'ou_bot' } }],
+      },
+    } as any);
+    expect(parsed.content).toBe('@BotA /status');
+    expect(stripLeadingMentions(parsed.content, parsed.mentions)).toBe('/status');
+  });
+
+  it('preserves literal <p> text in technical discussions without false positives', () => {
+    const cases = [
+      '标签是 <p> 不是 <div>',
+      '前置文字 <p>中间</p>',
+      '<p>开头</p> 后置文字',
+      '<p>a</p> and <p>b</p>',
+      '<p>未闭合标签',
+    ];
+    for (const sample of cases) {
+      expect(unwrapParagraphWrappedText(sample)).toBe(sample);
+      const raw = JSON.stringify({ text: sample });
+      expect(unwrapParagraphWrappedTextContent(raw)).toBe(raw);
+      expect(parseApiMessage(makeMsg('text', { text: sample })).content).toBe(sample);
+    }
+  });
+
+  it('normalizeInboundTextEvent returns the original reference when unchanged and unwraps only text messages', () => {
+    const plain = {
+      message: { message_type: 'text', content: JSON.stringify({ text: '普通消息' }) },
+    };
+    expect(normalizeInboundTextEvent(plain)).toBe(plain);
+
+    const wrapped = {
+      message: { message_type: 'text', content: JSON.stringify({ text: '<p>继续推进下</p>' }) },
+    };
+    const normalized = normalizeInboundTextEvent(wrapped);
+    expect(normalized).not.toBe(wrapped);
+    expect(normalized.message.content).toBe(JSON.stringify({ text: '继续推进下' }));
+
+    const nonText = {
+      message: { message_type: 'share_chat', content: JSON.stringify({ chat_id: 'oc_123', text: '<p>x</p>' }) },
+    };
+    expect(normalizeInboundTextEvent(nonText)).toBe(nonText);
+  });
+});
+
+describe('share_chat message parsing', () => {
+  it('formats share_chat with chat_id fallback when chat name is unavailable', () => {
+    const chatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    const raw = JSON.stringify({ chat_id: chatId });
+    expect(extractShareChatId(raw)).toBe(chatId);
+    expect(formatShareChatPlaceholder(chatId)).toBe(`[分享群名片 (chat_id: ${chatId})]`);
+
+    const { parsed } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_u' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_share_chat_1',
+        message_type: 'share_chat',
+        content: raw,
+        chat_id: 'oc_current',
+        chat_type: 'group',
+        create_time: '1000',
+      },
+    } as any);
+    expect(parsed.content).toBe(`[分享群名片 (chat_id: ${chatId})]`);
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId })).content).toBe(
+      `[分享群名片 (chat_id: ${chatId})]`,
+    );
+  });
+
+  it('formats share_chat with group name and preserves chat_id when name is present', () => {
+    const chatId = 'oc_7fe75f3febb0561368395d896a1c6816';
+    expect(formatShareChatPlaceholder(chatId, '架构讨论群')).toBe(`[分享群名片: 架构讨论群 (${chatId})]`);
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId, chat_name: '架构讨论群' })).content).toBe(
+      `[分享群名片: 架构讨论群 (${chatId})]`,
+    );
+    expect(parseApiMessage(makeMsg('share_chat', { chat_id: chatId, chat_name: '', name: '研发群' })).content).toBe(
+      `[分享群名片: 研发群 (${chatId})]`,
+    );
+    expect(parseApiMessage(makeMsg('share_chat', 'not-json')).content).toBe('[分享群名片]');
+  });
+
+  it('classifies unnamed share_chat as placeholder-only while treating named share_chat as meaningful title input', () => {
+    expect(isPlaceholderOnlyText('[分享群名片]')).toBe(true);
+    expect(isPlaceholderOnlyText('[分享群名片 (chat_id: oc_123)]')).toBe(true);
+    expect(isPlaceholderOnlyText('[分享群名片: 架构讨论群 (oc_123)]')).toBe(false);
   });
 });

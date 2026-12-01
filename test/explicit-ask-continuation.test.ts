@@ -189,7 +189,8 @@ describe('explicit Ask durable continuation', () => {
     await waiting;
     broker.restart();
     expect(broker.store.list()).toHaveLength(0);
-    expect(continuation().inspect(request).card).toEqual({ askId: broker.card().askId, cardMessageId: 'card', cardDeliveredAt: deliveredAt });
+    expect(continuation().inspect(request).card).toEqual({ askId: broker.card().askId, nonce: broker.card().nonce,
+      cardMessageId: 'card', cardDeliveredAt: deliveredAt });
   });
 
   it('restarts receipt retention when a retirement is recorded on a long-settled decision', async () => {

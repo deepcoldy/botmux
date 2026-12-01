@@ -1035,6 +1035,36 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_durable'));
   });
 
+  it('freezes scheduled authority at final arrival and preserves it across terminal revocation and retry', async () => {
+    const sessionReply = vi.fn(async () => 'om_direct_should_not_run');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const {
+      __testOnly_deliverFinalOutput: deliver,
+      setDurableBridgeFinalOutputHandler,
+    } = await import('../src/core/worker-pool.js');
+    const durable = vi.fn()
+      .mockRejectedValueOnce(new Error('transient durable failure'))
+      .mockResolvedValueOnce({ kind: 'delivered' as const, messageId: 'om_scheduled_durable' });
+    setDurableBridgeFinalOutputHandler(durable);
+    const ds = makeDs();
+    const turnId = 'schedule:a1b2c3d4:00000000-0000-4000-8000-000000000000';
+    ds.managedTurnOrigin = { turnId, capability: 'capability', preexistingProcessIdentities: [] };
+    const onComplete = vi.fn();
+
+    deliver(ds, { ...finalOutputMsg(), turnId }, 'tag', 0, onComplete, () => true,
+      { mode: 'thread', rootMessageId: 'om_root' });
+    // turn_terminal wins before the asynchronous durable handler runs.
+    ds.managedTurnOrigin = undefined;
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(durable).toHaveBeenCalledTimes(2);
+    for (const [request] of durable.mock.calls) {
+      expect(request).toMatchObject({ turnId, frozenScheduledTurnId: turnId });
+    }
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_scheduled_durable'));
+  });
+
   it('keeps the reply-card write fence on the non-primary final path', async () => {
     vi.useRealTimers();
     const bot = getBot('app_test');
@@ -6437,6 +6467,9 @@ describe('Worker turn_terminal routing', () => {
     expect(onWorkerExit).toHaveBeenCalledWith(ds, {
       sessionId: ds.session.sessionId,
       workerGeneration: 1,
+      currentWorker: true,
+      replacementActivationPending: false,
+      replacementActivationTurnIds: new Set(),
       code: 17,
       signal: 'SIGTERM',
     });

@@ -22,6 +22,8 @@ import { resolveConditionalLine } from '../../skills/effective-builtins.js';
 import type { ReplyDelivery } from '../../core/reply-delivery.js';
 import { larkUserNative, triggerUserAuthApplies, type TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { larkToolPrompt } from '../../core/lark-tool-binding.js';
+import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
+import { isNativeGatewayCoreProcess } from '../../core/runtime-mode.js';
 import type { CliId } from './types.js';
 
 /** The gated "no visible output is OK" hint reads `config.noVisibleOutputHint`
@@ -71,15 +73,16 @@ function feedbackResponseKindHint(locale?: Locale): string {
   return t('ai.routing.feedback_response_kind', undefined, locale);
 }
 
-/** Per-turn Lark presentation rules, shared by inline and hook envelopes. Every
- *  follow-up carries these, so the local-address rule is one sentence here; the
- *  full rule rides once in the system prompt or opening routing hints. Both
- *  appear only for a bot that hides local addresses (BotConfig.hideLocalAddresses). */
-export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false): string {
-  return [
-    t('ai.followup.feishu_safe_emphasis', undefined, locale),
-    ...(hideLocalAddresses ? [t('ai.followup.no_local_addresses', undefined, locale)] : []),
-  ].join('\n');
+/** Feishu presentation emphasis line shared by the system-prompt routing block
+ *  (injectsSessionContext CLIs), opening/refork envelopes and the service-user
+ *  prompt path. After the #4081 dedup refactor the line is declared once per
+ *  session rather than repeated on every follow-up. The former
+ *  `hideLocalAddresses` one-line prompt rule (`ai.followup.no_local_addresses`)
+ *  was removed by maintainer decision in #4068: host-path/local-address safety
+ *  is enforced by deterministic output sanitization (local-address policy and
+ *  card-command sanitizers), not by model prose. */
+export function feishuReplyPresentationGuidance(locale?: Locale): string {
+  return t('ai.followup.feishu_safe_emphasis', undefined, locale);
 }
 
 /** Multiline/JSON-escaping rule plus a real, copy-pasteable quoted-heredoc
@@ -149,12 +152,51 @@ export function transcriptPromptTeachesSend(cliId: string | undefined): boolean 
   return cliId !== 'doubao';
 }
 
+/**
+ * CLIs whose runtime session discovery, per-turn event filtering, or
+ * submission correlation relies on `<session_id>{botmuxSessionId}</session_id>`
+ * being present on ordinary follow-up turns (not only on the opening turn):
+ *
+ *  - `kimi`: `kimiSessionPromptOwner` (`services/kimi-transcript.ts`) and
+ *    `kimi-cot.ts` read `state.json.lastPrompt` (latest turn only) to bind
+ *    sessions and track mid-session `/new` rotations.
+ *  - `hermes`: `filterHermesEventsForBotmuxSession`
+ *    (`services/hermes-session-filter.ts`) binds/re-binds `sourceSessionId` per
+ *    turn in the shared `state.db` (after restart reattach or `/clear`).
+ *  - `doubao`: `doubaoContentWithCaptureId` (`adapters/cli/doubao.ts`) gates
+ *    per-launch `botmux_input_id` correlation on `<session_id>`, and
+ *    `launch.capture` stays armed across follow-ups until capture succeeds.
+ *  - `opencode` / `opencode2` / `mimocode`: `latestOpenCodeSessionForBotmuxSession`
+ *    queries global SQLite user parts newest-first (tracking `/new` switches
+ *    and fallback resume), and `detectNewSubmit` disambiguates concurrent
+ *    global-DB writes by exact prompt text.
+ *
+ * All other CLIs either inject session context via system prompt
+ * (`injectsSessionContext: true`) or only need `<session_id>` on opening/refork
+ * turns (`codex`, `traex`, `coco`, `cursor`, `antigravity`, `aiden`, `mtr`,
+ * `zcode`, `copilot`, `kiro-cli`, `reasonix`, `dsh-tui`, `minimax`, `codem`,
+ * `nca`, `atomcode`, `remote-runner`, `ebsd`).
+ */
+export const FOLLOW_UP_SESSION_ID_MARKER_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
+  'kimi',
+  'hermes',
+  'doubao',
+  'opencode',
+  'opencode2',
+  'mimocode',
+]);
+
+/** Whether ordinary follow-up turns for `cliId` must keep `<session_id>`. */
+export function needsFollowUpSessionIdMarker(cliId: CliId | undefined): boolean {
+  return cliId !== undefined && FOLLOW_UP_SESSION_ID_MARKER_CLI_IDS.has(cliId);
+}
+
 export function buildBotmuxShellHints(
   locale?: Locale,
   noTransport?: boolean,
   replyDelivery?: ReplyDelivery,
   cliId?: CliId,
-  opts: { sessionKind?: WorkflowSessionKind; hideLocalAddresses?: boolean; hasNativeSkillChannel?: boolean } = {},
+  opts: { sessionKind?: WorkflowSessionKind; hasNativeSkillChannel?: boolean } = {},
 ): string[] {
   // No-transport session (apiOnly core-only bot OR HTTP virtual chat): drop the
   // whole send/@/helpers/silence collaboration block — same rationale as the
@@ -223,7 +265,6 @@ export function buildBotmuxShellHints(
       locale,
     )));
   }
-  if (opts.hideLocalAddresses) hints.push(escapeXmlTagLikeTokens(t('ai.routing.no_local_addresses', undefined, locale)));
   return hints;
 }
 
@@ -310,6 +351,7 @@ export function buildCredentialBoundaryBlock(
     '<botmux_credentials>',
     line('ai.credentials.never_read_others'),
     line('ai.credentials.never_forward'),
+    ...(bytecloudBrokerEnabled(policy) ? [line('ai.credentials.bytecloud_mixed_mode')] : []),
     ...turnSpeakersLines(speakers, locale),
     ...(lark ? [
       line('ai.credentials.on_auth_failure'),
@@ -348,10 +390,50 @@ export function buildManagedLarkToolPromptBlocks(
   return [credentialBoundary, larkToolBoundary].filter(Boolean).join('\n\n');
 }
 
+/**
+ * The bot's human display name, as a native IM gateway's dedicated core may show
+ * it. That core runs a synthetic apiOnly bot: its id (`local_<slug>`) and the
+ * open_id seeded from it (`bot_local_<slug>`) are internal and mean nothing to
+ * the people in the chat, and the core's bot name falls back to that id when no
+ * display name was configured. Returns undefined for any of those, and when the
+ * caller cannot name the bot id to compare against.
+ */
+export function nativeGatewayDisplayName(botName: string | undefined, larkAppId: string | undefined): string | undefined {
+  const name = botName?.trim();
+  if (!name || !larkAppId) return undefined;
+  if (name === larkAppId || name === `bot_${larkAppId}` || /^(?:bot_)?local_/.test(name)) return undefined;
+  return name;
+}
+
+/**
+ * `--bot-name` / `--bot-open-id` for a runner CLI (codex-app, mir, mira, dsh),
+ * whose runner renders them into its own instructions. A native gateway's core
+ * passes only a human display name (nativeGatewayDisplayName) and never an
+ * open_id; every other process passes both, as each adapter always did.
+ */
+export function runnerIdentityArgs(botName: string | undefined, botOpenId: string | undefined, larkAppId: string | undefined): string[] {
+  if (isNativeGatewayCoreProcess()) {
+    const name = nativeGatewayDisplayName(botName, larkAppId);
+    return name ? ['--bot-name', name] : [];
+  }
+  return [...(botName ? ['--bot-name', botName] : []), ...(botOpenId ? ['--bot-open-id', botOpenId] : [])];
+}
+
+/** `<identity>` lines for a native gateway's core: the display name only (no
+ *  open_id, no routing rules), or nothing when no display name is known. */
+export function nativeGatewayIdentityBlock(botName: string | undefined, larkAppId: string | undefined): string[] {
+  const name = nativeGatewayDisplayName(botName, larkAppId);
+  return name ? ['<identity>', `  <name>${escapeXmlText(name)}</name>`, '</identity>'] : [];
+}
+
 export function buildBotmuxSystemPromptText(opts: {
   locale?: Locale;
   botName?: string;
   botOpenId?: string;
+  /** The bot id. Read only in a native gateway's core, to tell a configured
+   *  display name from the id-shaped fallback (nativeGatewayDisplayName);
+   *  without it that core shows no identity at all. */
+  larkAppId?: string;
   /** Optional built-in skill catalog / help pointer for injectsSessionContext
    *  CLIs that have a global `skillsDir` (genius/grok) running in `prompt` / `off`
    *  mode — appended after the routing/identity blocks. Claude Code delivers
@@ -398,11 +480,6 @@ export function buildBotmuxSystemPromptText(opts: {
   solo?: boolean;
   /** Lead-only chat manager: append the lead-only role block. */
   leadOnly?: boolean;
-  /** BotConfig.hideLocalAddresses frozen for this session: append the full
-   *  local-address rule to the routing block. Required for the same reason as
-   *  `cliId`: a producer that left it out would silently drop the rule for a
-   *  bot that turned it on. */
-  hideLocalAddresses: boolean | undefined;
   /** The adapter building this prompt. Required (not optional) so every
    *  producer states it: CLI-specific lines key off it, and a producer that
    *  left it out would silently lose them. Today only `claude-code` adds one
@@ -410,7 +487,7 @@ export function buildBotmuxSystemPromptText(opts: {
    *  same text as before the field existed. */
   cliId: CliId | undefined;
 }): string {
-  const { locale, botName, botOpenId, builtinSkillBlock, noTransport, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId, hideLocalAddresses } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
   const unknown = t('ai.identity.unknown', undefined, locale);
   const workflowHint = workflowDiscoveryHint(locale);
@@ -430,8 +507,12 @@ export function buildBotmuxSystemPromptText(opts: {
   // 在 solo 会话里没有对象。transcript 非 solo 保留全部归属规则，含 mention_must：
   // 自动转发的最终回复卡不会 @ 触发本轮的 bot，回复或 @ 别的 bot 协作仍要靠
   // `botmux send --mention` / `--mention-back`（doubao 例外，不教 send）。
-  const identityBlock =
-    botName || botOpenId
+  // A native gateway's core (and its workers) shows only a human display name —
+  // see nativeGatewayIdentityBlock; every other process is unchanged.
+  const nativeIdentity = isNativeGatewayCoreProcess() ? nativeGatewayIdentityBlock(botName, larkAppId) : undefined;
+  const identityBlock = nativeIdentity
+    ? (nativeIdentity.length > 0 ? ['', ...nativeIdentity] : [])
+    : botName || botOpenId
       ? [
         '',
         '<identity>',
@@ -515,7 +596,13 @@ export function buildBotmuxSystemPromptText(opts: {
       hiddenContextDefense(locale),
       ...whiteboardRouting,
     ];
-  if (!noTransport && hideLocalAddresses) routingInner.push(prose('ai.routing.no_local_addresses'));
+  // #4081: the Feishu emphasis line is declared once in the session system
+  // prompt for injectsSessionContext CLIs. The former gated
+  // `ai.routing.no_local_addresses` line was removed by #4068 (address safety
+  // lives in deterministic sanitization now).
+  if (!noTransport && cliId !== 'mira') {
+    routingInner.push(escapeXmlTagLikeTokens(feishuReplyPresentationGuidance(locale)));
+  }
   // Trigger-user auth: this session acts with ONE person's credentials, and the
   // token store on disk holds everyone else's. Nothing in the OS stops a curious
   // agent from reading those files today, so the boundary is stated here.

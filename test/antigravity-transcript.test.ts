@@ -7,6 +7,7 @@ import {
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   drainAntigravityTranscript,
+  hasAntigravityPendingTasks,
   antigravityTranscriptPath,
   findCompletedAntigravityTurnIdsPaired,
   hasAntigravityTranscriptPendingTasks,
@@ -202,6 +203,24 @@ describe('drainAntigravityTranscript', () => {
     // Turn 2's final is provisional again — held, not emitted.
     expect(r.events).toHaveLength(0);
     expect(r.state.provisionalFinal?.text).toBe('答案二');
+  });
+
+  it('quiet confirmation cannot flush a newer candidate written during the viewport probe', () => {
+    writeFileSync(path, line(userRecord('跑构建')) + line(plannerStep({ content: '第一段', step: 1 })));
+    const first = drainAntigravityTranscript(path, 0);
+    const candidate = first.state.provisionalFinal!;
+    const expectedTrailingFinal = { uuid: candidate.uuid, offset: first.newOffset };
+    appendFileSync(path, line(plannerStep({ content: '第二段', step: 2 })));
+    const changed = drainAntigravityTranscript(path, first.newOffset, first.state, {
+      flushTrailingFinal: true, expectedTrailingFinal,
+    });
+    expect(changed.events).toEqual([]);
+    expect(changed.state.provisionalFinal?.text).toBe('第二段');
+    const next = drainAntigravityTranscript(path, changed.newOffset, changed.state, {
+      flushTrailingFinal: true,
+      expectedTrailingFinal: { uuid: changed.state.provisionalFinal!.uuid, offset: changed.newOffset },
+    });
+    expect(next.events).toMatchObject([{ kind: 'assistant_final', text: '第二段' }]);
   });
 
   it('cancels a held candidate when the planner wakes and runs more tools (background-task shape)', () => {
@@ -907,6 +926,356 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 
+  it('does not mistake a sibling tool_call DONE in a parallel PLANNER_RESPONSE batch for the running task result', () => {
+    const taskId = `${convId}/task-105`;
+    const batchRecords = [
+      line(userRecord('部署环境并顺便检查 MR')),
+      line(plannerStep({
+        step: 103,
+        toolCalls: [
+          { name: 'update_steps', args: {} },
+          { name: 'run_command', args: { CommandLine: 'tools/check-ppe-status' } },
+          { name: 'run_command', args: { CommandLine: 'bytedcli codebase mr pipeline list' } },
+        ],
+      })),
+      line({ step_index: 104, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'OK' }),
+      line(taskRunning(105, taskId, 'tools/check-ppe-status')),
+      line({ step_index: 106, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'error: unknown option' }),
+      line(plannerStep({ step: 109, toolCalls: [{ name: 'read_file', args: { path: 'README.md' } }] })),
+      line(plannerStep({ step: 110, content: '仍在等待部署完成。' })),
+    ];
+    writeFileSync(path, batchRecords.join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.pendingTaskIds).toEqual([taskId]);
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+
+    // Same batch when the launching PLANNER_RESPONSE lands physically after its GENERIC records.
+    const outOfOrder = [
+      batchRecords[0],
+      batchRecords[3],
+      batchRecords[4],
+      batchRecords[1],
+      batchRecords[2],
+      batchRecords[5],
+      batchRecords[6],
+    ];
+    writeFileSync(path, outOfOrder.join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drainedOop = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drainedOop.state.pendingTaskIds).toEqual([taskId]);
+
+    appendFileSync(path, line(taskDoneMsg(111, taskId)) + line(plannerStep({ step: 112, content: '部署完成。' })));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const settled = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(settled.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+      .toEqual(['部署完成。']);
+  });
+
+  it('keeps the launching tool batch across an unrelated completion so a late sibling RUNNING still rejects its adjacent DONE', () => {
+    const taskX = `${convId}/task-batch-x`;
+    const taskY = `${convId}/task-batch-y`;
+    const taskZ = `${convId}/task-earlier-z`;
+    // Physical write order is out of step order: an unrelated task-Z completion
+    // and task-Y's RUNNING land between task-X's RUNNING and the batch's last
+    // sibling DONE slot.
+    writeFileSync(path, [
+      line(userRecord('并行批处理中夹杂旧任务完成通知')),
+      line(plannerStep({
+        step: 81,
+        toolCalls: [
+          { name: 'update_steps', args: {} },
+          { name: 'run_command', args: { CommandLine: 'cmd-x' } },
+          { name: 'run_command', args: { CommandLine: 'cmd-y' } },
+        ],
+      })),
+      line(taskRunning(82, taskX, 'cmd-x')),
+      line(taskDoneMsg(85, taskZ)),
+      line(taskRunning(83, taskY, 'cmd-y')),
+      line({ step_index: 84, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'sibling result' }),
+      line(plannerStep({ step: 86, content: '仍在等待两个后台任务。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.pendingTaskIds).toEqual([taskX, taskY]);
+    // The step-84 DONE is task-Y's sibling slot, never its command result.
+    expect(drained.state.pendingTaskResultIds ?? []).toEqual([]);
+    expect(drained.state.hasPendingTaskResult).toBeFalsy();
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+
+    // Both real completions still settle the wait normally.
+    appendFileSync(path, [
+      line(taskDoneMsg(87, taskX)),
+      line(taskDoneMsg(88, taskY)),
+      line(plannerStep({ step: 89, content: '两个后台任务均已完成。' })),
+    ].join(''));
+    const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(finalDrain.events.map(event => event.text)).toEqual(['两个后台任务均已完成。']);
+  });
+
+  describe('parallel batch provenance across physical write reordering', () => {
+    const taskA = `${convId}/task-journal-a`;
+    const taskB = `${convId}/task-journal-b`;
+    const taskX = `${convId}/task-journal-x`;
+    const taskY = `${convId}/task-journal-y`;
+    const taskZ = `${convId}/task-journal-z`;
+    const done = (step: number) => ({
+      step_index: step, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'sibling tool result',
+    });
+    const tools = (step: number, names: string[]) => plannerStep({
+      step,
+      toolCalls: names.map(name => ({ name, args: name === 'run_command' ? { CommandLine: `cmd-${step}` } : {} })),
+    });
+    const waiting = (step: number) => plannerStep({ step, content: '后台任务仍在运行，不能释放。' });
+    const scenarios = [
+      {
+        name: 'foreground recovery precedes the late launching planner',
+        pendingId: taskA,
+        records: [
+          taskRunning(11, taskA), done(12), tools(20, ['read_file']),
+          tools(10, ['run_command', 'run_command']), waiting(21),
+        ],
+      },
+      {
+        name: 'two RUNNING tasks precede their shared launching planner',
+        pendingId: taskX,
+        records: [
+          taskRunning(82, taskX), done(83), taskRunning(84, taskY), done(85),
+          tools(81, ['update_steps', 'run_command', 'run_command', 'update_steps']),
+          taskDoneMsg(86, taskY), tools(90, ['read_file']), waiting(91),
+        ],
+      },
+      {
+        name: 'two recovered tasks precede their shared launching planner',
+        pendingId: taskA,
+        records: [
+          taskRunning(11, taskA), done(12), taskRunning(13, taskB), done(14),
+          tools(20, ['read_file']), tools(10, ['update_steps', 'run_command', 'run_command', 'update_steps']),
+          taskDoneMsg(21, taskB), waiting(22),
+        ],
+      },
+      {
+        name: 'the observed task completes before a delayed sibling RUNNING',
+        pendingId: taskB,
+        records: [
+          tools(10, ['run_command', 'run_command', 'read_file']), taskRunning(11, taskA),
+          taskDoneMsg(14, taskA), taskRunning(12, taskB), done(13),
+          tools(30, ['read_file']), waiting(31),
+        ],
+      },
+      {
+        name: 'a newer poll batch precedes a delayed RUNNING from the older batch',
+        pendingId: taskB,
+        records: [
+          tools(10, ['run_command', 'run_command', 'read_file']), taskRunning(11, taskA),
+          tools(20, ['manage_task']), taskRunning(12, taskB), done(13),
+          tools(30, ['read_file']), taskDoneMsg(31, taskA), waiting(32),
+        ],
+      },
+      {
+        name: 'a late all-task-poll launching planner reconciles its tentative DONE',
+        pendingId: taskA,
+        records: [
+          taskRunning(11, taskA), done(12), tools(10, ['manage_task', 'schedule']),
+          tools(20, ['read_file']), waiting(21),
+        ],
+      },
+      {
+        name: 'a tracked sibling completion preserves the surviving task provenance',
+        pendingId: taskA,
+        records: [
+          taskRunning(1, taskZ), taskRunning(11, taskA), done(12), taskDoneMsg(13, taskZ),
+          tools(10, ['run_command', 'run_command']), waiting(20),
+        ],
+      },
+      {
+        name: 'late cleanup cannot reuse another task result through the legacy scalar flag',
+        pendingId: taskA,
+        settledIds: [taskZ, taskA],
+        records: [
+          taskRunning(1, taskZ), done(2), taskRunning(11, taskA), done(12),
+          tools(10, ['run_command', 'run_command']), tools(20, ['read_file']), waiting(21),
+        ],
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      it.each([{ adoptMode: false }, { adoptMode: true }])(`${scenario.name}; adopt=$adoptMode`, ({ adoptMode }) => {
+        const records = [userRecord('并行后台任务乱序归属'), ...scenario.records];
+        writeFileSync(path, records.map(line).join(''));
+        const oneShot = drainAntigravityTranscript(path, 0, {}, { adoptMode, flushTrailingFinal: true });
+        expect(oneShot.state.pendingTaskIds).toEqual([scenario.pendingId]);
+        expect(oneShot.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+        expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+
+        // The journal is plain serializable state: uneven record boundaries and
+        // a JSON round trip after every drain must not change the final verdict.
+        writeFileSync(path, '');
+        let offset = 0;
+        let state: AntigravityTranscriptState = {};
+        let events: typeof oneShot.events = [];
+        for (const record of records) {
+          appendFileSync(path, line(record));
+          const drained = drainAntigravityTranscript(path, offset, state, { adoptMode });
+          offset = drained.newOffset;
+          state = JSON.parse(JSON.stringify(drained.state));
+          events.push(...drained.events);
+        }
+        const flushed = drainAntigravityTranscript(path, offset, state, { adoptMode, flushTrailingFinal: true });
+        offset = flushed.newOffset;
+        state = flushed.state;
+        events.push(...flushed.events);
+        expect(state.pendingTaskIds).toEqual([scenario.pendingId]);
+        expect(events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+        expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+
+        // Fail-closed reconciliation must not strand the real completion path.
+        const settlementIds = 'settledIds' in scenario ? scenario.settledIds : [scenario.pendingId];
+        appendFileSync(path, settlementIds.map((id, index) => line(taskDoneMsg(199 + index, id))).join('')
+          + line(plannerStep({ step: 201, content: '真实完成通知到达。' })));
+        const settled = drainAntigravityTranscript(path, offset, state, { adoptMode, flushTrailingFinal: true });
+        expect(settled.state.pendingTaskIds ?? []).toEqual([]);
+        expect(settled.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+          .toEqual(['真实完成通知到达。']);
+        expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+      });
+    }
+
+    it.each([
+      { name: 'completion notification', terminal: taskDoneMsg(15, taskA) },
+      {
+        name: 'explicit kill',
+        terminal: plannerStep({
+          step: 15,
+          toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: taskA } }],
+        }),
+      },
+    ])('an authoritative $name after heuristic recovery prevents a late planner from reviving the task', ({ terminal }) => {
+      writeFileSync(path, [
+        userRecord('恢复后真实终止'),
+        taskRunning(11, taskA), done(12), tools(20, ['read_file']), terminal,
+        tools(10, ['run_command', 'run_command']), plannerStep({ step: 21, content: '任务已终止，可以释放。' }),
+      ].map(line).join(''));
+      const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(drained.state.pendingTaskIds ?? []).toEqual([]);
+      expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+        .toEqual(['任务已终止，可以释放。']);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    });
+
+    it.each([
+      { name: 'completion with daemon hints present', withDaemonHints: true, terminal: taskDoneMsg(15, taskA) },
+      {
+        name: 'kill while an anonymous wait is active',
+        withDaemonHints: false,
+        terminal: plannerStep({
+          step: 15,
+          toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: taskA } }],
+        }),
+      },
+    ])('exact recovered-task $name bypasses anonymous-only completion safeguards', ({ withDaemonHints, terminal }) => {
+      writeFileSync(path, [
+        userRecord('匿名等待期间终止已恢复任务'),
+        taskRunning(11, taskA), done(12), tools(20, ['read_file']),
+        {
+          step_index: 30, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+          content: 'Tool is running as a background task\nTask Description: anonymous-command\n',
+        },
+        ...(withDaemonHints ? [plannerStep({
+          step: 50,
+          toolCalls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: '巡检' } }],
+        })] : []),
+        terminal,
+        tools(10, ['manage_task', 'schedule']), waiting(51),
+      ].map(line).join(''));
+      const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(drained.state.pendingTaskIds ?? []).toEqual([]);
+      expect(drained.state.hasPendingAnonymousTask).toBe(true);
+      expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    });
+
+    it.each([
+      { adoptMode: false, withLatePlanner: false },
+      { adoptMode: false, withLatePlanner: true },
+      { adoptMode: true, withLatePlanner: false },
+      { adoptMode: true, withLatePlanner: true },
+    ])('quiet flush holds unresolved foreground recovery; adopt=$adoptMode latePlanner=$withLatePlanner', ({ adoptMode, withLatePlanner }) => {
+      const records = [
+        userRecord('quiet flush 与晚 planner 交错'),
+        taskRunning(11, taskA), done(12), tools(20, ['read_file']), waiting(21),
+      ];
+      writeFileSync(path, '');
+      let offset = 0;
+      let state: AntigravityTranscriptState = {};
+      const events: ReturnType<typeof drainAntigravityTranscript>['events'] = [];
+      for (const record of records) {
+        appendFileSync(path, line(record));
+        const drained = drainAntigravityTranscript(path, offset, state, { adoptMode });
+        offset = drained.newOffset;
+        state = JSON.parse(JSON.stringify(drained.state));
+        events.push(...drained.events);
+      }
+      const held = drainAntigravityTranscript(path, offset, state, { adoptMode, flushTrailingFinal: true });
+      offset = held.newOffset;
+      state = held.state;
+      events.push(...held.events);
+      expect(events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+      expect(hasAntigravityPendingTasks(state)).toBe(true);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+
+      if (withLatePlanner) {
+        appendFileSync(path, line(tools(10, ['run_command', 'run_command'])));
+        const reconciled = drainAntigravityTranscript(path, offset, state, { adoptMode });
+        offset = reconciled.newOffset;
+        state = reconciled.state;
+        events.push(...reconciled.events);
+        expect(state.pendingTaskIds).toEqual([taskA]);
+        expect(events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+      }
+
+      appendFileSync(path, line(taskDoneMsg(22, taskA))
+        + line(plannerStep({ step: 23, content: '终止证据到达，允许释放。' })));
+      const settled = drainAntigravityTranscript(path, offset, state, { adoptMode, flushTrailingFinal: true });
+      expect(settled.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+        .toEqual(['终止证据到达，允许释放。']);
+      expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    });
+
+    it.each([
+      { names: ['run_command'], shouldRelease: true },
+      { names: ['run_command', 'run_command'], shouldRelease: false },
+    ])('DONE before RUNNING keeps legacy recovery only outside a sibling batch: $names', ({ names, shouldRelease }) => {
+      writeFileSync(path, [
+        userRecord('DONE 先于 RUNNING 落盘'),
+        tools(10, names), done(12), taskRunning(11, taskA),
+        tools(20, ['invoke_subagent']), plannerStep({ step: 21, content: '按已有完成证据结算。' }),
+      ].map(line).join(''));
+      const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(drained.state.pendingTaskIds ?? []).toEqual(shouldRelease ? [] : [taskA]);
+      expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+        .toEqual(shouldRelease ? ['按已有完成证据结算。'] : []);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(!shouldRelease);
+    });
+
+    it('keeps adjacent DONE recovery for a single-call launching batch', () => {
+      writeFileSync(path, [
+        userRecord('单工具后台任务无完成回调'),
+        tools(10, ['run_command']), taskRunning(11, taskA), done(12),
+        tools(20, ['invoke_subagent']), plannerStep({ step: 21, content: '已按相邻结果恢复。' }),
+      ].map(line).join(''));
+      const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(drained.state.pendingTaskIds ?? []).toEqual([]);
+      expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+        .toEqual(['已按相邻结果恢复。']);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    });
+  });
+
   it.each([
     { name: 'different descriptions', ordinaryCommand: 'npm test', daemonCommand: 'pnpm dev' },
     { name: 'identical descriptions', ordinaryCommand: 'npm test', daemonCommand: 'npm test' },
@@ -1487,6 +1856,135 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
       line(plannerStep({ step: 3, content: '等待后台任务。' })),
     ].join(''));
     expect(hasAntigravityTranscriptPendingTasks(fullPath)).toBe(true);
+  });
+
+  it('ignores historical background-task launch lines quoted inside GENERIC DONE foreground output', () => {
+    const ghostId = `${convId}/task-673`;
+    const realId = `${convId}/task-1070`;
+    writeFileSync(path, [
+      line(userRecord('好')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'run_command', args: { CommandLine: 'python3 -c inspect_log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: [
+          'Created At: 2026-11-30T17:41:43+08:00',
+          'Completed At: 2026-11-30T17:41:48+08:00',
+          'Command output:',
+          `Tool is running as a background task with task id: ${ghostId}`,
+        ].join('\n'),
+      }),
+      line(plannerStep({ step: 3, toolCalls: [{ name: 'run_command', args: { CommandLine: 'node verify.mjs' } }] })),
+      line(taskRunning(4, realId, 'node verify.mjs')),
+      line(taskDoneMsg(5, realId)),
+      line(plannerStep({ step: 6, content: '回归验证全部通过。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBeUndefined();
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['回归验证全部通过。']);
+  });
+
+  it('never latches hasPendingTask for GENERIC DONE or ERROR records even when content starts with a launch header', () => {
+    writeFileSync(path, [
+      line(userRecord('检查文件内容与错误输出')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'read_file', args: { Path: '/tmp/sample.log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${convId}/task-done-head\n`,
+      }),
+      line(plannerStep({ step: 3, toolCalls: [{ name: 'run_command', args: { CommandLine: 'grep fail out.log' } }] })),
+      line({
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        content: `Created At: 2026-11-30T17:42:00+08:00\nTool is running as a background task with task id: ${convId}/task-err-head\n`,
+      }),
+      line(plannerStep({ step: 5, content: '已完成排查。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBeUndefined();
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['已完成排查。']);
+  });
+
+  it('keeps an anonymous GENERIC RUNNING record anonymous even when Task Description mentions a task id', () => {
+    writeFileSync(path, [
+      line(userRecord('运行带 task id 文本的命令')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'run_command', args: { CommandLine: 'grep "task id: bogus/task-1" out.log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Created At: 2026-11-30T17:43:00+08:00\nTool is running as a background task\nTask Description: grep "task id: bogus/task-1" out.log\n',
+      }),
+      line(plannerStep({ step: 3, content: '命令执行中。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('requires header-line anchoring for legacy status-less GENERIC background-task records', () => {
+    writeFileSync(path, [
+      line(userRecord('旧格式仅匹配头部行')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Command output:\nTool is running as a background task with task id: legacy/task-quoted\n',
+      }),
+      line(plannerStep({ step: 2, content: '正文中引用不算后台任务。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+
+    writeFileSync(path, [
+      line(userRecord('旧格式同行前缀引用')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Command output: Tool is running as a background task with task id: legacy/task-same-line\n',
+      }),
+      line(plannerStep({ step: 2, content: '同一行前缀引用也不算后台任务。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const sameLineDrained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(sameLineDrained.state.hasPendingTask).toBeUndefined();
+    expect(sameLineDrained.state.pendingTaskIds).toBeUndefined();
+    expect(sameLineDrained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+      .toEqual(['同一行前缀引用也不算后台任务。']);
+
+    writeFileSync(path, [
+      line(userRecord('旧格式头部发起')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Created At: 2026-09-29T03:00:10-07:00\nTool is running as a background task with task id: legacy/task-real\n',
+      }),
+      line(plannerStep({ step: 2, content: '旧格式真实后台任务等待中。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBe(true);
+    expect(drained.state.pendingTaskIds).toEqual(['legacy/task-real']);
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 });
 

@@ -34,16 +34,6 @@ const {
 
 const HISTORY_PATH = join(home, '.gemini', 'antigravity-cli', 'history.jsonl');
 
-/** Mirror of antigravity.ts's private `historyMarker` (kept in sync with
- *  the copy in antigravity-history.test.ts). */
-function jsonEncodedPrefix(content: string): string {
-  return JSON.stringify(content.slice(0, 40))
-    .slice(1, -1)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
-}
-
 /** agy is Go and writes history.jsonl with encoding/json's default
  *  SetEscapeHTML(true), so `<` / `>` / `&` land as `<` / `>` /
  *  `&` on disk. The adapter's marker matches that encoding, so the
@@ -254,7 +244,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       expect(fake.texts).toEqual([]);
       expect(fake.specialKeys).toEqual([]);
       appendHistory(content);
-      expect(result?.recheck?.()).toBe(true);
+      expect(result?.recheck?.()).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
     });
   }
 
@@ -264,7 +254,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
     let calls = 0;
     const fake = makePty();
     fake.pty.submitBracketedPaste = () => { calls++; void delay(800).then(() => appendHistory(content)); return false; };
-    expect(await adapterForVersion('1.5.4').writeInput(fake.pty, content)).toBeUndefined();
+    expect(await adapterForVersion('1.5.4').writeInput(fake.pty, content)).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
     expect(calls).toBe(1);
     expect(fake.specialKeys).toEqual([]);
   });
@@ -280,6 +270,51 @@ describe('antigravity writeInput — single-Enter submit', () => {
     const blocked = await selected.writeInput(fake.pty, 'payload\x1b[201~\r/clear');
     expect(blocked?.submitted).toBe(false);
     expect(writes).toHaveLength(1);
+  });
+
+  it('does not falsely confirm when a sibling session appends a prompt sharing the same 40-char reminder prefix', async () => {
+    resetHistory();
+    const sharedPrefix = '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n';
+    const promptA = `${sharedPrefix}<message_location message_id="om_A" placement="chat" />\n\n<user_message>\nA\n</user_message>`;
+    const promptB = `${sharedPrefix}<message_location message_id="om_B" placement="chat" />\n\n<user_message>\nB\n</user_message>`;
+    const selected = adapterForVersion('1.5.4');
+    // 1.5.4 submits through one bracketed-paste `pty.write(frame + '\r')` (not
+    // sendSpecialKeys('Enter')), so the sibling's history line must be appended
+    // from the write edge — wiring onEnter alone never fires on this path and
+    // would leave the delta empty, making the assertion vacuous. Session A's own
+    // Enter is dropped: only sibling B's line (same leading boilerplate,
+    // different full content) lands in the shared history.jsonl delta.
+    const fake = makePty();
+    fake.pty.write = (data: string) => {
+      expect(data).toContain('\x1b[200~');
+      appendHistory(promptB);
+      return true;
+    };
+    const res = await selected.writeInput(fake.pty, promptA);
+    expect(res?.submitted).toBe(false);
+    // Positive control for the full-content guard: B's prefix-sharing line must
+    // not satisfy the recheck, while A's own exact line landing later does.
+    expect(res?.recheck?.()).toBe(false);
+    appendHistory(promptA);
+    expect(res?.recheck?.()).toBeTruthy();
+  });
+
+  it('matches Go-escaped U+2028/U+2029 beyond the legacy 40-character prefix window', async () => {
+    resetHistory();
+    const prefix = 'x'.repeat(60);
+    const content = `${prefix}before middle after`;
+    // Explicit bytes produced by Go encoding/json, not the JS encoder above:
+    // Go escapes these two codepoints even though JSON.stringify leaves them
+    // literal. Keeping them after 60 ASCII chars proves the old 40-char prefix
+    // matched while a full-content needle without these escapes does not.
+    const goDisplay = `"${prefix}before\\u2028middle\\u2029after"`;
+    const fake = makePty();
+    fake.pty.write = () => {
+      appendFileSync(HISTORY_PATH, `{"display":${goDisplay},"timestamp":1,"workspace":"/x"}\n`);
+      return true;
+    };
+    const result = await adapterForVersion('1.5.4').writeInput(fake.pty, content);
+    expect(result?.submitted ?? true).toBe(true);
   });
 
   it('keeps version selection local to each launch and resets it on unknown launches', async () => {
@@ -390,7 +425,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       resetHistory();
       const convId = 'aaaaaaaa-0000-4000-8000-000000000001';
       const { selected, fake } = freshLaunch('agy-grace-fresh-finished', convId);
-      expect(await selected.writeInput(fake.pty, 'quick question')).toEqual({ submitted: true, cliSessionId: convId });
+      expect(await selected.writeInput(fake.pty, 'quick question')).toEqual({ submitted: true, cliSessionId: convId, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
 
       // Before agy creates the transcript, the grace still holds the turn busy.
       expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleScreen })).toBe(true);
@@ -410,7 +445,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       writeFileSync(nativeLogOf('agy-grace-new'), `Streaming conversation ${oldId}\nStreaming conversation ${newId}\n`);
       const fake = makePty();
       fake.pty.submitBracketedPaste = text => { appendHistory(text); return true; };
-      expect(await selected.writeInput(fake.pty, 'first turn after new')).toEqual({ submitted: true, cliSessionId: newId });
+      expect(await selected.writeInput(fake.pty, 'first turn after new')).toEqual({ submitted: true, cliSessionId: newId, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       writeFileSync(transcriptOf(newId), finishedTurn);
       expect(selected.isSessionBusy!({ cliSessionId: newId, getCurrentScreen: () => idleScreen })).toBe(false);
     });
@@ -535,7 +570,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       };
 
       const result = await selected.writeInput(fake.pty, '继续？');
-      expect(result).toBeUndefined();
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       expect(events).toEqual(['key:Escape', 'paste:继续？']);
     });
 
@@ -561,7 +596,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       };
 
       const result = await selected.writeInput(fake.pty, '继续');
-      expect(result).toBeUndefined();
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       expect(events).toEqual(['paste:继续']);
     });
 
@@ -613,7 +648,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       };
 
       const result = await selected.writeInput(fake.pty, 'please keep working');
-      expect(result).toBeUndefined();
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       expect(events).toEqual(['paste:please keep working']);
     });
 
@@ -639,7 +674,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
       };
 
       const result = await selected.writeInput(fake.pty, '继续？');
-      expect(result).toBeUndefined();
+      expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       expect(events).toEqual(['key:Escape', 'paste:继续？']);
     });
   });
