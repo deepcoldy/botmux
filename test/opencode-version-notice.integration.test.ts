@@ -39,7 +39,7 @@ async function withOpenCodeWorker(
     send: (message: DaemonToWorker) => void;
     wait: (probe: () => boolean, description: string, timeoutMs?: number) => Promise<void>;
   }) => Promise<void>,
-  options: { sessionContract?: boolean } = {},
+  options: { sessionContract?: boolean; initDispatchAttempt?: number } = {},
 ): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'botmux-opencode-notice-'));
   const data = join(root, 'data');
@@ -162,6 +162,7 @@ setInterval(() => {}, 1000);
       type: 'init', sessionId: 'opencode-notice', chatId: 'oc_test', rootMessageId: 'om_root',
       larkAppId: 'app_test', larkAppSecret: 'test', workingDir: root, backendType: 'pty',
       cliId: 'opencode', cliVersion, cliPathOverride: cli, turnId: initialTurnId,
+      ...(options.initDispatchAttempt !== undefined ? { dispatchAttempt: options.initDispatchAttempt } : {}),
       ...(contract ? {
         prompt: 'opening task', restartAttemptId: contract.restartAttemptId,
         sessionContract: contract.bootstrap,
@@ -200,6 +201,10 @@ it('delivers one old-version notice across a visible in-worker restart', async (
     expect(h.delivered[0]!.message).toMatch(/终端|terminal/i);
     expect(h.delivered[0]!.message).toContain('1.17.11');
     expect(h.delivered[0]!.message).toContain('1.17.12');
+    // The real worker forwards the init dispatch attempt on the structured report
+    // so the daemon can classify attempt-scoped suppressed replay/meeting turns.
+    const launchReport = h.messages.find(msg => msg.type === 'user_notify' && msg.cliLaunchNotice);
+    expect(launchReport?.dispatchAttempt).toBe(7);
 
     h.send({ type: 'restart', reason: 'operator', attemptId: 'restart-visible' });
     await h.wait(() => h.launches().length >= 2 && restartSettled(h.messages, 'restart-visible'),
@@ -207,7 +212,7 @@ it('delivers one old-version notice across a visible in-worker restart', async (
     expect(h.launches()).toHaveLength(2);
     expect(h.launches()[1]).not.toContain('--auto');
     expect(h.delivered).toHaveLength(1);
-  });
+  }, { initDispatchAttempt: 7 });
 }, TEST_TIMEOUT_MS);
 
 it('uses --auto without a launch notice on a supported version', async () => {

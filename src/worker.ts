@@ -5639,6 +5639,10 @@ function postCliLaunchNotice(notice: CliLaunchNotice | undefined, reattaching = 
     }),
     ...(daemonSettled ? {
       cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli' as const, flag: notice.flag, version: notice.version },
+      // The daemon's attempt-scoped suppression (suppressedFinalOutputTurns /
+      // meeting-driven replay) classifies on turnId + dispatchAttempt; without
+      // the attempt a suppressed replay launch could be delivered as visible.
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
     } : {}),
     turnId: currentBotmuxTurnId,
   });

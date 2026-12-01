@@ -8540,6 +8540,37 @@ describe('OpenCode launch notice visible delivery', () => {
       msg.type === 'cli_launch_notice_ack' && msg.key === key)).toHaveLength(2));
     expect(sessionReply).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps an attempt-scoped suppressed replay report pending until a visible receipt', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    // The replay turn has no silent-scheduled id; it is suppressed only through
+    // the attempt watermark (ordinaryManagedSuppression: attempt <= armedThrough).
+    ds.suppressedFinalOutputTurns = new Map([['om_replay', 1]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const key = 'opencode-auto-1.17.11';
+    const replayNotice = {
+      type: 'user_notify',
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_replay', dispatchAttempt: 1,
+    };
+
+    worker.emit('message', replayNotice);
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(key)).toBe(true));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // A later ordinary visible input flushes the pending notice once, attributed
+    // to the visible turn; the replay attempt watermark does not gate it.
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0]?.[1]).toBe(replayNotice.message);
+    expect(sessionReply.mock.calls[0]?.[4]).toBe('om_visible');
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key }));
+  });
 });
 
 describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', () => {
