@@ -5068,7 +5068,11 @@ export async function resumeSession(
   // Flip connected dashboards back to active for every recovery path (close
   // card, /resume, /adopt <id>, HTTP, durable control). `null`, not undefined,
   // so the SSE patch actually clears closedAt. Idempotent with callers that
-  // also publish.
+  // also publish. The startup restore-failure marker is boot-local diagnostic
+  // state: a successful resume means the row is live again, so clear the
+  // server Set and explicitly null the client field (shallow patch merge would
+  // otherwise retain restoreFailed:true and show the failure on the active row).
+  setDashboardRestoreFailure(sessionId, false);
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
@@ -5076,6 +5080,7 @@ export async function resumeSession(
       patch: {
         status: 'active',
         closedAt: null,
+        restoreFailed: null,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },

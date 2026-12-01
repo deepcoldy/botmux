@@ -11,6 +11,7 @@ import {
   RECENT_TURN_WINDOW_MS,
   currentLastTurn,
   deriveSessionTaskStatus,
+  deriveDisplayTaskStatus,
   normalizeLastTurn,
   taskStatusChangedAt,
   type SessionTaskFacts,
@@ -74,11 +75,12 @@ export function kanbanColumnForTaskStatus(status: SessionTaskStatus): SessionKan
 }
 
 /** 会话归属哪一列：已关闭一律「已完成」；停起未开始的在「待办池」；仍有效的手动
- *  放置以手动为准；其余按会话任务状态归列。 */
+ *  放置以手动为准；其余按会话任务状态归列。启动恢复失败的非关闭行按 needs_you
+ *  归入「需要你」列（deriveDisplayTaskStatus），与卡片 need 色状态行一致。 */
 export function deriveKanbanColumn(s: KanbanRowLike): SessionKanbanColumn {
   if (s.status === 'closed') return 'done';
   if (s.queued) return 'backlog';
-  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveSessionTaskStatus(s));
+  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveDisplayTaskStatus(s));
 }
 
 /** 排队输入、后台工作和未结事项不因 CLI 休眠而消失。 */

@@ -607,6 +607,7 @@ function KanbanCardBase(props: {
       className={className}
       data-id={row.sessionId}
       data-signal={signalKind}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
       tabIndex={0}
       role="button"
       aria-label={String(title)}

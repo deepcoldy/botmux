@@ -3,6 +3,7 @@ import { normalizeExecutionActivity } from '../../core/execution-activity.js';
 // 会话任务状态的展示文案：看板卡片、表格状态、状态筛选共用。推导本身在 core/session-task-status。
 import {
   deriveSessionTaskStatus,
+  deriveDisplayTaskStatus,
   type SessionTaskKind,
   type SessionTaskStatus,
 } from '../../core/session-task-status.js';
@@ -19,6 +20,12 @@ export function taskTone(status: SessionTaskStatus): TaskTone {
     case 'closed': return 'closed';
     default: return 'idle';
   }
+}
+
+/** 表格状态徽标的 tone：启动恢复失败的非关闭行用 need 色，与失败文案、看板列和筛选语义一致。 */
+export function sessionTaskTone(row: Record<string, any>): TaskTone {
+  if (row?.restoreFailed === true && row.status !== 'closed') return 'need';
+  return taskTone(deriveSessionTaskStatus(row));
 }
 
 /** 「12 分钟」「3 小时」这样的时长；不到一分钟返回空串。 */
@@ -128,5 +135,6 @@ export function statusFilterLabel(value: string): string {
 
 export function matchesStatusFilter(row: Record<string, any>, value: string): boolean {
   if (value === 'dormant') return row.status === 'dormant';
-  return deriveSessionTaskStatus(row).kind === (LEGACY_STATUS_FILTERS[value] ?? value);
+  // restoreFailed 行按 needs_you 语义参与筛选（见 deriveDisplayTaskStatus）。
+  return deriveDisplayTaskStatus(row).kind === (LEGACY_STATUS_FILTERS[value] ?? value);
 }

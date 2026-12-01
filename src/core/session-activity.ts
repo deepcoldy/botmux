@@ -91,6 +91,11 @@ export function publishClosedSessionPatch(
   closedAt?: number,
   extraPatch?: { tokenUsage: unknown },
 ): void {
+  // Closing is a lifecycle exit for the startup restore diagnostic too: drop the
+  // boot-local marker so a later close→resume cannot resurrect it. The patch
+  // also carries restoreFailed:null because browser stores shallow-merge
+  // session.update patches and would otherwise keep the stale true field.
+  setDashboardRestoreFailure(sessionId, false);
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
@@ -99,6 +104,7 @@ export function publishClosedSessionPatch(
         status: 'closed',
         waiting: null,
         closedAt: closedAt ?? Date.now(),
+        restoreFailed: null,
         ...extraPatch,
         previewUserText: null,
         previewBotText: null,

@@ -110,7 +110,9 @@ describe('sessions page full-height layout in Chromium', () => {
         const hit = button ? document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2) : null;
         const pageBox = root.getBoundingClientRect();
         return {
-          restoreFailedIds: [...stage.querySelectorAll('[data-id]')].filter(el => /本次启动未能恢复此会话|could not be restored on startup/.test(el.textContent ?? '')).map(el => el.getAttribute('data-id')),
+          restoreFailedIds: [...stage.querySelectorAll('[data-restore-failed="true"]')]
+            .map(el => el.closest('[data-id]')?.getAttribute('data-id'))
+            .filter((id): id is string => Boolean(id)),
           children: inFlow.map(el => {
             const box = el.getBoundingClientRect();
             return { name: el.id || el.className.split(' ')[0], top: box.top, bottom: box.bottom, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };

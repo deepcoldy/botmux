@@ -108,8 +108,7 @@ import {
   ui,
 } from './ui.js';
 import { isOffBoardKanbanRow, type SessionKanbanColumn } from './kanban-model.js';
-import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskStatusText, statusFilterLabel, taskTone } from './session-task-view.js';
+import { sessionTaskStatusText, statusFilterLabel, sessionTaskTone } from './session-task-view.js';
 import {
   SessionsKanbanView,
   type SessionsKanbanIcons,
@@ -195,9 +194,17 @@ function windowStorage(): Storage | undefined {
 }
 
 function StatusBadge(props: { row: any }): React.JSX.Element {
-  const waitingNow = useSessionWaitingNow(props.row.status !== 'closed' && props.row.waiting != null);
-  const tone = taskTone(deriveSessionTaskStatus(props.row));
-  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row, waitingNow)}</span>;
+  const { row } = props;
+  const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
+  const tone = sessionTaskTone(row);
+  return (
+    <span
+      className={`status status-task-${tone}`}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+    >
+      {sessionTaskStatusText(row, waitingNow)}
+    </span>
+  );
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人
