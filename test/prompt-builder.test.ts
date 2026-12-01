@@ -84,6 +84,13 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 const mockGetSession = vi.fn(() => undefined as any);
+const evaluateVcMeetingManagedSendMock = vi.fn(() => ({ ok: true as const, kind: 'ordinary' as const }));
+vi.mock('../src/services/vc-meeting-send-policy.js', () => ({
+  evaluateVcMeetingManagedSend: (...args: any[]) => evaluateVcMeetingManagedSendMock(...args),
+}));
+vi.mock('../src/services/vc-meeting-delivery-store.js', () => ({
+  findVcMeetingDeliveryByKey: vi.fn(() => undefined),
+}));
 vi.mock('../src/services/session-store.js', () => ({
   getSession: (...args: any[]) => mockGetSession(...args),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -246,6 +253,7 @@ describe('buildNewTopicPrompt', () => {
     const previousCoordinationMode = process.env.BOTMUX_COORDINATION_MODE;
     afterEach(() => {
       mockGetSession.mockReset();
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
       if (previousCoordinationMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
       else process.env.BOTMUX_COORDINATION_MODE = previousCoordinationMode;
     });
@@ -305,13 +313,35 @@ describe('buildNewTopicPrompt', () => {
       expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, locale));
     });
 
-    it('suppresses stale positive guidance on a live-stamped VC receiver follow-up', () => {
+    it('suppresses stale positive guidance on a live-stamped VC receiver follow-up only for a managed turn', () => {
       mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'listener_thread' } as any);
       const output = buildFollowUpContent('会议追问', SESSION_ID, {
         cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_vc_live',
       });
       expect(output).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
       expect(output).toContain('会议追问');
+    });
+
+    it('does not forbid attention on an inactive receiver whose real policy is ordinary', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      evaluateVcMeetingManagedSendMock.mockReturnValue({ ok: true, kind: 'ordinary' });
+      const output = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_plain',
+      });
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
+
+    it('applies document suppression only to the exact document turn', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      const ordinary = buildFollowUpContent('普通追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_other',
+      });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+      const document = buildFollowUpContent('文档追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_doc',
+      });
+      expect(document).toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
     });
 
     it('keeps the no-transport reminder instead of adding the attention-negative reminder', () => {

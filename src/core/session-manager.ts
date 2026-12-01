@@ -118,7 +118,9 @@ import {
   larkTransportEnabled,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
-import { attentionSendSupported } from './attention-send-capability.js';
+import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
+import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
+import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
 import { noteTurnStarted } from './turn-outcome.js';
@@ -1267,6 +1269,7 @@ function buildCodexAppTurnInput(opts: {
   chatContextBlock?: string;
   groupHistoryBlock?: string;
   applicationContextBlock?: string;
+  attentionPolicyBlock?: string;
   messageContextBlock?: string;
   bufferedFollowUpsBlock?: string;
   attachments?: LarkAttachment[];
@@ -1285,6 +1288,7 @@ function buildCodexAppTurnInput(opts: {
   addCodexAppContext(additionalContext, 'botmux_chat_context', opts.chatContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_group_history', opts.groupHistoryBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
+  addCodexAppContext(additionalContext, 'botmux_attention_policy', opts.attentionPolicyBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
   return {
@@ -2115,6 +2119,43 @@ type FollowUpOpts = {
   traexRpcContext?: true;
 };
 
+function resolveFollowUpAttentionSupport(
+  sessionId: string,
+  opts: FollowUpOpts | undefined,
+  noTransport: boolean,
+  session: ReturnType<typeof sessionStore.getSession>,
+): boolean {
+  if (opts?.attentionSendSupported !== undefined) return opts.attentionSendSupported;
+  let managedVcTurn = false;
+  if (session?.vcMeetingReceiver !== undefined && opts?.turnId) {
+    try {
+      const delivery = findVcMeetingDeliveryByKey(config.session.dataDir, opts.turnId);
+      const decision = evaluateVcMeetingManagedSend(config.session.dataDir, {
+        receiverSessionId: sessionId,
+        turnId: opts.turnId,
+        dispatchAttempt: delivery?.receipt.dispatchAttempt,
+        receiverSession: true,
+        currentImTurnOrigin: session.vcMeetingImTurnOrigins?.[opts.turnId],
+      });
+      managedVcTurn = decision.ok && decision.kind === 'listener_thread';
+    } catch {
+      // If the durable VC evidence cannot be evaluated, suppress only the
+      // optional hand rather than crashing the turn or allowing a stale command.
+      managedVcTurn = true;
+    }
+  }
+  return attentionSendSupportedForTurn({
+    noTransport,
+    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
+    cliId: opts?.cliId,
+    sessionBackendType: opts?.sessionBackendType,
+    session,
+    turnId: opts?.turnId,
+    chatId: opts?.chatId,
+    managedVcTurn,
+  });
+}
+
 function buildFollowUpBlocks(
   content: string,
   sessionId: string,
@@ -2135,15 +2176,7 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const transcript = !noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript';
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
-  const attentionSupported = opts?.attentionSendSupported ?? attentionSendSupported({
-    noTransport,
-    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
-    cliId: opts?.cliId,
-    sessionBackendType: opts?.sessionBackendType,
-    session,
-    turnId: opts?.turnId,
-    chatId: opts?.chatId,
-  });
+  const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     followUp: !opts?.traexRpcContext,
     escapeTagLikeContent: !!opts?.traexRpcContext,
@@ -2740,6 +2773,21 @@ export function buildFollowUpCliInput(
   // 调用点若漏传，首轮（buildNewTopicCliInput 已按 per-bot 语言渲染）与续轮就会
   // 语言混排。统一在此按 bot 配置补齐；bot 未配 lang 时即进程默认，与旧行为一致。
   opts = opts ? { ...opts, locale: opts.locale ?? localeForBot(opts.larkAppId) } : opts;
+  // Resolve once for both the legacy envelope and Codex App's clean sidecar.
+  // buildFollowUpBlocks reuses this value without repeating VC store reads.
+  opts = {
+    ...opts,
+    attentionSendSupported: zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)
+      // Zero-injection returns before any routing/reminder assembly; do not add
+      // VC store reads to that otherwise untouched path.
+      ? true
+      : resolveFollowUpAttentionSupport(
+        sessionId,
+        opts,
+        sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
+        sessionStore.getSession(sessionId),
+      ),
+  };
   // hook 注入模式（#794）：reminder/whiteboard 写入 per-turn sidecar，PTY 文本只保留
   // 其余块。超限或无条件时回退 inline（legacy 路径），行为与历史完全一致。
   // turnId 是 claim 的权威键：缺失时无法做 turn 绑定，回退 inline（避免 reminder 被
@@ -2824,6 +2872,9 @@ export function buildFollowUpCliInput(
       attachmentBlock,
       mentionBlock,
       applicationContextBlock: opts.codexAppApplicationContext,
+      attentionPolicyBlock: !sessionIsNoTransport(opts.larkAppId, opts.chatId) && opts.attentionSendSupported === false
+        ? `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts.locale)}</botmux_reminder>`
+        : undefined,
       messageContextBlock: opts.codexAppMessageContext,
       groupHistoryBlock: opts.sharedGroupContext,
       attachments: opts.attachments,

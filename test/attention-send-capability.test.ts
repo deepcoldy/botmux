@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attentionSendSupported, type AttentionSendCapabilityContext } from '../src/core/attention-send-capability.js';
+import { attentionSendSupported, attentionSendSupportedForTurn, type AttentionSendCapabilityContext } from '../src/core/attention-send-capability.js';
 
 describe('attention-send delivery capability', () => {
   it.each([
@@ -45,5 +45,27 @@ describe('attention-send delivery capability', () => {
 
   it('uses the persisted chat id when the caller omits it', () => {
     expect(attentionSendSupported({ session: { chatId: 'doc:file-token' } })).toBe(false);
+  });
+});
+
+describe('exact per-turn attention eligibility', () => {
+  it('does not gate an ordinary turn for an unrelated outstanding document target', () => {
+    const context = {
+      turnId: 'om_other', chatId: 'oc_group', session: { docCommentTargets: { om_doc: {} } },
+    } as AttentionSendCapabilityContext;
+    expect(attentionSendSupportedForTurn(context)).toBe(true);
+    expect(attentionSendSupportedForTurn({ ...context, turnId: 'om_doc' })).toBe(false);
+  });
+
+  it('uses only the actual managed VC decision, not the receiver marker alone', () => {
+    const session = { vcMeetingReceiver: {} };
+    expect(attentionSendSupportedForTurn({ session })).toBe(true);
+    expect(attentionSendSupportedForTurn({ session, managedVcTurn: true })).toBe(false);
+  });
+
+  it('keeps deployment-wide and document-native exclusions on the exact-turn path', () => {
+    expect(attentionSendSupportedForTurn({ coordinationMode: 'primary' })).toBe(false);
+    expect(attentionSendSupportedForTurn({ cliId: 'remote-runner' })).toBe(false);
+    expect(attentionSendSupportedForTurn({ chatId: 'doc:file-token' })).toBe(false);
   });
 });

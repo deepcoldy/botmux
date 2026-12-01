@@ -59,3 +59,29 @@ export function attentionSendSupported(ctx: AttentionSendCapabilityContext): boo
 
   return true;
 }
+
+/**
+ * Exact per-turn counterpart of the conservative launch predicate above.
+ *
+ * A launch must account for future turns, but a follow-up prohibition must be
+ * true only for the current delivery. VC therefore uses the real managed-send
+ * decision supplied by the caller (listener_thread) rather than the receiver
+ * marker alone, and document targets apply only to their exact turn. This
+ * avoids forbidding an ordinary IM turn in a shared session or an inactive
+ * receiver whose CLI policy has already returned to `ordinary`.
+ */
+export function attentionSendSupportedForTurn(
+  ctx: AttentionSendCapabilityContext & { managedVcTurn?: boolean },
+): boolean {
+  if (ctx.noTransport === true) return false;
+  if (ctx.coordinationMode?.trim() === 'primary') return false;
+  const backendType = ctx.sessionBackendType ?? ctx.session?.backendType;
+  if (backendType === 'remote-runner' || ctx.cliId === 'remote-runner') return false;
+  if (ctx.managedVcTurn === true) return false;
+
+  const chatId = ctx.chatId ?? ctx.session?.chatId;
+  const docTargetForTurn = ctx.turnId
+    ? ctx.session?.docCommentTargets?.[ctx.turnId] !== undefined
+    : false;
+  return !chatId?.startsWith('doc:') && !docTargetForTurn;
+}
