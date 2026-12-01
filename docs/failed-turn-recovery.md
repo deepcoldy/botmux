@@ -74,7 +74,7 @@ Codex CLI 恢复后的启动判断只使用底部空输入框及原生已初始�
 
 结果记录仅包含状态、时间和回执，不保存正文。元数据目录位于宿主保护的 `.dashboard-secret.recovery-outcomes`。它不创建新的模型/工具重试：checkpoint 续跑及有界 provider 重试沿用现有恢复机制，回复重试沿用现有发送与 outbox 路径。
 
-显式 `botmux send --response-kind final`、隔离 CLI 收据与 transcript 投递均接入同一结果记录。显式发送先标明附件数量，并把该预期一并保存在 final ledger snapshot 供 replay 使用；附件完成后补完整收据。缺少附件证据的 legacy/replay marker 只记为不确定，不回退推断整组 delivered。跨群、跨话题及其它 detoured final 不结算原会话结果。临时归档写入故障会保留宿主保护的收据事件，恢复后只补写状态，不重新发送内容或重跑任务。代际变化保留已确认的消息 ID；部分或未知投递不会被后来的空输出覆盖。
+显式 `botmux send --response-kind final`、隔离 CLI 收据与 transcript 投递均接入同一结果记录。显式发送先标明附件数量，并把该预期一并保存在 final ledger snapshot 供 replay 使用；附件完成后按同一 turn/messageId/responseKind 更新既有 primary marker 的整组收据，不追加竞争行，尾部附件载体仍保留独立记录。缺少附件证据的 legacy/replay marker 只记为不确定，不回退推断整组 delivered。跨群、跨话题及其它 detoured final 不结算原会话结果。临时归档写入故障会保留宿主保护的收据事件，恢复后只补写状态，不重新发送内容或重跑任务。代际变化保留已确认的消息 ID；部分或未知投递不会被后来的空输出覆盖。
 
 既有 provider recovery continuation 沿用同一个 `resultId` 和 canonical recovery turn，并按零起点的 `recoveryAttempt` 编号接入新的精确 currentTurnId。新 continuation 的 started 会接续执行状态，旧 attempt 的迟到 terminal 不得覆盖新 attempt；续跑终态先于 started 回放时同样等待先决事件。这个过程只关联执行与交付事实，不增加任何模型或工具重试。
 

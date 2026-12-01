@@ -455,6 +455,7 @@ import {
   hasBridgeReplyMarker,
   recordBridgeReplyMarker,
   recordBridgeReplyMarkerSnapshot,
+  upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
 import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
@@ -16173,14 +16174,16 @@ async function cmdSend(
     messageId: string,
     sentContent: string,
     terminalCarrier?: TurnTerminalCarrierKind,
-    deliveryEvidence?: { attachmentsExpected?: number; deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt'] },
+    deliveryEvidence?: { attachmentsExpected?: number; deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt']; upsertSameIdentity?: boolean },
   ): void => {
     const markerSessionId = originSessionId ?? sid;
     const markerTurnId = originTurnId ?? currentTurnId;
+    const { upsertSameIdentity, ...evidence } = deliveryEvidence ?? {};
     try {
-      recordBridgeReplyMarker({
+      const write = upsertSameIdentity ? upsertBridgeReplyMarker : recordBridgeReplyMarker;
+      write({
         ...primaryMarkerMetadata(sentContent, terminalCarrier),
-        ...deliveryEvidence,
+        ...evidence,
         dataDir: resolveDataDir(),
         sessionId: markerSessionId,
         sentAtMs,
@@ -17435,6 +17438,7 @@ async function cmdSend(
       if (effectiveResponseKind === 'final' && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
         recordBridgeSendMarker(sentAtMs, messageId, text, undefined, {
           attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+          upsertSameIdentity: true,
           deliveryReceipt: { status: failedAttachments.length || failedVideoAttachments.length ? 'partial' : 'delivered', messages: [
             { messageId, kind: 'primary' }, ...separateAttachmentMessageIds.map(id => ({ messageId: id, kind: 'attachment' as const })),
           ] },

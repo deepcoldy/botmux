@@ -11,7 +11,7 @@
  *
  * Run: bunx vitest run test/send-attachment-message-ids-wiring.test.ts
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,8 +56,11 @@ function send(args: string[], env: Record<string, string> = {}, prepareDataDir?:
     const json = String(result.stdout).split('\n').find(line => line.startsWith('{') && line.includes('"messageId"'));
     expect(json, String(result.stdout)).toBeDefined();
     const value = JSON.parse(json!);
+    const markerPath = join(data, 'turn-sends', 'sid.jsonl');
+    const markers = existsSync(markerPath) ? readFileSync(markerPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map(line => JSON.parse(line)) : [];
     // 只在 CLI 声称建了交付记录时回读；记录建失败的用例里交付目录本身就是坏的。
-    return { ...value, ...(value.replyDeliveryId
+    return { ...value, markers, ...(value.replyDeliveryId
       ? { delivery: new ReplyDeliveryStore(data).read('cli_test', value.messageId, 'oc_test') } : {}),
       ledger: new TurnSendLedger(data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_turn' }) };
   } finally {
@@ -84,6 +87,31 @@ describe('botmux send 成功 JSON 带出附件消息 id', () => {
         messageId: out.messageId, turnId: 'om_turn', responseKind: 'final' });
       expect(replay.attachmentsExpected).toBe(2);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 40000);
+
+  it('纯文本 final 的聚合收据更新既有 primary，不新增竞争 marker 行', () => {
+    const out = send(['result', '--response-kind', 'final']);
+    expect(out.markers).toHaveLength(1);
+    expect(out.markers[0]).toMatchObject({
+      messageId: out.messageId, responseKind: 'final', attachmentsExpected: 0,
+      terminalCarrier: 'standard_reply_card',
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: out.messageId, kind: 'primary' }] },
+    });
+  }, 40000);
+
+  it('附件 final 保持 primary 加尾部载体的行数，并把整组收据并入 primary', () => {
+    const out = send(['result', '--response-kind', 'final', '--files', '@a.txt', '--files', '@b.txt']);
+    expect(out.markers).toHaveLength(2);
+    const primary = out.markers.filter((marker: any) => marker.messageId === out.messageId);
+    expect(primary).toHaveLength(1);
+    expect(primary[0]).toMatchObject({
+      responseKind: 'final', attachmentsExpected: 2, terminalCarrier: 'standard_reply_card',
+      deliveryReceipt: { status: 'delivered', messages: [
+        { messageId: out.messageId, kind: 'primary' },
+        ...out.attachmentMessageIds.map((messageId: string) => ({ messageId, kind: 'attachment' })),
+      ] },
+    });
+    expect(out.markers.filter((marker: any) => marker.messageId !== out.messageId)).toHaveLength(1);
   }, 40000);
 
   it('附件全部上传失败时只报失败，不冒充成功', () => {
