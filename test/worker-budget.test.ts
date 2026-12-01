@@ -44,6 +44,51 @@ const V1_SENTINEL = '9223372036854771712';
 const V1_ROOT = '/sys/fs/cgroup/memory';
 
 describe('worker memory admission', () => {
+  it.each(['/', '/user.slice/session.scope'])(
+    'enforces host reserve when the v2 root has no memory.max (membership %s)', membership => {
+      const files: Record<string, string> = {
+        '/proc/self/cgroup': `0::${membership}\n`,
+        '/proc/self/mountinfo': '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+        '/sys/fs/cgroup/user.slice/session.scope/memory.max': 'max\n',
+        '/sys/fs/cgroup/user.slice/memory.max': 'max\n',
+        '/proc/meminfo': 'MemAvailable: 262144 kB\n',
+        '/proc/pressure/memory': 'full avg10=1.00 avg60=0.00 avg300=0.00 total=0\n',
+      };
+      const pressure = readHostMemoryPressure({
+        platform: 'linux', totalMemoryBytes: 3 * GIB,
+        readFile: path => {
+          if (path === '/sys/fs/cgroup/memory.max') throw Object.assign(new Error('missing root limit'), { code: 'ENOENT' });
+          return fixtureReader(files)(path);
+        },
+      });
+      expect(pressure).toMatchObject({ availableMemoryBytes: GIB / 4,
+        availableMemorySource: 'host', memoryFullAvg10Source: 'host', warnings: [] });
+      expect(evaluateWorkerAdmission(pressure,
+        { minAvailableMemoryBytes: GIB / 2 }).allowed).toBe(false);
+    },
+  );
+
+  it.each([
+    { mountRoot: '/', code: 'EACCES', missing: '/sys/fs/cgroup/memory.max' },
+    { mountRoot: '/tenant', code: 'ENOENT', missing: '/sys/fs/cgroup/memory.max' },
+    { mountRoot: '/', code: 'ENOENT', missing: '/sys/fs/cgroup/user.slice/memory.max' },
+  ])('does not treat inaccessible or partial v2 limits as an unlimited host: %o', ({ mountRoot, code, missing }) => {
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': '0::/user.slice\n',
+      '/proc/self/mountinfo': `29 23 0:26 ${mountRoot} /sys/fs/cgroup rw - cgroup2 cgroup rw\n`,
+      '/sys/fs/cgroup/user.slice/memory.max': 'max\n',
+      '/sys/fs/cgroup/memory.max': 'max\n',
+    };
+    const pressure = readHostMemoryPressure({ platform: 'linux', totalMemoryBytes: 3 * GIB,
+      readFile: path => {
+        if (path === missing) throw Object.assign(new Error('unreadable limit'), { code });
+        return fixtureReader(files)(path);
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+  });
+
   it('parses host MemAvailable and memory full PSI fixtures', () => {
     const pressure = readHostMemoryPressure({
       platform: 'linux',

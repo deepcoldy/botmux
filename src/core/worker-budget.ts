@@ -332,6 +332,13 @@ function resolveCgroupMemoryHierarchy(
       try {
         memoryMax = parseLimit(readFile(posix.join(directory, files.limit)));
       } catch (error) {
+        // cgroup v2 exposes memory.max only on non-root cgroups. ENOENT at
+        // the proven hierarchy root is normal, not missing pressure data.
+        // Keep partial/delegated hierarchies and every other read error on
+        // the existing unavailable path; never substitute host metrics there.
+        if (version === 2 && candidate.hierarchyComplete
+          && directory === candidate.mountPoint
+          && (error as NodeJS.ErrnoException)?.code === 'ENOENT') break;
         complete = false;
         warnings.push(`cannot read ${directory}/${files.limit}: ${error instanceof Error ? error.message : String(error)}`);
         if (directory === candidate.mountPoint) break;
