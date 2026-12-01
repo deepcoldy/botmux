@@ -42,6 +42,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -394,6 +395,14 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'currentUsageLimitSnapshot') return () => '';
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
+  // #4103 made extracted spawnCli call the AtomCode scratch-resume predicate;
+  // the harness scope must resolve it like the other real CLI predicates.
+  // Explicit scope stubs (e.g. AtomCode adopt tests) win.
+  if (key === 'shouldSkipAtomcodeScratchResumeProbe') {
+    return (scope.shouldSkipAtomcodeScratchResumeProbe as
+      | ((cliId: string | null | undefined, scratchRequested?: boolean) => boolean)
+      | undefined) ?? shouldSkipAtomcodeScratchResumeProbe;
+  }
   if (key === 'antigravityNativeQuotaLog') return scope.antigravityNativeQuotaLog;
   if (key === 'antigravityFoldedReconcilePending') return scope.antigravityFoldedReconcilePending;
   if (key === 'ANTIGRAVITY_FOLDED_RECONCILE_INITIAL_DELAY_MS') return 50;
