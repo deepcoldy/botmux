@@ -271,6 +271,22 @@ describe('connector-api write routes', () => {
     expect(toggled.connector.target).toEqual(legacy.target);
   });
 
+  it('rejects hiding thinking on a legacy workflow connector without changing its definition', async () => {
+    const legacy = await seedLegacyWorkflowConnector();
+    const path = `${baseUrl}/api/connectors/${encodeURIComponent(legacy.id)}`;
+    const rejected = await fetch(path, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hideThinking: true, name: 'Should not be persisted' }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(await json(rejected)).toMatchObject({ ok: false, error: 'hide_thinking_requires_turn_target' });
+    const { connectors } = await json(await fetch(`${baseUrl}/api/connectors`));
+    const persisted = connectors.find((connector: { id: string }) => connector.id === legacy.id);
+    expect(persisted).toMatchObject({ name: legacy.name, target: legacy.target });
+    expect(persisted.hideThinking).toBeUndefined();
+  });
+
   it('creates a connector with a generated one-time secret, then lists it without plaintext', async () => {
     const res = await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
@@ -357,6 +373,25 @@ describe('connector-api write routes', () => {
       body: JSON.stringify({ topicMessage: { mode: 'default' } }),
     }));
     expect(defaulted.connector.topicMessage).toEqual({ mode: 'default' });
+  });
+
+  it('edits native thinking visibility independently of other webhook settings', async () => {
+    const headers = { 'content-type': 'application/json' };
+    const created = await json(await fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST', headers, body: JSON.stringify({
+        name: 'Heartbeat', target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' }, hideThinking: true,
+      }),
+    }));
+    expect(created.connector.hideThinking).toBe(true);
+    expect(created.connector.suppressFinalOutput).toBeUndefined();
+
+    const path = `${baseUrl}/api/connectors/${encodeURIComponent(created.connector.id)}`;
+    const updated = await json(await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ name: 'Hourly heartbeat' }) }));
+    expect(updated.connector.hideThinking).toBe(true);
+    const invalid = await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ hideThinking: 'false' }) });
+    expect(invalid.status).toBe(400);
+    const cleared = await json(await fetch(path, { method: 'PUT', headers, body: JSON.stringify({ hideThinking: false }) }));
+    expect(cleared.connector.hideThinking).toBeUndefined();
   });
 
   it('round-trips a trusted topic template and its allowlisted field extractors', async () => {

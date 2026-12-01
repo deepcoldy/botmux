@@ -32,6 +32,8 @@ describe('project authority directory isolation', () => {
       expect(hostAuthorityPaths(dataDir)).toEqual([
         join(dataDir, '.dashboard-secret.project-attachments'),
         join(dataDir, '.dashboard-secret.model-credential-health'),
+        join(dataDir, '.dashboard-secret.recovery-outcomes'),
+        join(dataDir, '.dashboard-secret.recovery-outcomes-events'),
         join(dataDir, '.dashboard-secret.project-source-grants'),
         join(dataDir, '.dashboard-secret.project-imports'),
         join(dataDir, '.dashboard-secret.dispatch-task-decisions'),

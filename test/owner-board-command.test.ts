@@ -113,17 +113,61 @@ describe('owner-board over daemon IPC', () => {
     return res.item.seq;
   }
 
-  it('boards 只列开着管家、连得上的 daemon', async () => {
+  it('distinguishes a missing daemon from a known disabled steward without losing reachable boards', async () => {
     await addDecide();
     const r = await run(['boards'], deps());
     expect(r.code).toBe(0);
     expect(r.json).toEqual({
       ok: true,
       boards: [{ larkAppId: APP, botName: '管家', ready: true, chatId: 'oc_steward', counts: { decide: 1, active: 0, all: 1 } }],
+      errors: [{ larkAppId: 'cli_gone', error: 'unreachable' }],
     });
 
     steward = undefined;
-    expect((await run(['boards'], deps())).json).toEqual({ ok: true, boards: [] });
+    expect((await run(['boards'], deps())).json).toEqual({ ok: true, boards: [],
+      errors: [{ larkAppId: 'cli_gone', error: 'unreachable' }] });
+    expect((await run(['boards'], deps({ discover: () => daemons().slice(0, 1) }))).json).toEqual({ ok: true, boards: [] });
+    expect((await run(['boards'], deps({ discover: () => [] }))).json).toEqual({ ok: true, boards: [] });
+  });
+
+  it('reports a failed enumeration when every daemon rejects or drops the metadata request', async () => {
+    const r = await run(['boards'], deps({ secret: 'rotated-host-secret' }));
+    expect(r.code).toBe(1);
+    expect(r.json).toEqual({ ok: false, error: 'boards_unavailable', boards: [], errors: [
+      { larkAppId: APP, error: 'http_401', status: 401 }, { larkAppId: 'cli_gone', error: 'unreachable' },
+    ] });
+  });
+
+  it('returns only stable error codes for a timeout, malformed metadata and an HTTP failure', async () => {
+    const states = ['slow', 'invalid', 'unavailable'];
+    const r = await run(['boards'], deps({
+      discover: () => states.map((id, index) => ({ larkAppId: 'cli_' + id, ipcPort: 9000 + index })),
+      timeoutMs: 20,
+      fetch: async (port, _path, req) => {
+        if (port === 9000) return new Promise((_resolve, reject) => {
+          req?.signal?.addEventListener('abort', () => reject(new Error('sensitive transport detail')));
+        });
+        if (port === 9001) return Response.json({ ok: true });
+        return Response.json({ message: 'sensitive response body' }, { status: 503 });
+      },
+    }));
+    expect(r.code).toBe(1);
+    expect(r.json.errors).toEqual([
+      { larkAppId: 'cli_slow', error: 'timeout' },
+      { larkAppId: 'cli_invalid', error: 'invalid_response', status: 200 },
+      { larkAppId: 'cli_unavailable', error: 'http_503', status: 503 },
+    ]);
+    expect(JSON.stringify(r.json)).not.toContain('sensitive');
+  });
+
+  it('times out even when an HTTP peer has sent headers but never finishes the metadata body', async () => {
+    const r = await run(['boards'], deps({
+      discover: () => daemons().slice(0, 1),
+      timeoutMs: 20,
+      fetch: async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{')); } })),
+    }));
+    expect(r.code).toBe(1);
+    expect(r.json.errors).toEqual([{ larkAppId: APP, error: 'timeout' }]);
   });
 
   it('list → show → decide：读到的 askKey 原样带回即可提交，决定投进管家会话', async () => {
