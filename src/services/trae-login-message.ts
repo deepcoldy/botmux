@@ -127,11 +127,55 @@ export function isTraeLoginCallbackEvent(data: unknown): boolean {
   }
 }
 
+// Privacy classification is deliberately broader than the routing predicate
+// above: it must also catch the daemon's private challenge (authorization URL
+// embedding the loopback callback), a bare pasted callback URL, and secrets in
+// post code blocks or links. It never decides whether a message is a command.
+const TRAE_AUTHORIZATION_URL = /console\.enterprise\.trae\.cn(?:\/|%2F)authorization|[?&]auth_callback_url=/i;
+const LOOPBACK_URL = /(?:https?:\/\/|https?%3A%2F%2F)(?:127(?:\.\d{1,3}){3}|localhost|0\.0\.0\.0|\[::1\]|%5B%3A%3A1%5D)(?::\d+|%3A\d+)?([^\s"'<>()\]]*)/gi;
+const AUTH_PATH = /(?:\/|%2F)(?:auth\w*|callback|oauth\w*|login|sso|token)\b/i;
+const CREDENTIAL_PARAM = /(?:[?&]|%3F|%26)(?:code|state|token|access_token|refresh_token|id_token|auth_code|ticket|session(?:_id)?|sid|secret|nonce|sig(?:nature)?|credential|code_verifier|verifier|key)(?:=|%3D)/i;
+
+/** Text carries TRAE login secret material (challenge URL or loopback callback). */
+export function isTraeLoginSecretText(text: string): boolean {
+  if (TRAE_AUTHORIZATION_URL.test(text)) return true;
+  for (const match of text.matchAll(LOOPBACK_URL)) {
+    const rest = match[1] ?? '';
+    const query = rest.search(/\?|%3F/i);
+    if (query >= 0 && (AUTH_PATH.test(rest.slice(0, query)) || CREDENTIAL_PARAM.test(rest))) return true;
+  }
+  return false;
+}
+
+function stringLeaves(value: unknown, out: string[]): string[] {
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) for (const item of value) stringLeaves(item, out);
+  else if (value && typeof value === 'object') for (const item of Object.values(value)) stringLeaves(item, out);
+  return out;
+}
+
+/** Privacy predicate for model-visible or persisted copies: a login command, or
+ * any authored string (text, title, link, code_block, card) with secret material. */
+export function containsTraeLoginSecret(data: unknown): boolean {
+  if (isTraeLoginCallbackEvent(data)) return true;
+  const event = data as { message?: Message; event?: Envelope } | undefined;
+  const message = (event?.message ? event : event?.event)?.message;
+  const contents = [message?.content, message?.body?.content].filter((c): c is string => typeof c === 'string');
+  for (const content of contents) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(content); } catch { /* the raw string is still checked */ }
+    if ([content, ...stringLeaves(parsed, [])].some(isTraeLoginSecretText)) return true;
+  }
+  return false;
+}
+
 export function redactTraeLoginCallbackEvent<T>(data: T): T {
-  if (!isTraeLoginCallbackEvent(data)) return data;
+  const command = isTraeLoginCallbackEvent(data);
+  if (!command && !containsTraeLoginSecret(data)) return data;
   const copy = JSON.parse(JSON.stringify(data));
   for (const message of [copy.message, copy.event?.message]) if (message) {
-    message.content = JSON.stringify({ text: '/dashboard trae-login complete [redacted]' });
+    // A non-command secret must not become a command when the row is replayed.
+    message.content = JSON.stringify({ text: command ? '/dashboard trae-login complete [redacted]' : '[TRAE login secret redacted]' });
     if (message.body && typeof message.body === 'object') message.body.content = message.content;
     message.message_type = 'text';
   }
