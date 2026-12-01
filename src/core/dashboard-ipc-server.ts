@@ -12571,7 +12571,10 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       // A /cli selection or adopted local session can report quota even when the bot's default CLI cannot.
       if (!usageQuotaSupported && ds.larkAppId === cachedLarkAppId && ds.session.status === 'active'
         && (ds.initConfig?.backendType ?? ds.session.backendType) !== 'remote-runner') {
-        usageQuotaSupported = cliReportsStatuslineQuota(ds.session.cliId ?? ds.session.adoptedFrom?.cliId ?? ds.adoptedFrom?.cliId ?? cliId);
+        usageQuotaSupported = cliReportsStatuslineQuota(
+          ds.session.cliLaunchSnapshot?.cliId
+          ?? ds.session.cliId ?? ds.session.adoptedFrom?.cliId ?? ds.adoptedFrom?.cliId ?? cliId,
+        );
       }
       if (hasPendingSessionTurns(ds.session.sessionId) || ds.pendingTurnId !== undefined) {
         pendingTurnCount++;

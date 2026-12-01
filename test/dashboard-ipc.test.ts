@@ -4456,6 +4456,18 @@ describe('PUT /api/bot-card-prefs — reply-card usage display mode', () => {
         expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
           .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
 
+        // /cli stores a pre-launch selection here while session.cliId is still unset.
+        const pendingSelection = row('pending-selection', appId, 'pty', 'active');
+        workerPool.setActiveSessionsRegistry(new Map([['pending-selection', {
+          ...pendingSelection,
+          session: {
+            ...pendingSelection.session,
+            cliLaunchSnapshot: { state: 'pending', cliId: 'claude-code' },
+          },
+        }]]));
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+
         const bot = getBot(appId);
         const priorConfig = bot.config;
         try {
