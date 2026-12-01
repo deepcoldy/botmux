@@ -84,7 +84,7 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 | `--trigger-id` | `wait` / `result` | 指定某一轮；不写时取最近一轮 |
 | `--json` | 全部 | 输出 JSON |
 
-> `--timeout` 只管命令等多久。超时后命令照常退出，AI 那边**还在继续跑**，之后用 `session wait` 或 `session result` 再取。用 `--json` 时，若到期前最后一次有效结果为 `running`，超时结果会带 `"timedOut": true`、状态为 `running` 且退出码为 0；若最后一次查询失败或响应不可核验，则按下方退出码规则以 1 退出。
+> `--timeout` 只管命令等多久。到期后命令停止等待，且不会取消回合；daemon 侧的任务不因这次等待结束而被取消，之后可用 `session wait` 或 `session result` 再取结果。用 `--json` 时，若到期前最后一次有效结果为 `running`，超时结果会带 `"timedOut": true`、状态为 `running` 且退出码为 0；若最后一次查询失败或响应不可核验，则按下方退出码规则以 1 退出。
 
 结果状态（`state`）：
 

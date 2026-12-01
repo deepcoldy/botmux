@@ -84,7 +84,7 @@ Every command supports `--json`, which prints JSON that is easy to parse with `j
 | `--trigger-id` | `wait` / `result` | A specific turn; defaults to the latest one |
 | `--json` | all | Print JSON |
 
-> `--timeout` only controls how long the command waits. When it runs out, the command exits normally while the AI **keeps working**; fetch the result later with `session wait` or `session result`. With `--json`, when the deadline expires and the most recent valid result was `running`, the timed-out result includes `"timedOut": true` with state `running` and exits 0; if the last lookup failed or its response could not be verified, the command exits 1 per the exit-code rules below.
+> `--timeout` only controls how long the command waits. When the deadline is reached, the command stops waiting and does not cancel the turn; the task on the daemon side is not cancelled by the wait ending, and the result can be fetched later with `session wait` or `session result`. With `--json`, when the deadline expires and the most recent valid result was `running`, the timed-out result includes `"timedOut": true` with state `running` and exits 0; if the last lookup failed or its response could not be verified, the command exits 1 per the exit-code rules below.
 
 Result states (`state`):
 
