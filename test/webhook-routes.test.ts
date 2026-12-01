@@ -396,6 +396,37 @@ describe('webhook token mode', () => {
     expect(captured[0].envelope.payload.presentation.topicMessage).toBe('untrusted override');
   });
 
+  it.each([
+    ['default', undefined, undefined],
+    ['none', undefined, null],
+    ['custom', 'ping from {source}', 'ping from simple'],
+    ['template', 'heartbeat {{title}}', 'heartbeat topic'],
+    ['template', '{{missing}}', undefined],
+  ] as const)('forwards the connector native thinking policy with %s topic presentation', async (mode, text, topicMessage) => {
+    const captured: import('../src/services/trigger-types.js').TriggerRequest[] = [];
+    await startWebhookServer({ proxyToDaemon: vi.fn(async (_appId: string, _path: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)));
+      return { status: 200, text: async () => JSON.stringify({ ok: true, action: 'delivered' }) };
+    }) as any });
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    const webhook = `${baseUrl}/webhook/conn_token/tok_plain_value`;
+    const fire = async (body: object) => {
+      const res = await fetch(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect(res.status).toBe(200);
+    };
+    await fire({ presentation: { thinking: 'hidden' } });
+    expect(captured[0]?.presentation).toBeUndefined();
+
+    upsertConnector({ ...connector, hideThinking: true, topicMessage: {
+      mode, ...(text ? { text } : {}),
+      ...(mode === 'template' ? { extractors: { title: { path: '$.title', kind: 'text' } } } : {}),
+    } });
+    await fire({ title: 'topic', presentation: { thinking: 'visible' } });
+    expect(captured[1]?.presentation).toEqual({ thinking: 'hidden', ...(topicMessage === undefined ? {} : { topicMessage }) });
+    expect(captured[1]?.options?.suppressFinalOutput).toBeUndefined();
+  });
+
   it('renders a connector-owned trusted template with safe payload fields and resolved mentions', async () => {
     const captured: any[] = [];
     const proxyToDaemon = vi.fn(async (_appId: string, _path: string, init: RequestInit) => {

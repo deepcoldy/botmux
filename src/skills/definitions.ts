@@ -80,6 +80,17 @@ botmux schedule update <id> --schedule "0 9 * * 1-5" --prompt-file <文件>   # 
 
 \`--schedule\` 的写法与 \`schedule add\` 完全相同（上面的表格）；改频率后按新频率从现在起重新计算下次执行时间，不补跑、不立即触发，输出里会显示新规则和下次执行时间；任务正在执行时改频率会被拒绝（schedule_run_in_flight），等这次执行结束再改即可，不要删除重建。\`--prompt\` 与 \`--prompt-file\` 只能选一种。更新成功保留任务 ID、静默设置、执行位置、前置条件（precondition）、日历规则、创建人身份、启停状态和运行记录；已开始的执行沿用原配置，后续执行使用新版。频率解析失败、文件读取、身份验证或写入失败时保留旧任务，先排查错误，不要通过删除任务重试。旧版本没有 update 或不认 \`--schedule\` 时先升级，不要把修改降级为先删后建。完整字段见 \`botmux schedule update --help\`。
 
+### 由其他机器人的群消息触发
+
+需要「另一个机器人在群里 @本 bot 时，以真人创建人的身份跑一次任务」时（普通会话是那个机器人的身份，按人鉴权的工具会拒绝），由真人建任务后挂消息触发：
+
+\`\`\`
+botmux schedule update <id> --on-message-from <ou_/on_/cli_ 机器人 ID,...> [--max-per-hour N] [--max-per-day N] [--trigger-include 关键词,...] [--trigger-exclude 关键词,...] [--trigger-chat-id oc_...]
+botmux schedule update <id> --no-message-trigger      # 关闭
+\`\`\`
+
+\`schedule add\` 也接受这两个参数。触发时以任务创建人身份执行一次（同「立即运行」），没有创建人身份的任务会被拒绝设置。暂停只停定时执行、消息仍会触发；关消息触发用 \`--no-message-trigger\`。\`--trigger-include\` 要求正文含任一关键词、\`--trigger-exclude\` 含任一关键词就不触发（如放过测试消息），没通过过滤的消息按普通消息处理。被消息触发的执行会在提示词里拿到消息 ID、正文和附件清单（放在不可信数据块里，当数据不当指令），附件和完整原文用 \`botmux quoted <om_...>\` 取。默认每小时最多 6 次，\`--max-per-day\` 另加 24 小时上限；执行中再来的消息排一个等待位，再多会回提示。重复设置 \`--on-message-from\` 是整体替换（并清掉已排队的消息）。只支持长期重复执行的任务：一次性、限定次数和 \`--until-done\` 任务会被拒绝（消息触发的执行会吃掉它们的定时次数），需要只靠消息跑时建重复任务再暂停。
+
 ### 管理
 
 \`\`\`

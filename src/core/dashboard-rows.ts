@@ -181,6 +181,8 @@ export interface SessionRow extends SessionMessagePreview {
    *  because exact backing teardown could not be proven. It is rendered as
    *  dormant (never closed) and remains explicitly closeable for a retry. */
   quarantined?: boolean;
+  /** This daemon failed to register the row during its last startup restore. Display only. */
+  restoreFailed?: true;
   /** Adopted external CLI PID, active rows only when the source backend exposed it. */
   adoptCliPid?: number;
   /** Riff AIO Sandbox web terminal link. When set, the dashboard "Web终端"
@@ -256,6 +258,13 @@ function sessionFeishuChatLink(session: Pick<Session, 'chatId' | 'headless'>, br
   return session.headless?.boundChatId
     ? feishuChatLink(session.headless.boundChatId, brand)
     : feishuChatLink(session.chatId, brand);
+}
+
+// Boot-local evidence, separate from durable quarantine, which reserves a route.
+const failedRestoreRows = new Set<string>();
+export function setDashboardRestoreFailure(sessionId: string, failed: boolean): void {
+  if (failed) failedRestoreRows.add(sessionId);
+  else failedRestoreRows.delete(sessionId);
 }
 
 let cachedBotName = '';
@@ -476,7 +485,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
     ...queuedActivationRowFields(ds.session),
-    tuiPromptActive: !!ds.tuiPromptCardId,
+    tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -616,6 +625,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
+    ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),
