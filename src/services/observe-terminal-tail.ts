@@ -8,10 +8,13 @@
  *   1. strip terminal/SSH-multiplexer control sequences (OSC, DCS/APC, CSI,
  *      bare ESC, C0/C1 control bytes) — every pattern is linear and only
  *      DELETES bytes, so stripping can never expand the text;
- *   2. mask secrets on the FULL captured text (PEM blocks, provider token
- *      shapes, credential assignments, URL userinfo, every long enough value
- *      found in the supplied environment) — sanitizing BEFORE clipping means a
- *      secret can never survive merely because it sat above the line cutoff;
+ *   2. mask secrets on the FULL captured text (PEM blocks including PGP-style
+ *      `PRIVATE KEY BLOCK` markers and cut blocks, provider token shapes,
+ *      credential assignments — quoted values whole — URL userinfo, every long
+ *      enough value found in the supplied environment, and secrets a terminal
+ *      hard-wrapped across a line break, both split env needles and masked-row
+ *      continuations) — sanitizing BEFORE clipping means a secret can never
+ *      survive merely because it sat above the line cutoff;
  *   3. only then split into lines, keep the recent `lines` window, and apply
  *      the per-line / total output budgets.
  *
@@ -20,7 +23,7 @@
  * cannot produce an unbounded response.
  */
 
-import { maskFailureText } from '../workflows/v3/draft-failure.js';
+import { maskFailureText, maskWrappedRowsForMarkers } from '../workflows/v3/draft-failure.js';
 
 /** Default recent-window size when a caller omits/invalidates the count. */
 export const OBSERVE_TAIL_DEFAULT_LINES = 200;
@@ -52,6 +55,14 @@ const ENV_NEEDLE_SENSITIVE_MIN_LEN = 4;
 /** Needles longer than this are matched on this prefix only (still masks the
  *  bulk of a long secret while bounding regex work). */
 const ENV_NEEDLE_MAX_LEN = 1024;
+/** Hard-wrap matching: each side of the line break must be at least this long,
+ *  so ordinary short output cannot trip a fragment match. */
+const ENV_WRAP_FRAGMENT_MIN = 12;
+/** Only needles up to this length participate in single-wrap matching: bounds
+ *  the prefix table and the per-row suffix scans. */
+const ENV_WRAP_NEEDLE_MAX = 256;
+/** Cap on prefix-table entries per call: bounds memory and build work. */
+const ENV_WRAP_PREFIX_CAP = 20_000;
 
 const REDACTED = '[REDACTED]';
 const REDACTED_PEM = '[REDACTED-PEM]';
@@ -84,18 +95,22 @@ const TOKEN_SHAPES: readonly RegExp[] = [
 ];
 
 /** `NAME=value` / `NAME: value` assignments whose NAME is credential-shaped,
- *  including an optional leading `export `. Keeps the label, hides the value. */
+ *  including an optional leading `export `. Keeps the label, hides the value.
+ *  A quoted value (double or single, escapes allowed) is consumed whole so a
+ *  credential containing spaces cannot survive past its opening quote. */
 const CREDENTIAL_ASSIGNMENT_RE =
-  /(\b(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)\S+/gi;
+  /(\b(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi;
 
 /** URL userinfo (`scheme://user:secret@host`). Keeps scheme/user, hides the
  *  password component. */
 const URL_USERINFO_RE = /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g;
 
-/** A complete PEM private-key block. */
-const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+/** A complete PEM private-key block. `BLOCK` covers PGP's `PRIVATE KEY BLOCK`
+ *  marker, which the failure sanitizer also accepts. */
+const PEM_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
 /** An unterminated PEM header (capture cut mid-block): hide to end of text. */
-const PEM_UNCLOSED_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const PEM_UNCLOSED_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*$/g;
 
 export interface SanitizeObserveTailOptions {
   /**
@@ -183,6 +198,58 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
 }
 
 /**
+ * Mask env-needle secrets that the terminal hard-wrapped across a line break:
+ * the literal needle can no longer match once a `\n` sits inside it, and no
+ * credential-shape regex may recognize either fragment. For every eligible
+ * needle, index its interior split points (prefix fragment → suffix fragment,
+ * both at least {@link ENV_WRAP_FRAGMENT_MIN} chars), then scan row boundaries:
+ * a row ending in a prefix fragment whose next row starts with the matching
+ * suffix has both fragments masked. The fragments reconstruct the exact secret,
+ * so this can only over-mask the secret's own text — never ordinary output.
+ * Bounded by {@link ENV_WRAP_NEEDLE_MAX} / {@link ENV_WRAP_PREFIX_CAP}; a
+ * secret broken across two or more wraps is outside this single-break model.
+ */
+function maskWrappedEnvNeedles(text: string, exact: readonly string[]): string {
+  const prefixes = new Map<string, string[]>();
+  let entries = 0;
+  for (const needle of exact) {
+    if (needle.length < ENV_WRAP_FRAGMENT_MIN * 2 || needle.length > ENV_WRAP_NEEDLE_MAX) continue;
+    for (let k = ENV_WRAP_FRAGMENT_MIN; k <= needle.length - ENV_WRAP_FRAGMENT_MIN; k += 1) {
+      if (entries >= ENV_WRAP_PREFIX_CAP) break;
+      const pre = needle.slice(0, k);
+      const suffix = needle.slice(k);
+      const list = prefixes.get(pre);
+      if (list) list.push(suffix);
+      else {
+        prefixes.set(pre, [suffix]);
+        entries += 1;
+      }
+    }
+  }
+  if (prefixes.size === 0) return text;
+
+  const rows = text.split('\n');
+  for (let i = 0; i < rows.length - 1; i += 1) {
+    const row = rows[i]!;
+    // Longest viable row suffix first: the shortest prefix would otherwise win
+    // and leave part of the fragment unmasked.
+    for (let k = Math.min(row.length, ENV_WRAP_NEEDLE_MAX); k >= ENV_WRAP_FRAGMENT_MIN; k -= 1) {
+      const suffixes = prefixes.get(row.slice(row.length - k));
+      if (!suffixes) continue;
+      const next = rows[i + 1]!;
+      const suffix = suffixes.find((candidate) => next.startsWith(candidate));
+      if (!suffix) continue;
+      rows[i] = `${row.slice(0, row.length - k)}${REDACTED}`;
+      rows[i + 1] = `${REDACTED}${next.slice(suffix.length)}`;
+      // Longest matching fragment handled; the rewritten row ends in the
+      // placeholder, so shorter prefixes cannot match it again.
+      break;
+    }
+  }
+  return rows.join('\n');
+}
+
+/**
  * Sanitize a raw terminal capture into a bounded array of recent plaintext
  * lines. Never throws: any internal failure degrades to an empty result
  * rather than crashing the diagnostic path.
@@ -240,10 +307,17 @@ export function sanitizeObserveTerminalTail(
       // the secret's tail in the output. `\S*` adds no backtracking.
       clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
     }
+    // A hard line break inside an env secret defeats literal needle matching;
+    // reconstruct it from split-point fragments before any clipping.
+    clean = maskWrappedEnvNeedles(clean, needles.exact);
 
     // Reuse failure-diagnostic masking for wrapped values, quoted credentials,
-    // and signed URL query strings. Normalize remaining tabs after masking.
-    clean = maskFailureText(clean).replace(/\t/g, ' ');
+    // and signed URL query strings. It chains wrapped rows only for its own
+    // ‹hidden› marker, so re-run the same heuristics for this module's
+    // placeholders: a token/env secret masked on one row must not re-appear as
+    // a token-shaped continuation on the next. Normalize remaining tabs after.
+    clean = maskFailureText(clean);
+    clean = maskWrappedRowsForMarkers(clean, [REDACTED_PEM, REDACTED]).replace(/\t/g, ' ');
 
     // ── Step 3: split, clip to the recent window, enforce output budgets ────
     const rows = clean.split('\n').map(row => row.trimEnd());

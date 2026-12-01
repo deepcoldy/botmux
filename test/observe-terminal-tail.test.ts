@@ -219,4 +219,102 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out).not.toContain('zzz');
     expect(out.length).toBeLessThanOrEqual(OBSERVE_TAIL_MAX_LINE_CHARS);
   });
+
+  it('masks a token-shape secret the terminal wrapped onto the next row', () => {
+    const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10).join('\n');
+    expect(out).not.toContain('ghp_0123456789abcd');
+    expect(out).not.toContain('efGHJKL99887766zz');
+    expect(out).toContain('row above');
+    expect(out).toContain('row below');
+  });
+
+  it('does not treat ordinary prose below a redacted row as a continuation', () => {
+    const raw = ['line with ghp_0123456789abcdef and more text', 'Retrying request after backoff', 'done'].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10).join('\n');
+    expect(out).not.toContain('ghp_');
+    expect(out).toContain('Retrying request after backoff');
+    expect(out).toContain('done');
+  });
+
+  it('masks an env secret split by a hard terminal wrap across two rows', () => {
+    const secret = 'sess-abc-123-xyz-value-extra';
+    const raw = ['using sess-abc-123-xyz', '-value-extra now', 'done'].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10, { env: { SESSION_TOKEN: secret } }).join('\n');
+    expect(out).not.toContain('sess-abc-123-xyz');
+    expect(out).not.toContain('-value-extra');
+    expect(out).toContain('now');
+    expect(out).toContain('done');
+  });
+
+  it('leaves a coincidental prefix alone when the next row is not the secret continuation', () => {
+    const raw = ['using sess-abc-123-xyz', 'completely different next row'].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10, {
+      env: { SESSION_TOKEN: 'sess-abc-123-xyz-value-extra' },
+    }).join('\n');
+    expect(out).toContain('completely different next row');
+  });
+
+  it('masks an env needle row together with its token-shaped wrapped continuation', () => {
+    const raw = ['line with env-injected-secret-value', 'Wz9-continuation-7788 tail', 'done'].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10, {
+      env: { OBSERVE_TOKEN: 'env-injected-secret-value' },
+    }).join('\n');
+    expect(out).not.toContain('env-injected-secret-value');
+    expect(out).not.toContain('Wz9-continuation-7788');
+    expect(out).toContain('tail');
+  });
+
+  it('consumes a quoted credential assignment whole, including spaces in the value', () => {
+    // A \S+-only value matcher masks just the first word and leaves the rest of
+    // the quoted secret plus its dangling closing quote in the output; every
+    // tail word below must therefore be asserted individually.
+    const spacedCases = [
+      'API_TOKEN="secret value with spaces here"',
+      "API_TOKEN='secret value with spaces here'",
+      'export API_TOKEN="secret value with spaces here"',
+      'API_TOKEN="correct horse battery staple and more words x9"',
+    ];
+    for (const raw of spacedCases) {
+      const out = sanitizeObserveTerminalTail(raw, 5).join('\n');
+      for (const leaked of ['secret', 'value with spaces', 'spaces here', 'correct horse',
+        'battery staple', 'more words x9', '"', "'"]) {
+        expect(out, `for input ${raw}`).not.toContain(leaked);
+      }
+      expect(out).toMatch(/API_TOKEN=(?:\[REDACTED\]|‹hidden›)\s*$/);
+    }
+    // Escaped quote inside the value is still part of the consumed whole.
+    const escaped = sanitizeObserveTerminalTail('API_TOKEN="secret\\"quoted value here"', 5).join('\n');
+    expect(escaped).not.toContain('quoted value here');
+    expect(escaped).not.toContain('"');
+  });
+
+  it('masks complete and cut PGP-style PRIVATE KEY BLOCK markers', () => {
+    const complete = [
+      '-----BEGIN PGP PRIVATE KEY BLOCK-----',
+      'lQOYBF7abc123DEFghiJKLmnoPQRstuVWXyz0123456789',
+      '=AbCd',
+      '-----END PGP PRIVATE KEY BLOCK-----',
+    ].join('\n');
+    const cut = ['prefix', '-----BEGIN PGP PRIVATE KEY BLOCK-----', 'lQOYBF7abc123DEFghiJKLmnoPQRstuVWXyz0123456789'].join('\n');
+    const out = sanitizeObserveTerminalTail(`${complete}\n${cut}`, 20).join('\n');
+    expect(out).not.toContain('lQOYBF7');
+    expect(out).not.toContain('AbCd');
+    expect(out).toContain('REDACTED-PEM');
+    expect(out).toContain('prefix');
+  });
+
+  it('masks a PEM body whose BEGIN marker was cut above the captured window', () => {
+    // No BEGIN row: the failure-sanitizer's END-anchored recovery must still
+    // hide the base64 rows directly above the END marker.
+    const raw = [
+      'Qz7Xk9PL2mN4wV8rT3yB6hJ5aZQz7Xk9PL2mN4wV8rT3yB6hJ5aZQz7Xk9PL2mN4',
+      'wV8rT3yB6hJ5aZ=',
+      '-----END RSA PRIVATE KEY-----',
+      'after',
+    ].join('\n');
+    const out = sanitizeObserveTerminalTail(raw, 10).join('\n');
+    expect(out).not.toContain('Qz7Xk9PL2mN4');
+    expect(out).toContain('after');
+  });
 });
