@@ -18471,6 +18471,15 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            const listenerRaw = ds.messageListenerPassthrough;
+            // A buffered raw command gains the replacement's generation only at
+            // actual replay. A newer business input keeps the old marker superseded.
+            if (sent !== false && ds.worker === worker && message.type === 'raw_input'
+              && ds.session.messageListenerAutoClose && listenerRaw
+              && listenerRaw.turnId === message.turnId
+              && listenerRaw.previousInputTurnId === ds.lastCliInputTurnId) {
+              ds.messageListenerPassthrough = { ...listenerRaw, workerGeneration: ds.workerGeneration };
+            }
             if (onIpcDispatched && sent !== false && ds.worker === worker && canForkRegisteredSession(ds)) {
               onIpcDispatched();
             }
