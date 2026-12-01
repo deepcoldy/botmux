@@ -229,7 +229,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       expect(r.content).toBe('');
     });
     // Durable persistence with EMPTY content.
-    expect(recordCompletedMock).toHaveBeenCalledWith(
+    expect(recordCompletedStrictMock).toHaveBeenCalledWith(
       'sid-async-settle', 'turn-silent', '', expect.any(Number), 'app_test',
     );
     // Worker-exit convergence entry dropped (by triggerId) so a later graceful exit can't retro-fail it.

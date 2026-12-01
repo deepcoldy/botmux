@@ -31,6 +31,8 @@ import { localHttpOrigin } from '../src/core/dashboard-url.js';
 import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
+import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
+import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
@@ -141,6 +143,7 @@ vi.mock('../src/services/session-store.js', () => ({
 }));
 
 vi.mock('../src/services/frozen-card-store.js', () => ({
+  deleteFrozenCards: vi.fn(),
   loadFrozenCards: vi.fn(() => new Map()),
   saveFrozenCards: vi.fn(),
 }));
@@ -182,7 +185,7 @@ import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { EventEmitter } from 'node:events';
 import { homedir, tmpdir } from 'node:os';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   acceptVcMeetingDelivery,
@@ -2743,15 +2746,75 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
   });
 
-  it('HTTP steer: an http_async steer group fans the REAL final out to the superseded member (in-memory + durable, no Lark)', async () => {
-    // options.steer over the HTTP control API: member 1 is the root riff task
-    // (http_async, polling trigger-result by its own triggerId), member 2 is the
-    // steer follow-up that merged into the active codex turn. Member 1 settles
-    // steer_superseded (parked, NOT delivered); the real final for member 2 must
-    // resolve BOTH members with the merged answer and drain the ledger.
+  // Swap only the trigger file, leaving both the original durable records and
+  // the session store intact. The real async store now encounters EISDIR.
+  function blockTriggerFile(ds: DaemonSession): () => void {
+    const path = join(config.session.dataDir, 'async-triggers', ds.session.sessionId + '.json');
+    renameSync(path, path + '.bak');
+    mkdirSync(path);
+    return () => {
+      rmSync(path, { recursive: true });
+      renameSync(path + '.bak', path);
+    };
+  }
+
+  function coldResult(ds: DaemonSession, turnId: string, storedStatus: 'open' | 'closed') {
+    return resolveAsyncTriggerState({
+      sessionId: ds.session.sessionId, chatId: ds.chatId, liveActive: false, storedStatus,
+      requestedTriggerId: turnId, persisted: asyncTriggerStore.lookup(ds.session.sessionId, turnId),
+    });
+  }
+
+  it.each([false, true])('keeps durable evidence after a silent write failure (close confirmed: %s)', async closeConfirmed => {
+    const sessions = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
+    const ds = makeDs();
+    sessions.init(ds.larkAppId);
+    ds.chatId = 'http_async_fixture';
+    ds.session = sessions.createSession(ds.chatId, 'om_silent', 'silent fixture');
+    const closeSession = vi.fn(async () => {
+      if (closeConfirmed) sessions.closeSession(ds.session.sessionId, { cleanupBridgeMarkers: false });
+      return closeConfirmed;
+    });
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession });
+    const turnId = 'silent-turn';
+    ds.asyncTriggerResults = new Map([[turnId, { status: 'pending', createdAt: 1 }]]);
+    const stamp = { ownerLarkAppId: ds.larkAppId, key: 'k', kind: 'turn' as const, workerGeneration: 1 };
+    ds.idempotentAsyncTurns = new Map([[turnId, stamp], ['sibling', { ...stamp, key: 'other' }]]);
+    asyncTriggerStore.recordPending(ds.session.sessionId, turnId, Date.now(), ds.larkAppId);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const terminal = () => (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'completed',
+      outputDisposition: 'nothing_to_send',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    const restore = blockTriggerFile(ds);
+    try {
+      terminal();
+      await vi.waitFor(() => expect(closeSession).toHaveBeenCalledWith(ds));
+      expect(ds.asyncTriggerResults.get(turnId)?.status).toBe('pending');
+      expect(ds.idempotentAsyncTurns.has(turnId)).toBe(true);
+    } finally {
+      restore();
+    }
+    // Reopen SQLite with no in-memory projection, exactly as on daemon boot.
+    sessions.init(ds.larkAppId, { owner: false });
+    const statusAfterRestart = sessions.getSession(ds.session.sessionId)?.status;
+    expect(statusAfterRestart).toBe(closeConfirmed ? 'closed' : 'active');
+    expect(coldResult(ds, turnId, statusAfterRestart === 'closed' ? 'closed' : 'open').state)
+      .toBe(closeConfirmed ? 'failed' : 'running');
+    sessions.init(ds.larkAppId, { owner: false });
+    if (closeConfirmed) return;
+    terminal();
+    await vi.waitFor(() => expect(ds.asyncTriggerResults.get(turnId)?.status).toBe('completed'));
+    expect(coldResult(ds, turnId, 'open')).toMatchObject({ state: 'completed', output: { content: '' } });
+    expect(ds.idempotentAsyncTurns.has(turnId)).toBe(false);
+    expect(ds.idempotentAsyncTurns.has('sibling')).toBe(true);
+  });
+
+  async function prepareHttpSteerGroup() {
     const sessionReply = vi.fn(async () => 'om_delivered');
+    const closeSession = vi.fn(async () => false);
     initWorkerPool({
-      sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+      sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession,
     });
     const ds = makeDs();
     ds.session.sessionId = 'sid-http-steer-async';
@@ -2793,12 +2856,18 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       entries: [{ dispatchId: 'd-http-grp-2', turnId: 'turn-http-grp-2' }],
     } satisfies Extract<WorkerToDaemon, { type: 'codex_app_dispatch_transition' }>);
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger?.[0]?.state).toBe('prepared'));
-    (ds.worker as any).emit('message', {
+    const finish = () => (ds.worker as any).emit('message', {
       type: 'final_output', sessionId: ds.session.sessionId,
       content: 'merged answer', lastUuid: 'uuid-http-grp-2', turnId: 'turn-http-grp-2',
       codexAppSettlement: { requestId: 'settle-http-grp-2', generation: 'gen-http-grp', seq: 2, dispatchId: 'd-http-grp-2' },
     } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>);
 
+    return { ds, sessionReply, closeSession, finish };
+  }
+
+  it('HTTP steer: an http_async steer group fans the REAL final out to the superseded member (in-memory + durable, no Lark)', async () => {
+    const { ds, sessionReply, finish } = await prepareHttpSteerGroup();
+    finish();
     // The real final resolves BOTH members with the merged answer.
     await vi.waitFor(() => expect(ds.asyncTriggerResults.get('turn-http-grp-1')?.status).toBe('completed'));
     expect(ds.asyncTriggerResults.get('turn-http-grp-1')?.content).toBe('merged answer');
@@ -2811,11 +2880,80 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger ?? []).toEqual([]));
     expect(sessionReply).not.toHaveBeenCalled(); // HTTP-only group never touches Lark
     // Durable fan-out: the superseded triggerId itself is a completed record.
-    const { lookup } = await import('../src/services/async-trigger-store.js');
-    const persisted1 = lookup(ds.session.sessionId, 'turn-http-grp-1');
+    const persisted1 = asyncTriggerStore.lookup(ds.session.sessionId, 'turn-http-grp-1');
     expect(persisted1?.result.status).toBe('completed');
     expect(persisted1?.result.content).toBe('merged answer');
     expect(persisted1?.result.usage).toBeUndefined();
+  });
+
+  it.each(['interrupted', 'failed'] as const)('HTTP steer: preserves a parked member already durably %s', async status => {
+    const { ds, finish, sessionReply, closeSession } = await prepareHttpSteerGroup();
+    const turnId = 'turn-http-grp-1';
+    if (status === 'interrupted') {
+      asyncTriggerStore.recordInterruptedStrict(ds.session.sessionId, turnId, Date.now(), ds.larkAppId);
+    } else {
+      asyncTriggerStore.recordTerminalFailureStrict(ds.session.sessionId, turnId, Date.now(), ds.larkAppId, 'provider_error');
+    }
+    finish();
+    await vi.waitFor(() => expect(ds.asyncTriggerResults?.get('turn-http-grp-2')?.status).toBe('completed'));
+    await vi.waitFor(() => expect(ds.asyncTriggerResults?.has(turnId)).toBe(false));
+    expect(coldResult(ds, turnId, 'open').state).toBe(status);
+    expect(ds.idempotentAsyncTurns?.has(turnId)).toBe(false);
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('HTTP steer: a stale in-memory completion cannot mask a durably interrupted member', async () => {
+    const { ds, finish, closeSession } = await prepareHttpSteerGroup();
+    const turnId = 'turn-http-grp-1';
+    asyncTriggerStore.recordInterruptedStrict(ds.session.sessionId, turnId, Date.now(), ds.larkAppId);
+    ds.asyncTriggerResults!.set(turnId, { status: 'completed', content: 'stale answer', createdAt: 1, completedAt: 2 });
+    finish();
+    await vi.waitFor(() => expect(ds.idempotentAsyncTurns?.has(turnId)).toBe(false));
+    const result = resolveAsyncTriggerState({
+      sessionId: ds.session.sessionId, chatId: ds.chatId, liveActive: true, requestedTriggerId: turnId,
+      memResult: ds.asyncTriggerResults?.get(turnId), memTriggerId: turnId,
+      persisted: asyncTriggerStore.lookup(ds.session.sessionId, turnId),
+    });
+    expect(result.state).toBe('interrupted');
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('HTTP steer: retains diagnostics for the very same durable provider failure', async () => {
+    const { ds, finish, closeSession } = await prepareHttpSteerGroup();
+    const turnId = 'turn-http-grp-1';
+    const failedAt = Date.now();
+    asyncTriggerStore.recordTerminalFailureStrict(ds.session.sessionId, turnId, failedAt, ds.larkAppId, 'provider_error');
+    ds.asyncTriggerResults!.set(turnId, { status: 'failed', createdAt: 1, failedAt,
+      terminalErrorCode: 'provider_error', terminalErrorDetail: 'provider diagnostic' });
+    finish();
+    await vi.waitFor(() => expect(ds.idempotentAsyncTurns?.has(turnId)).toBe(false));
+    expect(ds.asyncTriggerResults?.get(turnId)?.terminalErrorDetail).toBe('provider diagnostic');
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('HTTP steer: a write failure confined to the parked member keeps its convergence stamp', async () => {
+    const { ds, finish, closeSession } = await prepareHttpSteerGroup();
+    const turnId = 'turn-http-grp-1';
+    // The real successor is durable before the ledger is drained. Make only
+    // the subsequent mirrored write encounter an unavailable trigger file.
+    let restore: (() => void) | undefined;
+    updateSessionMock.mockImplementation(() => {
+      if (!restore && ds.session.codexAppDispatchLedger?.length === 0) restore = blockTriggerFile(ds);
+    });
+    try {
+      finish();
+      await vi.waitFor(() => expect(closeSession).toHaveBeenCalledWith(ds));
+      expect(ds.idempotentAsyncTurns?.has(turnId)).toBe(true);
+      expect(ds.asyncTriggerResults?.get(turnId)?.status).toBe('pending');
+    } finally {
+      updateSessionMock.mockReset();
+      restore?.();
+    }
+    expect(asyncTriggerStore.lookup(ds.session.sessionId, turnId)?.result).toMatchObject({
+      status: 'pending', steerParkedBy: 'turn-http-grp-2',
+    });
+    expect(coldResult(ds, 'turn-http-grp-2', 'open')).toMatchObject({ state: 'completed', output: { content: 'merged answer' } });
   });
 
   it('HTTP steer: an http_wait steer group resolves the superseded member\'s open wait promise with the merged answer', async () => {
