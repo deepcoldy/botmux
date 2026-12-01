@@ -343,19 +343,22 @@ describe('triggerSessionTurn rootMessageId target', () => {
         content: 'From chat', turnId: 'om_fixture_owner', trustedCaller: turn.trustedCaller,
         turnCallerOpenId: turn.turnCallerOpenId,
       };
+      const originalLarkInput = structuredClone(ownerLarkInput);
+      const originalTrigger = structuredClone(turn);
       const queue = [ownerLarkInput];
-      expect(mergeQueuedCliInput(queue, turn)).toBe(true);
-      expect(queue[0]?.structuredSourceTurnIds).toEqual(['om_fixture_owner', result.triggerId]);
-      expect(queue[0]?.turnCallerOpenId).toBe('ou_fixture_owner');
+      expect(mergeQueuedCliInput(queue, turn)).toBe(false);
+      expect(queue).toEqual([originalLarkInput]);
+      expect(turn).toEqual(originalTrigger);
       const reverseQueue = [{ ...turn }];
-      expect(mergeQueuedCliInput(reverseQueue, {
+      const laterLarkInput = {
         ...ownerLarkInput, turnId: 'om_fixture_later', structuredSourceTurnIds: undefined,
-      })).toBe(true);
-      expect(reverseQueue[0]?.turnId).toBe(turn.turnId);
-      expect(reverseQueue[0]?.structuredSourceTurnIds).toEqual([turn.turnId, 'om_fixture_later']);
+      };
+      expect(mergeQueuedCliInput(reverseQueue, laterLarkInput)).toBe(false);
+      expect(reverseQueue).toEqual([originalTrigger]);
+      expect(laterLarkInput).toEqual({ ...originalLarkInput, turnId: 'om_fixture_later' });
       recordSessionTurnInput({
         dataDir: config.session.dataDir, sessionId: ds.session.sessionId, turnId: turn.turnId!,
-        sourceTurnIds: queue[0]?.structuredSourceTurnIds, input: queue[0]!.content, cliId,
+        sourceTurnIds: turn.structuredSourceTurnIds, input: turn.content, cliId,
       });
       expect(readSessionTurns(config.session.dataDir, ds.session.sessionId, 0, 100).turns
         .find(entry => entry.turnId === turn.turnId)?.inbound).toEqual([{

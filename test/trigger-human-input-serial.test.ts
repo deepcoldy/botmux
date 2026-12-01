@@ -4,6 +4,7 @@ import { inputForcesSerialTurn, mergeQueuedCliInput, resetPreservingPendingCliIn
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { AsyncSerialQueue } from '../src/utils/async-serial-queue.js';
 import { runAdoptQueuedWriteSequence } from '../src/services/adopt-input-sequence.js';
+import { deferred } from './helpers/feedback-deferred.js';
 
 const caller = { requestUserOpenId: 'ou_human', requestLarkAppId: 'app', senderType: 'user' as const };
 
@@ -41,7 +42,12 @@ describe('real inbound turns behind a trigger', () => {
     try {
       const activeTurnAuthority = new ActiveTurnAuthority();
       const adoptWriteQueue = new AsyncSerialQueue();
-      const blocker = adoptWriteQueue.run(() => new Promise<void>(resolve => setTimeout(resolve, 200)));
+      const blockerStarted = deferred<void>();
+      const triggerStarted = deferred<void>();
+      const blocker = adoptWriteQueue.run(() => new Promise<void>(resolve => {
+        setTimeout(resolve, 200);
+        blockerStarted.resolve();
+      }));
       const scope: Record<string, any> = {
         activeTurnAuthority, inputForcesSerialTurn, adoptWriteQueue, runAdoptQueuedWriteSequence,
         pendingAdoptMessages: [], pendingAdoptTriggerInputs: new Set(), backend: {},
@@ -53,7 +59,10 @@ describe('real inbound turns behind a trigger', () => {
           if (turnId === 'trg_queued') {
             activeTurnAuthority.reserve({ turnId, caller });
             activeTurnAuthority.markStarted({ turnId, caller });
-            await new Promise(resolve => setTimeout(resolve, 500));
+            await new Promise<void>(resolve => {
+              setTimeout(resolve, 500);
+              triggerStarted.resolve();
+            });
           }
           return 'completed';
         },
@@ -66,7 +75,11 @@ describe('real inbound turns behind a trigger', () => {
       const trigger = admit(item('trg_queued'));
       const earlyIds = Array.from({ length: earlyCount }, (_, index) => `om_early_${index}`);
       const early = earlyIds.map(turnId => admit(item(turnId)));
+      // The Promise mutex registers each delay after its task starts. Advancing
+      // Bun's fake clock before registration shifts that delay into the future.
+      await blockerStarted.promise;
       await vi.advanceTimersByTimeAsync(200);
+      await triggerStarted.promise;
       await admit(item('om_second'));
       await vi.advanceTimersByTimeAsync(500);
       await Promise.all([blocker, trigger, ...early]);
@@ -81,7 +94,11 @@ describe('real inbound turns behind a trigger', () => {
     try {
       const activeTurnAuthority = new ActiveTurnAuthority();
       const adoptWriteQueue = new AsyncSerialQueue();
-      const blocker = adoptWriteQueue.run(() => new Promise<void>(resolve => setTimeout(resolve, 500)));
+      const blockerStarted = deferred<void>();
+      const blocker = adoptWriteQueue.run(() => new Promise<void>(resolve => {
+        setTimeout(resolve, 500);
+        blockerStarted.resolve();
+      }));
       const returned: any[] = [];
       const written: string[] = [];
       const scope: Record<string, any> = {
@@ -102,6 +119,7 @@ describe('real inbound turns behind a trigger', () => {
       const run = loadWorkerFunction<(item: any, requeue: () => void) => Promise<string>>('runAdoptMessageForCapturedGeneration', scope);
       const items = ['trg_queued', 'om_first', 'om_second'].map(turnId => ({ turnId, content: turnId, trustedCaller: caller }));
       const runs = items.map(item => run(item, () => returned.push(item)));
+      await blockerStarted.promise;
       await vi.advanceTimersByTimeAsync(500);
       await blocker;
       expect(await Promise.all(runs)).toEqual(['completed', 'stale-before-write', 'stale-before-write']);

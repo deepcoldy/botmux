@@ -14,10 +14,9 @@
  * and a gate that always fires turn a test red (reverse-mutation discipline).
  *
  * worker.ts and daemon.ts are process entrypoints — importing them installs IPC
- * and signal handlers in Vitest — so their two gates are pinned as source
- * structure. The
- * authority semantics those gates depend on are then exercised for real against
- * ActiveTurnAuthority itself.
+ * and signal handlers in Vitest. Admission is exercised through the worker
+ * function harness; the remaining entrypoint wiring is pinned as source
+ * structure. Authority semantics are exercised against ActiveTurnAuthority.
  */
 import { readFileSync } from 'node:fs';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,6 +31,7 @@ import {
   readGlobalConfig,
 } from '../src/global-config.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
 import {
   buildBotmuxShellHints,
   buildBotmuxSystemPromptText,
@@ -167,7 +167,7 @@ describe('XPI switch — worker.ts authority gates (source-pinned)', () => {
   // 消息无法 settle、还会触发暂存提示的自激环；关闭态必须完全回到 #1348 之前的投递：worker 不拒绝、不抛
   // `turn authority mismatch`，而是接管 turn envelope。这些闸都在 worker.ts 入口模块（import 即安装 IPC/信号
   // 处理）的闭包里，没有行为 seam；接管语义本身由下方 'adoption semantics against the real authority' 覆盖。
-  it('every worker authority gate yields to the live switch before rejecting or throwing', () => {
+  it('keeps envelope adoption and start gates connected to the live switch', () => {
     // The switch is read live from the shared accessor, never hardwired (#1424 mutation gap).
     const isolationOn = workerFn('crossPrincipalIsolationOn');
     expect(isolationOn).toContain('isCrossPrincipalInterruptionEnabled()');
@@ -175,10 +175,8 @@ describe('XPI switch — worker.ts authority gates (source-pinned)', () => {
     expect(workerSource).toMatch(
       /import \{[^}]*\bisCrossPrincipalInterruptionEnabled\b[^}]*\} from '\.\/global-config\.js';/s,
     );
-    // OFF: the only call that can reject an ordinary input is never reached.
-    const blocks = workerFn('activeTurnBlocks');
-    expect(blocks.indexOf('crossPrincipalIsolationOn()')).toBeGreaterThan(-1);
-    expect(blocks.indexOf('crossPrincipalIsolationOn()')).toBeLessThan(blocks.indexOf('activeTurnAuthority.blocks('));
+    // Ordinary admission and trigger serialization are exercised below against
+    // the real worker gate; their branches need not share a source-text order.
     // OFF: reserve / markStarted adopt before they reject or throw.
     const reserve = workerFn('reserveActiveTurn');
     expect(reserve.indexOf('adoptActiveTurnWhenIsolationOff(')).toBeGreaterThan(-1);
@@ -206,6 +204,32 @@ describe('XPI switch — adoption semantics against the real authority', () => {
     requestLarkAppId: 'cli_app',
     senderType: 'user' as const,
   };
+
+  it.each([
+    ['om_active', false, A, false],
+    ['om_active', false, B, false],
+    ['om_active', true, A, false],
+    ['om_active', true, B, true],
+    ['trg_active', false, A, true],
+    ['trg_active', false, B, true],
+    ['trg_active', true, A, true],
+    ['trg_active', true, B, true],
+  ] as const)('checks real input behind %s with XPI=%s and caller=%j (blocked=%s)', (turnId, isolation, caller, blocked) => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    activeTurnAuthority.reserve({ turnId, caller: A });
+    activeTurnAuthority.markStarted({ turnId, caller: A });
+    const before = activeTurnAuthority.snapshot();
+    const scope: Record<string, any> = {
+      activeTurnAuthority, inputForcesSerialTurn,
+      crossPrincipalIsolationOn: () => isolation,
+    };
+    scope.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', scope);
+    const blocks = loadWorkerFunction<(input: unknown) => boolean>('activeTurnBlocks', scope);
+    expect(blocks({ turnId: 'om_next', trustedCaller: caller })).toBe(blocked);
+    expect(activeTurnAuthority.snapshot()).toEqual(before);
+    activeTurnAuthority.clear();
+    expect(blocks({ turnId: 'om_next', trustedCaller: caller })).toBe(false);
+  });
 
   it('a second principal is refused by every entry point while A owns the turn', () => {
     // This is what the switch turns off — pinned so the OFF case below is
