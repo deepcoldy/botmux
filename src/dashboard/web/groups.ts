@@ -243,7 +243,9 @@ export async function copyChatRoles(
       const body = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(String(body?.error ?? `HTTP ${r.status}`));
       const content = typeof body?.content === 'string' ? body.content : '';
-      if (!body?.hasRole || !content.trim()) {
+      if (body?.ok === false || typeof body?.hasRole !== 'boolean' || (body.chatId !== undefined && body.chatId !== sourceChatId)
+        || (body.hasRole && !content.trim())) throw new Error('source_role_unconfirmed');
+      if (!body.hasRole) {
         result.skipped.push(larkAppId);
         return;
       }
@@ -253,7 +255,10 @@ export async function copyChatRoles(
         body: JSON.stringify(roleCopyPayload(content, body)),
       });
       const putBody = await put.json().catch(() => ({}));
-      if (!put.ok || putBody?.ok === false) throw new Error(String(putBody?.error ?? `HTTP ${put.status}`));
+      if (!put.ok) throw new Error(String(putBody?.error ?? `HTTP ${put.status}`));
+      if (putBody?.ok !== true || (putBody.chatId !== undefined && putBody.chatId !== targetChatId)) {
+        throw new Error(String(putBody?.error ?? 'role_copy_unconfirmed'));
+      }
       result.copied.push(larkAppId);
     } catch (error) {
       result.failed.push({ larkAppId, error: error instanceof Error ? error.message : String(error) });
