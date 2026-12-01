@@ -379,6 +379,113 @@ describe('ManageDialog — leave receipts', () => {
     }
   });
 
+  it('reports an HTTP error envelope, keeps the selection, and retries after the guard resets', async () => {
+    const room = chat([member('cli_a'), member('cli_b')]);
+    let posts = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      posts += 1;
+      if (posts === 1) return json({ error: 'upstream_boom' }, 500);
+      return json({ result: [{ larkAppId: 'cli_a', ok: true }, { larkAppId: 'cli_b', ok: true }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      for (const input of view.root.findAllByProps({ name: 'leave-bot' })) {
+        await act(async () => input.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+      }
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(posts).toBe(1);
+      expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('upstream_boom'), { kind: 'error' });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(view.root.findAllByProps({ name: 'leave-bot' }).map(box => box.props.checked)).toEqual([true, true]);
+
+      // The finally block released the duplicate-click guard, so a retry issues one POST and closes.
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(posts).toBe(2);
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('cli_a'), { kind: 'success' });
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
+  it('reports a network rejection, keeps the selection, and can retry successfully', async () => {
+    const room = chat([member('cli_a')]);
+    let posts = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      posts += 1;
+      if (posts === 1) throw new Error('socket hang up');
+      return json({ result: [{ larkAppId: 'cli_a', ok: true }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose,
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }) }));
+    });
+    try {
+      await act(async () => view.root.findByProps({ name: 'leave-bot' }).props.onChange({ currentTarget: { checked: true } }));
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('socket hang up'), { kind: 'error' });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(view.root.findByProps({ name: 'leave-bot' }).props.checked).toBe(true);
+
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(posts).toBe(2);
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
+  it('warns when the group list reload fails after all leaves confirmed but still closes', async () => {
+    const room = chat([member('cli_a'), member('cli_b')]);
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({});
+      return json({ result: [{ larkAppId: 'cli_a', ok: true }, { larkAppId: 'cli_b', ok: true }] });
+    }));
+    vi.mocked(confirm).mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
+    const onClose = vi.fn();
+    const onReloadGroups = vi.fn(async () => { throw new Error('reload boom'); });
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      view = TestRenderer.create(React.createElement(ManageDialog, { chat: room, tr, onClose, onReloadGroups }));
+    });
+    try {
+      for (const input of view.root.findAllByProps({ name: 'leave-bot' })) {
+        await act(async () => input.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+      }
+      await act(async () => view.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      await flush();
+      expect(onReloadGroups).toHaveBeenCalledOnce();
+      expect(toast).toHaveBeenLastCalledWith('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(confirm).mockResolvedValue(false);
+      await act(async () => view.unmount());
+    }
+  });
+
 });
 
 describe('ManageDialog — tabs show their content directly', () => {
