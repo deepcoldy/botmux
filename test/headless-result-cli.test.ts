@@ -30,7 +30,11 @@ beforeEach(async () => {
     // probers may GET / on every newly bound random port (Go-http-client,
     // Host 127.0.0.1 then localhost); recording those ambient probes would
     // make the exact request arrays fail on machines running such a hook.
-    if (req.url?.startsWith('/api/')) requests.push(`${req.method} ${req.url}`);
+    if (!req.url?.startsWith('/api/')) {
+      res.writeHead(404).end();
+      return;
+    }
+    requests.push(`${req.method} ${req.url}`);
     const [status, body]: [number, object] = req.method === 'POST' && req.url === '/api/trigger'
       ? [202, triggerReply]
       : replies.length > 1 ? replies.shift()! : replies[0] ?? [500, { error: 'unexpected_request' }];
@@ -98,6 +102,10 @@ it('returns a malformed lookup error immediately without polling it as a running
 
 it('recovers a transient read failure and keeps polling a healthy running task', async () => {
   replies = [[503, { ok: false, error: 'temporarily unavailable' }], [200, { ok: true, state: 'running' }], [200, { ok: true, state: 'completed', output: { content: 'done' } }]];
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('missing test port');
+  const probe = await fetch(`http://127.0.0.1:${address.port}/`);
+  expect(probe.status).toBe(404);
   const result = await cli('wait', id, '--timeout', '5');
   expect(result).toMatchObject({ code: 0, body: { state: 'completed', output: { content: 'done' } } });
   expect(requests).toEqual([get, get, get]);
