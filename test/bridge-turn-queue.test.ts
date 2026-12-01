@@ -3396,6 +3396,70 @@ describe('Claude background-task wake turns', () => {
     expect(wake?.assistantUuids).toEqual(['r3b-wake-final']);
   });
 
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'w-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'w-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'w-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'pre-text wake clears the buffered tool identity at the %s boundary before headless synthesis',
+    (_label, hookEv) => {
+      // The wake is armed but has no visible text yet (collecting === null);
+      // the split tool response identity lives on pendingBackgroundWake. A
+      // Stop-hook forced continuation is a response boundary there too: the
+      // buffered id must be dropped so the same-id final synthesises a
+      // settleable headless wake turn instead of sticking to the old tool.
+      const q = new BridgeTurnQueue();
+      markLark(q, 'om_r5_wake_hook', '盯一下后台任务');
+      const t = Date.now();
+      const isoAt = (ms: number) => new Date(ms).toISOString();
+      q.ingest([
+        user('r5-launch-user', '盯一下后台任务', isoAt(t)),
+        { type: 'assistant', uuid: 'r5-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+        { type: 'user', uuid: 'r5-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+          toolUseResult: { backgroundTaskId: 'task-r5' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+        { type: 'assistant', uuid: 'r5-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+      ]);
+      q.noteDurationMarkerWaitExpired();
+      q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+      q.ingest([{ type: 'user', uuid: 'r5-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+        promptSource: 'system',
+        message: { role: 'user', content: '<task-notification>\n<task-id>task-r5</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+      // Text-less tool block of the wake response is buffered on the wake.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+          content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+      // Stop-hook forced continuation arrives while still pre-text.
+      q.ingest([hookEv]);
+      // The post-continuation visible final reuses message id w1.
+      q.ingest([{ type: 'assistant', uuid: 'r5-wake-final', timestamp: isoAt(t + 1_400), isSidechain: false,
+        message: { id: 'w1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      const wake = ready.find(turn => turn.isBackgroundWake);
+      expect(wake).toMatchObject({
+        isBackgroundWake: true,
+        replyAnchorTurnId: 'om_r5_wake_hook',
+        terminalOutcome: { status: 'completed' },
+      });
+      expect(wake?.assistantUuids).toEqual(['r5-wake-final']);
+    },
+  );
+
   it('reconciles a pre-text tool result against the armed wake buffer before suffix synthesis', () => {
     // When the tool result lands while the wake is still in its text-less
     // pre-text phase, its tool id must leave the wake buffer so the headless

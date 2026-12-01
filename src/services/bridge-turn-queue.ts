@@ -1566,6 +1566,10 @@ export class BridgeTurnQueue {
                   live.manualCompactPending = false;
                   live.activitySeq++;
                 }
+              } else if (this.pendingBackgroundWake) {
+                // Pre-text armed wake (no visible text yet): the continuation
+                // boundary invalidates the buffered tool response identity.
+                this.pendingBackgroundWake.toolResponseId = undefined;
               }
             } else if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
               if ((ev as any).isCompactSummary === true) {
@@ -1663,6 +1667,10 @@ export class BridgeTurnQueue {
               live.manualCompactPending = false;
               live.activitySeq++;
             }
+          } else if (this.pendingBackgroundWake) {
+            // Pre-text armed wake: drop the buffered identity at the attachment
+            // continuation boundary so the later headless synthesis is fresh.
+            this.pendingBackgroundWake.toolResponseId = undefined;
           }
         } else if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
           const live = this.recordChainUuid(this.collecting, uuid, ev);
@@ -2058,6 +2066,10 @@ export class BridgeTurnQueue {
           } else if (!this.collecting && this.recentUnobservedTurn
             && matchesRecentUnobservedLineage(ev, sourceJsonlPath, this.recentUnobservedTurn, Date.now())) {
             this.extendRecentUnobservedChain(uuid, ev);
+          } else if (!this.collecting && this.pendingBackgroundWake && isClaudeStopHookBlockingSummary(ev)) {
+            // Pre-text armed wake: the blocking summary is a continuation
+            // boundary; invalidate the buffered tool response identity.
+            this.pendingBackgroundWake.toolResponseId = undefined;
           }
         } else if (ev.subtype !== 'away_summary') {
           if (this.collecting && !this.collecting.terminalObserved && !this.collecting.closedByDurationMarker) {
