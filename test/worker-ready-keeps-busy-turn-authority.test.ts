@@ -107,6 +107,23 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
   });
 
+  it('retires the started carry when real prompt evidence arrives during the ready-gate settle', () => {
+    // R4 variant: the idle edge is deferred inside settleThenFlush
+    // (isSettlingFirstFlush) and the settle completion later calls a
+    // source-less markPromptReady() through the marker branch with no second
+    // idle report; the carry retirement must happen at this evidence edge.
+    const h = harness();
+    h.isSettlingFirstFlush = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)('screen');
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Resumed conversation already holds 1 started input(s)'));
+  });
+
   it('keeps it while background agents of the turn are still running', () => {
     const h = harness({ backgroundAgents: 1 });
     loadWorkerFunction('markPromptReady', h)();
