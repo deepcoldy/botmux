@@ -393,6 +393,7 @@
   "test/session-context-observation.test.ts",
   "test/session-contract-gateway.test.ts",
   "test/session-contract-recovery.test.ts",
+  "test/session-env-host-source.test.ts",
   "test/session-env-host.test.ts",
   "test/session-env-store.test.ts",
   "test/session-group-birth-anchor.test.ts",
