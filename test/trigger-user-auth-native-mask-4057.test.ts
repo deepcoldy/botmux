@@ -12,6 +12,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -36,8 +37,41 @@ let root: string;
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-native-mask-4057-')));
 });
+/**
+ * Remove the mkdtemp root even when a bwrap e2e chmods an empty mask dir to
+ * 0o000. Bun's recursive rm does not retry on EACCES and CI runs as a non-root
+ * user, so the mode-000 child would make afterEach fail; local root runs bypass
+ * DAC and never reproduced it. Restore owner bits first (best effort).
+ */
+function rmTmpRoot(dir: string): void {
+  const restore = (cur: string): void => {
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = join(cur, e.name);
+      try {
+        if (e.isDirectory()) {
+          chmodSync(full, 0o700);
+          restore(full);
+        } else {
+          chmodSync(full, 0o600);
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+    try { chmodSync(cur, 0o700); } catch { /* best effort */ }
+  };
+  restore(dir);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  rmTmpRoot(root);
 });
 
 function basePolicyCtx(over: Partial<FsPolicyContext> = {}): FsPolicyContext {
