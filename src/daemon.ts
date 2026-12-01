@@ -558,6 +558,7 @@ import {
 import { runtimeInstallationKey } from './adapters/cli/runtime.js';
 import * as scheduler from './core/scheduler.js';
 import { applyManagedScheduleUpdate, readManagedScheduleUpdate } from './core/schedule-managed-update.js';
+import { buildMessageTriggerRunPrompt, handleScheduleMessageTrigger } from './core/schedule-message-trigger.js';
 import {
   buildUntilDoneRunPrompt,
   isAutoCompletedSchedule,
@@ -35360,6 +35361,33 @@ export function __testOnly_resetDocCommentClaims(): void {
  * 显式绑定模式沿用绑定会话；文档原生 watch 按 commentId 创建可独立关闭的会话，
  * 关闭单个评论会话不会停止整篇文档监听。
  */
+/**
+ * Inbound bot @-mention → message-triggered scheduled task (see
+ * core/schedule-message-trigger.ts). Reads tasks from the host authority store
+ * only; with the store unavailable nothing matches and the message keeps its
+ * ordinary route. A blacklisted sender keeps the ordinary (silent) refusal.
+ */
+async function handleScheduleMessageTriggerInbound(
+  input: Parameters<NonNullable<EventHandlers['handleScheduleMessageTrigger']>>[0],
+): Promise<boolean> {
+  const appId = input.larkAppId;
+  const store = scheduleAuthorityStore;
+  if (!store || !store.isInitialized(appId)) return false;
+  if (evaluateBotTalk(appId, input.chatId, input.sender.openId ?? input.sender.appId,
+    input.sender.unionId, input.sender.appId).reason === 'blocked') return false;
+  return handleScheduleMessageTrigger(input, {
+    listTasks: () => scheduler.getRuntimeTasks().filter(task => (task.larkAppId ?? appId) === appId),
+    getRecord: taskId => store.getRecord(appId, taskId),
+    fire: (taskId, fire) => scheduler.fireTaskByMessage(taskId, fire, appId),
+    reply: async text => {
+      try { await replyMessage(appId, input.messageId, text, 'text'); }
+      catch (err) { logger.warn(`[schedule-message-trigger:${appId}] notice failed: ${err}`); }
+    },
+    text: (key, vars) => tr(key, vars, localeForBot(appId)),
+    log: line => logger.info(`[schedule-message-trigger:${appId}] ${line}`),
+  });
+}
+
 async function handleDocComment(ctx: DocCommentContext): Promise<boolean> {
   return withBotTurnAdmission(
     ctx.larkAppId,
@@ -38535,6 +38563,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       })).ok,
       handlePrincipalLaneMessage: (data, ctx, ownsSession) =>
         handlePrincipalLaneLiveMessage(data, ctx, ownsSession),
+      handleScheduleMessageTrigger: input => handleScheduleMessageTriggerInbound(input),
       handleBotAdded: (chatId, operatorOpenId, appId) => withBotTurnAdmission(
         appId,
         () => handleBotAdded(chatId, operatorOpenId, appId),
@@ -39771,7 +39800,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       throw new Error('schedule authority record missing; refusing unregistered task');
     }
     if (authority.state !== 'active' && !(authority.state === 'paused'
-      && executionContext.trigger === 'dashboard'
+      && (executionContext.trigger === 'dashboard' || executionContext.trigger === 'message')
       && isManualScheduleRun(authority.task, executionContext.runId))) {
       throw new Error(`schedule authority state is ${authority.state}; refusing run`);
     }
@@ -39833,6 +39862,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           ...(errorDetails?.error !== undefined ? { error: errorDetails.error } : {}),
           ...(targetResults !== undefined ? { targetResults } : {}),
           ...(deliveryFailureBaseline ? { deliveryFailureBaseline } : {}),
+          ...(executionContext.triggerMessageId ? { triggerMessageId: executionContext.triggerMessageId } : {}),
         }, effectiveAppId);
       } catch (error) {
         logger.warn(
@@ -39859,7 +39889,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           executionContext.runId,
           iso => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() }),
         );
-        const runPrompt = [additionalPrompt, untilDonePrompt].filter(Boolean).join('\n\n') || undefined;
+        // A message-fired run is told which message fired it; its text and
+        // attachment list ride along as encoded untrusted data.
+        const messageTriggerPrompt = executionContext.trigger === 'message' && executionContext.triggerMessageId
+          ? buildMessageTriggerRunPrompt({ messageId: executionContext.triggerMessageId,
+            senderId: executionContext.triggerSenderId,
+            content: executionContext.triggerMessageContent,
+            attachments: executionContext.triggerMessageAttachments })
+          : undefined;
+        const runPrompt = [additionalPrompt, untilDonePrompt, messageTriggerPrompt].filter(Boolean).join('\n\n') || undefined;
 
         const assertExecutionCurrent = async (targetTask: typeof task, turnId: string) => {
           // Re-read after preconditions/admission waits. A human can

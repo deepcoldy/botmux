@@ -44,7 +44,7 @@ import { buildReplyConsoleUrl } from './core/dashboard-url.js';
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
-import { readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
+import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
@@ -10416,6 +10416,10 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       const chatId = t.chatId ?? '—';
       const rootId = t.rootMessageId ?? '—';
       console.log(`${status} [${t.id}] ${display} | ${t.name}${t.silent ? ' 🔇静默' : ''}${t.followActive ? ' ↷跟随活跃话题' : ''}`);
+      if (t.messageTrigger) {
+        console.log(`   消息触发: ${t.messageTrigger.senderIds.join(', ')} 在 ${t.messageTrigger.chatId.slice(0, 12)}… @ 本 Bot 时执行（${messageTriggerLimitText(t.messageTrigger)}）`);
+        for (const line of messageTriggerFilterLines(t.messageTrigger)) console.log(`     ${line}`);
+      }
       console.log(`   prompt: ${prompt.length > 60 ? prompt.slice(0, 60) + '…' : prompt}`);
       console.log(`   chat: ${chatId.slice(0, 12)}…   thread: ${rootId.slice(0, 16)}…`);
       if (t.calendar !== undefined) {
@@ -10444,7 +10448,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     }
     const rawSchedule = trustedRemoteRunnerRelay ? structuredSchedule : positionalSchedule;
     if (!rawSchedule) {
-      console.error('用法: botmux schedule add <schedule> <prompt> [--id 8位小写十六进制] [--name NAME] [--chat-id CHAT] [--top-level | --topic --root-msg-id ROOT | --new-topic [--topic-title TITLE]] [--follow-active] [--lark-app-id APP] [--workdir DIR] [--run-as OPEN_ID|EMAIL] [--silent] [--model ID] [--reasoning-effort LEVEL] [--until-done [--deadline TIME] [--retry-every DURATION]] [--notify failing,expired]');
+      console.error('用法: botmux schedule add <schedule> <prompt> [--id 8位小写十六进制] [--name NAME] [--chat-id CHAT] [--top-level | --topic --root-msg-id ROOT | --new-topic [--topic-title TITLE]] [--follow-active] [--lark-app-id APP] [--workdir DIR] [--run-as OPEN_ID|EMAIL] [--silent] [--model ID] [--reasoning-effort LEVEL] [--until-done [--deadline TIME] [--retry-every DURATION]] [--notify failing,expired] [--on-message-from ID,... [--trigger-chat-id CHAT] [--trigger-include KW,...] [--trigger-exclude KW,...] [--max-per-hour N] [--max-per-day N]]');
       process.exit(1);
     }
     // prompt may come from positional or --prompt flag
@@ -10632,6 +10636,26 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       ...(untilDoneInput ? { untilDone: untilDoneInput } : {}),
       ...(notify ? { notify } : {}),
     };
+    // --on-message-from: validated now, applied right after creation through
+    // the same managed update route (and the same creator/admin gate) as
+    // `schedule update --on-message-from`.
+    let addMessageTrigger: ReturnType<typeof readMessageTriggerFlags>;
+    try {
+      addMessageTrigger = readMessageTriggerFlags(messageTriggerFlagValues(flag => argValue(rest, flag)), false);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    if (trustedRemoteRunnerRelay && addMessageTrigger) {
+      console.error('botmux schedule refused: --on-message-from is not available through the Remote Runner relay');
+      process.exit(1);
+    }
+    if (addMessageTrigger && (wantsUntilDone || parsed.kind === 'once')) {
+      // Refuse before creating anything: the daemon would refuse the trigger
+      // and leave a task the caller did not want.
+      console.error(scheduleIpcErrorMessage('schedule_message_trigger_lifecycle_unsupported'));
+      process.exit(1);
+    }
 
     let task;
     try {
@@ -10753,6 +10777,29 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       if (task.untilDone.deadline) console.log(`   截止: ${fmt(task.untilDone.deadline)}（到点做最后一次收尾执行，之后关闭）`);
     }
     if (task.notify?.length) console.log(`   通知创建人: ${task.notify.join(', ')}`);
+    if (addMessageTrigger) {
+      let receipt: ManagedScheduleUpdateReceipt | undefined;
+      let failure: string | undefined;
+      try {
+        const response = await postCurrentSessionDaemonRoute({
+          path: SCHEDULE_MANAGED_MUTATE_ROUTE,
+          sessionId: cur?.sessionId ?? '',
+          larkAppId: larkAppId!,
+          body: { action: 'update', id: task.id, larkAppId, messageTrigger: addMessageTrigger },
+        });
+        const body = await response.json() as { ok?: boolean; error?: string; task?: ManagedScheduleUpdateReceipt };
+        if (response.ok && body.ok === true && body.task && 'messageTrigger' in body.task) receipt = body.task;
+        else failure = scheduleIpcErrorMessage(body.error) ?? body.error ?? `HTTP ${response.status}（daemon 可能版本过旧）`;
+      } catch (err) {
+        failure = err instanceof Error ? err.message : String(err);
+      }
+      if (!receipt) {
+        console.error(`⚠️ 任务已创建，但消息触发没有设置成功：${failure}`);
+        console.error(`   处理后可运行 botmux schedule update ${task.id} --on-message-from ${addMessageTrigger.senderIds.join(',')} 重试。`);
+        process.exit(1);
+      }
+      for (const line of messageTriggerReceiptLines(receipt.messageTrigger, receipt.enabled)) console.log(`   ${line}`);
+    }
     if (model || reasoningEffort) {
       console.log(`   模型: ${[model ?? '（bot 默认）', reasoningEffort ? `思考强度 ${reasoningEffort}` : ''].filter(Boolean).join(' / ')}`);
       // Model and effort are CLI process launch arguments, so only a fire that
@@ -10865,6 +10912,11 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         console.error(`⚠️ 当前 Bot daemon 版本过旧，未修改静默设置${otherFieldsChanged ? '（其余字段已更新）' : ''}；请先重启/升级 daemon 再切换静默执行。`);
         process.exit(1);
       }
+      if (updates.messageTrigger !== undefined && (!task || !('messageTrigger' in task))) {
+        // Same guard for message triggers: an older daemon drops the field.
+        console.error('⚠️ 当前 Bot daemon 版本过旧，未修改消息触发；请先重启/升级 daemon 再设置。');
+        process.exit(1);
+      }
       console.log(`✅ 已更新任务 ${id} 的配置；后续执行生效，未触发补跑。`);
       if (task) {
         const fmt = (iso: string) => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() });
@@ -10882,6 +10934,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         console.log(`   下次执行: ${nextLine}`);
         if (updates.silent !== undefined) {
           console.log(`   静默执行: ${task.silent ? '已开启' : '已关闭'}`);
+        }
+        if (updates.messageTrigger !== undefined) {
+          for (const line of messageTriggerReceiptLines(task.messageTrigger, task.enabled)) console.log(`   ${line}`);
         }
         if (task.enabled && task.calendar !== undefined) {
           console.log(`   日历 ${task.calendar} 允许的下次执行: ${task.nextEligibleRunAt ? fmt(task.nextEligibleRunAt) : '—'}`);
