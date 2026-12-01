@@ -19,6 +19,7 @@ import {
   type HistoryMessagePart,
   type HistoryTextStyle,
 } from './types.js';
+import { copyMarkdownFence } from './markdown-copy.js';
 
 function CodeBlockView(props: { code: string; language?: string }): React.JSX.Element {
   const [copied, setCopied] = useState(false);
@@ -109,6 +110,7 @@ function renderPart(
         sessionId: props.sessionId,
         messageId: props.messageId,
         mentions: props.mentions,
+        copyFences: true,
       });
       return (
         <div
@@ -117,6 +119,7 @@ function renderPart(
           dangerouslySetInnerHTML={rawHtml(html)}
           onClick={event => {
             const target = event.target as HTMLElement | null;
+            void copyMarkdownFence(target);
             const src = target?.getAttribute?.('data-fh-lightbox-src');
             if (src) {
               props.onOpenLightbox?.({ src, alt: target?.getAttribute('data-fh-lightbox-alt') ?? undefined });
