@@ -7,6 +7,8 @@ const DETAILS = {
   server: 'Provider API server error (HTTP 5xx)',
 } as const;
 
+export const NO_TRANSCRIPT_START_ERROR_CODE = 'no_transcript_start';
+
 export type PreStartDiagnostic = keyof typeof DETAILS;
 
 export function preStartDiagnosticDetail(value: unknown): string | undefined {
@@ -47,5 +49,6 @@ export function newPreStartDiagnostic(
   // An echoed/pasted prompt can itself contain an error-looking line. Reject
   // any class also found in the submitted text, even if the TUI added a border.
   const echoed = new Set(submittedInput.split(/\r?\n/).map(classify));
-  return [...visiblePreStartDiagnostics(viewport)].reverse().find(code => !before.has(code) && !echoed.has(code));
+  return viewport.split('\n').slice(-24).reverse().map(classify)
+    .find(code => code !== undefined && !before.has(code) && !echoed.has(code));
 }

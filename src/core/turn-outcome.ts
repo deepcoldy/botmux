@@ -9,6 +9,8 @@ import { config } from '../config.js';
 import { SUPPORTED_LOCALES, t } from '../i18n/index.js';
 import * as sessionStore from '../services/session-store.js';
 import { shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
+import { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
+export { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
@@ -84,9 +86,22 @@ function noteAnswered(ds: DaemonSession, turnId: string): void {
   if (turnId) remember(finalKinds, ds, turnId, 'answer');
 }
 
+const latestInputIds = new WeakMap<DaemonSession, string>();
+
+/** At ingress, before asynchronous preparation can leave the old turn ID live. */
+export function noteTurnInputActivity(ds: DaemonSession, turnId: string): void {
+  latestInputIds.set(ds, turnId);
+}
+
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
 export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
-  if (turnId) remember(turnStarts, ds, turnId, at);
+  if (turnId) {
+    remember(turnStarts, ds, turnId, at);
+    // A start supersedes an older, already active input, not a different
+    // message admitted while this turn was still awaiting dispatch.
+    const latest = latestInputIds.get(ds);
+    if (latest === ds.currentTurnId) latestInputIds.delete(ds);
+  }
 }
 
 /** 这一轮开始的时刻；daemon 重启前开始的、或已被挤出记录窗口的轮没有。 */
@@ -307,13 +322,6 @@ export async function recordTurnOutcome(
   };
   return commitLastTurn(ds, lastTurn) ? lastTurn : undefined;
 }
-
-/**
- * 普通（无 dispatchAttempt）飞书轮的 pre-start lease 在 transcript 出现该轮开始之前
- * 到期：bridge 已经永远收不到这一轮的回复，且 worker 不会为它发 turn_terminal。
- * 用这个错误码把本轮结果直接记成中断；线程里的告知仍走既有的 user_notify，不在此处发任何消息。
- */
-export const NO_TRANSCRIPT_START_ERROR_CODE = 'no_transcript_start';
 
 /**
  * 普通轮 pre-start lease 到期时，把本轮持久化成 `interrupted / no_transcript_start`。
