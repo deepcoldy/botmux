@@ -237,4 +237,37 @@ describe('restoreDeletedWorktree TOCTOU barriers', () => {
     // The registration must still be present because removal was refused.
     expect(git(repo, 'worktree', 'list', '--porcelain')).toContain(`worktree ${created.path}`);
   });
+
+  it('keeps the registration and the moved-aside checkout when the root goes offline during the list hang', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    const root = useRoot('mounted');
+    const created = await createRepoWorktree(repo, { branch: 'topic' });
+    writeFileSync(join(created.path, 'uncommitted.txt'), 'offline-user-file');
+
+    // Move the real worktree out of the (still healthy at entry) root so the
+    // target path is missing while its registration remains.
+    const heldPath = join(tempRoot, 'held-topic-3');
+    renameSync(created.path, heldPath);
+    expect(existsSync(created.path)).toBe(false);
+
+    race.arm('list');
+    const recovery = restoreDeletedWorktree({ repo, branch: 'topic' }, created.path);
+    await race.waitReady('list'); // listing call captured before git spawns
+
+    // The whole configured root (the data volume) goes offline while listing
+    // is suspended; the target stays missing under the renamed root.
+    renameSync(root, `${root}-offline`);
+    expect(existsSync(root)).toBe(false);
+
+    race.release('list');
+
+    // The post-listing root recheck must fail closed BEFORE any remove.
+    await expect(recovery).rejects.toThrow(/worktreeRoot is unavailable/);
+    // The user's checkout content (moved aside) is untouched.
+    expect(readFileSync(join(heldPath, 'uncommitted.txt'), 'utf8')).toBe('offline-user-file');
+    // The registration must survive: the missing target must not be removed
+    // while its root is unavailable (deleting the post-listing root recheck
+    // lets plain remove clear the registration and this assertion bites).
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toContain(`worktree ${created.path}`);
+  });
 });
