@@ -12,6 +12,7 @@ import {
   cleanupSessionTempDir,
   cleanupSessionTempDirAfterExit,
   ensureSessionTempDir,
+  scrubSessionTempEnv,
   sessionTempDir,
   sweepOrphanSessionTempDirs,
 } from '../src/core/session-temp.js';
@@ -267,6 +268,87 @@ describe('session temp', () => {
     for (const key of ['TMPDIR', 'TMP', 'TEMP']) expect(client[key]).toBeUndefined();
     expect(client.PATH?.split(':')).toContain('/usr/bin');
     expect(env.TMPDIR).toBe('/session/scratch');
+  });
+});
+
+describe('scrubSessionTempEnv', () => {
+  const KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
+  const envWith = (path: string): NodeJS.ProcessEnv => ({ TMPDIR: path, TMP: path, TEMP: path, KEEP_ME: 'yes' });
+
+  it('strips the scratch spelled through the current HOME alias and cache root', () => {
+    const home = homedir();
+    const data = dataDir();
+    const scratch = sessionTempDir(data, 'sess-same-home');
+    const env = envWith(scratch);
+    scrubSessionTempEnv(env);
+    for (const key of KEYS) expect(env[key], `${key} should be stripped`).toBeUndefined();
+    expect(env.KEEP_ME).toBe('yes');
+
+    const cacheSpelling = join(home, '.cache', 'botmux', 'session-tmp', 'ab', 'cd');
+    const cacheEnv = envWith(cacheSpelling);
+    scrubSessionTempEnv(cacheEnv);
+    for (const key of KEYS) expect(cacheEnv[key], `${key} cache spelling should be stripped`).toBeUndefined();
+  });
+
+  // Regression: a supported per-bot `env.HOME` override
+  // (core/per-bot-env.ts locks HOME as "may override, never unset") makes the
+  // nested `botmux plugin ...` process run with a HOME different from the one
+  // the worker used to mint the session scratch. The scrubber must recognise the
+  // path from its deterministic layout instead of recomputing roots from its
+  // own HOME.
+  it('strips a scratch minted under a different HOME (per-bot HOME override)', () => {
+    const workerHome = dataDir();
+    vi.stubEnv('HOME', workerHome);
+    const workerData = dataDir();
+    const scratchFromWorker = sessionTempDir(workerData, 'sess-home-override');
+    if (process.getuid) expect(scratchFromWorker).toMatch(new RegExp(`^/tmp/bm${process.getuid()}/[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{16}$`));
+
+    const overrideHome = dataDir();
+    vi.stubEnv('HOME', overrideHome);
+    const env = envWith(scratchFromWorker);
+    scrubSessionTempEnv(env);
+    for (const key of KEYS) {
+      expect(env[key], `${key} must be stripped despite the HOME mismatch`).toBeUndefined();
+    }
+    expect(env.KEEP_ME).toBe('yes');
+
+    const profile8 = createHash('sha256').update(resolve(workerData)).digest('hex').slice(0, 8);
+    const key16 = createHash('sha256').update('sess-home-override').digest('hex').slice(0, 16);
+    const cacheUnderWorker = join(workerHome, '.cache', 'botmux', 'session-tmp', profile8, key16);
+    const cacheEnv = envWith(cacheUnderWorker);
+    scrubSessionTempEnv(cacheEnv);
+    for (const key of KEYS) {
+      expect(cacheEnv[key], `${key} worker-cache spelling must be stripped under the override HOME`).toBeUndefined();
+    }
+  });
+
+  it('keeps operator TMPDIR values that are not botmux session paths', () => {
+    // Build the dynamic operator root directly under /tmp (not via tmpdir(), which
+    // in a botmux review session is itself a /tmp/bm<uid> session alias) so the
+    // case stays outside the session layout on every host.
+    const operatorRoot = mkdtempSync(join('/tmp', 'scrub-operator-'));
+    roots.push(operatorRoot);
+    const operatorPaths = [
+      join(operatorRoot, 'operator-tmp'),
+      join(operatorRoot, 'home', 'tmp', 'mine'),
+      '/var/tmp/operator',
+      '/tmp/ordinary-tmp',
+    ];
+    for (const path of operatorPaths) {
+      const env = envWith(path);
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `${key}=${path} must be preserved`).toBe(path);
+      expect(env.KEEP_ME).toBe('yes');
+    }
+  });
+
+  it('leaves malformed hub lookalikes and blank values untouched', () => {
+    const lookalike = '/tmp/bm0/not-hex/zz/qq';
+    const env: NodeJS.ProcessEnv = { TMPDIR: lookalike, TMP: '   ', TEMP: '' };
+    scrubSessionTempEnv(env);
+    expect(env.TMPDIR).toBe(lookalike);
+    expect(env.TMP).toBe('   ');
+    expect(env.TEMP).toBe('');
   });
 });
 

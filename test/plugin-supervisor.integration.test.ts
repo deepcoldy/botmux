@@ -35,7 +35,15 @@ async function until(check: () => boolean, label: string, timeout = 12_000): Pro
 describe('plugin services on the built-in supervisor', () => {
   let home: string;
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'plugin-supervisor-'));
+    // Build the fake HOME under a neutral parent, not os.tmpdir(): when this
+    // suite is launched from inside a botmux review session the ambient TMPDIR is
+    // the session's own /tmp/bm<uid>/<alias>/<profile>/<key> scratch, so a fake
+    // HOME nested under it would itself match the session-tmp layout that
+    // scrubSessionTempEnv recognises and the operator-TMPDIR positive control
+    // would be stripped. /tmp is the shared temp root on the Linux/macOS hosts
+    // this integration suite targets; Windows keeps os.tmpdir().
+    const tempParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    home = mkdtempSync(join(tempParent, 'plugin-supervisor-'));
     vi.stubEnv('HOME', home);
     // The supervisor launched below is the real entry. Started from inside a
     // bot session it moves itself into a new scope over the host's user bus
@@ -529,5 +537,34 @@ describe('plugin services on the built-in supervisor', () => {
     expect(seenOperator.env.TMPDIR).toBe(operatorTmp);
     expect(seenOperator.env.TMP).toBe(operatorTmp);
     expect(seenOperator.env.TEMP).toBe(operatorTmp);
+  }, 30_000);
+
+  it('scrubs a session TMPDIR minted under the worker HOME when the CLI HOME is overridden per-bot', async () => {
+    // Regression: a supported per-bot `env.HOME` override means the nested
+    // `botmux plugin` process has a HOME different from the worker HOME that
+    // minted the session scratch. The path must be recognised by its layout, not
+    // by recomputing roots from the scrubber's HOME. The fixture HOME stays
+    // `home` so plugin install, supervisor state and marker paths keep working;
+    // only the TMPDIR value's origin HOME differs (the harness-safe shape of the
+    // production mismatch).
+    const workerHome = mkdtempSync(join(tmpdir(), 'plugin-worker-home-'));
+    try {
+      vi.stubEnv('HOME', workerHome);
+      const foreignScratch = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-home-override');
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('TMPDIR', foreignScratch);
+      vi.stubEnv('TMP', foreignScratch);
+      vi.stubEnv('TEMP', foreignScratch);
+
+      fixture('home-override');
+      expect((await startPluginServices(['home-override']))[0].action).toBe('started');
+      await ready('home-override');
+      const seen = JSON.parse(readFileSync(join(home, 'home-override.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'cross-HOME session TMPDIR must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
+    }
   }, 30_000);
 });

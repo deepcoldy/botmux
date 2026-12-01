@@ -599,12 +599,49 @@ export function applySessionTempEnv(env: NodeJS.ProcessEnv, path: string): void 
 const SESSION_TEMP_ENV_KEYS = ['TMPDIR', 'TMP', 'TEMP'] as const;
 
 /**
+ * Recognise a session scratch path from its deterministic layout, independent
+ * of the HOME of the process doing the scrubbing.
+ *
+ * The scratch is minted by the worker under the WORKER's HOME, but a supported
+ * per-bot `env.HOME` override (core/per-bot-env.ts: HOME may be overridden,
+ * never unset) makes the nested `botmux plugin ...` process — and the
+ * plugin-supervisor chain it launches — run with a different HOME while
+ * TMPDIR still names the worker's scratch. Recomputing the alias/cache roots
+ * from the current `homedir()` then misses the path whenever the two HOMEs
+ * differ. The layout is unambiguous and private to botmux:
+ *   - backing cache spelling under ANY home:
+ *     `<home>/.cache/botmux/session-tmp/<profile8>/<sessionKey16>`
+ *     (the legacy `<profile16>/<sessionSegment>` cleanup spelling lives under
+ *     the same `session-tmp` prefix);
+ *   - Linux short-alias spelling through the uid-private hub:
+ *     `/tmp/bm<uid>/<cacheAlias8>/<profile8>/<sessionKey16>`, where
+ *     `<cacheAlias8>` is the per-HOME hash of the cache root and cannot be
+ *     recomputed from the scrubber's own HOME.
+ */
+function isSessionTempScratchPath(path: string): boolean {
+  if (/(?:^|[\\/])\.cache[\\/]botmux[\\/]session-tmp(?:[\\/]|$)/.test(path)) return true;
+  const hub = sessionTempHub();
+  if (!hub) return false;
+  const rel = relative(hub, path);
+  if (!rel || rel.startsWith('..')) return false;
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  return parts.length >= 3
+    && /^[0-9a-f]{8}$/.test(parts[0])
+    && /^[0-9a-f]{8}$/.test(parts[1])
+    && /^[0-9a-f]{16}$/.test(parts[2]);
+}
+
+/**
  * Drop TMPDIR/TMP/TEMP values that point into the session scratch tree.
  *
  * A `botmux restart` run from a session shell inherits that session's scratch
  * as TMPDIR. Carried into the fleet, every worker would pin it as its Gateway
  * socket root and g.sock would again exceed the AF_UNIX limit. Only scratch
  * paths are removed: an operator's own short TMPDIR is kept.
+ *
+ * Matching is two-layered: the roots derived from the current HOME cover the
+ * ordinary same-HOME boundary, and {@link isSessionTempScratchPath} recognises
+ * the layout across a per-bot HOME override where the two HOMEs differ.
  */
 export function scrubSessionTempEnv(env: NodeJS.ProcessEnv): void {
   const roots = [sessionTempRoot(), sessionTempCacheRoot()];
@@ -612,6 +649,7 @@ export function scrubSessionTempEnv(env: NodeJS.ProcessEnv): void {
     const value = env[key]?.trim();
     if (!value) continue;
     const path = resolve(value);
-    if (roots.some(root => path === root || path.startsWith(`${root}${sep}`))) delete env[key];
+    const underCurrentRoots = roots.some(root => path === root || path.startsWith(`${root}${sep}`));
+    if (underCurrentRoots || isSessionTempScratchPath(path)) delete env[key];
   }
 }
