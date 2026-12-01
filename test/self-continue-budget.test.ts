@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   admitSelfContinue,
   normalizeSelfContinueKey,
+  resolveSelfContinueThreadRoot,
   SELF_CONTINUE_MAX_PER_WINDOW,
   SELF_CONTINUE_WINDOW_MS,
 } from '../src/core/self-continue-budget.js';
@@ -69,5 +70,27 @@ describe('self-continue idempotency key', () => {
     expect(normalizeSelfContinueKey('x'.repeat(97))).toBeUndefined();
     expect(normalizeSelfContinueKey(undefined)).toBeUndefined();
     expect(normalizeSelfContinueKey(42)).toBeUndefined();
+  });
+});
+
+describe('self-continue thread root resolution', () => {
+  it('uses a valid om_ root only for thread-scope sessions', () => {
+    expect(resolveSelfContinueThreadRoot('thread', 'om_topic_27_root')).toBe('om_topic_27_root');
+    expect(resolveSelfContinueThreadRoot('thread', '  om_topic_27_root  ')).toBe('om_topic_27_root');
+  });
+
+  it('does not pass the oc_ chatId (rootMessageId===chatId invariant) as thread root for chat/p2p scope', () => {
+    // chat-scope group and p2p rows store rootMessageId equal to the oc_ chat id.
+    expect(resolveSelfContinueThreadRoot('chat', 'oc_group_001')).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot('chat', 'oc_p2p_002')).toBeUndefined();
+  });
+
+  it('rejects malformed roots and missing input', () => {
+    expect(resolveSelfContinueThreadRoot('thread', 'oc_group_001')).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot('thread', 'not-an-om-id')).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot('thread', 'om_' + 'x'.repeat(129))).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot('thread', undefined)).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot('thread', 42)).toBeUndefined();
+    expect(resolveSelfContinueThreadRoot(undefined, 'om_topic_27_root')).toBeUndefined();
   });
 });

@@ -657,7 +657,7 @@ import {
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
 import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
-import { admitSelfContinue, normalizeSelfContinueKey } from './core/self-continue-budget.js';
+import { admitSelfContinue, normalizeSelfContinueKey, resolveSelfContinueThreadRoot } from './core/self-continue-budget.js';
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -13013,7 +13013,7 @@ ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
 // 校验同轮次能力、只投自己这张会话、按会话计预算，超预算拒绝而不是自我循环。
 const selfContinueBudgets = new Map<string, { windowStartedAt: number; count: number }>();
 ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, params) => {
-  const body = await readJsonBody<Record<string, unknown>>(req).catch(() => ({}));
+  const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
@@ -13028,8 +13028,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   if (!budget.ok) {
     return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: budget.retryAfterMs });
   }
+  // 准入后同步落账再投递：admit 是同步读改写，先写回可闭合并发请求基于同一旧
+  // 快照各拿一次配额的竞态；投递失败也消耗一次尝试——预算本身就是自循环闸。
+  selfContinueBudgets.set(ds.session.sessionId, budget.budget);
   const key = normalizeSelfContinueKey(body.idempotencyKey);
   const turnId = key ? `self:${key}` : `self:${randomUUID()}`;
+  const threadRootId = resolveSelfContinueThreadRoot(ds.scope, ds.session.rootMessageId);
   const botAppId = ds.larkAppId;
   try {
     const delivered = await withBotTurnAdmission(botAppId, () => deliverOwnerBatchTurn({
@@ -13039,15 +13043,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
       prompt,
       announcement: { texts: [], images: [] },
       attachments: [],
+      // 目标会话必然已存在（上面已查到 ds 且锚点与注册表 key 恒等）；标题仅在
+      // 极端的 key 失配新建分支作为兜底，不影响既有会话。
+      sessionTitle: 'self-continue',
       ...(ds.activeInteractiveTurn?.caller.requestUserOpenId
         ? { ownerOpenId: ds.activeInteractiveTurn.caller.requestUserOpenId }
         : {}),
-      ...(ds.session.rootMessageId ? { threadRootId: ds.session.rootMessageId } : {}),
+      ...(threadRootId ? { threadRootId } : {}),
       silent: true,
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
     }));
-    selfContinueBudgets.set(ds.session.sessionId, budget.budget);
     logger.info(`[self-continue] ${ds.session.sessionId} queued ${turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}`);
     return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId });
   } catch (err) {

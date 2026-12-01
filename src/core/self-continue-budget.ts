@@ -36,3 +36,26 @@ export function normalizeSelfContinueKey(raw: unknown): string | undefined {
   const trimmed = raw.trim();
   return /^[A-Za-z0-9:_-]{1,96}$/.test(trimmed) ? trimmed : undefined;
 }
+
+/** threadRootId 的合法形状与 deliverOwnerBatchTurn 内的校验保持一致。 */
+const SELF_CONTINUE_THREAD_ROOT_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * 解析 self-continue 投递时应使用的话题根锚点。
+ *
+ * activeSessions 的注册表 key 对 thread 作用域用 rootMessageId（om_ 话题根），
+ * 对 chat/p2p 作用域用 chatId——而 chat 作用域会话按存储不变量
+ * `Session.rootMessageId === chatId`（oc_ 前缀，见 session-store 的修复逻辑）。
+ * 因此不能无条件把 rootMessageId 当作 threadRootId 传给 deliverOwnerBatchTurn：
+ * 否则 chat/p2p 会话会撞它的 `^om_` 校验而 409，或在 key 不匹配时错建新会话。
+ * 只有 thread 作用域且 root 是合法 om_ id 时才返回 threadRootId；其余返回
+ * undefined，让投递锚点回落 chatId，与注册表 key 恒等。
+ */
+export function resolveSelfContinueThreadRoot(
+  scope: string | undefined,
+  rootMessageId: unknown,
+): string | undefined {
+  if (scope !== 'thread' || typeof rootMessageId !== 'string') return undefined;
+  const trimmed = rootMessageId.trim();
+  return SELF_CONTINUE_THREAD_ROOT_RE.test(trimmed) ? trimmed : undefined;
+}
