@@ -2455,6 +2455,9 @@ type DaemonToWorkerBase =
   | import('./services/universal-output-handoff.js').OutputHandoffReceipt
   | import('./services/final-output-handoff.js').FinalOutputAccepted
   | { type: 'structured_turn_not_collected_ack'; turnId: string; noticeId: string }
+  /** A version-gated launch notice was visibly delivered, accepted by the
+   * outbox, or superseded by a newer report; the worker may stop reporting it. */
+  | { type: 'cli_launch_notice_ack'; key: string }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
@@ -3292,6 +3295,15 @@ export type WorkerToDaemonBase =
       noticeId?: string
       /** Permission prompt persisted across fresh worker captures; no daemon-side grace needed. */
       permissionPromptStable?: boolean;
+      /** Structured only for daemon-settled launch notices. The identity fields
+       * let the daemon supersede stale versions and the contract gateway prove
+       * this is the narrow worker-scoped report, not arbitrary user_notify. */
+      cliLaunchNotice?: {
+        key: string;
+        kind: 'opencode_auto_needs_newer_cli';
+        flag: string;
+        version: string;
+      };
       /** Bounded plain-text bottom of the screen for an input_not_submitted
        *  notice (core/stuck-page-catalog stuckScreenTail). The daemon renders
        *  the notice as a card with this text; absent = plain text as before. */

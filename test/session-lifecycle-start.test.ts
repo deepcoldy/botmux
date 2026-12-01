@@ -8505,6 +8505,43 @@ describe('OpenCode version in worker init', () => {
   });
 });
 
+describe('OpenCode launch notice visible delivery', () => {
+  it('flushes a silent launch report at a visible receipt and latches only after delivery', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    ds.silentScheduledTurns = new Map([['om_silent', Date.now()]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const key = 'opencode-auto-1.17.11';
+    const notice = {
+      type: 'user_notify',
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_silent',
+    };
+
+    worker.emit('message', notice);
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(key)).toBe(true));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
+    // The visible input does not launch a CLI and produces no second report.
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+    expect(sessionReply.mock.calls[0]?.[1]).toBe(notice.message);
+    expect(sessionReply.mock.calls[0]?.[4]).toBe('om_visible');
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key }));
+
+    // A launch racing the ACK may report again: the daemon retries the ACK but
+    // never spends another visible notification on the same key.
+    worker.emit('message', { ...notice, turnId: 'om_visible' });
+    await vi.waitFor(() => expect(vi.mocked(worker.send).mock.calls.filter(([msg]) =>
+      msg.type === 'cli_launch_notice_ack' && msg.key === key)).toHaveLength(2));
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', () => {
   // A tmux-adopted claude-code session whose bridge worker has exited. When a
   // new Lark turn arrives, the daemon's worker-null branch now routes adopt
