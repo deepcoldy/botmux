@@ -455,6 +455,7 @@ import {
   hasBridgeReplyMarker,
   recordBridgeReplyMarker,
   recordBridgeReplyMarkerSnapshot,
+  upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
 import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
@@ -16252,6 +16253,7 @@ async function cmdSend(
   // 删除需同步改测试。
   void dispatch;
   const crossChatFollowThread = effectiveFollowThreadMode;
+  let attachmentsExpected: number | undefined;
   const primaryMarkerMetadata = (
     sentContent: string,
     terminalCarrier?: TurnTerminalCarrierKind,
@@ -16261,6 +16263,7 @@ async function cmdSend(
     const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
     return {
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+      ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
       dispatchAttempt: originDispatchAttempt,
@@ -16280,12 +16283,16 @@ async function cmdSend(
     messageId: string,
     sentContent: string,
     terminalCarrier?: TurnTerminalCarrierKind,
+    deliveryEvidence?: { attachmentsExpected?: number; deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt']; upsertSameIdentity?: boolean },
   ): void => {
     const markerSessionId = originSessionId ?? sid;
     const markerTurnId = originTurnId ?? currentTurnId;
+    const { upsertSameIdentity, ...evidence } = deliveryEvidence ?? {};
     try {
-      recordBridgeReplyMarker({
+      const write = upsertSameIdentity ? upsertBridgeReplyMarker : recordBridgeReplyMarker;
+      write({
         ...primaryMarkerMetadata(sentContent, terminalCarrier),
+        ...evidence,
         dataDir: resolveDataDir(),
         sessionId: markerSessionId,
         sentAtMs,
@@ -16866,6 +16873,7 @@ async function cmdSend(
           videoCount: videoAttachments.length,
           mentionCount: mentions.length,
         });
+    attachmentsExpected = Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0));
     const structuredReplyText = customCard
       ? customCardReplyText
       : (!pureFileSend && !pureVideoSend && text ? text : undefined);
@@ -17362,7 +17370,7 @@ async function cmdSend(
         // to correlate against.
         if (deliveryIpcPort && currentTurnId && targetChatId === s.chatId) {
           try {
-            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', { messageId, content: text, expectedTurnId: currentTurnId });
+            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', { messageId, content: text, expectedTurnId: currentTurnId, attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) });
             if (!res.ok) {
               const detail = await res.json().catch(() => undefined) as { error?: string } | undefined;
               throw new Error(detail?.error ?? `HTTP ${res.status}`);
@@ -17419,6 +17427,7 @@ async function cmdSend(
             (!customCard || customFinal) && !pureFileSend && !pureVideoSend
               ? 'standard_reply_card'
               : 'non_patchable',
+            { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },
           );
         });
       }
@@ -17522,7 +17531,10 @@ async function cmdSend(
       const trailingCarrierMessageId = videoMessageIds.at(-1) ?? attachmentMessageIds.at(-1);
       if (trailingCarrierMessageId
         && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
-        recordBridgeSendMarker(sentAtMs, trailingCarrierMessageId, '', 'non_patchable');
+        recordBridgeSendMarker(sentAtMs, trailingCarrierMessageId, '', 'non_patchable', {
+          attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+          deliveryReceipt: { status: 'partial', messages: [{ messageId: trailingCarrierMessageId, kind: 'attachment' }] },
+        });
       }
       // On the pure-video path the first video IS the primary message
       // (`messageId = videoResult.sent[0]` above), so listing it here would print
@@ -17532,6 +17544,15 @@ async function cmdSend(
       // caller's "one id per requested attachment" check is unaffected.
       separateAttachmentMessageIds = [...attachmentMessageIds, ...videoMessageIds]
         .filter(id => id !== messageId);
+      if (effectiveResponseKind === 'final' && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
+        recordBridgeSendMarker(sentAtMs, messageId, text, undefined, {
+          attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+          upsertSameIdentity: true,
+          deliveryReceipt: { status: failedAttachments.length || failedVideoAttachments.length ? 'partial' : 'delivered', messages: [
+            { messageId, kind: 'primary' }, ...separateAttachmentMessageIds.map(id => ({ messageId: id, kind: 'attachment' as const })),
+          ] },
+        });
+      }
       if (separateAttachmentMessageIds.length > 0
         && (shouldRecordBridgeMarker || deferredTopicRootMessageIdForOutput)) {
         await recordStructuredSendReceipts(
@@ -17783,7 +17804,9 @@ async function cmdCard(rest: string[]): Promise<void> {
             input.uuid,
             input.messageId,
           ),
-        });
+        },
+          label => sanitizeLocalAddressText(label, localAddressContextForBot(larkAppId, session.workingDir)),
+        );
         const authority = { sessionId: sid, larkAppId, chatId: session.chatId };
         if (runtimeParsed.operation === 'bind-runtime') {
           await runtimeBridge.bind({
@@ -17844,10 +17867,6 @@ async function cmdCard(rest: string[]): Promise<void> {
           { mode: linkRefMode, sessionId: sid, appId: larkAppId },
         );
         contentInput!.content = resolved.text ?? contentInput!.content;
-        if (contentInput!.content.length > 30_000) {
-          console.error('botmux card stream: 展开 LinkRef 后内容超过 30000 字符');
-          process.exit(2);
-        }
       } else if ('summary' in parsed && parsed.summary !== undefined) {
         const linkRefPayload = { text: parsed.summary };
         const linkRefMode = await attestCardLinkRefMode(sid, linkRefPayload);
@@ -17856,14 +17875,32 @@ async function cmdCard(rest: string[]): Promise<void> {
           { mode: linkRefMode, sessionId: sid, appId: larkAppId },
         );
         parsed.summary = resolved.text ?? parsed.summary;
+      }
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
+      console.error(`botmux card stream refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+      process.exit(2);
+    }
+    // This command is a model output entry, unlike host-written CardKit prose.
+    // Sanitize only after LinkRef expansion so an expanded local target cannot
+    // bypass the policy; the shared Lark transport keeps its link-only contract.
+    try {
+      const localContext = localAddressContextForBot(larkAppId, session.workingDir);
+      if (parsed.operation === 'write') {
+        contentInput!.content = sanitizeLocalAddressText(contentInput!.content, localContext);
+        if (contentInput!.content.length > 30_000) {
+          console.error('botmux card stream: 展开 LinkRef 后内容超过 30000 字符');
+          process.exit(2);
+        }
+      } else if ('summary' in parsed && parsed.summary !== undefined) {
+        parsed.summary = sanitizeLocalAddressText(parsed.summary, localContext);
         if (parsed.summary.length > 50) {
           console.error('botmux card stream: 展开 LinkRef 后 --summary 超过 50 字符');
           process.exit(2);
         }
       }
     } catch (error) {
-      const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
-      console.error(`botmux card stream refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+      console.error('botmux card stream refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
       process.exit(2);
     }
     const store = new CardStreamStore(resolveDataDir());
@@ -17912,7 +17949,9 @@ async function cmdCard(rest: string[]): Promise<void> {
         input.uuid,
         input.messageId,
       ),
-    });
+    },
+      label => sanitizeLocalAddressText(label, localAddressContextForBot(larkAppId, session.workingDir)),
+    );
     const deps = {
       store,
       getMessageRoute: async (appId: string, messageId: string) =>
@@ -18047,6 +18086,7 @@ async function cmdCard(rest: string[]): Promise<void> {
   }
 
   let rawCard = input.rawCard;
+  let expandedCard: Record<string, unknown>;
   try {
     const normalized = normalizeInteractiveCardInput(rawCard);
     if (!normalized.ok) {
@@ -18059,10 +18099,20 @@ async function cmdCard(rest: string[]): Promise<void> {
       linkRefPayload,
       { mode: linkRefMode, sessionId: sid, appId: larkAppId },
     );
-    rawCard = JSON.stringify(resolved.card ?? normalized.card);
+    expandedCard = resolved.card ?? normalized.card;
   } catch (error) {
     const code = error instanceof Error ? error.message : 'link_ref_ledger_unavailable';
     console.error(`botmux card patch refused: ${code.startsWith('link_ref_') ? code : 'link_ref_ledger_unavailable'}`);
+    process.exit(2);
+  }
+  // As with botmux send, patch is a model output entry: process the expanded
+  // card before updateMessage. The transport still checks only link fields so
+  // host-written updates keep their existing prose behavior.
+  try {
+    const localContext = localAddressContextForBot(larkAppId, session.workingDir);
+    rawCard = JSON.stringify(sanitizeLocalAddressNode(expandedCard, localContext));
+  } catch (error) {
+    console.error('botmux card patch refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
     process.exit(2);
   }
   const { updateMessage } = await import('./im/lark/client.js');

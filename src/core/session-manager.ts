@@ -79,7 +79,6 @@ import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
-import { hideLocalAddressesFor } from '../im/lark/local-address-switch.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
@@ -1636,7 +1635,6 @@ function buildNewTopicBlocks(
       ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery)
       : buildBotmuxShellHints(locale, noTransport, replyDelivery, cliId, {
         sessionKind,
-        hideLocalAddresses: hideLocalAddressesFor(opts?.larkAppId),
         hasNativeSkillChannel: Boolean(adapter.skillsDir || adapter.pluginDir),
       });
 
@@ -1737,10 +1735,10 @@ function buildNewTopicBlocks(
   // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
   // once in their system prompt / runner instructions; inline-prompt CLIs get
   // it once here on the opening turn (and on cold refork) instead of repeating
-  // it on every follow-up. buildBotmuxShellHints already appends the full
-  // no_local_addresses rule when hideLocalAddresses is enabled.
+  // it on every follow-up. The former hideLocalAddresses prompt rule was
+  // removed by #4068 (deterministic sanitization owns address safety).
   const formattingBlock = !adapter.injectsSessionContext && !noTransport && cliId !== 'mira'
-    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale, compactTraexRpcContext ? hideLocalAddressesFor(opts?.larkAppId) : false)}</botmux_formatting>`
+    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale)}</botmux_formatting>`
     : '';
   const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
@@ -2120,16 +2118,14 @@ function followUpFormattingBlock(
   state: { noTransport: boolean; injectsSessionContext: boolean },
 ): string {
   if (state.noTransport || opts?.cliId === 'mira') return '';
-  const hideLocal = hideLocalAddressesFor(opts?.larkAppId);
+  // #4068 removed the opt-in hideLocalAddresses prompt reminder by maintainer
+  // decision: host-path/local-address safety is owned by deterministic output
+  // sanitization (local-address policy + card-command sanitizers), not prompt
+  // prose. The static Feishu emphasis line is declared once per session (system
+  // prompt routing for injectsSessionContext CLIs, the opening turn for the
+  // rest) and is re-declared here only on a cold refork of a non-injecting CLI.
   if (opts?.isRefork && !opts.isAdoptMode && !state.injectsSessionContext) {
-    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocal)}</botmux_formatting>`;
-  }
-  // Ordinary follow-ups omit the static Feishu emphasis rule (declared once at
-  // session start via system prompt or opening turn). Keep only the opt-in
-  // hideLocalAddresses one-line reminder so toggling the switch takes effect
-  // immediately on already-running sessions.
-  if (hideLocal) {
-    return `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, opts?.locale)}</botmux_formatting>`;
+    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale)}</botmux_formatting>`;
   }
   return '';
 }
@@ -2301,7 +2297,7 @@ export function buildFollowUpContent(
   ) {
     const formattingGuidance = sessionIsNoTransport(opts.larkAppId, opts.chatId) || opts.cliId === 'mira'
       ? undefined
-      : feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId));
+      : feishuReplyPresentationGuidance(opts.locale);
     return buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       formattingGuidance,
