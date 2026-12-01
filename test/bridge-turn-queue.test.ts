@@ -4535,6 +4535,57 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     expect(head.terminalOutcome).toEqual({ status: 'completed' });
   });
 
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 'hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: the answer must be rewritten to include the check result.' },
+    }],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 'hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 'hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue and rewrite the final answer.'],
+    }],
+  ] satisfies [string, TranscriptEvent][])(
+    'clears the split tool response identity at the %s boundary so a reused-id final settles',
+    (_label, hookEv) => {
+      // A Stop-hook forced continuation is an explicit old-response-end /
+      // continuation-start boundary, just like api-request. Without resetting
+      // live.toolResponseId, a post-continuation final that reuses the message
+      // id is correlated as a sibling of the pre-hook tool response and the
+      // turn never reaches terminalObserved.
+      const q = new BridgeTurnQueue();
+      const prompt = 'check the working directory';
+      const path = '/t/s.jsonl';
+      q.mark('om_hook_boundary', makeFingerprint(prompt), Date.now(), prompt);
+      q.ingest([mkUser('u1', prompt)], path);
+      const head = q.peek()[0];
+      const response = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content' };
+      q.ingest([{
+        type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+        message: { ...response, content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'pwd' } }] },
+      }], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_suffix', parentUuid: 'a_tool',
+        message: { ...response, content: [{ type: 'text', text: 'Checking.' }] },
+      }], path);
+      expect(q.openLiveNonLocalTurn()).toBe(head);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toEqual([head]);
+      expect(head.terminalOutcome).toEqual({ status: 'completed' });
+    },
+  );
+
   it('closes collecting turn as cancelled/user_interrupted on Esc/Ctrl-C markers without synthesising local-*', () => {
     for (const interruptEv of [
       mkUser('int1', [{ type: 'text', text: '[Request interrupted by user]' }], { parentUuid: 'a1' }),

@@ -1557,6 +1557,10 @@ export class BridgeTurnQueue {
                 }
                 if (!this.collecting.terminalObserved) {
                   const live = this.recordChainUuid(this.collecting, uuid, ev);
+                  // Stop-hook forced continuation is a response boundary:
+                  // drop the pre-continuation split-response identity so a
+                  // reused-id final after the rewrite is judged fresh.
+                  live.toolResponseId = undefined;
                   live.awaitingPostToolAssistant = true;
                   live.stopHookContinuationPending = true;
                   live.manualCompactPending = false;
@@ -1652,6 +1656,8 @@ export class BridgeTurnQueue {
             }
             if (!this.collecting.terminalObserved) {
               const live = this.recordChainUuid(this.collecting, uuid, ev);
+              // Continuation attachment marks the old response end / rewrite start.
+              live.toolResponseId = undefined;
               live.awaitingPostToolAssistant = true;
               live.stopHookContinuationPending = true;
               live.manualCompactPending = false;
@@ -2041,6 +2047,8 @@ export class BridgeTurnQueue {
                 this.reopenProvisionalTerminal(this.collecting);
               }
               if (!this.collecting.terminalObserved) {
+                // Blocking summary proves the hook forced same-turn continuation.
+                live.toolResponseId = undefined;
                 live.awaitingPostToolAssistant = true;
                 live.stopHookContinuationPending = true;
                 live.manualCompactPending = false;
