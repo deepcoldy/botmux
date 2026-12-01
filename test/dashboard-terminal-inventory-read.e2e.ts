@@ -140,3 +140,30 @@ it('does not let a stale warm inventory establish tabs after a newer cold read f
     expect(await retry.count()).toBe(1);
   } finally { await page.close(); }
 });
+
+it('merges new terminals from a stale warm inventory after a newer warm read failed while tabs remain', async () => {
+  const page = await browser.newPage();
+  try {
+    const { reads, writes } = await openTerminal(page);
+    // 首次冷读接回已有终端 A，页面保持有标签的温态。
+    await reads[0].fulfill({ json: { terminals: [info] } });
+    await page.getByRole('tab', { name: /Build monitor/ }).waitFor();
+    // 连续两次打开选择器，发起两个并发温读：W1=reads[1]（较旧）、W2=reads[2]（最新）。
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(2);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(3);
+    await page.keyboard.press('Escape');
+    // 较新的 W2 先返回 503；A 标签仍在，零标签失败块不显示，也没有重试按钮。
+    await reads[2].fulfill({ status: 503 });
+    await page.waitForTimeout(200);
+    expect(await page.getByRole('button', { name: '重新读取终端' }).count()).toBe(0);
+    // 较旧的 W1 随后成功返回 [A, B]：A 按 id 去重，新终端 B 必须被合并。
+    const infoB = { id: 'second', label: 'Deploy log', target: { kind: 'tmux', session: 'Deploy log' }, createdAt: 2, cols: 80, rows: 24, clients: 0 };
+    await reads[1].fulfill({ json: { terminals: [info, infoB] } });
+    await page.getByRole('tab', { name: /Deploy log/ }).waitFor({ timeout: 5000 });
+    expect(await page.getByRole('tab').count()).toBe(2);
+    expect(writes).toEqual([]);
+  } finally { await page.close(); }
+});

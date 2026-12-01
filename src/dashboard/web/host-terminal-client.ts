@@ -825,14 +825,15 @@ export class HostTerminalWorkspace {
     }
     // 代次只决定 UI 状态归属：只有最新一次读取能写 inventoryState。请求发起
     // 顺序不保证服务端清单的生成顺序——延迟到达的旧请求可能带着更新的清单，
-    // 所以过期成功响应仍走下面的幂等合并，不能直接丢弃；但最新一代已经失败
-    // 时，冷启动失败态以最新请求为准，过期响应不得建立首批连接（对应 e2e
-    // 中「较新读取被拒绝后忽略旧成功」与「温读转冷」两个时序）。
+    // 所以过期成功响应仍走下面的幂等合并，不能直接丢弃；仅当最新一代已失败、
+    // 且响应到达时页面仍是零标签的可见冷启动失败态时，才丢弃过期响应（对应
+    // e2e 中「较新读取被拒绝后忽略旧成功」与「温读转冷」两个时序）。已有
+    // 标签时失败块不渲染，温态并发的旧清单必须继续合并其中的新终端。
     const isLatestRead = read === this.inventoryRead;
     // 该字段可能已被更新一代请求的 catch 写成 'failed'（跨异步续体交错）；
     // 本方法开头的赋值会让 TS 把属性流类型收窄成 'loading'，这里显式按联合类型读取。
     const latestState = this.inventoryState as 'loading' | 'ready' | 'failed';
-    if (!isLatestRead && latestState === 'failed') return;
+    if (!isLatestRead && latestState === 'failed' && this.views.length === 0) return;
     if (isLatestRead) this.inventoryState = 'ready';
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
