@@ -449,6 +449,29 @@ describe('hasDashboardVersionData — malformed version responses', () => {
     expect(hasDashboardVersionData({ ...validStatus(), cliUpdates: [{ ...legacy, runtimeId: null }] })).toBe(false);
   });
 
+  it('rejects a poisoned cliId object even when runtimeId is a valid string', () => {
+    // R4 blocker: with displayName absent the UI falls back to `entry.cliId`
+    // as a React child; an object cliId must be rejected by the guard before
+    // rendering, otherwise React error #31 unmounts the whole settings card.
+    const poisonedCliIdRow = {
+      cliId: { message: 'bad' },
+      runtimeId: 'codex',
+      binPath: '/bin/codex',
+      managed: true,
+      current: '0.1.0',
+      latest: '0.2.0',
+      updateAvailable: false,
+      updateCommand: null,
+    };
+    expect(hasDashboardVersionData({ ...validStatus(), cliUpdates: [poisonedCliIdRow] })).toBe(false);
+    // The dashboard only supports the codex runtime row; a non-contract cliId
+    // must not reach the display fallback either.
+    expect(hasDashboardVersionData({
+      ...validStatus(),
+      cliUpdates: [{ ...validStatus().cliUpdates[0], cliId: 'traex' }],
+    })).toBe(false);
+  });
+
   it('rejects non-object bodies such as a proxy HTML page or an empty object', () => {
     expect(hasDashboardVersionData(null)).toBe(false);
     expect(hasDashboardVersionData('<!doctype html>')).toBe(false);

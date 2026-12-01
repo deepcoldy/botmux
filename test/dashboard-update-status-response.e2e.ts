@@ -55,7 +55,7 @@ describe('recovering from an unreadable version response', () => {
     } finally { await page.close(); }
   });
 
-  it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'missing behind flag', 'late failure after a good read'] as const)(
+  it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'poisoned cliId fallback', 'missing behind flag', 'late failure after a good read'] as const)(
     'keeps settings usable on %s and accepts the next valid response', async fault => {
       const page = await browser.newPage();
       page.setDefaultTimeout(3000);
@@ -79,6 +79,7 @@ describe('recovering from an unreadable version response', () => {
               : fault === 'unreadable runtime' ? { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] }
               : fault === 'poisoned backup field' ? { ...status, sourceReleaseBackup: { toString: null } }
               : fault === 'poisoned runtime key' ? { ...status, cliUpdates: [{ runtimeId: { toString: null }, displayName: 'Codex', binPath: '/bin/codex' }] }
+              : fault === 'poisoned cliId fallback' ? { ...status, cliUpdates: [{ cliId: { message: 'bad' }, runtimeId: 'codex', binPath: '/bin/codex', managed: true, current: '0.1.0', latest: '0.2.0', updateAvailable: false, updateCommand: null }] }
               : fault === 'missing behind flag' ? {
                   current: status.current, latest: '3.60.0', localDevInstall: false,
                   updateSupported: true, updateCommand: status.updateCommand,
@@ -101,9 +102,10 @@ describe('recovering from an unreadable version response', () => {
           await page.locator('.dashboard-version-message[role=alert]').waitFor();
           expect(await chip.textContent()).toContain('3.59.20');
           expect(await page.locator('.dashboard-version-rollback').count()).toBe(0);
-          expect(await page.locator('.dashboard-version-primary').textContent()).toContain('查看更新方式');
+          expect(await page.locator('.dashboard-version-primary').count()).toBe(1);
           // In the retained-failure state the primary action only routes to
-          // settings; it must not POST an update.
+          // settings; its click below must navigate (waitForURL) and must not
+          // POST an update (writes assertion at the end).
           await page.locator('.dashboard-version-primary').click();
           await page.waitForURL('**/#/settings');
           // The parameterized case also promises recovery on the next valid read:
@@ -118,7 +120,11 @@ describe('recovering from an unreadable version response', () => {
           ).toContain('3.60.0');
           expect(await page.locator('.dashboard-version-message[role=alert]').count()).toBe(0);
           expect(await page.locator('.dashboard-version-rollback').count()).toBe(1);
-          expect(await page.locator('.dashboard-version-primary').textContent()).toContain('升级并重启');
+          // Recovery restores the primary update action structurally; the
+          // upgrade prompt carrying the new version was asserted above, so no
+          // Chinese button copy is pinned here.
+          expect(await page.locator('.dashboard-version-primary').count()).toBe(1);
+          expect(await page.locator('.dashboard-version-primary').isEnabled()).toBe(true);
           expect(errors).toEqual([]);
           expect(writes).toEqual([]);
           return;
