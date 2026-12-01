@@ -1051,6 +1051,35 @@ function isSubagentLaunchToolCall(toolCall: any): boolean {
   return (toolCall?.name ?? toolCall?.function?.name) === 'invoke_subagent';
 }
 
+/** Explicit termination of a background command or subagent. These tool calls
+ *  clear the pending waits inside abandonCommandWaits / abandonSubagentWaits;
+ *  the drain's settlement identity must cover them just like a completion
+ *  SYSTEM_MESSAGE, otherwise the per-owner screen footer hold survives an
+ *  unparseable frame and blocks the post-kill final. Only concrete kill
+ *  actions count — ordinary PLANNER_RESPONSE content, task-poll calls and
+ *  subagent launches are never completion evidence. The caller still requires
+ *  the pending state to actually transition to clear. */
+function isExplicitBackgroundKillRecord(obj: any): boolean {
+  if (obj?.type !== 'PLANNER_RESPONSE' || !Array.isArray(obj.tool_calls)) return false;
+  return obj.tool_calls.some((call: any) => {
+    const name = call?.name ?? call?.function?.name;
+    const args = toolCallArguments(call);
+    const action = decodeArgumentValue(args?.Action);
+    if (name === 'manage_task') {
+      const taskId = decodeArgumentValue(args?.TaskId);
+      return action === 'kill' && typeof taskId === 'string' && taskId.trim().length > 0;
+    }
+    if (name === 'manage_subagents') {
+      if (action === 'kill_all') return true;
+      if (action === 'kill') {
+        const conversationIds = decodeArgumentValue(args?.ConversationIds);
+        return Array.isArray(conversationIds) && conversationIds.length > 0;
+      }
+    }
+    return false;
+  });
+}
+
 /** Fold one parsed record into the drain: push confirmed events, hold/cancel
  *  the provisional terminal, track outstanding background tasks. Returns the
  *  updated state. */
@@ -1499,7 +1528,9 @@ export function drainAntigravityTranscript(
     const previousSettlement = state.backgroundWorkSettledUuid;
     const next = foldRecord(path, lineStart, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
-    const settled = !explicitUser && obj?.type === 'SYSTEM_MESSAGE' && wasPending && !hasAntigravityPendingTasks(next);
+    const settlementRecord = !explicitUser
+      && (obj?.type === 'SYSTEM_MESSAGE' || isExplicitBackgroundKillRecord(obj));
+    const settled = settlementRecord && wasPending && !hasAntigravityPendingTasks(next);
     const settlement = explicitUser ? undefined : settled ? `${path}:${lineStart}` : previousSettlement;
     state = settlement ? { ...next, backgroundWorkSettledUuid: settlement } : next;
   };

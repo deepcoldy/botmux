@@ -376,6 +376,45 @@ describe('Antigravity replies while background work is still running', () => {
       expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
     } finally { h.close(); }
   });
+
+  it.each([
+    {
+      label: 'manage_task kill',
+      start: [{ type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-kill' }],
+      kill: { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-kill' } }] },
+    },
+    {
+      label: 'manage_subagents kill_all',
+      start: [{ type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\n{ "conversationId": "sub-kill-1" }' }],
+      kill: { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }] },
+    },
+  ])('records settlement for explicit kill: $label and releases the post-kill final across an unknown footer frame', ({ start, kill }) => {
+    // Kimi R3 blocker #1: backgroundWorkSettledUuid only tracked SYSTEM_MESSAGE
+    // completions. Explicit manage_task/manage_subagents kills also clear the
+    // pending waits (abandonCommandWaits/abandonSubagentWaits); without a
+    // settlement identity the per-owner screen task hold survives an
+    // unparseable ready frame and blocks the real post-kill final forever.
+    const h = rig();
+    try {
+      h.queue.mark('om_kill', 'Stop the watcher', Date.now());
+      // Establish a screen-side task hold from the positive default footer frame.
+      h.append(user('Stop the watcher'), answer('INTERIM_WAITING'));
+      h.tick(); h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      // One drain: the work starts, is explicitly killed, then the real final lands.
+      h.append(...start, kill, answer('REAL_FINAL_AFTER_KILL'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeTruthy();
+      // Ready viewport whose footer counts cannot be parsed: the stale screen
+      // hold must be invalidated by the kill settlement, not block the flush.
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_kill', finalText: 'REAL_FINAL_AFTER_KILL' },
+      ]);
+    } finally { h.close(); }
+  });
+
   it.each(['task', 'subagent'] as const)(
     're-arms the quiet latch after %s footer evidence clears so the interim is not released early',
     (kind) => {
