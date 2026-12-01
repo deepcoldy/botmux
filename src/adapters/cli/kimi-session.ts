@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 
 /**
  * Kimi Code (verified on 0.31.0) resumes a session with `--session <id>`
@@ -71,7 +71,14 @@ export function findKimiSessionForBotmuxSession(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (!botmuxSessionId) return undefined;
-  const home = kimiHome(env);
+  const homeRaw = kimiHome(env);
+  // A relative KIMI_CODE_HOME is interpreted against the session's effective
+  // working directory — the same cwd the worker probes and spawns the CLI in
+  // (it passes cfg.workingDir here). The daemon serves many sessions from one
+  // process whose cwd is unrelated, so resolving relative paths against
+  // process.cwd() would make the receipt probe disagree with the worker. Never
+  // chdir the shared daemon; the explicit base keeps both paths identical.
+  const home = isAbsolute(homeRaw) ? homeRaw : resolve(workingDir ?? process.cwd(), homeRaw);
   const sessionsRoot = resolve(join(home, 'sessions')) + sep;
   const marker = `<session_id>${botmuxSessionId}</session_id>`;
   const entries = readKimiSessionIndex(home).reverse();

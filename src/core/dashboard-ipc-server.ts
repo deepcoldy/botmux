@@ -434,7 +434,7 @@ import {
 } from '../services/group-collaboration-mode-store.js';
 import { publishNativeTopicLinkPatchForSession } from './session-activity.js';
 import { resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
-import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot } from './session-manager.js';
+import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot, getSessionWorkingDir } from './session-manager.js';
 import { reconcileResumedStreamingCard } from './resume-streaming-card.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
 import type { RestartObserver } from './restart-coordinator.js';
@@ -9345,7 +9345,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   // resume a precise cliSessionId and none was persisted, the next spawn is a
   // fresh CLI, so say so instead of claiming the old history is back.
   const notice = resumeSuccessMessage(
-    result, cliName, loc, dshRuntimeForSession(ds), resumeProbeEnvForSession(ds, botCfg),
+    result, cliName, loc, dshRuntimeForSession(ds), resumeProbeEnvForSession(ds, botCfg), getSessionWorkingDir(ds),
   );
   const postResumeNotice = async (): Promise<void> => {
     if (!ds.larkAppId) return;

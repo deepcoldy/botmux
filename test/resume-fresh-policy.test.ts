@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resumeStartsFresh } from '../src/services/resume-fresh-policy.js';
+import { findKimiSessionForBotmuxSession } from '../src/adapters/cli/kimi-session.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { findTraexSessionIdByBotmuxSessionId } from '../src/services/traex-transcript.js';
 import { resumeSuccessMessage } from '../src/core/resume-result-message.js';
@@ -137,6 +138,104 @@ describe('resumeStartsFresh', () => {
       );
       expect(receipt).toContain('会话已恢复');
       expect(receipt).not.toContain('旧上下文不会带回');
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // R3 regression (PR #4275 review 6138805125, scenario A): an unpinned Kimi
+  // session originally ran in the bot's old default dir ($HOME-like); after the
+  // bot default working dir changes, the persisted session.workingDir stays empty
+  // (the spawn path deliberately does not pin a resolved $HOME). The worker
+  // probes with getSessionWorkingDir(ds) = the NEW default and filters the old
+  // index entry out → fresh. The daemon receipt must use that same effective
+  // cwd instead of skipping the workdir filter on an undefined session dir.
+  it('kimi receipt filters by the EFFECTIVE working dir after a bot default-dir change (R3-A)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'resume-kimi-cwd-'));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      delete process.env.KIMI_CODE_HOME;
+      const oldDefault = join(root, 'old-home');
+      const newDefault = join(root, 'new-work');
+      mkdirSync(oldDefault, { recursive: true });
+      mkdirSync(newDefault, { recursive: true });
+      const kimiHome = join(root, 'kimi-home');
+      const sid = 'a1b2c3d4-0000-4000-8000-111122223333';
+      const kdir = join(kimiHome, 'sessions', 'wd_old', 'session_old');
+      mkdirSync(join(kdir, 'agents', 'main'), { recursive: true });
+      writeFileSync(join(kdir, 'agents', 'main', 'wire.jsonl'), `{"content":"<session_id>${sid}</session_id>"}\n`);
+      writeFileSync(
+        join(kimiHome, 'session_index.jsonl'),
+        JSON.stringify({ sessionId: 'session_old', sessionDir: kdir, workDir: oldDefault }) + '\n',
+      );
+      const probeEnv = { KIMI_CODE_HOME: kimiHome };
+
+      // The lookup itself filters index entries by the explicit cwd base.
+      expect(findKimiSessionForBotmuxSession(sid, oldDefault, probeEnv)).toBe('session_old');
+      expect(findKimiSessionForBotmuxSession(sid, newDefault, probeEnv)).toBeUndefined();
+      // Policy with the effective new cwd: target absent → fresh receipt.
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, workingDir: newDefault, env: probeEnv })).toBe(true);
+      // Message seam: persisted session has NO pinned workingDir; the caller
+      // supplies getSessionWorkingDir(ds) (new default) as probeWorkingDir.
+      const freshReceipt = resumeSuccessMessage(
+        { ds: { session: { cliId: 'kimi', sessionId: sid } } },
+        'Kimi', 'zh', undefined, probeEnv, newDefault,
+      );
+      expect(freshReceipt).toContain('新起干净会话');
+      expect(freshReceipt).not.toContain('会话已恢复');
+      // Positive control: the same session under the OLD effective cwd restores.
+      const restoredReceipt = resumeSuccessMessage(
+        { ds: { session: { cliId: 'kimi', sessionId: sid, workingDir: oldDefault } } },
+        'Kimi', 'zh', undefined, probeEnv, oldDefault,
+      );
+      expect(restoredReceipt).toContain('会话已恢复');
+      expect(restoredReceipt).not.toContain('旧上下文不会带回');
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // R3 regression (scenario B): a RELATIVE KIMI_CODE_HOME (`.kimi-code`) must
+  // resolve against the session's effective cwd — the same explicit base the
+  // worker probes/spawns with — never against the multi-session daemon's cwd.
+  it('resolves a relative KIMI_CODE_HOME against the effective session cwd (R3-B)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'resume-kimi-rel-'));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      delete process.env.KIMI_CODE_HOME;
+      const work = join(root, 'session-work');
+      const relHome = '.kimi-code';
+      const kimiHomeAbs = join(work, relHome);
+      const sid = 'b2c3d4e5-0000-4000-8000-222233334444';
+      const kdir = join(kimiHomeAbs, 'sessions', 'wd_work', 'session_relative_home');
+      mkdirSync(join(kdir, 'agents', 'main'), { recursive: true });
+      writeFileSync(
+        join(kdir, 'agents', 'main', 'wire.jsonl'),
+        `{"content":"<session_id>${sid}</session_id>"}\n`,
+      );
+      writeFileSync(
+        join(kimiHomeAbs, 'session_index.jsonl'),
+        JSON.stringify({ sessionId: 'session_relative_home', sessionDir: kdir, workDir: work }) + '\n',
+      );
+      const probeEnv = { KIMI_CODE_HOME: relHome };
+
+      // Explicit effective cwd base: the relocated relative home is found.
+      expect(findKimiSessionForBotmuxSession(sid, work, probeEnv)).toBe('session_relative_home');
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, workingDir: work, env: probeEnv })).toBe(false);
+      const receipt = resumeSuccessMessage(
+        { ds: { session: { cliId: 'kimi', sessionId: sid } } },
+        'Kimi', 'zh', undefined, probeEnv, work,
+      );
+      expect(receipt).toContain('会话已恢复');
+      expect(receipt).not.toContain('旧上下文不会带回');
+      // Daemon-style call without the effective cwd: the relative path resolves
+      // against the test process cwd (the repo root), where no such session
+      // exists → fresh, which is exactly the wrong receipt the fix removes.
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, env: probeEnv })).toBe(true);
     } finally {
       if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
       else process.env.KIMI_CODE_HOME = prevKimiHome;

@@ -1923,6 +1923,7 @@ function resumeResultMessage(result: Awaited<ReturnType<typeof resumeSession>>, 
     return resumeSuccessMessage(
       result, cliName, resultLoc, dshRuntimeForSession(result.ds),
       resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+      getSessionWorkingDir(result.ds),
     );
   }
   switch (result.error) {

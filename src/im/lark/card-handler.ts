@@ -4426,6 +4426,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           const resumeMsg = resumeSuccessMessage(
             result, cliName, localeForBot(result.ds.larkAppId), dshRuntimeForSession(result.ds),
             resumeProbeEnvForSession(result.ds, getBot(result.ds.larkAppId)?.config),
+            getSessionWorkingDir(result.ds),
           );
           // Restore the ORIGINAL live streaming card (🖥️ header + usage line +
           // 显示输出/终端/操作链接/关闭会话) as a WITHDRAW-then-REPOST when live
