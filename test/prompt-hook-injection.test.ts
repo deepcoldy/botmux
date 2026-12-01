@@ -123,6 +123,7 @@ import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { t } from '../src/i18n/index.js';
 
 const SESSION_ID = 'hook-session-789';
 const LARK_APP_ID = 'app_test';
@@ -216,6 +217,17 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     // hook 模式用描述式文案（命令式原文只出现在 inline 路径）
     expect(envelope).toContain('本会话通过 botmux 桥接飞书');
     expect(envelope).not.toContain('至少 botmux send 回应一次');
+  });
+
+  it('keeps the attention-negative reminder in PTY text when the channel is unsupported', () => {
+    const result = buildFollowUpCliInput('会议追问', SESSION_ID, followUpOpts({ attentionSendSupported: false }));
+    // The normal reminder/whiteboard/sender/mentions still ride the sidecar, but
+    // this authoritative negative policy must not be stripped from the CLI input.
+    expect(result.content).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+    expect(result.content).toContain('会议追问');
+    const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+    expect(envelope).toContain('<botmux_reminder>');
+    expect(envelope).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
   });
 
   it('相同正文的后续 type-ahead 自动保留完整 inline，首轮仍可唯一 claim', () => {

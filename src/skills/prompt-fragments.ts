@@ -459,6 +459,11 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
     gateLabel: '仅无传输会话（HTTP 虚拟会话 / apiOnly bot）',
   },
   {
+    key: 'ai.followup.attention_unsupported', block: 'followup', stage: 'followup', kind: 'editable',
+    label: '续轮提醒（当前通道禁止 attention）',
+    gateLabel: '仅当前 turn 不支持 attention-send 时注入，覆盖更早的常驻举手指引；no-transport 使用上面的专用 reminder',
+  },
+  {
     key: 'ai.followup.reminder_native_gateway', block: 'followup', stage: 'followup', kind: 'editable',
     label: '续轮提醒（原生通道网关会话）',
     gateLabel: '仅原生 IM 通道网关的专用 core：代替 no-transport 程序会话那条',

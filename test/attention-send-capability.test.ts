@@ -29,10 +29,15 @@ describe('attention-send delivery capability', () => {
       chatId: 'oc_group',
       session: { docCommentTargets: { om_doc: {} } },
     }, false],
-    ['an ordinary group with an unrelated document target', {
+    ['any outstanding document target gates the whole shared session', {
       turnId: 'om_other',
       chatId: 'oc_group',
       session: { docCommentTargets: { om_doc: {} } },
+    }, false],
+    ['a cleaned document-target registry no longer gates ordinary turns', {
+      turnId: 'om_other',
+      chatId: 'oc_group',
+      session: { docCommentTargets: {} },
     }, true],
   ] as const)('%s', (_label, context, expected) => {
     expect(attentionSendSupported(context as AttentionSendCapabilityContext)).toBe(expected);

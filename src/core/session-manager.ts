@@ -2054,7 +2054,7 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'whiteboard' | 'groupHistory' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
 
 /**
  * 按既有顺序构造 follow-up 的各个块。inline 模式直接 join；hook 模式
@@ -2088,6 +2088,11 @@ type FollowUpOpts = {
   /** 会话冻结的后端类型（ds.session.backendType）。riff 等远端后端没有本地
    *  Claude hook 进程，强制 inline 模式。 */
   sessionBackendType?: BackendType;
+  /** Special-turn builders (currently document comments) use this to suppress
+   *  stale positive guidance before their per-turn target is persisted. Ordinary
+   *  follow-ups leave it undefined and derive the same capability from the
+   *  latest session row / deployment context. */
+  attentionSendSupported?: boolean;
   /** 本轮的权威 turnId（= 发给 worker 的 turnId，最终成为 managedTurnOrigin.turnId）。
    *  hook 模式下 sidecar 按 (turnId, fingerprint) 绑定，claim 时按权威 turnId 精确取。
    *  缺失时无法做 turn 绑定，回退 inline（避免 reminder 被剥离却无 sidecar 可领）。 */
@@ -2120,6 +2125,7 @@ function buildFollowUpBlocks(
     return [{ key: 'userMessage', text: buildZeroPromptInput(content, opts?.attachments) }];
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
+  const session = sessionStore.getSession(sessionId);
   // replyDelivery=transcript（core/reply-delivery.ts）：最终回复由 daemon 从转写自动
   // 转发，续轮不再注入 <botmux_reminder>；noTransport 优先（HTTP 虚拟会话照旧走
   // reminder_no_transport）。bare = transcript + solo → 信封去壳。
@@ -2129,6 +2135,15 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const transcript = !noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript';
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
+  const attentionSupported = opts?.attentionSendSupported ?? attentionSendSupported({
+    noTransport,
+    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
+    cliId: opts?.cliId,
+    sessionBackendType: opts?.sessionBackendType,
+    session,
+    turnId: opts?.turnId,
+    chatId: opts?.chatId,
+  });
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     followUp: !opts?.traexRpcContext,
     escapeTagLikeContent: !!opts?.traexRpcContext,
@@ -2158,7 +2173,6 @@ function buildFollowUpBlocks(
   if (roleBlock) blocks.push({ key: 'role', text: roleBlock });
   if (!skipSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   {
-    const session = sessionStore.getSession(sessionId);
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
     if (noTransport && !skipSessionId && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
@@ -2206,6 +2220,19 @@ function buildFollowUpBlocks(
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
   const messageLocation = renderInboundMessageLocation(opts?.messageLocation);
   if (messageLocation && !bare) blocks.push({ key: 'messageLocation', text: messageLocation });
+
+  // A positive system/opening prompt is process/session-lived and may predate a
+  // later managed VC or document-comment turn. Put an authoritative negative
+  // reminder immediately before this turn's content instead of relying only on
+  // spawn-time gating. Supported turns stay byte-for-byte unchanged; noTransport
+  // already has its own no-send contract. Hook mode deliberately keeps this
+  // block in PTY text (outside ENVELOPE_KEYS), so it cannot be stripped.
+  if (!noTransport && !attentionSupported) {
+    blocks.push({
+      key: 'attentionPolicy',
+      text: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts?.locale)}</botmux_reminder>`,
+    });
+  }
 
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachments / mentions 块一并跳过；substitute 保留。
@@ -2935,6 +2962,9 @@ export function buildReforkCliInput(
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
     turnId?: string;
+    /** Forwarded to buildFollowUpCliInput for special-turn suppression that
+     *  must precede persistence of the turn's delivery target. */
+    attentionSendSupported?: boolean;
     linkRefSourceType?: Extract<LinkRefSourceType, 'user_message' | 'card'>;
   },
 ): CliTurnPayload {
@@ -2966,6 +2996,7 @@ export function buildReforkCliInput(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId: opts?.turnId,
+    attentionSendSupported: opts?.attentionSendSupported,
     linkRefSourceType: opts?.linkRefSourceType,
     substituteTrigger: opts?.substituteTrigger,
     codexAppText: opts?.codexAppText,

@@ -33,6 +33,11 @@ export interface AttentionSendCapabilityContext {
  * retracted when a later VC turn arrives. Conservatively omitting the optional
  * hand for every stamped receiver keeps those later turns safe; ordinary final
  * replies and their existing `--no-mention` managed output remain unchanged.
+ * Document-comment targets are treated the same way: an explicitly bound
+ * ordinary group session can host a later document turn, so any outstanding
+ * target suppresses the launch-lived positive guidance. The follow-up envelope
+ * adds the exact per-turn negative instruction for targets/origins stamped
+ * after the opening prompt.
  */
 export function attentionSendSupported(ctx: AttentionSendCapabilityContext): boolean {
   if (ctx.noTransport === true) return false;
@@ -49,10 +54,8 @@ export function attentionSendSupported(ctx: AttentionSendCapabilityContext): boo
     || vcOriginForTurn) return false;
 
   const chatId = ctx.chatId ?? ctx.session?.chatId;
-  const docTargetForTurn = ctx.turnId
-    ? ctx.session?.docCommentTargets?.[ctx.turnId] !== undefined
-    : false;
-  if (chatId?.startsWith('doc:') || docTargetForTurn) return false;
+  const hasOutstandingDocTargets = Object.keys(ctx.session?.docCommentTargets ?? {}).length > 0;
+  if (chatId?.startsWith('doc:') || hasOutstandingDocTargets) return false;
 
   return true;
 }

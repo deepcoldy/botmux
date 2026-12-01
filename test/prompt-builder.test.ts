@@ -290,6 +290,37 @@ describe('buildNewTopicPrompt', () => {
       mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingImTurnOrigins: { om_vc: {} } });
       expect(opening({ turnId: 'om_vc' })).not.toContain('botmux send --attention');
     });
+
+    it('drops launch-lived guidance when any document target is outstanding on a shared group session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', docCommentTargets: { om_doc: {} } });
+      expect(opening({ turnId: 'om_other' })).not.toContain('botmux send --attention');
+    });
+
+    it.each(['zh', 'en'] as const)('adds an authoritative negative reminder only to unsupported follow-ups in %s', locale => {
+      const unsupported = buildFollowUpContent('需要人工授权', SESSION_ID, {
+        cliId: 'claude-code', locale, attentionSendSupported: false,
+      });
+      expect(unsupported).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, locale)}</botmux_reminder>`);
+      const ordinary = buildFollowUpContent('继续', SESSION_ID, { cliId: 'claude-code', locale });
+      expect(ordinary).not.toContain(t('ai.followup.attention_unsupported', undefined, locale));
+    });
+
+    it('suppresses stale positive guidance on a live-stamped VC receiver follow-up', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      const output = buildFollowUpContent('会议追问', SESSION_ID, {
+        cliId: 'claude-code', larkAppId: 'app_test', chatId: 'oc_1', turnId: 'om_vc_live',
+      });
+      expect(output).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+      expect(output).toContain('会议追问');
+    });
+
+    it('keeps the no-transport reminder instead of adding the attention-negative reminder', () => {
+      const output = buildFollowUpContent('program request', SESSION_ID, {
+        cliId: 'claude-code', chatId: 'http_wait_test',
+      });
+      expect(output).toContain(t('ai.followup.reminder_no_transport', undefined, 'zh'));
+      expect(output).not.toContain(t('ai.followup.attention_unsupported', undefined, 'zh'));
+    });
   });
 
   it('puts the Cursor background-task note inside <botmux_routing> for cursor only (#1504)', () => {
