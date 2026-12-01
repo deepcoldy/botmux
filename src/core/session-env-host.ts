@@ -37,7 +37,7 @@ import {
   type MaskedEnvValue,
   type SessionEnvRow,
 } from './session-env.js';
-import { sessionEnvLockContextForBot, sessionEnvOverlayApplies } from './session-env-resolve.js';
+import { sessionEnvLockContextForBot, sessionEnvOverlayApplies, sessionSkipsBotEnvSet } from './session-env-resolve.js';
 import type { DaemonSession } from './types.js';
 import { listActiveSessions, resolveSessionEnvForSession, sessionEnvWorkerBase } from './worker-pool.js';
 
@@ -451,11 +451,12 @@ export function liveSessionEnvView(ds: DaemonSession, opts: SessionEnvViewOption
   const tmuxSocket = target?.backendType === 'tmux' ? target.socketName ?? null : undefined;
   const serverVars = tmuxSocket !== undefined ? readTmuxServerGlobalEnv(tmuxSocket).vars : {};
   const mask = masker(opts);
+  const appliedBotSet = sessionSkipsBotEnvSet(ds.session) ? {} : botLayer.set;
   const rows: LiveSessionEnvRow[] = Object.keys(read.env).sort().map(key => {
     const value = read.env[key]!;
     const lock = sessionEnvLock(key, ctx);
     const source: LiveSessionEnvSource = lock === 'reserved' || lock === 'identity' ? 'reserved'
-      : composed.set[key] === value ? (botLayer.set[key] === value ? 'bot' : 'global')
+      : composed.set[key] === value ? (appliedBotSet[key] === value ? 'bot' : 'global')
         : baseline[key] === value ? 'host'
           : serverVars[key] === value ? 'tmux-server'
             : 'other';

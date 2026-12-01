@@ -118,7 +118,7 @@ async function send(
 
 const msgTypes = (result: SendResult) => result.writes.map(write => write.body.msg_type);
 
-const MENTION = ['--mention', 'ou_reviewer:Reviewer'];
+const MENTION = ['--mention', 'ou_0dc192ebacc934fda39c86a13fb33369:Reviewer'];
 const NO_MENTION = ['--no-mention'];
 
 const bodylessStdins: Array<[string, StdinInput]> = [

@@ -7,6 +7,7 @@
  */
 import type { BackendType } from '../adapters/backend/types.js';
 import { readRawGlobalSessionEnv } from '../global-config.js';
+import type { Session } from '../types.js';
 import { botInjectedEnv, buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from './env-policy.js';
 import type { SessionEnvLockContext } from './per-bot-env.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
@@ -70,6 +71,13 @@ const BOT_ENV_ONLY_BACKENDS: ReadonlySet<BackendType> = new Set<BackendType>(['r
 
 export function sessionEnvOverlayApplies(backendType: BackendType): boolean {
   return !BOT_ENV_ONLY_BACKENDS.has(backendType);
+}
+
+/** Bot env values target its default CLI. Frozen selections keep Bot removals. */
+export function sessionSkipsBotEnvSet(
+  session: Pick<Session, 'cliLaunchSnapshot' | 'cliInstanceBinding'> | undefined,
+): boolean {
+  return !!(session?.cliLaunchSnapshot || session?.cliInstanceBinding);
 }
 
 /** Read straight from config.json (not the 2s readGlobalConfig cache) so a

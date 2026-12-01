@@ -527,7 +527,7 @@ describe('shouldDropAfterTheFactTopicQuote', () => {
 });
 
 describe('classifyMentionIdentifiers', () => {
-  const oid = { identifier: 'ou_abc', name: 'Alice' };
+  const oid = { identifier: 'ou_0123456789abcdef0123456789abcdef', name: 'Alice' };
   const email = { identifier: 'bob@bytedance.com', name: 'Bob' };
   const union = { identifier: 'on_xyz', name: '' };
 
@@ -559,6 +559,28 @@ describe('classifyMentionIdentifiers', () => {
     expect(r.ok).toBe(true);
     expect(r.openIdMentions).toEqual([]);
     expect(r.toResolve).toEqual([]);
+  });
+
+  it.each([
+    'ou_',
+    'ou_40b333f68418818c8879ca170af',
+    'ou_0123456789abcdef0123456789abcdef0',
+    'ou_0123456789abcdef0123456789abcde!',
+    'ou_0123456789abcdef0123456789abcde ',
+    'ou_0123456789abcdef0123456789abcdef\n',
+  ])('rejects malformed literal open_id %j even with arbitrary mentions enabled', identifier => {
+    for (const allowArbitraryMention of [false, true]) {
+      const result = classifyMentionIdentifiers([oid, { identifier, name: 'Recipient' }], allowArbitraryMention);
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('open_id');
+      expect(result.error).toContain('botmux bots list');
+      expect(result.toResolve).toEqual([]);
+    }
+  });
+
+  it('preserves complete alphanumeric IDs without imposing hexadecimal-only spelling', () => {
+    const mention = { identifier: 'ou_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345', name: 'Recipient' };
+    expect(classifyMentionIdentifiers([mention], false)).toMatchObject({ ok: true, openIdMentions: [mention] });
   });
 });
 

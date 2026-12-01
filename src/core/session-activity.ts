@@ -9,6 +9,7 @@ import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActi
 import { buildSessionMessagePreview } from './session-message-preview.js';
 import { holdLastTurnThrough, isMaintenanceTurnId, turnStartedAt } from './turn-outcome.js';
 import type { DaemonSession } from './types.js';
+import { sessionWaiting } from './session-waiting.js';
 import type { Session } from '../types.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
 
@@ -48,6 +49,7 @@ export function markSessionActivity(
       sessionId: ds.session.sessionId,
       patch: {
         lastMessageAt: at,
+        waiting: sessionWaiting(ds, at) ?? null,
       },
     },
   });
@@ -95,6 +97,7 @@ export function publishClosedSessionPatch(
       sessionId,
       patch: {
         status: 'closed',
+        waiting: null,
         closedAt: closedAt ?? Date.now(),
         ...extraPatch,
         previewUserText: null,
@@ -190,7 +193,8 @@ export function publishAttentionPatch(ds: DaemonSession): void {
       sessionId: ds.session.sessionId,
       patch: {
         pendingRepo: !!ds.pendingRepo,
-        tuiPromptActive: !!ds.tuiPromptCardId,
+        tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
+        waiting: sessionWaiting(ds) ?? null,
         // Object when raised, null to clear — SSE consumers merge the patch, so
         // null overwrites the prior value and drops the row out of needs-you.
         agentAttention: ds.agentAttention

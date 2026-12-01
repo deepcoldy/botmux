@@ -91,7 +91,8 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
   pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context.
-  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline。
+  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline|not_hosted_here。
+  not_hosted_here：指定的 Bot 不在本机（在别的机器上），本机看不到，不代表离线。
 
 context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode）：
   { usedTokens, windowTokens|null, compactions|null, measuredAt, source }
@@ -122,7 +123,7 @@ Probe 失败不回退旧缓存；phase 目前只报 unknown。
 `;
 
 function isFailureProbe(status: ObserveProbeStatus): boolean {
-  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline';
+  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline' || status === 'not_hosted_here';
 }
 
 export async function runObserveCommand(argv: string[]): Promise<number> {

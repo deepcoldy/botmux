@@ -359,6 +359,20 @@ export function structuredTurnOpen(
   return open;
 }
 
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
+}
+
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller
  *  file), so a tail read never starts on half a record. */
 export function transcriptTailOffset(path: string, maxBytes: number = RESTART_SCAN_MAX_BYTES): number {
