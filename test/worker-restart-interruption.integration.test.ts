@@ -546,6 +546,47 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.processInput(1)).not.toContain('bqcj23cgb');
   }, 75_000);
 
+  it('keeps a started input for fresh re-delivery when the timeout-settled resume crashes before its prompt', async () => {
+    // Overlap regression: the soft timeout settles the interruption on an
+    // unconfirmed prompt, but the started carry-over must survive that
+    // settlement. If this resumed CLI crashes before reaching its prompt, the
+    // second consecutive in-worker restart forces a tier-2 FRESH spawn; the
+    // fresh transcript has no history of the started turn, so spawnCli must
+    // re-queue the carried input (worker.ts takeStartedCarryOver at spawn).
+    const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
+    w.showPrompt();
+    await waitUntil(() => w.readies() > 0, w.logs);
+    const previous = 'summarize the changes';
+    child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
+    await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
+    await new Promise(done => setTimeout(done, 1_500));
+
+    // First crash: the consumed turn's input is tracked as started carry-over.
+    w.hidePrompt();
+    let exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+
+    // The resumed CLI never shows a prompt; its soft timeout settles the note.
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.notices().length > 0, w.logs, 10_000);
+
+    // Second crash before any confirmed prompt → restart count 2 → tier-2 FRESH.
+    exits = w.messages.filter(message => message.type === 'claude_exit').length;
+    w.crashCli();
+    await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs, 30_000);
+    await waitUntil(() => w.processInput(2) !== undefined, w.logs, 15_000);
+
+    // The fresh CLI reaches its prompt and receives the original started input.
+    w.showPrompt();
+    await waitUntil(() => (w.processInput(2) ?? '').includes(previous), w.logs, 25_000);
+    expect(w.logs.join('')).toContain('Re-queued 1 started input(s) for the fresh CLI');
+    expect(w.processInput(2)).toContain(previous);
+  }, 120_000);
+
   it('reads the Claude transcript at the bridge baseline, names the killed background task, and says it once per worker', async () => {
     // Killed a minute ago: within any time bound, so only the per-worker
     // dedupe keeps the next crash from reporting it again.

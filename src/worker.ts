@@ -14137,9 +14137,20 @@ function settleTimeoutRestartBeforeFlush(): void {
 
 function settleRestartAtFirstPrompt(promptConfirmed = true): void {
   firstPromptTimeoutRestartGeneration = undefined;
-  // Inputs that already started belong to the resumed conversation.
-  const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-  if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+  // Inputs that already started belong to the resumed conversation, so on a
+  // CONFIRMED first prompt their tracker copies are retired here (the resumed
+  // transcript already holds them). On an UNCONFIRMED timeout release we must
+  // not drain this list: the timeout only permits type-ahead writes, it does
+  // not prove this generation reached its prompt. If that resumed CLI then dies
+  // before the prompt and the next spawn is a tier-2 FRESH demotion (two
+  // consecutive restart budgets), spawnCli re-queues exactly these started
+  // carry-over inputs because the fresh transcript has no history of them
+  // (worker spawn path, `takeStartedCarryOver`). Draining them on the timeout
+  // would silently lose the user's turn in that timeout × crash overlap.
+  if (promptConfirmed) {
+    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
+    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+  }
   deliverRestartInterruptionNote(promptConfirmed);
 }
 
