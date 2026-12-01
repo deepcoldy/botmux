@@ -9,7 +9,7 @@ import { config } from '../config.js';
 import { SUPPORTED_LOCALES, t } from '../i18n/index.js';
 import * as sessionStore from '../services/session-store.js';
 import { shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
-import { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
+import { NO_TRANSCRIPT_START_ERROR_CODE, preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 export { NO_TRANSCRIPT_START_ERROR_CODE } from '../services/pre-start-diagnostic.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
@@ -86,22 +86,27 @@ function noteAnswered(ds: DaemonSession, turnId: string): void {
   if (turnId) remember(finalKinds, ds, turnId, 'answer');
 }
 
-const latestInputIds = new WeakMap<DaemonSession, string>();
+let inputOrder = 0;
+const latestInput = new WeakMap<DaemonSession, { turnId: string; order: number; displacedTurnId?: string }>();
+const admittedInputs = new WeakMap<DaemonSession, Map<string, number>>();
 
-/** At ingress, before asynchronous preparation can leave the old turn ID live. */
-export function noteTurnInputActivity(ds: DaemonSession, turnId: string): void {
-  latestInputIds.set(ds, turnId);
+/** Reserve at entry; only an input that passes routing/admission can publish it. */
+export function nextTurnInputOrder(): number {
+  return ++inputOrder;
+}
+
+export function noteTurnInputActivity(ds: DaemonSession, turnId: string, order = nextTurnInputOrder()): void {
+  const admitted = admittedInputs.get(ds)?.get(turnId);
+  const latest = latestInput.get(ds);
+  if (!turnId || admitted !== undefined || latest?.turnId === turnId) return;
+  remember(admittedInputs, ds, turnId, order);
+  if (latest && latest.order > order) return;
+  latestInput.set(ds, { turnId, order, displacedTurnId: ds.currentTurnId });
 }
 
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
 export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
-  if (turnId) {
-    remember(turnStarts, ds, turnId, at);
-    // A start supersedes an older, already active input, not a different
-    // message admitted while this turn was still awaiting dispatch.
-    const latest = latestInputIds.get(ds);
-    if (latest === ds.currentTurnId) latestInputIds.delete(ds);
-  }
+  if (turnId) remember(turnStarts, ds, turnId, at);
 }
 
 /** 这一轮开始的时刻；daemon 重启前开始的、或已被挤出记录窗口的轮没有。 */
@@ -332,16 +337,21 @@ export async function recordTurnOutcome(
  *  - 这一轮若已拿到自己的 terminal，交给 recordTurnOutcome 的更强结算，不覆盖；
  *  - 已有结果若与本轮同属一个 absorption 合并组（例如 host 轮已交付），或仍是代表现状的更新一轮结果，
  *    绝不降级。
- * 不持久化任何终端画面内容：证据只有错误码这一允许名单事实。
+ * 不持久化任何终端画面内容，只将允许名单上的类别转为固定文案。
  */
 export function recordUnstartedTurnExpiry(
   ds: DaemonSession,
-  claim: { turnId: string; dispatchAttempt?: number; now?: () => number },
+  claim: { turnId: string; dispatchAttempt?: number; diagnostic?: unknown; now?: () => number },
 ): SessionLastTurn | undefined {
   if (ds.session.vcMeetingReceiver || !claim.turnId) return undefined;
   const { turnId } = claim;
   if (isTurnOutcomeExcluded(ds, turnId)) return undefined;
   if (ds.currentTurnId !== turnId) return undefined;
+  const latest = latestInput.get(ds);
+  if (latest && latest.turnId !== turnId) {
+    const admitted = admittedInputs.get(ds)?.get(turnId);
+    if (latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order)) return undefined;
+  }
   const currentAttempt = ds.turnDispatchAttemptHighWater?.turnId === turnId
     ? ds.turnDispatchAttemptHighWater.dispatchAttempt
     : undefined;
@@ -357,15 +367,18 @@ export function recordUnstartedTurnExpiry(
   }
   const at = (claim.now ?? Date.now)();
   const startedAt = turnStarts.get(ds)?.get(turnId);
-  heldBackNoOutput.delete(ds);
+  const detail = preStartDiagnosticDetail(claim.diagnostic);
   const lastTurn: SessionLastTurn = {
     turnId,
     outcome: 'interrupted',
     at,
     ...(startedAt !== undefined ? { startedAt } : {}),
     errorCode: NO_TRANSCRIPT_START_ERROR_CODE,
+    ...(detail ? { detail } : {}),
   };
-  return commitLastTurn(ds, lastTurn) ? lastTurn : undefined;
+  if (!commitLastTurn(ds, lastTurn)) return undefined;
+  heldBackNoOutput.delete(ds);
+  return lastTurn;
 }
 
 /**

@@ -2972,6 +2972,7 @@ export type WorkerToDaemonBase =
       | 'bridge_rate_limited'
       | 'submit_failed_bridge_mark_dropped'
       | 'structured_pre_start_expired';
+    preStartDiagnostic?: import('./services/pre-start-diagnostic.js').PreStartDiagnostic;
     rememberTerminal?: boolean;
   }
   /** Transfer-only completion fence. Emitted after the old worker has detached

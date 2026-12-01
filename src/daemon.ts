@@ -1256,7 +1256,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { noteTurnStarted } from './core/turn-outcome.js';
+import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -31869,6 +31869,7 @@ async function handleThreadReplyAdmitted(
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
   if (!crossChatFollowUpIsCurrent(ctx)) return;
+  const turnInputOrder = nextTurnInputOrder();
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
   noteInboundSenderUnionId(ctx.larkAppId, data); // see handleNewTopicAdmitted
@@ -32595,6 +32596,7 @@ async function handleThreadReplyAdmitted(
     }, parsed.messageId);
     if (disposition === 'committed') {
       const callerOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
+      noteTurnInputActivity(dsPre, parsed.messageId, turnInputOrder);
       markSessionActivity(dsPre, Date.now(), {
         human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp,
       });
@@ -32895,6 +32897,8 @@ async function handleThreadReplyAdmitted(
     markIngressAdmitted(ctx);
     return;
   }
+
+  if (ds) noteTurnInputActivity(ds, parsed.messageId, turnInputOrder);
 
   // Download attachments
   const effectiveAppId = ds?.larkAppId ?? larkAppId;

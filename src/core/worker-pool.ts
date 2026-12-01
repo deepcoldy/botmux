@@ -26962,7 +26962,7 @@ function setupWorkerHandlers(
         if (msg.reason === 'structured_pre_start_expired'
           && msg.dispatchAttempt === undefined
           && ownsLifecycleMutation()) {
-          recordUnstartedTurnExpiry(ds, { turnId: msg.turnId });
+          recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
         }
         // Terminal-like attempt-less supersession needs an EXACT tombstone for
         // late starts, not the legacy null wildcard that also fences numeric
