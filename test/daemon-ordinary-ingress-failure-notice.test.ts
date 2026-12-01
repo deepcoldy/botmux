@@ -238,6 +238,7 @@ import { nextStepIo } from '../src/core/next-step-io.js';
 const APP = 'ingress_notice_app';
 const CHAT = 'oc_ingress_notice_chat';
 const OWNER = 'ou_owner';
+const XPI_BOT_OPEN_ID = 'ou_xpi_receiving_bot';
 const NOW = new Date().toISOString();
 
 function makeEventData(messageId: string, text: string, rootId?: string): any {
@@ -252,6 +253,16 @@ function makeEventData(messageId: string, text: string, rootId?: string): any {
       create_time: String(Date.now()),
     },
   };
+}
+
+function makeInlinePostEventData(messageId: string, text: string, rootId: string, mentionId: string): any {
+  const event = makeEventData(messageId, '', rootId);
+  event.message.message_type = 'post';
+  event.message.content = JSON.stringify({ zh_cn: { title: '', content: [[
+    { tag: 'at', user_id: mentionId, user_name: 'ReceiptBot' },
+    { tag: 'text', text: ` ${text}` },
+  ]] } });
+  return event;
 }
 
 function makeBotEventData(messageId: string, text: string, rootId: string): any {
@@ -1325,6 +1336,84 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       .toBe('请把这项工作留给当前任务');
     expect(repliedText()).not.toContain('[botmux-xpi-control:');
     expect(repliedText()).not.toContain('请选择');
+  });
+
+  it.each([XPI_BOT_OPEN_ID, 'ou_other'])('preserves an inline-only post mention into an independent child opening (%s)', async mentionId => {
+    const previousXpi = process.env.BOTMUX_XPI_ENABLED;
+    process.env.BOTMUX_XPI_ENABLED = 'true';
+    const mentioned = mentionId === XPI_BOT_OPEN_ID;
+    const anchor = `om_thread_xpi_inline_${mentioned ? 'mentioned' : 'plain'}`;
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    getBot(APP).botOpenId = XPI_BOT_OPEN_ID;
+    ds.worker = { killed: false, send: vi.fn() };
+    ds.workerGeneration = 1;
+    ds.session.workerGeneration = 1;
+    ds.workingDir = `${mocks.dataDir}/xpi-inline-${mentioned ? 'mentioned' : 'plain'}`;
+    mkdirSync(ds.workingDir, { recursive: true });
+    ds.activeInteractiveTurn = {
+      turnId: 'owner-turn',
+      caller: { requestLarkAppId: APP, requestUserOpenId: 'ou_active_owner', senderType: 'user' as const },
+    };
+    // Keep the automatic classification driver from racing the durable-restore step.
+    ds.crossPrincipalInterruptionDriving = true;
+    mocks.sessions.set(ds.session.sessionId, ds.session);
+
+    try {
+      await handleThreadReply(
+        makeInlinePostEventData('om_inline_proposal', '请检查这项任务', anchor, mentionId),
+        makeCtx(anchor, 'om_inline_proposal'),
+      );
+      const staged = ds.session.crossPrincipalInterruptions?.[0];
+      expect(staged?.phase).toBe('awaiting_classification');
+      expect(staged?.messages).toHaveLength(1);
+      expect(staged?.messages[0].inlineMention).toBe(mentioned ? true : undefined);
+
+      // The classification record, not object identity or the original raw post,
+      // must carry the evidence through a daemon restart.
+      ds.session.crossPrincipalInterruptions = JSON.parse(JSON.stringify([staged]));
+      mocks.sessions.set(ds.session.sessionId, ds.session);
+      ds.crossPrincipalInterruptionDriving = false;
+      await handleThreadReply(
+        makeEventData('om_inline_choice', '[botmux-as:v1:independent]', anchor),
+        makeCtx(anchor, 'om_inline_choice'),
+      );
+
+      const child = [...activeSessions.values()].find(candidate =>
+        candidate !== ds && candidate.session.rootMessageId === 'om_top') as any;
+      expect(child).toBeDefined();
+      expect(child.pendingMentions ?? []).toEqual([]);
+      ds.activeInteractiveTurn = undefined;
+      await driveCrossPrincipalInterruptions(ds);
+      const queued = child.session.xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === 'om_top');
+      expect(queued).toMatchObject({ turnId: 'om_top', explicitMention: mentioned });
+      expect(child.turnExplicitMentions?.has('om_top') ?? false).toBe(mentioned);
+    } finally {
+      if (ds.crossPrincipalWaitTimer) clearTimeout(ds.crossPrincipalWaitTimer);
+      ds.crossPrincipalWaitTimer = undefined;
+      if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
+      else process.env.BOTMUX_XPI_ENABLED = previousXpi;
+    }
+  });
+
+  it('freezes inline post mention evidence into the worker reroute envelope', async () => {
+    const anchor = 'om_thread_inline_reroute_envelope';
+    const turnId = 'om_effort_inline_reroute';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    getBot(APP).botOpenId = XPI_BOT_OPEN_ID;
+    ds.worker = { killed: false, send: vi.fn() };
+    ds.workerGeneration = 1;
+    ds.session.workerGeneration = 1;
+    ds.session.cliSessionId = 'native-reroute';
+    ds.hasHistory = true;
+
+    await handleThreadReply(
+      makeInlinePostEventData(turnId, '检查这条消息', anchor, XPI_BOT_OPEN_ID),
+      makeCtx(anchor, turnId),
+    );
+
+    const forwarded = mocks.sendWorkerInput.mock.calls.find(call => call[2] === turnId);
+    expect(forwarded?.[0]).toBe(ds);
+    expect(forwarded?.[1].rerouteEnvelope).toMatchObject({ turnId, inlineMention: true });
   });
 
   it('creates an independent bot task without addressing the proposer bot in the child root', async () => {

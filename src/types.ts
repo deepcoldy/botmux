@@ -1605,6 +1605,9 @@ export interface CrossPrincipalInterruptionMessage {
   inThread?: boolean;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  /** Opening post directly addressed this bot in its inline at nodes.
+   *  Kept separate from mentions so independent-child prompt rendering is unchanged. */
+  inlineMention?: true;
 }
 
 export interface CrossPrincipalInterruption {
@@ -1702,6 +1705,8 @@ export interface XpiSharedCwdQueuedTurn {
   cliInput: CliTurnPayload;
   createdAt: string;
   resume: boolean;
+  /** Explicit-@ receipt evidence retained while this turn waits for the shared cwd. */
+  explicitMention?: boolean;
   /** `attempting` is the durable commit-unknown barrier written before worker
    * IPC/fork. Omitted legacy values are interpreted as `queued`. */
   dispatchState?: 'queued' | 'attempting';
