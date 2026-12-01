@@ -287,7 +287,13 @@ function splitIndexedLines(text: string): IndexedLine[] {
   return result;
 }
 
-function stripCursorReasoningLeak(text: string): string {
+function stripCursorReasoningLeak(text: string, adoptMode = false): string {
+  // `adoptMode` is the terminal `/adopt` contract: an adopted Cursor CLI is
+  // botmux-unaware, so a literal leading BOTMUX_NOTHING_TO_SEND is ordinary
+  // content (bridge-fallback-gate preserves sentinel text verbatim in adopt)
+  // and must NOT be read as a silence signal. Rule 1 — the sentinel-prefixed
+  // leak strip — is therefore disabled under adopt; rule 2 (reasoning suffix
+  // after a real reply) still applies.
   // Cursor's mirror can append the model's internal planning/debug summary to
   // the same text-only assistant line that otherwise represents the final user
   // reply (or the standalone BOTMUX_NOTHING_TO_SEND silence sentinel). Single
@@ -363,7 +369,9 @@ function stripCursorReasoningLeak(text: string): string {
         //    open-ended title regex) and the body must match the tightened
         //    internal-narration gate; anything unproven stays fail-open so a
         //    real status/plan/conclusion reply after a sentinel is not silenced.
-        if (onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        //    Disabled in adopt mode: there the leading sentinel is content, not
+        //    a silence signal (see stripCursorReasoningLeak's adoptMode note).
+        if (!adoptMode && onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
           return text.slice(0, start).trimEnd();
         }
 
@@ -403,7 +411,7 @@ export function unwrapCursorUserInput(content: string): string {
   return content.slice(innerStart, innerEnd);
 }
 
-function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: number): CodexBridgeEvent | undefined {
+function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: number, adoptMode = false): CodexBridgeEvent | undefined {
   const role = obj?.role ?? obj?.message?.role;
   const content = obj?.message?.content;
   if (role === 'user') {
@@ -416,7 +424,7 @@ function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: n
     // A turn ends with a text-only assistant line; any line carrying a
     // tool_use block is an intermediate step and must not be forwarded.
     if (hasToolUse(content)) return undefined;
-    const t = stripCursorReasoningLeak(joinTextBlocks(content));
+    const t = stripCursorReasoningLeak(joinTextBlocks(content), adoptMode);
     if (!t) return undefined;
     return { uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: t };
   }
@@ -463,7 +471,7 @@ interface CursorWindowScan {
  *  the original bytes, so `Buffer.byteLength(line)` arithmetic would push
  *  every later offset off the real line boundaries. Such a leading fragment
  *  simply fails JSON.parse here and costs nothing else. */
-function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean): CursorWindowScan {
+function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean, adoptMode = false): CursorWindowScan {
   const events: CodexBridgeEvent[] = [];
   let footerRunStart: number | undefined;
   let segStart = 0;
@@ -482,7 +490,7 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
           // wall-clock. Combined with byte-offset baselining at attach, this
           // keeps the CodexBridgeQueue freshness gates happy without a real
           // timestamp.
-          const ev = eventFromLine(path, lineStart, obj, Date.now());
+          const ev = eventFromLine(path, lineStart, obj, Date.now(), adoptMode);
           if (ev) events.push(ev);
         }
       }
@@ -516,7 +524,15 @@ function openRegularFile(path: string): { fd: number; size: number } | null {
  *  cost is re-reading the ~40-300 byte footer on each poll; it re-parses to
  *  zero events, so nothing duplicates. A message line after the footer ends
  *  the run, so the frontier still only moves forward. */
-export function drainCursorTranscript(path: string, fromOffset: number): CursorDrainResult {
+export function drainCursorTranscript(
+  path: string,
+  fromOffset: number,
+  opts: { adoptMode?: boolean } = {},
+): CursorDrainResult {
+  // Adopt sessions preserve the sentinel as ordinary content (see
+  // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
+  // pass adoptMode=true. Spawned sessions default to the sentinel contract.
+  const adoptMode = opts.adoptMode === true;
   // Missing / unreadable / not a regular file: keep the offset. Shrunk below
   // it: hold — Cursor's mirror can briefly disappear or shrink while it
   // rewrites, and replaying the full history would pollute attribution state
@@ -540,7 +556,7 @@ export function drainCursorTranscript(path: string, fromOffset: number): CursorD
   }
   // Line offsets keep synthetic uuids stable across re-drains (message lines
   // are append-only; only the footer moves).
-  const scan = scanCursorWindow(path, data, fromOffset, true);
+  const scan = scanCursorWindow(path, data, fromOffset, true, adoptMode);
   const { events } = scan;
   let footerRunStart = scan.footerRunStart;
   let newOffset = scan.completeEnd;
@@ -559,7 +575,7 @@ export function drainCursorTranscript(path: string, fromOffset: number): CursorD
       footerRunStart ??= scan.completeEnd;
     } else {
       footerRunStart = undefined;
-      const ev = eventFromLine(path, scan.completeEnd, obj, Date.now());
+      const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
       if (ev) events.push(ev);
       newOffset = fromOffset + data.length;
     }

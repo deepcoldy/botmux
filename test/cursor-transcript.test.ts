@@ -276,6 +276,30 @@ describe('drainCursorTranscript', () => {
     }
   });
 
+  it('bypasses sentinel-prefix rule 1 under adoptMode but keeps rule 2 cleanup', () => {
+    // Review correction (review 6138530846): in /adopt the CLI is
+    // botmux-unaware and a leading sentinel is content, so rule 1 must not
+    // delete the post-sentinel block. The same input on the default
+    // (spawned/non-adopt) path still strips to the bare sentinel.
+    const adoptPlan = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+    writeFileSync(path, line(assistantFinal(adoptPlan)));
+    const adopted = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adopted.events).toHaveLength(1);
+    expect(adopted.events[0].text).toBe(adoptPlan);
+    expect(isBridgeNothingToSendFinal(adopted.events[0].text)).toBe(false);
+    expect(bridgePostText(adopted.events[0].text, true)).toContain('My plan is to deploy at noon.');
+
+    const live = drainCursorTranscript(path, 0);
+    expect(live.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(live.events[0].text)).toBe(true);
+
+    // Rule 2 (reasoning suffix after a real reply) still applies in adopt.
+    const rule2 = '已完成交付。\n\n**Considering user response**\n\nThis paragraph is internal reasoning from the Cursor transcript mirror.';
+    writeFileSync(path, line(assistantFinal(rule2)));
+    const adoptedRule2 = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adoptedRule2.events[0].text).toBe('已完成交付。');
+  });
+
   it('keeps open-ended -ing sections after a real reply (rule 2 stays on the fixed reasoning-heading vocabulary)', () => {
     // The broad open-ended gerund heading regex is only used on the
     // sentinel-prefixed path. In a normal reply, headings like
@@ -972,6 +996,35 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const r = drainCursorTranscript(path, base.newOffset);
     q.ingest(r.events);
     expect(emittedFinals(q)).toEqual(['live:新回答']);
+  });
+});
+
+describe('cursorBridgeSpec.drain adopt-mode sentinel contract (review 6138530846)', () => {
+  const adoptCase = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+
+  function specDrain(text: string, adoptMode: boolean) {
+    writeFileSync(path, line(assistantFinal(text)));
+    // The Cursor spec drain only reads ctx.adoptMode / ctx.backendType /
+    // ctx.state on this path; a minimal context exercises the real adapter
+    // wiring (cursor.ts passes ctx.adoptMode into drainCursorTranscript).
+    return cursorBridgeSpec.drain(path, 0, { adoptMode, backendType: 'pty', state: {} } as any);
+  }
+
+  it('adopt: passes the sentinel-prefixed block through verbatim so the plan body is delivered', () => {
+    const r = specDrain(adoptCase, true);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe(adoptCase);
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(false);
+    expect(bridgePostText(ev!.text, true)).toContain('My plan is to deploy at noon.');
+  });
+
+  it('non-adopt: keeps rule-1 stripping to the bare sentinel (silence contract)', () => {
+    const r = specDrain(adoptCase, false);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(true);
   });
 });
 
