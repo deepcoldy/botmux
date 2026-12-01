@@ -887,6 +887,12 @@
   color: var(--fh-link);
 }
 
+.fh-agenda {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
 .fh-share-chip {
   display: inline-flex;
   align-items: center;

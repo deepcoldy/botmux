@@ -32,6 +32,53 @@ function stubBrowserWindow(): void {
 }
 
 describe('FeishuHistoryView & message renderers', () => {
+  it.each(['calendar', 'share_calendar_event', 'general_calendar', 'todo'])('renders the title and dates from the Feishu GET %s message', async msgType => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const task = msgType === 'todo';
+    const title = task ? 'Review rollout plan' : 'Release review';
+    const start = '1751360400000';
+    const end = '1751364000000';
+    const body = task
+      ? { task_id: 'internal-task-key', summary: { title: '', content: [[{ tag: 'text', text: title }]] }, due_time: end }
+      : { summary: title, start_time: start, end_time: end };
+    const message = buildStructuredHistoryMessage({
+      message_id: 'om_agenda', msg_type: msgType, body: {content: JSON.stringify(body)},
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+    });
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [message] }));
+    expect(message.content).toBe(title);
+    expect(html).toContain(title);
+    expect(html).not.toContain('internal-task-key');
+    expect(html).not.toContain('fh-unsupported-inline');
+    expect(html).toContain(new Date(Number(end)).toISOString());
+    if (!task) expect(html).toContain(new Date(Number(start)).toISOString());
+  });
+
+  it('keeps readable parts of an incomplete task and never renders identifiers or unavailable dates', async () => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const task = buildStructuredHistoryMessage({
+      message_id: 'om_partial', msg_type: 'todo', body: { content: JSON.stringify({
+        task_id: 'private-task-key', due_time: '0', summary: { content: [[null,
+          { tag: 'img', image_key: 'private-image-key' }, { tag: 'unknown', value: 'opaque-metadata' },
+          { tag: 'a', text: '验收', href: 'https://example.com/internal' }, { tag: 'text', text: '记录' }]] },
+      }) },
+    });
+    const event = buildStructuredHistoryMessage({
+      message_id: 'om_partial_event', msg_type: 'calendar', body: { content: JSON.stringify({
+        summary: 'Next meeting', start_time: 'later', end_time: '999999999999999999',
+      }) },
+    });
+    const onlyMedia = buildStructuredHistoryMessage({
+      message_id: 'om_media', msg_type: 'todo', body: { content: JSON.stringify({ task_id: 'private-task-key',
+        summary: { title: '', content: [[{ tag: 'img', image_key: 'private-image-key' }]] } }) },
+    });
+    expect(task.content).toBe('验收记录');
+    expect(onlyMedia.content).toBe('');
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [task, event, onlyMedia] }));
+    expect(html).toContain('Next meeting');
+    expect(html).not.toMatch(/<time|private-task-key|private-image-key|opaque-metadata|example\.com/);
+  });
+
   it('renders right-aligned owner bubbles, bot badges, rich post parts, media, quotes, reactions, edited & recalled states', () => {
     const messages: HistoryMessageItem[] = [
       {
