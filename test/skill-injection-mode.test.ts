@@ -133,6 +133,26 @@ describe('skill injection-mode resolution', () => {
       writeBots([codexBot({ skillInjection: 'global' })], home);
       expect(shouldInstallGlobalSkills(join(home, '.config', 'opencode', 'skills'))).toBe(false);
     });
+
+    it('honors per-bot ATOMCODE_HOME so an isolated global atomcode bot does not pollute the default skills dir', () => {
+      const isolatedHome = join(home, 'isolated-atomcode');
+      const globalBot = {
+        larkAppId: 'ac_global',
+        larkAppSecret: 'secret',
+        cliId: 'atomcode',
+        skillInjection: 'global',
+        env: { ATOMCODE_HOME: isolatedHome },
+      };
+      const zeroBot = {
+        larkAppId: 'ac_zero',
+        larkAppSecret: 'secret',
+        cliId: 'atomcode',
+        promptInjection: 'none',
+      };
+      writeBots([globalBot, zeroBot], home);
+      expect(shouldInstallGlobalSkills(join(home, '.atomcode', 'skills'))).toBe(false);
+      expect(shouldInstallGlobalSkills(join(isolatedHome, 'skills'))).toBe(true);
+    });
   });
 });
 

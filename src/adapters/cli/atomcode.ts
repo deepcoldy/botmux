@@ -8,9 +8,23 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
 import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
+import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import type { CliAdapter } from './types.js';
 
 export { atomcodeDataDir } from '../../services/atomcode-models.js';
+
+/** Resolve the effective AtomCode data dir matching the child env boundary:
+ *  baseEnv applies envPolicy filtering; removals affect inherited values only;
+ *  explicit per-session/bot `env` wins. */
+function resolveAtomcodeDataDir(
+  env?: NodeJS.ProcessEnv,
+  envUnset?: readonly string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): string {
+  const inheritedEnv = { ...baseEnv };
+  for (const key of envUnset ?? []) delete inheritedEnv[key];
+  return atomcodeDataDir({ ...inheritedEnv, ...env });
+}
 
 /** Long-lived framed runner reusing a session-scoped native `atomcode acp`
  *  process across turns with automatic idle lease release. Native ACP session
@@ -31,6 +45,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     get skillsDir() {
       return join(dataDir, 'skills');
     },
+    resolveSkillsDir({ baseEnv, env, envUnset }) {
+      return join(resolveAtomcodeDataDir(env, envUnset, baseEnv), 'skills');
+    },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
       return [nativeBin()];
@@ -47,18 +64,19 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       disableCliBypass,
       turnTimeoutMs,
       forkSession,
+      promptInjection,
+      baseEnv,
       env,
       envUnset,
     }) {
       if (resume && forkSession) {
         throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
       }
-      // Match the eventual child boundary: removals affect inherited values
-      // only; an explicit per-session/bot `env` entry still wins over them.
-      const inheritedEnv = { ...process.env };
-      for (const key of envUnset ?? []) delete inheritedEnv[key];
-      const nativeEnv = { ...inheritedEnv, ...env };
-      dataDir = atomcodeDataDir(nativeEnv);
+      const nextDataDir = resolveAtomcodeDataDir(env, envUnset, baseEnv);
+      if (promptInjection === 'none') {
+        assertNoGlobalBotmuxSkills(join(nextDataDir, 'skills'));
+      }
+      dataDir = nextDataDir;
       mkdirSync(dataDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.

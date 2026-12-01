@@ -436,6 +436,10 @@ export interface CliAdapter {
      *  per-bot BOT_HOME). Absent ⇒ the adapter must NOT inline secrets into
      *  argv; it falls back to process-env-only delivery (the old behavior). */
     settingsFilePath?: string;
+    /** Policy-filtered base environment before `envUnset` and `env` overlay
+     *  (e.g. `buildSessionChildEnv` under `envPolicy: strict`). Defaults to
+     *  `process.env` when omitted. */
+    baseEnv?: NodeJS.ProcessEnv;
     /** Effective environment for the CLI process (including sanitized per-bot env
      *  from bots.json). Passed so adapters discovering configuration or system
      *  prompt files can inspect the effective environment without mutating
@@ -712,6 +716,12 @@ export interface CliAdapter {
    *  into `{skillsDir}/<skillName>/SKILL.md`.  Undefined = this CLI does not
    *  support skills (or has a non-standard layout not yet integrated). */
   readonly skillsDir?: string;
+
+  /** Optional: resolve the effective global skills directory for a spawn's
+   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`HOME` or `envUnset`).
+   *  Used by zero-prompt preflight so an isolated home is neither falsely
+   *  rejected nor skipped when contaminated. */
+  resolveSkillsDir?(opts: { baseEnv?: NodeJS.ProcessEnv; env?: NodeJS.ProcessEnv; envUnset?: readonly string[] }): string | undefined;
 
   /** Optional: absolute path (with ~ expansion handled by caller) to a Claude
    *  Code *plugin* root. When set, built-in skills are written into

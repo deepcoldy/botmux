@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { readGlobalConfig } from '../global-config.js';
 import { loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { t, type Locale } from '../i18n/index.js';
 import { escapeXmlText } from '../utils/xml.js';
@@ -186,7 +187,14 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
       if (b.promptInjection === 'none') continue;
       if (resolveSkillInjectionMode(b.skillInjection) !== 'global') continue;
       let sd: string | undefined;
-      try { sd = createCliAdapterSync(b.cliId, b.cliPathOverride).skillsDir; } catch { continue; }
+      try {
+        const adapter = createCliAdapterSync(b.cliId, b.cliPathOverride);
+        sd = adapter.resolveSkillsDir?.({
+          baseEnv: buildSessionChildEnv(process.env, b.envPolicy, b.envUnset),
+          env: botInjectedEnv(b.env, b.envPolicy),
+          envUnset: b.envUnset,
+        }) ?? adapter.skillsDir;
+      } catch { continue; }
       if (sd && expandHome(sd) === target) return true;
     }
   } catch { /* fall through */ }
