@@ -182,7 +182,7 @@ import {
   markMessageListenerRunPreviewRunning,
   markMessageListenerRunPreviewCompleted,
 } from '../services/message-listener-run-preview-store.js';
-import { persistStreamCardState, rememberLastCliInput } from './session-manager.js';
+import { persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput } from './session-manager.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
 import {
@@ -3710,6 +3710,10 @@ function enqueueContinuationFailureNotice(
 ): void {
   if (typeof failure.notice !== 'string' || !failure.notice) return;
   const execution = failure.continuation.execution;
+  // 静默定时轮本来就只在后台推进；换模续接没接上会按原计划再执行，失败由任务自身的
+  // --notify 策略升级。这里再把「原始请求不会重发，请核对后恢复任务」推到主人私聊，
+  // 既和事实不符（任务可能已继续），也会把真正需要拍板的消息顶下去。
+  if (isSilentScheduledTurn(ds, execution.turnId)) return;
   const uuid = createHash('sha256').update(JSON.stringify([
     'traex-continuation-failure', ds.larkAppId, ds.session.sessionId, execution.executionId,
   ])).digest('hex').slice(0, 32);
@@ -14267,6 +14271,38 @@ function settleAcceptedInputTurn(
   if (rememberTerminal) noteSettledInputTurn(ds, key);
 }
 
+/**
+ * Settle ONLY the explicitly named turn(s) reported by `prompt_ready` for the
+ * live worker generation.
+ *
+ * The worker itself is the single source of truth for whether its actual
+ * runtime mode emits explicit completion `turn_terminal` events (accounting
+ * for resolved sandbox/env state such as global `BOTMUX_SANDBOX=scratch` for
+ * Cursor, zero-prompt Antigravity, ACP transport, structured bridges, and
+ * durable turns) and only attaches `settledTurn`/`displacedTurns` when it does
+ * not. The daemon therefore does not re-guess runtime mode from `initConfig`,
+ * does not consult process-global `turnTerminalReportingCliIds`, and never
+ * infers displaced turns from `acceptedInputTurns` Map order (duplicate ACKs
+ * reorder Map entries and would falsely settle queued later turns). It keeps
+ * strict worker identity (`ds.worker === worker` at the IPC handler),
+ * `workerGeneration` fencing, and exact `(turnId, dispatchAttempt)` matching.
+ */
+export function settlePromptReadyAcceptedInputTurn(
+  ds: DaemonSession,
+  settledTurn: { turnId: string; dispatchAttempt?: number } | undefined,
+  workerGeneration: number,
+  displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>,
+): void {
+  if (!settledTurn?.turnId || ds.workerGeneration !== workerGeneration) return;
+  if (displacedTurns?.length) {
+    for (const entry of displacedTurns) {
+      if (!entry?.turnId) continue;
+      settleAcceptedInputTurn(ds, entry.turnId, entry.dispatchAttempt, true);
+    }
+  }
+  settleAcceptedInputTurn(ds, settledTurn.turnId, settledTurn.dispatchAttempt, true);
+}
+
 /** The worker generation is ending; its accepted queue dies with it. */
 function clearAcceptedInputTurns(ds: DaemonSession): void {
   supersededLiveTurnKeys.delete(ds);
@@ -19549,13 +19585,28 @@ function rollbackAcceptedCodexAppDispatch(
  * @throws when the authoritative async truth is unreadable, or the retirement
  *  cannot be durably persisted — the caller (forkWorker) must abort this fork.
  */
+/**
+ * 已删除的旧秘书运行时生成的 turnId 前缀，只用于升级时退役遗留账本条目：
+ * - `secretary:`：旧群秘书摘要回合 `secretary:<appId>:<chatId>:<ts>:<seq>`；
+ * - `secretary:patrol:`：旧群秘书巡查回合（同属 `secretary:` 前缀，单列便于核对）；
+ * - `secretary-notification:`：旧秘书通知唤醒回合（兼容保留）。
+ * 秘书 v2 不再生成这些前缀的回合。
+ */
+const LEGACY_SECRETARY_TURN_PREFIXES = ['secretary:', 'secretary:patrol:', 'secretary-notification:'] as const;
+function isLegacySecretaryTurnId(turnId: string): boolean {
+  return LEGACY_SECRETARY_TURN_PREFIXES.some(prefix => turnId.startsWith(prefix));
+}
 function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): void {
   const ledger = ds.session.codexAppDispatchLedger;
   if (!ledger || ledger.length === 0) return;
   const ownerLarkAppId = ds.larkAppId;
   const toRetire = ledger.filter(entry =>
     entry.state === 'accepted'
-    && (() => {
+    // 升级兼容栅栏：旧版秘书回合（群秘书摘要 `secretary:`、巡查 `secretary:patrol:`、通知唤醒
+    // `secretary-notification:`）的生产方已删除，但升级前留在会话账本里的 accepted 条目不能在恢复时
+    // 当普通输入重放。只按这些旧前缀 + accepted 精确退役；prepared 与普通回合不受影响。
+    && (isLegacySecretaryTurnId(entry.turnId)
+    || (() => {
       // STRICT read: a present-but-unreadable / corrupt terminal file THROWS
       // (fail-closed) instead of folding into "no record" and replaying. ONLY
       // our own durable dispatch_unknown failed counts (async-trigger-store is
@@ -19567,7 +19618,7 @@ function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): 
         && rec.ownerLarkAppId === ownerLarkAppId
         && rec.result.status === 'failed'
         && rec.result.reason === 'dispatch_unknown';
-    })());
+    })()));
   if (toRetire.length === 0) return;
   // TRANSACTIONAL retirement (codex #818 exact-retirement fail-open). All work is
   // done against an in-memory working copy; nothing is persisted until EVERY
@@ -19609,8 +19660,8 @@ function retireTerminalizedCodexAppLedgerEntriesForRecovery(ds: DaemonSession): 
     sessionStore.updateSession(ds.session);
     for (const turnId of retiredTurnIds) {
       logger.warn(
-        `[${ds.session.sessionId.slice(0, 8)}] Recovery fence retired at-most-once terminalized `
-        + `Codex App dispatch turn=${turnId.slice(0, 12)} (durable failed:dispatch_unknown; not replayed)`,
+        `[${ds.session.sessionId.slice(0, 8)}] Recovery fence retired at-most-once `
+        + `Codex App dispatch turn=${turnId.slice(0, 12)} (legacy secretary turn or durable failed:dispatch_unknown; not replayed)`,
       );
     }
     if (!hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)) {
@@ -20286,6 +20337,7 @@ export function sendWorkerInput(
         userPrompt: normalized.content,
         cliInput: {
           content: normalized.content,
+          ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(normalized.hookEnvelope ? { hookEnvelope: normalized.hookEnvelope } : {}),
           ...(normalized.codexAppInput
             ? { codexAppInput: normalized.codexAppInput }
@@ -20943,6 +20995,7 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: head.cliInput.content,
+    ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
     ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(head.cliInput.linkRefs ? { linkRefs: head.cliInput.linkRefs } : {}),
@@ -21241,6 +21294,7 @@ export function admitQueuedActivationTail(
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
+      ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
       ...(frozenInput.hookEnvelope ? { hookEnvelope: frozenInput.hookEnvelope } : {}),
       ...(acceptedCodexAppInput ? { codexAppInput: acceptedCodexAppInput } : {}),
       ...(frozenInput.linkRefs ? { linkRefs: frozenInput.linkRefs } : {}),
@@ -22022,6 +22076,7 @@ function queueBehindPendingProtectedHttpEgressFork(
         userPrompt: payload.content,
         cliInput: {
           content: payload.content,
+          ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(payload.hookEnvelope ? { hookEnvelope: payload.hookEnvelope } : {}),
           ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
           ...(payload.linkRefs ? { linkRefs: payload.linkRefs } : {}),
@@ -22648,6 +22703,8 @@ function forkWorkerPrepared(
   if (ds.session.queuedActivationPending && ds.session.queuedActivationResume !== undefined) {
     resume = ds.session.queuedActivationResume;
   }
+  promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
+  prompt = promptPayload.content;
 
   // Central double-fork guard. A live worker with durable ownership must never
   // be killed and replaced: empty reforks are rejected, while a real follow-up
@@ -25452,6 +25509,7 @@ function setupWorkerHandlers(
         sourceTurnId: capturedFailedTurn.turnId,
         originalTurnId: capturedFailedTurn.originalTurnId ?? capturedFailedTurn.turnId,
         cliInput: capturedFailedTurn.cliInput,
+        isFollowUp: capturedFailedTurn.isFollowUp,
         userPrompt: capturedFailedTurn.userPrompt,
         ...(capturedFailedTurn.trustedCaller ? { trustedCaller: capturedFailedTurn.trustedCaller } : {}),
         ...(capturedFailedTurn.silent ? { silent: true } : {}),
@@ -25588,6 +25646,7 @@ function setupWorkerHandlers(
         let armedSilent = false;
         let rollbackReplyRouting: (() => void) | undefined;
         let accepted = false;
+        let replayInput: CliTurnPayload | undefined;
         try {
           rollbackReplyRouting = inheritTurnReplyRouting(ds, payload.sourceTurnId, retryTurnId);
           if (caller && recoveredCaller) {
@@ -25622,12 +25681,14 @@ function setupWorkerHandlers(
               armedSilent = true;
             }
           }
+          replayInput = prepareFollowUpReforkInput(ds, {
+            content: payload.cliInput,
+            ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
+            ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+          });
           accepted = sendWorkerInput(
             ds,
-            {
-              content: payload.cliInput,
-              ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
-            },
+            replayInput,
             retryTurnId,
             recoveredCaller ? { trustedCaller: recoveredCaller } : undefined,
           );
@@ -25646,10 +25707,7 @@ function setupWorkerHandlers(
           if (payload.sourceTurnId && ds.session.lastFailedTurn?.turnId === payload.sourceTurnId) {
             markRetryAttempt(ds.session);
           }
-          rememberLastCliInput(ds, payload.userPrompt, {
-            content: payload.cliInput,
-            ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
-          }, retryTurnId);
+          rememberLastCliInput(ds, payload.userPrompt, replayInput!, retryTurnId);
           noteReplyCardTurnStarted(ds, retryTurnId);
           // Do NOT forge `ds.lastScreenStatus = 'working'` here: a prompt-ready
           // idle frame arriving before agy enters busy mode would otherwise create
@@ -27980,7 +28038,10 @@ function setupWorkerHandlers(
         break;
       }
       case 'prompt_ready': {
-        if (ds.worker !== worker) break;
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (msg.settledTurn?.turnId) {
+          settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
+        }
         syncAntigravityGroupTitle();
         // Readiness over IPC is not a rendered screen frame. Keep the starting
         // watchdog armed so a capture outage cannot be hidden by prompt_ready.

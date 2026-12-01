@@ -427,6 +427,18 @@ describe('/retry command', () => {
     expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.stringContaining('已重新提交'), undefined, LARK_APP_ID, 'msg_001');
   });
 
+  it('preserves follow-up provenance when a dormant session cold-forks the retry', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ lastFailedTurn: makeFailedTurn({ isFollowUp: true }) }),
+    });
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), makeDeps(ds), LARK_APP_ID);
+
+    expect(forkWorker).toHaveBeenCalledTimes(1);
+    expect(forkWorker.mock.calls[0][1]).toMatchObject({
+      content: '<user-prompt>fix the flaky test</user-prompt>', isFollowUp: true,
+    });
+  });
+
   it('takes the「本轮回顾」over from the previous turn', async () => {
     const ds = makeDaemonSession({
       worker: aliveWorker() as any,

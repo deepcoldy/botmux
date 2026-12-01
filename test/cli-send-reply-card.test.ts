@@ -51,7 +51,7 @@ describe('real CLI send into a running reply card', () => {
       const store = new TurnReplyCardStore(dataDir);
       if (unified) await store.prepare(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
       const send = (kind?: string) => spawnSyncTsScript(fixture, ['send',
-        ...(kind === 'final' && notify ? ['--mention', 'ou_first:First', '--mention', 'ou_second:Second'] : ['--no-mention']),
+        ...(kind === 'final' && notify ? ['--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First', '--mention', 'ou_1367f33ee36907e7bac05391b726d068:Second'] : ['--no-mention']),
         ...(kind ? ['--response-kind', kind] : []), 'A complete answer.'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -84,8 +84,8 @@ describe('real CLI send into a running reply card', () => {
       if (notify) {
         const captures = String(final.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
         expect(captures).toHaveLength(1);
-        expect(captures[0]).toContain('ou_first');
-        expect(captures[0]).toContain('ou_second');
+        expect(captures[0]).toContain('ou_cfd751381de9686a255c242a0bc3e160');
+        expect(captures[0]).toContain('ou_1367f33ee36907e7bac05391b726d068');
         expect(captures[0]).toContain('A complete answer.');
         expect(record.phase).toBe('completed');
         expect(record.messageId).toBeUndefined();
@@ -174,7 +174,7 @@ describe('real CLI send into a running reply card', () => {
       expect(String(elsewhere.stdout)).toContain('CAPTURE_REPLY=');
       expect(store.read(topLevelTurn)?.externalFinal).toBeUndefined();
       // A final that notifies others stays in this topic and closes the turn.
-      const first = sendFinal(notifyTurn.turnId, '--mention', 'ou_first:First');
+      const first = sendFinal(notifyTurn.turnId, '--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First');
       expect(first.status, String(first.stderr)).toBe(0);
       expect(String(first.stdout)).toContain('CAPTURE_REPLY=');
       expect(store.read(notifyTurn)?.externalFinal).toBe(true);
@@ -183,7 +183,7 @@ describe('real CLI send into a running reply card', () => {
       const lost = JSON.parse(readFileSync(notifyPath, 'utf8'));
       delete lost.externalFinal;
       writeFileSync(notifyPath, JSON.stringify(lost));
-      const retry = sendFinal(notifyTurn.turnId, '--mention', 'ou_first:First');
+      const retry = sendFinal(notifyTurn.turnId, '--mention', 'ou_cfd751381de9686a255c242a0bc3e160:First');
       expect(retry.status, String(retry.stderr)).toBe(0);
       expect(String(retry.stdout)).toContain('"replayed":true');
       expect(String(retry.stdout)).not.toContain('CAPTURE_REPLY=');
@@ -226,7 +226,7 @@ describe('real CLI send into a running reply card', () => {
     {
       name: 'Pi current-session --mention',
       cliId: 'pi',
-      sendArgs: ['--mention', 'ou_reviewer:ReviewBot'],
+      sendArgs: ['--mention', 'ou_0dc192ebacc934fda39c86a13fb33369:ReviewBot'],
       deliveryKind: 'current_session_send',
     },
     {
@@ -437,16 +437,16 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'traex', args: ['--mention-back'], senderIsBot: false, merged: true },
     { cliId: 'traex', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'traex', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'traex', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'traex', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'pi', args: ['--mention-back'], senderIsBot: false, merged: true },
     { cliId: 'pi', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'pi', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'pi', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'pi', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'grok', args: ['--no-mention'], senderIsBot: false, merged: true, responseKind: 'progress' },
     { cliId: 'grok', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_requester'], senderIsBot: false, merged: true },
+    { cliId: 'claude-code', args: ['--mention', 'ou_f0b80d752021feb176cb5e31b597c7dd'], senderIsBot: false, merged: true },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false },
+    { cliId: 'claude-code', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false },
     { cliId: 'claude-code', args: ['--mention-back'], senderIsBot: true, merged: false },
     { cliId: 'claude-code', args: ['--mention-back'], senderIsBot: undefined, merged: false },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true },
@@ -458,7 +458,7 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, sandbox: true, reserveCard: false },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: true, oncall: true },
     { cliId: 'codex', args: ['--no-mention'], senderIsBot: false, merged: true, oncall: true },
-    { cliId: 'claude-code', args: ['--mention', 'ou_other'], senderIsBot: false, merged: false, oncall: true },
+    { cliId: 'claude-code', args: ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939'], senderIsBot: false, merged: false, oncall: true },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: 'progress' },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: 'auxiliary' },
     { cliId: 'claude-code', args: ['--no-mention'], senderIsBot: false, merged: false, reserveCard: false, responseKind: null },
@@ -477,10 +477,10 @@ describe('real CLI send into a running reply card', () => {
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         ...key, status: 'active', cliId, cliSessionId: 'native_reply', workerGeneration: 1, sandbox, chatId: 'oc_test', rootMessageId: 'om_root',
         scope: 'thread', chatType: 'group', workingDir: root,
-        replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: senderIsBot }] } },
+        replyTargets: { [key.turnId]: { updatedAt: new Date().toISOString(), senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: senderIsBot }] } },
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: senderIsBot } },
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
       await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
@@ -666,12 +666,12 @@ describe('real CLI send into a running reply card', () => {
         workingDir: root,
         replyTargets: { [key.turnId]: {
           updatedAt: new Date().toISOString(),
-          senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: false }],
+          senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: false }],
         } },
         turnReplyContexts: { [key.turnId]: {
           target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester',
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
           replyTargetSenderIsBot: false,
         } },
       } });
@@ -750,12 +750,12 @@ describe('real CLI send into a running reply card', () => {
         workingDir: root,
         replyTargets: { [key.turnId]: {
           updatedAt: new Date().toISOString(),
-          senderOpenId: 'ou_requester',
-          participants: [{ openId: 'ou_requester', isBot: false }],
+          senderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
+          participants: [{ openId: 'ou_f0b80d752021feb176cb5e31b597c7dd', isBot: false }],
         } },
         turnReplyContexts: { [key.turnId]: {
           target: { mode: 'thread', rootMessageId: 'om_root' },
-          replyTargetSenderOpenId: 'ou_requester',
+          replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd',
           replyTargetSenderIsBot: false,
         } },
       } });
