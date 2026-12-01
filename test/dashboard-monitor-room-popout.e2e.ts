@@ -1,0 +1,121 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, type Browser, type Page } from 'playwright';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+const origin = 'http://monitor-popout.test';
+
+describe('monitor room enlarged terminal while a session changes', () => {
+  let browser: Browser;
+  let page: Page;
+  let script: string;
+
+  beforeAll(async () => {
+    const bundle = await build({
+      stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
+        import { store } from './src/dashboard/web/store.ts';
+        import { renderMonitorRoomPage } from './src/dashboard/web/monitor-room.ts';
+        import { writeMonitorRoomSessionIds } from './src/dashboard/web/monitor-room-store.ts';
+        writeMonitorRoomSessionIds(['watched']);
+        store.replaceSessionsSnapshot([{
+          sessionId: 'watched', status: 'working', title: 'Log triage', botName: 'Release Bot',
+          cliId: 'codex', webPort: 31191, lastMessageAt: Date.now(),
+          proxyPort: location.protocol === 'https:' ? 443 : undefined,
+        }]);
+        window.updateMonitoredSession = patch => store.applySse('session.update', { sessionId: 'watched', patch });
+        renderMonitorRoomPage(document.getElementById('root'));
+      ` },
+      bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.css': 'empty' },
+    });
+    script = bundle.outputFiles[0].text;
+    const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE
+      ?? ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
+    browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}), args: ['--no-sandbox'] });
+  });
+
+  beforeEach(async () => {
+    page = await browser.newPage({ viewport: { width: 1060, height: 840 } });
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.hostname !== 'monitor-popout.test') return route.abort();
+      if (url.port || url.pathname === '/s/watched') return route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<title>Terminal fixture</title><p style="font:16px monospace">Terminal instance ${url.port || 'proxied'}</p><input aria-label="Fixture terminal focus">`,
+      });
+      if (url.pathname === '/') return route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: '<link rel="stylesheet" href="/style.css"><div id="root"></div><script defer src="/bundle.js"></script>',
+      });
+      if (url.pathname === '/bundle.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      if (url.pathname === '/style.css') return route.fulfill({
+        contentType: 'text/css',
+        body: ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n'),
+      });
+      return route.fulfill({ json: { ok: true, bots: [], chats: [] } });
+    });
+  });
+  afterEach(async () => { await page?.close(); });
+  afterAll(async () => { await browser?.close(); });
+
+  async function update(patch: Record<string, unknown>): Promise<void> {
+    await page.evaluate(patch => {
+      (window as unknown as { updateMonitoredSession(patch: Record<string, unknown>): void }).updateMonitoredSession(patch);
+    }, patch);
+  }
+
+  async function openMonitor(secure = false): Promise<void> {
+    await page.goto(secure ? origin.replace('http:', 'https:') : origin);
+    await page.locator('button[data-popout="watched"]').click();
+    await page.frameLocator('.monitor-room-popover-frame')
+      .getByText(`Terminal instance ${secure ? 'proxied' : '31191'}`).waitFor();
+  }
+
+  it('follows the same session to a new terminal address after recovery', async () => {
+    await openMonitor();
+    await page.frameLocator('.monitor-room-popover-frame').getByRole('textbox', { name: 'Fixture terminal focus' }).focus();
+    expect(await page.evaluate(() => document.activeElement?.matches('.monitor-room-popover-frame'))).toBe(true);
+    await update({ webPort: 31192, status: 'idle' });
+    await page.frameLocator('.monitor-room-frame').getByText('Terminal instance 31192').waitFor();
+    await page.frameLocator('.monitor-room-popover-frame').getByText('Terminal instance 31192').waitFor({ timeout: 3500 });
+    expect(await page.locator('.monitor-room-popover').count()).toBe(1);
+    expect(await page.evaluate(() => document.activeElement?.matches('.monitor-room-popover'))).toBe(true);
+  });
+
+  it('releases the old frame during temporary unavailability and follows its return', async () => {
+    await openMonitor();
+    await update({ webPort: null, status: 'dormant' });
+    const popout = page.locator('.monitor-room-popover');
+    await popout.locator('.monitor-room-placeholder').waitFor({ timeout: 3500 });
+    expect(await popout.locator('iframe').count()).toBe(0);
+    if (process.env.BOTMUX_MONITOR_POPOUT_SCREENSHOT) {
+      await page.screenshot({ path: process.env.BOTMUX_MONITOR_POPOUT_SCREENSHOT });
+    }
+    await update({ webPort: 31193, status: 'working' });
+    await page.frameLocator('.monitor-room-popover-frame').getByText('Terminal instance 31193').waitFor();
+    expect(await popout.locator('.monitor-room-placeholder').count()).toBe(0);
+  });
+
+  it('updates the heading without losing focus or reloading an unchanged terminal URL', async () => {
+    await openMonitor();
+    const before = await page.locator('.monitor-room-popover-frame').elementHandle();
+    await page.frameLocator('.monitor-room-popover-frame').getByRole('textbox', { name: 'Fixture terminal focus' }).focus();
+    await update({ status: 'idle', title: 'Verify the final logs', lastMessageAt: 2000000000000 });
+    expect(await page.evaluate(before => before === document.querySelector('.monitor-room-popover-frame'), before)).toBe(true);
+    expect(await page.evaluate(() => document.activeElement?.matches('.monitor-room-popover-frame'))).toBe(true);
+    expect(await page.locator('.monitor-room-popover-head').getByText('Verify the final logs', { exact: true }).isVisible()).toBe(true);
+    await page.locator('[data-popover-close]').click();
+    await page.locator('.monitor-room-popover').waitFor({ state: 'hidden' });
+    expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
+  });
+
+  it('reattaches to the same HTTPS session proxy after terminal availability returns', async () => {
+    await openMonitor(true);
+    const previous = await page.locator('.monitor-room-popover-frame').elementHandle();
+    await update({ webPort: null, proxyPort: null, status: 'dormant' });
+    await page.locator('.monitor-room-popover .monitor-room-placeholder').waitFor();
+    await update({ webPort: 31194, proxyPort: 443, status: 'idle' });
+    await page.frameLocator('.monitor-room-popover-frame').getByText('Terminal instance proxied').waitFor();
+    expect(await page.locator('.monitor-room-popover-frame').getAttribute('src')).toBe('https://monitor-popout.test/s/watched');
+    expect(await page.evaluate(previous => previous === document.querySelector('.monitor-room-popover-frame'), previous)).toBe(false);
+  });
+});
