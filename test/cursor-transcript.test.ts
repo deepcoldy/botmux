@@ -248,21 +248,35 @@ describe('drainCursorTranscript', () => {
     }
   });
 
-  it('keeps a sentinel-prefixed real delivery answer visible in non-adopt and adopt post text', () => {
-    // R2 finding (review 6136214081): a genuine delivery report that happens
-    // to use a Title Case bold heading plus perfect-tense outcome prose must not
-    // be classified as the Cursor/Gemini reasoning mirror and silenced.
-    const text = 'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.';
-    writeFileSync(path, line(assistantFinal(text)));
-    const r = drainCursorTranscript(path, 0);
-    expect(r.events).toHaveLength(1);
-    expect(r.events[0].text).toBe(text);
-    expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
-    expect(bridgePostText(r.events[0].text, false)).toContain('I\'ve updated the service and verified the release.');
-    expect(bridgePostText(r.events[0].text, true)).toContain('I\'ve updated the service and verified the release.');
+  it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
+    // R2/R3 review findings: a genuine delivery or status report that happens
+    // to use a Title Case bold heading plus first-person outcome / ongoing
+    // prose must not be classified as the Cursor/Gemini reasoning mirror and
+    // silenced. Covers perfect-tense delivery verbs, confirmed/checked
+    // synonyms, and present-continuous execution prose.
+    const texts = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+    ];
+    for (const text of texts) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(bridgePostText(r.events[0].text, false)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+      expect(bridgePostText(r.events[0].text, true)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+    }
   });
 
-  it('strips open-ended Gemini -ing reasoning headings with internal narration (including comma-prefixed interjections and curly apostrophes)', () => {
+  it('keeps open-ended -ing sections after a real reply (rule 2 stays on the fixed reasoning-heading vocabulary)', () => {
+    // The broad open-ended gerund heading regex is only used on the
+    // sentinel-prefixed path. In a normal reply, headings like
+    // "**Acquiring New Assets**" / "**Verifying Delivery**" are ordinary
+    // answer sections and must be preserved even when the body matches a
+    // first-person narration pattern. The same shapes after a sentinel are
+    // covered by the rule-1 strip tests above.
     const cases = [
       [
         '已完成交付。',
@@ -292,12 +306,13 @@ describe('drainCursorTranscript', () => {
         '',
         'Wait, let me verify the footer line.',
       ].join('\n'),
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
     ];
     for (const raw of cases) {
       writeFileSync(path, line(assistantFinal(raw)));
       const r = drainCursorTranscript(path, 0);
       expect(r.events).toHaveLength(1);
-      expect(r.events[0].text).toBe('已完成交付。');
+      expect(r.events[0].text).toBe(raw);
     }
   });
 
@@ -321,6 +336,11 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
       'Here is the documentation update:\n\n**Writing Documentation**\n\nI\'ve reviewed the draft and updated the installation steps.',
       'The fix is ready.\n\n**Verifying the Fix**\n\nI\'ve verified the behavior with unit tests and a live session.',
+      // R3 复审反例（review 6136491816）：confirmed/checked 完成时同义词、
+      // 进行时执行句、I'll 计划句同样不得穿过正文门。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
     ];
     for (const text of cases) {
       writeFileSync(path, line(assistantFinal(text)));

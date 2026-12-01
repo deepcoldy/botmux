@@ -192,26 +192,43 @@ const BRIDGE_SENTINEL_LINE_RE = new RegExp(
 const ENGLISH_BOLD_HEADING_RE =
   /^\*\*[A-Z][A-Za-z0-9'’/-]*(?:[ \t]+[A-Za-z0-9'’/:-]+){0,12}\*\*$/;
 
-/** Pure-English `-ing` activity title used after normal replies (covers all
- *  observed Cursor/Gemini gerund headings such as "**Considering user
- *  response**" and "**Acquiring New Assets**"). */
-const ENGLISH_GERUND_HEADING_RE =
-  /^\*\*[A-Z][a-z]{2,}ing(?:[ \t]+[A-Za-z0-9'’/:-]+){0,12}\*\*$/;
+/**
+ * Rule 2 (a reasoning summary appended after a real reply) only accepts the
+ * fixed activity-heading vocabulary from the original stripper. Open-ended
+ * English gerund headings are common as ordinary answer sections
+ * ("**Writing Documentation**", "**Updating the Configuration**"), so the
+ * broad open-ended heading regex (`ENGLISH_BOLD_HEADING_RE`) is reserved for
+ * the sentinel-prefixed path (rule 1), where the leading silence token makes
+ * the trailing block anomalous. Case-sensitive, matching the released regex;
+ * matched against `raw.trimEnd()` so leading indentation never matches.
+ */
+const REASONING_REPLY_HEADING_RE = new RegExp(
+  `^\\*\\*(?:${[
+    'Considering', 'Thinking', 'Planning', 'Inspecting', 'Exploring',
+    'Reviewing', 'Troubleshooting', 'Diagnosing', 'Evaluating', 'Running',
+    'Checking', 'Reading', 'Understanding', 'Analyzing', 'Debugging',
+    'Responding',
+  ].join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+);
 
-const REASONING_AGENT_VERB_ING =
-  '(?:reviewing|checking|reflecting|investigating|processing|digging|analyzing|analysing|looking|confirming|verifying|wrapping|updating|sending|delivering|monitoring|waiting|noting|preparing|fixing|working|reading|scanning|examining|tracking|drafting|running|testing|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|completing|resolving|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|moving|switching|rechecking|retaining|keeping|skipping|acknowledging|handling|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|building|generating|creating|composing)';
+/**
+ * Body evidence for the Cursor/Gemini reasoning mirror. Every first-person
+ * branch is restricted to narration about the agent's OWN inspection,
+ * reasoning or discovery. Generic task-execution / delivery / plan sentences
+ * ("I'm updating the service now", "I've confirmed the release",
+ * "I'll update the configuration", "Let me verify the deployment") are normal
+ * user-facing status prose and must not satisfy the gate. The meta frames in
+ * `INTERNAL_REASONING_BODY_RE` ("My latest progress ...", "This paragraph is
+ * internal reasoning ...") are the strongest mirror signal and stay as-is.
+ */
+const REASONING_BODY_ING =
+  '(?:reviewing|checking|reflecting|investigating|analyzing|analysing|looking|monitoring|waiting|noting|reading|scanning|examining|tracking|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|rechecking|acknowledging|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|digging)';
 
-// Perfect-tense first-person narration is the weakest body signal: normal
-// user-facing delivery reports routinely say "I've updated/reviewed/verified
-// ...". Keep this alternative to the discovery/inspection/receiving verbs that
-// characterize the Cursor/Gemini reasoning mirror ("I've unearthed/found/
-// discovered ..."); ongoing-process narration is covered by the -ing and
-// modal / Let-me alternatives below.
-const REASONING_AGENT_VERB_PAST =
-  '(?:identified|unearthed|spotted|found|noticed|discovered|captured|gathered|received|located|isolated|reproduced|narrowed|pinned|determined|concluded|decided|confirmed|checked|examined|analyzed|analysed)';
+const REASONING_BODY_PAST =
+  '(?:identified|unearthed|spotted|found|noticed|discovered|captured|gathered|received|located|isolated|reproduced|narrowed|pinned|determined|concluded|decided)';
 
-const REASONING_AGENT_VERB_BASE =
-  '(?:check|verify|look|inspect|review|dig|read|confirm|update|send|fix|run|test|examine|investigate|analyze|analyse|recheck|trace|locate|find|search|grep|ensure|make sure|double-check|handle|resolve|wrap|deliver|proceed|continue|wait|keep|skip|note|report|reply|respond|acknowledge|summarize|summarise)';
+const REASONING_BODY_BASE =
+  '(?:check|look|inspect|review|dig|read|examine|investigate|analyze|analyse|recheck|trace|locate|find|search|grep|ensure|make sure|double-check|note|report|reply|respond|acknowledge|summarize|summarise|proceed|continue|wait|keep|skip)';
 
 /** Positive internal-narration guard for Cursor/Gemini thought-summary bodies
  *  so normal English documentation ("Install the CLI with bun.", "I have just
@@ -220,10 +237,10 @@ const INTERNAL_REASONING_BODY_RE = new RegExp([
   '^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\\s*)?',
   '(?:',
   [
-    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?${REASONING_AGENT_VERB_ING}\\b`,
-    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?${REASONING_AGENT_VERB_PAST}\\b`,
-    `I(?:['’]ll|\\s+will|\\s+need\\s+to|\\s+should|\\s+can\\s+now|\\s+just\\s+need\\s+to)\\s+${REASONING_AGENT_VERB_BASE}\\b`,
-    `Let\\s+me\\s+${REASONING_AGENT_VERB_BASE}\\b`,
+    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?${REASONING_BODY_ING}\\b`,
+    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?${REASONING_BODY_PAST}\\b`,
+    `I(?:['’]ll|\\s+will|\\s+need\\s+to|\\s+should|\\s+can\\s+now|\\s+just\\s+need\\s+to)\\s+${REASONING_BODY_BASE}\\b`,
+    `Let\\s+me\\s+${REASONING_BODY_BASE}\\b`,
     `My\\s+(?:latest\\s+progress|analysis|current\\s+(?:focus|goal|plan|step)|next\\s+step|goal|plan)\\s+(?:has|is|aims|was|will)\\b`,
     `The\\s+user(?:['’]s\\s+(?:question|request|message|prompt)|\\s+(?:asked|wants|requested|replied|mentioned|is\\s+asking))\\b`,
     `This\\s+(?:paragraph\\s+is\\s+internal\\s+reasoning|finding\\s+appears\\s+to\\s+be|task\\s+(?:is|has|was))\\b`,
@@ -329,9 +346,12 @@ function stripCursorReasoningLeak(text: string): string {
           return text.slice(0, start).trimEnd();
         }
 
-        // 2) Normal reply followed by a paragraph-separated pure-English `-ing`
-        //    reasoning summary heading + internal narration body.
-        if (blankBefore >= 1 && blankAfter >= 1 && ENGLISH_GERUND_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        // 2) Normal reply followed by a paragraph-separated reasoning summary
+        //    whose heading uses the fixed known activity vocabulary (the
+        //    released conservative set) plus the tightened internal-narration
+        //    body gate. Open-ended gerund headings in ordinary answer sections
+        //    are deliberately not matched here.
+        if (blankBefore >= 1 && blankAfter >= 1 && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
           return text.slice(0, start).trimEnd();
         }
       }
