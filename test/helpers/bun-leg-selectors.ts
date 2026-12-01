@@ -191,12 +191,119 @@ function blankLiterals(source: string): string {
   return out.join('');
 }
 
+/**
+ * True only when every test registration is provably disabled under Bun.
+ *
+ * Some Node/dist-only guards intentionally run on Vitest and use a runtime
+ * skip gate on Bun. They must stay on the Vitest leg rather than being treated
+ * as zero-execution evidence by the batch runner. This is deliberately narrow:
+ * mixed files, conditional gates that are not definitely true/false under Bun,
+ * unconditional skips, and unrecognised registration chains all stay runnable.
+ */
+function hasOnlyBunSkippedTests(source: string): boolean {
+  const ts = loadTypeScript();
+  const sf = ts.createSourceFile('probe.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const unwrap = (node: import('typescript').Node): import('typescript').Node => {
+    let current = node;
+    while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)
+      || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
+      || ts.isSatisfiesExpression(current)) current = current.expression;
+    return current;
+  };
+  const path = (node: import('typescript').Node): string | undefined => {
+    const expression = unwrap(node);
+    if (ts.isIdentifier(expression)) return expression.text;
+    if (ts.isPropertyAccessExpression(expression)) {
+      const parent = path(expression.expression);
+      return parent ? `${parent}.${expression.name.text}` : undefined;
+    }
+    if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+      const parent = path(expression.expression);
+      return parent ? `${parent}.${expression.argumentExpression.text}` : undefined;
+    }
+    return undefined;
+  };
+  const truthyUnderBun = (node: import('typescript').Node): boolean => {
+    const expression = unwrap(node);
+    if (path(expression) === 'process.versions.bun') return true;
+    if (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken) {
+      const operand = unwrap(expression.operand);
+      // A double negation preserves truthiness; a single one is the opposite.
+      if (ts.isPrefixUnaryExpression(operand) && operand.operator === ts.SyntaxKind.ExclamationToken) {
+        return truthyUnderBun(operand.operand);
+      }
+      return false;
+    }
+    if (ts.isCallExpression(expression) && path(expression.expression) === 'Boolean'
+      && expression.arguments.length === 1) return truthyUnderBun(expression.arguments[0]!);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      return truthyUnderBun(expression.left) || truthyUnderBun(expression.right);
+    }
+    return false;
+  };
+  const falseUnderBun = (node: import('typescript').Node): boolean => {
+    const expression = unwrap(node);
+    if (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken) {
+      const operand = unwrap(expression.operand);
+      if (ts.isPrefixUnaryExpression(operand) && operand.operator === ts.SyntaxKind.ExclamationToken) return false;
+      return truthyUnderBun(operand);
+    }
+    if (ts.isBinaryExpression(expression)) {
+      if (expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+        return falseUnderBun(expression.left) || falseUnderBun(expression.right);
+      }
+      if (expression.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+        return falseUnderBun(expression.left) && falseUnderBun(expression.right);
+      }
+    }
+    return false;
+  };
+  const registrationRunsUnderBun = (call: import('typescript').CallExpression): boolean | undefined => {
+    const callee = unwrap(call.expression);
+    if (ts.isIdentifier(callee) && (callee.text === 'it' || callee.text === 'test')) return true;
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(unwrap(callee.expression))
+      && ['it', 'test'].includes((unwrap(callee.expression) as import('typescript').Identifier).text)) {
+      // These return another registration function; only the outer call is a test.
+      if (['each', 'skipIf', 'if', 'runIf'].includes(callee.name.text)) return undefined;
+      return true;
+    }
+    if (!ts.isCallExpression(callee)) return undefined;
+    const chained = unwrap(callee.expression);
+    if (!ts.isPropertyAccessExpression(chained)) return undefined;
+    const receiver = unwrap(chained.expression);
+    if (!ts.isIdentifier(receiver) || (receiver.text !== 'it' && receiver.text !== 'test')) return undefined;
+    const condition = callee.arguments[0];
+    if (chained.name.text === 'skipIf') return !(condition && truthyUnderBun(condition));
+    if (chained.name.text === 'if' || chained.name.text === 'runIf') {
+      return !(condition && falseUnderBun(condition));
+    }
+    if (chained.name.text === 'each') return true;
+    return undefined;
+  };
+
+  let registrations = 0;
+  let allSkipped = true;
+  const visit = (node: import('typescript').Node): void => {
+    if (ts.isCallExpression(node)) {
+      const runs = registrationRunsUnderBun(node);
+      if (runs !== undefined) {
+        registrations += 1;
+        if (runs) allSkipped = false;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return registrations > 0 && allSkipped;
+}
+
 /** True when the bun leg cannot run this file and it must stay on vitest. */
 export function isDeferredFromBunLeg(source: string): boolean {
   // Parsed, not text-matched: only `inject` FROM VITEST is unavailable under bun.
   const injectsFromVitest = importedModulesWithNamedBinding(source, 'inject')
     .some(spec => VITEST_MODULE.test(spec));
   if (injectsFromVitest) return true;
+  if (hasOnlyBunSkippedTests(source)) return true;
 
   const code = blankLiterals(source);
   return UNSUPPORTED_API.test(code) || MOCK_FACTORY_TAKES_ORIGINAL.test(code);

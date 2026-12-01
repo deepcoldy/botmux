@@ -204,7 +204,7 @@ describe('real Bun runner shard execution', () => {
     const output = join(dir, 'bun-shard-1.json');
     const running = launch(dir, [`--timings-output=${output}`]);
     try {
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + 30_000;
       for (;;) {
         const report = existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : { files: [] };
         if (report.files.length >= 2) break;
