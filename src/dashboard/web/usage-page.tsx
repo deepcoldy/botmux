@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
-import { requestJson } from './dashboard-api.js';
+import { DashboardRequestError, requestJson } from './dashboard-api.js';
 import { usageAnalyticsQuery, usageDateRange, type UsagePageFilters, type UsagePreset } from './usage-filters.js';
 import { usageMetricNumber, usageMetricShare } from './usage-format.js';
 import type { UsageBreakdown, UsageReport } from '../usage-types.js';
@@ -32,31 +32,58 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
   const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', model: '' }));
   const [query, setQuery] = useState(() => usageAnalyticsQuery(draft).toString());
   const [bots, setBots] = useState(initialBots);
-  const [data, setData] = useState(initialData);
+  const [confirmed, setConfirmed] = useState(() => initialData ? { query, report: initialData } : undefined);
+  const data = confirmed?.query === query ? confirmed.report : undefined;
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState('');
   const [validation, setValidation] = useState('');
   const request = useRef<AbortController | null>(null);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const botName = (id: string) => bots.find(bot => bot.larkAppId === id)?.botName || bots.find(bot => bot.larkAppId === id)?.name || id || t('usage.unknownBot');
+  const botName = (id: string) => {
+    const bot = bots.find(row => row.larkAppId === id);
+    const displayName = typeof bot?.botName === 'string' ? bot.botName : '';
+    const name = typeof bot?.name === 'string' ? bot.name : '';
+    return displayName || name || id || t('usage.unknownBot');
+  };
 
   useEffect(() => {
     if (initialData) return;
     const controller = new AbortController();
     void requestJson<{ bots: Bot[] }>('/api/bots', { signal: controller.signal })
-      .then(body => { if (!controller.signal.aborted) setBots(body.bots); }).catch(() => {});
+      .then(body => {
+        if (!controller.signal.aborted && Array.isArray(body?.bots)) {
+          setBots(body.bots.filter(bot => typeof bot?.larkAppId === 'string'));
+        }
+      }).catch(() => {});
     return () => controller.abort();
   }, [initialData]);
 
   const load = useCallback(async (snapshot: string) => {
     request.current?.abort();
     const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError(''); setData(undefined);
+    setLoading(true); setError('');
     try {
       const report = await requestJson<UsageReport>(`/api/usage/summary?${snapshot}`, { signal: controller.signal });
-      if (!controller.signal.aborted) setData(report);
+      if (controller.signal.aborted) return;
+      if (!report?.summary || !report.query || !report.coverage
+        || !Array.isArray(report.options?.bots) || !report.options.bots.every(id => typeof id === 'string')
+        || !Array.isArray(report.options?.models) || !report.options.models.every(id => typeof id === 'string')
+        || !Array.isArray(report.trend) || !Array.isArray(report.bots)
+        || !Array.isArray(report.models) || !Array.isArray(report.sessions)) {
+        throw new Error('usage_ledger_unavailable');
+      }
+      if (typeof report.query.timeZone !== 'string' || !report.query.timeZone.trim()) {
+        throw new Error('usage_ledger_unavailable');
+      }
+      // Validate the time zone before it reaches the report's date formatters.
+      new Intl.DateTimeFormat(undefined, { timeZone: report.query.timeZone });
+      setConfirmed({ query: snapshot, report });
     } catch (e) {
-      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'usage_ledger_unavailable');
+      if (controller.signal.aborted) return;
+      if (e instanceof DashboardRequestError && (e.status === 401 || e.status === 403)) {
+        setConfirmed(undefined);
+      }
+      setError(e instanceof Error ? e.message : 'usage_ledger_unavailable');
     } finally { if (!controller.signal.aborted) setLoading(false); }
   }, []);
 
@@ -69,8 +96,8 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
     setDraft(next);
     try {
       const snapshot = usageAnalyticsQuery(next).toString(); setValidation('');
+      if (snapshot !== query) setQuery(snapshot);
       if (snapshot === query || initialData) void load(snapshot);
-      else setQuery(snapshot);
     } catch (e) { setValidation(e instanceof Error ? e.message : 'usage.invalidRange'); }
   };
   const summary = data?.summary;
@@ -114,7 +141,7 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       <p className="usage-hint">{t('usage.timeHint', { timeZone })}</p>
       {validation && <p className="error-banner" role="alert">{t(validation)}</p>}
     </form>
-    {error && <p className="error-banner" role="alert">{t(errorKey)}</p>}
+    {error && <p className="error-banner" role="alert">{t(data ? 'usage.showingPrevious' : errorKey)}</p>}
     {loading && <p role="status">{t('usage.loading')}</p>}
     {data?.coverage.ledgerMissing && <p role="status" className="usage-notice">{t('usage.noLedger')}</p>}
     {data && data.coverage.invalidRecords > 0 && <p role="status" className="usage-notice">{t('usage.skipped', { count: data.coverage.invalidRecords })}</p>}
