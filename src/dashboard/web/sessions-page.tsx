@@ -2614,12 +2614,12 @@ export function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = [...selected].filter(id => sessionSupports(rowsById.get(id), 'close'));
+    const ids = selectedRows.filter(row => sessionSupports(row, 'close')).map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
-    let failed = 0;
+    const confirmed = new Set<string>();
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
@@ -2628,20 +2628,20 @@ export function SessionsPage(): React.JSX.Element {
     async function worker() {
       while (queue.length) {
         const sid = queue.shift()!;
-        const row = rowsById.get(sid);
-        if (!row || !sessionSupports(row, 'close')) continue;
         try {
+          const row = store.sessions.get(sid);
+          if (!row || row.status === 'closed' || !sessionSupports(row, 'close')) continue;
           const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(row) });
-          const body = await r.json().catch(() => ({}));
-          if (!r.ok || body?.ok === false) {
-            failed += 1;
-          } else {
+          const body = await r.json().catch(() => null);
+          if (r.ok && body?.ok === true) {
+            confirmed.add(sid);
             if (body?.archiveError) archiveErrors.push(String(body.archiveError));
             const residual = parseCloseResidual(body);
             if (residual) residualIds.push(describeCloseResidual(residual));
           }
         } catch {
-          failed += 1;
+          // A transport error is not a close acknowledgement. Keep the row
+          // selected if it is still open when the user returns to the list.
         } finally {
           done += 1;
           setBulkCloseProgress({ done, total: ids.length });
@@ -2650,9 +2650,10 @@ export function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(new Set());
+    setSelected(prev => new Set([...prev].filter(id => !confirmed.has(id))));
     refresh();
-    if (failed > 0) toast(`Failed: ${failed}/${ids.length}`, { kind: 'error' });
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && store.sessions.get(id)?.status !== 'closed').length;
+    if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
       // Fires even when nothing failed — otherwise an all-residual batch is
@@ -2662,7 +2663,7 @@ export function SessionsPage(): React.JSX.Element {
       toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
         + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
     }
-  }, [refresh, selected, rowsById]);
+  }, [refresh, selectedRows]);
 
   const runBulkLock = useCallback(async (locked: boolean): Promise<void> => {
     const targetRows = [...selected]
