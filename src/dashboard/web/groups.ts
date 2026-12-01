@@ -256,7 +256,11 @@ export async function copyChatRoles(
       });
       const putBody = await put.json().catch(() => ({}));
       if (!put.ok) throw new Error(String(putBody?.error ?? `HTTP ${put.status}`));
-      if (putBody?.ok !== true || (putBody.chatId !== undefined && putBody.chatId !== targetChatId)) {
+      // 后端 PUT 成功回执的 changed 表示角色文件是否真的写入（metadata-only 更新为 false）。
+      // 本流程的 PUT 始终携带非空 content，出现 changed:false 说明正文未落盘，不能计复制成功；
+      // 旧版回执没有 changed 字段，只在显式 === false 时拒绝，保持兼容。
+      if (putBody?.ok !== true || putBody?.changed === false
+        || (putBody.chatId !== undefined && putBody.chatId !== targetChatId)) {
         throw new Error(String(putBody?.error ?? 'role_copy_unconfirmed'));
       }
       result.copied.push(larkAppId);
