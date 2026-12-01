@@ -565,6 +565,10 @@ export interface DaemonSession {
    * Values are receipt epoch milliseconds, also fencing older legacy starts
    * when a compatibility terminal omitted its attempt before any start arrived. */
   replyExecutionTerminals?: Map<string, number>;
+  /** Exact terminal-like supersessions keyed by worker generation and turn for
+   *  attempt-less starts only. Kept separate from legacy null terminal facts so
+   *  numeric retries of the same logical turn remain reconfirmable. */
+  replyExecutionAttemptlessSupersessions?: Map<string, number>;
   /** Two-phase turn reactions (auto-on for card-off sessions, i.e. streaming
    *  card disabled). The bot reacts 冲! on each user message the moment it's accepted for the session
    *  (bound to the message, NOT a worker status edge — so type-ahead / busy-
@@ -686,6 +690,20 @@ export interface DaemonSession {
    *  turn_terminal so a fresh post-terminal window starts clean. In-memory only. */
   postTerminalLiveWorkAt?: number;
   lastTurnTerminalStatus?: Extract<import('../types.js').WorkerToDaemon, { type: 'turn_terminal' }>['status'];
+  /** Execution-host provenance for the last completed terminal turn when that
+   *  turn was absorbed mid-flight into a running host (e.g. visible user turn
+   *  absorbed into a silent scheduled host). In-memory only; prevents residual
+   *  host frames from being misclassified as new post-terminal live work. */
+  lastTurnTerminalExecutionHost?: {
+    turnId: string;
+    hostTurnId: string;
+    hostDispatchAttempt?: number;
+    hwTransition?: number;
+  };
+  /** Whether the latest `lastScreenStatus` update came from a card-suppressed
+   *  frame (managed/silent/substitute/disabled). Prevents suppressed frames
+   *  from forging visible busy card provenance on an untracked/restored card. */
+  lastScreenStatusFromSuppressedFrame?: boolean;
   /**
    * Timestamp (ms) since which the session has CONTINUOUSLY been `idle`
    * (stamped on the non-idle → idle edge, cleared on any other status). Drives
@@ -1061,9 +1079,8 @@ export interface DaemonSession {
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
-  /** Interval that re-PATCHes the live streaming card with fresh Context/Token
-   *  usage while a turn is executing (streaming display mode). Armed on the
-   *  working edge, cleared on idle/turn-end/card removal. */
+  /** Shared bounded interval for live-card usage and waiting-time PATCHes.
+   *  Eligibility is independent; simultaneous needs share the same timer. */
   usageRefreshTimer?: NodeJS.Timeout;
   lastUserPrompt?: string;
   lastCliInput?: string;
