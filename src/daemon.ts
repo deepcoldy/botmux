@@ -49,7 +49,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
 import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
-import { createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
+import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
 import { resolveWorkerAdmissionOwner, WorkerAdmissionOwnerAlerts } from './core/worker-admission-owner-alert.js';
 import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
 import { deliverPublishedReport, type ReportDeliveryResponse } from './core/report-publication.js';
@@ -27905,6 +27905,10 @@ function deliverPassthroughToExistingSession(
   },
 ): boolean {
   const turnId = turn.turnId ?? turn.messageId;
+  // Capture this before maintenance changes the reply target or clears the prior turn's evidence.
+  const maintenanceInheritsListenerCompletion = turn.requireSafeComposer === true
+    && ds.messageListenerCompletedTurnId !== undefined
+    && canAutoCloseMessageListenerSession(ds, ds.messageListenerCompletedTurnId);
   if (cmd === '/btw' && (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId
     ?? getBot(larkAppId).config.cliId) === 'antigravity') {
     const loc = localeForBot(larkAppId);
@@ -28013,8 +28017,8 @@ function deliverPassthroughToExistingSession(
       restoreBinding();
       return false;
     }
-    // Unattended maintenance does not prove that the listener's business input succeeded.
-    if (ds.session.messageListenerAutoClose && !turn.requireSafeComposer) {
+    // Maintenance may carry an already-valid close forward, never create one after failure.
+    if (ds.session.messageListenerAutoClose && (!turn.requireSafeComposer || maintenanceInheritsListenerCompletion)) {
       ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
     }
     // The worker has the turn from here on: report delivery before the

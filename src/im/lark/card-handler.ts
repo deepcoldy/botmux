@@ -5791,7 +5791,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           senderOpenId: operatorOpenId,
           senderIsBot: false,
           messageId: cardMessageId ?? `compact-${Date.now()}`,
-          ...(isAcpCompact ? { turnId: `compact-${randomUUID()}` } : {}),
+          // Every click is a distinct execution, even on the same stable card.
+          turnId: `compact-${randomUUID()}`,
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,

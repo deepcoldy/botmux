@@ -43,7 +43,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } from '../src/daemon.js';
-import { canAutoCloseMessageListenerSession, recordMessageListenerTurnTerminal } from '../src/core/message-listener-auto-close.js';
+import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, MESSAGE_LISTENER_CLOSE_DELAY_MS, recordMessageListenerTurnTerminal } from '../src/core/message-listener-auto-close.js';
 import { rememberLastCliInput } from '../src/core/session-manager.js';
 import { setFinalOutputOriginRecorder } from '../src/core/reply-target.js';
 import { isSessionTransferring, setActiveSessionsRegistry, transferSession } from '../src/core/worker-pool.js';
@@ -150,6 +150,57 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     })).toBe(true);
     expect(recordMessageListenerTurnTerminal(ds, { turnId: 'auto-compact:probe', status: 'completed' }, ds.workerGeneration)).toBe(false);
     expect(canAutoCloseMessageListenerSession(ds, 'auto-compact:probe')).toBe(false);
+  });
+
+  it.each(['thread', 'chat'] as const)('maintenance compact inherits an existing successful %s close across a long mutation', async scope => {
+    vi.useFakeTimers();
+    let releaseMutation = () => {};
+    try {
+      const ds = liveSession();
+      ds.scope = ds.session.scope = scope;
+      ds.session.messageListenerAutoClose = true;
+      rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+      expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_business', status: 'completed' }, ds.workerGeneration)).toBe(true);
+
+      let announceMutation = () => {};
+      const mutationStarted = new Promise<void>(resolve => { announceMutation = resolve; });
+      const mutationHold = new Promise<void>(resolve => { releaseMutation = resolve; });
+      let blockFirstMutation = true;
+      const closeCompletedSession = vi.fn(async () => {});
+      const onError = vi.fn();
+      const schedule = createMessageListenerAutoCloseScheduler({
+        mutate: async (_ds, action) => {
+          if (blockFirstMutation) {
+            blockFirstMutation = false;
+            announceMutation();
+            await mutationHold;
+          }
+          await action();
+        },
+        isCurrent: () => true, closeCompletedSession, onError,
+      });
+      schedule(ds);
+      await vi.advanceTimersByTimeAsync(MESSAGE_LISTENER_CLOSE_DELAY_MS);
+      await mutationStarted;
+
+      expect(deliverPassthrough(ds, '/compact', '/compact', 'om_root', ds.larkAppId, {
+        messageId: 'om_root', replyRootId: 'om_root', senderIsBot: true, substitute: false,
+        turnId: 'auto-compact:probe', requireSafeComposer: true,
+      })).toBe(true);
+      expect(ds.messageListenerCompletedTurnId).toBeUndefined();
+      expect(recordMessageListenerTurnTerminal(ds, { turnId: 'auto-compact:probe', status: 'completed' }, ds.workerGeneration)).toBe(true);
+      schedule(ds);
+      releaseMutation();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closeCompletedSession).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(MESSAGE_LISTENER_CLOSE_DELAY_MS);
+      expect(closeCompletedSession).toHaveBeenCalledExactlyOnceWith(ds);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      releaseMutation();
+      vi.useRealTimers();
+    }
   });
 
   it('recognizes the replacement completion of a raw command buffered during transfer', async () => {
