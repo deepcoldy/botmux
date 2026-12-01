@@ -522,7 +522,7 @@ export const messages: Record<string, string> = {
   'card.stuck.page.hook_review_level1': 'Hook 审核列表：列出的 hook 需要审核，审核前不会运行。',
   'card.stuck.page.hook_review_level2': '单个 hook 的审核页：决定是否信任这个 hook。',
   'card.stuck.page.migration_menu': 'CLI 迁移选择：询问是否从旧配置迁移。',
-  'card.stuck.page.session_lock': '会话被占用：另一进程持有写锁。请核对终端中的 Owner PID，正常退出持锁的那份会话后再按 R 重试；不要盲删锁文件或结束未知进程。',
+  'card.stuck.page.session_lock': '会话被占用：另一进程持有写锁。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后再按 R 重试；不要盲删锁文件或结束未知进程。',
   'card.stuck.key.retry_session_lock': '占用解除后重试（R）',
   'card.stuck.page.kimi_cache_expiry': 'Kimi 的「缓存已过期」菜单：会话闲置超过了缓存时长，Kimi 在问下一条消息怎么发。「压缩后继续」就是菜单默认高亮的 Compact and continue：先压缩上下文，再继续处理被拦下的消息。在「更多操作」里打开「缓存过期自动压缩」后，以后由 BotMux 自动选这一项。',
   'card.stuck.page.kimi_cache_expiry_moved': 'Kimi 的「缓存已过期」菜单，但高亮已不在 Compact and continue 上。Enter 会选中当前高亮项（可能开新会话或改 Kimi 设置），所以卡片不提供按键，请打开 Web 终端选择。',
@@ -3067,7 +3067,7 @@ export const messages: Record<string, string> = {
   'submitDiag.interactive_menu': '⚠️ 消息没有进入模型：{cliName} 停在等待键盘选择的界面\n阶段：输入提交\n错误码：submit_unconfirmed\n终端当前停在需要键盘选择的界面（更新、数据迁移、hooks review 或确认框等），这条消息没有进入模型。\n请打开 Web 终端完成选择，或按 Esc 取消该界面后再重发；BotMux 不会替你做选择。\n原消息：{preview}',
   'submitDiag.draft_parked': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功。\n请打开 Web 终端按 Enter 提交；若确认不需要执行，再回到飞书重发。\n原消息：{preview}',
   'submitDiag.draft_parked_held': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功；在它被提交或清空之前，后续消息先暂存，不会贴进输入框。\n请打开 Web 终端：要执行就按 Enter 提交，回复照常转发到这里；不需要就清空输入框，暂存的后续消息随后发出。不要在飞书重发这一条，否则可能执行两次。\n原消息：{preview}',
-  'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请核对终端中的 Owner PID，正常退出持锁的那份会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
+  'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
   // ─── schedulePos: 定时任务「本任务专属话题」执行位置（opt-in 任务级隔离） ─────
   'schedulePos.positionNote': '执行位置：本任务专属话题（首次触发时自动创建；同一任务之后每次触发都在该话题内继续，不同任务各自独立、互不串扰；仅支持单个群聊）',
   'schedulePos.cardDeliveryTask': '专属话题（本任务独立）',
