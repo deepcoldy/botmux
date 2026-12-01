@@ -310,10 +310,10 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
   });
 
   it('keeps a split tool response open across intra-turn peer/task-notification queued attachments', () => {
-    // Kimi R2 P2-2: an intra-turn queued_command attachment (a peer progress
-    // report or an absorbed task-notification) is machinery inside the running
-    // response, not a new turn boundary. It must not displace the tool response
-    // identity in either the backward file scan or the forward fold.
+    // An intra-turn queued_command attachment (a peer progress report or an
+    // absorbed task-notification) is machinery inside the running response,
+    // not a new turn boundary. It must not displace the tool response identity
+    // in either the backward file scan or the forward fold.
     const peer = (uuid: string): TranscriptEvent => ({
       type: 'attachment', uuid,
       attachment: {
@@ -344,6 +344,26 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
       end.observe([turnDuration('duration')], 6_000);
       expect(end.endedForMs(7_000)).toBe(1_000);
     }
+  });
+
+  it('returns unknown when the backward scan budget is exhausted before the sibling tool block', () => {
+    // A multi-MiB tool result between the tool_use block and the same-response
+    // terminal-looking suffix pushes the tool block outside the 4 MiB tail
+    // window. The unresolved correlation must be reported as unknown
+    // (undefined), not as a confident closed turn; the small-record control
+    // still finds the sibling tool block and reports open.
+    const hugeToolResult: TranscriptEvent = {
+      type: 'user', uuid: 'huge-result',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'x'.repeat(5 * 1024 * 1024) }] },
+    } as unknown as TranscriptEvent;
+    const call = proxyToolResponse(toolUse('tool'));
+    const suffix = proxyToolResponse(finalAnswer('suffix'));
+
+    const bigPath = write('budget-exhausted.jsonl', [userLine('u1'), call, hugeToolResult, suffix]);
+    expect(claudeTranscriptLatestTurnState(bigPath)).toBeUndefined();
+
+    const smallPath = write('budget-small.jsonl', [userLine('u1'), call, toolResult('result'), suffix]);
+    expect(claudeTranscriptLatestTurnState(smallPath)).toBe('open');
   });
 
   it('looks past metadata and sidechain records to the latest main-thread one', () => {

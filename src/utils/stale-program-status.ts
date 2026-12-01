@@ -100,8 +100,9 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
   if (completeEnd <= 0) return undefined;
   let state: 'open' | 'closed' | undefined;
   let terminalResponseId: string | undefined;
+  let scanStoppedByBoundary = false;
   try {
-    scanJsonlBackward(path, {
+    scanStoppedByBoundary = scanJsonlBackward(path, {
       endOffset: completeEnd,
       floor: Math.max(0, completeEnd - LATEST_TURN_STATE_PROBE_MAX_BYTES),
       dropPartialAtFloor: true,
@@ -128,9 +129,18 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
         terminalResponseId = id;
         return false;
       },
-    });
+    }) === true;
   } catch {
     return undefined;
+  }
+  // The terminal suffix armed a same-response tool-block search. If the scan
+  // exhausted its byte range without a deciding callback stop, the sibling
+  // tool block may lie beyond the 4 MiB tail budget (a very large record).
+  // Per the bounded-probe contract that is unknown, not the provisional
+  // closed state; a callback stop (definitive close, a different-id boundary,
+  // or the tool block itself) is a decided answer and keeps `state`.
+  if (!scanStoppedByBoundary && state === 'closed' && terminalResponseId !== undefined) {
+    state = undefined;
   }
   return state;
 }
