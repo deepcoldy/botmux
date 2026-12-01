@@ -1369,7 +1369,7 @@ describe('replyDelivery=transcript envelope', () => {
     expect(codexFollowSend).toContain('<botmux_reminder>');
     expect(codexFollowSend).toContain('<message_location message_id="om_msg_1"');
 
-    const claudeSysSend = buildBotmuxSystemPromptText({ locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', hideLocalAddresses: false, cliId: 'claude-code' });
+    const claudeSysSend = buildBotmuxSystemPromptText({ locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', cliId: 'claude-code' });
     expect(claudeSysSend).toContain(emphasis);
     const claudeOpenSend = buildNewTopicPrompt('开场', 'sid-m2', 'claude-code', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
@@ -1384,11 +1384,11 @@ describe('replyDelivery=transcript envelope', () => {
     // 2. transcript 模式：同群续轮四类噪音标签全清（非 solo 仅留 <user_message> + <sender>，solo 裸文本）。
     mockBotConfig.replyDelivery = 'transcript';
     const claudeSysTranscript = buildBotmuxSystemPromptText({
-      locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', replyDelivery: 'transcript', hideLocalAddresses: false, cliId: 'claude-code',
+      locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', replyDelivery: 'transcript', cliId: 'claude-code',
     });
     expect(claudeSysTranscript).toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, hideLocalAddresses: false, cliId: 'claude-code' })).not.toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', hideLocalAddresses: false, cliId: 'mira' })).not.toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, cliId: 'claude-code' })).not.toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', cliId: 'mira' })).not.toContain(emphasis);
 
     const codexOpenTranscript = buildNewTopicPrompt('开场', 'sid-m3', 'codex', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
