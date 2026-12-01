@@ -13,6 +13,7 @@ import { assertMessageTopicAvailable, assertSendTopicsAvailable, createTopicMess
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './services/claude-native-wake.js';
 /**
  * CLI entry point for botmux.
  *
@@ -21805,9 +21806,8 @@ async function cmdTurnIdle(): Promise<void> {
 // 鉴权双路径（与 /close、/slash 同构）：能读 host secret（非沙箱）走 HMAC；
 // 读不到（沙箱/read-isolation）带本会话 rotating per-turn capability。
 //
-// fail-open 铁律：任何失败（env 缺失 = 非 botmux 会话、daemon 不可达、未命中 =
-// 用户手输或 inline 模式、403/404）都空输出 + exit 0。绝不 exit 2（会阻塞该轮
-// prompt），绝不抛错（Claude 对 hook 失败的兜底是放弃注入，正合预期）。
+// 普通 prompt context 查找保持 fail-open。已识别的原生唤醒如果无法确认 worker
+// 完成归因，则阻断这次唤醒，避免在旧授权归属未确定时继续执行。
 /**
  * 自限时读完 stdin（原始字节）。Claude 写完 hook / statusline payload 会关 stdin，
  * 正常情况下立即结束；万一上游不关管道，也不能挂住子进程（settings.json 里的 hook
@@ -21838,11 +21838,21 @@ async function cmdUserPromptHook(): Promise<void> {
   if (!sessionId) process.exit(0);
 
   let prompt: string | undefined;
+  let nativeWakeTaskIds: string[] | undefined;
   try {
-    const p = JSON.parse(payloadText) as { prompt?: unknown };
-    if (typeof p?.prompt === 'string') prompt = p.prompt;
+    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0] | null;
+    if (typeof p?.prompt === 'string') {
+      prompt = p.prompt;
+      if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
+        const { extractTaskNotificationMeta } = await import('./core/background-turn-authority.js');
+        const { status, taskIds } = extractTaskNotificationMeta(prompt);
+        if ((status === 'completed' || status === 'failed') && taskIds.length > 0) nativeWakeTaskIds = taskIds;
+      }
+    }
   } catch { /* 非 JSON → no-op */ }
   if (!prompt) process.exit(0);
+
+  let nativeWakeTransportFailed = false;
 
   // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
@@ -21864,7 +21874,6 @@ async function cmdUserPromptHook(): Promise<void> {
       discoveredPort,
       process.env.BOTMUX_DAEMON_IPC_PORT,
     );
-    if (hostSecret && !staticIpcPort) process.exit(0);
     const readOrigin = hostSecret ? undefined : () => readManagedOriginCapability(
       resolveDataDir(),
       sessionId,
@@ -21881,21 +21890,24 @@ async function cmdUserPromptHook(): Promise<void> {
       fingerprint,
       prefix,
       readOrigin,
-      request: (body, claim) => {
+      request: async (body, claim) => {
         const attemptPort = hostSecret
           ? staticIpcPort
           : resolveDaemonIpcPort(claim?.ipcPort ?? discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
         if (!attemptPort) {
-          return Promise.resolve(new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 }));
+          nativeWakeTransportFailed = !!nativeWakeTaskIds;
+          return new Response(JSON.stringify({ error: 'no_ipc_port' }), { status: 503 });
         }
         const init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds ? { nativeWakeTaskIds } : {}) }),
         } satisfies RequestInit;
-        return hostSecret
+        const response = await (hostSecret
           ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
-          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init);
+          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
+        if (nativeWakeTaskIds && response.status === 503) nativeWakeTransportFailed = true;
+        return response;
       },
     });
     if (envelope) {
@@ -21910,7 +21922,11 @@ async function cmdUserPromptHook(): Promise<void> {
       if (typeof timer.unref === 'function') timer.unref();
       return;
     }
-  } catch { /* daemon 不可达 / claim 失败 → no-op */ }
+  } catch { nativeWakeTransportFailed = !!nativeWakeTaskIds; }
+  if (nativeWakeTransportFailed) {
+    process.stderr.write('Botmux could not check this background wake with its worker.\n');
+    process.exit(2);
+  }
   process.exit(0);
 }
 

@@ -20,6 +20,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -43,6 +45,7 @@ import {
 } from '../src/adapters/hook-installer.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
+import { CLAUDE_NATIVE_WAKE_MARKER } from '../src/services/claude-native-wake.js';
 import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { installLocalSkill } from '../src/services/skill-registry-store.js';
 import { createLinkRefRuntime } from '../src/services/link-ref-runtime.js';
@@ -70,6 +73,8 @@ async function runUserPromptHook(opts: {
   ipcPort: number;
   prompt: string;
   relayDir?: string;
+  promptId?: string;
+  nativeWakePromptId?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -82,6 +87,9 @@ async function runUserPromptHook(opts: {
   };
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
+  if (opts.nativeWakePromptId) {
+    env[CLAUDE_NATIVE_WAKE_MARKER] = opts.nativeWakePromptId + ':' + createHash('sha256').update(opts.prompt).digest('hex');
+  } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
     const child = spawn(command, [...prefixArgs, CLI_ENTRY, 'user-prompt-hook'], {
@@ -108,7 +116,9 @@ async function runUserPromptHook(opts: {
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
     });
-    child.stdin.end(JSON.stringify({ prompt: opts.prompt }));
+    child.stdin.end(JSON.stringify({ prompt: opts.prompt,
+      ...(opts.promptId ? { hook_event_name: 'UserPromptSubmit', prompt_id: opts.promptId } : {}),
+    }));
   });
 }
 
@@ -173,6 +183,42 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
 
     rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it('leaves native wakes to the transcript and keeps ordinary same-prefix claims working', async () => {
+    const sessionId = 'e2e-native-wake';
+    const turnId = 'om_existing';
+    const worker = new EventEmitter();
+    const send = vi.fn((message: { nativeWake?: { requestId: string } }, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+      if (message.nativeWake) worker.emit('message', {
+        type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'retained',
+      });
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId, capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    const nativeWakePromptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    expect(writePromptContext(sessionId, turnId, prompt, 'IM context')).toBe('written');
+    const hook = { homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt, nativeWakePromptId };
+
+    const native = await runUserPromptHook({ ...hook, promptId: nativeWakePromptId });
+    expect(native.status).toBe(0);
+    expect(native.stdout).toBe('');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'prompt_submitted', nativeWake: { turnId, taskIds: ['fixture-task'] } });
+
+    const ordinary = await runUserPromptHook({ ...hook, promptId: 'c57ae40e-bce7-40a0-9548-dabe5b697c14' });
+    expect(ordinary.status).toBe(0);
+    expect(JSON.parse(ordinary.stdout).hookSpecificOutput.additionalContext).toBe('IM context');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[0]).toEqual({ type: 'prompt_submitted', fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) });
   });
 
   it('runs default-on opening + skill rekey + follow-up LinkRef rekey + legacy bots.json compat end-to-end', async () => {

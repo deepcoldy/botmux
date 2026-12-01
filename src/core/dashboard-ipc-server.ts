@@ -813,7 +813,7 @@ import { executeChatRename } from './chat-rename-operation.js';
 import { authorizeHumanManager } from './human-manager-authorization.js';
 import { planChatManagerMutation } from './lead-only.js';
 import { changeChatManager, getChatManagerStatus, setChatManagerLeadOnly } from '../services/chat-manager.js';
-import type { DaemonToWorker, ScheduledTask, ParsedSchedule, ScheduleExecutionPosition, Session } from '../types.js';
+import type { DaemonToWorker, ScheduledTask, ParsedSchedule, ScheduleExecutionPosition, Session, WorkerToDaemon } from '../types.js';
 import { sessionAnchorId, isHttpVirtualSession, isHeadlessSessionChatId, larkTransportEnabled, type DaemonSession } from './types.js';
 import { isRemoteBackendSession, persistentBackendTargetForSession, probePersistentBackendTarget } from './persistent-backend.js';
 import { recoverFailedTurn, parseFailedTurnRecoveryRequest } from './failed-turn-recovery.js';
@@ -3575,6 +3575,55 @@ ipcRoute('POST', '/api/sessions/:sessionId/turns/:triggerId/interrupt', async (_
   });
 });
 
+const pendingNativeWakeSubmits = new WeakSet<NonNullable<DaemonSession['worker']>>();
+type NativeWakeSubmitDisposition = Extract<WorkerToDaemon, { type: 'prompt_submitted_processed' }>['disposition'];
+
+/** Wait for the exact worker to finish the usual submit path (or own the wake)
+ * before telling the synchronous native hook it can continue. */
+function forwardNativeWakeSubmit(
+  worker: NonNullable<DaemonSession['worker']>,
+  message: Extract<DaemonToWorker, { type: 'prompt_submitted' }> & { nativeWake: { requestId: string } },
+): Promise<NativeWakeSubmitDisposition | undefined> {
+  if (pendingNativeWakeSubmits.has(worker)) return Promise.resolve(undefined);
+  pendingNativeWakeSubmits.add(worker);
+  return new Promise(resolve => {
+    let done = false;
+    const finish = (disposition?: NativeWakeSubmitDisposition): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timeout);
+      worker.off('message', onMessage);
+      worker.off('disconnect', onExit);
+      worker.off('exit', onExit);
+      pendingNativeWakeSubmits.delete(worker);
+      resolve(disposition);
+    };
+    const onMessage = (value: unknown): void => {
+      const ack = value as { type?: unknown; requestId?: unknown; disposition?: unknown } | null;
+      if (ack?.type === 'prompt_submitted_processed' && ack.requestId === message.nativeWake.requestId
+        && (ack.disposition === 'retained' || ack.disposition === 'revoked'
+          || ack.disposition === 'ordinary' || ack.disposition === 'stale')) {
+        finish(ack.disposition);
+      }
+    };
+    const onExit = (): void => finish();
+    const timeout = setTimeout(onExit, 700);
+    timeout.unref?.();
+    worker.on('message', onMessage);
+    worker.once('disconnect', onExit);
+    worker.once('exit', onExit);
+    try {
+      worker.send(message, error => { if (error) onExit(); });
+    } catch { onExit(); }
+  });
+}
+
+function nativeWakeTaskIds(input: unknown): string[] | undefined {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 16
+    || !input.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id))) return undefined;
+  return [...new Set<string>(input)];
+}
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -3585,16 +3634,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/turns/:triggerId/interrupt', async (_
  * 漏 claim 只孤儿化自己那条，不污染后续轮。
  *
  * 鉴权与 /close、/slash 同构：trusted-host HMAC，或本会话 rotating per-turn
- * capability（沙箱内读 host secret 失败时的回退）。任何未命中/失败 → 404/403，
- * hook 端空输出 exit 0（fail-open：reminder 丢失 < 卡住 prompt）。
+ * capability（沙箱内读 host secret 失败时的回退）。普通上下文未命中保持
+ * fail-open。原生唤醒必须等其 worker 处理，且从不领取 IM envelope。
  */
 ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, params) => {
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
+    nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
+    nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -3609,6 +3660,49 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     ? body.prefix.slice(0, 64)
     : undefined;
   const w = ds?.worker;
+  const wakeTasks = prefix?.startsWith('<task-notification>') && ds?.session.cliId === 'claude-code'
+    ? nativeWakeTaskIds(body?.nativeWakeTaskIds) : undefined;
+  if (wakeTasks) {
+    if (!w || w.killed || w.connected === false || ds?.session.status !== 'active') {
+      return jsonRes(res, 503, { ok: false, error: 'native_wake_worker_unavailable' });
+    }
+    const generation = ds.workerGeneration;
+    const owner = ds.managedTurnOrigin;
+    const disposition = await forwardNativeWakeSubmit(w, {
+      type: 'prompt_submitted', fingerprint, ...(prefix ? { prefix } : {}),
+      nativeWake: {
+        requestId: randomBytes(16).toString('hex'), taskIds: wakeTasks,
+        ...(owner?.turnId ? { turnId: owner.turnId } : {}),
+        ...(owner?.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
+      },
+    });
+    const currentWorker = (): boolean => findActiveBySessionId(params.sessionId) === ds && ds.worker === w
+      && ds.workerGeneration === generation && ds.session.status === 'active' && !w.killed && w.connected === true;
+    if (!disposition || !currentWorker()) {
+      return jsonRes(res, 503, { ok: false, error: 'native_wake_worker_unavailable' });
+    }
+    const oldOriginIsLive = (): boolean => !!owner?.turnId
+      && ds.managedTurnOrigin?.turnId === owner.turnId
+      && ds.managedTurnOrigin?.capability === owner.capability;
+    if (disposition === 'stale' || (disposition === 'retained' && !oldOriginIsLive())) {
+      return jsonRes(res, 503, { ok: false, error: 'native_wake_owner_changed' });
+    }
+    if (disposition === 'revoked' && owner?.turnId) {
+      // Worker release precedes its ACK. The daemon's revoke event can still
+      // be awaiting session-contract persistence, so do not let this hook
+      // return while the exact former bearer remains live in the daemon.
+      const deadline = performance.now() + 220;
+      while (currentWorker() && oldOriginIsLive() && performance.now() < deadline) {
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+      }
+      if (!currentWorker() || oldOriginIsLive()) {
+        return jsonRes(res, 503, { ok: false, error: 'native_wake_revocation_unconfirmed' });
+      }
+    }
+    // The wake cannot claim an IM envelope, even when its text matches a
+    // queued turn. Only the actual IM hook may consume that sidecar.
+    return jsonRes(res, 200, { ok: true });
+  }
   if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
       w.send({ type: 'prompt_submitted', fingerprint, ...(prefix ? { prefix } : {}) } satisfies DaemonToWorker, () => {
