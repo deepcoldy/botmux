@@ -205,7 +205,11 @@ it('keeps a live-worker ordinary retry deferred until its durable tail is sent',
   expect((await recoveryCardOutput(ds, ORIGINAL_TURN)).next).toBe(0);
 });
 
-it('settles a deferred recovery when its retained pending journal is replayed after an IPC throw', async () => {
+it.each([
+  { mode: 'tracked', sendReturn: true, dispatchAttempt: undefined },
+  { mode: 'tracked-backpressure', sendReturn: false, dispatchAttempt: undefined },
+  { mode: 'non-tracked-backpressure', sendReturn: false, dispatchAttempt: 1 },
+])('settles a deferred recovery after an IPC throw ($mode)', async ({ sendReturn, dispatchAttempt }) => {
   const caller = { requestUserOpenId: 'ou_user_a', requestLarkAppId: APP, senderType: 'user' as const };
   const failedAt = '2026-10-16T00:00:00.000Z';
   const session = store.createSession('oc_recovery_replay', 'om_recovery_replay_root', 'replayed recovery', 'group', 'thread');
@@ -262,19 +266,25 @@ it('settles a deferred recovery when its retained pending journal is replayed af
   expect(currentReplyCardTurnId(ds)).toBe(ORIGINAL_TURN);
 
   const replayMessages: any[] = [];
-  const replayWorker = workerWith(message => { replayMessages.push(message); return true; });
+  const replayWorker = workerWith((message, callback) => {
+    replayMessages.push(message);
+    callback?.(null);
+    return sendReturn;
+  });
   pool.__testOnly_setWorkerSpawner(() => replayWorker);
   ds.worker = null;
   ds.workerReady = false;
   expect(pool.forkWorker(ds, session.queuedActivationInput!, {
     resume: session.queuedActivationResume ?? true,
     turnId: recovery.turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
   }, { reattachLiveBackend: true })).toBe(true);
   await vi.waitFor(() => {
     expect(replayMessages).toEqual(expect.arrayContaining([expect.objectContaining({
       type: 'init', turnId: recovery.turnId, prompt: 'original wrapped input',
     })]));
   });
+  expect(replayMessages.filter(message => message.type === 'init' && message.turnId === recovery.turnId)).toHaveLength(1);
   expect(currentReplyCardTurnId(ds)).toBe(recovery.turnId);
   expect((await recoveryCardOutput(ds, recovery.turnId)).next).toBe(1);
   expect((await recoveryCardOutput(ds, ORIGINAL_TURN)).next).toBe(0);

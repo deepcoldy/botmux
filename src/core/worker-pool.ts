@@ -17200,7 +17200,7 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
   }, ORDINARY_IM_TRANSPORT_TIMEOUT_MS);
   record.timer.unref?.();
   try {
-    const sent = record.worker.send(record.message, (err) => {
+    record.worker.send(record.message, (err) => {
       if (pendingOrdinaryImDeliveries.get(record.key) !== record || record.attempt !== attempt) return;
       if (record.received) return;
       if (err) {
@@ -17214,7 +17214,8 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
-    if (sent !== false) acceptQueuedRecoveryReplyCardHandoff(record.ds, record.turnId);
+    // send() false is backpressure, not rejection; its callback can still succeed.
+    acceptQueuedRecoveryReplyCardHandoff(record.ds, record.turnId);
   } catch (err) {
     queueMicrotask(() => retryOrFailOrdinaryImDelivery(
       record,
@@ -23996,8 +23997,9 @@ function forkWorkerPrepared(
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
       const sent = worker.send(initMsg);
+      // Backpressure is not a refusal: the transport still owns the message.
+      if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
       if (sent !== false && ds.worker === worker) {
-        if (initAttributionTurnId) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
         deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
           opts.memoryNoticeAudience === 'owner-only');
       }
