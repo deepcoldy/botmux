@@ -221,6 +221,7 @@ import {
 } from '../cli/current-actor.js';
 import {
   CURRENT_EXECUTION_ROUTE,
+  CURRENT_EXECUTION_GIT_WEBHOOK_FIELD,
   CURRENT_EXECUTION_CLI_FIELD,
   CURRENT_EXECUTION_ORIGIN_FIELD,
   CURRENT_EXECUTION_SCHEMA,
@@ -234,6 +235,7 @@ import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execu
 import { getDashboardAdminOpenIds } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
+  attestPreDispatchGitPeer,
   currentTurnPeerAttestationStable,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
@@ -722,7 +724,9 @@ import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
+import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
   onlyOwnerSpoke,
@@ -2058,6 +2062,31 @@ ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
       cliExecution: ds => sessionCliExecutionInfo(ds, getBot(ds.larkAppId).config,
         getDashboardAdminOpenIds(ds.larkAppId)) },
   );
+  if (Array.isArray(fields) && fields.includes(CURRENT_EXECUTION_GIT_WEBHOOK_FIELD)) {
+    // An independent background job retains its existing credentials even
+    // while the parent session executes a different person's Webhook.
+    const background = resolveRegisteredBackgroundContext({
+      sessionDataDir: config.session.dataDir, sessionId, peer: peer.peer,
+    });
+    if (background) return jsonRes(res, 200, { sessionId, larkAppId: background.larkAppId, gitTurn: 'legacy' });
+    if (!document) {
+      const ds = findActiveBySessionId(sessionId);
+      const turnId = ds?.managedTurnOrigin?.turnId;
+      if (ds && turnId && isWebhookCredentialTurn(turnId)) {
+        const before = webhookGitPreDispatchProcesses(ds, turnId);
+        if (before && attestPreDispatchGitPeer({ sessionId, peer: peer.peer, findSession: () => ds }, before)) {
+          return jsonRes(res, 200, { sessionId, larkAppId: ds.larkAppId, gitTurn: 'legacy' });
+        }
+      }
+      return jsonRes(res, 403, blocked);
+    }
+    const identityTurn = document.identityTurnId ?? document.turnId;
+    const webhook = isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurn);
+    if (webhook && identityTurn !== document.turnId) return jsonRes(res, 403, blocked);
+    return jsonRes(res, 200, {
+      sessionId, larkAppId: document.larkAppId, gitTurn: webhook ? document.turnId : 'legacy',
+    });
+  }
   return document ? jsonRes(res, 200, document) : jsonRes(res, 403, blocked);
 });
 
@@ -2152,7 +2181,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     ? toolValue as IdentityRouteTool : '';
   const region = record?.region;
   const codebase = record?.codebase;
+  const needsCodebase = record?.needsCodebase === true;
   if (!sessionId || !tool || (record?.as !== undefined && typeof record.as !== 'string')
+    || (record?.needsCodebase !== undefined && (record.needsCodebase !== true || (tool !== 'bytedcli' && tool !== 'bitscli')))
     || (region !== undefined && (tool !== 'bytedcli' || !isBytedcliIdentityRegion(region)))
     || (codebase !== undefined && (tool !== 'bytedcli' || codebase !== true || region !== undefined))) {
     return jsonRes(res, 400, blocked('invalid_request'));
@@ -2244,6 +2275,40 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return false;
       }
     };
+    if (tool !== 'lark-cli' && (isWebhookCredentialTurn(document.turnId) || isWebhookCredentialTurn(identityTurnId))) {
+      if (document.turnId !== identityTurnId || requestedAs !== undefined
+        || !capabilityOn(policy, 'bytecloud')) return jsonRes(res, 403, blocked('unattended_turn'));
+      const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
+      const exchangeUrl = policy?.gitTokenExchangeUrl;
+      let verifiedUnionId: string | undefined;
+      const webhookExecutionStillCurrent = (unionId: string): boolean => {
+        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        try {
+          const livePolicy = currentPolicy();
+          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)
+            || !canOperate(ds.larkAppId, ds.chatId, callerOpenId, unionId)) return false;
+          verifiedUnionId = unionId;
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const env = await renderWebhookToolCredential({
+        tool, turnId: identityTurnId, sessionId, dataDir, appId: liveAppId, openId: callerOpenId,
+        needsCodebase: requiresCodebase,
+        region: region === 'cn' || isBytedcliOverseasRegion(region) ? region : undefined,
+        exchangeUrl,
+        executionStillCurrent: webhookExecutionStillCurrent,
+      });
+      if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+      if (peer.current?.() === false || !executionStillCurrent() || (verifiedUnionId && !webhookExecutionStillCurrent(verifiedUnionId))) {
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
+      return jsonRes(res, 200, {
+        schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
+        sessionId, larkAppId: document.larkAppId, tool, identityTurnId, env,
+      });
+    }
     await retryTransientTurnIdentity({
       sessionDataDir: config.session.dataDir, sessionId, turnId: speakerTurnId,
       tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
@@ -10700,11 +10765,12 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union'): Promise<void> {
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
-  const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint;
+  const webhookUser = endpoint === 'webhook-user';
+  const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
   if ((ownerActorEndpoint || hostFieldsEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
@@ -10716,7 +10782,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
-  const valid = validateTriggerRequest(body);
+  const valid = validateTriggerRequest(body, webhookUser);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
   if (!hostFieldsEndpoint && ownerActorEndpoint !== (valid.request.actor === 'owner')) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
@@ -10765,6 +10831,9 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     const result = await triggerSessionTurn(valid.request, {
       larkAppId: cachedLarkAppId, activeSessions,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
+      verifiedUserWebhook: webhookUser,
+      webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
+        ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
     });
     const status = result.ok
@@ -10781,6 +10850,8 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
         || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
         ? 403
+        : result.errorCode === 'webhook_tool_credential_unavailable'
+          ? 503
         : result.errorCode === 'session_not_found'
           ? 404
         : result.errorCode === 'wait_timeout'
@@ -10799,6 +10870,7 @@ ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
 
 // ─── Exact chat grants (talk-only) ─────────────────────────────────────────
 

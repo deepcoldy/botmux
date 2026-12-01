@@ -50,14 +50,6 @@ export function postJson(url: string, body: unknown, opts: PostJsonOptions = {})
         family,
         timeout: timeoutMs,
         ...(freshConnection ? { agent: false } : {}),
-        // content-* 放在扩展头之后：调用方传错 content-length 会让请求体被截断/挂死，
-        // 这两个必须由本函数说了算。
-        headers: {
-          ...headers,
-          ...(freshConnection ? { connection: 'close' } : {}),
-          'content-type': 'application/json',
-          'content-length': payload.length,
-        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -77,7 +69,17 @@ export function postJson(url: string, body: unknown, opts: PostJsonOptions = {})
     req.on('timeout', () => req.destroy(new Error(`连接超时（${timeoutMs}ms）`)));
     req.on('error', reject);
     bindAbort(req, signal);
-    req.end(payload);
+    // HTTP agent diagnostics can include constructor options on older Node
+    // versions. Attach the credentials to the request after construction.
+    try {
+      for (const [name, value] of Object.entries(headers ?? {})) req.setHeader(name, value);
+      if (freshConnection) req.setHeader('connection', 'close');
+      req.setHeader('content-type', 'application/json');
+      req.setHeader('content-length', payload.length);
+      req.end(payload);
+    } catch (error) {
+      req.destroy(error as Error);
+    }
   });
 }
 
