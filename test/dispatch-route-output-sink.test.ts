@@ -22,6 +22,7 @@ import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { validateCodexAppManagedSendOrigin } from '../src/utils/codex-app-dispatch-ledger.js';
 import { DISPATCH_USER_DELIVERY_MAX_BYTES, directHumanForDispatchOnly, dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../src/core/reply-target.js';
+import { deliverWithDispatchTurnProtocol, selectDispatchKickoffContent } from '../src/core/dispatch-turn-protocol.js';
 import {
   isDispatchOriginNotSendableError,
   isolatedDispatchOutputSinkAllowed,
@@ -77,7 +78,8 @@ function run(
   ds: any,
   body: Record<string, unknown>,
   trustedHost: boolean,
-  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean } = {},
+  hooks: { beforeProviderWrite?: () => void; duringLookup?: () => void; multiTopicEnabled?: boolean;
+    registration?: Record<string, unknown> } = {},
 ) {
   // Provider seams behave like the real Lark client: whatever happens inside
   // the provider call (token fetch, retry wait) comes first, then the caller's
@@ -106,12 +108,13 @@ function run(
     isMultiTopicOrchestrationEnabled: () => hooks.multiTopicEnabled ?? true,
     readGroupCollaborationMode: () => undefined,
     evaluateProjectDispatchPolicy: () => ({ ok: true }),
+    readDispatchRegistryLoose: (dataDir: string) => dataDir === '/nonexistent' ? { om_child: hooks.registration } : {},
     lookupMessageChatId: async () => {
       await Promise.resolve();
       hooks.duringLookup?.();
       return 'oc_target';
     },
-    sendMessage, replyMessage,
+    sendMessage, replyMessage, selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
     loadOrCreateDispatchReportBindingSecret: () => 'secret',
     createDispatchReportBinding: () => ({}),
     recordDispatchRegistryEntry: async () => undefined,
@@ -229,8 +232,12 @@ describe('dispatch-policy route: origin claim and output-sink gate', () => {
     && node.expression.expression.getText(ipcSource) === 'ipcRoute'
     && node.expression.arguments[1]?.getText(ipcSource) === "'/api/sessions/:sessionId/project-dispatch-policy'") as ts.ExpressionStatement;
   const auth = ipcSource.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'sessionCliIpcAuth')!;
+  // sessionCliIpcAuth 现为跨模块导出（self-continue 路由在 daemon.ts 复用）；本评测把
+  // 切片放进 new Function 的 with(scope) 作用域，需按 dispatch-legacy-prime /
+  // dispatch-thread-id 同款约定剥掉 export 修饰，否则 ESNext 转译保留 export 会语法错误。
+  const authCode = auth.getText(ipcSource).replace(/^export\s+/, '');
   const policyCode = ts.transpileModule(
-    `${auth.getText(ipcSource)}\nconst handler = ${(route.expression as ts.CallExpression).arguments[2]!.getText(ipcSource)}`,
+    `${authCode}\nconst handler = ${(route.expression as ts.CallExpression).arguments[2]!.getText(ipcSource)}`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } },
   ).outputText;
   const policy = (ds: any, body: Record<string, unknown>, trustedHost: boolean) => {

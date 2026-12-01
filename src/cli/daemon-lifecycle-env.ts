@@ -82,6 +82,13 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_COORDINATION_PROVIDER_ARGS_JSON',
   'BOTMUX_COORDINATION_PROVIDER_HANDSHAKE_TIMEOUT_MS',
   'BOTMUX_COORDINATION_PROVIDER_REQUEST_TIMEOUT_MS',
+  // Provider-neutral durable replica pool controls (non-secret; active only in primary mode).
+  'BOTMUX_REPLICA_ID',
+  'BOTMUX_REPLICA_POOL_ENABLED',
+  'BOTMUX_REPLICA_HEARTBEAT_MS',
+  'BOTMUX_REPLICA_TTL_MS',
+  'BOTMUX_REPLICA_MAX_SESSIONS',
+  'BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD',
   'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS',
   // Per-step sender display-name lookup budget. Must ride the file snapshot:
   // unlike a shell start, a restart issued from inside a session (or a

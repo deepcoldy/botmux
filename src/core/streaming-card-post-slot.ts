@@ -68,6 +68,12 @@ export interface StreamingCardPostErrorDisposition {
   readonly isTargetUnavailable: boolean;
 }
 
+interface ReadyFallbackReceipt {
+  bodyHash?: string;
+  messageId?: string;
+  canonicalTurnId?: string;
+}
+
 export interface StreamingCardPostSlot {
   readonly kind: Exclude<StreamingCardSlotKind, 'ready_fallback'>;
   readonly slotToken: string;
@@ -85,6 +91,7 @@ export interface StreamingCardPostSlot {
   readonly unknownOutcomeBodyHashes: Set<string>;
   unknownOutcomeOverflow: boolean;
   firstUnknownOutcomeStatus?: StreamStatus;
+  readyFallback?: ReadyFallbackReceipt;
 }
 
 export interface StreamingCardSlotGenerators {
@@ -228,6 +235,21 @@ export function deriveReadyFallbackStreamingCardUuid(turnSlot: StreamingCardPost
   });
 }
 
+// Once the primary POST is definitively rejected, both ready's static retry
+// and a later streaming frame must address the same possibly-created card.
+export function acquireReadyFallbackPost(ds: DaemonSession, turn: StreamingCardPostSlot) {
+  if (turn.readyFallback) return { slot: turn, receipt: turn.readyFallback };
+  const receipt: ReadyFallbackReceipt = { canonicalTurnId: turn.canonicalTurnId };
+  const fallback: StreamingCardPostSlot = {
+    ...turn,
+    uuid: deriveReadyFallbackStreamingCardUuid(turn),
+    readyFallback: receipt,
+    unknownOutcomeBodyHashes: new Set(),
+  };
+  getOrCreateSessionSlots(ds).turn = fallback;
+  return { slot: fallback, receipt };
+}
+
 export function hashStreamingCardBody(cardJson: string): string {
   return createHash('sha256').update(cardJson, 'utf8').digest('hex');
 }
@@ -245,9 +267,10 @@ export function hasUnknownOutcomeHistory(
  * WITHOUT replacing its content, so callers must schedule an immediate PATCH.
  */
 export function hasDivergentUnknownOutcomeBody(
-  slot: Pick<StreamingCardPostSlot, 'unknownOutcomeBodyHashes' | 'unknownOutcomeOverflow'>,
+  slot: Pick<StreamingCardPostSlot, 'unknownOutcomeBodyHashes' | 'unknownOutcomeOverflow' | 'readyFallback'>,
   currentBodyHash: string,
 ): boolean {
+  if (slot.readyFallback?.bodyHash && slot.readyFallback.bodyHash !== currentBodyHash) return true;
   if (slot.unknownOutcomeOverflow) return true;
   for (const priorHash of slot.unknownOutcomeBodyHashes) {
     if (priorHash !== currentBodyHash) return true;
@@ -401,6 +424,7 @@ export function acquireTurnStreamingCardPostSlot(
 ): { slot: StreamingCardPostSlot; reused: boolean } {
   const slots = getOrCreateSessionSlots(ds);
   const existing = slots.turn;
+  const knownTurnId = existing?.readyFallback?.canonicalTurnId ?? existing?.canonicalTurnId;
   if (
     existing
     && existing.sessionId === input.sessionId
@@ -408,10 +432,10 @@ export function acquireTurnStreamingCardPostSlot(
     && existing.anchorId === input.anchorId
     && existing.replyTargetKey === input.replyTargetKey
     && existing.turnGeneration === input.turnGeneration
-    && (hasUnknownOutcomeHistory(existing)
-      || !(existing.canonicalTurnId && input.canonicalTurnId
-        && existing.canonicalTurnId !== input.canonicalTurnId))
+    && ((hasUnknownOutcomeHistory(existing) && !existing.readyFallback)
+      || !(knownTurnId && input.canonicalTurnId && knownTurnId !== input.canonicalTurnId))
   ) {
+    if (existing.readyFallback) existing.readyFallback.canonicalTurnId ??= input.canonicalTurnId;
     existing.attempts += 1;
     return { slot: existing, reused: true };
   }

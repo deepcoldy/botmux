@@ -218,7 +218,10 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Loser cleanup on an idempotency race; wrapper logs both.',
   },
-  'core/trigger-session.ts::triggerSessionTurnAdmitted::closeSessionForBackgroundCleanup': {
+  // PR #4055 split this function: the webhook-credential wrapper keeps the name
+  // triggerSessionTurnAdmitted, while the former admission/dispatch body (and
+  // these four close call sites) was renamed dispatchSessionTurn.
+  'core/trigger-session.ts::dispatchSessionTurn::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Admission failure cleanup; wrapper logs both.',
     count: 4,
@@ -244,13 +247,6 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
-  },
-  'daemon.ts::closePatrolSession::closeSessionForBackgroundCleanup': {
-    category: 'background',
-    why: 'Group-secretary patrol cleanup: only a session the patrol itself created, '
-      + 'with no human activity during the round, is closed after its ledger is written; '
-      + 'nobody is waiting on it, the wrapper logs refusal and residual, and the next '
-      + 'patrol re-opens a fresh session from the ledger.',
   },
   'daemon.ts::handleThreadReplyAdmitted::closeSession': {
     category: 'user_surface',

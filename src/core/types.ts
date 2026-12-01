@@ -440,6 +440,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
   /** Sender (open_id + type + resolved name/email) of the initial message — stashed
@@ -806,6 +807,9 @@ export interface DaemonSession {
   currentTurnId?: string;
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
+  /** A raw command has no replay payload. Its listener receipt supersedes only
+   * the business input that was current when the worker accepted the command. */
+  messageListenerPassthrough?: { turnId: string; previousInputTurnId?: string; workerGeneration?: number };
   /** Actual input-committed turn for the managed reply card's Stop control. */
   replyCardRunningTurnId?: string;
   codexAppInterruptTarget?: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
@@ -1087,12 +1091,14 @@ export interface DaemonSession {
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
-  /** Interval that re-PATCHes the live streaming card with fresh Context/Token
-   *  usage while a turn is executing (streaming display mode). Armed on the
-   *  working edge, cleared on idle/turn-end/card removal. */
+  /** Shared bounded interval for live-card usage and waiting-time PATCHes.
+   *  Eligibility is independent; simultaneous needs share the same timer. */
   usageRefreshTimer?: NodeJS.Timeout;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Inputs sent with a failed-turn rewind directive, until the worker says

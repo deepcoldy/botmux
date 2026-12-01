@@ -16,6 +16,7 @@ import { detectImageFormat } from '../../core/attachment-image-format.js';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import type { RiffHostBinding } from '../../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
+import { t } from '../../i18n/index.js';
 
 /**
  * Fallback system prompt injected into every riff task when no explicit
@@ -24,7 +25,8 @@ import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
  * `botmux send` to reply (same as any other botmux-bridged CLI), not rely on
  * passive output capture. botmux is installed in the sandbox via setupCommands.
  */
-const DEFAULT_RIFF_SYSTEM_PROMPT = [
+function defaultRiffSystemPrompt(): string {
+  return [
   'You are running inside a botmux-bridged session: Feishu/Lark group ↔ riff agent sandbox.',
   'The user reads on Lark and cannot see your terminal output.',
   '',
@@ -46,9 +48,11 @@ const DEFAULT_RIFF_SYSTEM_PROMPT = [
   'When to send: key conclusions, plans (wait for user approval before acting), final results, progress updates. A bare `print`/`echo` does NOT count as a reply.',
   'COMPLETION CONTRACT: a turn is complete ONLY after `botmux send` actually ran and printed ✓ success. Writing the answer solely in your final report/output does NOT reach the user — always run `botmux send` first, then summarize in the report.',
   'Keep final answers concise. For images/files: write them to disk then send via `botmux send --images/--files`.',
+  t('ai.followup.feishu_safe_emphasis', undefined, 'en'),
   '',
   'LAST-RESORT fallback (only if no host-tools binding is provided and the npm install itself fails): call the Feishu Open API directly with the injected BOTMUX_LARK_APP_ID/SECRET — fetch a tenant_access_token, then POST im/v1/messages?receive_id_type=chat_id to BOTMUX_CHAT_ID. Still never use non-BOTMUX credentials.',
-].join('\n');
+  ].join('\n');
+}
 
 /**
  * Mandatory setup commands run in the riff sandbox to ensure `botmux` is
@@ -182,7 +186,7 @@ export interface RiffBackendConfig {
    * System prompt injected into the riff task. Prepended to the userPrompt
    * (riff API has no separate system-prompt field) so the agent knows it is
    * running inside a botmux-bridged session. When unset, the built-in
-   * DEFAULT_RIFF_SYSTEM_PROMPT is used as a fallback.
+   * defaultRiffSystemPrompt() is used as a fallback.
    */
   systemPrompt?: string;
   /**
@@ -2370,7 +2374,7 @@ export class RiffBackend implements SessionBackend {
    * Prepend the configured system prompt to the user prompt.
    * The riff API has no separate system-prompt field (only userPrompt), so we
    * fold the system prompt into the prompt text. config.systemPrompt takes
-   * precedence over the built-in DEFAULT_RIFF_SYSTEM_PROMPT. The result is
+   * precedence over the built-in defaultRiffSystemPrompt(). The result is
    * wrapped in a <system> block so the agent can distinguish it from the user
    * message. NOTE: setup commands (botmux install) are NOT injected here —
    * they are sent to the riff API via config.setupCommands for reliability.
@@ -2380,9 +2384,10 @@ export class RiffBackend implements SessionBackend {
     // STEP 0 安装 / @ 硬门禁 mention-back / 完成契约）无论如何都在——否则用户
     // 一填自定义提示词就悄悄丢掉回投能力。
     const custom = this.config.systemPrompt?.trim();
+    const defaults = defaultRiffSystemPrompt();
     const sys = custom
-      ? `${DEFAULT_RIFF_SYSTEM_PROMPT}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
-      : DEFAULT_RIFF_SYSTEM_PROMPT;
+      ? `${defaults}\n\n<additional_instructions>\n${custom}\n</additional_instructions>`
+      : defaults;
     let binding: RiffHostBinding | undefined;
     let unavailable = false;
     try { binding = this.config.hostToolsBinding?.(); }

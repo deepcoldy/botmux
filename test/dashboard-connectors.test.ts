@@ -91,6 +91,51 @@ describe('dashboard connector payload logging controls', () => {
     expect(metadata()).not.toMatch(/参数留存|请求体/);
     expect(action('日志停存请求体')).toBeDefined();
   });
+
+  it('saves the thinking bubble setting independently from final output and restores it when reopened', async () => {
+    let connector = {
+      id: 'conn_status',
+      name: 'Scheduled check',
+      enabled: true,
+      verify: { type: 'token' },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'cli_alerts' },
+      promptEnvelope: { sourceName: 'scheduled-check' },
+    };
+    const saves: Array<{ hideThinking: boolean; suppressFinalOutput: boolean }> = [];
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/connectors/conn_status' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        saves.push(body);
+        connector = { ...connector, ...body };
+        return jsonResponse({ ok: true, connector });
+      }
+      if (url === '/api/bots') return jsonResponse({ bots: [{ larkAppId: 'cli_alerts', botName: 'Alert Bot' }] });
+      if (url === '/api/groups') return jsonResponse({ chats: [] });
+      if (url === '/api/connectors') return jsonResponse({ connectors: [connector] });
+      throw new Error(`unexpected ${init?.method ?? 'GET'} ${url}`);
+    }));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' })); });
+
+    const root = () => renderer!.root;
+    const click = async (label: string) => {
+      const button = root().findAllByType('button').find(candidate => text(candidate) === label);
+      expect(button).toBeDefined();
+      await act(async () => { await button!.props.onClick(); });
+    };
+    const thinking = () => root().findByProps({ id: 'cn-hide-thinking' });
+    await click('编辑');
+    expect(thinking().props.checked).toBe(false);
+    await act(async () => thinking().props.onChange({ currentTarget: { checked: true } }));
+    await click('保存');
+    expect(saves[0]).toMatchObject({ hideThinking: true, suppressFinalOutput: false });
+
+    await click('编辑');
+    expect(thinking().props.checked).toBe(true);
+    await act(async () => thinking().props.onChange({ currentTarget: { checked: false } }));
+    await click('保存');
+    expect(saves[1]).toMatchObject({ hideThinking: false, suppressFinalOutput: false });
+  });
 });
 
 describe('dashboard connector instruction editing', () => {
