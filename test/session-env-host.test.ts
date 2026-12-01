@@ -3,6 +3,7 @@
  * machine baseline, both tmux servers' frozen global env (read + one-off
  * removal), and a running CLI's real environment from /proc.
  */
+import './helpers/require-fenced-data-dir.js';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,21 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const botConfig = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
+const proc = vi.hoisted(() => ({ pid: 603_127, environment: undefined as string | undefined }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const readFileSync = (path: Parameters<typeof actual.readFileSync>[0], options?: any) => {
+    if (proc.environment !== undefined && path === `/proc/${proc.pid}/environ`) return proc.environment;
+    return actual.readFileSync(path, options);
+  };
+  return { ...actual, readFileSync };
+});
+vi.mock('../src/utils/process-identity.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/utils/process-identity.js')>();
+  return { ...actual, readProcessStartIdentity: (pid: number) => pid === proc.pid && proc.environment !== undefined
+    ? 'fixture-process-identity'
+    : actual.readProcessStartIdentity(pid) };
+});
 vi.mock('../src/bot-registry.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/bot-registry.js')>()),
   getBot: () => ({ config: botConfig.current }),
@@ -169,6 +185,60 @@ describe('running session real env', () => {
       ...extra,
     };
   }
+
+  function withFixtureProcess(variables: Record<string, string>, check: () => void): void {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const previousBot = botConfig.current;
+    proc.environment = Object.entries(variables).map(([key, value]) => `${key}=${value}`).join('\0');
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    try {
+      check();
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      botConfig.current = previousBot;
+      proc.environment = undefined;
+    }
+  }
+
+  it.each([false, true])('reports wrapper-owned variables according to the running session identity (external=%s)', external => {
+    const bashEnv = '/fixture/external/bashrc';
+    withFixtureProcess({
+      BASH_ENV: bashEnv, ZDOTDIR: '/fixture/external/zdot', BOTMUX_SESSION_ID: 'sess-live', API_SECRET_TOKEN: 'hidden-fixture-token',
+    }, () => {
+      botConfig.current = { cliId: 'codex', backendType: 'pty', env: { BASH_ENV: bashEnv } };
+      const session = ds(proc.pid);
+      if (external) session.session.existingAppServerEndpoint = 'ws://127.0.0.1:4510';
+      const view = liveSessionEnvView(session);
+      expect(view.ok).toBe(true);
+      if (!view.ok) return;
+      const row = (key: string) => view.rows.find(r => r.key === key);
+      expect.soft(row('BASH_ENV')).toMatchObject({ source: external ? 'bot' : 'reserved' });
+      expect.soft(row('ZDOTDIR')).toMatchObject({ source: external ? 'other' : 'reserved' });
+      expect(row('BOTMUX_SESSION_ID')).toMatchObject({ source: 'reserved' });
+      expect(row('API_SECRET_TOKEN')).toMatchObject({ masked: true });
+      expect(JSON.stringify(view)).not.toContain('hidden-fixture-token');
+    });
+  });
+
+  it('follows the frozen backend, preserves other wrappers and declines remote process reads', () => {
+    const variables = { BASH_ENV: '/fixture/shell.rc', GIT_CONFIG_COUNT: '6' };
+    withFixtureProcess(variables, () => {
+      botConfig.current = { cliId: 'codex', backendType: 'riff', env: variables };
+      const session = ds(proc.pid);
+      const view = liveSessionEnvView(session);
+      expect(view.ok && view.rows.map(row => [row.key, row.source])).toEqual([
+        ['BASH_ENV', 'reserved'], ['GIT_CONFIG_COUNT', 'bot'],
+      ]);
+
+      session.session.existingAppServerEndpoint = 'ws://127.0.0.1:4510';
+      botConfig.current = { ...botConfig.current, triggerUserAuth: { enabled: true, tools: ['bytedcli'] } };
+      const external = liveSessionEnvView(session);
+      expect(external.ok && external.rows.map(row => row.source)).toEqual(['reserved', 'reserved']);
+
+      session.initConfig = { backendType: 'riff' };
+      expect(liveSessionEnvView(session)).toEqual({ ok: false, error: 'remote_backend' });
+    });
+  });
 
   it.skipIf(process.platform !== 'linux')('shows the process env masked, attributes sources and flags drift', async () => {
     botConfig.current = { larkAppId: 'app_a', cliId: 'claude-code', larkToolBinding: false, env: { BOT_SET: 'v', CHANGED: 'new' }, envUnset: ['LEAKED'] };

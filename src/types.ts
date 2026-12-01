@@ -720,7 +720,7 @@ export interface Session {
     requesterSubjectId?: string;
     silent?: boolean;
     /** Missing on pre-trigger-ledger rows; dispatch backfills it from the host execution log. */
-    trigger?: 'scheduler' | 'dashboard';
+    trigger?: 'scheduler' | 'dashboard' | 'message';
     /** Host proof that this is an ordinary-recovery continuation, not another automatic tick. */
     recoveryOfTurnId?: string;
   };
@@ -2015,8 +2015,63 @@ export interface ScheduledTaskDeferredRun {
   context?: ScheduledTaskDeferredContext;
 }
 
+/** `schedule update --on-message-from`: fire the task when one of the listed
+ *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
+ *  for that bot message. The fire runs as the task's run-as identity (its
+ *  creator or claimant, see `trustedCallerForScheduledTask`), never as the
+ *  sending bot; a task without that identity cannot carry a trigger. See
+ *  core/schedule-message-trigger.ts. */
+export interface ScheduleMessageTrigger {
+  /** Group whose messages are watched; always one of the task's own chats. */
+  chatId: string;
+  /** Bot sender ids as Lark stamps them on the inbound event: open_id (`ou_`,
+   *  as seen by this bot's app), union_id (`on_`) or app_id (`cli_`). */
+  senderIds: string[];
+  /** Fires admitted per trailing hour; absent = the module default. */
+  maxPerHour?: number;
+  /** Fires admitted per trailing 24 hours; absent = only the hourly limit. */
+  maxPerDay?: number;
+  /** Message text must contain at least one of these (case-insensitive
+   *  substring); absent = any text. Non-matching messages keep their ordinary
+   *  route. */
+  includeKeywords?: string[];
+  /** Message text containing any of these never fires the task. */
+  excludeKeywords?: string[];
+}
+
+/** An attachment of the triggering message, as the run receives it. */
+export interface ScheduleMessageTriggerAttachment {
+  type: 'image' | 'file' | 'video';
+  key: string;
+  name: string;
+}
+
+/** Daemon-written bookkeeping for `messageTrigger`. Not part of the task
+ *  definition: it never enters the canonical input hash or the background
+ *  authority key, and clearing the trigger clears it. */
+export interface ScheduleMessageTriggerState {
+  /** Fires admitted within the trailing day, oldest first. Doubles as the
+   *  per-message dedupe set (a replayed event cannot fire twice). */
+  fires?: Array<{ at: string; messageId: string }>;
+  /** One message that arrived while a run was in flight; the scheduler tick
+   *  fires it once that run's dispatch settles. */
+  pending?: {
+    messageId: string;
+    at: string;
+    senderId?: string;
+    /** Group the message arrived in (checked again when the slot drains). */
+    chatId?: string;
+    /** Bounded copy of the message (untrusted data) for the drained run. */
+    content?: string;
+    attachments?: ScheduleMessageTriggerAttachment[];
+  };
+}
+
 export interface ScheduledTask {
   id: string;
+  /** See ScheduleMessageTrigger. */
+  messageTrigger?: ScheduleMessageTrigger;
+  messageTriggerState?: ScheduleMessageTriggerState;
   /** Optional per-bot work-calendar name; filters automatic recurring dispatch only. */
   calendar?: string;
   calendarDayType?: import('./services/work-calendar.js').CalendarDayType;
@@ -2441,7 +2496,7 @@ export interface PendingRepoSetup {
 export interface CodexAppEffortResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
   choices?: string[];
-  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable';
+  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable' | 'shared_adopt';
 }
 
 /** Messages sent from Daemon to Worker */
@@ -2880,6 +2935,9 @@ export type WorkerToDaemonBase =
       /** Session-lifecycle read capability embedded in Lark cards. It survives
        * worker replacement but rotates when a closed session is resumed. */
       cardViewToken?: string;
+      /** The worker reattached an already-running persistent CLI. Ready carries
+       *  the same evidence as screen frames so maintenance cannot start first. */
+      persistentReattach?: true;
       spawnCommand?: string;
       replyAlreadySent?: boolean;
       turnId?: string;
@@ -3171,6 +3229,10 @@ export type WorkerToDaemonBase =
       claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */
       usageLimitRecovery?: 'antigravity-ready-composer';
+      /** The worker reattached an already-running persistent CLI rather than
+       *  spawning a new one. Lets the daemon preserve that CLI's in-flight
+       *  prompt-cache keep-alive attribution across worker replacement. */
+      persistentReattach?: true;
       /** Set ONLY on the working frame a Web Terminal / sandbox hook
        *  direct-submit publishes via the worker's clearTurnId path: real new
        *  work that belongs to no managed turn. It explicitly reopens the card
@@ -3269,6 +3331,8 @@ export type WorkerToDaemonBase =
 
   | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
       usageLimitRecovery?: 'antigravity-ready-composer';
+      /** Same live-CLI reattach evidence as screen_update. */
+      persistentReattach?: true;
       /** capture_identity revision this frame was captured under (bound before
        *  the first await). Absent only from pre-capture-identity workers. */
       captureRevision?: number }

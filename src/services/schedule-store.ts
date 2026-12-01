@@ -23,6 +23,7 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { fsyncDirectorySyncPortable } from '../utils/fs-durability.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import type { ScheduledTask, ParsedSchedule, ScheduleDeferredTargetState, ScheduleExecutionPosition, ScheduleNotifyEvent, ScheduleRunStats, ScheduledTaskDeferredContext, ScheduledTaskDeferredRun, ScheduleUntilDone } from '../types.js';
+import { normalizeMessageTrigger, normalizeMessageTriggerState } from '../core/schedule-message-trigger-shape.js';
 import { parseScheduleRunAsClaim } from '../core/schedule-run-as.js';
 import {
   absorbLegacyFailureStats,
@@ -622,6 +623,10 @@ function migrate(raw: any): ScheduledTask | null {
     // would mint a fresh run id and re-dispatch a target that already accepted
     // its turn. normalizeDeferredRun drops malformed rows to a plain retry.
     deferredRun: normalizeDeferredRun(raw.deferredRun),
+    // Rebuilt explicitly like the rest: a trigger dropped on reload would turn
+    // a message-fired task back into a plain timed one without telling anyone.
+    messageTrigger: normalizeMessageTrigger(raw.messageTrigger),
+    messageTriggerState: raw.messageTrigger ? normalizeMessageTriggerState(raw.messageTriggerState) : undefined,
   };
 }
 
@@ -1028,7 +1033,7 @@ export function updateTask(
   id: string,
   updates: Partial<Pick<ScheduledTask,
     'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
-    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun'
+    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
 ): boolean {
