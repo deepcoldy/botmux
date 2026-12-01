@@ -44,7 +44,10 @@ it.each([
       vi.advanceTimersByTime(1000);
     }
     expect(Date.now() - scope.lastPtyActivityAtMs).toBe(1000);
-    expect.soft(send.mock.calls).toHaveLength(blocked ? 1 : 0);
+    // Hard assertion (not expect.soft): the bun-test leg resolves `vitest`
+    // test exports to Bun's compat expect, which has no `.soft`; this check
+    // must run identically under both engines.
+    expect(send.mock.calls).toHaveLength(blocked ? 1 : 0);
     expect(limits.classify("You've hit your usage limit. Try again at 10:36 PM.", 'working').status)
       .toBe(blocked ? 'limited' : 'working');
   } finally { scope.stuckDetector?.dispose(); }
