@@ -567,4 +567,30 @@ describe('plugin services on the built-in supervisor', () => {
       rmSync(workerHome, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('scrubs a nested session-tmp cache descendant through the real plugin chain', async () => {
+    // R4 review 6141033366: a cache spelling whose scratch descendant itself
+    // contains a segment named `session-tmp` must still be recognised via the
+    // outer `.cache/botmux/session-tmp` root (the predicate must scan every
+    // three-component sequence, not only the last `session-tmp` segment).
+    const workerHome = mkdtempSync(join('/tmp', 'plugin-nested-worker-'));
+    try {
+      const cacheRoot = join(workerHome, '.cache', 'botmux', 'session-tmp');
+      const scratchLeaf = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-nested', cacheRoot);
+      const nestedScratch = join(scratchLeaf, 'session-tmp', 'nested');
+      vi.stubEnv('TMPDIR', nestedScratch);
+      vi.stubEnv('TMP', nestedScratch);
+      vi.stubEnv('TEMP', nestedScratch);
+
+      fixture('nested-cache');
+      expect((await startPluginServices(['nested-cache']))[0].action).toBe('started');
+      await ready('nested-cache');
+      const seen = JSON.parse(readFileSync(join(home, 'nested-cache.ready'), 'utf8'));
+      expect(seen.env.TMPDIR, 'nested session-tmp cache descendant must be scrubbed').toBeUndefined();
+      expect(seen.env.TMP).toBeUndefined();
+      expect(seen.env.TEMP).toBeUndefined();
+    } finally {
+      rmSync(workerHome, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

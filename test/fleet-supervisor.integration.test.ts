@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSyn
 import { spawn, ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
   FleetSupervisor,
   pidAlive,
@@ -1418,11 +1418,13 @@ setInterval(() => {}, 1000);
     const statePath = join(root, 'fleet.json');
     const dump = join(root, 'env.json');
     const sessionScratch = sessionTempDir(join(root, 'data'), 'sess-1');
-    // Hub-relative spelling of the same scratch, for the relative-TMPDIR +
-    // manifest cwd bypass: resolved against the child's cwd (/tmp) it is the
-    // session scratch, while resolving against the supervisor cwd misses it.
-    const sessionTmpRelativeToTmp = sessionScratch.startsWith('/tmp/')
-      ? sessionScratch.slice('/tmp/'.length)
+    // The manifest pins the child cwd to the platform system-temp parent; the
+    // relative TMPDIR is the scratch spelling relative to that cwd, so the child
+    // resolves it back to the session scratch while resolving against the
+    // supervisor cwd would miss it (the R3 cwd-alignment boundary).
+    const manifestCwd = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const sessionTmpRelativeToCwd = sessionScratch.startsWith(`${manifestCwd}${sep}`)
+      ? sessionScratch.slice(manifestCwd.length + 1)
       : sessionScratch;
     const poisoned: NodeJS.ProcessEnv = {
       CODEX_HOME: '/some/bot/home',                       // sibling CLI home
@@ -1446,21 +1448,21 @@ setInterval(() => {}, 1000);
       external: {
         // The manifest pins its own spawn cwd, different from the supervisor's
         // cwd; the relative TMPDIR below must be resolved against THIS cwd.
-        cwd: '/tmp',
+        cwd: manifestCwd,
         command: process.execPath,
         args: ['-e', `require('fs').writeFileSync(${JSON.stringify(dump)}, JSON.stringify(process.env));`
           + `process.on('SIGTERM',()=>process.exit(90)); setInterval(()=>{},1000);`],
         // A manifest that TRIES to revive scrubbed keys. The scrub runs after this
         // merge, so it must win: otherwise a plugin could point itself at a
         // sibling bot's CLI home just by naming it here. The TMPDIR value is a
-        // RELATIVE session spelling paired with cwd=/tmp (R3 bypass probe).
+        // RELATIVE session spelling paired with the manifest cwd (R3/R4 probes).
         env: {
           PLUGIN_OWN: 'set-by-manifest',
           CLAUDE_CONFIG_DIR: '/manifest/claude',
           BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET: 'manifest-secret',
           BOTMUX_PM2_GRACEFUL_EXIT_CODE: '90',
           NO_COLOR: '1',
-          TMPDIR: sessionTmpRelativeToTmp,
+          TMPDIR: sessionTmpRelativeToCwd,
         },
       },
     };

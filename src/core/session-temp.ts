@@ -626,9 +626,18 @@ const HEX16_SEGMENT = /^[0-9a-f]{16}$/;
  */
 function isSessionTempScratchPath(path: string): boolean {
   const parts = path.split(sep);
-  // Backing cache spelling: .../.cache/botmux/session-tmp/... at any depth.
-  const cacheIndex = parts.lastIndexOf('session-tmp');
-  if (cacheIndex >= 2 && parts[cacheIndex - 1] === 'botmux' && parts[cacheIndex - 2] === '.cache') {
+  // Backing cache spelling: ANY `.cache/botmux/session-tmp` three-component
+  // sequence in the path marks a botmux cache root. Scan every occurrence rather
+  // than the last `session-tmp` segment: a scratch descendant may itself contain
+  // a directory named `session-tmp` (e.g. `<root>/<profile>/<key>/session-tmp/nested`,
+  // or the legacy layout whose session segment is literally `session-tmp`), and
+  // the later same-named segment must not shadow the real root.
+  const hasCacheRootSequence = parts.some((part, index) =>
+    part === 'session-tmp'
+    && index >= 2
+    && parts[index - 1] === 'botmux'
+    && parts[index - 2] === '.cache');
+  if (hasCacheRootSequence) {
     return true;
   }
   // Short-alias spelling under the uid-private hub:

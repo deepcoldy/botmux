@@ -323,10 +323,12 @@ describe('scrubSessionTempEnv', () => {
   });
 
   it('keeps operator TMPDIR values that are not botmux session paths', () => {
-    // Build the dynamic operator root directly under /tmp (not via tmpdir(), which
-    // in a botmux review session is itself a /tmp/bm<uid> session alias) so the
-    // case stays outside the session layout on every host.
-    const operatorRoot = mkdtempSync(join('/tmp', 'scrub-operator-'));
+    // Build the dynamic operator root under the platform-neutral system temp
+    // parent. On POSIX use /tmp literally: when this suite runs inside a
+    // botmux review session, os.tmpdir() is the session's own /tmp/bm<uid>
+    // alias and a fixture nested there would itself match the session layout.
+    const neutralTempParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const operatorRoot = mkdtempSync(join(neutralTempParent, 'scrub-operator-'));
     roots.push(operatorRoot);
     const operatorPaths = [
       join(operatorRoot, 'operator-tmp'),
@@ -342,7 +344,7 @@ describe('scrubSessionTempEnv', () => {
     }
   });
 
-  it('leaves POSIX backslash filenames and malformed hub lookalikes untouched', () => {
+  it.skipIf(process.platform === 'win32')('leaves POSIX backslash filenames and hardcoded hub lookalikes untouched', () => {
     // On POSIX backslash is a legal filename character, not a separator: these
     // strings must not be recognised as the session-tmp layout.
     const backslashPaths = [
@@ -355,11 +357,43 @@ describe('scrubSessionTempEnv', () => {
       for (const key of KEYS) expect(env[key], `backslash path ${path} must be preserved`).toBe(path);
     }
     const lookalike = '/tmp/bm0/not-hex/zz/qq';
-    const env: NodeJS.ProcessEnv = { TMPDIR: lookalike, TMP: '   ', TEMP: '' };
+    const env = { TMPDIR: lookalike };
     scrubSessionTempEnv(env);
     expect(env.TMPDIR).toBe(lookalike);
+  });
+
+  it('leaves blank and whitespace-only values untouched', () => {
+    const env: NodeJS.ProcessEnv = { TMPDIR: '/tmp/x', TMP: '   ', TEMP: '' };
+    scrubSessionTempEnv(env);
+    expect(env.TMPDIR).toBe('/tmp/x');
     expect(env.TMP).toBe('   ');
     expect(env.TEMP).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('strips cache descendants even when a nested segment is named session-tmp', () => {
+    // R4 review 6141033366: checking only the LAST `session-tmp` segment let a
+    // same-named descendant shadow the real `.cache/botmux/session-tmp` root.
+    const workerHome = '/tmp/plugin-worker-home-wdfYCC';
+    const nestedPaths = [
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/session-tmp/nested`,
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/ordinary/session-tmp/nested`,
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/session-tmp`,
+      // Legacy layout whose session segment is literally "session-tmp".
+      `${workerHome}/.cache/botmux/session-tmp/2696fe3344556677/session-tmp`,
+      // Ordinary descendant under the root still strips.
+      `${workerHome}/.cache/botmux/session-tmp/2696fe33/9711a620ec764b1a/whatever`,
+    ];
+    for (const path of nestedPaths) {
+      const env = { TMPDIR: path, TMP: path, TEMP: path };
+      scrubSessionTempEnv(env);
+      for (const key of KEYS) expect(env[key], `nested cache path ${path} must be stripped`).toBeUndefined();
+    }
+    // A bare `session-tmp` segment without the `.cache/botmux` prefix is not a
+    // botmux cache root and must be preserved.
+    const ordinaryNested = '/srv/ordinary/session-tmp/nested';
+    const kept = { TMPDIR: ordinaryNested };
+    scrubSessionTempEnv(kept);
+    expect(kept.TMPDIR).toBe(ordinaryNested);
   });
 
   it.skipIf(!process.getuid)('validates hub hex segments against the current uid', () => {
