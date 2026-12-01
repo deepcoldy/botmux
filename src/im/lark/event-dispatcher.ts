@@ -144,13 +144,18 @@ import type {
   DurableLarkPostAdmissionOutput,
 } from '../../services/durable-lark-canonical-dispatch.js';
 import {
+  durableInteractiveSessionControlPartition,
   durableLarkSessionControlEventId,
-  durableLarkSessionControlPartition,
 } from '../../services/durable-lark-session-control.js';
 import { isInputCaptureTerminalRejection } from '../../core/plugins/input-capture/runtime.js';
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
-import { LARK_CODE_APP_SCOPE_MISSING } from './lark-errors.js';
+import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
+import {
+  frequencyLimitBackoffMs,
+  isLarkFrequencyLimited,
+  PrimaryRecoveryPacer,
+} from './primary-recovery-pacer.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -3802,13 +3807,19 @@ export interface RoutingContext {
   /** Trusted group provenance of a conversation physically delivered in a DM. */
   oncallPrivateIntake?: OncallPrivateIntake;
   /** Ephemeral durable-primary claim identity; never persisted in Session. */
-  durablePrimaryDispatch?: { attempt: number; signal: AbortSignal };
+  durablePrimaryDispatch?: {
+    attempt: number;
+    signal: AbortSignal;
+    admissionEvidence?: { inputReachedWorker: boolean };
+  };
   /** Preserve confirmed command state while its task remains in the Inbox. */
   checkpointPreAdmissionSession?: (session: Session, isCurrent?: () => boolean) => Promise<void>;
   /** Durable-primary only: queue one provider effect behind fenced Session admission. */
   queuePostAdmissionOutput?: (output: DurableLarkPostAdmissionOutput) => void;
   /** Durable-primary only: queue one lifecycle control after Session admission. */
   queuePostAdmissionControl?: (event: DurableInboxEvent) => void;
+  /** Durable-primary only: read the canonical Session before creating a local row. */
+  readPrimarySession?: (sessionKey: string) => Promise<Session | undefined>;
 }
 
 type ForwardFollowupKind = 'topic-seed' | 'chat-forward';
@@ -4189,10 +4200,31 @@ const PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS = Math.max(
   PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS + 5_000,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS) || 120_000,
 );
+export function primaryIngressRecoveryScope(value: string | undefined): 'recent' | 'all' {
+  // Full chat enumeration is the durable default: a first-contact chat has no
+  // canonical Session and therefore cannot be discovered by recent-only scans.
+  return value?.trim() === 'recent' ? 'recent' : 'all';
+}
+const PRIMARY_INGRESS_RECOVERY_SCOPE = primaryIngressRecoveryScope(
+  process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_SCOPE,
+);
+const PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS = Math.max(
+  PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS) || 120_000,
+);
 const PRIMARY_INGRESS_RECOVERY_CONCURRENCY = Math.min(16, Math.max(
   1,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_CONCURRENCY) || 6,
 ));
+const PRIMARY_INGRESS_RECOVERY_RPS = Math.min(50, Math.max(
+  0.5,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RPS) || 12,
+));
+const PRIMARY_INGRESS_RECOVERY_BURST = Math.min(50, Math.max(
+  1,
+  Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_BURST) || 20,
+));
+const PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES = 4;
 const PRIMARY_INGRESS_RECOVERY_RETRY_MS = Math.max(
   250,
   Number(process.env.BOTMUX_PRIMARY_INGRESS_RECOVERY_RETRY_MS) || 1_000,
@@ -4210,11 +4242,23 @@ const PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS = Math.min(400, Math.max(
   Number(process.env.BOTMUX_PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS) || 400,
 ));
 
+/**
+ * 读某个群历史时飞书给出的、重试也不会变的答复：机器人已不在群里（230002）、
+ * 群已解散（232009）。这样的群没有能补的消息，跳过它，不让整遍补收失败重来。
+ */
+export function primaryRecoveryChatSkippable(error: unknown): number | undefined {
+  return larkChatUnavailableCode(error);
+}
+
 interface PrimaryIngressRecoverySummary {
   chats: number;
   scanned: number;
   enqueued: number;
+  /** 机器人已不在、或群已解散而跳过的群。 */
+  skippedChatIds: string[];
   fingerprint: string;
+  /** Every chat listed for this recovery pass. */
+  chatIds: string[];
 }
 
 function recoveryChatType(chat: ChatBrief): 'group' | 'p2p' {
@@ -4248,63 +4292,171 @@ async function primaryUpdatedMessageIngressAnchor(
   return rawMessageIngressAnchor(larkAppId, { ...message, chat_id: chatId.trim() });
 }
 
+/** Run one recovery read through the pacer. A Feishu frequency-control answer
+ * pauses every recovery worker and retries this read instead of failing the
+ * pass; after PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES it surfaces, and the
+ * caller keeps the chats it already finished. */
+async function pacedPrimaryRecoveryRead<T>(
+  larkAppId: string,
+  pacer: PrimaryRecoveryPacer,
+  label: string,
+  signal: AbortSignal,
+  read: (requestSignal: AbortSignal, beforePage: () => Promise<void>) => Promise<T>,
+  timeoutMs = PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await pacer.acquire(signal);
+      let firstPage = true;
+      return await runWithAbortDeadline(
+        requestSignal => read(requestSignal, async () => {
+          if (firstPage) { firstPage = false; return; }
+          await pacer.acquire(requestSignal);
+        }),
+        timeoutMs,
+        label,
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted || !isLarkFrequencyLimited(error)
+          || attempt >= PRIMARY_INGRESS_RECOVERY_RATE_LIMIT_RETRIES) throw error;
+      const waitMs = frequencyLimitBackoffMs(attempt, error);
+      pacer.pause(waitMs);
+      logger.info(
+        `[durable-primary:${larkAppId}] ingress recovery rate limited (${label}); `
+        + `pausing recovery reads ${waitMs}ms`,
+      );
+    }
+  }
+}
+
+/** 一遍补收的整体上限：按要扫的群数和每秒读数估算时间并留 50% 余量，下限维持固定值。 */
+export function primaryRecoveryRunTimeoutMs(chats: number): number {
+  const paced = Math.ceil((Math.max(0, chats) / PRIMARY_INGRESS_RECOVERY_RPS) * 1_000 * 1.5);
+  return Math.max(PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS, paced + PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS);
+}
+
+function newPrimaryRecoveryPacer(): PrimaryRecoveryPacer {
+  return new PrimaryRecoveryPacer({
+    rps: PRIMARY_INGRESS_RECOVERY_RPS,
+    burst: PRIMARY_INGRESS_RECOVERY_BURST,
+  });
+}
+
+function newPrimaryRecoveryProgress() {
+  const chats = new Set<string>();
+  const first = new Set<string>();
+  const second = new Map<string, string>();
+  const settled = new Set<string>();
+  return {
+    chats,
+    first,
+    second,
+    settled,
+    noteChats(chatIds: readonly string[]): void {
+      for (const chatId of chatIds) chats.add(chatId);
+    },
+    unsettled(chatIds: readonly string[]): number {
+      return chatIds.filter(chatId => !settled.has(chatId)).length;
+    },
+  };
+}
+
 async function recoverDurablePrimaryIngressOnce(input: {
   larkAppId: string;
   enqueue: NonNullable<LarkEventDispatcherRuntimeOptions['enqueuePrimary']>;
   signal: AbortSignal;
   now?: number;
   until?: number;
+  pacer?: PrimaryRecoveryPacer;
+  /** 要扫的群；不给就列出机器人所在的全部群。 */
+  listChats?: () => Promise<ChatBrief[]>;
+  /** Chats this pass already finished in an earlier round of the same recovery. */
+  skipChat?: (chatId: string) => boolean;
+  /** One chat finished: its sorted recovered event ids, fingerprinted. */
+  onChatRecovered?: (chatId: string, fingerprint: string) => void;
 }): Promise<PrimaryIngressRecoverySummary> {
   await ensureBotOpenId(input.larkAppId);
   if (!getBot(input.larkAppId).botOpenId) {
     throw new Error(`primary ingress recovery bot open_id unresolved for ${input.larkAppId}`);
   }
+  const pacer = input.pacer ?? newPrimaryRecoveryPacer();
   const startedAt = input.now ?? Date.now();
   const cutoff = startedAt - PRIMARY_INGRESS_RECOVERY_WINDOW_MS;
-  const chats = await runWithAbortDeadline(
-    () => listChats(input.larkAppId),
-    PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-    'primary ingress list chats',
-    input.signal,
-  );
+  const chats = input.listChats
+    ? await input.listChats()
+    : await pacedPrimaryRecoveryRead(
+      input.larkAppId,
+      pacer,
+      'primary ingress list chats',
+      input.signal,
+      () => listChats(input.larkAppId),
+      PRIMARY_INGRESS_RECOVERY_LIST_CHATS_TIMEOUT_MS,
+    );
   input.signal.throwIfAborted();
   const uniqueChats = [...new Map(chats.map(chat => [chat.chatId, chat])).values()];
+  const pendingChats = input.skipChat
+    ? uniqueChats.filter(chat => !input.skipChat!(chat.chatId))
+    : uniqueChats;
   let nextChat = 0;
   let scanned = 0;
   let enqueued = 0;
+  const skippedChatIds: string[] = [];
   const recoveredEventIds: string[] = [];
 
   const recoverChat = async (chat: ChatBrief, signal: AbortSignal): Promise<void> => {
     let stoppedAtCutoff = false;
     let stoppedAtLimit = false;
-    const messages = await runWithAbortDeadline(
-      requestSignal => listChatMessagesUntil(input.larkAppId, chat.chatId, {
-        pageSize: PRIMARY_INGRESS_RECOVERY_PAGE_SIZE,
-        timeoutMs: PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-        signal: requestSignal,
-        stopAfter: (message, seenCount) => {
-          const createdAt = messageCreateTimeMs(message);
-          if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) {
-            stoppedAtCutoff = true;
-            return true;
-          }
-          if (seenCount >= PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT) {
-            stoppedAtLimit = true;
-            return true;
-          }
-          return false;
+    let messages: any[];
+    try {
+      messages = await pacedPrimaryRecoveryRead(
+        input.larkAppId,
+        pacer,
+        `primary ingress recover chat ${chat.chatId.substring(0, 12)}`,
+        signal,
+        (requestSignal, beforePage) => {
+          stoppedAtCutoff = false;
+          stoppedAtLimit = false;
+          return listChatMessagesUntil(input.larkAppId, chat.chatId, {
+            pageSize: PRIMARY_INGRESS_RECOVERY_PAGE_SIZE,
+            timeoutMs: PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
+            signal: requestSignal,
+            startTimeMs: cutoff,
+            ...(input.until !== undefined ? { endTimeMs: input.until } : {}),
+            beforePage,
+            stopAfter: (message, seenCount) => {
+              const createdAt = messageCreateTimeMs(message);
+              if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) {
+                stoppedAtCutoff = true;
+                return true;
+              }
+              if (seenCount >= PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT) {
+                stoppedAtLimit = true;
+                return true;
+              }
+              return false;
+            },
+          });
         },
-      }),
-      PRIMARY_INGRESS_RECOVERY_REQUEST_TIMEOUT_MS,
-      `primary ingress recover chat ${chat.chatId.substring(0, 12)}`,
-      signal,
-    );
+      );
+    } catch (error) {
+      const code = signal.aborted ? undefined : primaryRecoveryChatSkippable(error);
+      if (code === undefined) throw error;
+      skippedChatIds.push(chat.chatId);
+      logger.warn(
+        `[durable-primary:${input.larkAppId}] ingress recovery skipped chat ${chat.chatId.substring(0, 12)}: `
+        + `Lark code ${code}`,
+      );
+      input.onChatRecovered?.(chat.chatId, createHash('sha256').update('').digest('hex'));
+      return;
+    }
     if (stoppedAtLimit && !stoppedAtCutoff) {
       throw new Error(
         `primary ingress recovery exceeded ${PRIMARY_INGRESS_RECOVERY_SCAN_LIMIT} messages `
         + `inside the lookback window for chat ${chat.chatId}`,
       );
     }
+    const chatEventIds: string[] = [];
     for (const rawMessage of messages) {
       signal.throwIfAborted();
       const messageId = typeof rawMessage?.message_id === 'string' ? rawMessage.message_id : '';
@@ -4317,7 +4469,9 @@ async function recoverDurablePrimaryIngressOnce(input: {
       if (input.until !== undefined && (createdAt as number) > input.until) continue;
       const message = await hydratePrimaryRecoveryMessage(input.larkAppId, rawMessage, signal);
       scanned += 1;
-      recoveredEventIds.push(`${chat.chatId}:${messageId}`);
+      const entryId = `${chat.chatId}:${messageId}`;
+      recoveredEventIds.push(entryId);
+      chatEventIds.push(entryId);
       const data = larkReceiveEventFromHistoryMessage(
         message,
         chat.chatId,
@@ -4334,29 +4488,36 @@ async function recoverDurablePrimaryIngressOnce(input: {
       });
       enqueued += 1;
     }
+    chatEventIds.sort();
+    input.onChatRecovered?.(
+      chat.chatId,
+      createHash('sha256').update(chatEventIds.join('\n')).digest('hex'),
+    );
   };
 
   await runWithAbortDeadline(async runSignal => {
     const workers = Array.from(
-      { length: Math.min(PRIMARY_INGRESS_RECOVERY_CONCURRENCY, uniqueChats.length) },
+      { length: Math.min(PRIMARY_INGRESS_RECOVERY_CONCURRENCY, pendingChats.length) },
       async () => {
         while (!runSignal.aborted) {
           const index = nextChat;
           nextChat += 1;
-          if (index >= uniqueChats.length) return;
-          await recoverChat(uniqueChats[index]!, runSignal);
+          if (index >= pendingChats.length) return;
+          await recoverChat(pendingChats[index]!, runSignal);
         }
       },
     );
     await Promise.all(workers);
-  }, PRIMARY_INGRESS_RECOVERY_RUN_TIMEOUT_MS, 'primary ingress recovery', input.signal);
+  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal);
 
   recoveredEventIds.sort();
   return {
     chats: uniqueChats.length,
     scanned,
     enqueued,
+    skippedChatIds,
     fingerprint: createHash('sha256').update(recoveredEventIds.join('\n')).digest('hex'),
+    chatIds: uniqueChats.map(chat => chat.chatId),
   };
 }
 
@@ -4460,6 +4621,7 @@ async function dispatchHumanMessageViaHandlers(
       durablePrimaryDispatch: !!payload.ctx.durablePrimaryDispatch,
       handlerCompleted: completed,
       admitted: payload.ctx.ingressAdmission?.admitted === true,
+      retryPending: !!payload.ctx.ingressAdmission?.retryReason,
     })) {
       markMessageTriggered(appId, messageId);
       const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
@@ -5971,7 +6133,20 @@ export interface LarkEventDispatcherRuntimeOptions {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    orderingKey?: string;
   }) => Promise<unknown>;
+  /** Ordering for an edit event, started when the frame arrives. */
+  resolvePrimaryUpdatedOrdering?: (
+    data: unknown,
+    options?: {
+      /** The caller gives up its arrival slot and asks again when the receive row is missing. */
+      deferrable?: boolean;
+      /** Wait (bounded) for the receive row of the same message to be stored. */
+      waitForReceiveRow?: boolean;
+    },
+  ) => Promise<{ orderingKey?: string; reason?: string }>;
+  /** Wait (bounded) for the chat's topology before a receive row is keyed. */
+  awaitPrimaryOrderingChatMode?: (chatId: string | undefined) => Promise<void> | undefined;
   /** Leader-fenced history recovery ingress. Defaults to enqueuePrimary for
    * backward compatibility with single-replica callers and tests. */
   enqueuePrimaryRecovery?: (input: {
@@ -5979,7 +6154,10 @@ export interface LarkEventDispatcherRuntimeOptions {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    orderingKey?: string;
   }) => Promise<unknown>;
+  /** 补收要扫的群：最近用过机器人的群。不给，或 env 把范围设成 `all`，就列全部群。 */
+  listPrimaryRecoveryChats?: () => Promise<ChatBrief[]>;
   enqueuePrimaryControl?: (input: {
     eventId: string;
     partitionKey: string;
@@ -6212,6 +6390,12 @@ export function createLarkEventDispatcherRuntime(
     }
     if (typeof primary.context.checkpointPreAdmissionSession === 'function') {
       ctx.checkpointPreAdmissionSession = primary.context.checkpointPreAdmissionSession;
+    }
+    if (primary.context.admissionEvidence) {
+      ctx.durablePrimaryDispatch.admissionEvidence = primary.context.admissionEvidence;
+    }
+    if (runtimeOptions.readPrimarySession) {
+      ctx.readPrimarySession = runtimeOptions.readPrimarySession;
     }
   };
 
@@ -8582,12 +8766,15 @@ export function createLarkEventDispatcherRuntime(
     runtimeOptions.primaryRecoverySettleMs ?? PRIMARY_INGRESS_RECOVERY_SETTLE_MS,
   ));
 
+  const primaryRecoveryPacer = newPrimaryRecoveryPacer();
+
   type PrimaryIngressInput = Parameters<
     NonNullable<LarkEventDispatcherRuntimeOptions['enqueuePrimary']>
   >[0];
+  const DEFERRED_PRIMARY_ENQUEUE = Symbol('deferred_primary_enqueue');
   let primaryIngressReservationTail = Promise.resolve();
   const enqueuePrimaryInArrivalOrder = (
-    buildInput: () => PrimaryIngressInput | Promise<PrimaryIngressInput>,
+    buildInput: () => PrimaryIngressInput | null | Promise<PrimaryIngressInput | null>,
   ): Promise<unknown> => {
     let resolveAck!: (value: unknown) => void;
     let rejectAck!: (error: unknown) => void;
@@ -8600,6 +8787,10 @@ export function createLarkEventDispatcherRuntime(
       .then(async () => {
         try {
           const input = await buildInput();
+          if (input === null) {
+            resolveAck(DEFERRED_PRIMARY_ENQUEUE);
+            return;
+          }
           // Register the concrete partition tail before releasing the app-wide
           // arrival slot. In primary multi-replica mode this write is valid on
           // every SDK client: Feishu uses cluster delivery and randomly picks
@@ -8783,7 +8974,7 @@ export function createLarkEventDispatcherRuntime(
               throw new Error('stable card interaction/session identity is missing');
             }
             const eventId = durableLarkSessionControlEventId(larkAppId, stableEventId);
-            const partitionKey = durableLarkSessionControlPartition(larkAppId, sessionId);
+            const partitionKey = durableInteractiveSessionControlPartition(larkAppId, sessionId);
             const inserted = await runtimeOptions.enqueuePrimaryControl({ eventId, partitionKey, data });
             if ((inserted as { kind?: unknown } | undefined)?.kind === 'duplicate') {
               return {
@@ -8901,11 +9092,17 @@ export function createLarkEventDispatcherRuntime(
       const rawMessage = data?.message;
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
-        return enqueuePrimaryInArrivalOrder(() => ({
-          eventId: eventKey,
-          partitionKey: ingressAnchor,
-          data,
-        })).then(() => undefined);
+        const chatModeReady = rawMessage?.chat_type === 'group'
+          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id)
+          : undefined;
+        return enqueuePrimaryInArrivalOrder(async () => {
+          if (chatModeReady) await chatModeReady;
+          return {
+            eventId: eventKey,
+            partitionKey: ingressAnchor,
+            data,
+          };
+        }).then(() => undefined);
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
       // Reserve the app/chat ingress lane before any routing await. Canonical
@@ -9001,12 +9198,32 @@ export function createLarkEventDispatcherRuntime(
         // consumes their results in order. Attach a handler immediately so a
         // fast rejection cannot become unhandled while an earlier slot waits.
         void ingressAnchor.catch(() => undefined);
-        return enqueuePrimaryInArrivalOrder(async () => ({
+        const ordering = runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { deferrable: true })
+          .catch(() => undefined);
+        const editInput = async (orderingKey: string | undefined) => ({
           eventId: eventKey,
-          eventType: 'lark.im.message.updated_v1',
+          eventType: 'lark.im.message.updated_v1' as const,
           partitionKey: await ingressAnchor,
           data,
-        })).then(() => undefined);
+          ...(orderingKey ? { orderingKey } : {}),
+        });
+        return enqueuePrimaryInArrivalOrder(async () => {
+          const resolved = ordering ? await ordering : undefined;
+          // If the receive row has not been persisted yet (e.g. arrived at
+          // another replica slightly later), give up the arrival slot and
+          // wait briefly before enqueuing so this edit inherits its topic key.
+          if (resolved?.orderingKey === undefined && resolved?.reason === 'receive-row-missing') {
+            return null;
+          }
+          return editInput(resolved?.orderingKey);
+        }).then(async outcome => {
+          if (outcome !== DEFERRED_PRIMARY_ENQUEUE) return;
+          const waited = await runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { waitForReceiveRow: true })
+            .catch(() => undefined);
+          const enqueue = runtimeOptions.enqueuePrimary;
+          if (!enqueue) throw new Error('durable primary enqueue is not configured');
+          await enqueue(await editInput(waited?.orderingKey));
+        });
       }
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, eventMessage);
       // 事件常不带 chat_id（字段不可靠）；缺时 rawMessageIngressAnchor 收敛到 __chatless__
@@ -9074,6 +9291,7 @@ export function createLarkEventDispatcherRuntime(
   const beginPrimaryRecovery = (
     leadershipSignal: AbortSignal,
     afterFirstPass?: Promise<void>,
+    transportAlreadyReady = false,
   ): Promise<void> => {
     const enqueue = runtimeOptions.enqueuePrimaryRecovery ?? runtimeOptions.enqueuePrimary;
     if (!enqueue) throw new Error('durable primary recovery requires enqueuePrimary');
@@ -9092,19 +9310,45 @@ export function createLarkEventDispatcherRuntime(
     const recovery: PrimaryRecoveryState = { controller, ready };
     primaryRecovery = recovery;
     const recoveryStartedAt = Date.now();
-    let recoveryUpperBound: number | undefined;
+    let recoveryUpperBound: number | undefined = transportAlreadyReady ? recoveryStartedAt : undefined;
+    const firstPassUntil = recoveryStartedAt;
+    const progress = newPrimaryRecoveryProgress();
+    const listRecentChats = PRIMARY_INGRESS_RECOVERY_SCOPE === 'recent'
+      ? runtimeOptions.listPrimaryRecoveryChats
+      : undefined;
+    let recoveryChats: Promise<ChatBrief[]> | undefined;
+    const listRecoveryChats = listRecentChats
+      ? () => (recoveryChats ??= listRecentChats().catch(error => {
+        recoveryChats = undefined;
+        throw error;
+      }))
+      : undefined;
+    let rounds = 0;
+    let scanned = 0;
+    const skippedChats = new Set<string>();
+    let enqueued = 0;
     void (async () => {
       try {
         while (!controller.signal.aborted && primaryRecovery === recovery) {
+          rounds += 1;
           try {
-            const first = await recoverDurablePrimaryIngressOnce({
-              larkAppId,
-              enqueue,
-              signal: controller.signal,
-              now: recoveryStartedAt,
-              ...(recoveryUpperBound === undefined ? {} : { until: recoveryUpperBound }),
-            });
-            let summary = first;
+            if (recoveryUpperBound === undefined) {
+              const first = await recoverDurablePrimaryIngressOnce({
+                larkAppId,
+                enqueue,
+                signal: controller.signal,
+                now: recoveryStartedAt,
+                until: firstPassUntil,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => progress.first.has(chatId),
+                onChatRecovered: chatId => { progress.first.add(chatId); },
+              });
+              progress.noteChats(first.chatIds);
+              for (const chatId of first.skippedChatIds) skippedChats.add(chatId);
+              scanned += first.scanned;
+              enqueued += first.enqueued;
+            }
             if (afterFirstPass) {
               await runWithAbortDeadline(
                 () => afterFirstPass,
@@ -9120,34 +9364,60 @@ export function createLarkEventDispatcherRuntime(
                 signal: controller.signal,
                 now: recoveryStartedAt,
                 until: recoveryUpperBound,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => progress.second.has(chatId),
+                onChatRecovered: (chatId, fingerprint) => { progress.second.set(chatId, fingerprint); },
               });
+              progress.noteChats(second.chatIds);
+              for (const chatId of second.skippedChatIds) skippedChats.add(chatId);
+              scanned += second.scanned;
+              enqueued += second.enqueued;
               await waitForPrimaryRecoverySettle(
                 primaryRecoverySettleMs,
                 controller.signal,
               );
+              let changed = 0;
               const settled = await recoverDurablePrimaryIngressOnce({
                 larkAppId,
                 enqueue,
                 signal: controller.signal,
                 now: recoveryStartedAt,
                 until: recoveryUpperBound,
+                pacer: primaryRecoveryPacer,
+                listChats: listRecoveryChats,
+                skipChat: chatId => !progress.second.has(chatId) || progress.settled.has(chatId),
+                onChatRecovered: (chatId, fingerprint) => {
+                  if (progress.second.get(chatId) === fingerprint) {
+                    progress.settled.add(chatId);
+                  } else {
+                    progress.second.set(chatId, fingerprint);
+                    changed += 1;
+                  }
+                },
               });
-              if (second.fingerprint !== settled.fingerprint) {
-                throw new Error('primary ingress recovery history changed during settle window');
+              progress.noteChats(settled.chatIds);
+              for (const chatId of settled.skippedChatIds) skippedChats.add(chatId);
+              scanned += settled.scanned;
+              enqueued += settled.enqueued;
+              if (changed > 0) {
+                throw new Error(
+                  `primary ingress recovery history changed during settle window in ${changed} chat(s)`,
+                );
               }
-              summary = {
-                chats: Math.max(first.chats, second.chats, settled.chats),
-                scanned: first.scanned + second.scanned + settled.scanned,
-                enqueued: first.enqueued + second.enqueued + settled.enqueued,
-                fingerprint: settled.fingerprint,
-              };
+              const unsettled = progress.unsettled(settled.chatIds);
+              if (unsettled > 0) {
+                throw new Error(`primary ingress recovery left ${unsettled} chat(s) unsettled`);
+              }
             }
             if (controller.signal.aborted || primaryRecovery !== recovery) {
               throw controller.signal.reason ?? new Error('durable primary ingress recovery superseded');
             }
             logger.info(
               `[durable-primary:${larkAppId}] ingress recovery complete `
-              + `chats=${summary.chats} scanned=${summary.scanned} enqueued=${summary.enqueued}`,
+              + `chats=${progress.chats.size} scanned=${scanned} enqueued=${enqueued} `
+              + `skipped=${skippedChats.size} rounds=${rounds} `
+              + `scope=${listRecoveryChats ? 'recent' : 'all'} elapsedMs=${Date.now() - recoveryStartedAt}`,
             );
             resolveReady();
             return;
@@ -9260,7 +9530,7 @@ export function createLarkEventDispatcherRuntime(
   } => {
     primaryLeadershipSignal = input.signal;
     const ready = primaryTransportReady
-      ? beginPrimaryRecovery(input.signal, Promise.resolve())
+      ? beginPrimaryRecovery(input.signal, Promise.resolve(), true)
       : armPrimaryTransportRecovery(input.signal);
     const client = connect();
     return { client, ready };

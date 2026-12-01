@@ -552,7 +552,7 @@ import {
   acquireTraexRuntimeOccupancy,
   applyTraexRuntimeOwnershipEnv,
   assertTraexOpaqueLaunchEntry,
-  captureTraexRunningContentIdentity,
+  captureTraexRunningPidContentIdentity,
   daemonBirthIdentity,
   traexLaunchUsesSharedRuntimeGate,
   type TraexRuntimeBlocker,
@@ -680,7 +680,7 @@ import {
   upgradeRequired, waitForCodexExit,
   type CodexExecutable, type CodexProcess,
 } from './services/codex-session-upgrade.js';
-import { buildWrappedLaunch, isTtadkWrapper, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
+import { buildWrappedLaunch, isTtadkWrapper, selectionKeyForBot, wrapperIdentityTokens, wrapperLaunchEnv } from './setup/cli-selection.js';
 import { buildForgeTraexLaunch, validateCliLaunchModeConfig } from './core/cli-launch-mode.js';
 import { cliUnavailableMessageAfterRetry, createAdapterAfterMissingCliWait } from './setup/cli-availability.js';
 import {
@@ -2049,16 +2049,17 @@ async function codexLaunchReasoningEffort(
   cliBin: string,
   env: NodeJS.ProcessEnv,
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
+  const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
   const decision = await resolveCodexLaunchReasoningEffort({
     cliId: cfg.cliId,
     model: cfg.model,
     effort: cfg.reasoningEffort,
-    // A wrapper or Codex profile picks the provider, and a remote backend runs
-    // the CLI elsewhere; the local catalogue cannot speak for those, so only
-    // the static table applies.
-    loadCatalog: cfg.wrapperCli?.trim() || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
+    requireCatalog: Boolean(customWrapper),
+    // Profiles, remote backends and registered gateway integrations keep
+    // their existing policies. A custom launcher supplies its own catalogue.
+    loadCatalog: (cfg.wrapperCli && !customWrapper) || cfg.codexProfile || isRemoteBackendType(cfg.backendType)
       ? null
-      : () => loadCodexServiceTierCatalog({ cliBin, env }),
+      : () => loadCodexServiceTierCatalog({ cliBin, env, ...(customWrapper ? { wrapperCli: cfg.wrapperCli, model: cfg.model } : {}) }),
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
@@ -38013,9 +38014,16 @@ async function registerAdoptedTraexRuntime(
   traexRuntimeLeaseContext = context;
   startTraexSpawnLeaseHeartbeat(context);
   if (cliPid) {
-    const running = readRunningExeIdentity(cliPid, cliStart);
-    void (running ? captureTraexRunningContentIdentity(running) : Promise.resolve(undefined))
-      .then(identity => context.settled ? undefined : context.lease.markRunning(cliPid, cliStart, identity))
+    void captureTraexRunningPidContentIdentity(cliPid, cliStart)
+      .catch(error => {
+        log(`[traex-runtime] adopted runtime content proof unavailable: ${String(error)}`);
+        return undefined;
+      })
+      // Acquisition can inherit a key for this PID/birth, but exec preserves
+      // both. An unreadable fresh image must revoke that historical authority.
+      .then(identity => context.settled ? undefined : identity
+        ? context.lease.markRunning(cliPid, cliStart, identity)
+        : context.lease.markUnknown(cliPid, cliStart))
       .catch(error => log(`[traex-runtime] adopted runtime identity backfill failed: ${String(error)}`));
   }
   return context;
@@ -40266,11 +40274,9 @@ async function spawnCliBody(
   const captureRunningContentKey = async (
     pid: number,
     cliStart?: string,
-  ): Promise<{ comboKey: string; installSignature?: string } | undefined> => {
-    const running = readRunningExeIdentity(pid, cliStart);
-    if (!running) return undefined;
+  ): Promise<{ comboKey: string; installSignature?: string; validateContent: () => boolean } | undefined> => {
     try {
-      return await captureTraexRunningContentIdentity(running);
+      return await captureTraexRunningPidContentIdentity(pid, cliStart);
     } catch (err) {
       log(`[traex-runtime] could not capture content identity for pid ${pid}: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
@@ -40308,7 +40314,9 @@ async function spawnCliBody(
     if (backfill && !traexContentKeyInFlight.has(pid)) {
       traexContentKeyInFlight.add(pid);
       void captureRunningContentKey(pid, cliStart ?? undefined)
-        .then(identity => lease.markRunning(pid, cliStart ?? undefined, identity))
+        .then(identity => context.settled ? undefined : identity
+          ? lease.markRunning(pid, cliStart ?? undefined, identity)
+          : lease.markUnknown(pid, cliStart ?? undefined))
         .catch((err) => {
           log(`[traex-runtime] failed to record CLI identity ${pid}: ${err instanceof Error ? err.message : String(err)}`);
         })
@@ -43378,6 +43386,7 @@ async function spawnCliBody(
       env: buildEffectiveChildEnv({ base: childEnv, botEnv: perBotInjectEnv }),
       model: cfg.model,
       serviceTier: cfg.serviceTier,
+      wrapperCli: cfg.wrapperCli,
     });
     if (!tierCheck.ok) throw new Error(`Codex service tier rejected: ${tierCheck.error}`);
   }
