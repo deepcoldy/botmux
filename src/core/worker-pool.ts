@@ -17200,7 +17200,7 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
   }, ORDINARY_IM_TRANSPORT_TIMEOUT_MS);
   record.timer.unref?.();
   try {
-    record.worker.send(record.message, (err) => {
+    const sent = record.worker.send(record.message, (err) => {
       if (pendingOrdinaryImDeliveries.get(record.key) !== record || record.attempt !== attempt) return;
       if (record.received) return;
       if (err) {
@@ -17214,6 +17214,7 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    if (sent !== false) acceptQueuedRecoveryReplyCardHandoff(record.ds, record.turnId);
   } catch (err) {
     queueMicrotask(() => retryOrFailOrdinaryImDelivery(
       record,
@@ -20065,6 +20066,8 @@ export function sendWorkerInput(
     purgeUndersizedImages?: true;
     purgeToolImages?: true;
     trustedCaller?: TrustedCaller;
+    /** A live-worker send can still cross only the durable-tail boundary. */
+    onDeferred?: () => void;
     /** Queue behind a running turn instead of folding into it (type-ahead):
      *  the input must start as a turn of its own. */
     queueAfterActiveTurn?: true;
@@ -20159,6 +20162,7 @@ export function sendWorkerInput(
       logger.info(
         `[${tag(ds)}] Staged turn ${queuedTurnId} behind queued activation ACK`,
       );
+      opts.onDeferred?.();
       recordAdmittedOrdinaryUserTurn(ds, queuedTurnId, {
         beginRecovery: false,
         ...(opts.dispatchAttempt !== undefined
@@ -23992,8 +23996,11 @@ function forkWorkerPrepared(
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
       const sent = worker.send(initMsg);
-      if (sent !== false && ds.worker === worker) deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId,
-        initDispatchAttempt, opts.memoryNoticeAudience === 'owner-only');
+      if (sent !== false && ds.worker === worker) {
+        if (initAttributionTurnId) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
+        deliverMojoNoticesForAcceptedInput(ds, prompt, initAttributionTurnId, initDispatchAttempt,
+          opts.memoryNoticeAudience === 'owner-only');
+      }
       commitAcceptedInputTitle(ds, initTitlePlan);
     });
   }

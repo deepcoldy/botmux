@@ -181,7 +181,7 @@ describe('controlled failed-turn recovery', () => {
     const first = await recoverFailedTurn('old', request);
     expect(first).toMatchObject({ ok: true, state: 'accepted', sessionId: 'old', originalTurnId: 'om_failed' });
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, { content: 'original wrapped input' }, expect.stringMatching(/^bmx-recovery-/),
-      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true });
+      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true, onDeferred: expect.any(Function) });
     expect(order.indexOf('persist')).toBeLessThan(order.indexOf('send'));
     expect(await recoverFailedTurn('old', request)).toEqual(first);
     expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);

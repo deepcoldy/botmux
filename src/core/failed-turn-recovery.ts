@@ -539,23 +539,27 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         const handoff = record.answersInChat === true && turnAnswersInChat(target, turnId)
           ? recoveryReplyCardHandoff(target, turnId) : undefined;
         let rejected = false;
+        let deferred = false;
         ipcAttempted = true;
         const accepted = willUseLiveWorker
-          ? sendWorkerInput(target, dispatchInput, turnId, { trustedCaller: recoveredCaller, atMostOnce: true })
+          ? sendWorkerInput(target, dispatchInput, turnId, {
+            trustedCaller: recoveredCaller, atMostOnce: true,
+            onDeferred: () => { deferred = true; handoff?.deferred(); },
+          })
           : forkWorker(target, dispatchInput, { resume: request.mode === 'retry' && target.hasHistory,
             turnId, trustedCaller: recoveredCaller, atMostOnce: true }, {
             onAdmission: admission => {
               rejected = admission === 'rejected';
               if (admission === 'accepted') handoff?.accepted();
-              else if (admission === 'deferred') handoff?.deferred();
+              else if (admission === 'deferred') { deferred = true; handoff?.deferred(); }
               else handoff?.rejected();
             },
           });
         if (!accepted || rejected) {
-          handoff?.rejected();
+          if (!deferred) handoff?.rejected();
           return setState('dispatch_unknown');
         }
-        if (willUseLiveWorker) handoff?.accepted();
+        if (willUseLiveWorker && !deferred) handoff?.accepted();
         rememberLastCliInput(target, record.userPrompt, dispatchInput, turnId);
         if (target.streamCardPending) advancePendingStreamingCardTurn(target);
         store.updateSession(target.session);
