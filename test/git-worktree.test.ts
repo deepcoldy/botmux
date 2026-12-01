@@ -565,6 +565,11 @@ describe('worktreeRoot setting', () => {
   });
 
   it('leaves the original dirty checkout intact if its disk returns while recovery is being checked', async () => {
+    // The rename-back here happens after restoreDeletedWorktree's synchronous
+    // upfront root check rejects (disk is offline at call time), so this case
+    // pins the fail-closed entry guard. The deterministic barrier races that
+    // actually suspend the listing/remove await and restore the directory
+    // during the hang live in test/git-worktree-restore-race.test.ts.
     const repo = makeClone(makeUpstream('upstream'), 'proj');
     const disk = useRoot('mounted');
     const created = await createRepoWorktree(repo, { branch: 'topic' });
@@ -604,6 +609,23 @@ describe('worktreeRoot setting', () => {
     });
     expect(result.result).toBe('retained');
     expect(await createRepoWorktree(repo, options)).toMatchObject({ path: first.path, reused: true });
+    expect(existsSync(disk)).toBe(false);
+  });
+
+  it('normalizes whitespace-padded branch names when reusing a registered checkout offline', async () => {
+    const repo = makeClone(makeUpstream('upstream'), 'proj');
+    useRoot('disk-a');
+    const first = await createRepoWorktree(repo, { branch: 'topic' });
+    const disk = useRoot('disk-b');
+    const target = worktreeTargetPath(repo, 'proj-topic');
+    renameSync(disk, disk + '-offline');
+    // Callers (topic header / card) trim before reaching this service in
+    // practice, but the lock-layer reuse lookup must normalize like the
+    // creation path does instead of comparing ' topic ' to 'topic'.
+    const options = { branch: ' topic ', worktreePath: target, reuseExisting: true };
+
+    const result = await createRepoWorktreeAndCommit(repo, options, async creation => 'ok');
+    expect(result.creation).toMatchObject({ path: first.path, branch: 'topic', reused: true });
     expect(existsSync(disk)).toBe(false);
   });
 

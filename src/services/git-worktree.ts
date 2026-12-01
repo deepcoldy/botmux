@@ -452,10 +452,14 @@ async function withWorktreeCreationLock<T>(
   // The lock creates its parent directory before running the callback.
   const rootError = recordedWorktreeRootError(target);
   if (!rootError) return withWorktreeTargetLock(target, run);
+  // Normalize exactly like createRepoWorktreeUnlocked does (opts.branch is
+  // trimmed there before any branch comparison); a whitespace-padded branch
+  // must match the registered branch instead of failing the reuse check.
+  const wantedBranch = branch?.trim() || undefined;
   // The same branch may already live on a healthy volume. Only reuse that
   // verified checkout, under its own lock. Never create the offline target.
   const repo = await resolveMainWorktree(resolve(repoPath));
-  const found = branch && await reuseWorktreeForBranch(repo, resolve(target), branch);
+  const found = wantedBranch && await reuseWorktreeForBranch(repo, resolve(target), wantedBranch);
   if (!found) throw rootError;
   return lockExistingParent(found.path, async () => {
     const existing = await reuseCompatibleWorktree(repo, found.path, found.branch);
@@ -982,9 +986,11 @@ export async function restoreDeletedWorktree(
     if (existsSync(target)) throw new Error(`worktree target already exists: ${target}`);
     const offline = recordedWorktreeRootError(target);
     if (offline) throw offline;
-    // Plain remove is enough for a missing checkout. If the disk returns
-    // between this check and Git's own check, keep any uncommitted changes.
-    await git(['worktree', 'remove', target], origin.repo, 30_000);
+    // Plain remove (no --force), via the shared helper whose dirty/untracked
+    // refusal is behavior-tested: a missing checkout still clears the
+    // registration, while a checkout that returned with uncommitted files
+    // makes Git reject the deletion.
+    await removeCleanWorktree(origin.repo, target);
   }
   return createRepoWorktree(origin.repo, { branch: origin.branch, worktreePath: target });
 }
