@@ -85,7 +85,11 @@ function providerConfig(env: NodeJS.ProcessEnv): ExternalDurableCoordinationStor
 
 export async function initializeDurableCoordinationRuntime(
   env: NodeJS.ProcessEnv = process.env,
-  options: { allowPrimary?: boolean } = {},
+  options: {
+    allowPrimary?: boolean;
+    onProviderStderr?: (line: string) => void;
+    onProviderWarning?: (message: string) => void;
+  } = {},
 ): Promise<DurableCoordinationRuntime | undefined> {
   const mode = modeFromEnv(env);
   if (mode === 'disabled') return undefined;
@@ -94,7 +98,11 @@ export async function initializeDurableCoordinationRuntime(
       'BOTMUX_COORDINATION_MODE=primary is unavailable until the daemon primary data path is explicitly enabled',
     );
   }
-  const store = await ExternalDurableCoordinationStore.connect(providerConfig(env));
+  const store = await ExternalDurableCoordinationStore.connect({
+    ...providerConfig(env),
+    ...(options.onProviderStderr ? { onStderrLine: options.onProviderStderr } : {}),
+    ...(options.onProviderWarning ? { onWarning: options.onProviderWarning } : {}),
+  });
   const provider = store.provider;
   if (!provider) {
     store.terminate();

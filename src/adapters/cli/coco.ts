@@ -6,7 +6,7 @@ import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.js';
 import { cocoCacheRoot } from '../../services/coco-paths.js';
-import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
+import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
 import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
 import { traexHistoryMatchDelta } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -120,9 +120,8 @@ function submitPrefix(content: string): string {
   return content.slice(0, 40);
 }
 
-/** CoCo events.jsonl. No `spawn` / `adopt` policy: its path is deterministic from the
- *  botmux session id (attached even before the file exists) and adopt must warn when
- *  the session directory is already gone, so both keep dedicated worker branches. */
+/** CoCo has dedicated worker branches for the live pane's native session at spawn
+ *  and the missing session directory warning on adopt. */
 export const cocoBridgeSpec: StructuredBridgeSpec = {
   drain: (path, offset) => drainCocoEvents(path, offset),
   locate: {
@@ -174,10 +173,10 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     sandboxWritableFiles: env => [traeInstallationIdPath(env)],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, model, disableCliBypass, hideRateLimitModelNudge }) {
+    buildArgs({ sessionId, resume, resumeSessionId, model, disableCliBypass, hideRateLimitModelNudge }) {
       const args: string[] = [];
       if (resume) {
-        args.push('--resume', sessionId);
+        args.push('--resume', cocoResumeSessionId(sessionId, resumeSessionId));
       } else {
         args.push('--session-id', sessionId);
       }
@@ -193,8 +192,8 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
 
-    buildResumeCommand({ sessionId }) {
-      return `coco --resume ${sessionId}`;
+    buildResumeCommand({ sessionId, cliSessionId }) {
+      return `coco --resume ${cocoResumeSessionId(sessionId, cliSessionId)}`;
     },
 
     async writeInput(pty: PtyHandle, content: string) {
