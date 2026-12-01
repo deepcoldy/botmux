@@ -1537,6 +1537,10 @@ function CreateSessionDialog(props: {
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
+  // The same portal hosts each opening. A previous write can complete after
+  // dismissal, including while another draft is being submitted.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [state]);
   useEffect(() => {
     const dialog = props.dialog;
     return () => {
@@ -1749,6 +1753,9 @@ function CreateSessionDialog(props: {
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
     const leadLarkAppId = lead || checkedIds[0] || '';
     if (mode === 'lead' && (!leadLarkAppId || !checkedIds.includes(leadLarkAppId))) { toast(t('sessions.create.errLead'), { kind: 'warning' }); return; }
+    const submittedOpening = opening.current;
+    const submittedTitle = name.trim() || text.split(/\r?\n/, 1)[0].slice(0, 48);
+    const feedback = (message: string) => submittedOpening === opening.current ? message : `${submittedTitle} · ${message}`;
     setSubmitting(true);
     setKeptSuccess(null);
     try {
@@ -1775,6 +1782,12 @@ function CreateSessionDialog(props: {
       });
       const body = await r.json().catch(() => null);
       if (r.ok && body?.ok) {
+        if (submittedOpening !== opening.current) {
+          const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+          const detail = failed ? ' · ' + t('sessions.create.partialFail', { n: String(failed) }) : '';
+          toast(feedback(t('sessions.create.doneTitle') + detail), { kind: failed ? 'warning' : 'success' });
+          return;
+        }
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
@@ -1785,11 +1798,11 @@ function CreateSessionDialog(props: {
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
     } catch (e) {
-      toast(`${t('sessions.create.failed')}: ${e}`, { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
     } finally {
-      setSubmitting(false);
+      if (opening.current === submittedOpening) setSubmitting(false);
     }
   };
 
