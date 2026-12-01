@@ -4676,6 +4676,49 @@ describe('message listener polling backfill', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
+  it('stops the poll round after an aborted silence-history lookup instead of scanning remaining messages', async () => {
+    // Review 6126517841 P2: shouldSilenceSubstituteHistoryMessage awaits
+    // union/app identity lookups; if the poll watchdog aborts during that await,
+    // the loop must return before touching the next message (otherwise the
+    // abandoned round keeps issuing Lark API calls and overlaps the next round).
+    setupBotState({
+      substituteMode: { enabled: true, ignoreMentionsBetweenTargets: true,
+        targets: [{ unionId: 'on_peer' }, { openId: 'ou_recipient' }] },
+      messageListeners: { chat_listener: { enabled: true, prompt: 'watch' } },
+    });
+    const history = ['om_union_abort_1', 'om_union_abort_2'].map(messageId => ({
+      ...makeHistoryMessage({ senderOpenId: USER_OPEN_ID, messageId, chatId: 'chat_listener',
+        content: JSON.stringify({ text: '@_user_1 help' }) }),
+      mentions: [{ key: '@_user_1', id: 'ou_recipient', id_type: 'open_id' }],
+    }));
+    mockListChatMessagesUntil.mockResolvedValueOnce(history);
+    // This module-level mock keeps call history across tests in this file; clear
+    // the previous union test's call so the count assertion only sees this round.
+    mockResolveMessageSenderUnionId.mockClear();
+    let releaseFirstUnion: ((value: string | null) => void) | undefined;
+    const firstUnion = new Promise<string | null>(resolve => { releaseFirstUnion = resolve; });
+    mockResolveMessageSenderUnionId.mockImplementationOnce(() => firstUnion);
+
+    const controller = new AbortController();
+    const pollDone = __pollMessageListenersOnceForTest(MY_APP_ID, handlers, Date.now(), controller.signal);
+    // Wait for THIS round's first lookup (not a stale call from an earlier test).
+    await vi.waitFor(
+      () => expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_abort_1'),
+      { timeout: 10_000 },
+    );
+
+    controller.abort();
+    releaseFirstUnion?.('on_peer');
+    await expect(pollDone).resolves.toBeUndefined();
+    await flushEventWork();
+
+    // The aborted round must not resolve the second message's sender identity.
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledTimes(1);
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, 'om_union_abort_1');
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('routes a recent top-level Argos interactive card found in chat history', async () => {
     const card = makeHistoryMessage({
       senderAppId: OTHER_BOT_APP_ID,

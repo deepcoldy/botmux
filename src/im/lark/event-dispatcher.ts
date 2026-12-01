@@ -4836,7 +4836,13 @@ async function pollMessageListenersOnce(
       const createdAt = messageCreateTimeMs(message);
       if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) continue;
 
-      if (await shouldSilenceSubstituteHistoryMessage(larkAppId, chatId, message)) continue;
+      // 静默判定内部可能等待 union-id / App mention 的只读补查；轮询看门狗
+      // 超时 abort 后必须立即结束本轮，不能让已放弃的旧轮次继续处理后续消息
+      // （否则会与下一轮重叠并放大飞书 API 请求）。abort 检查放在 await 之后、
+      // 消费静默结论之前。
+      const silenceSubstitute = await shouldSilenceSubstituteHistoryMessage(larkAppId, chatId, message);
+      if (signal?.aborted) return;
+      if (silenceSubstitute) continue;
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
