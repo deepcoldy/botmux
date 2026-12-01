@@ -11,6 +11,7 @@ import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSett
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import {
   inputForcesSerialTurn,
   resolveInitialPromptDelivery,
@@ -344,6 +345,9 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     // spawnCliBody 启动时调用 attention 能力谓词（PR #4158 接线）；注入真实
     // 纯函数，其依赖的 sessionStore mock 已在默认 scope 提供 getSessionFresh。
     attentionSendSupported,
+    // master #4103 在 spawnCliBody 新增的 atomcode scratch 预检依赖；TraeX
+    // 用例的 cliId 下该纯函数返回 false，注入真实实现以保持抽取执行完整。
+    shouldSkipAtomcodeScratchResumeProbe,
     hostEntryExistsNoFollow: () => false,
     readIsolationOriginChannelId: undefined,
     shouldColdStartCodexAppReattach: () => false,
