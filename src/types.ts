@@ -1618,6 +1618,9 @@ export interface CrossPrincipalInterruptionMessage {
   inThread?: boolean;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  /** Opening post directly addressed this bot in its inline at nodes.
+   *  Kept separate from mentions so independent-child prompt rendering is unchanged. */
+  inlineMention?: true;
 }
 
 export interface CrossPrincipalInterruption {
@@ -1715,6 +1718,8 @@ export interface XpiSharedCwdQueuedTurn {
   cliInput: CliTurnPayload;
   createdAt: string;
   resume: boolean;
+  /** Explicit-@ receipt evidence retained while this turn waits for the shared cwd. */
+  explicitMention?: boolean;
   /** `attempting` is the durable commit-unknown barrier written before worker
    * IPC/fork. Omitted legacy values are interpreted as `queued`. */
   dispatchState?: 'queued' | 'attempting';
@@ -2466,6 +2471,8 @@ export interface QueuedActivationTailEntry {
   cliInput: CliTurnPayload;
   turnId: string;
   dispatchAttempt?: number;
+  /** This inbound directly mentioned this bot; carry its silent receipt across the picker. */
+  explicitMention?: boolean;
   /** Which runtime may execute this queued turn. `'new'` is stamped when the
    *  entry was admitted while an install-change reclaim was pending: it must
    *  never be injected into the old worker being retired, and it must not keep
@@ -2496,6 +2503,7 @@ export interface PendingRepoSetup {
   codexAppMessageContext?: string;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  inlineMention?: true;
   substituteTrigger?: SubstituteTrigger;
   sender?: { openId: string; type: 'user' | 'bot'; name?: string };
 }
@@ -2523,7 +2531,9 @@ type DaemonToWorkerBase =
   | { type: 'continuation_failure_ack'; bindingId: string; execution: import('./services/session-contract.js').ExecutionRef }
   /** The host refused this binding; the worker returns to its predecessor. */
   | { type: 'runtime_binding_refused'; bindingId: string }
-  | { type: 'runtime_contract_assigned'; bindingId: string; runtime: import('./services/session-contract.js').RuntimeRef; mayExecute: boolean; executions?: import('./services/session-contract.js').ExecutionRef[]; admissionStates?: import('./services/session-contract.js').ExecutionAdmissionState[]; observedExecutions?: Array<{ runtime: import('./services/session-contract.js').RuntimeRef; execution: import('./services/session-contract.js').ExecutionRef }>; /** The host evaluated observer grants for this binding's native identity; executions absent from observedExecutions will not be granted to it. */ observerDecision?: true; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuationResult }
+  /** Physical identity only; older workers safely ignore this message type. */
+  | { type: 'runtime_contract_physical_assigned'; bindingId: string; runtime: import('./services/session-contract.js').RuntimeRef }
+  | { type: 'runtime_contract_assigned'; bindingId: string; runtime: import('./services/session-contract.js').RuntimeRef; mayExecute: boolean; /** Physical binding only; readiness and execution grants remain pending. */ physicalOnly?: true; executions?: import('./services/session-contract.js').ExecutionRef[]; admissionStates?: import('./services/session-contract.js').ExecutionAdmissionState[]; observedExecutions?: Array<{ runtime: import('./services/session-contract.js').RuntimeRef; execution: import('./services/session-contract.js').ExecutionRef }>; /** The host evaluated observer grants for this binding's native identity; executions absent from observedExecutions will not be granted to it. */ observerDecision?: true; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuationResult }
   | { type: 'execution_contract_assigned'; bindingId: string; execution: import('./services/session-contract.js').ExecutionRef }
   | import('./services/universal-output-handoff.js').OutputHandoffReceipt
   | import('./services/final-output-handoff.js').FinalOutputAccepted

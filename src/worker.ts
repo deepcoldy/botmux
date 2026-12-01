@@ -519,7 +519,7 @@ import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
 import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
-import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
+import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
 import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation } from './services/codex-model-selection.js';
@@ -704,6 +704,8 @@ import {
   isNonInteractiveCodexArgv,
   isClaudeMetadataProbeArgv,
   cliIdForComm,
+  managedCodexLeafExecutable,
+  captureConfiguredCodexExecutable,
   isBareShellComm,
   bareShellLaunchKind,
   bareShellLaunchGuidance,
@@ -2739,7 +2741,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     : msg.type === 'restart_result' ? workerSessionEventScope.liveProcessOrigin() : undefined;
   // Runtime identity follows the physical observer's binding. A submitted
   // turn may still name the previous runtime after an in-process rebind.
-  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' ? workerSessionEventScope.capture()
+  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' || msg.type === 'turn_interrupt_result' ? workerSessionEventScope.capture()
     : workerSessionEventScope.origin('turnId' in msg ? msg.turnId : undefined, 'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined)) ?? operationOrigin;
   const context = workerSessionEventScope.envelope(captured);
   if (!context.scope.execution && 'turnId' in msg) {
@@ -2904,7 +2906,9 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
 async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string): Promise<void> {
   if (!workerSessionEventScope || workerSessionEventScope.currentBinding() !== binding) return;
   const observed = runtimeIdentityForContract(binding);
-  const identity = nativeSessionId ? { ...observed, nativeSessionId } : observed;
+  const identity = { ...observed,
+    ...(binding.configuredExecutable ? { configuredExecutable: binding.configuredExecutable } : {}),
+    ...(nativeSessionId ? { nativeSessionId } : {}) };
   const previous = binding.identity;
   // A planned Auto continuation may bind only the actual native CLI, not a
   // launcher/opaque startup observation whose process proof is still pending.
@@ -2919,7 +2923,10 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
     const scope = workerSessionEventScope;
     continuesBindingId = binding.bindingId;
     const continuation = binding.continuation;
+    const authorizationPending = binding.authorizationPending;
     binding = scope.beginRuntime(binding.operationId, binding.physicalId);
+    binding.configuredExecutable = identity.configuredExecutable;
+    binding.authorizationPending = authorizationPending;
     binding.continuation = continuation;
     scope.enterRuntime(binding);
     send({ type: 'runtime_binding_started', bindingId: binding.bindingId, ...(binding.operationId ? { operationId: binding.operationId } : {}) });
@@ -8263,6 +8270,11 @@ function settlePendingLocalPassthroughTurns(): void {
 }
 
 async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' }>, requeueAtHead = false): Promise<void> {
+  if (workerSessionEventScope?.currentBinding()?.authorizationPending) {
+    if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
+    else freshnessInputQueue.enqueueRaw(msg);
+    return;
+  }
   // A literal write is only a keystroke boundary, not command execution. Keep
   // later local commands queued until the previous one reaches its prompt-ready
   // settlement; otherwise a bare /model or /effort picker can consume the next
@@ -8571,6 +8583,8 @@ const inflightInputs = new InflightInputTracker();
 /** Alternate submit-confirmation signals. Some CLIs can consume PTY input and
  *  start work before their history/transcript submit marker is observable. */
 let lastPtyActivityAtMs = 0;
+// A TRAE color query proves the process is alive, even while its screen is blocked.
+let lastPtyProgressAtMs = 0;
 let currentBotmuxTurnId: string | undefined;
 let currentBotmuxDispatchAttempt: number | undefined;
 let currentBotmuxLinkRefMode: 'observe' | 'enabled' | undefined;
@@ -10127,7 +10141,7 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   };
 }
 
-function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boolean {
+function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
   const policyCapability = sandboxPolicyCapability ?? randomBytes(32).toString('hex');
   const activeIdentity = { ...activeTurnAuthority.identity(), speakers: activeTurnAuthority.speakers() };
@@ -10232,7 +10246,7 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boo
         ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
         : undefined;
       publishedOriginContractScope = explicitOrigin && execution
-        ? { ...explicitOrigin, executionId: execution.executionId }
+        ? { ...explicitOrigin, executionId: execution.executionId, contractGranted: opts.contractGranted === true }
         : undefined;
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
@@ -10282,7 +10296,7 @@ function unlinkManagedOriginCapabilityFiles(): void {
   }
 }
 
-let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string }) | undefined;
+let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string; contractGranted?: boolean }) | undefined;
 let pendingManagedTurnOriginScope: CapturedSessionOrigin | undefined;
 
 function completeManagedTurnOriginRevocation(
@@ -12836,7 +12850,7 @@ function structuredRateLimitAuthoritative(): boolean {
 const USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS = 15_000;
 
 function isOutputActivelyProgressing(): boolean {
-  return Date.now() - lastPtyActivityAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
+  return Date.now() - lastPtyProgressAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
 }
 
 // Per-turn usage-limit state machine (extracted to utils/usage-limit-tracker
@@ -22815,10 +22829,16 @@ function codexBridgeIngest(opts: {
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
   }
-  // TRAE's structured assistant_final is authoritative. Emit immediately so
-  // result delivery never depends on the remote TUI composer being recognized
-  // as ready after ANSI/CUP redraws.
-  if (structuredBridgeIs('traex') && hasAssistantFinal) emitReadyCodexTurns();
+  // TRAE's terminal and Pi's completed answer can precede an idle viewport.
+  // A Pi run may continue with queued work; deliver its ready FIFO prefix
+  // without releasing input or settling a held provider failure.
+  if (hasAssistantFinal) {
+    if (structuredBridgeIs('traex')) emitReadyCodexTurns();
+    if (structuredBridgeIs('pi')) {
+      const answers = codexBridgeQueue.drainEmittable(piAnswerCanPublishWhileBusy);
+      if (answers.length) emitReadyCodexTurns(answers);
+    }
+  }
   // Transcript-driven idle: a normal `assistant_final` or no-output
   // `turn_aborted` is Codex declaring end-of-turn, far more reliable than the screen-pattern heuristic
   // (CoCo's status bar varies by --yolo flag, version, theme; codex has
@@ -24140,8 +24160,8 @@ function drainReliableTerminalBeforeInterrupt(): void {
 /** Restored structured turns waiting for the host's historical observer grant. */
 const restoredObserverGrantWait = new RestoredObserverGrantWait();
 
-function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
-  let ready = settledQuotaTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
+function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
+  let ready = selectedTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
   if (workerSessionEventScope) {
     const scope = workerSessionEventScope;
     // A stale journal can contain an already-settled predecessor that cannot
@@ -24169,7 +24189,10 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
   // gate against — every assistant turn (Lark-driven OR locally typed)
   // should reach the thread. Skip marker IO entirely.
   const markers = terminalAdoptMode || ready.length === 0 ? [] : readSendMarkers();
-  if (!settledQuotaTurns
+  // PR #4161 renamed this parameter to `selectedTurns` (pre-selected FIFO
+  // prefix from the Pi busy-screen path); #4133's Antigravity deferral gate
+  // below keys off "a pre-selected turn array was passed", so follow the rename.
+  if (!selectedTurns
     && ready.length > 0
     && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
     && shouldDeferAntigravitySupersededHostEmit({
@@ -26656,8 +26679,8 @@ function startStuckDetector(): void {
       // Anti-false-positive: if the PTY produced output recently the CLI is
       // still actively working (model streaming, tool output, spinner) — not
       // stuck. Require quiescence before firing.
-      const sincePty = Date.now() - lastPtyActivityAtMs;
-      if (sincePty < 15_000) return false;
+      const sinceProgress = Date.now() - lastPtyProgressAtMs;
+      if (sinceProgress < 15_000) return false;
       // Do NOT gate on durableTurnInFlight: the original hook-review incident
       // ran on a non-durable (ordinary IM) turn, and a durable turn's 20s
       // submit-recheck failure clears durableTurnInFlight before the 45s
@@ -31280,6 +31303,7 @@ function onPtyData(data: string, isLiveStream = true): void {
   for (const part of parts) {
     if (part.type === 'probe') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (isLiveStream) {
         log('[program-status] probe received; replying with OSC 7501 handshake');
         try {
@@ -31290,6 +31314,7 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
     } else if (part.type === 'status') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
@@ -31341,6 +31366,7 @@ function handlePtyDataChunk(data: string): void {
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
+  if (!colorQueryOnly) lastPtyProgressAtMs = lastPtyActivityAtMs;
   maybeReportDeferredTopicMaterialization(data);
   maybeCaptureKiroSessionId(data);
   maybeReportPiInstallChange(data);
@@ -31455,6 +31481,7 @@ async function onBackendScreenResync(snapshot: string): Promise<void> {
   const observedScreenBackend = backend;
   const now = Date.now();
   lastPtyActivityAtMs = now;
+  lastPtyProgressAtMs = now;
   lastPtyOutputAtMs = now;
   ptyOutputSeenThisSpawn = true;
   maybeReportDeferredTopicMaterialization(snapshot);
@@ -34299,6 +34326,7 @@ async function flushPending(): Promise<void> {
   if (fatalWorkerErrorPending) return;
   // Settlement is bookkeeping, not a CLI write; dirty must not strand it.
   settleFailedTurnRewindOffQueue('left the queue before it reached the CLI', false);
+  if (workerSessionEventScope?.currentBinding()?.authorizationPending) return;
   if (webTerminalInputWireDirty()) return;
   const guardTraexFirstAdmission = traexFirstInputAdmissionPending || traexNativeStartupInputPending;
   const firstAdmissionWebInputGeneration = webTerminalInputGeneration;
@@ -44657,6 +44685,11 @@ async function spawnCliBody(
     }
     const spawnBackend = backend;
     const spawnCliBin = cliAdapter.resolvedBin;
+    if (cfg.cliId === 'codex' && !cfg.adoptMode && !cfg.codexRpcInput
+      && !cfg.existingAppServerEndpoint && !willReattachPersistent) {
+      const binding = workerSessionEventScope?.contextBinding();
+      if (binding) binding.configuredExecutable = captureConfiguredCodexExecutable(cfg.cliRuntime, spawnCliBin);
+    }
     if (spawnGeneration !== cliSpawnGeneration) {
       // The reservation belongs to a superseded generation; drop it before it
       // can exec anything, then let the caller treat this as a normal abort.
@@ -45504,10 +45537,12 @@ async function spawnCliBody(
   lastSpawnCodexLauncherActive = codexLauncherActive;
   lastSpawnCodexLauncherPid = undefined;
   codexOwnershipAttestationPending = false;
-  // Only an explicitly configured Codex-compatible runtime narrows the comm
-  // match to a renamed binary; official/legacy shapes keep the static map.
-  const codexFilterExecutable = cfg.cliId === 'codex' && cfg.cliRuntime?.source === 'configured'
-    ? cfg.cliRuntime.executable
+  // Node launch scripts use the native Codex leaf in this spawn's tree;
+  // renamed configured binaries retain their exact leaf match.
+  const codexFilterExecutable = cfg.cliId === 'codex'
+    ? managedCodexLeafExecutable(cfg.cliRuntime && {
+        ...cfg.cliRuntime, executable: cliAdapter?.resolvedBin ?? cfg.cliRuntime.executable,
+      })
     : undefined;
   lastSpawnCodexExecutable = codexFilterExecutable;
   const startTraexLauncherPidResolve = (launcherPid: number): void => {
@@ -52501,6 +52536,14 @@ function publishLocalProcessAttestation(
     expectedCliProcStart?: string;
   } = {},
 ): boolean {
+  const scope = workerSessionEventScope;
+  const live = scope?.currentBinding(); const observer = scope?.contextBinding();
+  if (lastInitConfig?.cliId === 'codex' && lastInitConfig.cliRuntime?.source === 'configured'
+    && !lastInitConfig.adoptMode && !lastInitConfig.codexRpcInput && !lastInitConfig.existingAppServerEndpoint
+    && enginePid === undefined && scope && live && observer && observer !== live
+    && scope.bindingSharesCurrentProcess(observer.bindingId)) {
+    return scope.run(live, () => publishLocalProcessAttestation(cliPid, enginePid, opts));
+  }
   const previousCliAttestation = localAttestedCliProcess;
   const cliProcStart = cliPid ? readAttestedProcessStartIdentity(cliPid) : undefined;
   // Within one attested lifecycle, a changed live birth is a replacement, not
@@ -52854,11 +52897,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   // A promoted durable tail may bypass sendWorkerInput's explicit serial flag.
   // Normalize before the authority precheck so continuation inputs queue rather
   // than being rejected or adopted into the active turn on either IPC path.
-  const msg = received.type === 'message'
-    && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
-    && !received.queueAfterActiveTurn
-    ? { ...received, queueAfterActiveTurn: true as const }
-    : received;
+  // Dedicated physical bindings reuse the gated branch below. Older workers
+  // ignore the new type instead of mistaking an optional flag for full access.
+  const msg = received.type === 'runtime_contract_physical_assigned'
+    ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
+    : received.type === 'message'
+      && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
+      && !received.queueAfterActiveTurn
+      ? { ...received, queueAfterActiveTurn: true as const }
+      : received;
 
   switch (msg.type) {
     case 'request_next_step': {
@@ -53828,6 +53875,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (scope && !scope.bindingSharesCurrentProcess(msg.bindingId)) break;
       scope?.assign(msg.bindingId, msg.runtime);
       const assignedBinding = scope?.bindingById(msg.bindingId) ?? scope?.currentBinding();
+      const authorizationWasPending = assignedBinding?.authorizationPending === true;
+      if (assignedBinding) assignedBinding.authorizationPending = msg.physicalOnly === true;
+      if (msg.physicalOnly) {
+        holdDeferredSessionReadyForAuthorization();
+        break;
+      }
       const continuation = msg.continuation;
       if (continuation?.status === 'approved') {
         const state = msg.admissionStates?.find(value => value.ref.executionId === continuation.execution.executionId
@@ -53873,6 +53926,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ? (msg.admissionStates ?? []).find(state => state.ref.executionId === resumedExecution.executionId)
           : undefined;
         const alreadyPublishedForExecution = !!resumedExecution
+          && publishedOriginContractScope?.contractGranted === true
           && publishedOriginContractScope?.bindingId === assignedBinding.bindingId
           && (publishedOriginContractScope.executionId ?? publishedOriginContractScope.execution?.executionId) === resumedExecution.executionId;
         const resumedTerminal = !!resumedState && ['succeeded', 'failed', 'cancelled'].includes(resumedState.phase);
@@ -53894,7 +53948,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const republishOrigin = !!resumedExecution && hasLiveTurnCapability && !alreadyPublishedForExecution;
         if (resumedExecution && !resumedTerminal && (replayExecutionStart || republishOrigin)) {
           scope.run(assignedBinding, () => {
-            if (republishOrigin) publishSandboxRelayCapability();
+            if (republishOrigin) publishSandboxRelayCapability({ contractGranted: true });
             if (replayExecutionStart && deferredStart) {
               pendingTurnExecutionStart = undefined;
               // Screen timers started during init have no captured binding. The
@@ -53927,7 +53981,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         stopBridgeWatcher(); stopScreenshotLoop(); killCli();
         if (processesStopped) await settleTraexLeasesForShutdown();
         if (!closeUnderWay) armRetiredRuntimeExit(msg.bindingId);
-      } else if (continuation) void flushPending();
+      } else if (continuation || authorizationWasPending) void flushPending();
       // The host decided which restored executions this binding may observe;
       // release the ones it did not grant instead of waiting for the deadline.
       const observerDecided = msg.observerDecision === true && (!scope || scope.currentBinding()?.bindingId === msg.bindingId)
@@ -54452,6 +54506,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'raw_input': {
+      if (workerSessionEventScope?.currentBinding()?.authorizationPending) {
+        freshnessInputQueue.enqueueRaw(msg);
+        break;
+      }
       const rawSubmissionGate = workerSessionEventScope?.inspectSubmissionGate?.(
         msg.turnId,
         undefined,
@@ -55791,7 +55849,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 type DeferredSessionReady = {
   msg: Extract<DaemonToWorker, { type: 'session_ready' }>;
   handle: unknown;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 };
 const deferredSessionReady: DeferredSessionReady[] = [];
 
@@ -55816,9 +55874,23 @@ function deferSessionReadyUntilRuntimeAssigned(msg: DeferredSessionReady['msg'],
   const entry: DeferredSessionReady = { msg, handle, timer: setTimeout(() => {
     if (takeDeferredSessionReady(entry)) log('Dropped deferred session_ready: runtime contract assignment timed out');
   }, 5_000) };
-  entry.timer.unref?.();
+  entry.timer?.unref?.();
   deferredSessionReady.push(entry);
+  holdDeferredSessionReadyForAuthorization();
   log(`Deferred session_ready until runtime contract assignment (runtime=${msg.sessionCommand?.runtime?.runtimeId.slice(0, 8) ?? '?'})`);
+}
+
+function holdDeferredSessionReadyForAuthorization(): void {
+  const scope = workerSessionEventScope;
+  const current = scope?.currentBinding();
+  if (!scope || !current?.authorizationPending) return;
+  for (const entry of deferredSessionReady) {
+    const runtime = entry.msg.sessionCommand?.runtime;
+    const previous = runtime && scope.bindingForRuntime(runtime);
+    if (!previous || previous.physicalId !== current.physicalId) continue;
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+  }
 }
 
 /** Re-evaluate a deferred hook only against the LIVE binding. The host judged
@@ -55827,11 +55899,14 @@ function deferSessionReadyUntilRuntimeAssigned(msg: DeferredSessionReady['msg'],
 function replayDeferredSessionReady(): void {
   const scope = workerSessionEventScope;
   const current = scope?.currentBinding();
-  if (!scope || !current?.runtime) return;
+  if (!scope || !current?.runtime || current.authorizationPending) return;
   for (const entry of [...deferredSessionReady]) {
     const context = entry.msg.sessionCommand;
     const previous = context?.runtime ? scope.bindingForRuntime(context.runtime) : undefined;
-    if (!context?.runtime || !previous || previous.physicalId !== current.physicalId) continue;
+    if (!context?.runtime || !previous || previous.physicalId !== current.physicalId) {
+      if (entry.timer === undefined) takeDeferredSessionReady(entry);
+      continue;
+    }
     const sessionCommand = { ...context, runtime: current.runtime };
     if (!admitSessionCommand('session_ready', sessionCommand, current.runtime).allowed) continue;
     if (takeDeferredSessionReady(entry)) dispatchDaemonMessage({ ...entry.msg, sessionCommand }, entry.handle);
@@ -55846,6 +55921,10 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   const msg = raw as DaemonToWorker;
   if (!msg || typeof msg !== 'object') return;
   const binding = workerSessionEventScope?.currentBinding();
+  if (msg.type === 'session_ready' && binding?.authorizationPending) {
+    deferSessionReadyUntilRuntimeAssigned(msg, handle);
+    return;
+  }
   if (workerSessionEventScope && msg.type !== 'init') {
     const admission = admitSessionCommand(msg.type, msg.sessionCommand, binding?.runtime ?? binding?.proposedRuntime, msg.type === 'restart' ? msg.attemptId : undefined);
     if (!admission.allowed) {
