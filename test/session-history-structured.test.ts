@@ -179,13 +179,18 @@ describe('session history structured AST & mention parsing', () => {
       .toEqual(parsePostParts(JSON.stringify({ content }), mentions));
   });
 
-  it.each([null, [], [[]], [[{ tag: 'md', text: '  ' }]], [[{ tag: 'unknown' }]], [[{ tag: 'md', text: 'only half' }], null]])(
-    'keeps legacy text if the Markdown projection is incomplete (%j)', rich => {
-      const content = [[{ tag: 'text', text: 'All the text' }]];
-      expect(parsePostParts(JSON.stringify({ content, content_v2: rich })))
-        .toEqual([{ type: 'paragraph', children: [{ type: 'text', text: 'All the text' }] }]);
-    },
-  );
+  it.each([
+    { rich: null },
+    { rich: [] },
+    { rich: [[]] },
+    { rich: [[{ tag: 'md', text: '  ' }]] },
+    { rich: [[{ tag: 'unknown' }]] },
+    { rich: [[{ tag: 'md', text: 'only half' }], null] },
+  ])('keeps legacy text if the Markdown projection is incomplete (%j)', ({ rich }) => {
+    const content = [[{ tag: 'text', text: 'All the text' }]];
+    expect(parsePostParts(JSON.stringify({ content, content_v2: rich })))
+      .toEqual([{ type: 'paragraph', children: [{ type: 'text', text: 'All the text' }] }]);
+  });
 
   it('parses Feishu post rich text with styles, links, mentions, code blocks, media, and hr', () => {
     const postPayload = {
