@@ -18014,9 +18014,16 @@ function localPassthroughClaudePreStartBlocksReady(): boolean {
   return true;
 }
 
-function deferClaudePtyReadyWhileStarting(): boolean {
+function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartEvidence): boolean {
+  if (expectedWrite) {
+    if (idleDetector !== expectedWrite.detector || backend !== expectedWrite.backend
+      || cliSpawnGeneration !== expectedWrite.key.cliGeneration) return false;
+    // A fast turn may already have reached the transcript before this status.
+    try { bridgeIngest(); } catch { /* best effort */ }
+  }
   const current = currentClaudePtyStartEvidence();
   if (!current) return false;
+  if (expectedWrite && (current.head !== expectedWrite.head || current.writeAt !== expectedWrite.writeAt)) return false;
   const { head, key, writeAt, webAtWrite, interruptAtWrite } = current;
   const remainingMs = writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now();
   if (remainingMs <= 0 || webAtWrite !== webTerminalInputGeneration
@@ -35328,6 +35335,11 @@ async function flushPending(): Promise<void> {
         markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
         });
+        if (claudeBridgeActive && idleDetector) {
+          const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
+          idleDetector.noteClaudePtyWrite(start && start.head.turnId === item.turnId
+            ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
+        }
         resetFinalTransitionRetryBackoff();
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
@@ -45870,7 +45882,7 @@ async function spawnCliBody(
     claudeTranscriptTurnEnd.reset();
     wireIdleDetectorBusyTransition(idleDetector, `${cliName()} PTY`);
     idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
-      log('Prompt detected (idle)');
+      log(`Prompt detected (idle) source=${evidenceSource}`);
       // Snapshot-only backends (ZMX) must complete one authoritative refresh
       // before a turn is declared idle, or a final burst lands after finalize.
       const idleBackend = backend;
