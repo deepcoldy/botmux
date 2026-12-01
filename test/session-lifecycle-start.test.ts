@@ -209,10 +209,14 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
   saveFrozenCards: vi.fn(),
 }));
 
-vi.mock('../src/core/session-manager.js', () => ({
-  ensureSessionWhiteboard: vi.fn(),
-  persistStreamCardState: vi.fn(),
-}));
+vi.mock('../src/core/session-manager.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/session-manager.js')>();
+  return {
+    ensureSessionWhiteboard: vi.fn(),
+    persistStreamCardState: vi.fn(),
+    prepareFollowUpReforkInput: actual.prepareFollowUpReforkInput,
+  };
+});
 
 vi.mock('../src/core/dashboard-events.js', () => ({
   dashboardEventBus: { publish: vi.fn() },
@@ -346,6 +350,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { getBot } from '../src/bot-registry.js';
+import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
@@ -1580,7 +1585,7 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
     expect(forkWorker(ds, 'first protected turn', { turnId: 'om_egress_first' }, {
       onAdmission: firstAdmission,
     })).toBe(true);
-    expect(forkWorker(ds, 'second protected turn', {
+    expect(forkWorker(ds, { content: 'second protected turn', isFollowUp: true }, {
       turnId: 'om_egress_second',
     }, { onAdmission: secondAdmission })).toBe(true);
 
@@ -1589,10 +1594,11 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
       expect.objectContaining({
         userPrompt: 'second protected turn',
         turnId: 'om_egress_second',
-        cliInput: expect.objectContaining({ content: 'second protected turn' }),
+        cliInput: expect.objectContaining({ content: 'second protected turn', isFollowUp: true }),
       }),
     ]);
     expect(secondAdmission).toHaveBeenCalledWith('deferred');
+    const queuedFollowUp = ds.session.queuedActivationTail![0]!.cliInput;
 
     finishLookup([['10.20.30.40']]);
     await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(1));
@@ -1614,6 +1620,11 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
       content: 'second protected turn',
       turnId: 'om_egress_second',
     });
+    // The live promotion stays slim; a later cold recovery of this exact queued
+    // payload restores its declarations instead of losing them at the rebuilds.
+    const cold = prepareFollowUpReforkInput(ds, queuedFollowUp);
+    expect(cold.content).toContain(`<session_id>${ds.session.sessionId}</session_id>`);
+    expect(cold.content).toContain('<botmux_formatting>');
   });
 
   it.each([true, { resume: true, turnId: 'om_dns_resume' }] as const)(
@@ -2434,6 +2445,25 @@ describe('host memory pressure worker admission', () => {
       'om_retry',
       { sourceSessionId: 'sid-start-test' },
     );
+  });
+
+  it('clears the host_memory projection when a later admission is allowed', () => {
+    checkWorkerAdmissionMock.mockReturnValueOnce({ allowed: false, reasons: ['host memory exhausted'],
+      pressure: { warnings: [] }, policy: {} } as any);
+    const ds = makeDs({ hasHistory: true, currentTurnId: 'om_memory_recovery' });
+    const waitingEvents = (): unknown[] => vi.mocked(dashboardEventBus.publish).mock.calls
+      .map(([event]) => event as any)
+      .filter(event => event.type === 'session.update' && event.body.sessionId === ds.session.sessionId
+        && Object.hasOwn(event.body.patch, 'waiting'))
+      .map(event => event.body.patch.waiting);
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toMatchObject({ reason: 'host_memory' });
+    expect(forkMock).not.toHaveBeenCalled();
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toBeNull();
+    expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
   it('hands blocked admission to a durable caller without a direct provider reply', () => {
@@ -6838,6 +6868,39 @@ describe('delivered-final failure-notice opt-in init wiring', () => {
     const init = vi.mocked(worker.send).mock.calls[0][0];
     expect(init.suppressDeliveredFinalFailureNotice).toBe(true);
     expect(ds.initConfig?.suppressDeliveredFinalFailureNotice).toBe(true);
+  });
+});
+
+describe('cold-fork follow-up declarations', () => {
+  it('restores formatting and session id on the actual resume fork payload', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'codex';
+    const payload = {
+      content: '<botmux_reminder>reply</botmux_reminder>\n\n<user_message>\ncontinue\n</user_message>',
+      isFollowUp: true as const,
+    };
+
+    forkWorker(ds, payload, { resume: true, turnId: 'om_refork_declarations' });
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.prompt).toContain('<session_id>sid-start-test</session_id>');
+    expect(init.prompt).toContain('<botmux_formatting>');
+    expect(init.prompt).toContain('continue');
+  });
+
+  it('also restores declarations when an existing session cold-forks without native resume', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const ds = makeDs();
+    ds.session.cliId = 'codex';
+    const payload = { content: 'fresh follow-up after an empty start', isFollowUp: true as const };
+
+    forkWorker(ds, payload, { resume: false, turnId: 'om_fresh_follow_up' });
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.prompt).toContain('<session_id>sid-start-test</session_id>');
+    expect(init.prompt).toContain('<botmux_formatting>');
+    expect(init.prompt).toContain(payload.content);
   });
 });
 

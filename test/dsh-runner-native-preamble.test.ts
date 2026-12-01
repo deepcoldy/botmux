@@ -7,6 +7,7 @@ import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { parseArgs } from '../src/dsh-runner-args.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
+import { seedFeishuEmphasisOverride } from './helpers/prompt-override-store.js';
 
 /**
  * The preamble the real dsh runner puts in front of its first prompt, for the argv
@@ -48,13 +49,15 @@ function adapterFlags(mode: 'native' | 'bare-core', botName = APP): string[] {
 }
 
 /** First prompt text the runner sends to the fake dsh server for one message. */
-async function firstPrompt(flags: string[]): Promise<string> {
+async function firstPrompt(flags: string[], promptOverride?: string): Promise<string> {
   const home = mkdtempSync(join(tmpdir(), 'dsh-native-preamble-'));
+  if (promptOverride !== undefined) seedFeishuEmphasisOverride(home, 'zh', promptOverride);
   dirs.push(home);
   const log = join(home, 'prompts.jsonl');
   const child = spawnTsScript(RUNNER, ['--session-id', 'test-session', '--dsh-bin', FAKE_DSH, '--cwd', home, ...flags], {
     cwd: resolve('.'),
-    env: { ...process.env, HOME: home, DSH_HOME: join(home, '.dsh'), FAKE_DSH_SCENARIO: 'happy', FAKE_DSH_LOG: log, DSH_CORDIS_CONFIG: '' },
+    env: { ...process.env, HOME: home, DSH_HOME: join(home, '.dsh'), FAKE_DSH_SCENARIO: 'happy', FAKE_DSH_LOG: log, DSH_CORDIS_CONFIG: '',
+      ...(promptOverride !== undefined ? { SESSION_DATA_DIR: home } : {}) },
   }) as ChildProcessWithoutNullStreams;
   children.push(child);
   let stdout = '';
@@ -100,6 +103,13 @@ describe('dsh runner preamble in a native gateway core', () => {
     const bare = await firstPrompt(adapterFlags('bare-core'));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/飞书/);
+  });
+
+  it('honours a Feishu emphasis prompt override from the runner data dir', async () => {
+    const custom = 'CUSTOM_DSH_FEISHU_EMPHASIS';
+    const prompt = await firstPrompt(adapterFlags('bare-core'), custom);
+    expect(prompt).toContain(custom);
+    expect(prompt).not.toContain('短进度优先纯文本');
   });
 
   it('a configured display name still reaches the preamble', async () => {

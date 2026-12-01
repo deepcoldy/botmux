@@ -1,4 +1,4 @@
-import type { DurableCoordinationStore, OutboxAttempt } from './durable-coordination.js';
+import type { DurableCoordinationStore, DurableOutboxRecord, OutboxAttempt } from './durable-coordination.js';
 import { durableSessionControlMaxAttempts } from './durable-lark-session-control.js';
 import {
   createDurableLarkCanonicalDispatch,
@@ -6,16 +6,21 @@ import {
 } from './durable-lark-canonical-dispatch.js';
 import {
   startDurableInboxPrimaryConsumer,
+  type DurableInboxPrimaryClaimTiming,
   type DurableInboxPrimaryConsumer,
+  type DurableInboxPrimaryExhausted,
+  type DurableInboxPrimaryRetry,
   type DurableInboxPrimaryStopResult,
 } from './durable-inbox-primary-consumer.js';
 import {
   startDurableLarkPrimaryIngress,
   type DurableLarkIngressLeadership,
   type DurableLarkPrimaryIngress,
+  type DurableLarkPrimaryIngressOptions,
   type DurableLarkPrimaryIngressStatus,
   type DurableLarkPrimaryIngressStopResult,
 } from './durable-lark-primary-ingress.js';
+import { reconcileAmbiguousLarkOutbox } from './durable-lark-outbox.js';
 import {
   startDurableOutboxPump,
   type DurableOutboxDeliveryResult,
@@ -35,6 +40,7 @@ import {
 import {
   startDurableSessionControlConsumer,
   type DurableSessionControlConsumer,
+  type DurableSessionControlConsumerOptions,
   type DurableSessionControlConsumerStopResult,
 } from './durable-session-control-consumer.js';
 
@@ -45,7 +51,16 @@ export interface DurableLarkPrimaryRuntimeOptions {
   deliverOutbox: DurableOutboxPumpOptions['deliver'];
   onLeadershipAcquired?: (leadership: DurableLarkIngressLeadership) => void | Promise<void>;
   onLeadershipLost?: (reason: unknown) => void | Promise<void>;
+  onIngressConflictKeptExisting?: DurableLarkPrimaryIngressOptions['onConflictKeptExisting'];
+  resolveOrderingKey?: DurableLarkPrimaryIngressOptions['resolveOrderingKey'];
   onSessionLeaseLost?: (sessionKey: string, error: Error) => void;
+  onInboxRetried?: (retry: DurableInboxPrimaryRetry) => void | Promise<void>;
+  onInboxExhausted?: (exhausted: DurableInboxPrimaryExhausted) => void | Promise<void>;
+  onInboxClaimSettled?: (timing: DurableInboxPrimaryClaimTiming) => void;
+  /** An ambiguous outbox row was requeued inside its idempotency window. */
+  onOutboxRequeued?: (record: DurableOutboxRecord) => void;
+  /** An ambiguous outbox row could not be re-attempted and was abandoned. */
+  onOutboxAbandoned?: (record: DurableOutboxRecord) => void;
   onError?: (error: unknown) => void;
   ingressOwnerId?: string;
   inboxWorkerId?: string;
@@ -63,6 +78,7 @@ export interface DurableLarkPrimaryRuntimeOptions {
     resolve: DurableSessionControlDispatchOptions['resolve'];
     workerId?: string;
     intervalMs?: number;
+    onSettled?: DurableSessionControlConsumerOptions['onSettled'];
   };
 }
 
@@ -104,7 +120,7 @@ function primarySessionOwnsLiveRuntime(value: unknown): boolean {
   return (envelope.session as Record<string, unknown>).status === 'active';
 }
 
-/** Compose the disabled-state primary data plane under one shutdown budget. */
+/** Compose the primary data plane under one shutdown budget. */
 export function startDurableLarkPrimaryRuntime(
   options: DurableLarkPrimaryRuntimeOptions,
 ): DurableLarkPrimaryRuntime {
@@ -130,17 +146,26 @@ export function startDurableLarkPrimaryRuntime(
     facade: session,
     store: options.store,
     handle: options.handleCanonical,
+    onAdmissionRetry: ({ eventId, attempt, error }) => reportError(new Error(
+      `durable canonical admission attempt ${attempt} failed for ${eventId}; retrying: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    )),
   });
   const inbox = startDurableInboxPrimaryConsumer({
     store: options.store,
+    partitionKeyPrefix: `lark-message-routing:${options.larkAppId}:`,
     dispatch,
     ...(options.inboxWorkerId ? { workerId: options.inboxWorkerId } : {}),
     ...(options.inboxIntervalMs === undefined ? {} : { intervalMs: options.inboxIntervalMs }),
     shutdownMs,
+    onRetried: options.onInboxRetried,
+    onExhausted: options.onInboxExhausted,
+    ...(options.onInboxClaimSettled ? { onClaimSettled: options.onInboxClaimSettled } : {}),
     onError: reportError,
   });
   const outbox = startDurableOutboxPump({
     store: options.store,
+    larkAppId: options.larkAppId,
     deliver: options.deliverOutbox,
     ...(options.outboxWorkerId ? { workerId: options.outboxWorkerId } : {}),
     ...(options.outboxIntervalMs === undefined ? {} : { intervalMs: options.outboxIntervalMs }),
@@ -151,6 +176,9 @@ export function startDurableLarkPrimaryRuntime(
       ? {}
       : { attemptTimeoutMs: options.outboxAttemptTimeoutMs }),
     shutdownMs,
+    reconcileAmbiguous: reconcileAmbiguousLarkOutbox,
+    ...(options.onOutboxRequeued ? { onRequeued: options.onOutboxRequeued } : {}),
+    ...(options.onOutboxAbandoned ? { onAbandoned: options.onOutboxAbandoned } : {}),
     onError: reportError,
     onLateResult: (attempt: OutboxAttempt, result: DurableOutboxDeliveryResult | Error) => {
       // Timeout already committed ambiguous. Only an exact delivered receipt
@@ -178,6 +206,7 @@ export function startDurableLarkPrimaryRuntime(
         dispatch: createDurableSessionControlDispatch({
           store: options.store,
           sessionOwnerId: session.ownerId,
+          ownsSessionLease: sessionKey => session.ownsLease(sessionKey),
           resolve: options.control.resolve,
         }),
         maxAttemptsFor: durableSessionControlMaxAttempts,
@@ -186,10 +215,11 @@ export function startDurableLarkPrimaryRuntime(
           ? {}
           : { intervalMs: options.control.intervalMs }),
         shutdownMs,
+        ...(options.control.onSettled ? { onSettled: options.control.onSettled } : {}),
         onError: reportError,
       })
     : undefined;
-  const ingress = startDurableLarkPrimaryIngress({
+  const leaderIngress = startDurableLarkPrimaryIngress({
     store: options.store,
     larkAppId: options.larkAppId,
     ...(options.ingressOwnerId ? { ownerId: options.ingressOwnerId } : {}),
@@ -197,10 +227,25 @@ export function startDurableLarkPrimaryRuntime(
       ? {}
       : { electionIntervalMs: options.ingressElectionIntervalMs }),
     shutdownMs,
+    ...(options.resolveOrderingKey ? { resolveOrderingKey: options.resolveOrderingKey } : {}),
     onLeadershipAcquired: options.onLeadershipAcquired,
     onLeadershipLost: options.onLeadershipLost,
+    ...(options.onIngressConflictKeptExisting
+      ? { onConflictKeptExisting: options.onIngressConflictKeptExisting }
+      : {}),
     onError: reportError,
   });
+  // A message this replica just persisted is claimed at once instead of on
+  // the inbox's next poll tick; other replicas keep polling as before.
+  const wakeInboxAfter = <T>(enqueued: Promise<T>): Promise<T> => enqueued.then(result => {
+    inbox.wake();
+    return result;
+  });
+  const ingress: DurableLarkPrimaryIngress = {
+    ...leaderIngress,
+    enqueueBeforeAck: input => wakeInboxAfter(leaderIngress.enqueueBeforeAck(input)),
+    enqueueClusterBeforeAck: input => wakeInboxAfter(leaderIngress.enqueueClusterBeforeAck(input)),
+  };
   let stopPromise: Promise<DurableLarkPrimaryRuntimeStopResult> | undefined;
   const ready = Promise.all([
     inbox.ready,

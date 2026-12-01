@@ -990,7 +990,11 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
       // Daemon providers own the Pod health snapshot/metrics. The dashboard's
       // narrow config/route provider must not race those reporters on one path.
       BOTMUX_COORDINATION_HEALTH_FILE: '',
-    }, { allowPrimary: true })
+    }, {
+      allowPrimary: true,
+      onProviderStderr: line => logger.warn(`[durable-provider] ${line}`),
+      onProviderWarning: message => logger.warn(`[durable-provider] ${message}`),
+    })
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'

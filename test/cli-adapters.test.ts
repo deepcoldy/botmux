@@ -848,6 +848,24 @@ describe('coco buildArgs', () => {
     expect(args).not.toContain('--session-id');
   });
 
+  it('resumes the recorded native conversation from the worker and the local command', () => {
+    const nativeId = '11111111-1111-4111-8111-111111111111';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--resume', nativeId]);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: nativeId }))
+      .toBe(`coco --resume ${nativeId}`);
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: false, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--session-id', 'sess-3']);
+  });
+
+  it('uses the original session ID when a stored value is not a session name', () => {
+    const value = 'another/session';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: value }).slice(0, 2))
+      .toEqual(['--resume', 'sess-3']);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: value }))
+      .toBe('coco --resume sess-3');
+  });
+
   it('disallows plan mode tools', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: false });
     // CoCo uses repeated --disallowed-tool flags
@@ -1967,6 +1985,8 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).toContain('ou_x');
     expect(args).toContain('--locale');
     expect(args).toContain('zh');
+    expect(args).not.toContain('--no-transport');
+    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
   });
 
   it('ignores model (mircli model is a global file, not a flag)', () => {

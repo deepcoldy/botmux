@@ -22,6 +22,7 @@ import { DEFAULT_TEAM_ID, getTeam } from '../src/services/team-store.js';
 import { registerDeployment, listFederatedDeployments } from '../src/services/federation-store.js';
 import { setBotOwner, getBotOwner } from '../src/services/bot-owner-store.js';
 import { claimPairing } from '../src/services/pairing-store.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 
 function url(p: string) { return new URL('http://x' + p); }
 
@@ -509,6 +510,7 @@ describe('handleFederationSpokeApi', () => {
 
   it('join-remote: posts local bots to the hub and stores the membership', async () => {
     writeBots([{ larkAppId: 'cli_me1', botOpenId: null, botName: '我的Bot', cliId: 'claude' }]);
+    recordBotUnionId(dataDir, 'cli_me1', 'on_learned_me');
     let captured: any = null;
     const fetcher = vi.fn(async (u: any, init: any) => {
       captured = { url: String(u), body: JSON.parse(init.body) };
@@ -525,6 +527,7 @@ describe('handleFederationSpokeApi', () => {
     expect(captured.url).toBe('http://hub:7891/api/federation/join'); // trailing slash normalized
     expect(captured.body.inviteCode).toBe('INV');
     expect(captured.body.deployment.bots.map((b: any) => b.larkAppId)).toEqual(['cli_me1']);
+    expect(captured.body.deployment.bots[0].botUnionId).toBe('on_learned_me');
     expect(captured.body.deployment.deploymentId).toMatch(/^dep_/);
     // membership stored
     const ms = listMemberships(dataDir);
