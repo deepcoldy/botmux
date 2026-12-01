@@ -284,7 +284,7 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
   );
 }
 
-function ConnectorsPage(props: { tab: ConnectorsTab }) {
+export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1223,7 +1223,7 @@ function ConnectorList(props: {
                   ) : null}
                   {destLabel ? <span>{destLabel}</span> : null}
                   <span>{verifyBadge}</span>
-                  <span>{c.loggingPolicy?.storePayload !== false ? tr('connectors.payloadLogged', { days: c.loggingPolicy?.retentionDays ?? 14 }) : tr('connectors.metadataOnly')}</span>
+                  {c.loggingPolicy?.storePayload === false ? <span>{tr('connectors.metadataOnly')}</span> : null}
                 </div>
               </div>
               <button className={`ghost connector-copy-button${copied ? ' copied' : ''}`} type="button" onClick={() => props.onCopy(c)}>{copied ? tr('connectors.copied') : tr('connectors.copy')}</button>

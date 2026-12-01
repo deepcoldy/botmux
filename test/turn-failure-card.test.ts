@@ -117,6 +117,21 @@ describe('shouldNotifyTurnFailure', () => {
       .toBe(false);
     expect(turnRetryOffer({ status: 'ambiguous', errorCode: 'antigravity_conversation_retired' }))
       .toBe('none');
+    // Antigravity newer explicit USER_INPUT supersedes an unfinalized turn
+    // (such as one waiting on a background task or subagent). The newer turn
+    // owns delivery, so surfacing a failure card is false-positive noise.
+    expect(shouldNotifyTurnFailure({ status: 'ambiguous', errorCode: 'antigravity_turn_superseded' }))
+      .toBe(false);
+    expect(turnRetryOffer({ status: 'ambiguous', errorCode: 'antigravity_turn_superseded' }))
+      .toBe('none');
+    // A `failed` terminal still notifies even if paired with the code.
+    expect(shouldNotifyTurnFailure({ status: 'failed', errorCode: 'antigravity_turn_superseded' }))
+      .toBe(true);
+    // Genuine screen-detected Antigravity interruptions must still surface.
+    expect(shouldNotifyTurnFailure({ status: 'ambiguous', errorCode: 'antigravity_interrupted' }))
+      .toBe(true);
+    expect(userAbortErrorCodes()).not.toContain('antigravity_interrupted');
+    expect(supersededByNewerInputErrorCodes()).not.toContain('antigravity_interrupted');
   });
 
   it('surfaces an unattributable abort rather than guessing', () => {
@@ -234,6 +249,8 @@ describe('turnRetryOffer', () => {
       'codex_turn_aborted:user_interrupt',
       'traex_turn_aborted:interrupted_by_user_unsafe',
       'grok_turn_cancelled',
+      'antigravity_conversation_retired',
+      'antigravity_turn_superseded',
     ]) {
       expect(turnRetryOffer({ status: 'ambiguous', errorCode })).toBe('none');
     }

@@ -34,7 +34,7 @@ export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 
   maxElements = ASK_CARD_ELEMENT_LIMIT): Array<Record<string, any>> {
   const { ask } = entry;
   if (hasAskForm(ask.questions)) {
-    const elements = buildAskFormElements(ask, locale, entry.result);
+    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt: embeddedPrompt });
     const stamp = roleStamper(ask.askId, ask.nonce);
     // Forms also end with the shared footer. Bind it to this Ask so a short
     // publisher can retain the host hint without reusing another Ask's footer.
