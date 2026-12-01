@@ -58,6 +58,8 @@ import { deploymentContinuationAuthority } from './deployment-continuation-autho
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
+import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
+import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
 import { captureCodexCleanupRelease, type CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
@@ -288,7 +290,7 @@ import { isStuckPageType } from './stuck-page-catalog.js';
 import { isKimiCacheExpiryAutoCompactEnabled, supportsKimiCacheExpiryAutoCompact } from './kimi-cache-expiry.js';
 import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMeansUnsent, stuckKeyResultText } from './stuck-warning-card.js';
 
-import { sandboxNamespaceNotice } from './system-bwrap.js';
+import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
@@ -311,7 +313,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
-import { absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
+import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -1727,7 +1729,7 @@ export interface WorkerPoolCallbacks {
       workerGeneration: number;
       disposition: 'queued_removed' | 'cli_fenced';
     },
-  ) => void;
+  ) => boolean;
   /** Called only after a durable ledger mutation was persisted and its worker
    * ACK was attempted. Runtime CLI-mismatch cleanup may now close the old
    * generation without abandoning a FIFO entry. */
@@ -2688,11 +2690,16 @@ export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined 
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= Date.now() ? { due: true } : {}) };
   }
+  const waiting = sessionWaiting(ds);
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const observed = sessionExecutionActivity(ds);
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
-  return streamCardExecutionLabel(cliId, observed, notifyQueue) ?? idleCardLabel(ds);
+  const activity = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (waiting && (waiting.reason !== 'model_capacity' || notifyQueue)) {
+    return activity ? { ...activity, waiting } : { waiting };
+  }
+  return activity ?? idleCardLabel(ds);
 }
 
 /** Push the current-turn execution observation to Dashboard rows. `null`
@@ -2701,7 +2708,23 @@ export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined 
 function publishExecutionActivityPatch(ds: DaemonSession): void {
   const row = composeRowFromActive(ds, { includeTokenUsage: false });
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
-    patch: { executionActivity: row.executionActivity ?? null, ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}) } } });
+    patch: { executionActivity: row.executionActivity ?? null,
+        waiting: row.waiting ?? null, ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}) } } });
+}
+
+function publishWaitingPatch(ds: DaemonSession): void {
+  dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
+    patch: { waiting: sessionWaiting(ds) ?? null } } });
+}
+
+/** Presentation-only edge fan-out. A telemetry/repaint failure must never block admission. */
+function publishWaitingStateChange(ds: DaemonSession): void {
+  try { publishWaitingPatch(ds); }
+  catch (error) { logger.debug(`[${tag(ds)}] Waiting Dashboard update failed: ${String(error)}`); }
+  try {
+    syncUsageRefreshTimer(ds);
+    refreshStreamingCardUsage(ds, { stateChange: true });
+  } catch (error) { logger.debug(`[${tag(ds)}] Waiting card update failed: ${String(error)}`); }
 }
 
 const TURN_EXPLICIT_MENTION_MAX = 64;
@@ -3045,21 +3068,38 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   try {
     if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
       const label = streamCardLabel(ds);
-      return !!label && typeof label === 'object' && 'activity' in label;
+      return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
     }
   } catch { /* missing config → default streaming → allowed */ }
   return true;
 }
 
-/** Re-render the current streaming card with the freshest usage snapshot. The
+/** Waiting paint has its own eligibility: no worker, native usage transcript,
+ *  or working status is required. It rides the SAME bounded 12s scheduler as
+ *  usage so enabling both never doubles Feishu PATCH traffic. */
+function waitingRefreshShouldRun(ds: DaemonSession): boolean {
+  if (ds.session.status !== 'active' || streamingCardDisabled(ds) || ds.suppressRecoveryCard
+    || ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
+  const label = streamCardLabel(ds);
+  if (!label || typeof label !== 'object' || !('waiting' in label) || !label.waiting) return false;
+  return sessionWaitingMatchesCardStatus(label.waiting.reason, effectiveCardRenderStatus(ds));
+}
+
+/** Re-render the current streaming card with usage and/or waiting timing. The
  *  interval tick is self-correcting: if the session no longer qualifies (turn
  *  settled, card gone, limit, etc.) it clears its own timer, bounding any missed
- *  explicit clear to a single interval. Reads with fresh:true so the periodic
- *  PATCH actually beats the cost reader's 15s reparse throttle. */
-export function refreshStreamingCardUsage(ds: DaemonSession): void {
-  if (!usageRefreshShouldRun(ds)) {
+ *  explicit clear to a single interval. Only a usage-qualified periodic tick
+ *  reads with fresh:true; waiting-only ticks reuse the cached usage snapshot. */
+export function refreshStreamingCardUsage(ds: DaemonSession, options?: { stateChange?: boolean }): void {
+  const usage = usageRefreshShouldRun(ds);
+  const waiting = waitingRefreshShouldRun(ds);
+  if (!usage && !waiting) {
     clearUsageRefreshTimer(ds);
-    return;
+    // State edges still repaint when usage is hidden, startup is pending, or
+    // the CLI has no native usage transcript. Keep exact card handoff fences.
+    if (!options?.stateChange || ds.session.status !== 'active' || streamingCardDisabled(ds)
+      || ds.suppressRecoveryCard || ds.streamCardPending || !ds.streamCardId
+      || ds.streamCardId === CARD_POSTING_SENTINEL) return;
   }
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
@@ -3084,9 +3124,9 @@ export function refreshStreamingCardUsage(ds: DaemonSession): void {
     cardUsageLimit(ds),
     writableTerminalLinkFor(ds),
     isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
-    // fresh:true — the whole point of the tick is to break the 15s throttle so
-    // the total/turn usage actually climbs on-screen every interval.
-    getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
+    // A periodic usage tick bypasses the reparse throttle. Waiting-only ticks
+    // and state edges reuse the cached snapshot and never force transcript I/O.
+    getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: usage && !options?.stateChange }),
     sessionRuntimeDisplayName(ds, botCfg),
     // Keep the Fast tier badge alive across the periodic refresh: this render
     // path fires every 12s while a turn works, so omitting it would drop the
@@ -3101,7 +3141,9 @@ export function refreshStreamingCardUsage(ds: DaemonSession): void {
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
   );
-  scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: ds.lastScreenStatus ?? 'working' });
+  scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: waiting && !usage
+    ? effectiveCardRenderStatus(ds)
+    : ds.lastScreenStatus ?? 'working' });
 }
 
 function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
@@ -3115,7 +3157,7 @@ function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
  *  lastScreenStatus assignment or streaming-card lifecycle change. This is the
  *  single choke point that makes the timer a state-boundary invariant. */
 export function syncUsageRefreshTimer(ds: DaemonSession): void {
-  if (usageRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
+  if (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
   else clearUsageRefreshTimer(ds);
 }
 
@@ -5522,7 +5564,11 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     ds.usageLimitPersistPending = true;
     persistStreamCardState(ds);
     ds.usageLimitPersistPending = false;
-    if (!wasReady) scheduleUsageLimitCardPatch(ds);
+    if (!wasReady) {
+      publishWaitingPatch(ds);
+      syncUsageRefreshTimer(ds);
+      scheduleUsageLimitCardPatch(ds);
+    }
     return;
   }
 
@@ -5544,6 +5590,8 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     } catch (error) {
       logger.warn(`Usage-limit retry state persistence failed: ${error instanceof Error ? error.message : error}`);
     }
+    publishWaitingPatch(ds);
+    syncUsageRefreshTimer(ds);
     scheduleUsageLimitCardPatch(ds);
   }, delayMs);
 }
@@ -7713,11 +7761,18 @@ function postTerminalSettleAlreadyApplied(ds: DaemonSession, turnId: string | un
     && (receipt.pending || receipt.delivered);
 }
 
+/** Exact inputs retired by the live worker without a turn_terminal. The map is
+ *  generation-scoped and never persisted. Re-admission removes its key; an open
+ *  native execution start independently protects the window before that ACK. */
+const supersededLiveTurnKeys = new WeakMap<DaemonSession, Map<string, number>>();
+
 /** A turn opened after the last terminal. `currentTurnId` is the newest turn
  *  the daemon admitted (beginNewTurn / re-fork), so a mismatch with the last
  *  terminal means the session is producing again. */
 function sessionHasLiveTurn(ds: DaemonSession): boolean {
-  return !!ds.currentTurnId && ds.currentTurnId !== ds.lastTurnTerminalTurnId;
+  if (!ds.currentTurnId || ds.currentTurnId === ds.lastTurnTerminalTurnId) return false;
+  if (hasOpenCurrentTurnExecution(ds)) return true;
+  return !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds));
 }
 
 /**
@@ -7737,6 +7792,10 @@ function isLiveWorkFrameAfterTerminal(
 ): boolean {
   if (ds.lastTurnTerminalStatus !== 'completed') return false;
   if (frame.directSubmit === true) return true;
+  // A residual frame from an already-completed turn (including a completed or
+  // absorbed host whose turnId differs from ds.lastTurnTerminalTurnId) is never
+  // new live work after the terminal.
+  if (frameMatchesCompletedTurn(ds, frame)) return false;
   if (frame.turnId && frame.turnId !== ds.lastTurnTerminalTurnId) return true;
   if (frame.turnId && frame.turnId === ds.lastTurnTerminalTurnId) {
     const baseline = completedTerminalTurns.get(ds)?.get(frame.turnId);
@@ -7788,30 +7847,67 @@ function frameMatchesCompletedTurn(
   const completedMap = completedTerminalTurns.get(ds);
   const baseline = completedMap?.get(frame.turnId);
   const isLastCompleted = ds.lastTurnTerminalStatus === 'completed' && ds.lastTurnTerminalTurnId === frame.turnId;
-  if (!baseline && !isLastCompleted) return false;
-  const completedAttempt = baseline ? baseline.attempt : ds.lastTurnTerminalDispatchAttempt;
-  if (completedAttempt !== undefined) {
-    if (frame.dispatchAttempt !== undefined) {
-      return frame.dispatchAttempt <= completedAttempt;
+  if (baseline || isLastCompleted) {
+    const completedAttempt = baseline ? baseline.attempt : ds.lastTurnTerminalDispatchAttempt;
+    if (completedAttempt !== undefined) {
+      if (frame.dispatchAttempt !== undefined) {
+        return frame.dispatchAttempt <= completedAttempt;
+      }
+      const hw = ds.turnDispatchAttemptHighWater;
+      if (hw?.turnId === frame.turnId && hw.dispatchAttempt > completedAttempt) return false;
+      const capture = currentCaptureIdentity(ds);
+      if (capture?.turnId === frame.turnId && capture.dispatchAttempt !== undefined
+        && capture.dispatchAttempt > completedAttempt) return false;
+      return true;
     }
-    const hw = ds.turnDispatchAttemptHighWater;
-    if (hw?.turnId === frame.turnId && hw.dispatchAttempt > completedAttempt) return false;
-    const capture = currentCaptureIdentity(ds);
-    if (capture?.turnId === frame.turnId && capture.dispatchAttempt !== undefined
-      && capture.dispatchAttempt > completedAttempt) return false;
+    // Completed terminal had no numeric attempt: any subsequent numeric retry
+    // frame (or post-terminal attempt high-water transition for the same turn)
+    // represents a fresh live retry, not residual viewport output.
+    if (frame.dispatchAttempt !== undefined) return false;
+    if (baseline) {
+      const hw = ds.turnDispatchAttemptHighWater;
+      if (hw?.turnId === frame.turnId && turnDispatchAttemptHighWaterTransition(ds) > baseline.hwTransition) {
+        return false;
+      }
+    }
     return true;
   }
-  // Completed terminal had no numeric attempt: any subsequent numeric retry
-  // frame (or post-terminal attempt high-water transition for the same turn)
-  // represents a fresh live retry, not residual viewport output.
-  if (frame.dispatchAttempt !== undefined) return false;
-  if (baseline) {
-    const hw = ds.turnDispatchAttemptHighWater;
-    if (hw?.turnId === frame.turnId && turnDispatchAttemptHighWaterTransition(ds) > baseline.hwTransition) {
-      return false;
+  // Host/absorbed-child ID mismatch: if the last completed terminal was an
+  // absorbed child turn (e.g. visible user turn absorbed into a silent
+  // scheduled host), residual frames tagged with that host turn belong to the
+  // same completed execution unless the host itself advanced to a newer retry.
+  if (ds.lastTurnTerminalStatus === 'completed' && ds.lastTurnTerminalTurnId) {
+    const execHost = ds.lastTurnTerminalExecutionHost;
+    const absorbedHost = execHost?.turnId === ds.lastTurnTerminalTurnId
+      ? { hostTurnId: execHost.hostTurnId, hostDispatchAttempt: execHost.hostDispatchAttempt }
+      : (typeof absorbedHostForTurn === 'function' ? absorbedHostForTurn(ds, ds.lastTurnTerminalTurnId) : undefined);
+    if (absorbedHost?.hostTurnId === frame.turnId) {
+      const completedHostAttempt = absorbedHost.hostDispatchAttempt;
+      if (completedHostAttempt !== undefined) {
+        if (frame.dispatchAttempt !== undefined) {
+          return frame.dispatchAttempt <= completedHostAttempt;
+        }
+        const hw = ds.turnDispatchAttemptHighWater;
+        if (hw?.turnId === frame.turnId && hw.dispatchAttempt > completedHostAttempt) return false;
+        const capture = currentCaptureIdentity(ds);
+        if (capture?.turnId === frame.turnId && capture.dispatchAttempt !== undefined
+          && capture.dispatchAttempt > completedHostAttempt) return false;
+        return true;
+      }
+      if (frame.dispatchAttempt !== undefined) return false;
+      const hw = ds.turnDispatchAttemptHighWater;
+      if (hw?.turnId === frame.turnId
+        && execHost?.turnId === ds.lastTurnTerminalTurnId
+        && execHost.hwTransition !== undefined
+        && turnDispatchAttemptHighWaterTransition(ds) > execHost.hwTransition) {
+        return false;
+      }
+      const capture = currentCaptureIdentity(ds);
+      if (capture?.turnId === frame.turnId && capture.dispatchAttempt !== undefined) return false;
+      return true;
     }
   }
-  return true;
+  return false;
 }
 
 /**
@@ -7981,7 +8077,8 @@ function settleStaleBusyCardStatus(
     if ((ds.backgroundTaskCount ?? 0) > 0) return false;
     if (ds.streamCardPending || ds.streamCardPendingTurnId) return false;
     if (!isRealStreamingCardId(ds.streamCardId)) return false;
-    if (turnId && ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+    if (turnId && ds.currentTurnId && ds.currentTurnId !== turnId
+      && !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))) return false;
     if (streamingCardDisabled(ds, turnId)) return false;
 
     // Display correction must not manufacture an execution idle edge: the
@@ -8008,7 +8105,8 @@ function settleStaleBusyCardStatus(
       && ds.lastTurnTerminalDispatchAttempt === terminalAttempt
       && receipt.revision === (ds.streamCardStatusRevision ?? 0)
       && !hasUnsettledAcceptedInput(ds) && !ds.usageLimit
-      && (ds.backgroundTaskCount ?? 0) === 0;
+      && (ds.backgroundTaskCount ?? 0) === 0
+      && !sessionHasLiveWorkAfterTerminal(ds);
     const accepted = scheduleCardPatch(ds, cardJson, turnId, {
       visibleStatus: 'idle',
       owns: ownsPatch,
@@ -8023,13 +8121,15 @@ function settleStaleBusyCardStatus(
         //  - the idle fence rejected it (a live-work frame moved the revision),
         //    so the card never went idle and we now render working directly;
         //  - it delivered idle first, then we repaint the current working state.
-        // buildStreamingCardJson reads the live lastScreenStatus ('working').
+        // Explicit working is required here: a suppressed silent-host idle frame
+        // may have left lastScreenStatus=idle while direct-submit is already live.
         if (receipt.repaintRequested
           && sessionHasLiveWorkAfterTerminal(ds)
           && isRealStreamingCardId(ds.streamCardId)) {
-          scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId);
+          scheduleCardPatch(ds, buildStreamingCardJson(ds, 'working'), turnId, { visibleStatus: 'working' });
         }
         receipt.repaintRequested = false;
+        if (delivered) cancelPostTerminalStatusSettle(ds);
       },
     });
     if (!accepted) { receipt.pending = false; return false; }
@@ -8066,7 +8166,8 @@ export function schedulePostTerminalStatusSettle(
   msg: Pick<Extract<WorkerToDaemon, { type: 'turn_terminal' }>, 'turnId' | 'status'>,
 ): void {
   try {
-    if (ds.currentTurnId && ds.currentTurnId !== msg.turnId) return;
+    if (ds.currentTurnId && ds.currentTurnId !== msg.turnId
+      && !isSupersededLiveTurn(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))) return;
     if (msg.status !== 'completed') {
       cancelPostTerminalStatusSettle(ds);
       postTerminalCardSettles.delete(ds);
@@ -10815,6 +10916,14 @@ export function writeSessionModelPin(
     try { sessionStore.updateSession(ds.session, { modelPinWrite: true }); }
     catch (error) { ds.session.modelPin = before; throw error; }
   }
+  // Persist the explicit choice first. A failed write must leave the running
+  // capacity fallback intact. Trigger/API overrides keep their original priority.
+  if (pin && ds.codexCapacityOverride) {
+    if (ds.spawnModelOverride === ds.codexCapacityOverride.model) {
+      ds.spawnModelOverride = ds.codexCapacityOverride.previousSpawnModelOverride;
+    }
+    delete ds.codexCapacityOverride;
+  }
   if (!pin) ds.modelPinCleared = true;
   else delete ds.modelPinCleared;
   callbacks?.onCodexCapacitySettle?.(ds, 'model_pin_changed');
@@ -11892,7 +12001,7 @@ async function prepareLiveRemoteWorkerClose(
   };
   // A live worker is preparing now: any earlier worker loss is history, and a
   // later one starts its own window.
-  riffWorkerGoneSince.delete(ds);
+  riffWorkerGoneSince.delete(ds.session.sessionId);
   let matchedCloseResult = false;
   const result = await new Promise<RemoteWorkerCloseResult>((resolve) => {
     let settled = false;
@@ -12634,12 +12743,17 @@ async function prepareRiffExplicitClose(
   return cancelWorkerlessRiffLineage(ds, session, backendType);
 }
 
-/** Cancel a worker-less Riff row's exact persisted task (idempotent HTTP
- * cancel) and re-check that the lineage did not move underneath it. */
+/** Cancel a worker-less Riff row's exact persisted task and re-check that the
+ * lineage did not move underneath it. A rejected cancel is not by itself proof
+ * that the task survives: after a successful earlier cancel (or a lost response)
+ * the thread listing may already prove it terminal. Fresh worker-less closes use
+ * that proof as a fallback. Uncertain reconciliation delegates it to its caller,
+ * which supplies the existing quiet-window and frozen-identity contracts. */
 async function cancelWorkerlessRiffLineage(
   ds: DaemonSession | undefined,
   session: Session,
   backendType: BackendType | undefined,
+  opts: { deferRejectedCancelProof?: boolean } = {},
 ): Promise<RemoteClosePreparation> {
   const taskId = session.riffParentTaskId;
   const durableBefore = sessionStore.getSession(session.sessionId);
@@ -12659,34 +12773,66 @@ async function cancelWorkerlessRiffLineage(
   }
   if (!taskId) return { ok: true };
 
+  const riffConfig = riffConfigForSession(ds, session);
   const cleanup = await cleanupExplicitSessionBacking({
     sessionId: session.sessionId,
     backendType,
     riffParentTaskId: taskId,
-    riffConfig: riffConfigForSession(ds, session),
+    riffConfig,
   });
   const closeLabel = ds ? tag(ds) : session.sessionId.slice(0, 8);
+  let terminalProofAfterRejection = false;
   if (!cleanup.ok) {
-    logger.warn(
-      `[${closeLabel}] explicit close refused: ${cleanup.kind}; `
-      + `Riff task ${taskId} remains active and retryable`,
-    );
-    return {
-      ok: false,
-      error: cleanup.kind === 'riff_config_missing' ? 'riff_config_missing' : 'riff_cancel_failed',
-      retryable: true,
-      taskId,
-    };
+    if (cleanup.kind === 'riff_config_missing' || opts.deferRejectedCancelProof) {
+      logger.warn(
+        `[${closeLabel}] explicit close refused: ${cleanup.kind}; `
+        + `Riff task ${taskId} remains active and retryable`,
+      );
+      return {
+        ok: false,
+        error: cleanup.kind === 'riff_config_missing' ? 'riff_config_missing' : 'riff_cancel_failed',
+        retryable: true,
+        taskId,
+      };
+    }
+    const proof = await proveRiffThreadStopped({
+      threadId: session.sessionId,
+      riffConfig,
+      knownTaskIds: [taskId],
+      quietSinceMs: riffWorkerlessProofQuietSince(session),
+      maxWaitMs: RIFF_RECONCILE_MAX_QUIET_WAIT_MS,
+    });
+    if (!proof.ok) {
+      logger.warn(
+        `[${closeLabel}] explicit close cancel was rejected and the thread was not proven stopped: `
+        + `${proof.kind}${proof.taskId ? ` (task ${proof.taskId})` : ''}${proof.error ? `: ${proof.error}` : ''}`,
+      );
+      return {
+        ok: false,
+        error: proof.kind === 'riff_thread_quiet_period_pending'
+          ? 'riff_close_reconcile_wait'
+          : 'riff_cancel_failed',
+        retryable: true,
+        taskId: proof.taskId ?? taskId,
+      };
+    }
+    terminalProofAfterRejection = true;
+    if (proof.cancelledTaskIds.length > 0) {
+      logger.warn(
+        `[${closeLabel}] Riff thread still had running task(s) after the lineage cancel was rejected; `
+        + `cancelled ${proof.cancelledTaskIds.join(', ')}`,
+      );
+    }
   }
-  if (cleanup.kind !== 'cancelled_riff') return { ok: true };
+  if (cleanup.kind !== 'cancelled_riff' && !terminalProofAfterRejection) return { ok: true };
 
   const latest = sessionStore.getSession(session.sessionId);
   const latestTaskId = latest?.riffParentTaskId;
   const runtimeTaskId = ds?.session.riffParentTaskId;
-  if (!latest || latest.status !== 'active' || latestTaskId !== cleanup.taskId
-      || (ds && runtimeTaskId !== cleanup.taskId)) {
+  if (!latest || latest.status !== 'active' || latestTaskId !== taskId
+      || (ds && runtimeTaskId !== taskId)) {
     logger.warn(
-      `[${closeLabel}] explicit close cancelled stale Riff task ${cleanup.taskId}, `
+      `[${closeLabel}] explicit close prepared stale Riff task ${taskId}, `
       + `but runtime/durable lineage or status changed to `
       + `${runtimeTaskId ?? 'none'}/${latestTaskId ?? 'none'}/${latest?.status ?? 'missing'}; retry required`,
     );
@@ -12694,12 +12840,16 @@ async function cancelWorkerlessRiffLineage(
       ok: false,
       error: 'riff_task_changed',
       retryable: true,
-      taskId: latestTaskId ?? runtimeTaskId ?? cleanup.taskId,
+      taskId: latestTaskId ?? runtimeTaskId ?? taskId,
     };
   }
 
-  logger.info(`[${closeLabel}] Riff task ${cleanup.taskId} cancellation prepared for explicit close`);
-  return { ok: true, taskId: cleanup.taskId };
+  logger.info(
+    terminalProofAfterRejection
+      ? `[${closeLabel}] Riff task ${taskId} terminal thread proof prepared for explicit close after cancel rejection`
+      : `[${closeLabel}] Riff task ${taskId} cancellation prepared for explicit close`,
+  );
+  return { ok: true, taskId };
 }
 
 /** A Riff session whose `uncertain` close fence is being reconciled right now
@@ -12707,23 +12857,36 @@ async function cancelWorkerlessRiffLineage(
  * late result out even while the fence briefly reads `uncertain` again. */
 const riffCloseReconcileInFlight = new WeakSet<DaemonSession>();
 
-/** When the last worker process of a fenced Riff session was seen gone. A
- * request that worker had already sent can still create a task after this, so
- * the thread is only trusted once that window has passed
- * (proveRiffThreadStopped `quietSinceMs`). Kept across reconcile retries so a
- * retry never waits the window out again; reset when a live worker prepares. */
-const riffWorkerGoneSince = new WeakMap<DaemonSession, { atMs: number }>();
+/** When the last worker process of a Riff session was seen gone. A request
+ * that worker had already sent can still create a task after this, so a thread
+ * is trusted only after this quiet window. Keyed by session id so a fresh close
+ * after daemon restart can establish the window and retain it across retries;
+ * live prepare resets it and only a successful durable close removes it. */
+const riffWorkerGoneSince = new Map<string, { atMs: number }>();
 
-/** Start (or, on an observed exit, restart) the window for a fenced Riff
- * session that just lost a worker process. Called as soon as the loss is seen
- * (the exit handler, or a reconcile that finds none), so a close made long
- * after a crash need not wait at all. */
+/** Start (or, on an observed exit, restart) the quiet window for a Riff session
+ * whose worker is gone. Called for every current Riff worker exit, and by a
+ * worker-less close that has no reliable prior timestamp (including daemon
+ * restart). A later close reuses the original start instead of postponing the
+ * proof forever. */
 function noteRiffCloseWorkerGone(ds: DaemonSession, opts: { exited?: boolean } = {}): void {
   if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'riff') return;
+  const sessionId = ds.session.sessionId;
   // An observed exit is the definitive moment the process could no longer
   // send anything; any other sighting only starts the clock once.
-  if (!opts.exited && riffWorkerGoneSince.has(ds)) return;
-  riffWorkerGoneSince.set(ds, { atMs: Date.now() });
+  if (!opts.exited && riffWorkerGoneSince.has(sessionId)) return;
+  riffWorkerGoneSince.set(sessionId, { atMs: Date.now() });
+}
+
+/** Quiet-window start for a fresh rejected-cancel proof. Reuse an observed
+ * worker exit when available; otherwise (including an offline row after daemon
+ * restart) establish one now and keep it across close retries. */
+function riffWorkerlessProofQuietSince(session: Session): number {
+  const existing = riffWorkerGoneSince.get(session.sessionId);
+  if (existing) return existing.atMs;
+  const atMs = Date.now();
+  riffWorkerGoneSince.set(session.sessionId, { atMs });
+  return atMs;
 }
 
 /** Worker processes of this session that are no longer usable but have not
@@ -12942,20 +13105,27 @@ async function reconcileUncertainRiffClose(
     }
     holdFence('preparing');
     logger.warn(`[${tag(ds)}] explicit close reconciles uncertain Riff close ${requestId} without a worker`);
-    const prepared = await cancelWorkerlessRiffLineage(ds, ds.session, 'riff');
+    const initial = await cancelWorkerlessRiffLineage(ds, ds.session, 'riff', {
+      deferRejectedCancelProof: true,
+    });
     if (!holdsFence()) return refuse('fence_changed_during_cancel');
-    if (!prepared.ok) {
+    if (!initial.ok && initial.error !== 'riff_cancel_failed') {
       keepUncertain();
-      return prepared;
+      return initial;
     }
+    // A rejected lineage cancel must still reach the thread proof below. The
+    // failed preparation carries the exact task id it attempted, so the proof
+    // remains anchored even when an earlier cancel already made it terminal.
+    const preparedTaskId = initial.taskId;
     // Riff's listing is owner-scoped, so an empty answer under a different
     // identity reads exactly like "nothing running". With a recorded lineage
-    // that is checked directly (the listing must contain it, and the cancel
-    // above just reached it). Without one, the only anchor is that the bot's
-    // endpoint and identity are still the ones this session's worker ran with.
+    // that is checked directly (the listing must contain it, which anchors the
+    // owner even when its duplicate cancel was rejected). Without one, the only
+    // anchor is that the bot's endpoint and identity are still the ones this
+    // session's worker ran with.
     const frozenRiffConfig = riffConfigFrozenAtFork(ds);
     const liveRiffConfig = riffConfigForSession(ds, ds.session);
-    const identityAnchoredByLineage = !!prepared.taskId;
+    const identityAnchoredByLineage = !!preparedTaskId;
     const proofConfig = identityAnchoredByLineage ? liveRiffConfig : frozenRiffConfig;
     // The daemon calls Riff with its own process env, while the worker ran
     // with the bot's filtered one (a strict envPolicy drops e.g. the lane
@@ -12983,8 +13153,8 @@ async function reconcileUncertainRiffClose(
     const proof = await proveRiffThreadStopped({
       threadId: ds.session.sessionId,
       riffConfig: proofConfig,
-      ...(prepared.taskId ? { knownTaskIds: [prepared.taskId] } : {}),
-      quietSinceMs: riffWorkerGoneSince.get(ds)!.atMs,
+      ...(preparedTaskId ? { knownTaskIds: [preparedTaskId] } : {}),
+      quietSinceMs: riffWorkerGoneSince.get(ds.session.sessionId)!.atMs,
       maxWaitMs: RIFF_RECONCILE_MAX_QUIET_WAIT_MS,
     });
     if (!holdsFence()) return refuse('fence_changed_during_thread_check');
@@ -13007,14 +13177,18 @@ async function reconcileUncertainRiffClose(
         ...((proof.taskId ?? fenceTaskId) ? { taskId: (proof.taskId ?? fenceTaskId)! } : {}),
       };
     }
-    if (ds.session.riffParentTaskId !== prepared.taskId) {
+    const latest = sessionStore.getSession(ds.session.sessionId);
+    const latestTaskId = latest?.riffParentTaskId;
+    const runtimeTaskId = ds.session.riffParentTaskId;
+    if (!latest || latest.status !== 'active' || latestTaskId !== preparedTaskId
+        || runtimeTaskId !== preparedTaskId) {
       keepUncertain();
       return {
         ok: false,
         error: 'riff_task_changed',
         retryable: true,
-        ...((ds.session.riffParentTaskId ?? prepared.taskId)
-          ? { taskId: (ds.session.riffParentTaskId ?? prepared.taskId)! }
+        ...((runtimeTaskId ?? latestTaskId ?? preparedTaskId)
+          ? { taskId: (runtimeTaskId ?? latestTaskId ?? preparedTaskId)! }
           : {}),
       };
     }
@@ -13031,9 +13205,9 @@ async function reconcileUncertainRiffClose(
     ds.remoteCloseState = {
       phase: 'prepared',
       requestId,
-      ...(prepared.taskId ? { taskId: prepared.taskId } : {}),
+      ...(preparedTaskId ? { taskId: preparedTaskId } : {}),
     };
-    return prepared;
+    return { ok: true, ...(preparedTaskId ? { taskId: preparedTaskId } : {}) };
   } catch (err) {
     // Never leave this reconciliation's `preparing` behind: nothing would ever
     // move it again (it is not `uncertain`, so no close reconciles it).
@@ -13931,6 +14105,45 @@ function acceptedInputTurnKey(turnId: string, dispatchAttempt: number | undefine
   return `${turnId}\0${dispatchAttempt ?? ''}`;
 }
 
+function currentTurnDispatchAttempt(ds: DaemonSession): number | undefined {
+  return ds.currentTurnId && ds.turnDispatchAttemptHighWater?.turnId === ds.currentTurnId
+    ? ds.turnDispatchAttemptHighWater.dispatchAttempt
+    : undefined;
+}
+
+function hasOpenCurrentTurnExecution(ds: DaemonSession): boolean {
+  if (!ds.currentTurnId) return false;
+  for (const [executionKey, execution] of ds.replyExecutionStarts ?? []) {
+    if (execution.workerGeneration !== ds.workerGeneration || execution.completed) continue;
+    const [executionTurnId] = JSON.parse(executionKey) as [string, number | null];
+    if (executionTurnId === ds.currentTurnId) return true;
+  }
+  return false;
+}
+
+function isSupersededLiveTurn(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
+  const generation = supersededLiveTurnKeys.get(ds)?.get(acceptedInputTurnKey(turnId, dispatchAttempt));
+  return generation !== undefined && generation === ds.workerGeneration;
+}
+
+function noteSupersededLiveTurn(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  workerGeneration: number,
+): void {
+  const keys = supersededLiveTurnKeys.get(ds) ?? new Map<string, number>();
+  supersededLiveTurnKeys.set(ds, keys);
+  const key = acceptedInputTurnKey(turnId, dispatchAttempt);
+  keys.delete(key);
+  keys.set(key, workerGeneration);
+  while (keys.size > ACCEPTED_INPUT_SETTLED_LIMIT) {
+    const oldest = keys.keys().next().value;
+    if (oldest === undefined) break;
+    keys.delete(oldest);
+  }
+}
+
 function noteSettledInputTurn(ds: DaemonSession, key: string): void {
   const settled = ds.settledInputTurns ?? (ds.settledInputTurns = new Map());
   // Refresh insertion order so the cap evicts the oldest settled dedupe fact.
@@ -13960,6 +14173,9 @@ function noteAcceptedInputTurn(
   // retry, not new work. Only an EXACT settled key proves that: an older
   // attempt's terminal says nothing about this identity.
   if (ds.settledInputTurns?.has(key)) return;
+  // Only a genuinely re-accepted input revokes its supersession. A duplicate
+  // ACK for a terminal-like drop returned above and cannot reopen live work.
+  supersededLiveTurnKeys.get(ds)?.delete(key);
 
   if (dispatchAttempt !== undefined) {
     // A receipt observed earlier without an attempt belongs to this same
@@ -14051,6 +14267,7 @@ function settleAcceptedInputTurn(
 
 /** The worker generation is ending; its accepted queue dies with it. */
 function clearAcceptedInputTurns(ds: DaemonSession): void {
+  supersededLiveTurnKeys.delete(ds);
   ds.acceptedInputTurns = undefined;
   ds.settledInputTurns = undefined;
   ds.acceptedInputOverflow = undefined;
@@ -15884,6 +16101,12 @@ async function closeSessionBody(
     }
   }
 
+  // Keep the quiet-window start through every failed prepare/commit retry. It
+  // becomes irrelevant only after the Riff close has durably committed (or was
+  // already closed); deleting it earlier would restart the window after a disk
+  // failure and could postpone convergence forever.
+  if (isOwnedRiffClose) riffWorkerGoneSince.delete(sessionId);
+
   if (ds) {
     disposeOrdinaryTurnRecovery(ds.session);
     disposeReadonlyTaskContinuation(ds.session);
@@ -16848,6 +17071,8 @@ function clearWorkerRuntimeProvenance(ds: DaemonSession, worker?: ChildProcess |
   pendingStreamingCardPatchVisibleStatus.delete(ds);
   inFlightStreamingCardPatchVisibleStatus.delete(ds);
   completedTerminalTurns.delete(ds);
+  ds.lastTurnTerminalExecutionHost = undefined;
+  ds.lastScreenStatusFromSuppressedFrame = undefined;
   traexRuntimeDeferredNotice.delete(ds.session.sessionId);
   postTerminalDirectSubmitSessions.delete(ds);
   clearDedupReconcileRetryTimer(ds);
@@ -19012,6 +19237,7 @@ async function forkFromSource(
       // Explicit per-trigger model override travels with the runtime session, so a
       // fork of a trigger session launches on the same model the caller asked for.
       ...(ds.spawnModelOverride ? { spawnModelOverride: ds.spawnModelOverride } : {}),
+      ...(ds.codexCapacityOverride ? { codexCapacityOverride: { ...ds.codexCapacityOverride } } : {}),
     };
 
     // First owner wins: a concurrent creator (another /resume or /fork copy, an
@@ -22553,6 +22779,13 @@ function forkWorkerPrepared(
     }
   }
   const admission = checkWorkerAdmission(readGlobalConfig().worker);
+  if (admission.allowed) {
+    let recoveringMemoryWait = false;
+    try { recoveringMemoryWait = sessionWaiting(ds)?.reason === 'host_memory'; }
+    catch (error) { logger.debug(`[${tag(ds)}] Waiting recovery probe failed: ${String(error)}`); }
+    clearMemoryWaiting(ds);
+    if (recoveringMemoryWait) publishWaitingStateChange(ds);
+  }
   for (const warning of admission.pressure.warnings) {
     if (hostPressureWarningsLogged.has(warning)) continue;
     hostPressureWarningsLogged.add(warning);
@@ -22560,6 +22793,8 @@ function forkWorkerPrepared(
   }
   if (!admission.allowed) {
     const notifyBlocked = (decision: WorkerAdmissionDecision, reclaimed: number): void => {
+      recordMemoryWaiting(ds, opts.memoryNoticeAudience === 'owner-only' ? initTurnId : fallbackTurnId(ds, initTurnId));
+      publishWaitingStateChange(ds);
       const reason = decision.reasons.join('; ');
       logger.warn(`[${tag(ds)}] Worker admission blocked by memory pressure: ${reason}`);
       if (reclaimed > 0) logger.info(`[${tag(ds)}] Memory admission reclaimed ${reclaimed} idle session(s)`);
@@ -22571,7 +22806,8 @@ function forkWorkerPrepared(
       // A missing turn id does not prove a background fork: voice-card actions
       // and terminal/dashboard wakes rely on the session's current reply target.
       const blockedTurnId = fallbackTurnId(ds, initTurnId);
-      const retry = tr('worker.memory_admission_unavailable', undefined, botLocale(botCfg));
+      const retry = tr('card.wait.host_memory', undefined, botLocale(botCfg)) + ' · '
+        + tr('card.wait.hint.host_memory', undefined, botLocale(botCfg));
       if (opts.onAdmissionBlocked) {
         opts.onAdmissionBlocked({
           content: retry,
@@ -26406,6 +26642,8 @@ function setupWorkerHandlers(
           if (msg.turnId) promoteTypeAheadPromptTurn(ds, msg.turnId);
           if (msg.turnId) activateStartingCardHealth(ds, msg.turnId);
           if (cardWasWaiting && !streamingCardTurnQueued(ds)) {
+            publishWaitingPatch(ds);
+            syncUsageRefreshTimer(ds);
             // The waiting turn has become the terminal producer. Repaint even
             // when the worker remains working→working and no status edge would
             // otherwise wake the card: this immediately removes the predecessor
@@ -26545,6 +26783,56 @@ function setupWorkerHandlers(
         // a later terminal GC once no live structure names it (and always on
         // teardown); a small retention lag beats a fail-closed 77 window.
         collectSessionTurnGarbage(ds);
+        break;
+      }
+      case 'turn_input_superseded': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored turn_input_superseded from stale worker generation`);
+          break;
+        }
+        // Internal settlement for a previously committed/submitted turn whose
+        // bridge attribution was dropped or retired without emitting a
+        // turn_terminal (e.g. head-of-line drop, expired unstarted mark,
+        // rate-limited skip, failed non-durable mark). Release ONLY the exact
+        // (turnId, dispatchAttempt) obligation from acceptedInputTurns without
+        // touching other live turns, durable delivery state, or user notices.
+        // If the dropped input is the current display turn, the exact marker
+        // below also re-arms its existing card's post-terminal settlement.
+        const rememberTerminal = msg.rememberTerminal !== false;
+        settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, rememberTerminal);
+        const supersededCurrent = ds.currentTurnId === msg.turnId
+          && currentTurnDispatchAttempt(ds) === msg.dispatchAttempt;
+        noteSupersededLiveTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        if (supersededCurrent) {
+          // A normal busy frame may have opened a live-work epoch after the
+          // previous terminal. It ends with this drop; an explicit Web Terminal
+          // direct-submit is independent real work and must stay protected.
+          if (!postTerminalDirectSubmitSessions.has(ds)) closePostTerminalLiveWorkEpisode(ds);
+          const terminalTurnId = ds.lastTurnTerminalTurnId;
+          if (ds.lastTurnTerminalStatus === 'completed' && terminalTurnId && terminalTurnId !== msg.turnId) {
+            schedulePostTerminalStatusSettle(ds, { turnId: terminalTurnId, status: 'completed' });
+          }
+        }
+        // Terminal-like attempt-less supersession needs an EXACT tombstone for
+        // late starts, not the legacy null wildcard that also fences numeric
+        // retries by timestamp. Reconfirmable drops write neither kind.
+        retireReplyExecutionStarts(ds, workerGeneration, {
+          turnId: msg.turnId,
+          dispatchAttempt: msg.dispatchAttempt,
+          recordTombstone: rememberTerminal,
+          exactAttemptlessTombstone: msg.dispatchAttempt === undefined,
+          predicate: (_key, _turnId, executionAttempt) =>
+            executionAttempt === (msg.dispatchAttempt ?? null),
+        });
+        if (ownsLifecycleMutation()) cliNotices.finish(msg.turnId, msg.dispatchAttempt);
+        logger.debug(
+          `[${t}] Settled superseded input turn=${msg.turnId.substring(0, 12)} `
+          + `attempt=${msg.dispatchAttempt ?? '-'} reason=${msg.reason}`,
+        );
         break;
       }
       case 'admit_scheduled_input': {
@@ -26696,9 +26984,13 @@ function setupWorkerHandlers(
             execution.lastDashboardPublishedAtMs = Date.now();
             publishExecutionActivityPatch(ds);
           }
-          if (changed && sessionCliId(ds, getBot(ds.larkAppId).config) === 'traex') {
-            syncUsageRefreshTimer(ds);
-            refreshStreamingCardUsage(ds);
+          if (changed) {
+            try {
+              syncUsageRefreshTimer(ds);
+              refreshStreamingCardUsage(ds, { stateChange: true });
+            } catch (error) {
+              logger.debug(`[${t}] Waiting presentation update failed: ${String(error)}`);
+            }
           }
         }
         cliNotices.progress(msg.turnId, msg.dispatchAttempt, workerGeneration, msg.stage);
@@ -26716,6 +27008,9 @@ function setupWorkerHandlers(
         const previousExecution = starts.get(key);
         /** Exact terminals survive even when their native start has not arrived yet. */
         const exactTerminal = ds.replyExecutionTerminals?.has(JSON.stringify([workerGeneration, msg.turnId, msg.dispatchAttempt ?? null]));
+        /** Terminal-like supersession of the exact attempt-less execution. */
+        const exactAttemptlessSupersession = msg.dispatchAttempt === undefined
+          && ds.replyExecutionAttemptlessSupersessions?.has(JSON.stringify([workerGeneration, msg.turnId]));
         /** A legacy terminal without an attempt also retires starts timestamped before its receipt. */
         const legacyTerminalAt = ds.replyExecutionTerminals?.get(JSON.stringify([workerGeneration, msg.turnId, null]));
         /** A new attempt beginning after a legacy terminal is a fresh execution. */
@@ -26728,7 +27023,7 @@ function setupWorkerHandlers(
         const retiredSameAttempt = previousExecution?.completed === true
           && previousExecution.workerGeneration === workerGeneration
           && (previousExecution.completedByTerminal === true || msg.startedAtMs <= previousExecution.startedAtMs);
-        if (exactTerminal || predatesLegacyTerminal || retiredSameAttempt) {
+        if (exactTerminal || exactAttemptlessSupersession || predatesLegacyTerminal || retiredSameAttempt) {
           break;
         }
         beginCliNotice(msg.turnId, msg.dispatchAttempt);
@@ -26957,13 +27252,29 @@ function setupWorkerHandlers(
           }
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
+        let retiredReasoning = false;
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
-            if (effectiveCliId === 'grok') ds.activeReasoningEffort = undefined;
+            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode') ds.activeReasoningEffort = undefined;
           }
-          scheduleActiveRuntimePatch(ds);
+          retiredReasoning = true;
+        } else if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeReasoningEffort !== undefined) {
+          ds.activeReasoningEffort = undefined;
+          retiredReasoning = true;
         }
+        // AtomCode's model is observed only over the ACP runtime channel. A
+        // respawned runner owns a fresh AtomcodeAcpSession; when its first
+        // resume response omits the model option that session skips the empty
+        // runtime announcement, so without this boundary clear the previous
+        // generation's live activeModel would remain on the card indefinitely.
+        // Until the new ACP reading arrives the card falls back to the frozen
+        // launch model (withCardRuntimeIdentity's ds.session.model fallback).
+        if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeModel !== undefined) {
+          ds.activeModel = undefined;
+          retiredReasoning = true;
+        }
+        if (retiredReasoning) scheduleActiveRuntimePatch(ds);
         break;
       }
       case 'queued_activation_submitted': {
@@ -27668,6 +27979,7 @@ function setupWorkerHandlers(
         // 2026-09-11-command-router §5). The generation counter is monotonic —
         // clears below never touch it — so a cascade sequencer can capture it
         // and wait for the NEXT set instead of trusting a stale `true`.
+        const waitingBeforeReady = sessionWaiting(ds);
         ds.cliReady = true;
         ds.cliReadyGeneration = (ds.cliReadyGeneration ?? 0) + 1;
         if (ds.lastScreenStatus === 'interrupted' && !ds.cliStartupFailureReason) {
@@ -27688,6 +28000,7 @@ function setupWorkerHandlers(
             sessionStore.updateSession(ds.session);
           }
         }
+        if (waitingBeforeReady?.reason === 'cli_start') publishWaitingStateChange(ds);
         logger.info(`[${t}] ${sessionCliDisplayName(ds, botCfg)} is ready for input`);
         backendOutage.onPromptReady(ds.session.sessionId);
         // 到了 prompt 不等于恢复健康：CLI 可能每收到一条（被重投的）输入就退出，
@@ -28495,7 +28808,20 @@ function setupWorkerHandlers(
           directSubmit: msg.directSubmit,
           hasBackgroundTasks,
         });
-        if (!stalePostTerminalBusy) cancelPostTerminalStatusSettle(ds);
+        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
+          || streamingCardDisabled(ds, msg.turnId);
+        // Per-turn non-card sources (silent/managed/substitute/pending-trigger)
+        // must not open postTerminalLiveWorkAt against another visible turn's
+        // card, whereas session-wide card-off modes (disableStreamingCard,
+        // privateReply, noCardChats) STILL track real live work (e.g. Web
+        // Terminal directSubmit and isForkSourceBusy).
+        const framePerTurnNonCard = frameAuxUiSuppressed
+          || isSubstituteTurn(ds, msg.turnId)
+          || hasPendingTriggerStreamingCard(ds, msg.turnId);
+        // Do NOT cancel the post-terminal fallback here: a frame that will skip
+        // card writes (managedAuxUiSuppressed / streamingCardDisabled /
+        // hasPendingTriggerStreamingCard) must not disarm the 2s settle timer.
         // A non-starting frame from the current turn's newer attempt must advance
         // attempt identity before health matching. Restrict this to the current
         // turn so a late predecessor can never move the global high-water back.
@@ -28507,12 +28833,15 @@ function setupWorkerHandlers(
           && screenTurnAllowedForStartingCardHealth(msg.turnId, msg.dispatchAttempt, screenTurnId)
           && noteStartingCardHealthFrame(ds, msg.turnId, projectedScreenStatus, msg.dispatchAttempt);
         const prevStatus = ul.prevStatus;
+        const prevStatusFromSuppressed = ds.lastScreenStatusFromSuppressedFrame === true;
         const prevBackgroundTaskCount = ds.backgroundTaskCount;
         const prevActiveTurnSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
         const prevLabel = streamCardLabel(ds);
+        const prevWaiting = sessionWaiting(ds);
         const prevActivity = typeof prevLabel === 'object' && 'activity' in prevLabel ? prevLabel.activity : undefined;
         ds.lastScreenContent = msg.content;
         ds.lastScreenStatus = projectedScreenStatus;
+        ds.lastScreenStatusFromSuppressedFrame = frameAuxUiSuppressed || frameCardDisabled;
         const frameTargetsTerminatedTurn = !!screenTurnId
           && ds.lastTurnTerminalStatus !== undefined
           && ds.lastTurnTerminalTurnId === screenTurnId
@@ -28550,9 +28879,13 @@ function setupWorkerHandlers(
           workersWithLiveWorkingStatus.delete(worker);
         }
         // Open/record the post-terminal live-work epoch for a direct-submit,
-        // newer-turn or newer-attempt busy frame. Idempotent; keepalive and
-        // residual frames (stalePostTerminalBusy) never reach here as live work.
-        if (!stalePostTerminalBusy && POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus)) {
+        // newer-turn or newer-attempt busy frame. Idempotent; keepalive,
+        // residual frames (stalePostTerminalBusy), and per-turn non-card
+        // sources (silent/managed/substitute) never reach here as live work,
+        // while card-off sessions (disableStreamingCard / privateReply) still
+        // record real live work for isForkSourceBusy and directSubmit.
+        if (!stalePostTerminalBusy && !framePerTurnNonCard
+          && POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus)) {
           notePostTerminalLiveWork(ds, {
             turnId: msg.turnId,
             dispatchAttempt: msg.dispatchAttempt,
@@ -28603,11 +28936,13 @@ function setupWorkerHandlers(
         // Worker observations, so stale frames carry facts as truly as live ones.
         noteIdleAutoCompactTranscriptClock(ds, msg);
         stampIdleSinceAt(ds, prevStatus);
-        // Stale post-terminal busy frames must not move the card revision: a
-        // bump here would invalidate the in-flight post-terminal idle
-        // correction's write fence (its receipt pins this revision). The card
-        // write segment below is skipped for the same reason.
-        if (!stalePostTerminalBusy) bumpStreamCardStatusRevision(ds);
+        // Stale post-terminal busy frames and card-suppressed frames must not
+        // move the card revision: a bump here would invalidate an in-flight
+        // post-terminal idle correction's write fence (its receipt pins this
+        // revision) without writing the card themselves.
+        if (!stalePostTerminalBusy && !frameAuxUiSuppressed && !frameCardDisabled) {
+          bumpStreamCardStatusRevision(ds);
+        }
         // The onScreenStatus bridge repaints card elements and notifies
         // workflow wake state. A stale busy frame has nothing new to publish —
         // the turn already settled and a real idle frame (not gated) owns the
@@ -28640,11 +28975,20 @@ function setupWorkerHandlers(
         // live card + UI gates); only the clear needs to be unconditional here.
         if (ds.lastScreenStatus !== 'working') clearUsageRefreshTimer(ds);
 
+        const nextWaiting = sessionWaiting(ds);
+        const waitingChanged = prevWaiting?.reason !== nextWaiting?.reason
+          || prevWaiting?.sinceMs !== nextWaiting?.sinceMs;
+
         // Dashboard: publish a patch only when status truly transitioned, so
         // SSE clients reflect real state changes (starting → working → idle)
         // without flooding on every PTY tick. The screen analyzer is the
         // upstream debouncer — by the time we get here, status flips are
         // already coarse-grained.
+        if (!stalePostTerminalBusy && waitingChanged && prevStatus === ds.lastScreenStatus) {
+          // Capacity/activity can change while status remains working. Publish
+          // the shared observation even when card notification is disabled.
+          publishExecutionActivityPatch(ds);
+        }
         if (prevStatus !== ds.lastScreenStatus) {
           ds.lastPublishedActiveTurnSilentSchedule = nextActiveTurnSilentSchedule;
           // fresh:true —— 这是「状态边沿触发的 refresh 读」，transcript 此刻刚追加完
@@ -28673,6 +29017,7 @@ function setupWorkerHandlers(
                 // Leaving working clears the previous turn's activity; entering it
                 // carries the new turn's (null survives JSON, undefined would not).
                 executionActivity: dashboardRow.executionActivity ?? null,
+                waiting: dashboardRow.waiting ?? null,
                 // Live background work is also a kanban keep-on-board fact.
                 // Null clears an earlier count when the worker stops reporting it.
                 backgroundTaskCount: ds.backgroundTaskCount ?? null,
@@ -28768,7 +29113,89 @@ function setupWorkerHandlers(
         // (sessionHasLiveTurn) or a real idle/limited frame clears this gate.
         if (stalePostTerminalBusy) break;
 
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) { clearUsageRefreshTimer(ds); break; }
+        const visibleTurnId = ds.currentTurnId;
+        const visibleDispatchAttempt = visibleTurnId
+          ? (ds.lastTurnTerminalTurnId === visibleTurnId
+              ? ds.lastTurnTerminalDispatchAttempt
+              : (ds.turnDispatchAttemptHighWater?.turnId === visibleTurnId
+                  ? ds.turnDispatchAttemptHighWater.dispatchAttempt
+                  : undefined))
+          : undefined;
+
+        // Snapshot an untracked/restored card's pre-suppression visible status
+        // BEFORE a suppressed frame's ds.lastScreenStatus mutation obscures it.
+        // Captures both idle (preventing later suppressed working->idle cycles
+        // from poisoning the card as busy) and busy (allowing 2s/120s fallbacks
+        // and 503 retries to still see the real busy card state).
+        const snapshotUntrackedVisibleCardStatus = (): void => {
+          if (
+            trackedVisibleCardStatus(ds) === undefined
+            && !prevStatusFromSuppressed
+            && !prevActiveTurnSilentSchedule
+            && prevStatus !== undefined
+            && isRealStreamingCardId(ds.streamCardId)
+            && !ds.streamCardPending
+            && !ds.streamCardPendingTurnId
+            && !!visibleTurnId
+            && !managedAuxUiSuppressed(visibleTurnId, visibleDispatchAttempt)
+            && !streamingCardDisabled(ds, visibleTurnId)
+          ) {
+            visibleStreamingCardStatus.set(ds, { cardId: ds.streamCardId, status: prevStatus });
+          }
+        };
+
+        if (frameAuxUiSuppressed) {
+          clearUsageRefreshTimer(ds);
+          snapshotUntrackedVisibleCardStatus();
+          // Narrow exception for a silent scheduled host that absorbed a visible
+          // user turn: when the host reaches idle while the session holds an
+          // existing visible busy streaming card for a non-silent current turn
+          // that has already completed (and has no unsettled accepted input),
+          // PATCH that existing card back to idle. Strictly forbidden for
+          // apiOnly / no-transport / silent-listener / meeting-driven /
+          // ordinaryManagedSuppression, and never creates a card or leaks any
+          // silent-turn reply, CoT, usage-limit notice, or receipt.
+          const visibleCardStatus = trackedVisibleCardStatus(ds);
+          const visibleCardBusy = visibleCardStatus !== undefined
+            && POST_TERMINAL_BUSY_STATUSES.has(visibleCardStatus);
+          const visibleTurnSettled = !!visibleTurnId && (
+            (ds.lastTurnTerminalStatus === 'completed' && ds.lastTurnTerminalTurnId === visibleTurnId)
+            || (!sessionUsesTurnTerminal(ds, botCfg)
+              && ds.lastTurnTerminalStatus === undefined
+              && sameMergedTurnGroup(ds, msg.turnId, visibleTurnId))
+          );
+          const silentHostIdleCanSettleVisibleCard = !!msg.turnId
+            && ds.lastScreenStatus === 'idle'
+            && !ds.usageLimit
+            && (ds.backgroundTaskCount ?? 0) === 0
+            && !ds.suppressRecoveryCard
+            && !hasUnsettledAcceptedInput(ds)
+            && ownsLifecycleMutation()
+            && !isSilentMessageListenerSession(ds.session)
+            && larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })
+            && isSilentScheduledTurn(ds, msg.turnId)
+            && !isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
+            && !ordinaryManagedSuppression(msg.turnId, msg.dispatchAttempt)
+            && !!visibleTurnId
+            && visibleTurnId !== msg.turnId
+            && !managedAuxUiSuppressed(visibleTurnId, visibleDispatchAttempt)
+            && !hasPendingTriggerStreamingCard(ds, visibleTurnId)
+            && !streamingCardDisabled(ds, visibleTurnId)
+            && isRealStreamingCardId(ds.streamCardId)
+            && !ds.streamCardPending
+            && !ds.streamCardPendingTurnId
+            && visibleCardBusy
+            && !startingCardHealthStalledStatus(ds, visibleTurnId)
+            && !sessionHasLiveWorkAfterTerminal(ds)
+            && visibleTurnSettled;
+          if (silentHostIdleCanSettleVisibleCard) {
+            // Use the common post-terminal receipt: direct-submit can arrive
+            // while this PATCH is queued/in-flight and must either veto the idle
+            // write or obtain an explicit working repaint after delivery.
+            settleStaleBusyCardStatus(ds, visibleTurnId, 'prompt-ready-missing', true, ownsLifecycleMutation);
+          }
+          break;
+        }
 
         if (screenTurnId && prevStatus !== ds.lastScreenStatus && replyCardModeFor(ds, screenTurnId) !== 'legacy'
           && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'stalled')) {
@@ -28784,8 +29211,15 @@ function setupWorkerHandlers(
         // the status patch; just don't touch any Lark card. Turn-exact: a
         // substitute turn's screen updates stay card-less even after a queued
         // normal turn overwrote currentReplyTarget (and vice versa).
-        if (hasPendingTriggerStreamingCard(ds, msg.turnId)) break;
-        if (streamingCardDisabled(ds, msg.turnId)) { clearUsageRefreshTimer(ds); break; }
+        if (hasPendingTriggerStreamingCard(ds, msg.turnId)) {
+          snapshotUntrackedVisibleCardStatus();
+          break;
+        }
+        if (streamingCardDisabled(ds, msg.turnId)) {
+          clearUsageRefreshTimer(ds);
+          snapshotUntrackedVisibleCardStatus();
+          break;
+        }
 
         // Restart recovery: silent means no NEW card until the first real user
         // turn clears the flag. The surviving card still follows status edges
@@ -28796,6 +29230,10 @@ function setupWorkerHandlers(
           clearUsageRefreshTimer(ds);
           break;
         }
+
+        // Only a live frame that actually reaches the card-driving segment
+        // supersedes the 2s post-terminal fallback timer.
+        cancelPostTerminalStatusSettle(ds);
 
         const readUrl = liveReadableTerminalUrlFor(ds);
         const turnTitle = ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg);
@@ -29238,10 +29676,13 @@ function setupWorkerHandlers(
         } else if (ds.lastScreenStatus !== 'working') {
           workersWithLiveWorkingStatus.delete(worker);
         }
+        const shotCardSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+          || isSubstituteTurn(ds, msg.turnId);
+        ds.lastScreenStatusFromSuppressedFrame = shotCardSuppressed || streamingCardDisabled(ds, msg.turnId);
         // Record liveness for a newer-turn / newer-attempt screenshot so the
         // settle and self-heal treat it as live work (screenshot frames carry
         // no direct-submit marker; untagged ones are keepalive and stay stale).
-        if (!stalePostTerminalShot && POST_TERMINAL_BUSY_STATUSES.has(ds.lastScreenStatus)) {
+        if (!stalePostTerminalShot && !shotCardSuppressed && POST_TERMINAL_BUSY_STATUSES.has(ds.lastScreenStatus)) {
           notePostTerminalLiveWork(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt });
         }
         const startingCardRecovered = !stalePostTerminalShot
@@ -29251,7 +29692,7 @@ function setupWorkerHandlers(
         if (!POST_TERMINAL_BUSY_STATUSES.has(ds.lastScreenStatus)) {
           closePostTerminalLiveWorkEpisode(ds);
         }
-        if (!stalePostTerminalShot) bumpStreamCardStatusRevision(ds);
+        if (!stalePostTerminalShot && !shotCardSuppressed) bumpStreamCardStatusRevision(ds);
         // Symmetric with screen_update: publish runtime status bridge (which
         // updates provisional lastFailedTurn BEFORE rotation reads it) and
         // Dashboard SSE on coarse status transitions.
@@ -29278,6 +29719,7 @@ function setupWorkerHandlers(
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
                 busySinceAt: ds.busySinceAt ?? null,
+                waiting: sessionWaiting(ds) ?? null,
               },
             },
           });
@@ -29764,6 +30206,8 @@ function setupWorkerHandlers(
         workersWithLiveWorkingStatus.delete(worker);
         workersWithScreenStatus.delete(worker);
         completedTerminalTurns.delete(ds);
+        ds.lastTurnTerminalExecutionHost = undefined;
+        ds.lastScreenStatusFromSuppressedFrame = undefined;
         postTerminalDirectSubmitSessions.delete(ds);
         resetStartingCardHealth(ds, { clearHistory: true });
         // A living Node worker is not evidence of a living CLI. Publish the
@@ -31094,6 +31538,20 @@ function setupWorkerHandlers(
           ds.lastTurnTerminalTurnId = msg.turnId;
           ds.lastTurnTerminalDispatchAttempt = msg.dispatchAttempt;
           ds.lastTurnTerminalStatus = msg.status;
+          if (msg.status === 'completed' && msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
+            ds.lastTurnTerminalExecutionHost = {
+              turnId: msg.turnId,
+              hostTurnId: msg.absorbedIntoTurnId,
+              ...(msg.absorbedIntoDispatchAttempt !== undefined
+                ? { hostDispatchAttempt: msg.absorbedIntoDispatchAttempt }
+                : {}),
+              ...(typeof turnDispatchAttemptHighWaterTransition === 'function'
+                ? { hwTransition: turnDispatchAttemptHighWaterTransition(ds) }
+                : {}),
+            };
+          } else {
+            ds.lastTurnTerminalExecutionHost = undefined;
+          }
           // A fresh terminal starts a clean post-terminal window: any earlier
           // direct-submit live-work episode belongs to the previous window.
           ds.postTerminalLiveWorkAt = undefined;
@@ -32518,13 +32976,34 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Dropped durable_expiry_ready with mismatched sessionId`);
           break;
         }
-        cb.onDurableExpiryReady?.(ds, {
+        const ownsExpiredGeneration = ds.worker === worker
+          && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration;
+        const settleExpiredAttempt = (): void => {
+          settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, true);
+          retireReplyExecutionStarts(ds, workerGeneration, {
+            turnId: msg.turnId,
+            dispatchAttempt: msg.dispatchAttempt,
+            recordTombstone: true,
+            predicate: (_key, _turnId, executionAttempt) =>
+              executionAttempt === (msg.dispatchAttempt ?? null),
+          });
+        };
+        // A queued_removed durable attempt was evicted from pendingMessages
+        // before entering the CLI and will never emit turn_terminal.
+        if (msg.disposition === 'queued_removed' && ownsExpiredGeneration) settleExpiredAttempt();
+        // cli_fenced stays armed until the daemon's exact backend teardown probe
+        // succeeds. A failed/late ACK must never release the old attempt.
+        const acknowledged = cb.onDurableExpiryReady?.(ds, {
           sessionId: msg.sessionId,
           turnId: msg.turnId,
           dispatchAttempt: msg.dispatchAttempt,
           workerGeneration,
           disposition: msg.disposition,
         });
+        if (msg.disposition === 'cli_fenced' && ownsExpiredGeneration && acknowledged === true) {
+          settleExpiredAttempt();
+        }
         break;
       }
 
@@ -33835,9 +34314,12 @@ function setupWorkerHandlers(
       ds.taskContinuationRpcProof = undefined;
       ds.activeInteractiveTurn = undefined;
       callbacks?.onCodexCapacitySettle?.(ds, 'worker_exit');
+      // Every current Riff worker exit bounds its in-flight remote writes, even
+      // when no close fence exists yet. A later fresh rejected-cancel proof must
+      // reuse this timestamp rather than trusting an immediate thread listing.
+      noteRiffCloseWorkerGone(ds, { exited: true });
       if (ds.remoteCloseState) {
         ds.remoteCloseState = { ...ds.remoteCloseState, phase: 'uncertain' };
-        noteRiffCloseWorkerGone(ds, { exited: true });
       }
       // Do not clear remoteShutdownState here. Only the shutdown coordinator can
       // release a generation after lineage persistence or admission restore.
@@ -34121,6 +34603,8 @@ export interface DurableBridgeFinalOutputRequest {
   replyFileDigest?: string;
   daemonSession: DaemonSession;
   turnId: string;
+  /** Captured synchronously from managedTurnOrigin when this final arrived. */
+  frozenScheduledTurnId?: string;
   content: string;
   msgType: string;
   providerUuid: string;
@@ -34552,6 +35036,23 @@ function recordReplyExecutionTerminal(
   }
 }
 
+function recordReplyExecutionAttemptlessSupersession(
+  ds: DaemonSession,
+  workerGeneration: number,
+  turnId: string,
+  terminalAt: number,
+): void {
+  const terminals = ds.replyExecutionAttemptlessSupersessions ??= new Map<string, number>();
+  const key = JSON.stringify([workerGeneration, turnId]);
+  terminals.delete(key);
+  terminals.set(key, terminalAt);
+  while (terminals.size > 512) {
+    const oldest = terminals.keys().next().value;
+    if (oldest === undefined) break;
+    terminals.delete(oldest);
+  }
+}
+
 /** Mark matching execution clocks completed on `workerGeneration` while keeping
  *  their original start timestamps for reply-timing rendering. When
  *  `recordTombstone` is true (authoritative terminal/supersede/final), also
@@ -34563,6 +35064,9 @@ function retireReplyExecutionStarts(
     turnId?: string;
     dispatchAttempt?: number;
     recordTombstone?: boolean;
+    /** Use a separate exact tombstone for an attempt-less supersession instead
+     *  of the legacy null terminal wildcard. Numeric attempts never consult it. */
+    exactAttemptlessTombstone?: boolean;
     predicate?: (
       executionKey: string,
       executionTurnId: string,
@@ -34572,8 +35076,15 @@ function retireReplyExecutionStarts(
   } = {},
 ): boolean {
   const terminalAt = Date.now();
+  const recordTerminal = (executionTurnId: string, executionAttempt: number | null): void => {
+    if (executionAttempt === null && opts.exactAttemptlessTombstone) {
+      recordReplyExecutionAttemptlessSupersession(ds, workerGeneration, executionTurnId, terminalAt);
+      return;
+    }
+    recordReplyExecutionTerminal(ds, workerGeneration, executionTurnId, executionAttempt, terminalAt);
+  };
   if (opts.recordTombstone && opts.turnId) {
-    recordReplyExecutionTerminal(ds, workerGeneration, opts.turnId, opts.dispatchAttempt ?? null, terminalAt);
+    recordTerminal(opts.turnId, opts.dispatchAttempt ?? null);
   }
   let changed = false;
   for (const [executionKey, execution] of ds.replyExecutionStarts ?? []) {
@@ -34591,7 +35102,7 @@ function retireReplyExecutionStarts(
     }
     if (opts.recordTombstone) {
       execution.completedByTerminal = true;
-      recordReplyExecutionTerminal(ds, workerGeneration, executionTurnId, executionAttempt, terminalAt);
+      recordTerminal(executionTurnId, executionAttempt);
     }
   }
   return changed;
@@ -34852,7 +35363,11 @@ function deliverFinalOutput(
   imageFallback: ReplyImageState & { replyFile?: PreparedReplyFile } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
+  frozenScheduledTurnId?: string,
 ): void {
+  const scheduledTurnAuthority = attempt === 0
+    ? (ds.managedTurnOrigin?.turnId === msg.turnId ? msg.turnId : undefined)
+    : frozenScheduledTurnId;
   if (!isStillOwned()) {
     onComplete?.(false);
     return;
@@ -34911,6 +35426,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
+        scheduledTurnAuthority,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -35711,6 +36227,7 @@ function deliverFinalOutput(
         ? await durableBridgeFinalOutputHandler({
             daemonSession: ds,
             turnId: msg.turnId,
+            ...(scheduledTurnAuthority ? { frozenScheduledTurnId: scheduledTurnAuthority } : {}),
             ...(sendReplyFile ? { replyFileDigest: imageFallback.replyFile!.digest } : {}),
             content: providerOutput.content,
             msgType: providerOutput.msgType,
@@ -35990,7 +36507,7 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority);
     }
   }, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
 }

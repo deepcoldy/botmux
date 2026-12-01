@@ -28,6 +28,7 @@ import {
 import {
   CARD_POSTING_SENTINEL,
   buildStreamingCardJson,
+  cachedStreamingCardStatus,
   canCommitStreamingCardPublication,
   collectUsedStreamingCardNonces,
   continuePublishedStreamingCardPinChain,
@@ -75,7 +76,9 @@ export async function reconcileResumedStreamingCard(
       avoidNonces: collectUsedStreamingCardNonces(ds),
     });
     ds.streamCardNonce = slot.nonce;
-    const cardJson = buildStreamingCardJson(ds);
+    // Local resume reactivates the route; the CLI starts on the next message.
+    // Render cached state through the same worker-liveness policy as card toggles.
+    const cardJson = buildStreamingCardJson(ds, cachedStreamingCardStatus(ds));
     bodyHash = hashStreamingCardBody(cardJson);
     ds.streamCardId = CARD_POSTING_SENTINEL;
     const fence = {
@@ -142,7 +145,7 @@ export async function reconcileResumedStreamingCard(
 
   persistStreamCardState(ds);
   if (freshCardId) {
-    const latestCardJson = buildStreamingCardJson(ds);
+    const latestCardJson = buildStreamingCardJson(ds, cachedStreamingCardStatus(ds));
     if (dedupStale || hashStreamingCardBody(latestCardJson) !== bodyHash) {
       scheduleCardPatch(ds, latestCardJson, undefined, { dedupRetry: { retryIndex: 0 } });
     }

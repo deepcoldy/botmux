@@ -41,8 +41,11 @@ import {
   extractTaskNotificationParts,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isMidTurnAbsorbedQueuedCommand,
@@ -491,6 +494,13 @@ export class BackgroundTurnAuthorityHold {
   onForegroundProvisionalEnd(): void {
     if (this.currentPhase === 'FOREGROUND') {
       this.foregroundProvisionalEndObserved = true;
+    }
+  }
+
+  /** Clear provisional foreground-end when a Stop hook forces same-turn continuation. */
+  onForegroundActivity(): void {
+    if (this.currentPhase === 'FOREGROUND') {
+      this.foregroundProvisionalEndObserved = false;
     }
   }
 
@@ -982,7 +992,19 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     );
   }
 
-  // 11. Tool result continuation during WAKE_ACTIVE clears any provisional end timer.
+  // 11. Stop-hook continuation / halted continuation / tool result continuation.
+  if (isClaudeStopHookStoppedContinuationEvent(ev)) {
+    if (hold.phase() === 'FOREGROUND') hold.onForegroundProvisionalEnd();
+    else if (hold.phase() === 'WAKE_ACTIVE') {
+      return pickHigherPriorityTransition(transition, hold.onWakeTurnProvisionalEnd(nowMs));
+    }
+    return transition;
+  }
+  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+    if (hold.phase() === 'FOREGROUND') hold.onForegroundActivity();
+    else if (hold.phase() === 'WAKE_ACTIVE') hold.onWakeTurnActivity();
+    return transition;
+  }
   if (isUserRole && hold.phase() === 'WAKE_ACTIVE') {
     hold.onWakeTurnActivity();
   }

@@ -17,7 +17,7 @@ export { atomcodeDataDir } from '../../services/atomcode-models.js';
  *  IDs are persisted through the runner control channel and restored via
  *  `session/resume` after idle release or crash/restart. */
 export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
-  const rawBin = pathOverride ?? 'atomcode';
+  const rawBin = pathOverride?.trim() || 'atomcode';
   let cachedBin: string | undefined;
   let dataDir = atomcodeDataDir();
   const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
@@ -34,6 +34,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
       return [nativeBin()];
+    },
+    versionCommand() {
+      return { bin: nativeBin(), args: ['--version'] };
     },
     buildArgs({
       resume,
