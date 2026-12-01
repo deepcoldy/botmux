@@ -211,6 +211,57 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
   });
 
   it.each<[string, SetupOptions]>([
+    ['antigravity with scratch hiding the transcript', { cliId: 'antigravity', scratch: true }],
+    ['kimi', { cliId: 'kimi' }],
+  ])('holds CoT open on working -> idle while backgroundTasks > 0 and finalizes once drained for %s', (_label, opts) => {
+    const { ds, worker } = setup(opts);
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      backgroundTasks: 1,
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+    });
+    expect(ds.backgroundTaskCount).toBe(1);
+    expect(finalizeCotMessageMock).not.toHaveBeenCalled();
+
+    // Still running on subsequent idle frame: CoT remains open.
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      backgroundTasks: 1,
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+    });
+    expect(finalizeCotMessageMock).not.toHaveBeenCalled();
+
+    // Background tasks drop to 0: held CoT settles once.
+    emitIdle(worker);
+    expect(ds.backgroundTaskCount).toBeUndefined();
+    expect(finalizeCotMessageMock).toHaveBeenCalledTimes(1);
+    expect(finalizeCotMessageMock).toHaveBeenCalledWith(ds, 'om_turn', 'completed', 1);
+  });
+
+  it('holds CoT open on working -> idle when cotHoldForBackground is true and finalizes once cleared', () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      cotHoldForBackground: true,
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+    });
+    expect(finalizeCotMessageMock).not.toHaveBeenCalled();
+
+    emitIdle(worker);
+    expect(finalizeCotMessageMock).toHaveBeenCalledTimes(1);
+    expect(finalizeCotMessageMock).toHaveBeenCalledWith(ds, 'om_turn', 'completed', 1);
+  });
+
+  it.each<[string, SetupOptions]>([
     ['ordinary antigravity local terminal', { cliId: 'antigravity' }],
     ['antigravity zero-prompt', { cliId: 'antigravity', promptInjection: 'none' }],
     ['antigravity adopt', { cliId: 'antigravity', adopted: true }],

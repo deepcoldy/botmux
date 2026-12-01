@@ -14468,6 +14468,7 @@ function failRequiredReplyCotHolds(ds: DaemonSession): void {
 function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   const hadBackgroundTaskCount = ds.backgroundTaskCount !== undefined;
   ds.backgroundTaskCount = undefined;
+  ds.turnReactionsDeferredForBackground = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
     ds.cotHeldForBackground = undefined;
@@ -28692,12 +28693,27 @@ function setupWorkerHandlers(
           // / just being processed. Grok card-off sessions hit this when the
           // ready-gate settle fired idle ~seconds after GoGoGo while the CLI
           // was still running the prompt.
+          if (ds.lastScreenStatus === 'working') {
+            ds.turnReactionsDeferredForBackground = undefined;
+          }
           if (ds.lastScreenStatus === 'idle' || ds.lastScreenStatus === 'limited') {
             recordUsageForDaemonSession(ds);
             if (ds.lastScreenStatus === 'idle' && (prevStatus === 'working' || prevStatus === 'analyzing')) {
-              void finishTurnReactions(ds);
+              if (ds.backgroundTaskCount) {
+                ds.turnReactionsDeferredForBackground = true;
+              } else {
+                ds.turnReactionsDeferredForBackground = undefined;
+                void finishTurnReactions(ds);
+              }
               if (screenTurnId && !sessionUsesTurnTerminal(ds, botCfg)) {
-                finalizeCotMessage(ds, screenTurnId, 'completed', msg.dispatchAttempt);
+                const backgroundTasks = ds.backgroundTaskCount
+                  ?? (msg.cotHoldForBackground ? 1 : undefined);
+                finalizeOrHoldCotMessage(ds, {
+                  turnId: screenTurnId,
+                  status: 'completed',
+                  dispatchAttempt: msg.dispatchAttempt,
+                  ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
+                });
                 ds.cotForced = undefined;
                 ds.lastThinkingUpdate = undefined;
               }
@@ -28715,12 +28731,17 @@ function setupWorkerHandlers(
             queueMicrotask(cb.enforceLiveSessionCap);
           }
         // Background work can start or finish while the coarse status stays
-        // idle/working. Publish only that fact here; usage, reactions and the
-        // other side effects above remain exclusive to real status edges.
+        // idle/working. Publish that fact here; when background tasks drain on
+        // an already-idle session, also settle any turn reactions deferred on
+        // the working→idle edge above.
         } else if (
           prevBackgroundTaskCount !== ds.backgroundTaskCount
           || prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule
         ) {
+          if (ds.lastScreenStatus === 'idle' && !ds.backgroundTaskCount && ds.turnReactionsDeferredForBackground) {
+            ds.turnReactionsDeferredForBackground = undefined;
+            void finishTurnReactions(ds);
+          }
           if (prevActiveTurnSilentSchedule !== nextActiveTurnSilentSchedule) {
             ds.lastPublishedActiveTurnSilentSchedule = nextActiveTurnSilentSchedule;
           }

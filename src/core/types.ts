@@ -643,6 +643,10 @@ export interface DaemonSession {
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
+  /** True when working→idle deferred finishTurnReactions because background
+   *  tasks were still running at that idle edge. Cleared on re-entering working,
+   *  on CLI loss, or once backgroundTaskCount drains to 0 while idle. */
+  turnReactionsDeferredForBackground?: boolean;
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {

@@ -461,6 +461,9 @@ export interface AntigravityTranscriptState {
 const BACKGROUND_TASK_PHRASE_RE = /running as a background task/i;
 const BACKGROUND_TASK_ID_RE = /(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
 const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
+// Antigravity's NotificationTimeoutSeconds fires a non-terminal progress notice
+// from the same `.../task-<n>` sender while the command is still executing.
+const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running\b/i;
 const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
 // Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
 // clear-all reset to an explicit user/request/turn cancellation (or a terse
@@ -1195,17 +1198,22 @@ function foldRecord(
     const sender = header.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
+    // Exclude NotificationTimeoutSeconds progress reminders ("Background
+    // command is still running after Xs: ..."), which share the same task
+    // sender while the command is still running.
     const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
     const payload = header
       ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
       : systemMessagePayload(content);
+    const taskStillRunning = taskSender && TASK_STILL_RUNNING_RE.test(payload.trim());
+    const taskCompletion = taskSender && !taskStillRunning;
     // Older builds omit sender and sometimes [Message] itself. Match only a
     // task result at the payload's start, never a quoted result in a reminder
     // or a subagent's report body.
     const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
     const legacyTaskResult = !!legacyMatch;
     const legacyTaskId = legacyMatch?.[1];
-    const terminalTaskId = taskSender ? sender : legacyTaskId;
+    const terminalTaskId = taskCompletion ? sender : legacyTaskId;
     const completionMatchesKnownRun = !!terminalTaskId
       && state.taskRuns?.some(run => run.taskId === terminalTaskId) === true;
     // Pure system notices do not wake the planner with a result and may land
@@ -1235,7 +1243,7 @@ function foldRecord(
     // Keep both the wait and launch hints so a later RUNNING can establish the
     // daemon identity instead of being latched or killed as ordinary work.
     if (!ignoredDaemonCompletion
-      && (taskSender || legacyTaskResult)
+      && (taskCompletion || legacyTaskResult)
       && !completionMatchesKnownRun
       && !state.pendingTaskIds?.length
       && state.hasPendingTask
@@ -1243,7 +1251,7 @@ function foldRecord(
       return state;
     }
     if (ignoredDaemonCompletion) return state;
-    const nextState = taskSender || legacyTaskResult
+    const nextState = taskCompletion || legacyTaskResult
       ? removePendingTaskId(state, terminalTaskId)
       : state;
     return {
