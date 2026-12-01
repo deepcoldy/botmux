@@ -8426,6 +8426,7 @@ async function readCardUsageSnapshotForSend(
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
           let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
           let staleTranscriptContext = false;
+          let compactConfirmedEmpty = false;
           if (resolvedCliId === 'claude-code') {
             let transcriptPath: string | undefined;
             if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
@@ -8444,11 +8445,21 @@ async function readCardUsageSnapshotForSend(
               ...(transcriptPath ? { transcriptPath } : {}),
             };
             const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            staleTranscriptContext = snap.contextEmpty === true || relation === 'mismatch';
+            // Same three stale-zero shapes as the daemon aggregation
+            // (worker-pool.ts): /clear rotation, unknown identity fail-closed,
+            // and the post-/compact all-zero window where the compact_boundary
+            // postdates the last context usage despite matching sid/path.
+            const compactResetPending = snapshot.contextCompactResetPending === true;
+            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
+            compactConfirmedEmpty = snap.contextPlaceholderZero === true
+              && snap.contextEmpty !== true
+              && compactResetPending
+              && relation === 'match';
           }
           const quota = toCardQuota(snap, {
             includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined
+            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
+            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
               ? {
                 fallbackContext: {
                   usedTokens: snapshot.context.usedTokens,
@@ -11718,6 +11729,7 @@ import {
   classifyStatuslineClaudeSession,
   isStatuslineModelCompatible,
   readStatuslineSnapshot,
+  shouldSuppressStaleTranscriptContext,
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from './services/statusline-snapshot.js';

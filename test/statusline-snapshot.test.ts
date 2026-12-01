@@ -14,6 +14,7 @@ import {
   parseStatuslinePayload,
   readStatuslineSnapshot,
   removeStatuslineDir,
+  shouldSuppressStaleTranscriptContext,
   statuslineDir,
   statuslineFilePath,
   toCardQuota,
@@ -704,5 +705,57 @@ describe('toCardQuota', () => {
       contextPercent: 91,
       contextWindowTokens: 1_000_000,
     });
+  });
+
+  it('treats a compact-corroborated placeholder zero as explicit 0% and ignores the stale fallback', () => {
+    const postCompactZero = {
+      ts: NOW,
+      contextPlaceholderZero: true as const,
+      contextWindowTokens: 1_000_000,
+      claudeSessionId: 'claude-sid-1',
+      transcriptPath: '/home/u/.claude/projects/x/claude-sid-1.jsonl',
+    };
+    const staleFallback = {
+      includeRateLimits: false as const,
+      confirmedEmptyReset: true,
+      fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1', transcriptPath: '/home/u/.claude/projects/x/claude-sid-1.jsonl' },
+    };
+    // Same identity matches, but the compact-order signal confirms a real reset:
+    // the quota is explicit 0% with the window, never 27%/265921.
+    expect(toCardQuota(postCompactZero, staleFallback)).toEqual({
+      contextPercent: 0,
+      contextWindowTokens: 1_000_000,
+    });
+    // Without the corroboration flag the same matched placeholder still recovers
+    // the same-session transcript (proxy placeholder positive control).
+    expect(toCardQuota(postCompactZero, {
+      includeRateLimits: false,
+      fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1' },
+    })).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+    });
+  });
+
+  it('shouldSuppressStaleTranscriptContext gates every stale-zero shape', () => {
+    const placeholder = { contextPlaceholderZero: true as const };
+    const explicitEmpty = { contextEmpty: true as const };
+    const normalFrame = {};
+    // Explicit /clear empty frame always suppresses.
+    expect(shouldSuppressStaleTranscriptContext({ snap: explicitEmpty, relation: 'match' })).toBe(true);
+    // Identity mismatch (/clear rotation) suppresses for any frame.
+    expect(shouldSuppressStaleTranscriptContext({ snap: placeholder, relation: 'mismatch' })).toBe(true);
+    expect(shouldSuppressStaleTranscriptContext({ snap: normalFrame, relation: 'mismatch' })).toBe(true);
+    // Placeholder with unknown identity (frame lacks sid/path) fails closed.
+    expect(shouldSuppressStaleTranscriptContext({ snap: placeholder, relation: 'unknown' })).toBe(true);
+    // Placeholder + matched identity + compact boundary after last usage suppresses.
+    expect(shouldSuppressStaleTranscriptContext({ snap: placeholder, relation: 'match', compactResetPending: true })).toBe(true);
+    // Matched placeholder without a compact reset is the legitimate proxy case: keep transcript fallback.
+    expect(shouldSuppressStaleTranscriptContext({ snap: placeholder, relation: 'match', compactResetPending: false })).toBe(false);
+    expect(shouldSuppressStaleTranscriptContext({ snap: placeholder, relation: 'match' })).toBe(false);
+    // A normal (non-placeholder) frame with matched identity and a compact flag
+    // is not in the zero-window shape: the statusline carries its own values.
+    expect(shouldSuppressStaleTranscriptContext({ snap: normalFrame, relation: 'match', compactResetPending: true })).toBe(false);
   });
 });

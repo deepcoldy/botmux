@@ -602,6 +602,44 @@ export interface ToCardQuotaOptions {
     claudeSessionId?: string;
     transcriptPath?: string;
   };
+  /**
+   * The aggregation caller corroborated via the transcript's compact-boundary
+   * ordering that this placeholder all-zero frame is the legitimate window after
+   * `/compact` and before the next API response (Claude Code documents
+   * `current_usage` as null or all zeros after `/compact`, to be treated as
+   * empty). The frame keeps its placeholder shape, but the zero is now trusted:
+   * render explicit `contextPercent: 0` and never consult fallbackContext.
+   */
+  confirmedEmptyReset?: boolean;
+}
+
+/**
+ * Aggregation-layer decision for when the transcript's old `context` must be
+ * suppressed (nulled) around a zero statusline frame. The card quota gate in
+ * {@link toCardQuota} only decides whether a fallback may INJECT old tokens;
+ * this predicate decides whether the stale transcript context may still reach
+ * the legacy card branch or the daemon's idle auto-compact fallback.
+ *
+ * Suppress when: explicit empty frame (`contextEmpty`, e.g. `/clear` null
+ * frame); native session identity mismatch (`/clear` rotation overlap); or a
+ * placeholder all-zero frame whose identity is not positively matched (frame
+ * lacks sid/path → `unknown`, fail-closed) or whose transcript has a compact
+ * boundary after the last context measurement (post-`/compact` window with
+ * unchanged sid/path and a pre-compact last usage).
+ */
+export function shouldSuppressStaleTranscriptContext(decision: {
+  snap: Pick<StatuslineSnapshot, 'contextEmpty' | 'contextPlaceholderZero'>;
+  relation: StatuslineSessionRelation;
+  compactResetPending?: boolean;
+}): boolean {
+  const { snap, relation, compactResetPending = false } = decision;
+  if (snap.contextEmpty === true) return true;
+  if (relation === 'mismatch') return true;
+  if (snap.contextPlaceholderZero === true) {
+    if (relation !== 'match') return true;
+    if (compactResetPending) return true;
+  }
+  return false;
 }
 
 /** 快照 → 卡片用量段子集。百分比四舍五入到整数（statusline 给的是
@@ -630,6 +668,15 @@ export function toCardQuota(
     } else if (windowTokens !== undefined) {
       q.contextPercent = Math.min(100, Math.round((snapUsedTokens / windowTokens) * 100));
     }
+  } else if (
+    snap.contextPlaceholderZero === true
+    && snap.contextEmpty !== true
+    && opts?.confirmedEmptyReset === true
+  ) {
+    // Verified post-/compact empty window: the all-zero frame is the real reset
+    // state (same session identity, compact boundary after the last usage).
+    // Keep the explicit 0% instead of restoring pre-compact transcript tokens.
+    q.contextPercent = 0;
   } else if (
     snap.contextPlaceholderZero === true
     && snap.contextEmpty !== true

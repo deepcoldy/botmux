@@ -729,6 +729,87 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
     });
     expect(cardUsageFooterSegment(withTokens, 'zh', 'footer')).toBe('ctx 61.5K/1M (6%)');
   });
+
+  it('treats a same-session all-zero frame after /compact as an empty reset, not the pre-compact transcript', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
+    // The cost reader preserves the last pre-compact measurement but flags the
+    // compact-boundary ordering (covered in cost-calculator.test.ts).
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue({
+      context: { usedTokens: 265_921 },
+      tokens: { in: 8_100_000, out: 29_200 },
+      contextCompactResetPending: true,
+    } as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    const ds = {
+      larkAppId: 'cli_claude_compact',
+      session: { sessionId: 's-compact-zero', cliSessionId: 'native-compact' },
+      workingDir: '/repo',
+    } as any;
+    const frame = parseStatuslinePayload({
+      session_id: 'native-compact',
+      transcript_path: '/home/u/.claude/projects/repo/native-compact.jsonl',
+      model: { id: 'claude-opus-5' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, Date.now())!;
+    writeStatuslineSnapshot(dataDir, 's-compact-zero', frame);
+
+    const compactSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    // The stale pre-compact transcript context is nulled...
+    expect(compactSnap.context).toBeNull();
+    // ...and the verified reset renders explicit 0% with the window; 265921 never enters quota.
+    expect(compactSnap.quota).toEqual({ contextPercent: 0, contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(compactSnap, 'zh', 'footer')).toBe('ctx 0%');
+    const compactStreaming = cardUsageFooterSegment(compactSnap, 'zh', 'streaming');
+    expect(String(compactStreaming)).toContain('ctx 0%');
+    expect(String(compactStreaming)).not.toContain('265.9K');
+    // daemon.ts idleAutoCompactContextTokens fallback extraction must not see the pre-compact value.
+    const idleFallbackTokens = (compactSnap.quota as any)?.contextUsedTokens ?? compactSnap.context?.usedTokens;
+    expect(idleFallbackTokens).toBeUndefined();
+  });
+
+  it('fails closed on a placeholder zero frame whose identity is unknown (frame has no sid/path)', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue({
+      context: { usedTokens: 265_921 },
+      tokens: null,
+    } as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    // ds has no cliSessionId and the frame carries no native identity at all.
+    const ds = {
+      larkAppId: 'cli_claude_unknown',
+      session: { sessionId: 's-unknown-zero' },
+      workingDir: '/repo',
+    } as any;
+    const frame = parseStatuslinePayload({
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    }, Date.now())!;
+    writeStatuslineSnapshot(dataDir, 's-unknown-zero', frame);
+
+    const unknownSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(unknownSnap.context).toBeNull();
+    expect(unknownSnap.quota).toEqual({ contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(unknownSnap, 'zh', 'footer')).toBeNull();
+    const streaming = String(cardUsageFooterSegment(unknownSnap, 'zh', 'streaming'));
+    expect(streaming).not.toContain('265.9K');
+    expect(streaming).not.toContain('上下文');
+    const idleFallbackTokens = (unknownSnap.quota as any)?.contextUsedTokens ?? unknownSnap.context?.usedTokens;
+    expect(idleFallbackTokens).toBeUndefined();
+  });
 });
 
 describe('getDaemonSessionUsageSnapshot × cardFooterExtension', () => {

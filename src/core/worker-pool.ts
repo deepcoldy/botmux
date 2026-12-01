@@ -148,6 +148,7 @@ import {
   classifyStatuslineClaudeSession,
   isStatuslineModelCompatible,
   readStatuslineSnapshot,
+  shouldSuppressStaleTranscriptContext,
   toCardQuota,
   type StatuslineClaudeSessionIdentity,
 } from '../services/statusline-snapshot.js';
@@ -843,6 +844,7 @@ function readDaemonSessionUsageSnapshot(
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
           let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
           let staleTranscriptContext = false;
+          let compactConfirmedEmpty = false;
           if (resolvedCliId === 'claude-code') {
             let transcriptPath: string | undefined;
             if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
@@ -861,13 +863,23 @@ function readDaemonSessionUsageSnapshot(
               ...(transcriptPath ? { transcriptPath } : {}),
             };
             const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            // 原生 `/clear` 轮换到新 session 或显式空上下文时，旧 transcript 的 context 已过期，
-            // 既不得作为代理占位 0% 的 fallback，也不得落回卡片或 idle auto-compact。
-            staleTranscriptContext = snap.contextEmpty === true || relation === 'mismatch';
+            // 旧 transcript 的 context 在三种零帧形态下都已过期，既不得作为占位 0% 的
+            // fallback，也不得落回卡片或 idle auto-compact：
+            //  1) 原生 `/clear` 轮换到新 session / 显式空上下文（contextEmpty 或 mismatch）；
+            //  2) 占位帧完全缺 native 身份（relation=unknown）——fail-closed；
+            //  3) `/compact` 后、下一次 API 响应前的全 0 帧：sid/path 不变（relation=match），
+            //     但 transcript 里 compact_boundary 晚于最后一次 context 测量，旧值是压缩前的。
+            const compactResetPending = snapshot.contextCompactResetPending === true;
+            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
+            compactConfirmedEmpty = snap.contextPlaceholderZero === true
+              && snap.contextEmpty !== true
+              && compactResetPending
+              && relation === 'match';
           }
           const quota = toCardQuota(snap, {
             includeRateLimits: showUsageQuota,
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined
+            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
+            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
               ? {
                 fallbackContext: {
                   usedTokens: snapshot.context.usedTokens,
