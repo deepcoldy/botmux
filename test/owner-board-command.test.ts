@@ -2,6 +2,7 @@
  * `botmux owner-board`：参数解析，以及经真实 daemon IPC 服务（host HMAC 外层闸）读看板、提交决定。
  */
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -113,17 +114,74 @@ describe('owner-board over daemon IPC', () => {
     return res.item.seq;
   }
 
-  it('boards 只列开着管家、连得上的 daemon', async () => {
+  it('reports missing discovery sources while retaining healthy boards', async () => {
     await addDecide();
     const r = await run(['boards'], deps());
     expect(r.code).toBe(0);
     expect(r.json).toEqual({
       ok: true,
       boards: [{ larkAppId: APP, botName: '管家', ready: true, chatId: 'oc_steward', counts: { decide: 1, active: 0, all: 1 } }],
+      partial: true,
+      unavailable: [{ larkAppId: 'cli_gone', error: 'ipc_unreachable' }],
     });
 
     steward = undefined;
-    expect((await run(['boards'], deps())).json).toEqual({ ok: true, boards: [] });
+    expect((await run(['boards'], deps())).json).toEqual({
+      ok: true, boards: [], partial: true,
+      unavailable: [{ larkAppId: 'cli_gone', error: 'ipc_unreachable' }],
+    });
+    expect((await run(['boards'], deps({ discover: () => daemons().slice(0, 1) }))).json).toEqual({ ok: true, boards: [] });
+  });
+
+  it('distinguishes no discovered daemons from entirely unsuccessful discovery', async () => {
+    const empty = await run(['boards'], deps({ discover: () => [] }));
+    expect(empty.code).toBe(0);
+    expect(empty.json).toEqual({ ok: true, boards: [] });
+
+    const denied = await run(['boards'], deps({ secret: 'wrong-secret', discover: () => daemons().slice(0, 1) }));
+    expect(denied.code).toBe(1);
+    expect(denied.json).toEqual({
+      ok: false, error: 'board_discovery_unavailable', boards: [],
+      unavailable: [{ larkAppId: APP, error: 'http_401' }],
+    });
+    expect(denied.stdout).not.toContain('oc_steward');
+
+    const unavailable = await run(['boards'], deps({ discover: () => daemons().slice(1) }));
+    expect(unavailable.code).toBe(1);
+    expect(unavailable.json.unavailable).toEqual([{ larkAppId: 'cli_gone', error: 'ipc_unreachable' }]);
+  });
+
+  it('retains confirmed boards when another daemon sends headers but stalls its body', async () => {
+    const paths: Array<string | undefined> = [];
+    const stalled = createHttpServer((request, response) => {
+      paths.push(request.url);
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.write('{');
+    });
+    await new Promise<void>(resolve => stalled.listen(0, '127.0.0.1', resolve));
+    try {
+      const realDaemon = daemons()[0]!;
+      const stalledDaemon = { larkAppId: 'cli_stalled', ipcPort: (stalled.address() as { port: number }).port };
+      const result = await run(['boards'], deps({ timeoutMs: 350, discover: () => [realDaemon, stalledDaemon] }));
+      expect(paths).toEqual(['/api/decision-board/meta']);
+      expect(result.code).toBe(0);
+      expect(result.json).toMatchObject({
+        ok: true, boards: [{ larkAppId: APP }], partial: true,
+        unavailable: [{ larkAppId: 'cli_stalled', error: 'timeout' }],
+      });
+    } finally {
+      stalled.closeAllConnections();
+      await new Promise<void>(resolve => stalled.close(() => resolve()));
+    }
+  });
+
+  it('does not claim a successful HTTP status confirms a disabled board without a valid envelope', async () => {
+    const r = await run(['boards'], deps({
+      discover: () => daemons().slice(0, 1),
+      fetch: async () => new Response(JSON.stringify({ ok: true })),
+    }));
+    expect(r.code).toBe(1);
+    expect(r.json.unavailable).toEqual([{ larkAppId: APP, error: 'invalid_response' }]);
   });
 
   it('list → show → decide：读到的 askKey 原样带回即可提交，决定投进管家会话', async () => {
