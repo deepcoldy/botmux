@@ -495,9 +495,14 @@ export class BackgroundTurnAuthorityHold {
       return { action: 'entered_wake_active', turn: { ...this.currentOwner } };
     }
 
-    // Already WAKE_ACTIVE: same-turn absorbed notice or back-to-back delivered notice.
+    // Already WAKE_ACTIVE: a same-turn absorbed notice or a back-to-back
+    // delivered notice is folded into the active wake micro-turn. The notice
+    // is not a response boundary, so the in-flight assistant response's tool
+    // identity must survive: clearing it would let a same-ID trailing block
+    // re-arm the provisional wake-end timer and revoke authority before the
+    // tool returns. Real boundaries reset the identity through api-request
+    // continuation, displacement by a different response id, or wake end.
     this.wakeAwaitingDurationMarkerAtMs = undefined;
-    if (input.opensTurn) this.toolResponseId = undefined;
     return { action: 'none' };
   }
 

@@ -678,6 +678,47 @@ describe('BackgroundTurnAuthorityHold — Claude lifecycle & wake-up micro-turns
     applyClaudeTranscriptEventToAuthorityHold(hold, call, pairer, T0 + 200);
     expect(hold.isForegroundProvisionalEndObserved()).toBe(provisionalEnd);
   });
+
+  it('keeps the wake response identity across a second back-to-back task notice until the tool resolves', () => {
+    // Two owned background tasks complete in sequence. The first notice enters
+    // WAKE_ACTIVE and the wake response starts with a tool call; the second
+    // notice is folded into the SAME active wake turn and must not erase the
+    // in-flight response identity. Otherwise the same-ID trailing text arms
+    // the provisional wake-end timer and the authority is revoked with
+    // wake_turn_completed while the foreground tool is still running.
+    const hold = new BackgroundTurnAuthorityHold({
+      maxHoldDurationMs: 60_000,
+      provisionalWakeEndTimeoutMs: 2_000,
+      missingDurationMarkerWakeTimeoutMs: 2_000,
+    });
+    const pairer = new LegacyAgentAckPairer();
+    hold.reset(T0);
+    startHumanTurn(hold, 'om_r3_double_notice');
+    const observe = (ev: TranscriptEvent, offset: number) =>
+      applyClaudeTranscriptEventToAuthorityHold(hold, ev, pairer, T0 + offset);
+
+    observe(launchBash('b1', T0 + 100), 100);
+    observe(launchBash('b2', T0 + 110), 110);
+    observe(turnDuration(T0 + 200), 200);
+    expect(observe(deliveredWake(['b1'], T0 + 300), 300).action).toBe('entered_wake_active');
+
+    // The active wake response carries a client tool call under message id m1.
+    observe(assistantToolUse('Bash', 'w1-call', T0 + 400, 'm1', 'prohibited_content'), 400);
+    // Second task completion arrives as a back-to-back delivered notice.
+    expect(observe(deliveredWake(['b2'], T0 + 500), 500).action).toBe('none');
+    // Same-response trailing text repeats the terminal-looking stop reason.
+    observe(assistantText('Running the check', T0 + 600, 'prohibited_content', 'm1'), 600);
+
+    // No provisional wake-end timer is armed: only the 60s hold TTL deadline.
+    expect(hold.nextDeadlineMs()).toBe(T0 + 60_200);
+    expect(hold.onTick(T0 + 3_000)).toEqual({ action: 'none' });
+    expect(hold.phase()).toBe('WAKE_ACTIVE');
+
+    // The genuine duration marker still closes the wake and revokes cleanly.
+    const ended = observe(turnDuration(T0 + 10_000), 10_000);
+    expect(ended).toMatchObject({ action: 'revoke', reason: 'wake_turn_completed' });
+    expect(hold.phase()).toBe('IDLE');
+  });
 });
 
 describe('BackgroundTurnAuthorityHold — fail-closed security & isolation', () => {
