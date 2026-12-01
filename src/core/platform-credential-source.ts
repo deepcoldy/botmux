@@ -26,6 +26,7 @@ import {
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { logger } from '../utils/logger.js';
+import { recordPerson } from '../services/person-directory.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { LarkCliIdentity, BytedCliIdentity, BytedcliRegion } from './cli-identity.js';
@@ -153,6 +154,7 @@ export function noteSenderUnionId(larkAppId: string, openId: unknown, unionId: u
   // An open_id passes the generic shape check; never let one stand in for a union_id.
   if (typeof unionId !== 'string' || !UNION_ID_RE.test(unionId) || unionId.startsWith('ou_')) return;
   rememberUnionId(`${larkAppId}|${openId}`, unionId);
+  recordPerson(larkAppId, openId, unionId);
 }
 
 /** Lookups in flight, so the tools of one turn (prepared side by side) share
@@ -194,7 +196,10 @@ async function lookupUnionId(larkAppId: string, openId: string, key: string, gen
   try { unionId = signal ? await deps.resolveUnionId(larkAppId, openId, signal) : await deps.resolveUnionId(larkAppId, openId); } catch { unionId = null; }
   if (signal?.aborted) return null;
   if (unionId && UNION_ID_RE.test(unionId)) {
-    if (generation === depsGeneration) rememberUnionId(key, unionId);
+    if (generation === depsGeneration) {
+      rememberUnionId(key, unionId);
+      recordPerson(larkAppId, openId, unionId);
+    }
     return unionId;
   }
   return null;

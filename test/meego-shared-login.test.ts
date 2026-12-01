@@ -419,3 +419,46 @@ describe('bytedcli not authorized', () => {
     expect(botmuxCalls()).toEqual([]);
   });
 });
+
+describe('a bot the person has not allowed to use their shared login', () => {
+  function withoutConsent(id: string, openId: string, turnId?: string): string {
+    const wrapper = session(id, openId);
+    writeSessionIdentity(dataDir(), id, {
+      tool: 'bytedcli', cloudJwt: 'jwt', openId, meegoHome: ensureMeegoStore(openId), meegoConsentRequired: true,
+      ...(turnId ? { turnId } : {}),
+    }, 'single');
+    return wrapper;
+  }
+
+  it('asks botmux before a Meego command and runs it only once botmux answers that the person allowed it', () => {
+    const topic = withoutConsent('sess-consent', ALICE);
+    loginInStore(ALICE, 'alice-login');
+
+    const asked = run(topic, 'sess-consent', ['-j', 'meego', 'user', 'me'], { botmuxMsg: '已私下请 TA 确认' });
+    expect(asked.code).toBe(77);
+    expect(asked.stderr).toContain('已私下请 TA 确认');
+    expect(asked.stdout).not.toContain('alice-login');
+    expect(cliCalls()).toEqual([]);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+
+    const allowed = run(topic, 'sess-consent', ['-j', 'meego', 'user', 'me'], { botmuxExit: 0 });
+    expect(allowed.code).toBe(0);
+    expect(allowed.stdout).toContain('alice-login');
+  });
+
+  it('calls that never use the login run without asking', () => {
+    const topic = withoutConsent('sess-consent-status', ALICE);
+    expect(run(topic, 'sess-consent-status', ['-j', 'meego', 'status']).code).toBe(0);
+    expect(botmuxCalls()).toEqual([]);
+  });
+
+  it('an unattended run asks for the private notice and does not run the command', () => {
+    const job = withoutConsent('sess-consent-job', ALICE, 'schedule:task:turn');
+    loginInStore(ALICE, 'alice-login');
+    const refused = run(job, 'sess-consent-job', ['-j', 'meego', 'user', 'me']);
+    expect(refused.code).toBe(77);
+    expect(refused.stderr).toContain('还没同意这个机器人使用其 Meego 登录');
+    expect(cliCalls()).toEqual([]);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego --unattended']);
+  });
+});

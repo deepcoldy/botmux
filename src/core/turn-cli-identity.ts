@@ -398,7 +398,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     ...identity,
     ...(args.turnId ? { turnId: args.turnId } : {}),
     ...(user.targetOpenId ? { openId: user.targetOpenId } : {}),
-  }, policy);
+  }, policy, args.botConfig);
   if (!publicationValid(args.validateBeforeWrite)) return { tool, state: 'off' };
   writeSessionIdentity(args.sessionDataDir, args.sessionId, stamped, args.storageModel);
   if (localMint && args.turnId && args.storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -433,7 +433,7 @@ async function publishMeegoOnly(
   if (!publicationValid(args.validateBeforeWrite)) return { tool: 'bytedcli', state: 'off' };
   writeSessionIdentity(sessionDataDir, sessionId, withMeegoStore({
     tool: 'bytedcli', cloudJwt: '', meegoOnly: true, ...(turnId ? { turnId } : {}), openId,
-  }, policy), storageModel);
+  }, policy, args.botConfig), storageModel);
   return { tool: 'bytedcli', state: 'user' };
 }
 
@@ -455,7 +455,7 @@ async function publishOne(
 
   const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
     if (!publicationValid(validateBeforeWrite)) return { tool, state: 'off' };
-    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy);
+    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
         sessionDataDir, sessionId, botConfig, turnId, senderOpenId, validateBeforeWrite,
@@ -874,9 +874,9 @@ export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs &
 
 /** Gives a bytedcli identity the person's Meego store, only while Meego is a
  *  switched-on capability: with it off no store is created for the bot. */
-function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy): T {
+function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy, botConfig: BotConfig): T {
   return identity.tool === 'bytedcli' && !('mode' in identity) && policy.capabilities.has('meego')
-    ? { ...identity, ...meegoStoreShape(identity.openId) }
+    ? { ...identity, ...meegoStoreShape(identity.openId, botConfig.larkAppId) }
     : identity;
 }
 
@@ -1147,7 +1147,7 @@ async function runLocalTransientRetry(
     if (identity) {
       const stamped = withMeegoStore(
         { ...identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted,
+        wanted, entry.botConfig,
       );
       writeSessionIdentity(entry.sessionDataDir, entry.sessionId, stamped, 'proven');
       if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -1217,7 +1217,7 @@ async function runTransientRetry(
       }
       writeProvenPlatformIdentity(entry, withMeegoStore(
         { ...platform.identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted), platform);
+        wanted, entry.botConfig), platform);
       drop();
       logger.info(`[trigger-user-auth] platform ${entry.tool} grant recovered for session ${entry.sessionId} on retry`);
       return;
@@ -1313,7 +1313,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
     return 'superseded';
   }
   if (!identity) return 'none';
-  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy);
+  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy, botConfig);
   writeSessionIdentity(sessionDataDir, sessionId, stamped, 'proven');
   transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, 'bytedcli'));
   if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {

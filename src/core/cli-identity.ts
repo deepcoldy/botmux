@@ -49,6 +49,7 @@ import { isUsableOpenId } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
+import { sharedLoginConsented } from '../services/shared-login-consent.js';
 import { isRunAsTurnId, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
 import { NOT_AUTHORIZED_REASONS, PLATFORM_NOT_AUTHORIZED_REASONS, reasonTag } from './refusal-reasons.js';
 import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
@@ -616,6 +617,9 @@ export interface BytedCliIdentity extends TurnBound {
    * {@link writeSessionIdentity} for an identity with an open_id.
    */
   meegoHome?: string;
+  /** The person has not let this bot use their Meego login yet
+   *  (services/shared-login-consent.ts): a Meego call asks botmux first. */
+  meegoConsentRequired?: true;
   /** ByteCloud is native for this bot and only Meego is the person's: `cloudJwt`
    *  is empty and no companion identity is published. */
   meegoOnly?: true;
@@ -705,6 +709,8 @@ const UNATTENDED_VAR = 'BOTMUX_IDENTITY_UNATTENDED';
 const HOME_VAR = 'BOTMUX_IDENTITY_HOME';
 /** See {@link BytedCliIdentity.meegoHome}. */
 const MEEGO_HOME_VAR = 'BOTMUX_MEEGO_HOME';
+/** See {@link BytedCliIdentity.meegoConsentRequired}. */
+const MEEGO_CONSENT_VAR = 'BOTMUX_MEEGO_CONSENT';
 
 /**
  * ByteCloud JWTs are partition-scoped. The daemon mints one per region and
@@ -1015,6 +1021,7 @@ export function renderIdentityEnv(identity: CliIdentity): string {
     // HOME to this exec only (see renderIdentityWrapper).
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
     if (identity.meegoHome) pairs.push([MEEGO_HOME_VAR, identity.meegoHome]);
+    if (identity.meegoHome && identity.meegoConsentRequired) pairs.push([MEEGO_CONSENT_VAR, 'required']);
   }
   if (identity.turnId) pairs.push([TURN_VAR, identity.turnId]);
   if (isUnattendedIdentityTurnId(identity.turnId)) pairs.push([UNATTENDED_VAR, '1']);
@@ -1154,10 +1161,11 @@ export function publishedIdentityShape(sessionDataDir: string, sessionId: string
 /** Created here, on the host, so a session that can see the directory can use
  *  it and one that cannot (a sandbox masks it) is told so by its absence. A
  *  failure only costs this turn the shared Meego login, never the identity. */
-export function meegoStoreShape(openId: string | undefined): Pick<BytedCliIdentity, 'meegoHome'> {
+export function meegoStoreShape(openId: string | undefined, appId: string): Pick<BytedCliIdentity, 'meegoHome' | 'meegoConsentRequired'> {
   if (!isUsableOpenId(openId)) return {};
   try {
-    return { meegoHome: ensureMeegoStore(openId) };
+    const meegoHome = ensureMeegoStore(openId);
+    return sharedLoginConsented(appId, openId) ? { meegoHome } : { meegoHome, meegoConsentRequired: true };
   } catch (error) {
     logger.warn(`[cli-identity] Meego store unavailable, publishing without it: ${
       error instanceof Error ? error.message : String(error)}`);
@@ -1585,6 +1593,9 @@ const BYTECLOUD_LOGIN_UNREACHABLE_MSG = 'botmux: ByteCloud 登录由 botmux 发�
 const MEEGO_LOGIN_UNREACHABLE_MSG = 'botmux: Meego 登录由 botmux 发起，授权链接只私下发给你本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
 const MEEGO_SANDBOX_LOGIN_MSG = 'botmux: 这个会话在沙盒里，看不到你在本机器人里的 Meego 登录，也不能在这里登录（授权链接不会经过会话转发）。请在和我的私聊里完成 Meego 操作。';
 
+const MEEGO_CONSENT_UNREACHABLE_MSG = 'botmux: 本轮发起人还没同意这个机器人使用其 Meego 登录，同意卡片由 botmux 私下发给本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
+const UNATTENDED_MEEGO_CONSENT_MSG = 'botmux: 任务执行人还没同意这个机器人使用其 Meego 登录（或还没登录 Meego），命令未执行；已私下通知本人，处理后任务下次触发时会正常运行。';
+
 const MEEGO_TENANT_INVALID_MSG = 'botmux: Meego 的 --tenant 只能是 dcar（不写即默认租户），命令未执行。';
 
 /** Runs inside the `[ -n HOME_VAR ]` block, after `__botmux_home` exists. */
@@ -1596,6 +1607,23 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `    unset ${MEEGO_ENV_CREDENTIALS.join(' ')}`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
+    // The login is the person's, shared by their bots; this bot may use it only
+    // with their consent. botmux checks it (and asks them privately) before a
+    // command that needs the login. `meego login` asks botmux below anyway.
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_sub" ] && [ "$__botmux_mg_sub" != login ]; then`,
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
+    `      if [ -n "$${UNATTENDED_VAR}" ]; then`,
+    '        __botmux_auth_request --provider meego --unattended ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -ne 0 ]; then printf '%s\\n' ${shellSingleQuote(UNATTENDED_MEEGO_CONSENT_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      else',
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    '        case $? in',
+    '          0) ;;',
+    `          3|4) printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    `          *) printf '%s\\n' ${shellSingleQuote(MEEGO_CONSENT_UNREACHABLE_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    '        esac',
+    '      fi',
+    '    fi',
     // A sandbox masks the store, so `-d` is also the "can this session use
     // it" check. Linking replaces a session-local store (a login made here
     // before this existed) and a link into a revoked epoch. `-n` matters when
@@ -1799,7 +1827,7 @@ export function renderIdentityWrapper(
     // Same for the per-exec HOME: an inherited value must not redirect an
     // identity that does not carry one.
     `  ${HOME_VAR}=`,
-    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`] : []),
+    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`, `  ${MEEGO_CONSENT_VAR}=`] : []),
     ...(tool === BITSCLI_COMPANION_TOOL ? [`  unset ${IDENTITY_ENV_KEYS.bitscli.join(' ')}`] : []),
     '  __botmux_live=',
     '  __botmux_live_caller=',
@@ -2009,13 +2037,13 @@ export function renderIdentityWrapper(
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
-    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
       : `  HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     'fi',
     ...(tool === BITSCLI_COMPANION_TOOL ? [`printf '%s\\n' 'botmux: bitscli 的按人目录缺失，命令未执行。' >&2`, `exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
-    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
   ].join('\n');

@@ -10,7 +10,7 @@
  * A missing stamp is valid only at epoch 0, so upgrading does not force every
  * existing login to scan again.
  */
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -57,6 +57,22 @@ export function bumpCliAuthEpoch(openId: string): number {
     const next = readEpochFile(path) + 1;
     atomicWriteFileSync(path, String(next), { mode: 0o600 });
     return next;
+  });
+}
+
+/**
+ * Give `toKey` the epoch of `fromKey` when a login stored under `fromKey`
+ * moves to `toKey`, unless `toKey` already has an epoch of its own (it was
+ * revoked since, and the moved login predates that).
+ */
+export function adoptCliAuthEpoch(fromKey: string, toKey: string): void {
+  if (!isUsableOpenId(fromKey) || !isUsableOpenId(toKey)) return;
+  const epoch = readCliAuthEpoch(fromKey);
+  if (epoch === 0) return;
+  const path = epochPath(toKey);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  withFileLockSync(path, () => {
+    if (!existsSync(path)) atomicWriteFileSync(path, String(epoch), { mode: 0o600 });
   });
 }
 

@@ -40,6 +40,7 @@ import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerU
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
+import { grantSharedLoginConsent } from '../services/shared-login-consent.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
@@ -110,7 +111,7 @@ import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
-import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
+import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
 import { parseVcMeetingPrepareCommand } from './vc-meeting-prepare-command.js';
@@ -5056,12 +5057,21 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.logout.no_bot', undefined, loc));
           break;
         }
-        await revokeTriggerUserAuth({
+        // `/logout` withdraws this bot; `/logout all` every bot of the sender on this host.
+        const logoutAll = /^\/logout\s+all\s*$/i.test(message.content.trim());
+        const revokeArgs = {
           openId,
           appId: botCfg.larkAppId,
           brand: normalizeBrand(botCfg.brand),
           sessionDataDir: config.session.dataDir,
-        });
+        };
+        if (logoutAll) {
+          await revokeAllTriggerUserAuth({ ...revokeArgs, brandOf: appId => {
+            try { return normalizeBrand(getBot(appId).config.brand); } catch { return undefined; }
+          } });
+        } else {
+          await revokeTriggerUserAuth(revokeArgs);
+        }
         // Local homes and this app's user token are gone. A platform grant is
         // fetched again next turn; this process cannot revoke it. Say so when
         // this bot actually takes credentials from the platform, the same way
@@ -5076,7 +5086,7 @@ export async function handleCommand(
           : platformUrl
             ? `\n${t('cmd.logout.platform_note', { tool: platformTools, url: platformUrl }, loc)}`
             : `\n${t('cmd.logout.platform_unbound', undefined, loc)}`;
-        await sessionReply(rootId, t('cmd.logout.ok', undefined, loc) + platformNote);
+        await sessionReply(rootId, t(logoutAll ? 'cmd.logout.ok_all' : 'cmd.logout.ok', undefined, loc) + platformNote);
         break;
       }
 
@@ -5176,7 +5186,10 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
             break;
           }
-          const login = await requestMeegoLogin(loginOpenId, tenant);
+          // The person asked this bot for Meego themselves: that is their consent
+          // to it using the login they share across bots.
+          grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId, 'command');
+          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
           if (login.state === 'link') {
             await authLinkReply([
               t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),

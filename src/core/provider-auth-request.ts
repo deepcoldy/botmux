@@ -51,6 +51,15 @@ export interface ProviderAuthDeps {
   /** The originating credential route is still valid. */
   isCurrent?: () => boolean;
   now?: () => number;
+  /** Meego: whether the person let this bot use the login they share across
+   *  bots (services/shared-login-consent.ts), and how to ask them privately. */
+  sharedLoginConsent?: SharedLoginConsentDeps;
+}
+
+export interface SharedLoginConsentDeps {
+  granted: () => boolean;
+  /** Sends the person the consent card privately; `failed` when it reached no one. */
+  offer: () => Promise<'dm' | 'ephemeral' | 'failed'>;
 }
 
 export const PROVIDER_LABEL: Record<AuthProvider | 'lark-cli', string> = { meego: 'Meego', bytedcli: 'ByteCloud', 'lark-cli': 'lark-cli' };
@@ -72,7 +81,12 @@ export async function requestProviderAuth(
   let link: { authUrl: string; text: string; command: string };
   if (provider === 'meego') {
     const login = await deps.requestMeegoLogin(openId, tenant);
-    if (login.state === 'ready') return { status: 'ready', message: t('provider_auth.ready_meego', undefined, locale) };
+    if (login.state === 'ready') {
+      if (deps.sharedLoginConsent && !deps.sharedLoginConsent.granted()) {
+        return await offerSharedLoginConsent(input, deps.sharedLoginConsent, deps.now);
+      }
+      return { status: 'ready', message: t('provider_auth.ready_meego', undefined, locale) };
+    }
     if (login.state === 'unavailable') {
       return { status: 'unavailable', message: t('provider_auth.unavailable', { ...vars, detail: login.detail }, locale) };
     }
@@ -121,6 +135,30 @@ export async function requestProviderAuth(
     };
   }
   return deliverProviderLink(input, link, deps);
+}
+
+/** Asks the person once per interval and conversation whether this bot may use their shared login. */
+export async function offerSharedLoginConsent(
+  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string },
+  consent: SharedLoginConsentDeps,
+  now: () => number = Date.now,
+): Promise<ProviderAuthResult> {
+  const { provider, openId, locale, chatId } = input;
+  const vars = { provider: PROVIDER_LABEL[provider] };
+  const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
+  const last = recent.get(key);
+  if (last && now() - last.at < LINK_RESEND_MS) {
+    return last.reached
+      ? { status: 'pending', message: t('provider_auth.consent_pending', vars, locale) }
+      : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) };
+  }
+  const claimed = { at: now(), reached: true };
+  recent.set(key, claimed);
+  const delivery = await consent.offer();
+  if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, reached: delivery !== 'failed' });
+  return delivery === 'failed'
+    ? { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) }
+    : { status: 'delivered', delivery, message: t('provider_auth.consent_delivered', vars, locale) };
 }
 
 /** The platform credentials page: one entry for lark-user and ByteCloud. */

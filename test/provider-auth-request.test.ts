@@ -38,6 +38,44 @@ beforeEach(() => {
 const ask = (provider: 'meego' | 'bytedcli', openId = 'ou_alice', more: { chatId?: string; tenant?: 'dcar' } = {}) =>
   requestProviderAuth({ provider, openId, locale: 'zh', chatId: 'oc_topic', ...more }, deps);
 
+describe('requestProviderAuth — Meego login shared across bots', () => {
+  let consented: boolean;
+  let offered: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    meego = { state: 'ready' };
+    consented = false;
+    offered = vi.fn(async () => 'dm' as const);
+    deps.sharedLoginConsent = { granted: () => consented, offer: offered };
+  });
+
+  it('logged in through another bot: asks the person once, privately, and does not report ready', async () => {
+    const r = await ask('meego');
+    expect(r).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(r.message).toContain('还没同意这个机器人使用这份登录');
+    expect((await ask('meego')).status).toBe('pending');
+    expect(offered).toHaveBeenCalledTimes(1);
+    expect(deps.deliver).not.toHaveBeenCalled();
+  });
+
+  it('the card reached no one: undeliverable', async () => {
+    offered.mockResolvedValue('failed');
+    expect((await ask('meego')).status).toBe('undeliverable');
+  });
+
+  it('allowed: ready, nothing sent', async () => {
+    consented = true;
+    expect((await ask('meego')).status).toBe('ready');
+    expect(offered).not.toHaveBeenCalled();
+  });
+
+  it('not logged in anywhere: the login link goes out as before', async () => {
+    meego = { state: 'link', authUrl: MEEGO_URL };
+    expect((await ask('meego')).status).toBe('delivered');
+    expect(offered).not.toHaveBeenCalled();
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('requestProviderAuth — Meego', () => {
   it('logged in: ready, nothing sent', async () => {
     meego = { state: 'ready' };

@@ -31,8 +31,8 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { parseEnvelope, runBytedcliInHome } from './bytedcli-auth.js';
-import { ensureMeegoStore, meegoHomeFor, meegoPersonRoot, MEEGO_STORE_DIR, MEEGO_TENANTS, type MeegoTenant } from './bytedcli-home.js';
-import { readCliAuthEpoch } from './cli-auth-epoch.js';
+import { ensureMeegoStore, meegoAuthEpoch, meegoHomeFor, meegoPersonRoot, MEEGO_STORE_DIR, MEEGO_TENANTS, type MeegoTenant } from './bytedcli-home.js';
+import { grantSharedLoginConsent } from './shared-login-consent.js';
 
 /** Ours, under bytedcli's 30-minute challenge lifetime. The device code itself
  *  may expire sooner; bytedcli then reports it and a new one is started. */
@@ -51,11 +51,14 @@ interface SavedChallenge {
   token: string;
   authUrl: string;
   createdAt: number;
+  /** The bot that sent the person this link: completing it is consent to that bot (shared-login-consent.ts). */
+  requestedBy?: string;
 }
 
 interface Ctx {
   home: string;
   tenant?: MeegoTenant;
+  requestedBy?: string;
 }
 
 function challengePath({ home, tenant }: Ctx): string {
@@ -68,7 +71,10 @@ function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
     if (typeof raw.token !== 'string' || !raw.token || typeof raw.authUrl !== 'string' || !raw.authUrl
       || typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || raw.createdAt > now
       || now - raw.createdAt > CHALLENGE_TTL_MS) return null;
-    return { token: raw.token, authUrl: raw.authUrl, createdAt: raw.createdAt };
+    return {
+      token: raw.token, authUrl: raw.authUrl, createdAt: raw.createdAt,
+      ...(typeof raw.requestedBy === 'string' ? { requestedBy: raw.requestedBy } : {}),
+    };
   } catch { return null; }
 }
 
@@ -179,7 +185,7 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
     logger.warn('[meego-auth] could not start a login; provider failed or returned an invalid challenge');
     return { result: { state: 'unavailable', detail: 'Meego login could not be started.' } };
   }
-  const challenge: SavedChallenge = { token, authUrl, createdAt: now };
+  const challenge: SavedChallenge = { token, authUrl, createdAt: now, ...(ctx.requestedBy ? { requestedBy: ctx.requestedBy } : {}) };
   const stored = writeChallengeIfAbsent(ctx, challenge, Date.now());
   return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
 }
@@ -190,6 +196,7 @@ async function attempt(openId: string, ctx: Ctx, now: number): Promise<AttemptOu
     const outcome = await completeOnce(ctx, pending.token);
     if (outcome === 'success') {
       clearChallengeIfMatches(ctx, pending.token);
+      if (pending.requestedBy) grantSharedLoginConsent(pending.requestedBy, openId, 'login');
       if (await loginStatus(ctx) === 'authorized') return { result: { state: 'ready' } };
       return { result: { state: 'unavailable', detail: 'Meego login completed but is not usable yet; retry shortly.' } };
     }
@@ -301,7 +308,7 @@ function ensureChallengePoller(
 
   const scheduleNext = () => {
     if (handle.stopped) return;
-    if (readCliAuthEpoch(openId) !== startEpoch) {
+    if (meegoAuthEpoch(openId) !== startEpoch) {
       handle.stop();
       return;
     }
@@ -320,14 +327,14 @@ function ensureChallengePoller(
   };
 
   const tick = async () => {
-    if (handle.stopped || readCliAuthEpoch(openId) !== startEpoch) {
+    if (handle.stopped || meegoAuthEpoch(openId) !== startEpoch) {
       handle.stop();
       return;
     }
     let decision: 'continue' | 'stop';
     try {
       decision = await runSerialized(openId, async () => {
-        if (handle.stopped || readCliAuthEpoch(openId) !== startEpoch) return 'stop' as const;
+        if (handle.stopped || meegoAuthEpoch(openId) !== startEpoch) return 'stop' as const;
         // Read-only path: never recreate a deleted or revoked store directory.
         const ctx: Ctx = { home: meegoHomeFor(openId, startEpoch), tenant };
         const current = readChallenge(ctx, Date.now());
@@ -341,7 +348,7 @@ function ensureChallengePoller(
         }
         // Check revocation BEFORE handle.stopped: a revoke calls stopMeegoPollersForUser
         // while completeOnce may still be writing credentials back into the revoked HOME.
-        if (readCliAuthEpoch(openId) !== startEpoch) {
+        if (meegoAuthEpoch(openId) !== startEpoch) {
           try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
           return 'stop' as const;
         }
@@ -349,8 +356,9 @@ function ensureChallengePoller(
 
         if (outcome === 'success') {
           clearChallengeIfMatches(ctx, challenge.token);
+          if (challenge.requestedBy) grantSharedLoginConsent(challenge.requestedBy, openId, 'login');
           const status = await loginStatus(ctx).catch(() => 'unavailable' as const);
-          if (readCliAuthEpoch(openId) !== startEpoch) {
+          if (meegoAuthEpoch(openId) !== startEpoch) {
             try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
             return 'stop' as const;
           }
@@ -408,19 +416,19 @@ interface RequestFence {
   startUserGen: number;
 }
 
-async function request(openId: string, tenant: MeegoTenant | undefined, now: number, fence: RequestFence): Promise<MeegoLoginRequest> {
+async function request(openId: string, tenant: MeegoTenant | undefined, requestedBy: string | undefined, now: number, fence: RequestFence): Promise<MeegoLoginRequest> {
   const { epoch, startGlobalGen, startUserGen } = fence;
   // The fence is captured when requestMeegoLogin is called, not when a queued
   // request finally runs. A pre-revoke operation must not recreate a HOME after
   // the revocation has already completed.
-  if (readCliAuthEpoch(openId) !== epoch
+  if (meegoAuthEpoch(openId) !== epoch
     || globalPollerGeneration !== startGlobalGen
     || (userPollerGeneration.get(openId) ?? 0) !== startUserGen) {
     return { state: 'unavailable', detail: 'Meego authorization was revoked meanwhile.' };
   }
-  const ctx: Ctx = { home: ensureMeegoStore(openId, epoch), tenant };
+  const ctx: Ctx = { home: ensureMeegoStore(openId, epoch), tenant, ...(requestedBy ? { requestedBy } : {}) };
   const { result, challenge } = await attempt(openId, ctx, now);
-  if (readCliAuthEpoch(openId) !== epoch) {
+  if (meegoAuthEpoch(openId) !== epoch) {
     // Revoked meanwhile. Revoking removed the person's directory, but a provider
     // call already running here can write a login back into it afterwards. That
     // epoch is never handed out again; drop what it left.
@@ -464,17 +472,18 @@ async function runSerialized<T>(openId: string, fn: () => Promise<T>): Promise<T
  * A saved challenge is polled first, so the call made after the person approved
  * finds the login ready, and a background poller also completes it once the
  * person approves in the browser. Serialized per person: two sessions asking
- * at once share one challenge.
+ * at once share one challenge. `requestedBy` is the bot that will send the
+ * link; the person completing it consents to that bot using the login.
  */
-export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant): Promise<MeegoLoginRequest> {
+export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant, requestedBy?: string): Promise<MeegoLoginRequest> {
   meegoPersonRoot(openId);
   if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) throw new Error(`[meego-auth] unknown tenant: ${JSON.stringify(tenant)}`);
   const fence: RequestFence = {
-    epoch: readCliAuthEpoch(openId),
+    epoch: meegoAuthEpoch(openId),
     startGlobalGen: globalPollerGeneration,
     startUserGen: userPollerGeneration.get(openId) ?? 0,
   };
-  return await runSerialized(openId, () => request(openId, tenant, Date.now(), fence));
+  return await runSerialized(openId, () => request(openId, tenant, requestedBy, Date.now(), fence));
 }
 
 /** Forget this person's Meego login on this host, every epoch included.
