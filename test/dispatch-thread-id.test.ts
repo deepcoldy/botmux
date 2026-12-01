@@ -8,6 +8,7 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
+import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
@@ -361,7 +362,7 @@ describe('dispatch --bot-app live membership failures', () => {
   // 真实的严格解析器，只替换 larkGet 与本机 Bot 配置。
   function liveResolver(larkGet: (client: { appId: string }, url: string) => Promise<unknown>) {
     const code = extract('src/im/lark/client.ts',
-      ['LarkCallTimeoutError', 'promiseWithTimeout', 'listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
+      ['listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
     const client = (appId: string) => ({ appId });
     const scope = {
       config: { chatBotDiscovery: { listBotsApiTimeoutMs: 20 }, session: { dataDir: '/isolated/data' } },
@@ -370,6 +371,8 @@ describe('dispatch --bot-app live membership failures', () => {
       readFileSync: () => JSON.stringify([{ larkAppId: 'cli_target', botName: 'Target' }]),
       join: (...parts: string[]) => parts.join('/'),
       larkGet,
+      LarkCallTimeoutError,
+      withLarkCallTimeout,
     };
     return new Function('scope', 'with (scope) { ' + code + '; return resolveCurrentChatBotOpenIdsByLarkAppIds; }')(scope);
   }
