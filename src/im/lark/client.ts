@@ -1376,6 +1376,16 @@ export function getCachedChatMode(larkAppId: string, chatId: string): ChatMode |
   return undefined;
 }
 
+/** The last topology this process learned for a chat, however old, and whether it is still within the TTL. */
+export function getLastKnownChatMode(
+  larkAppId: string,
+  chatId: string,
+): { mode: ChatMode; fresh: boolean } | undefined {
+  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
+  if (!cached) return undefined;
+  return { mode: cached.mode, fresh: Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS };
+}
+
 /** Like {@link getCachedChatMode}, but only returns modes proven by a successful
  *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
  *  the chat is flat, so feature gates that must fail closed use this. */
@@ -3127,6 +3137,11 @@ interface MessagePageScan {
   /** Cancellation signal: forwarded to every page request and checked before the
    *  next page is fetched, so an aborted scan stops paging immediately. */
   signal?: AbortSignal;
+  /** Chat containers only: Lark `start_time` / `end_time` (seconds) bounds. */
+  startTimeMs?: number;
+  endTimeMs?: number;
+  /** Awaited before every page request (e.g. a caller-side request pacer). */
+  beforePage?: () => Promise<void>;
 }
 
 /**
@@ -3145,9 +3160,20 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
   let pageToken: string | undefined;
   do {
     scan.signal?.throwIfAborted();
+    if (scan.beforePage) {
+      await scan.beforePage();
+      scan.signal?.throwIfAborted();
+    }
+    const timeBounds = scan.containerType === 'chat' ? {
+      ...(Number.isFinite(scan.startTimeMs)
+        ? { start_time: String(Math.floor((scan.startTimeMs as number) / 1000)) } : {}),
+      ...(Number.isFinite(scan.endTimeMs)
+        ? { end_time: String(Math.ceil((scan.endTimeMs as number) / 1000)) } : {}),
+    } : {};
     const res = await larkGet(c, '/open-apis/im/v1/messages', {
       container_id_type: scan.containerType,
       container_id: scan.containerId,
+      ...timeBounds,
       page_size: scan.pageSize,
       sort_type: 'ByCreateTimeDesc',
       with_sender_name: 'true',
@@ -3455,6 +3481,13 @@ export interface ChatMessageScanOptions {
    * current message has been included in the returned chronological list.
    */
   stopAfter?: (message: any, seenCount: number) => boolean;
+  /** Only messages created at/after this time (Lark `start_time`, second precision:
+   *  floored, so callers still filter the exact millisecond bound themselves). */
+  startTimeMs?: number;
+  /** Only messages created at/before this time (Lark `end_time`, ceiled to seconds). */
+  endTimeMs?: number;
+  /** Awaited before every page request; lets a caller pace a large scan. */
+  beforePage?: () => Promise<void>;
 }
 
 /** Scan chat-container messages newest -> oldest until the caller's stop
@@ -3473,6 +3506,9 @@ export async function listChatMessagesUntil(
     containerType: 'chat', containerId: chatId, pageSize, errorAction: 'list chat messages',
     timeoutMs: options.timeoutMs,
     signal: options.signal,
+    startTimeMs: options.startTimeMs,
+    endTimeMs: options.endTimeMs,
+    beforePage: options.beforePage,
   })) {
     for (const item of items) {
       allMessages.push(item);

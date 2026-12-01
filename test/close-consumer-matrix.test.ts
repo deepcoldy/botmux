@@ -256,6 +256,13 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Deferred-schedule settlement injection: settlement returns close_refused '
       + 'rather than closed.',
   },
+  'daemon.ts::close::closeSessionForBackgroundCleanup': {
+    category: 'background',
+    why: 'Group-idle close sweeper callback: closes an idle group Session through the '
+      + 'background cleanup wrapper and syncs the closed canonical Session; close failures '
+      + 'and canonical-replaced skips are logged, and the result returns to the single-flight sweeper.',
+    count: 1,
+  },
   'daemon.ts::closeSession::closeSession': {
     category: 'infrastructure',
     why: 'Injects the raw typed close result into the durable card-control runtime; '

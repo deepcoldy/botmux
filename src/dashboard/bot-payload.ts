@@ -128,6 +128,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.cliRuntime ? { cliRuntime: bot.cliRuntime } : {}),
     ...(bot.cliPathOverride ? { cliPathOverride: bot.cliPathOverride } : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
+    localLauncherConfigSupported: j?.localLauncherConfigSupported === true,
+    antigravityTransport: j?.antigravityTransport === 'acp' ? 'acp' : 'terminal',
     ...(bot.cliLaunchMode ? { cliLaunchMode: bot.cliLaunchMode } : {}),
     ...(bot.model ? { model: bot.model } : {}),
     ...(bot.traexAutoModel ? { traexAutoModel: bot.traexAutoModel } : {}),
