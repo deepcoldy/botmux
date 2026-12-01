@@ -46,7 +46,7 @@ import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } 
 import { canAutoCloseMessageListenerSession, recordMessageListenerTurnTerminal } from '../src/core/message-listener-auto-close.js';
 import { rememberLastCliInput } from '../src/core/session-manager.js';
 import { setFinalOutputOriginRecorder } from '../src/core/reply-target.js';
-import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { isSessionTransferring, setActiveSessionsRegistry, transferSession } from '../src/core/worker-pool.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -79,7 +79,8 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     ds.scope = ds.session.scope = scope;
     ds.session.messageListenerAutoClose = true;
     rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
-    const complete = (turnId: string) => recordMessageListenerTurnTerminal(ds, { turnId, status: 'completed' });
+    const complete = (turnId: string, workerGeneration = ds.workerGeneration) =>
+      recordMessageListenerTurnTerminal(ds, { turnId, status: 'completed' }, workerGeneration);
     const submit = (messageId: string) => deliverPassthrough(ds, '/effort', '/effort high', 'om_root', ds.larkAppId, {
       messageId, replyRootId: 'om_root', senderOpenId: 'ou_owner', senderIsBot: false, substitute: false,
     });
@@ -110,6 +111,80 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     expect(complete('om_raw')).toBe(false);
     expect(canAutoCloseMessageListenerSession(ds, 'om_raw')).toBe(false);
     expect(complete('om_next')).toBe(true);
+  });
+
+  it.each(['thread', 'chat'] as const)('rejects a historical raw completion when a %s listener reuses its turn ID on a new worker', scope => {
+    const ds = liveSession();
+    ds.scope = ds.session.scope = scope;
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    const submit = () => deliverPassthrough(ds, '/compact', '/compact', 'om_root', ds.larkAppId, {
+      // The non-ACP compact card uses its stable card message ID on every click.
+      messageId: 'om_compact_card', replyRootId: 'om_root', senderOpenId: 'ou_owner', senderIsBot: false, substitute: false,
+    });
+    const complete = (workerGeneration: number) => recordMessageListenerTurnTerminal(
+      ds, { turnId: 'om_compact_card', status: 'completed' }, workerGeneration,
+    );
+
+    ds.workerGeneration = 1;
+    expect(submit()).toBe(true);
+    ds.workerGeneration = 2;
+    expect(submit()).toBe(true);
+    expect(complete(1)).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_compact_card')).toBe(false);
+    expect(complete(2)).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_compact_card')).toBe(true);
+  });
+
+  it.each(['thread', 'chat'] as const)('does not let maintenance compact close a %s listener after its business turn failed', scope => {
+    const ds = liveSession();
+    ds.scope = ds.session.scope = scope;
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_business', status: 'failed' }, ds.workerGeneration)).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(false);
+
+    expect(deliverPassthrough(ds, '/compact', '/compact', 'om_root', ds.larkAppId, {
+      messageId: 'om_root', replyRootId: 'om_root', senderIsBot: true, substitute: false,
+      turnId: 'auto-compact:probe', requireSafeComposer: true,
+    })).toBe(true);
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'auto-compact:probe', status: 'completed' }, ds.workerGeneration)).toBe(false);
+    expect(canAutoCloseMessageListenerSession(ds, 'auto-compact:probe')).toBe(false);
+  });
+
+  it('recognizes the replacement completion of a raw command buffered during transfer', async () => {
+    const ds = liveSession();
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    ds.worker = null;
+    ds.workerGeneration = ds.session.workerGeneration = 1;
+    let releaseDetach!: (completed: boolean) => void;
+    const detach = vi.fn(() => new Promise<boolean>(resolve => { releaseDetach = resolve; }));
+    const replacementSend = vi.fn();
+    const replacement = Object.assign(new EventEmitter(), {
+      killed: false, connected: true, exitCode: null, signalCode: null, send: replacementSend, kill: vi.fn(),
+    }) as any;
+    const replacementFork = vi.fn(() => {
+      ds.worker = replacement;
+      ds.workerGeneration = ds.session.workerGeneration = 2;
+    });
+    const moving = transferSession(ds.session.sessionId, 'oc_target', 'om_target', 'group', 'chat', {
+      detachWorkerImpl: detach, forkWorkerImpl: replacementFork as any,
+    });
+    await vi.waitFor(() => expect(detach).toHaveBeenCalledOnce());
+    expect(isSessionTransferring(ds)).toBe(true);
+    expect(deliverPassthrough(ds, '/effort', '/effort high', 'om_root', ds.larkAppId, {
+      messageId: 'om_buffered_raw', replyRootId: 'om_root', senderOpenId: 'ou_owner', senderIsBot: false, substitute: false,
+    })).toBe(true);
+    expect(ds.messageListenerPassthrough?.workerGeneration).toBe(1);
+
+    releaseDetach(true);
+    await expect(moving).resolves.toEqual({ ok: true });
+    expect(replacementSend).toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input', turnId: 'om_buffered_raw' }));
+    expect(ds.messageListenerPassthrough?.workerGeneration).toBe(2);
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_buffered_raw', status: 'completed' }, 1)).toBe(false);
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_buffered_raw', status: 'completed' }, 2)).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_buffered_raw')).toBe(true);
   });
 
   it.each(['thread', 'chat-root', 'chat-rootless'])('restores the full reply binding when IPC rejects %s', scope => {

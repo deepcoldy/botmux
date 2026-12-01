@@ -18,7 +18,12 @@ function isCurrentMessageListenerTurn(ds: DaemonSession, turnId: string): boolea
 export function recordMessageListenerTurnTerminal(
   ds: DaemonSession,
   terminal: Pick<Extract<WorkerToDaemon, { type: 'turn_terminal' }>, 'turnId' | 'status'>,
+  terminalWorkerGeneration = ds.workerGeneration,
 ): boolean {
+  const raw = ds.messageListenerPassthrough;
+  // A reused turn ID must not let a historical producer settle the current raw attempt.
+  if (raw && raw.previousInputTurnId === ds.lastCliInputTurnId
+    && raw.workerGeneration !== terminalWorkerGeneration) return false;
   if (!ds.session.messageListenerAutoClose || !isCurrentMessageListenerTurn(ds, terminal.turnId)) return false;
   ds.messageListenerCompletedTurnId = terminal.status === 'completed' ? terminal.turnId : undefined;
   return true;

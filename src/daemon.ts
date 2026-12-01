@@ -28013,7 +28013,8 @@ function deliverPassthroughToExistingSession(
       restoreBinding();
       return false;
     }
-    if (ds.session.messageListenerAutoClose) {
+    // Unattended maintenance does not prove that the listener's business input succeeded.
+    if (ds.session.messageListenerAutoClose && !turn.requireSafeComposer) {
       ds.messageListenerPassthrough = { turnId, previousInputTurnId: ds.lastCliInputTurnId, workerGeneration: ds.workerGeneration };
     }
     // The worker has the turn from here on: report delivery before the
@@ -37283,7 +37284,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       } catch (err) {
         logger.error(`[retry] failed to record lastFailedTurn for ${terminal.turnId.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (recordMessageListenerTurnTerminal(ds, terminal)) {
+      if (recordMessageListenerTurnTerminal(ds, terminal, context.workerGeneration)) {
         scheduleMessageListenerAutoClose(ds);
       }
     },
