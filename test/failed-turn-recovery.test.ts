@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
 import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import { recoveryCardOutput } from './helpers/recovery-reply-card.js';
+import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
 import * as permissions from '../src/im/lark/event-dispatcher.js';
@@ -206,7 +208,7 @@ describe('controlled failed-turn recovery', () => {
     expect(ds.session.failedTurnRecovery.recoveryLogicalTurnId).toBe(first.turnId);
     expect(ds.session.failedTurnRecovery.recoveryAttempt).toBe(0);
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, { content: 'original wrapped input' }, expect.stringMatching(/^bmx-recovery-/),
-      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true });
+      { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true, onDeferred: expect.any(Function) });
     expect(order.indexOf('persist')).toBeLessThan(order.indexOf('send'));
     expect(await recoverFailedTurn('old', request)).toEqual(first);
     expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
@@ -214,6 +216,61 @@ describe('controlled failed-turn recovery', () => {
     expect(failedTurnCaller(ds, first.ok ? first.turnId : '')).toEqual(caller);
     expect(await recoverFailedTurn('old', { ...request, requestId: 'other' })).toEqual({ ok: false, error: 'failure_already_claimed' });
   });
+  it.each([false, true])('hands the reply card to an accepted recovery only when visible (silent: %s)', async silent => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.session.lastFailedTurn.silent = silent;
+    ds.session.lastFailedTurn.answersInChat = true;
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    const output = await recoveryCardOutput(ds, result.turnId);
+    expect(output).toEqual(silent ? { recap: [], next: 0 } : { recap: [expect.stringContaining('已完成')], next: 1 });
+    const previous = await recoveryCardOutput(ds, request.turnId);
+    expect(previous.next).toBe(silent ? 1 : 0);
+  });
+
+  it.each(['chat', 'http', 'old'] as const)('uses failure-time destination proof after HTTP settlement (%s)', async source => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.lastUserPrompt = 'original task';
+    ds.lastCliInput = 'wrapped input';
+    if (source === 'http') ds.pendingWaitPromises = new Map([[request.turnId, {}]]);
+    if (source !== 'old') {
+      recordFailedTurnTerminal(ds, { turnId: request.turnId, status: 'failed' },
+        { workerGeneration: 1, caller, silent: false });
+    }
+    delete ds.pendingWaitPromises;
+    const failedAt = ds.session.lastFailedTurn.failedAt;
+    const result = await recoverFailedTurn('old', { ...request, failedAt });
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(source === 'chat' ? 1 : 0);
+    expect((await recoveryCardOutput(ds, request.turnId)).next).toBe(source === 'chat' ? 0 : 1);
+  });
+
+  it('retains the visible card when the original retry answers a non-chat destination', async () => {
+    noteReplyCardTurnStarted(ds, request.turnId);
+    ds.suppressedFinalOutputTurns = new Set([request.turnId]);
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok || result.state !== 'accepted') throw new Error('expected accepted recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(0);
+    expect((await recoveryCardOutput(ds, request.turnId)).next).toBe(1);
+  });
+
+  it.each(['accepted', 'rejected'] as const)('keeps the previous card until cold failed-turn admission settles (%s)', async outcome => {
+    ds.worker = null;
+    ds.session.lastFailedTurn.answersInChat = true;
+    noteReplyCardTurnStarted(ds, request.turnId);
+    let settle!: (value: 'accepted' | 'rejected') => void;
+    vi.mocked(pool.forkWorker).mockImplementationOnce((_target, _input, _resume, options) => {
+      settle = options!.onAdmission!;
+      options!.onAdmission!('deferred');
+      return true;
+    });
+    const result = await recoverFailedTurn('old', request);
+    if (!result.ok) throw new Error('expected queued recovery');
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(0);
+    settle(outcome);
+    expect((await recoveryCardOutput(ds, result.turnId)).next).toBe(outcome === 'accepted' ? 1 : 0);
+  });
+
   it('rebuilds a clean native conversation in the original topic with fresh prompt context', async () => {
     ds.session.cliSessionId = 'poisoned-native';
     const result = await recoverFailedTurn('old', { ...request, mode: 'fresh' });

@@ -218,6 +218,8 @@ import { broadcastFoldBackgroundUpdatesToWorkers, registerFoldBackgroundUpdatesC
 import { getSkillFeedbackStore } from './services/skill-feedback-store.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
+import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
+import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
@@ -37238,6 +37240,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         input.uuid,
         input.messageId,
       ),
+    },
+    (label, authority) => {
+      const session = findActiveBySessionId(authority.sessionId)?.session
+        ?? sessionStore.getSession(authority.sessionId);
+      return sanitizeLocalAddressText(
+        label,
+        localAddressContextForBot(authority.larkAppId, session?.workingDir),
+      );
     },
   );
   const scheduleMessageListenerAutoClose = createMessageListenerAutoCloseScheduler({
