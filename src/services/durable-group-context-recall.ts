@@ -85,7 +85,7 @@ export function createDurableGroupContextRecallFacade(input: {
               : {}),
           } satisfies WriteSessionResult;
         }
-        return result;
+        return result.kind === 'fenced' ? { kind: 'stale_lease' } : result;
       },
     },
   });

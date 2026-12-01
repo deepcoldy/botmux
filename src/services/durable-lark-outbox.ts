@@ -8,6 +8,21 @@ import type {
 } from './durable-outbox-pump.js';
 import { classifyFeishuError } from '../workflows/hostExecutors/feishu-send.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError } from '../im/lark/client.js';
+import { isLarkContentAuditError } from '../im/lark/content-audit.js';
+import {
+  extractLarkBusinessCode,
+  isInvalidUserResourceLarkError,
+  LARK_CODE_CARD_CONTENT_REJECTED,
+  LARK_CODE_CHAT_SEND_RESTRICTED,
+  LARK_CODE_CROSS_APP_OPEN_ID,
+  LARK_CODE_MESSAGE_CONTENT_TOO_LARGE,
+  LARK_CODE_MESSAGE_INVALID_PARAM,
+  LARK_CODE_MESSAGE_UPDATE_EXPIRED,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_TOPIC_NOT_FOUND,
+  LARK_CODE_USER_OUT_OF_AVAILABILITY,
+  larkChatUnavailableCode,
+} from '../im/lark/lark-errors.js';
 import { TopicSendError } from '../cli/topic-send-guard.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 
@@ -23,6 +38,8 @@ export type DurableLarkOutboxTarget =
   | { kind: 'send'; chatId: string }
   | { kind: 'reply'; messageId: string; replyInThread: boolean }
   | { kind: 'update'; messageId: string };
+
+export type DurableLarkOutboxFallbackTarget = Exclude<DurableLarkOutboxTarget, { kind: 'update' }>;
 
 export interface DurableLarkOutboxEnvelope {
   version: typeof DURABLE_LARK_OUTBOX_VERSION;
@@ -151,12 +168,13 @@ function envelope(value: unknown): DurableLarkOutboxEnvelope {
   const larkAppId = nonempty(item.larkAppId, 'durable Lark app id', 256);
   if (!larkAppId.startsWith('cli_')) throw new Error('durable Lark app id is invalid');
   const msgType = nonempty(item.msgType, 'durable Lark message type', 64);
+  const parsedTarget = target(item.target);
   return {
     version: DURABLE_LARK_OUTBOX_VERSION,
     type: 'botmux.lark.outbound',
     messageId,
     larkAppId,
-    target: target(item.target),
+    target: parsedTarget,
     content: content(item.content),
     msgType,
     providerUuid: providerUuid(item.providerUuid),
@@ -205,9 +223,9 @@ export async function durableReplyFileContent(
 ): Promise<string> {
   const prior = await store.readOutbox(messageId);
   if (!prior) return proposed;
-  const envelope = parseDurableLarkOutboxRecord(prior);
-  return envelope.msgType === 'file' && envelope.hookContext?.replyFileDigest === digest
-    ? envelope.content : proposed;
+  const parsed = parseDurableLarkOutboxRecord(prior);
+  return parsed.msgType === 'file' && parsed.hookContext?.replyFileDigest === digest
+    ? parsed.content : proposed;
 }
 
 function retryAt(
@@ -221,6 +239,164 @@ function retryAt(
   const visibleAt = now + delay;
   const expiresAt = record.createdAt + LARK_OUTBOX_IDEMPOTENCY_TTL_MS;
   return visibleAt < expiresAt - IDEMPOTENCY_EXPIRY_GUARD_MS ? visibleAt : undefined;
+}
+
+/**
+ * Decide how to reconcile a row that stayed ambiguous at the head of its
+ * Session. Re-attempting is safe only while Lark still dedupes its provider
+ * UUID. A plain card PATCH is idempotent and may always be re-applied. Past
+ * the bounded retry window the outcome can never be learned, so the row is
+ * abandoned to release the FIFO.
+ */
+export function reconcileAmbiguousLarkOutbox(
+  record: DurableOutboxRecord,
+  now: number,
+): { kind: 'retry' } | { kind: 'abandon'; reason: string } {
+  let parsed: DurableLarkOutboxEnvelope;
+  try {
+    parsed = parseDurableLarkOutboxRecord(record);
+  } catch (error) {
+    return {
+      kind: 'abandon',
+      reason: `invalid durable Lark payload: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (parsed.target.kind === 'update') {
+    return now < record.createdAt + LARK_OUTBOX_IDEMPOTENCY_TTL_MS - IDEMPOTENCY_EXPIRY_GUARD_MS
+      ? { kind: 'retry' }
+      : { kind: 'abandon', reason: 'card update retry window is exhausted; abandoning to unblock session FIFO' };
+  }
+  return now < record.createdAt + LARK_OUTBOX_IDEMPOTENCY_TTL_MS - IDEMPOTENCY_EXPIRY_GUARD_MS
+    ? { kind: 'retry' }
+    : { kind: 'abandon', reason: 'provider UUID dedupe window is exhausted; delivery outcome stays unknown' };
+}
+
+/** Receipt reason of a row Lark refused because the bot is out of the chat or
+ * the chat is gone: nothing was sent, and nothing ever can be. */
+export const DURABLE_LARK_CHAT_UNAVAILABLE = 'chat_unavailable';
+
+export function isChatUnavailableReceipt(receipt: unknown): boolean {
+  return !!receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+    && (receipt as Record<string, unknown>).disposition === 'discarded'
+    && (receipt as Record<string, unknown>).reason === DURABLE_LARK_CHAT_UNAVAILABLE;
+}
+
+export function isDiscardedLarkOutboxReceipt(receipt: unknown): boolean {
+  return !!receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+    && (receipt as Record<string, unknown>).disposition === 'discarded';
+}
+
+/** Human-safe error string when an outbox row settled as `discarded`, or
+ *  `undefined` when the receipt is not a discarded settlement. */
+export function discardedLarkOutboxError(receipt: unknown): string | undefined {
+  if (!isDiscardedLarkOutboxReceipt(receipt)) return undefined;
+  const item = receipt as Record<string, unknown>;
+  const reason = typeof item.reason === 'string' ? item.reason : 'discarded';
+  const codeSuffix = typeof item.larkCode === 'number' ? ` (code: ${item.larkCode})` : '';
+  switch (reason) {
+    case DURABLE_LARK_CHAT_UNAVAILABLE:
+      return 'the bot is no longer in this chat, or the chat was disbanded';
+    case 'message_withdrawn':
+      return `the target message has been withdrawn${codeSuffix}`;
+    case 'message_update_expired':
+      return `the target message passed Lark's edit window${codeSuffix}`;
+    case 'topic_unavailable':
+      return `the target topic is unavailable or withdrawn${codeSuffix}`;
+    case 'invalid_user_resource':
+      return `card contains an invalid user mention${codeSuffix}`;
+    case 'cross_app_open_id':
+      return `mention open_id belongs to another Lark app${codeSuffix}`;
+    case 'card_content_rejected':
+      return `Lark rejected the card content${codeSuffix}`;
+    case 'invalid_parameter':
+      return `Lark rejected an invalid message parameter${codeSuffix}`;
+    case 'content_too_large':
+      return `message content exceeds Lark size limit${codeSuffix}`;
+    case 'content_audit_rejected':
+      return `message rejected by Lark content audit${codeSuffix}`;
+    case 'chat_send_restricted':
+      return `group settings do not allow the bot to send messages${codeSuffix}`;
+    case 'recipient_unavailable':
+      return `recipient is outside the bot availability scope${codeSuffix}`;
+    default:
+      return `Lark deterministically refused the message (${reason})${codeSuffix}`;
+  }
+}
+
+/**
+ * Classify Feishu IM rejections that are BOTH:
+ *   1. **Side-effect-free**: Feishu rejected the request during parameter,
+ *      target, permission, DLP, or card-schema validation before creating or
+ *      patching any message; AND
+ *   2. **Deterministic for this frozen outbox row**: re-sending the exact same
+ *      persisted payload/target within the 59-minute UUID window will fail
+ *      identically and would only stall later FIFO messages in the Session.
+ *
+ * Strictly excluded (must remain `retry` or `ambiguous`, NEVER `discarded`):
+ *   - Timeouts (`ECONNABORTED`, `ETIMEDOUT`), `ECONNRESET`, socket hang-ups,
+ *     HTTP 5xx, and Feishu `2200` internal errors: server commit is unknown.
+ *   - Rate-limit / in-flight codes (`429`, `230020`, `230049` "message is being
+ *     sent", `99991400`, `99991663`): transient or actively in flight.
+ *   - App-level capability/scope misconfiguration (`99991672`, `230006`) and any
+ *     unlisted/unknown business code: fail closed to `ambiguous` so we never
+ *     silently drop messages when side-effect absence is unproven.
+ */
+export function classifyDeterministicLarkOutboxRefusal(
+  error: unknown,
+  targetKind: DurableLarkOutboxTarget['kind'],
+): { reason: string; larkCode?: number } | undefined {
+  const unavailableCode = larkChatUnavailableCode(error);
+  if (unavailableCode !== undefined) {
+    return { reason: DURABLE_LARK_CHAT_UNAVAILABLE, larkCode: unavailableCode };
+  }
+  if (error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED') {
+    return { reason: 'topic_unavailable' };
+  }
+  const code = extractLarkBusinessCode(error);
+  if (error instanceof MessageWithdrawnError || code === LARK_CODE_MESSAGE_WITHDRAWN) {
+    return {
+      reason: 'message_withdrawn',
+      ...(code !== undefined ? { larkCode: code } : targetKind === 'update' ? {} : { larkCode: LARK_CODE_MESSAGE_WITHDRAWN }),
+    };
+  }
+  if (targetKind === 'update'
+      && (error instanceof MessageUpdateExpiredError || code === LARK_CODE_MESSAGE_UPDATE_EXPIRED)) {
+    return {
+      reason: 'message_update_expired',
+      ...(code !== undefined ? { larkCode: code } : {}),
+    };
+  }
+  if (code === LARK_CODE_TOPIC_NOT_FOUND) {
+    return { reason: 'topic_unavailable', larkCode: code };
+  }
+  if (isInvalidUserResourceLarkError(error)) {
+    return {
+      reason: code === LARK_CODE_CROSS_APP_OPEN_ID ? 'cross_app_open_id' : 'invalid_user_resource',
+      ...(code !== undefined ? { larkCode: code } : {}),
+    };
+  }
+  if (code === LARK_CODE_CARD_CONTENT_REJECTED) {
+    return { reason: 'card_content_rejected', larkCode: code };
+  }
+  if (code === LARK_CODE_MESSAGE_INVALID_PARAM) {
+    return { reason: 'invalid_parameter', larkCode: code };
+  }
+  if (code === LARK_CODE_MESSAGE_CONTENT_TOO_LARGE) {
+    return { reason: 'content_too_large', larkCode: code };
+  }
+  if (isLarkContentAuditError(error)) {
+    return {
+      reason: 'content_audit_rejected',
+      ...(code !== undefined ? { larkCode: code } : {}),
+    };
+  }
+  if (code === LARK_CODE_CHAT_SEND_RESTRICTED) {
+    return { reason: 'chat_send_restricted', larkCode: code };
+  }
+  if (code === LARK_CODE_USER_OUT_OF_AVAILABILITY) {
+    return { reason: 'recipient_unavailable', larkCode: code };
+  }
+  return undefined;
 }
 
 /** Deliver one already-attempting durable row through existing Lark clients. */
@@ -324,36 +500,24 @@ export async function deliverDurableLarkOutbox(
     };
   } catch (error) {
     const detail = describeSendFailure(error);
-    // PATCH has no provider idempotency key. A withdrawn card and a card past
-    // Lark's edit window are nevertheless definitive no-effect outcomes: the
-    // exact target can never be updated by a retry. Settle this row through the
-    // store's terminal state (with an explicit discarded receipt) so its
-    // per-Session FIFO fence does not permanently block later durable replies.
-    if (parsed.target.kind === 'update'
-        && (error instanceof MessageWithdrawnError
-          || error instanceof MessageUpdateExpiredError
-          || (error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED'))) {
+    if (error instanceof TopicSendError && error.code === 'TOPIC_SEND_CHECK_FAILED') {
+      return safeRetry(detail, 'no_side_effect');
+    }
+    const refusal = classifyDeterministicLarkOutboxRefusal(error, parsed.target.kind);
+    if (refusal !== undefined) {
       return {
         kind: 'delivered',
         receipt: {
           provider: 'lark',
-          providerMessageId: parsed.target.messageId,
+          ...(parsed.target.kind === 'update' ? { providerMessageId: parsed.target.messageId } : {}),
           providerUuid: parsed.providerUuid,
-          operation: 'update',
-          targetId: parsed.target.messageId,
+          operation: parsed.target.kind,
+          targetId: parsed.target.kind === 'send' ? parsed.target.chatId : parsed.target.messageId,
           disposition: 'discarded',
-          reason: error instanceof MessageUpdateExpiredError
-            ? 'message_update_expired'
-            : error instanceof MessageWithdrawnError
-              ? 'message_withdrawn'
-              : 'topic_unavailable',
+          reason: refusal.reason,
+          ...(refusal.larkCode !== undefined ? { larkCode: refusal.larkCode } : {}),
         },
       };
-    }
-    if (parsed.target.kind === 'update'
-        && error instanceof TopicSendError
-        && error.code === 'TOPIC_SEND_CHECK_FAILED') {
-      return safeRetry(detail, 'no_side_effect');
     }
     const classification = classifyFeishuError(error);
     if (classification?.errorClass === 'retryable') {

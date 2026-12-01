@@ -1,14 +1,13 @@
 /**
- * Forward an external provider's stderr into the host log. The provider is
- * trusted runtime code, but its stderr can carry deployment details:
- * connection strings, passwords, or tokens from a driver error or an uncaught
- * stack. Every line is redacted, stripped of control characters, truncated,
- * and rate-limited before it reaches the log.
+ * Forward a durable coordination provider's stderr into the daemon log.
+ * The provider is trusted runtime code, but its stderr can carry deployment
+ * details: connection strings, passwords, or tokens from a driver error or
+ * an uncaught stack. Every line is redacted, stripped of control characters,
+ * truncated, and rate limited before it reaches the log.
  */
 
-// eslint-disable-next-line no-control-regex
 const CONTROL_CHARACTERS = /\u001b\[[0-9;?]*[ -/]*[@-~]|[\u0000-\u0008\u000b-\u001f\u007f]/g;
-const SECRET_KEYS = 'password|passwd|pwd|pgpassword|secret|token|api[_-]?key|authorization|credentials?';
+const SECRET_KEYS = 'tenant[_-]?access[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|pwd|pgpassword|secret|token|api[_-]?key|authorization|credentials?';
 
 export function redactProviderStderrLine(line: string): string {
   return line
@@ -17,7 +16,8 @@ export function redactProviderStderrLine(line: string): string {
     .replace(/\b([a-z][a-z0-9+.-]*):\/\/[^\s/@]+@/gi, '$1://[redacted]@')
     .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
     .replace(new RegExp(`("(?:${SECRET_KEYS})"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`, 'gi'), '$1"[redacted]"')
-    .replace(new RegExp(`\\b(${SECRET_KEYS})(\\s*[=:]\\s*)("[^"]*"|'[^']*'|\\S+)`, 'gi'), '$1$2[redacted]')
+    .replace(new RegExp(`(?<![A-Za-z0-9_])(${SECRET_KEYS})(\\s*[=:]\\s*)("[^"]*"|'[^']*'|\\S+)`, 'gi'), '$1$2[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[redacted]')
     .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[jwt]')
     .trim();
 }
@@ -32,7 +32,7 @@ export interface ProviderStderrForwarderOptions {
 
 export interface ProviderStderrForwarder {
   push(chunk: string): void;
-  /** Emit a trailing partial line (for example on provider exit). */
+  /** Emit a trailing partial line (on provider exit). */
   flush(): void;
 }
 

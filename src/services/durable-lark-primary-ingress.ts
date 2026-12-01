@@ -12,6 +12,7 @@ import {
   type DurableLarkMessageEventType,
 } from './durable-inbox-shadow.js';
 import { durableLarkSessionControlEvent } from './durable-lark-session-control.js';
+import { describeLarkMessageForDiagnostics, isLarkMessageInboxEvent } from './durable-inbox-idempotency.js';
 
 export type DurableLarkPrimaryIngressStore = DurableFencedInboxStore & DurableSessionLeaseStore;
 
@@ -41,6 +42,8 @@ export interface DurableLarkPrimaryIngress {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    /** Only for an edit: the key its message's receive row carries. */
+    orderingKey?: string;
   }): Promise<Exclude<DurableInsertResult, { kind: 'conflict' }>>;
   /**
    * Persist a realtime event received by any member of the Lark SDK connection
@@ -53,6 +56,8 @@ export interface DurableLarkPrimaryIngress {
     eventType?: DurableLarkMessageEventType;
     partitionKey: string;
     data: unknown;
+    /** Only for an edit: the key its message's receive row carries. */
+    orderingKey?: string;
   }): Promise<Exclude<DurableInsertResult, { kind: 'conflict' }>>;
   enqueueControlBeforeAck(input: {
     eventId: string;
@@ -82,9 +87,28 @@ export interface DurableLarkPrimaryIngressOptions {
   shutdownMs?: number;
   now?: () => number;
   monotonicNow?: () => number;
+  /** Per-topic ordering key for a message row. Errors and `undefined` keep the
+   * row a barrier for its whole chat partition. */
+  resolveOrderingKey?: (input: {
+    eventType: DurableLarkMessageEventType;
+    data: unknown;
+  }) => string | undefined;
   onLeadershipAcquired?: (leadership: DurableLarkIngressLeadership) => void | Promise<void>;
   onLeadershipLost?: (reason: unknown) => void | Promise<void>;
+  /** A later copy of an already persisted Lark message differed from the stored
+   * row; the stored row was kept and the copy acknowledged. */
+  onConflictKeptExisting?: (conflict: DurableLarkIngressKeptConflict) => void;
   onError?: (error: unknown) => void;
+}
+
+export interface DurableLarkIngressKeptConflict {
+  eventId: string;
+  /** `recovery`: the leader's history scan; `realtime`: a WS delivery. */
+  source: 'recovery' | 'realtime';
+  /** Content-free summary of the copy that was not stored. */
+  incoming: Record<string, string | number | boolean | null>;
+  /** Conflicts kept this way since the ingress started. */
+  total: number;
 }
 
 export class DurableLarkIngressNotLeaderError extends Error {
@@ -93,6 +117,12 @@ export class DurableLarkIngressNotLeaderError extends Error {
 
 export class DurableLarkIngressAckTimeoutError extends Error {
   override readonly name = 'DurableLarkIngressAckTimeoutError';
+}
+
+/** A reused event id whose payload is not a copy of the stored event. Says
+ * nothing about the ingress lease, so it never costs the leadership. */
+export class DurableLarkIngressConflictError extends Error {
+  override readonly name = 'DurableLarkIngressConflictError';
 }
 
 function boundedInteger(value: number, name: string, minimum: number, maximum: number): number {
@@ -206,9 +236,36 @@ export function startDurableLarkPrimaryIngress(
   let stopped = false;
   let lastCreatedAt = -1;
   let leadershipLoss: Promise<void> = Promise.resolve();
+  let keptConflicts = 0;
 
   const reportError = (error: unknown): void => {
     try { options.onError?.(error); } catch { /* observers cannot alter leadership */ }
+  };
+
+  /**
+   * Same Lark message id, different stored payload. The first persisted row
+   * stays canonical (per store contract) and the copy is acknowledged as a
+   * duplicate so a conflicting snapshot never aborts a recovery scan or causes
+   * infinite WS redelivery. Non-message events keep failing without dropping
+   * the ingress leadership lease.
+   */
+  const resolveConflict = (
+    event: DurableInboxEvent,
+    source: DurableLarkIngressKeptConflict['source'],
+  ): { kind: 'duplicate' } => {
+    if (!isLarkMessageInboxEvent(event)) {
+      throw new DurableLarkIngressConflictError(`durable Lark ingress conflicting duplicate ${event.eventId}`);
+    }
+    keptConflicts += 1;
+    try {
+      options.onConflictKeptExisting?.({
+        eventId: event.eventId,
+        source,
+        incoming: describeLarkMessageForDiagnostics(event.payload),
+        total: keptConflicts,
+      });
+    } catch { /* observers cannot alter ingress */ }
+    return { kind: 'duplicate' };
   };
 
   const leadershipIsFresh = (): boolean => !!lease
@@ -339,13 +396,14 @@ export function startDurableLarkPrimaryIngress(
       if (result.kind === 'stale_lease') {
         throw new DurableLarkIngressNotLeaderError('Lark ingress lease expired before durable enqueue');
       }
-      if (result.kind === 'conflict') {
-        throw new Error(`durable Lark ingress conflicting duplicate ${event.eventId}`);
-      }
+      if (result.kind === 'conflict') return resolveConflict(event, 'recovery');
       return result;
     });
     const tail = operation.then(() => undefined, error => {
-      if (leadershipController === controller) clearLeadership(error);
+      // A payload conflict is about the event, not about who leads the ingress.
+      if (leadershipController === controller && !(error instanceof DurableLarkIngressConflictError)) {
+        clearLeadership(error);
+      }
       reportError(error);
     });
     partitionTails.set(partitionKey, tail);
@@ -373,9 +431,7 @@ export function startDurableLarkPrimaryIngress(
         throw new DurableLarkIngressNotLeaderError('durable Lark ingress is stopped');
       }
       const result = await options.store.enqueueInbox(event);
-      if (result.kind === 'conflict') {
-        throw new Error(`durable Lark ingress conflicting duplicate ${event.eventId}`);
-      }
+      if (result.kind === 'conflict') return resolveConflict(event, 'realtime');
       return result;
     });
     const tail = operation.then(() => undefined, reportError);
@@ -422,12 +478,24 @@ export function startDurableLarkPrimaryIngress(
       throw new Error('durable Lark ingress clock is invalid');
     }
     const createdAt = Math.max(wallNow, lastCreatedAt + 1);
+    let orderingKey: string | undefined;
+    if (eventType === 'lark.im.message.updated_v1' && typeof input.orderingKey === 'string'
+        && input.orderingKey.startsWith('om_') && input.orderingKey.length <= 256) {
+      orderingKey = input.orderingKey;
+    } else {
+      try {
+        orderingKey = options.resolveOrderingKey?.({ eventType, data: input.data });
+      } catch {
+        orderingKey = undefined;
+      }
+    }
     const event = durableLarkMessageEvent({
       larkAppId,
       eventType,
       eventId,
       partitionKey,
       data: input.data,
+      ...(orderingKey ? { orderingKey } : {}),
       now: createdAt,
     });
     lastCreatedAt = createdAt;

@@ -75,7 +75,7 @@ export interface DurablePrimaryTurnRuntimeState {
   activeInteractiveTurn?: unknown;
   /** This exact ingress was independently authorized as a subordinate steer of
    * the active turn. It may cross the busy gate and does not wait for
-   * `cliReady`; it still requires a live worker, and the provider itself
+   * `cliReady`; it still requires a live worker, and the backend/provider
    * rejects a steer without an acknowledged active turn. */
   allowActiveTurnSteer?: boolean;
   /** A real worker-null start conflict, never a durable recovery journal. */
@@ -93,7 +93,8 @@ export function durablePrimaryExistingTurnDisposition(
   return durablePrimarySessionAdmitsTurns(state) ? 'ready' : 'retry';
 }
 
-/** Whether the Session would admit a not-yet-committed turn right now. */
+/** Whether the Session would admit a not-yet-committed turn right now. A
+ * turn retried because this was false becomes deliverable once it is true. */
 export function durablePrimarySessionAdmitsTurns(state: DurablePrimaryTurnRuntimeState): boolean {
   if (!state.worker || state.worker.killed) {
     // A dead/missing worker is recoverable through the existing cold-refork

@@ -68,6 +68,28 @@ interface DurableDirectSessionControlEnvelope {
   retiringOwnerId?: string;
 }
 
+const DURABLE_SESSION_CONTROL_ROOT_PREFIXES = [
+  'om_',
+  'oc_',
+  'http_async_',
+  'http_wait_',
+  'headless_',
+  'schedule-run:',
+  'schedule-task:',
+  'doc:',
+] as const;
+
+/**
+ * 持久会话控制接受的会话锚点前缀：除飞书真实消息/群（`om_`、`oc_`）外，还覆盖无痕 HTTP/CLI
+ * 虚拟会话（`http_async_`、`http_wait_`、`headless_`）、静默定时任务虚拟锚点
+ * （`schedule-run:`、`schedule-task:`）与文档评论原生会话（`doc:`）。
+ */
+export function isDurableSessionControlRootId(rootId: string): boolean {
+  return DURABLE_SESSION_CONTROL_ROOT_PREFIXES.some(
+    prefix => rootId.startsWith(prefix) && rootId.length > prefix.length,
+  );
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -129,7 +151,7 @@ function rawCardFields(rawValue: unknown): {
   if (!operatorOpenId.startsWith('ou_') || !cardMessageId.startsWith('om_')) {
     throw new Error('durable Lark session control principal/card identity is invalid');
   }
-  if (!rootId.startsWith('om_') && !rootId.startsWith('oc_')) {
+  if (!isDurableSessionControlRootId(rootId)) {
     throw new Error('durable Lark session control root identity is invalid');
   }
   return {
@@ -148,6 +170,15 @@ export function durableLarkSessionControlEventId(larkAppId: string, stableEventI
 
 export function durableLarkSessionControlPartition(larkAppId: string, sessionId: string): string {
   return `${durableLarkSessionControlPartitionPrefix(larkAppId)}${bounded(sessionId, 'sessionId', 256)}`;
+}
+
+/** User-authorized card/command controls need their own FIFO so background
+ * orphan reconciliation backoff cannot head-of-line block interactive controls. */
+export function durableInteractiveSessionControlPartition(
+  larkAppId: string,
+  sessionId: string,
+): string {
+  return `${durableLarkSessionControlPartitionPrefix(larkAppId)}interactive:${bounded(sessionId, 'sessionId', 256)}`;
 }
 
 /** Background orphan proofs can back off for a long time. Keep their FIFO
@@ -232,7 +263,7 @@ export function durableDirectSessionControlEvent(input: {
   const operationId = bounded(input.operationId, 'operationId', 1_024);
   const sessionId = bounded(input.sessionId, 'sessionId', 256);
   const rootId = bounded(input.rootId, 'rootId', 512);
-  if (!rootId.startsWith('om_') && !rootId.startsWith('oc_')) {
+  if (!isDurableSessionControlRootId(rootId)) {
     throw new Error('durable session control root identity is invalid');
   }
   const operatorOpenId = input.source === 'trusted-host'
@@ -269,7 +300,9 @@ export function durableDirectSessionControlEvent(input: {
     lane: DURABLE_INBOX_LANE_SESSION_CONTROL,
     partitionKey: input.action === 'terminalize_orphan'
       ? durableRemoteOrphanControlPartition(larkAppId, sessionId)
-      : durableLarkSessionControlPartition(larkAppId, sessionId),
+      : input.action === 'handoff'
+        ? durableLarkSessionControlPartition(larkAppId, sessionId)
+        : durableInteractiveSessionControlPartition(larkAppId, sessionId),
     payload: payload as unknown as DurableJson,
     visibleAt: now,
     createdAt: now,
@@ -316,13 +349,19 @@ export function parseDurableSessionControlClaim(
     ? bounded(payload.retiringOwnerId, 'retiringOwnerId', 256)
     : undefined;
   const ordinaryPartition = durableLarkSessionControlPartition(larkAppId, sessionId);
+  // Rows persisted before control-class partition isolation remain valid
+  // durable work. Accept their former Session partition until they settle;
+  // newly constructed user and orphan controls use isolated partitions.
   const expectedPartitions = action === 'terminalize_orphan'
     ? [durableRemoteOrphanControlPartition(larkAppId, sessionId), ordinaryPartition]
-    : [ordinaryPartition];
-  if ((!rootId.startsWith('om_') && !rootId.startsWith('oc_'))
+    : action === 'close' || action === 'resume'
+      ? [durableInteractiveSessionControlPartition(larkAppId, sessionId), ordinaryPartition]
+      : [ordinaryPartition];
+  if (!isDurableSessionControlRootId(rootId)
       || (source === 'lark-command' && !operatorOpenId.startsWith('ou_'))
       || (source === 'trusted-host' && operatorOpenId !== 'trusted-host')
-      || ((action === 'handoff' || action === 'terminalize_orphan') && source !== 'trusted-host')
+      || ((action === 'handoff' || action === 'terminalize_orphan')
+        && source !== 'trusted-host')
       || claim.event.eventId !== operationId
       || !expectedPartitions.includes(claim.event.partitionKey)) {
     throw new Error(`durable session control ${claim.event.eventId} has a mismatched identity`);
@@ -358,8 +397,12 @@ export function parseDurableLarkSessionControlClaim(
   }
   const fields = rawCardFields(payload.event);
   const expectedEventId = durableLarkSessionControlEventId(larkAppId, fields.stableEventId);
-  const expectedPartition = durableLarkSessionControlPartition(larkAppId, fields.sessionId);
-  if (claim.event.eventId !== expectedEventId || claim.event.partitionKey !== expectedPartition) {
+  const expectedPartitions = [
+    durableInteractiveSessionControlPartition(larkAppId, fields.sessionId),
+    durableLarkSessionControlPartition(larkAppId, fields.sessionId),
+  ];
+  if (claim.event.eventId !== expectedEventId
+      || !expectedPartitions.includes(claim.event.partitionKey)) {
     throw new Error(`durable session control ${claim.event.eventId} has a mismatched identity`);
   }
   return {
