@@ -149,6 +149,34 @@ function nextLayout(
   };
 }
 
+/** Coalesce repeated changes while the view is active, then commit the current
+ * record before leaving this page or switching the session-specific key. */
+function usePendingWorkbenchSave(
+  save: () => void, delay: number, storage: WorkbenchStorage | null, scope?: string | null,
+): void {
+  const pending = useRef<(() => void) | null>(null);
+  const flush = useCallback(() => {
+    const current = pending.current;
+    pending.current = null;
+    current?.();
+  }, []);
+
+  useEffect(() => {
+    const win = typeof window === 'undefined' ? null : window;
+    win?.addEventListener?.('pagehide', flush);
+    return () => {
+      win?.removeEventListener?.('pagehide', flush);
+      flush();
+    };
+  }, [storage, scope, flush]);
+
+  useEffect(() => {
+    pending.current = save;
+    const timer = setTimeout(flush, delay);
+    return () => clearTimeout(timer);
+  }, [save, delay, flush]);
+}
+
 export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.Element {
   const api = useMemo(() => props.api ?? createWorkbenchApi(), [props.api]);
   const storage = props.storage === undefined ? browserStorage() : props.storage;
@@ -288,20 +316,15 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     if (mobilePage === 'preview' && !selectedHasPreview) setMobilePage('workspace');
   }, [mobilePage, selectedHasPreview]);
 
-  useEffect(() => {
-    const sessionId = layoutEnvelope.sessionId;
-    if (!sessionId) return undefined;
-    const layoutSnapshot = layoutEnvelope.layout;
-    const timer = setTimeout(() => { saveWorkbenchLayout(sessionId, layoutSnapshot, storage); }, LAYOUT_SAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+  const saveLayout = useCallback(() => {
+    if (layoutEnvelope.sessionId) saveWorkbenchLayout(layoutEnvelope.sessionId, layoutEnvelope.layout, storage);
   }, [layoutEnvelope, storage]);
+  usePendingWorkbenchSave(saveLayout, LAYOUT_SAVE_DEBOUNCE_MS, storage, layoutEnvelope.sessionId);
 
-  // Rail geometry is stored once for the window, not per session.
-  useEffect(() => {
-    const prefs = { railWidth: layout.railWidth, railCollapsed: layout.railCollapsed };
-    const timer = setTimeout(() => { saveWorkbenchRailPrefs(storage, prefs); }, LAYOUT_SAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+  const saveRail = useCallback(() => {
+    saveWorkbenchRailPrefs(storage, { railWidth: layout.railWidth, railCollapsed: layout.railCollapsed });
   }, [layout.railWidth, layout.railCollapsed, storage]);
+  usePendingWorkbenchSave(saveRail, LAYOUT_SAVE_DEBOUNCE_MS, storage);
 
   // 未读主信号：实时侦测 starting/working/analyzing → idle 的跃迁。
   // 上一帧的状态只存在内存里，所以它只覆盖「页面开着」的这段时间；页面关着时
@@ -330,11 +353,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     });
   }, [props.sessions, selectedSessionId]);
 
-  useEffect(() => {
-    const snapshot = seenLedger;
-    const timer = setTimeout(() => { saveWorkbenchSeenLedger(storage, snapshot); }, SEEN_SAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [seenLedger, storage]);
+  const saveSeen = useCallback(() => { saveWorkbenchSeenLedger(storage, seenLedger); }, [seenLedger, storage]);
+  usePendingWorkbenchSave(saveSeen, SEEN_SAVE_DEBOUNCE_MS, storage);
 
   /**
    * 两个信号合成最终的未读集合：
