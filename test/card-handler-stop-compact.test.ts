@@ -293,6 +293,9 @@ describe('stop_turn card action', () => {
     vi.mocked(cancelQueuedWorkerTurn).mockResolvedValueOnce('timeout');
     const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
+    // This cancel path is shared by every raw-passthrough CLI; the failure
+    // wording must not name Codex (the reused codex-app delivery key did).
+    expect(result.toast.content).not.toContain('Codex');
     expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
   });
 

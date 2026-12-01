@@ -5698,7 +5698,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (ds.worker !== stopWorker || ds.currentTurnId !== compactStopTurnId
           || ds.session.status === 'closed' || isSessionTransferring(ds)) return staleTurn();
         if (cancelled === 'timeout' || cancelled === 'delivery_failed' || cancelled === 'no_worker') {
-          return { toast: { type: 'warning', content: t('cmd.stop.app_delivery_failed', undefined, locDs) } };
+          return { toast: { type: 'warning', content: t('card.action.compact_stop_cancel_failed', undefined, locDs) } };
         }
       }
       if (replyKey) {
