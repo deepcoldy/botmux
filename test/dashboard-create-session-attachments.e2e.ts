@@ -1,0 +1,191 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, type Browser, type Page } from 'playwright';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+const ORIGIN = 'http://create-session.test';
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jG1sAAAAASUVORK5CYII=';
+type Submission = { content: string; images: Array<{ name: string; dataBase64: string }> };
+
+describe('Dashboard create-session composer in Chromium', () => {
+  let browser: Browser;
+  let page: Page;
+  let script: string;
+  const submissions: Submission[] = [];
+
+  beforeAll(async () => {
+    const result = await build({
+      stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
+        import { store } from './src/dashboard/web/store.ts';
+        import { ui } from './src/dashboard/web/ui.ts';
+        import { renderSessionsPage } from './src/dashboard/web/sessions-page.tsx';
+        import { createElement } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ToastStack } from './src/dashboard/web/toast.tsx';
+        ui.authed = true;
+        store.replaceSessionsSnapshot([]);
+        renderSessionsPage(document.getElementById('root'));
+        createRoot(document.getElementById('toast')).render(createElement(ToastStack));
+        const pendingReads = [];
+        const BrowserFileReader = window.FileReader;
+        window.FileReader = class extends BrowserFileReader {
+          readAsDataURL(blob) {
+            pendingReads.push(fails => fails ? this.dispatchEvent(new ProgressEvent('error')) : super.readAsDataURL(blob));
+          }
+        };
+        window.releasePendingRead = (index, fails) => pendingReads.splice(index, 1)[0](fails);
+      ` },
+      bundle: true, write: false, loader: { '.css': 'empty' }, platform: 'browser', format: 'esm', target: 'es2022',
+    });
+    script = result.outputFiles[0].text;
+    const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE
+      ?? ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(path => existsSync(path));
+    browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}), args: ['--no-sandbox'] });
+  });
+
+  beforeEach(async () => {
+    await page?.close();
+    submissions.length = 0;
+    page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const bots = [{ larkAppId: 'cli_fixture', botName: 'Fixture bot' }];
+    await page.route(`${ORIGIN}/**`, async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/') {
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: '<link rel="stylesheet" href="/style.css"><div id="root"></div><div id="toast"></div><dialog id="create-session-modal" class="create-session-modal"></dialog><script type="module" src="/entry.js"></script>',
+        });
+      }
+      if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      if (url.pathname === '/style.css') {
+        const body = ['design-tokens.css', 'style.css'].map(file => readFileSync(`src/dashboard/web/${file}`, 'utf8')).join('\n');
+        return route.fulfill({ contentType: 'text/css', body });
+      }
+      if (url.pathname === '/api/sessions/create') {
+        submissions.push(route.request().postDataJSON() as Submission);
+        return route.fulfill({ json: { ok: true, spawned: [{ sessionId: 'created-session' }] } });
+      }
+      return route.fulfill({ json: { ok: true, bots, chats: [], failures: [] } });
+    });
+    await page.goto(`${ORIGIN}/#/sessions`);
+    await page.locator('.create-session-btn').click();
+    await page.locator('#create-session-modal textarea').waitFor();
+  });
+
+  afterAll(async () => { await browser?.close(); });
+
+  async function paste(...names: string[]): Promise<void> {
+    await page.locator('#create-session-modal textarea').evaluate((textarea, { names, encoded }) => {
+      const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+      const data = new DataTransfer();
+      for (const name of names) data.items.add(new File([bytes], name, { type: 'image/png' }));
+      textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    }, { names, encoded: PNG });
+  }
+
+  async function finishRead(index: number, fails = false): Promise<void> {
+    await page.evaluate(({ index, fails }) => {
+      (window as unknown as { releasePendingRead(index: number, fails: boolean): void }).releasePendingRead(index, fails);
+    }, { index, fails });
+  }
+
+  it('keeps later typing and pastes in user order when reads finish in reverse order', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Diagnose the nightly pipeline');
+    await textarea.press('End');
+    await paste('chart.png');
+    await paste('logs.png');
+    await textarea.press('End');
+    await textarea.pressSequentially(' and keep this diagnostic context');
+    await finishRead(1);
+    await finishRead(0);
+    await expect.poll(() => page.locator('.cs-image-list img').count()).toBe(2);
+    expect(await textarea.inputValue()).toContain('and keep this diagnostic context');
+    expect(await page.locator('.cs-image-list img').evaluateAll(images => images.map(image => image.getAttribute('alt'))))
+      .toEqual(['chart.png', 'logs.png']);
+    const markerLabels = await page.locator('.cs-image-list figcaption strong').allTextContents();
+    expect(new Set(markerLabels).size).toBe(2);
+    for (const marker of markerLabels) expect(await textarea.inputValue()).toContain(marker);
+  });
+
+  it('waits for the screenshot before the normal form can send the task', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Diagnose the nightly pipeline');
+    await page.getByText('Fixture bot', { exact: true }).first().click();
+    await textarea.press('End');
+    await paste('chart.png');
+    const submit = page.locator('.cs-submit');
+    expect(await submit.isDisabled()).toBe(true);
+    await page.locator('#cs-form').evaluate((form: HTMLFormElement) => form.requestSubmit());
+    expect(submissions).toEqual([]);
+    await finishRead(0);
+    await expect.poll(() => submit.isEnabled()).toBe(true);
+    if (process.env.BOTMUX_CREATE_ATTACHMENTS_SCREENSHOT) {
+      await page.screenshot({ path: process.env.BOTMUX_CREATE_ATTACHMENTS_SCREENSHOT });
+    }
+    await submit.click();
+    await expect.poll(() => submissions.length).toBe(1);
+    expect(submissions[0].content).toContain('Diagnose the nightly pipeline');
+    expect(submissions[0].images).toEqual([{ name: 'chart.png', mimeType: 'image/png', dataBase64: PNG }]);
+  });
+
+  it('ignores a late read failure from a dismissed draft after reopening with another image', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Previous draft');
+    await paste('chart.png');
+    await page.locator('#cs-cancel').click();
+    await textarea.waitFor({ state: 'hidden' });
+    await page.locator('.create-session-btn').click();
+    await textarea.fill('New task context');
+    await paste('chart.png');
+    await finishRead(1);
+    await page.locator('.cs-image-list img').waitFor();
+    await finishRead(0, true);
+    expect(await textarea.inputValue()).toBe('New task context [图片 1]');
+    expect(await page.locator('.cs-image-list img').count()).toBe(1);
+    expect(await page.locator('.toast-item-error').count()).toBe(0);
+  });
+
+  it('removes a pending attachment without bringing it back when decoding completes', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep the second PNG');
+    await paste('discard.png');
+    await paste('keep.png');
+    await page.locator('.cs-image-remove').first().click();
+    await finishRead(0);
+    await finishRead(0);
+    await page.locator('.cs-image-list img').waitFor();
+    expect(await page.locator('.cs-image-list img').getAttribute('alt')).toBe('keep.png');
+    expect(await textarea.inputValue()).toBe('Keep the second PNG [图片 1]');
+  });
+
+  it('keeps the other images from the same clipboard and recent typing when one image fails', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep this context');
+    await paste('broken.png', 'valid.png');
+    await textarea.press('End');
+    await textarea.pressSequentially(' and the logs');
+    await finishRead(1);
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await page.locator('.cs-image-list img').getAttribute('alt')).toBe('valid.png');
+    expect(await textarea.inputValue()).toContain('and the logs');
+    expect(await textarea.inputValue()).toContain('[图片 1]');
+    expect(await textarea.inputValue()).not.toContain('[图片 2]');
+    expect(await page.locator('.cs-submit').isEnabled()).toBe(true);
+  });
+
+  it('does not let an already removed image block its siblings or warn when its read fails', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Use the valid screenshot');
+    await paste('broken.png', 'valid.png');
+    await page.locator('.cs-image-remove').first().click();
+    await finishRead(1);
+    await page.locator('.cs-image-list img').waitFor();
+    expect(await page.locator('.cs-submit').isEnabled()).toBe(true);
+    await finishRead(0, true);
+    expect(await page.locator('.cs-image-list img').getAttribute('alt')).toBe('valid.png');
+    expect(await textarea.inputValue()).toBe('Use the valid screenshot [图片 1]');
+    expect(await page.locator('.toast-item-error').count()).toBe(0);
+  });
+});

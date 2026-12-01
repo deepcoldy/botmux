@@ -145,14 +145,13 @@ type CreateSessionState = {
 
 type CreateSessionImage = {
   id: string;
-  ordinal: number;
   marker: string;
   name: string;
   mimeType: string;
   size: number;
-  dataBase64: string;
-  previewUrl: string;
+  data: { dataBase64: string; previewUrl: string } | null;
 };
+type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
 
 const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const CREATE_IMAGE_MAX_COUNT = 8;
@@ -166,6 +165,26 @@ function imageFileDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
     reader.readAsDataURL(file);
   });
+}
+
+function createSessionImageMarker(ordinal: number): string {
+  return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
+}
+
+function removeCreateSessionImage(draft: CreateSessionDraft, id: string): CreateSessionDraft {
+  const removed = draft.images.find(image => image.id === id);
+  if (!removed) return draft;
+  const remaining = draft.images.filter(image => image.id !== id);
+  const reconciled = removeAndReindexImageMarkers(
+    draft.content,
+    removed.marker,
+    remaining.map(image => image.marker),
+    index => createSessionImageMarker(index + 1),
+  );
+  return {
+    content: reconciled.text,
+    images: remaining.map((image, index) => ({ ...image, marker: reconciled.markers[index]! })),
+  };
 }
 
 type IdleCleanupCounts = { idle: number; dormant: number };
@@ -1568,8 +1587,15 @@ function CreateSessionDialog(props: {
     };
   }, [props]);
 
-  const [content, setContent] = useState('');
-  const [images, setImages] = useState<CreateSessionImage[]>([]);
+  const [draft, setDraft] = useState<CreateSessionDraft>({ content: '', images: [] });
+  const draftRef = useRef(draft);
+  const nextAttachmentId = useRef(0);
+  const { content, images } = draft;
+  const pendingImages = images.some(image => image.data === null);
+  const updateDraft = useCallback((next: CreateSessionDraft): void => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   const [selectedBots, setSelectedBots] = useState<Set<string>>(new Set());
   const [mode, setMode] = useState<'lead' | 'all'>('lead');
   const [lead, setLead] = useState('');
@@ -1588,12 +1614,14 @@ function CreateSessionDialog(props: {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
-  const nextImageOrdinalRef = useRef(1);
+
+  useLayoutEffect(() => {
+    updateDraft({ content: '', images: [] });
+    return () => { draftRef.current = { content: '', images: [] }; };
+  }, [state, updateDraft]);
 
   useEffect(() => {
     if (!state) return;
-    setContent('');
-    setImages([]);
     setSelectedBots(new Set());
     setMode('lead');
     setLead('');
@@ -1606,7 +1634,6 @@ function CreateSessionDialog(props: {
     feed.reset();
     setMentionTrigger(null);
     setMentionIndex(0);
-    nextImageOrdinalRef.current = 1;
   }, [state]);
 
   if (!state) return null;
@@ -1652,7 +1679,7 @@ function CreateSessionDialog(props: {
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
     const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    setContent(inserted.text);
+    updateDraft({ ...draftRef.current, content: inserted.text });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -1684,12 +1711,13 @@ function CreateSessionDialog(props: {
     }
   };
 
-  const handleContentPaste = async (event: ReactClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
-    const pasted = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
+  const handleContentPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const pasted = [...event.clipboardData.files].filter(file => file.type.toLowerCase().startsWith('image/'));
     if (pasted.length === 0) return;
     event.preventDefault();
-    const pasteStart = event.currentTarget.selectionStart ?? content.length;
-    const pasteEnd = event.currentTarget.selectionEnd ?? pasteStart;
+    if (submitting) return;
+    const textarea = event.currentTarget;
+    const { content, images } = draftRef.current;
     const supported = pasted.filter(file => CREATE_IMAGE_TYPES.has(file.type.toLowerCase()));
     if (supported.length !== pasted.length) {
       toast(t('sessions.create.imageUnsupported'), { kind: 'warning' });
@@ -1709,41 +1737,49 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
-    try {
-      const firstOrdinal = nextImageOrdinalRef.current;
-      const added = await Promise.all(supported.map(async (file, index): Promise<CreateSessionImage> => {
-        const previewUrl = await imageFileDataUrl(file);
+    const queued: CreateSessionImage[] = supported.map((file, index) => {
+      const ordinal = images.length + index + 1;
+      return {
+        id: String(++nextAttachmentId.current),
+        marker: createSessionImageMarker(ordinal),
+        name: file.name || `pasted-image-${ordinal}`,
+        mimeType: file.type.toLowerCase(),
+        size: file.size,
+        data: null,
+      };
+    });
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(content, textarea.selectionStart, textarea.selectionEnd, queued.map(image => image.marker));
+    updateDraft({ content: inserted.text, images: [...images, ...queued] });
+    setMentionTrigger(null);
+    requestAnimationFrame(() => {
+      if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
+        textarea.setSelectionRange(inserted.caret, inserted.caret);
+      }
+    });
+    for (const [index, file] of supported.entries()) {
+      const { id } = queued[index]!;
+      void imageFileDataUrl(file).then(previewUrl => {
         const comma = previewUrl.indexOf(',');
         if (comma < 0) throw new Error('bad_image_data');
-        const ordinal = firstOrdinal + index;
-        return {
-          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
-          ordinal,
-          marker: `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`,
-          name: file.name || `pasted-image-${images.length + index + 1}`,
-          mimeType: file.type.toLowerCase(),
-          size: file.size,
-          dataBase64: previewUrl.slice(comma + 1),
-          previewUrl,
-        };
-      }));
-      nextImageOrdinalRef.current += added.length;
-      const inserted = insertImageMarkers(content, pasteStart, pasteEnd, added.map(image => image.marker));
-      setContent(inserted.text);
-      setImages(prev => [...prev, ...added]);
-      setMentionTrigger(null);
-      requestAnimationFrame(() => {
-        const textarea = contentRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(inserted.caret, inserted.caret);
+        const current = draftRef.current;
+        if (!current.images.some(image => image.id === id)) return;
+        const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
+        updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
+      }).catch(() => {
+        const current = draftRef.current;
+        const next = removeCreateSessionImage(current, id);
+        if (next === current) return;
+        updateDraft(next);
+        toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
-    } catch {
-      toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
     }
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    const { content, images } = draftRef.current;
+    if (submitting || images.some(image => image.data === null)) return;
     const text = content.trim();
     if (!text) { toast(t('sessions.create.errContent'), { kind: 'warning' }); return; }
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
@@ -1766,11 +1802,11 @@ function CreateSessionDialog(props: {
           feedGroupId: feed.selectedId || undefined,
           newFeedGroupName: feed.newName.trim() || undefined,
           feedGroupAppId: (feed.selectedId || feed.newName.trim()) ? feed.appId : undefined,
-          images: images.map(image => ({
+          images: images.flatMap(image => image.data ? [{
             name: image.name,
             mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          })),
+            dataBase64: image.data.dataBase64,
+          }] : []),
         }),
       });
       const body = await r.json().catch(() => null);
@@ -1778,9 +1814,7 @@ function CreateSessionDialog(props: {
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
-          setContent('');
-          setImages([]);
-          nextImageOrdinalRef.current = 1;
+          updateDraft({ content: '', images: [] });
           setName('');
         } else {
           props.onSuccess(body);
@@ -1807,17 +1841,18 @@ function CreateSessionDialog(props: {
               placeholder={t('sessions.create.contentPlaceholder')}
               aria-describedby="cs-content-help"
               required
+              disabled={submitting}
               value={content}
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                setContent(next);
+                updateDraft({ ...draftRef.current, content: next });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
               onClick={event => setMentionTrigger(findMentionTrigger(content, event.currentTarget.selectionStart ?? content.length))}
               onKeyDown={handleContentKeyDown}
-              onPaste={event => { void handleContentPaste(event); }}
+              onPaste={handleContentPaste}
               onBlur={() => setTimeout(() => setMentionTrigger(null), 0)}
             />
             {mentionTrigger ? (
@@ -1844,7 +1879,7 @@ function CreateSessionDialog(props: {
             <div className="cs-image-list" aria-label={t('sessions.create.pastedImages')}>
               {images.map(image => (
                 <figure key={image.id} className="cs-image-item">
-                  <img src={image.previewUrl} alt={image.name} />
+                  {image.data ? <img src={image.data.previewUrl} alt={image.name} /> : <span role="status">{t('common.loading')}</span>}
                   <figcaption title={`${image.marker} ${image.name}`}>
                     <strong>{image.marker}</strong>
                     <span>{image.name}</span>
@@ -1854,22 +1889,8 @@ function CreateSessionDialog(props: {
                     className="cs-image-remove"
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
-                    onClick={() => {
-                      const remaining = images.filter(item => item.id !== image.id);
-                      const reconciled = removeAndReindexImageMarkers(
-                        content,
-                        image.marker,
-                        remaining.map(item => item.marker),
-                        index => `[${t('sessions.create.imageMarker', { n: String(index + 1) })}]`,
-                      );
-                      setContent(reconciled.text);
-                      setImages(remaining.map((item, index) => ({
-                        ...item,
-                        ordinal: index + 1,
-                        marker: reconciled.markers[index]!,
-                      })));
-                      nextImageOrdinalRef.current = remaining.length + 1;
-                    }}
+                    disabled={submitting}
+                    onClick={() => updateDraft(removeCreateSessionImage(draftRef.current, image.id))}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
                       <path d="M7 7l10 10M17 7 7 17" />
@@ -1990,7 +2011,7 @@ function CreateSessionDialog(props: {
             <span>{t('sessions.create.keepOpen')}</span>
           </label>
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
-          <button type="submit" className="cs-submit" disabled={submitting || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
+          <button type="submit" className="cs-submit" disabled={submitting || pendingImages || bots.length === 0}>{submitting ? t('sessions.create.submitting') : t('sessions.create.submit')}</button>
         </div>
       </form>
     </article>
