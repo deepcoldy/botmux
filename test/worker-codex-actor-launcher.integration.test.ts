@@ -82,7 +82,12 @@ async function runLauncherAttestationCase(
   let host: ((message: WorkerToDaemon) => Promise<void>) | undefined;
   let ds: DaemonSession | undefined;
   const pendingHost = new Set<Promise<void>>();
-  const waitFor = async (predicate: () => boolean, timeoutMs = 12_000) => {
+  // 30s budget: the slow-launcher variants add a fixed 8s release delay plus
+  // the shell→launcher→native process chain and worker discovery/IPC; the
+  // historical 12s budget leaves <0.5s margin and flakes under contended CI
+  // runners (CI flake #3753 / 本条记录的 12s-budget flake). Worker exit still
+  // fails the wait immediately, so a real regression stays red.
+  const waitFor = async (predicate: () => boolean, timeoutMs = 30_000) => {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {
       if (Date.now() >= deadline || worker?.exitCode != null) throw new Error(logs.join('') || 'worker timeout');
