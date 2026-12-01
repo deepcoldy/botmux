@@ -8396,14 +8396,17 @@ async function readCardUsageSnapshotForSend(
   }
 
   try {
+    const cliSessionId = session.cliSessionId ?? session.adoptedFrom?.sessionId;
+    const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
+    const resolvedLarkAppId = larkAppId ?? session.larkAppId;
     const snapshot = getSessionUsageSnapshot({
       cliId: (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown',
       sessionId: session.sessionId,
-      cliSessionId: session.cliSessionId ?? session.adoptedFrom?.sessionId,
-      cwd: session.workingDir ?? session.adoptedFrom?.cwd,
+      cliSessionId,
+      cwd,
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
-      larkAppId: larkAppId ?? session.larkAppId,
+      larkAppId: resolvedLarkAppId,
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
       pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
@@ -8421,10 +8424,53 @@ async function readCardUsageSnapshotForSend(
         const observedModel = snapshot.tokens?.model?.trim();
         const expectedModel = observedModel || configuredRuntime.model || session.model;
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
+          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
+          let staleTranscriptContext = false;
+          let compactConfirmedEmpty = false;
+          if (resolvedCliId === 'claude-code') {
+            let transcriptPath: string | undefined;
+            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
+              try {
+                transcriptPath = resolveSessionTranscriptPath({
+                  cliId: 'claude-code',
+                  sessionId: session.sessionId,
+                  cliSessionId,
+                  cwd,
+                  larkAppId: resolvedLarkAppId,
+                })?.path;
+              } catch { /* best-effort */ }
+            }
+            claudeIdentity = {
+              claudeSessionId: cliSessionId ?? session.sessionId,
+              ...(transcriptPath ? { transcriptPath } : {}),
+            };
+            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
+            // Same three stale-zero shapes as the daemon aggregation
+            // (worker-pool.ts): /clear rotation, unknown identity fail-closed,
+            // and the post-/compact all-zero window where the compact_boundary
+            // postdates the last context usage despite matching sid/path.
+            const compactResetPending = snapshot.contextCompactResetPending === true;
+            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
+            compactConfirmedEmpty = snap.contextPlaceholderZero === true
+              && snap.contextEmpty !== true
+              && compactResetPending
+              && relation === 'match';
+          }
           const quota = toCardQuota(snap, {
             includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
+            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
+            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
+              ? {
+                fallbackContext: {
+                  usedTokens: snapshot.context.usedTokens,
+                  ...claudeIdentity,
+                },
+              }
+              : {}),
           });
-          if (quota) return { ...configuredRuntime, ...snapshot, quota };
+          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
+          if (quota) return { ...configuredRuntime, ...effectiveSnapshot, quota };
+          if (staleTranscriptContext) return { ...configuredRuntime, ...effectiveSnapshot };
         }
       }
     } catch { /* best-effort */ }
@@ -11734,7 +11780,15 @@ import { applyCompanionStartupOptions } from './cli/companion-startup-options.js
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
-import { isStatuslineModelCompatible, readStatuslineSnapshot, toCardQuota } from './services/statusline-snapshot.js';
+import {
+  classifyStatuslineClaudeSession,
+  isStatuslineModelCompatible,
+  readStatuslineSnapshot,
+  shouldSuppressStaleTranscriptContext,
+  toCardQuota,
+  type StatuslineClaudeSessionIdentity,
+} from './services/statusline-snapshot.js';
+import { resolveSessionTranscriptPath } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
