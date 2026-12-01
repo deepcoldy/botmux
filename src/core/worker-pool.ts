@@ -13985,7 +13985,7 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
     || (wrapper && (wrapperIdentityTokens(wrapper).join(' ') !== 'aiden x codex' || ds.session.cliInstanceBinding || ds.initConfig?.cliInstanceBinding))
     || (cfg.backendType !== 'tmux' && cfg.backendType !== 'hc') || ds.initConfig?.codexRpcInput
     || ds.session.sandbox || ds.initConfig?.sandbox || ds.initConfig?.readIsolation || sandboxEnabled()
-    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode) return undefined;
+    || isSharedAdoptSession(ds)) return undefined;
   const model = ds.activeModel ?? cfg.model;
   let selected = ds.session.reasoningEffort;
   if (ds.session.modelPin) {
@@ -14007,7 +14007,7 @@ export function topicReasoningControl(ds: DaemonSession): { model: string; choic
   const cfg = ds.initConfig ?? ds.session;
   if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) !== 'traex'
     || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli || ds.initConfig?.traexAutoModel?.enabled
-    || ds.initConfig?.workflowNodeSession || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || ds.initConfig?.workflowNodeSession || isSharedAdoptSession(ds)
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation) return;
   const model = ds.activeModel?.trim() || cfg.model?.trim();
   if (!model) return;
@@ -17959,6 +17959,7 @@ export function updateCodexCliEffort(
 ): Promise<import('../types.js').CodexAppEffortResult> {
   const worker = ds.worker;
   const cfg = ds.initConfig ?? ds.session;
+  const sharedAdopt = isSharedAdoptSession(ds);
   // codexRpcInput is a requested launch preference: legacy runtimes and failed
   // RPC startup can still use terminal input. The current worker checks its
   // actual codexRpcEngine before opening a menu and returns an explicit refusal.
@@ -17971,7 +17972,7 @@ export function updateCodexCliEffort(
     || ds.session.status !== 'active' || isSessionTransferring(ds)
     || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation
-    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || sharedAdopt
     || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
     logger.info(`[${tag(ds)}] Codex CLI effort unavailable at daemon admission: ${JSON.stringify({
       workerReady: !!ds.workerReady, cliReady: !!ds.cliReady,
@@ -17979,10 +17980,10 @@ export function updateCodexCliEffort(
       backend: cfg.backendType, wrapped: !!cfg.wrapperCli,
       sandbox: sandboxBoolValue(cfg.sandbox) || sandboxEnabled(),
       isolated: !!ds.initConfig?.readIsolation,
-      adopted: !!(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode),
+      adopted: sharedAdopt,
       transferring: isSessionTransferring(ds), pending: pendingCodexCliEffort.has(ds),
     })}`);
-    return Promise.resolve({ status: 'unavailable', reason: 'cli_menu_unavailable' });
+    return Promise.resolve({ status: 'unavailable', reason: sharedAdopt ? 'shared_adopt' : 'cli_menu_unavailable' });
   }
   if (!/^(low|medium|high|xhigh|max|ultra)$/.test(effort)) return Promise.resolve({ status: 'invalid' });
   const generation = ds.workerGeneration;
@@ -17996,7 +17997,7 @@ export function updateCodexCliEffort(
     let settled = false;
     const current = () => ds.worker === worker && ds.workerGeneration === generation
       && ds.session.workerGeneration === sessionGeneration
-      && ds.session.cliSessionId === nativeId && ds.session.status === 'active'
+      && ds.session.cliSessionId === nativeId && ds.session.status === 'active' && !isSharedAdoptSession(ds)
       && !isSessionRestartInFlight(ds) && effortAuthorityAllowed(canApply) && effortSelectionStamp(ds) === stamp;
     const finish = (result: import('../types.js').CodexAppEffortResult): void => {
       if (settled) return;
@@ -18047,12 +18048,12 @@ export function updateCodexAppEffort(
   actor?: PinEffortActor,
 ): Promise<import('../types.js').CodexAppEffortResult> {
   const worker = ds.worker;
+  if (isSharedAdoptSession(ds)) return Promise.resolve({ status: 'unavailable', reason: 'shared_adopt' });
   // 优先级 snapshot ?? session.cliId（刻意不回落到 bot 配置）：只对已有 live worker 的
   // 会话生效，此时 sessionAgentConfig 已把 cliId 冻结到会话上，回落分支不可达。
   if (!isCodexAppCliId(ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId)
     || !worker || worker.killed || !ds.workerReady || !ds.cliReady
     || ds.session.status !== 'active' || isSessionTransferring(ds)
-    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
     || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
     return Promise.resolve({ status: 'unavailable' });
   }
@@ -18076,7 +18077,7 @@ export function updateCodexAppEffort(
     const onMessage = (msg: WorkerToDaemon): void => {
       if (msg.type !== 'codex_app_effort_result' || msg.requestId !== requestId) return;
       if (ds.worker !== worker || ds.workerGeneration !== generation || ds.session.cliSessionId !== nativeId
-        || ds.session.status !== 'active' || isSessionRestartInFlight(ds) || !effortAuthorityAllowed(canApply) || effortSelectionStamp(ds) !== stamp) return finish({ status: 'error' });
+        || ds.session.status !== 'active' || isSharedAdoptSession(ds) || isSessionRestartInFlight(ds) || !effortAuthorityAllowed(canApply) || effortSelectionStamp(ds) !== stamp) return finish({ status: 'error' });
       if (ds.session.modelPin && (msg.status === 'applied' || msg.status === 'future_only')) {
         try { persistEffortSelection(ds, effort as NonNullable<Session['reasoningEffort']>, selectedModel, actor); }
         catch { return finish({ status: 'error' }); }
@@ -18092,7 +18093,7 @@ export function updateCodexAppEffort(
     try {
       if (!afterWorkerIpcBootstrap(worker, () => {
         if (settled) return;
-        if (ds.worker !== worker) return finish({ status: 'unavailable' });
+        if (ds.worker !== worker || isSharedAdoptSession(ds)) return finish({ status: 'unavailable' });
         worker.send({ type: 'codex_app_effort', requestId, effort } satisfies DaemonToWorker);
       })) {
         finish({ status: 'unavailable' });
