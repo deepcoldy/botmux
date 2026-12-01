@@ -69,6 +69,7 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
 import { bytecloudBrokerEnabled } from '../../src/core/identity-policy.js';
@@ -609,6 +610,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'observeClaudeBackgroundTasks') return scope.observeClaudeBackgroundTasks ?? (() => {});
     if (key === 'awaySummaryFocusRefusal') return awaySummaryFocusRefusal;
     if (key === 'isBridgeNothingToSendFinal') return isBridgeNothingToSendFinal;
+    // #4103 made spawnCliBody call this atomcode predicate; the extracted
+    // function's free variable must resolve to the real pure implementation
+    // (returns false for non-atomcode cli ids such as the TraeX gate tests).
+    if (key === 'shouldSkipAtomcodeScratchResumeProbe') return shouldSkipAtomcodeScratchResumeProbe;
     if (key === 'TurnSendLedger') return TurnSendLedger;
     if (key === 'frozenImReplyTurn') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
