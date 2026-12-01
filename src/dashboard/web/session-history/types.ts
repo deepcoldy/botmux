@@ -62,6 +62,7 @@ export type HistoryMessagePart =
   | { type: 'quote'; parentId: string }
   | { type: 'card'; card?: HistoryCardData; fallbackText?: string }
   | { type: 'merge_forward'; messageId: string; title?: string }
+  | { type: 'vote'; topic: string; options: string[] }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
   | { type: 'system'; text: string }

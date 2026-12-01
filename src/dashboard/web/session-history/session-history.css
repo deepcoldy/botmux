@@ -887,6 +887,15 @@
   color: var(--fh-link);
 }
 
+.fh-vote {
+  display: grid;
+  gap: 6px;
+}
+.fh-vote ul {
+  margin: 0;
+  padding-inline-start: 1.4em;
+}
+
 .fh-share-chip {
   display: inline-flex;
   align-items: center;

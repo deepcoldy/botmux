@@ -104,6 +104,7 @@ export type HistoryMessagePart =
   | { type: 'quote'; parentId: string }
   | { type: 'card'; card?: HistoryCardData; fallbackText?: string }
   | { type: 'merge_forward'; messageId: string; title?: string }
+  | { type: 'vote'; topic: string; options: string[] }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
   | { type: 'system'; text: string }
@@ -936,6 +937,34 @@ export interface BuildStructuredMessageOptions {
   } | null;
 }
 
+function systemNotice(raw: string): string {
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch {
+    const trimmed = raw.trimStart();
+    return trimmed.startsWith('{') || trimmed.startsWith('[') ? '' : raw;
+  }
+  if (typeof value === 'string') return value;
+  if (!isPlainObject(value)) return '';
+  if (typeof value.template !== 'string') return typeof value.text === 'string' ? value.text : '';
+  const template = value.template;
+  let complete = true;
+  const notice = template.replace(/\{([^{}]+)\}/g, (_match, key: string) => {
+    if (key === 'divider_text' && isPlainObject(value.divider_text) && typeof value.divider_text.text === 'string') {
+      return value.divider_text.text;
+    }
+    if (key === 'from_user' || key === 'to_chatters') {
+      const users = value[key];
+      if (Array.isArray(users) && users.length && users.every(name => typeof name === 'string' && name.trim())) {
+        return users.join(', ');
+      }
+    }
+    complete = false;
+    return '';
+  });
+  return complete ? notice : typeof value.text === 'string' ? value.text : '';
+}
+
 export function buildStructuredHistoryMessage(
   rawMsg: any,
   options: BuildStructuredMessageOptions = {},
@@ -1076,7 +1105,16 @@ export function buildStructuredHistoryMessage(
       parts = [{ type: 'share_user' }];
     }
   } else if (msgType === 'system') {
+    content = systemNotice(rawContent);
     parts = [{ type: 'system', text: content }];
+  } else if (msgType === 'vote') {
+    let vote: unknown;
+    try { vote = JSON.parse(rawContent); } catch { /* An unreadable vote still has a known message type. */ }
+    const topic = isPlainObject(vote) && typeof vote.topic === 'string' ? vote.topic.trim() : '';
+    const options = topic && isPlainObject(vote) && Array.isArray(vote.options)
+      ? vote.options.filter((option): option is string => typeof option === 'string' && Boolean(option.trim())) : [];
+    content = topic;
+    parts = [{ type: 'vote', topic, options }];
   } else {
     parts = [{ type: 'unsupported', msgType, text: content }];
   }

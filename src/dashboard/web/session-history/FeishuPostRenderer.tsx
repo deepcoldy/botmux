@@ -204,6 +204,12 @@ function renderPart(
           <span className="fh-merge-forward-foot">{t('sessions.history.mergeForwardAction')} →</span>
         </button>
       );
+    case 'vote':
+      return <div key={key} className="fh-vote">
+        <span className="fh-share-kind">{t('sessions.history.vote')}</span>
+        {part.topic ? <strong>{part.topic}</strong> : null}
+        {part.options.length ? <ul>{part.options.map((choice, index) => <li key={index}>{choice}</li>)}</ul> : null}
+      </div>;
     case 'share_chat':
       return (
         <div key={key} className="fh-share-chip">
