@@ -65,10 +65,11 @@ export function rememberCredentialRevision(ds: DaemonSession): void {
     }
   } catch { workerDomains.delete(ds); }
 }
-export function authenticationFailureMetadata(ds: DaemonSession, record: FailedTurnRecord): FailedTurnRecord['authentication'] {
+export function authenticationFailureMetadata(ds: DaemonSession, record: FailedTurnRecord, terminalWorkerGeneration: number): FailedTurnRecord['authentication'] {
   if (!['codex_auth_failed', 'provider_authentication_failed'].includes(record.errorCode ?? '')) return;
   const observed = workerDomains.get(ds);
-  return observed && observed.generation === ds.workerGeneration ? { domain: observed.domain, revision: observed.revision } : undefined;
+  return observed && observed.generation === ds.workerGeneration && observed.generation === terminalWorkerGeneration
+    ? { domain: observed.domain, revision: observed.revision } : undefined;
 }
 
 export class CredentialRecoveryCoordinator {

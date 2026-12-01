@@ -330,7 +330,7 @@ export function recordFailedTurnTerminal(
   if (record?.directFailure && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) {
-    const authentication = authenticationFailureMetadata(ds, record);
+    const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
     if (authentication) record.authentication = authentication;
     ds.session.lastFailedTurn = record; store.updateSession(ds.session);
     observeAuthenticationFailure(ds, record);

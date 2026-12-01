@@ -3,7 +3,9 @@ import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ModelCredentialHealthStore, credentialDomain, projectToolCredentialHealth } from '../src/services/credential-health.js';
-import { CredentialRecoveryCoordinator, rememberCredentialRevision, authenticationFailureMetadata } from '../src/core/credential-recovery.js';
+import { CredentialRecoveryCoordinator, rememberCredentialRevision, authenticationFailureMetadata, modelCredentialHealthStore } from '../src/core/credential-recovery.js';
+import { recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
+import * as sessionStore from '../src/services/session-store.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as loginTarget from '../src/core/dashboard-command/trae-login.js';
 import * as cliRegistry from '../src/adapters/cli/registry.js';
@@ -46,9 +48,9 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
     const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', env } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
-    expect(authenticationFailureMetadata(ds, f.record)).toEqual({ domain: credentialDomain(f.root, '/native/traecli'), revision: 0 });
+    expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(f.root, '/native/traecli'), revision: 0 });
     ds.initConfig!.env = { TRAECLI_ACCESS_TOKEN: 'fixture-token-override' }; rememberCredentialRevision(ds);
-    expect(authenticationFailureMetadata(ds, f.record)).toBeUndefined();
+    expect(authenticationFailureMetadata(ds, f.record, 1)).toBeUndefined();
   });
   it.each([{ envUnset: ['TRAE_HOME'] }, { envPolicy: { mode: 'strict' as const } }])('attributes policy-filtered startup to the default native root (%s)', policy => {
     const f = fixture(); vi.stubEnv('TRAE_HOME', f.root); vi.stubEnv('PATH', '/usr/bin:/bin');
@@ -59,9 +61,39 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
     const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', ...policy } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
-    expect(authenticationFailureMetadata(ds, f.record)).toEqual({ domain: credentialDomain(join(homedir(), '.trae'), '/native/traecli'), revision: 0 });
+    expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(join(homedir(), '.trae'), '/native/traecli'), revision: 0 });
     target.mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } }); rememberCredentialRevision(ds);
-    expect(authenticationFailureMetadata(ds, f.record)).toBeUndefined();
+    expect(authenticationFailureMetadata(ds, f.record, 1)).toBeUndefined();
+  });
+  it('does not let a historical terminal borrow the replacement credential revision', () => {
+    const f = fixture(); vi.stubEnv('TRAE_HOME', f.root); vi.stubEnv('PATH', '/usr/bin:/bin');
+    vi.stubEnv('TRAECLI_PERSONAL_ACCESS_TOKEN', undefined); vi.stubEnv('TRAECLI_ACCESS_TOKEN', undefined);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: {} } as ReturnType<typeof botRegistry.getBot>);
+    vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
+    vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } });
+    vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
+      session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
+      initConfig: { cliId: 'traex', backendType: 'pty' },
+      lastCliInputTurnId: 'om_late', lastUserPrompt: 'late prompt', lastCliInput: 'late input' } as unknown as DaemonSession;
+    const health = modelCredentialHealthStore();
+    const domain = credentialDomain(f.root, '/native/traecli');
+    rememberCredentialRevision(ds);
+    expect(health.authenticated(domain, 'login-between-generations').revision).toBe(1);
+    ds.workerGeneration = 2; ds.session.workerGeneration = 2; rememberCredentialRevision(ds);
+
+    recordFailedTurnTerminal(ds, { turnId: 'om_late', status: 'failed', errorCode: 'codex_auth_failed' },
+      { workerGeneration: 1, caller: f.record.trustedCaller, silent: false });
+    expect(ds.session.lastFailedTurn).toMatchObject({ turnId: 'om_late' });
+    expect(ds.session.lastFailedTurn!.authentication).toBeUndefined();
+    expect(health.read(domain)).toMatchObject({ state: 'authorized', revision: 1 });
+
+    ds.lastCliInputTurnId = 'om_current'; ds.lastUserPrompt = 'current prompt'; ds.lastCliInput = 'current input';
+    recordFailedTurnTerminal(ds, { turnId: 'om_current', status: 'failed', errorCode: 'codex_auth_failed' },
+      { workerGeneration: 2, caller: f.record.trustedCaller, silent: false });
+    expect(ds.session.lastFailedTurn!.authentication).toEqual({ domain, revision: 1 });
+    expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 1 });
   });
 });
 
