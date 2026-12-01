@@ -171,4 +171,26 @@ describe('Insights conversation replay in Chromium', () => {
     await page.getByText('Later message', { exact: true }).waitFor({ timeout: 3500 });
     expect(requests.map(r => r.offset)).toEqual([0, 0, 1, 1]);
   });
+
+  it('maps the server unavailable envelope to retry and recovers', async () => {
+    let mode: 'unavailable' | 'ok' = 'unavailable';
+    respond = (route) => {
+      if (mode === 'unavailable') {
+        return route.fulfill({ json: { ok: true, conversation: {
+          status: 'transcript_missing', total: 0, hasMore: false, messages: [],
+          error: { code: 'transcript_missing', message: 'transcript missing' },
+        } } });
+      }
+      return reply(route, ['Recovered message']);
+    };
+    await openReplay();
+    const retry = page.getByRole('button', { name: '重试读取对话' });
+    await retry.waitFor({ timeout: 3500 });
+    expect(await page.getByText('暂时无法读取对话。', { exact: true }).isVisible()).toBe(true);
+    expect(requests).toEqual([{ q: '', offset: 0 }]);
+    mode = 'ok';
+    await retry.click();
+    await page.getByText('Recovered message', { exact: true }).waitFor({ timeout: 3500 });
+    expect(requests.map(r => r.offset)).toEqual([0, 0]);
+  });
 });
