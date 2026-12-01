@@ -1070,7 +1070,13 @@ export function scheduleInputHasInstant(raw: string): boolean {
   const isoDate = /^\d{4}-\d{2}-\d{2}$/;
   if (isoDate.test(input)) return true;
 
-  const core = withoutTrailingDateComments(input);
+  // 规范化顺序与 Date 的后缀解析对齐：先剥末尾括号说明，再去末尾 meridiem
+  // （AM/PM 可能出现在时区之后，如 `10:00 PST PM`、`GMT+0800 (c) PM`），
+  // 最后再剥一次因去掉 meridiem 而暴露到末尾的括号说明。
+  let core = withoutTrailingDateComments(input);
+  core = core.replace(/\s*[APap]\.?[Mm]\.?\s*$/, '').trim();
+  core = withoutTrailingDateComments(core);
+
   // 纯日期后有注解时，Date 改走旧式本地日期解析，末尾的日（如 -15）仍属于日期。
   if (isoDate.test(core)) return false;
   return /(?:^|[^a-z])(?:Z|GMT|UTC|UT|[ECMP][SD]T)$/i.test(core)

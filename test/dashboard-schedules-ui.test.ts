@@ -130,6 +130,11 @@ describe('dashboard schedules React page helpers', () => {
     ['2028-05-15 10:00 -0500 (note) (UTC)', true],
     // AM/PM 是 12 小时制时间标记，不是时区；带命名时区时以后缀区为准。
     ['2028-05-15 10:00 PM PST', true],
+    // R4：时区在前、meridiem 在末尾，规范化去尾 meridiem 后仍是确定瞬时。
+    ['2028-05-15 10:00 PST PM', true],
+    ['2028-05-15 10:00 GMT+0800 PM', true],
+    ['2028-05-15 10:00+08:00 PM', true],
+    ['2028-05-15 10:00 GMT+0800 (comment) PM', true],
     ['2028-05-15T10:00', false],
     ['2028-05-15 10:00', false],
     ['2028-05-15 10:00:00', false],
@@ -154,6 +159,10 @@ describe('dashboard schedules React page helpers', () => {
       '2028-05-15 10:00:00 PST',
       '2028-05-15 10:00:00 GMT+0800 (China Standard Time)',
       '2028-05-15 10:00:00 UTC (Coordinated Universal Time)',
+      '2028-05-15 10:00 PST PM',
+      '2028-05-15 10:00 GMT+0800 PM',
+      '2028-05-15 10:00+08:00 PM',
+      '2028-05-15 10:00 GMT+0800 (comment) PM',
     ]) {
       const result = checkSchedule(input, tr, 'Asia/Shanghai');
       expect(result.ok).toBe(true);

@@ -121,6 +121,11 @@ describe('one-shot schedule clock preview in Chromium', () => {
     ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', '5/15/2028, 6:00:00 PM'],
     ['2028-05-15 10:00:00 GMT-0500 (one) (two)', '5/15/2028, 11:00:00 PM'],
     ['2028-05-15 10:00:00 GMT+0800 (note (PST))', '5/15/2028, 10:00:00 AM'],
+    // 时区在前、AM/PM 在末尾：meridiem 归一化后仍按括号外显式时区预览（R4 边界）。
+    ['2028-05-15 10:00 PST PM', '5/16/2028, 2:00:00 PM'],
+    ['2028-05-15 10:00 GMT+0800 PM', '5/15/2028, 10:00:00 PM'],
+    ['2028-05-15 10:00+08:00 PM', '5/15/2028, 10:00:00 PM'],
+    ['2028-05-15 10:00 GMT+0800 (comment) PM', '5/15/2028, 10:00:00 PM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
     const dialog = page.locator('.schedule-form-dialog[open]');
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);
