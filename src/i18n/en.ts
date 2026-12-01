@@ -30,6 +30,8 @@ export const messages: Record<string, string> = {
   'cmd.cli.choice': '/cli {cliId} ({name})',
   'worker.memory_admission_owner_alert': '⚠️ {botName} worker startup blocked by host memory protection\nAffected sessions: {count}\nAvailable memory: {available}; reserve: {reserve}\nMemory full PSI avg10: {psi}%; limit: {psiLimit}%\nReason: {reason}\nCheck host process memory and concurrency, then retry after resources recover.',
   'cmd.effort.usage': '/effort <low|medium|high|xhigh|max|ultra> [task] — Change Codex reasoning effort; a task may follow on the same or subsequent lines and is submitted after confirmation. CLI affects future turns; App active-turn updates require step_model_switching (off by default; levels depend on the model)',
+  'cmd.effort.atomcode_usage': '/effort <high|max> [task] — Live-switch AtomCode reasoning effort in-session without restarting the CLI (applies from the next turn); a task may follow on the same or subsequent lines and is submitted after confirmation.',
+  'cmd.effort.atomcode_unavailable': 'The AtomCode session is not ready or is currently restarting/switching. Please retry shortly.',
   'cmd.effort.task_not_submitted': 'The attached task was not submitted: the effort change was unconfirmed, the session changed, or input is unavailable. The task remains in the original message; retry the task. Task: {task}',
   'cmd.effort.cli_next_turn': 'This session will use {effort} starting with the next turn; the running turn keeps its original effort.',
   'cmd.effort.cli_menu_unavailable': 'The Codex CLI model menu cannot be operated safely (a draft, another menu, input operation, or unsupported backend may be present). Keep your draft, close other menus and retry, or use /model manually.',

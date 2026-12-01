@@ -88,7 +88,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -2382,6 +2382,7 @@ export async function handleCommand(
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
+          const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
           const beforeView = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
           // A pinned Codex level is judged against the live catalogue of the
           // runtime this session launches (its frozen CLI/runtime/profile).
@@ -2393,6 +2394,7 @@ export async function handleCommand(
             source: 'command', setBy: message.senderId, setAt: new Date().toISOString(),
           }, { reasoningCatalog });
           if (changed === false) { await sessionReply(rootId, '本话题未固定，无需解除。'); break; }
+          const writtenPin = ds.session.modelPin;
           const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
           if (!ds.session.modelPin && beforeView?.shadowedBy) {
             await sessionReply(rootId, `已解除话题固定；当前启动仍优先使用 ${beforeView.shadowedBy}：${beforeView.launchModel ?? ''}，本次无需重启 CLI。`); break;
@@ -2402,6 +2404,27 @@ export async function handleCommand(
           }
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
+          const sessionCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+          if (applyNow && sessionCliId === 'atomcode') {
+            const live = await updateAtomcodeRuntimeConfig(ds);
+            if (live.status === 'applied' || live.status === 'future_only') {
+              const suffix = live.status === 'applied'
+                ? '，已实时热切换生效（无需重启 CLI）。'
+                : '，已更新运行配置，从下一轮生效（无需重启 CLI）。';
+              await sessionReply(rootId, (ds.session.modelPin
+                ? `已保存话题固定：${ds.session.modelPin.model}${ds.session.modelPin.effort ? ` · ${ds.session.modelPin.effort}` : '（未固定推理强度，沿用会话/CLI 默认）'}`
+                : '已解除话题固定，恢复既有模型解析规则') + suffix);
+              break;
+            }
+            if (live.status === 'invalid') {
+              if (ds.session.modelPin === writtenPin) {
+                try { writeSessionModelPin(ds, beforePin); } catch { /* best effort rollback */ }
+              }
+              const choices = live.choices?.length ? `（可选：${live.choices.join(', ')}）` : '';
+              await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+              break;
+            }
+          }
           const restart = applyNow ? requestSessionRestart(ds, { source: 'slash', notify: async status => {
             if (status === 'failed' || status === 'timed_out') await sessionReply(rootId, '话题模型设置已保存，但 CLI 重启未完成；请空闲后 /restart。');
           } }) : undefined;
@@ -2481,14 +2504,14 @@ export async function handleCommand(
           await sessionReply(rootId, t('daemon.cmd_allowed_users_only', { cmd }, loc));
           break;
         }
+        const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
         const match = /^\/effort\s+(low|medium|high|xhigh|max|ultra)(?:\s+([\s\S]*))?$/i.exec(message.content.trim());
         if (!match) {
-          await sessionReply(rootId, t('cmd.effort.usage', undefined, loc));
+          await sessionReply(rootId, t(cliId === 'atomcode' ? 'cmd.effort.atomcode_usage' : 'cmd.effort.usage', undefined, loc));
           break;
         }
         const effort = match[1]!.toLowerCase();
         const task = match[2]?.trim();
-        const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
         const worker = ds.worker;
         const workerGeneration = ds.workerGeneration;
         const generation = ds.session.workerGeneration;
@@ -2499,7 +2522,8 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && ds.session.cliSessionId === nativeId && ds.session.status === 'active';
+          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+          && ds.session.status === 'active';
         if (confirmation?.terminal && confirmation.inputHash === replay!.inputHash) {
           try { await replay!.checkpoint(ds.session, current); }
           catch { replay!.retry('terminal effort task checkpoint is not yet durable'); break; }
@@ -2507,7 +2531,8 @@ export async function handleCommand(
           break;
         }
         if (confirmation && (confirmation.inputHash !== replay!.inputHash || confirmation.effort !== effort
-          || (!committed && (confirmation.cliId !== cliId || confirmation.nativeId !== nativeId
+          || (!committed && (confirmation.cliId !== cliId
+            || (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId !== nativeId)
             || confirmation.workerGeneration !== workerGeneration || confirmation.sessionWorkerGeneration !== generation)))) {
           try {
             confirmation.terminal = 'ignored';
@@ -2530,14 +2555,14 @@ export async function handleCommand(
           }
         }
         const result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' ? 'cli_next_turn' : undefined }
-          : await (cliId === 'codex' ? updateCodexCliEffort : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
+          : await (cliId === 'codex' ? updateCodexCliEffort : cliId === 'atomcode' ? updateAtomcodeEffort : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const saved = result.status === 'applied' || result.status === 'future_only';
         if (replay && saved && current()) {
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
               effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
-              nativeId, workerGeneration, sessionWorkerGeneration: generation });
+              nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);
             await replay.checkpoint(ds.session, current);
             const restored = findEffortTaskConfirmation(ds.session, message.messageId);
@@ -2554,7 +2579,10 @@ export async function handleCommand(
         const replyKey = result.reason
           ? `cmd.effort.${result.reason}`
           : result.status === 'invalid' && !result.choices?.length
-            ? 'cmd.effort.invalid_without_choices' : `cmd.effort.${result.status}`;
+            ? 'cmd.effort.invalid_without_choices'
+            : result.status === 'unavailable' && cliId === 'atomcode'
+              ? 'cmd.effort.atomcode_unavailable'
+              : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',
@@ -8016,10 +8044,13 @@ export async function handleCommand(
             ?? getCliDisplayName(botCfg?.cliId ?? 'claude-code');
         const passthroughCommands = [...resolvePassthroughCommands(helpAppId, ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
+        const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';
         const help = [
           t('help.heading_session', undefined, loc),
-          ...(['codex', 'codex-app'].includes(ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '')
-            ? [t('cmd.effort.usage', undefined, loc)] : []),
+          ...(helpCliId === 'atomcode'
+            ? [t('cmd.effort.atomcode_usage', undefined, loc)]
+            : ['codex', 'codex-app'].includes(helpCliId)
+              ? [t('cmd.effort.usage', undefined, loc)] : []),
           t('help.close', { cliName }, loc),
           t('help.dismiss', undefined, loc),
           t('help.cleanup_wt', undefined, loc),
