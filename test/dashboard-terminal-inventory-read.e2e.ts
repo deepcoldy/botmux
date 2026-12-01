@@ -93,3 +93,50 @@ it('ignores an older cold inventory after a newer denial and can verify a genuin
     expect(writes).toEqual([]);
   } finally { await page.close(); }
 });
+
+it('merges a late older cold inventory with terminals after the newer read confirmed empty', async () => {
+  const page = await browser.newPage();
+  try {
+    const { reads, writes } = await openTerminal(page);
+    // 打开「连接」选择器会发起第二次冷读 R2；让 R2 先带着空清单成功，页面进入已确认空态。
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(2);
+    await page.keyboard.press('Escape');
+    await reads[1].fulfill({ json: { terminals: [] } });
+    await page.getByRole('heading', { name: '本机网页终端' }).waitFor();
+    // 发起更早、到达更晚的 R1 此刻才返回已有终端：请求发起顺序不等于服务端清单生成顺序。
+    await reads[0].fulfill({ json: { terminals: [info] } });
+    await page.getByRole('tab', { name: /Build monitor/ }).waitFor({ timeout: 5000 });
+    expect(await page.getByRole('tab').count()).toBe(1);
+    expect(writes).toEqual([]);
+  } finally { await page.close(); }
+});
+
+it('does not let a stale warm inventory establish tabs after a newer cold read failed', async () => {
+  const page = await browser.newPage();
+  try {
+    const { reads } = await openTerminal(page);
+    // R1 冷读接回一个已有终端，页面进入有标签的温态。
+    await reads[0].fulfill({ json: { terminals: [info] } });
+    await page.getByRole('tab', { name: /Build monitor/ }).waitFor();
+    // 打开选择器发起温读 W（发起时已有标签，coldRead=false），响应先挂起。
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(2);
+    await page.keyboard.press('Escape');
+    // 关掉最后一个标签（tmux 目标不弹确认），页面回到零标签冷页。
+    await page.getByRole('tab', { name: /Build monitor/ }).getByRole('button', { name: '关闭' }).click();
+    await expect.poll(() => page.getByRole('tab').count()).toBe(0);
+    // 再次打开选择器发起更新的冷读 C，C 以 403 失败，页面进入失败态并出现重试。
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(3);
+    await page.keyboard.press('Escape');
+    await reads[2].fulfill({ status: 403 });
+    const retry = page.getByRole('button', { name: '重新读取终端' });
+    await retry.waitFor({ timeout: 5000 });
+    // 旧温读 W 迟到并带着终端：最新一代已失败，过期响应不得据此重建首批标签。
+    await reads[1].fulfill({ json: { terminals: [info] } });
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await page.getByRole('tab').count()).toBe(0);
+    expect(await retry.count()).toBe(1);
+  } finally { await page.close(); }
+});
