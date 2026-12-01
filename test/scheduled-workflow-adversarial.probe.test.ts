@@ -4,19 +4,20 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as journal from '../src/workflows/v3/journal.js';
 import * as lark from '../src/im/lark/client.js';
-import { artifactRef, makeAdHocRunEnvelope, makeSavedDefinitionRunEnvelope, publishRunEnvelopeOnce } from '../src/workflows/v3/run-envelope.js';
+import { artifactRef, makeAdHocRunEnvelope, makeSavedDefinitionRunEnvelope, publishRunEnvelopeOnce, readRunEnvelope } from '../src/workflows/v3/run-envelope.js';
 import { createV3GateRunner, driveV3Run, reconcileV3PendingGates, requestV3RunCancel, resolveV3GateClick, type V3DaemonRunDeps } from '../src/workflows/v3/daemon-run.js';
 import { readWait, waitPath } from '../src/workflows/v3/gate-wait-store.js';
 import { persistV3StartIntent } from '../src/workflows/v3/start-intent.js';
-import { workflowGateApproval } from '../src/workflows/v3/human-gate-policy.js';
+import { authorizeWorkflowGateActor, workflowGateApproval } from '../src/workflows/v3/human-gate-policy.js';
 import { computeSavedWorkflowGateDigest } from '../src/workflows/v3/library-schema.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
-import { authorizeScheduledTurn, readScheduledTaskFromAuthority } from '../src/core/scheduled-turn-provenance.js';
+import { readScheduledTaskFromAuthority } from '../src/core/scheduled-turn-provenance.js';
 import { authorizeV3SessionRunMutationRequest } from '../src/workflows/v3/session-relay.js';
 import { authorizeSignedChatMutation } from '../src/workflows/v3/signed-chat-mutation-auth.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { recordV3MainWakeIssued } from '../src/workflows/v3/main-wake-ledger.js';
+import { executeV3SavedWorkflowCommand, v3DirectImWorkflowGateOrigin, v3SavedWorkflowMessageContext } from '../src/im/lark/v3-saved-workflow-handler.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const BINDING = { larkAppId: 'cli_probe', chatId: 'oc_probe', rootMessageId: 'om_probe', ownerOpenId: 'ou_owner', sessionId: 'probe-session' };
@@ -109,15 +110,10 @@ function deps(overrides: Partial<V3DaemonRunDeps> = {}): V3DaemonRunDeps {
  return {
   baseDir: base,
   loadBots: () => [{ ...bot, workflowAutoApproveHumanGates: enabled }],
-  isWorkflowGateActorAllowed: a => {
-    if (a.kind === 'chat') return canOperate(a.larkAppId, a.chatId, a.ownerOpenId);
-    const auth = authorizeScheduledTurn({
-      turnId: a.turnId, sessionLarkAppId: a.larkAppId, sessionChatId: a.chatId,
-      loadTask: (app, id) => readScheduledTaskFromAuthority(authority, app, id),
-      isOwnerAllowed: () => ownerAllowed, isScheduledTurnLive: turn => turn === a.turnId,
-    });
-    return !('error' in auth) && auth.ownerOpenId === a.ownerOpenId;
-  },
+  isWorkflowGateActorAllowed: a => authorizeWorkflowGateActor(a, {
+    canOperate: (app, chat, owner) => ownerAllowed && canOperate(app, chat, owner),
+    loadScheduledTask: (app, id) => readScheduledTaskFromAuthority(authority, app, id),
+  }),
   makeRunNode: () => async req => ({ status: 'ok', manifestPath: join(req.outputDir, 'manifest.json') }),
   validateManifest: async () => ({ ok: true, manifest: { schemaVersion: 1, status: 'ok', summary: '', files: [] } }),
   postGateCard: vi.fn(async () => {}), ...overrides,
@@ -461,5 +457,41 @@ describe('incremental authenticated chat human-gate probes', () => {
   await vi.advanceTimersByTimeAsync(60_000);
   expect((await driveV3Run('ad-hoc', deps())).reason).toBe('awaitingGate');
   expect(gates(dir)).toEqual([]); expect(send).not.toHaveBeenCalled();
+ });
+});
+
+describe('native direct IM Saved Workflow approval', () => {
+ it('persists a session-less chat origin and auto-approves the real daemon run', async () => {
+  const directBinding = { larkAppId: BINDING.larkAppId, chatId: BINDING.chatId, rootMessageId: BINDING.rootMessageId, ownerOpenId: BINDING.ownerOpenId };
+  const dir = seedSavedDefinitionRun(base, 'direct-im', {
+   binding: directBinding as any, dag: gateDag('direct-im'), resolvedContext: { larkAppId: BINDING.larkAppId, chatId: BINDING.chatId },
+  });
+  const context = v3SavedWorkflowMessageContext({
+   initiatorOpenId: BINDING.ownerOpenId, larkAppId: BINDING.larkAppId, chatId: BINDING.chatId,
+   runRootMessageId: BINDING.rootMessageId, messageId: 'om_direct_im', botSender: false,
+  });
+  const workflowGateOrigin = v3DirectImWorkflowGateOrigin({
+   initiatorOpenId: BINDING.ownerOpenId, larkAppId: BINDING.larkAppId, chatId: BINDING.chatId,
+   messageId: 'om_direct_im', botSender: false, operatorCanOperate: true,
+  });
+  expect(workflowGateOrigin).toBeDefined();
+  const envelope = readRunEnvelope(dir);
+  if (envelope.kind !== 'ok') throw new Error('direct IM fixture envelope invalid');
+  const result = await executeV3SavedWorkflowCommand(
+   { command: { kind: 'run', ref: 'saved', rawParams: {} }, dataDir: base, baseDir: base, context, operatorCanOperate: true, workflowGateOrigin },
+   {
+    instantiate: async () => ({ runId: 'direct-im', runDir: dir, envelope: envelope.envelope }),
+    loadBots: () => [bot], persistStartIntent: persistV3StartIntent, driveDetached: vi.fn(),
+   } as any,
+  );
+  expect(result.effect).toBe('run_started');
+  expect(events(dir).find(event => event.type === 'runStarted')).toMatchObject({
+   workflowGateApproval: { ...workflowGateOrigin!, policy: 'workflowAutoApproveHumanGates' },
+  });
+  const d = deps();
+  expect(await driveV3Run('direct-im', d)).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(d.postGateCard).not.toHaveBeenCalled();
+  expect(gates(dir)).toMatchObject([{ resolution: 'approved', automaticApproval: workflowGateOrigin }]);
  });
 });

@@ -995,6 +995,7 @@ import {
   deliverV3SavedWorkflowNotification,
   executeV3SavedWorkflowCommand,
   resolveV3SavedWorkflowMessageTargets,
+  v3DirectImWorkflowGateOrigin,
   v3SavedWorkflowMessageContext,
   type V3SavedWorkflowExecutionEffect,
 } from './im/lark/v3-saved-workflow-handler.js';
@@ -1103,7 +1104,7 @@ import { authorizeSignedChatMutation } from './workflows/v3/signed-chat-mutation
 import { v3RunHasChatBinding } from './workflows/v3/cli-daemon-command-authority.js';
 import { defaultBaseDir as v3DefaultBaseDir } from './workflows/v3/grill-state.js';
 import { persistV3StartIntent } from './workflows/v3/start-intent.js';
-import { workflowGateApproval } from './workflows/v3/human-gate-policy.js';
+import { authorizeWorkflowGateActor, workflowGateApproval } from './workflows/v3/human-gate-policy.js';
 import type { V3WorkflowGateOrigin } from './workflows/v3/event-contract.js';
 import {
   createWorkflowDaemonIpcNonceStore,
@@ -7377,6 +7378,9 @@ async function handleV3SavedWorkflowCommandIfAny(
   const context: SavedWorkflowActorContext = v3SavedWorkflowMessageContext({
     initiatorOpenId, larkAppId, chatId, chatType, runRootMessageId: targets.runRootMessageId, messageId, botSender,
   });
+  const workflowGateOrigin = command.kind === 'run'
+    ? v3DirectImWorkflowGateOrigin({ initiatorOpenId, larkAppId, chatId, messageId, botSender, operatorCanOperate })
+    : undefined;
   const dataDir = dirname(v3DefaultBaseDir());
   const baseDir = v3DefaultBaseDir();
   if (command.kind === 'save' && command.distill) {
@@ -7433,7 +7437,7 @@ async function handleV3SavedWorkflowCommandIfAny(
     return true;
   }
   const result = await executeV3SavedWorkflowCommand(
-    { command, dataDir, baseDir, context, operatorCanOperate },
+    { command, dataDir, baseDir, context, operatorCanOperate, ...(workflowGateOrigin ? { workflowGateOrigin } : {}) },
     {
       ...defaultV3SavedWorkflowExecutionServices,
       loadBots: loadBotConfigs,
@@ -8471,24 +8475,11 @@ const v3BlockedReassignDeps: V3BlockedReassignDeps = {
 // (cold-attach).  postCard / notifyTerminal use the daemon's Lark sender; the
 // run logic + in-flight guard live in createV3GateRunner.
 const v3GateRunner = createV3GateRunner({
-  isWorkflowGateActorAllowed: approval => {
-    if (approval.kind === 'chat') {
-      return canOperate(approval.larkAppId, approval.chatId, approval.ownerOpenId);
-    }
-    const auth = authorizeScheduledTurn({
-      turnId: approval.turnId,
-      loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
-      sessionLarkAppId: approval.larkAppId,
-      sessionChatId: approval.chatId,
-      isOwnerAllowed: (appId, owner) => !v3RelayScheduleBotHasAllowlist(getBot(appId).config)
-        || getDashboardAdminOpenIds(appId).includes(owner),
-      // A started workflow outlives its originating CLI turn. This exact,
-      // authenticated start remains valid for an auto-completed one-shot;
-      // paused/deleted tasks still fail the host authority read above.
-      isScheduledTurnLive: turnId => turnId === approval.turnId,
-    });
-    return !('error' in auth) && auth.ownerOpenId === approval.ownerOpenId;
-  },
+  isWorkflowGateActorAllowed: approval => authorizeWorkflowGateActor(approval, {
+    canOperate,
+    loadScheduledTask: (appId, taskId) =>
+      readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+  }),
   // Handed to the runtime only for runs whose run.json pins nodeExecutor "bot".
   externalExecutor: workflowNodeDaemon.executor,
   onExternalError: (error, context) => {

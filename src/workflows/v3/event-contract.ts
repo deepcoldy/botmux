@@ -145,7 +145,9 @@ export type V3WorkflowGateOrigin = {
   ownerOpenId: string;
   larkAppId: string;
   chatId: string;
-  sessionId: string;
+  /** Required for relay/scheduled turns. Direct daemon-authenticated IM commands
+   *  may omit it only when the frozen run binding also has no live session. */
+  sessionId?: string;
 } & ({ kind: 'scheduled'; taskId: string } | { kind: 'chat' });
 
 export type V3WorkflowGateApproval = V3WorkflowGateOrigin & {
