@@ -1122,7 +1122,8 @@ describe('Claude permission dialog notice (integration)', () => {
     notice(stable);
     await vi.advanceTimersByTimeAsync(0);
     expect(texts()).toEqual(stable ? ['Claude 正等待你确认'] : []);
-    await vi.advanceTimersByTimeAsync(3_000);
+    // Each rejected send schedules its next backoff in a promise continuation.
+    for (const backoff of [500, 1_000, 1_500]) await vi.advanceTimersByTimeAsync(backoff);
     expect(send).toHaveBeenCalledTimes(4);
     await expect(result).resolves.toMatchObject({ kind: 'invalidated', failureCode: 'card_delivery_failed' });
     expect(texts()).toEqual(['Claude 正等待你确认']);
@@ -1134,8 +1135,8 @@ describe('Claude permission dialog notice (integration)', () => {
       .mockResolvedValue({ messageId: 'om_retry' });
     setCardDispatcher({ send });
     hookAsk(); notice();
+    await vi.waitFor(() => expect(listPendingAsks()[0].cardMessageId).toBe('om_retry'));
     await vi.advanceTimersByTimeAsync(3_000);
-    expect(listPendingAsks()[0].cardMessageId).toBe('om_retry');
     expect(texts()).toEqual([]);
   });
 
