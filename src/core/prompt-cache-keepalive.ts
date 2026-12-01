@@ -139,6 +139,20 @@ export function promptCacheKeepaliveInFlight(ds: DaemonSession, now = Date.now()
     && now - state.inFlightSince < KEEPALIVE_IN_FLIGHT_STALE_MS;
 }
 
+/** A replacement worker proved it reattached the same persistent CLI, so the
+ *  keep-alive that CLI is still running belongs to this worker generation too.
+ *  Without this evidence the generation fence stays in force: a cold-spawned
+ *  CLI's real work must not inherit the previous CLI's in-flight marker. */
+export function notePromptCacheKeepalivePersistentReattach(
+  ds: DaemonSession,
+  persistentReattach: boolean | undefined,
+): void {
+  if (!persistentReattach) return;
+  const state = ds.promptCacheKeepalive;
+  if (!state || state.inFlightSince === undefined || state.inFlightWorkerGeneration === ds.workerGeneration) return;
+  ds.promptCacheKeepalive = { ...state, inFlightWorkerGeneration: ds.workerGeneration };
+}
+
 /**
  * A real turn started: the idle stretch (and its ping budget) is over. A busy
  * screen without `busySinceAt` is a keep-alive's busy period (or one the worker

@@ -32,7 +32,7 @@ vi.mock('../src/services/statusline-snapshot.js', async (importOriginal) => ({
 }));
 
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
-import { notePromptCacheKeepaliveResult, resetPromptCacheKeepalive, runPromptCacheKeepaliveSweep } from '../src/core/prompt-cache-keepalive.js';
+import { notePromptCacheKeepalivePersistentReattach, notePromptCacheKeepaliveResult, resetPromptCacheKeepalive, runPromptCacheKeepaliveSweep } from '../src/core/prompt-cache-keepalive.js';
 import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { updateSession } from '../src/services/session-store.js';
 import { reserveWorkerGeneration, stampIdleSinceAt } from '../src/core/worker-pool.js';
@@ -62,7 +62,8 @@ function makeDs(): DaemonSession {
 }
 
 /** worker 上报一次屏幕状态（可以和上一次相同），走生产代码的盖戳。 */
-function screenUpdate(ds: DaemonSession, status: ScreenStatus, at: number): void {
+function screenUpdate(ds: DaemonSession, status: ScreenStatus, at: number, persistentReattach = false): void {
+  notePromptCacheKeepalivePersistentReattach(ds, persistentReattach);
   const prev = ds.lastScreenStatus;
   ds.lastScreenStatus = status;
   stampIdleSinceAt(ds, prev, at);
@@ -115,6 +116,25 @@ describe('busySinceAt', () => {
     expect(ds.busySinceAt).toBe(at);
     expect(deriveSessionTaskStatus(row(ds))).toEqual({ kind: 'working', since: at });
     expect(deriveKanbanColumn(row(ds))).toBe('in_progress');
+  });
+
+  it('keeps the same CLI keep-alive attributed after a persistent worker reattach', () => {
+    const ds = makeDs();
+    reserveWorkerGeneration(ds);
+    keepalive(ds, NOON);
+    notePromptCacheKeepaliveResult(ds, true);
+    reserveWorkerGeneration(ds);
+
+    // transferSession and crash recovery can reattach the SAME live tmux CLI.
+    screenUpdate(ds, 'working', NOON + 2 * SEC, true);
+    expect(ds.busySinceAt).toBeUndefined();
+    expect(ds.promptCacheKeepalive).toMatchObject({ inFlightWorkerGeneration: 2, pings: 1 });
+    expect(deriveSessionTaskStatus(row(ds))).toMatchObject({ kind: 'needs_you', reason: 'attention' });
+    expect(deriveKanbanColumn(row(ds))).toBe('done');
+
+    screenUpdate(ds, 'idle', NOON + 20 * SEC, true);
+    expect(ds.idleSinceAt).toBe(IDLE_SINCE);
+    expect(ds.promptCacheKeepalive?.inFlightSince).toBeUndefined();
   });
 
   it('does not send another ping when the old worker left its delivery unacknowledged', () => {

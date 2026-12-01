@@ -694,7 +694,7 @@ export interface DaemonSession {
   /** Prompt-cache keep-alive bookkeeping for the current idle stretch
    *  (core/prompt-cache-keepalive.ts). In-memory only; cleared by any real
    *  turn or busy edge that is not a keep-alive. */
-  promptCacheKeepalive?: import('../services/prompt-cache-policy.js').PromptCacheKeepaliveState & { inFlightWorkerGeneration?: number };
+  promptCacheKeepalive?: import('../services/prompt-cache-policy.js').PromptCacheKeepaliveState;
   /** Idle auto-compact topic notice waiting for the next sweep tick: posted
    *  only once the compact's own busy→idle edge (or the worker's refusal) is
    *  seen, so the topic never claims a compact that did not run
