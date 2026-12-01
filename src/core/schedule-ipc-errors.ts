@@ -36,6 +36,9 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   schedule_message_trigger_delegated_unsupported: '委托创建的任务暂不支持消息触发；未执行任何修改。',
   schedule_message_trigger_chat_mismatch: '--trigger-chat-id 必须是任务自己执行的群；未执行任何修改。',
   schedule_message_trigger_group_only: '消息触发只支持群聊任务；未执行任何修改。',
+  schedule_message_trigger_lifecycle_unsupported:
+    '消息触发只支持长期重复执行的任务；一次性、限定执行次数和直到完成（--until-done）的任务不能设置，'
+    + '因为每次执行都会计入它们的定时次数或计划。请改用重复任务（如 "每天9点" 后暂停）再设置；未执行任何修改。',
   invalid_message_trigger_senders: '--on-message-from 需要 1–20 个机器人 id（ou_ / on_ / cli_ 开头）；未执行任何修改。',
   invalid_message_trigger_chat: '--trigger-chat-id 需要一个群 id（oc_ 开头）；未执行任何修改。',
   invalid_message_trigger_max_per_hour: '--max-per-hour 超出允许范围；未执行任何修改。',

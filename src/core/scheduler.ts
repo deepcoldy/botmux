@@ -46,6 +46,7 @@ import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import {
   decideMessageTrigger,
+  messageTriggerIneligibleReason,
   normalizeMessageTriggerPayload,
   type MessageTriggerFireResult,
   type MessageTriggerPayload,
@@ -1817,7 +1818,7 @@ async function tick(): Promise<void> {
     const queuedMessage = task.messageTriggerState?.pending;
     if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
       fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
-        content: queuedMessage.content, attachments: queuedMessage.attachments,
+        chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
         drainPending: true }, task.larkAppId);
       continue;
     }
@@ -2702,11 +2703,21 @@ export function setMessageTrigger(
   appId?: string,
 ): ScheduledTask | undefined {
   assertScheduleAuthorityAvailable();
-  const updated = mutateRuntimeTask(id, current => trigger
-    ? { ...current, messageTrigger: trigger,
-      // Keep the hourly window across edits so re-saving cannot reset a limit.
-      messageTriggerState: current.messageTriggerState }
-    : { ...current, messageTrigger: undefined, messageTriggerState: undefined }, appId);
+  const updated = mutateRuntimeTask(id, current => {
+    if (!trigger) return { ...current, messageTrigger: undefined, messageTriggerState: undefined };
+    // Keep the fire ledger across edits so re-saving cannot reset a limit or
+    // the dedupe window. A queued message was admitted by the old trigger
+    // (its group, senders and filters); a changed trigger drops it.
+    const state = current.messageTriggerState;
+    const sameTrigger = JSON.stringify(current.messageTrigger ?? null) === JSON.stringify(trigger);
+    const kept = state && !sameTrigger && state.pending
+      ? (state.fires?.length ? { fires: state.fires } : undefined)
+      : state;
+    if (state?.pending && !kept?.pending) {
+      logger.info(`[scheduler] Task ${id}: trigger changed; dropped queued message ${state.pending.messageId}`);
+    }
+    return { ...current, messageTrigger: trigger, messageTriggerState: kept };
+  }, appId);
   if (updated) {
     dashboardEventBus.publish({
       type: 'schedule.updated',
@@ -2723,13 +2734,20 @@ export function setMessageTrigger(
  * differences: the hourly limit / dedupe / one-slot queue are decided in the
  * same authority write as the claim; a run already in flight queues the
  * message instead of failing; and `nextRunAt` is left alone, so a message never
- * moves (or, for a one-shot, cancels) the task's timed occurrence.
+ * moves the task's timed occurrence. Tasks whose settlement would consume or
+ * re-plan the timed lifecycle (one-shot, finite repeat, until-done) cannot
+ * carry a trigger and are refused here too (messageTriggerLifecycleConflict).
  *
- * `drainPending` is the tick's re-entry for a queued message.
+ * Eligibility (state, kind, trigger/group/sender still current, identity,
+ * lifecycle) is re-checked against the latest authority row inside the same
+ * write that claims the run, for a live message and for a queued one alike.
+ *
+ * `drainPending` is the tick's re-entry for a queued message; a queued
+ * message that is no longer eligible is removed in that write and logged.
  */
 export function fireTaskByMessage(
   id: string,
-  input: { messageId: string; senderId?: string; drainPending?: boolean } & MessageTriggerPayload,
+  input: { messageId: string; senderId?: string; chatId?: string; drainPending?: boolean } & MessageTriggerPayload,
   appId?: string,
 ): MessageTriggerFireResult {
   assertScheduleAuthorityAvailable();
@@ -2744,6 +2762,8 @@ export function fireTaskByMessage(
   if (payload.content) executionContext.triggerMessageContent = payload.content;
   if (payload.attachments) executionContext.triggerMessageAttachments = payload.attachments;
   let decision: ReturnType<typeof decideMessageTrigger> | undefined;
+  let ineligible: string | undefined;
+  const effectiveAppId = authorityAppId(appId) ?? task.larkAppId ?? appId ?? '';
   const claimed = mutateRuntimeTask(id, current => {
     if (!current.messageTrigger) return undefined;
     let state = current.messageTriggerState;
@@ -2751,7 +2771,19 @@ export function fireTaskByMessage(
       // Already drained (or replaced) by another writer: nothing to do.
       if (state?.pending?.messageId !== input.messageId) return undefined;
       state = { ...state, pending: undefined };
+      if (!state.fires?.length) state = undefined;
     }
+    // Same eligibility rule as the inbound handler, on the row this write is
+    // about to change. A legacy queued message without a stored group is
+    // checked against the trigger's own group.
+    const record = authorityStore?.getRecord(effectiveAppId, id);
+    ineligible = messageTriggerIneligibleReason(
+      record ? { state: record.state, kind: record.kind, task: current } : { state: current.enabled ? 'active' : 'paused', task: current },
+      effectiveAppId,
+      input.chatId ?? current.messageTrigger.chatId,
+      input.senderId,
+    );
+    if (ineligible) return input.drainPending ? { ...current, messageTriggerState: state } : undefined;
     const closingRetryAt = current.untilDone?.status === 'open' ? current.untilDone.finalRetryAt : undefined;
     const running = current.lastStatus === 'running' || !!current.deferredRun
       || (!!closingRetryAt && Date.now() < Date.parse(closingRetryAt));
@@ -2759,7 +2791,7 @@ export function fireTaskByMessage(
     if (input.drainPending && running) return undefined;
     decision = decideMessageTrigger({
       trigger: current.messageTrigger, state, messageId: input.messageId, senderId: input.senderId,
-      running, nowMs: Date.now(), payload,
+      running, nowMs: Date.now(), payload, chatId: input.chatId,
     });
     if (decision.kind === 'queue') return { ...current, messageTriggerState: decision.state };
     if (decision.kind !== 'fire') {
@@ -2774,6 +2806,11 @@ export function fireTaskByMessage(
         ? { runId: executionContext.runId, turnIds: [] } : undefined,
       manualRunRequested: undefined };
   }, appId);
+  if (ineligible) {
+    logger.warn(`[scheduler] Task ${task.id} did not fire ${input.drainPending ? 'queued ' : ''}message ${input.messageId}: ${ineligible}`
+      + (input.drainPending ? ' (removed from the queue)' : ''));
+    return { ok: false, error: 'ineligible', reason: ineligible };
+  }
   if (!decision) return { ok: false, error: 'no_trigger' };
   const settled = decision as NonNullable<typeof decision>;
   if (settled.kind === 'duplicate') return { ok: true, outcome: 'duplicate' };

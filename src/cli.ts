@@ -10650,6 +10650,12 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       console.error('botmux schedule refused: --on-message-from is not available through the Remote Runner relay');
       process.exit(1);
     }
+    if (addMessageTrigger && (wantsUntilDone || parsed.kind === 'once')) {
+      // Refuse before creating anything: the daemon would refuse the trigger
+      // and leave a task the caller did not want.
+      console.error(scheduleIpcErrorMessage('schedule_message_trigger_lifecycle_unsupported'));
+      process.exit(1);
+    }
 
     let task;
     try {

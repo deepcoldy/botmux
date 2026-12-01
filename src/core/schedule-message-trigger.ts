@@ -35,6 +35,7 @@ import type { ScheduledTask, ScheduleMessageTrigger } from '../types.js';
 import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import {
   messageTriggerContentMatches,
+  messageTriggerLifecycleConflict,
   messageTriggerMaxPerHour,
   messageTriggerSenderMatches,
   normalizeMessageTriggerPayload,
@@ -49,7 +50,8 @@ export type MessageTriggerTargetError =
   | 'schedule_message_trigger_identity_required'
   | 'schedule_message_trigger_delegated_unsupported'
   | 'schedule_message_trigger_chat_mismatch'
-  | 'schedule_message_trigger_group_only';
+  | 'schedule_message_trigger_group_only'
+  | 'schedule_message_trigger_lifecycle_unsupported';
 
 /**
  * Whether `task` may carry a trigger, and the trigger to store. Called by the
@@ -70,6 +72,7 @@ export function resolveMessageTriggerForTask(
     return { ok: false, error: 'schedule_message_trigger_identity_required' };
   }
   if (task.chatType === 'p2p') return { ok: false, error: 'schedule_message_trigger_group_only' };
+  if (messageTriggerLifecycleConflict(task)) return { ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' };
   const chatId = input.chatId ?? task.chatId;
   let chats: string[];
   try { chats = effectiveScheduleChatIds(task); } catch { chats = [task.chatId]; }
@@ -127,6 +130,9 @@ export function buildMessageTriggerRunPrompt(input: {
 export type MessageTriggerFireResult =
   | { ok: true; outcome: 'fired' | 'queued' | 'duplicate'; runId?: string }
   | { ok: false; error: 'not_found' | 'not_initialised' | 'no_trigger' | 'queue_full' }
+  /** The authority row no longer allows this message to fire (see
+   *  messageTriggerIneligibleReason), re-checked inside the claiming write. */
+  | { ok: false; error: 'ineligible'; reason: string }
   | { ok: false; error: 'rate_limited'; window: 'hour' | 'day'; max: number };
 
 export interface MessageTriggerInbound extends MessageTriggerPayload {
@@ -148,7 +154,7 @@ export interface MessageTriggerDeps {
   listTasks(): ScheduledTask[];
   /** Fresh authority row for one task (state + kind), or undefined. */
   getRecord(taskId: string): MessageTriggerAuthorityView | undefined;
-  fire(taskId: string, input: { messageId: string; senderId: string } & MessageTriggerPayload): MessageTriggerFireResult;
+  fire(taskId: string, input: { messageId: string; senderId: string; chatId: string } & MessageTriggerPayload): MessageTriggerFireResult;
   /** Visible notice under the triggering message. Failures are logged by the caller. */
   reply(text: string): Promise<void>;
   /** Localized notice text. */
@@ -182,17 +188,23 @@ export function matchMessageTriggerTasks(
   return out;
 }
 
-/** Why a matched task must not fire right now, or undefined when it may. */
+/** Why a matched task must not fire right now, or undefined when it may.
+ *  Used by the inbound handler and again inside the scheduler's claiming write
+ *  (live fire and queued-slot drain) against the latest authority row. With
+ *  `senderId`, the sender must still be on the current list. */
 export function messageTriggerIneligibleReason(
   record: MessageTriggerAuthorityView | undefined,
   larkAppId: string,
   chatId: string,
+  senderId?: string,
 ): string | undefined {
   if (!record || (record.state !== 'active' && record.state !== 'paused')) return 'task_not_runnable';
   if (record.kind === 'delegated') return 'delegated_task';
   const task = record.task;
   if (!task.messageTrigger || task.messageTrigger.chatId !== chatId) return 'trigger_removed';
+  if (senderId !== undefined && !task.messageTrigger.senderIds.includes(senderId)) return 'sender_removed';
   if (isUntilDoneClosed(task)) return 'task_not_runnable';
+  if (messageTriggerLifecycleConflict(task)) return 'lifecycle_unsupported';
   let chats: string[];
   try { chats = effectiveScheduleChatIds(task); } catch { return 'chat_mismatch'; }
   if (!chats.includes(chatId)) return 'chat_mismatch';
@@ -230,7 +242,7 @@ export async function handleScheduleMessageTrigger(
       continue;
     }
     const result = deps.fire(task.id, {
-      messageId: inbound.messageId, senderId,
+      messageId: inbound.messageId, senderId, chatId: inbound.chatId,
       ...normalizeMessageTriggerPayload(inbound),
     });
     deps.log?.(`task ${task.id} message ${inbound.messageId}: ${result.ok ? result.outcome : result.error}`);

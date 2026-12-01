@@ -7,6 +7,7 @@
  * logic in schedule-message-trigger.ts.
  */
 import type {
+  ScheduledTask,
   ScheduleMessageTrigger,
   ScheduleMessageTriggerAttachment,
   ScheduleMessageTriggerState,
@@ -24,6 +25,12 @@ export const MAX_MESSAGE_TRIGGER_CONTENT_CHARS = 4000;
 export const MAX_MESSAGE_TRIGGER_ATTACHMENTS = 20;
 export const MESSAGE_TRIGGER_WINDOW_MS = 60 * 60 * 1000;
 export const MESSAGE_TRIGGER_DAY_WINDOW_MS = 24 * MESSAGE_TRIGGER_WINDOW_MS;
+/** Fire ledger capacity: the most fires any legal configuration can admit in
+ *  the trailing 24 hours (hourly cap × 24, which also bounds maxPerDay). The
+ *  ledger doubles as the 24-hour dedupe set, so it must never evict a fire
+ *  that is still inside the window. */
+export const MESSAGE_TRIGGER_FIRE_LEDGER_CAPACITY = Math.max(
+  MAX_MESSAGE_TRIGGER_MAX_PER_HOUR * 24, MAX_MESSAGE_TRIGGER_MAX_PER_DAY);
 
 const SENDER_ID = /^(ou|on|cli)_[A-Za-z0-9_-]{1,128}$/;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -133,7 +140,7 @@ export function normalizeMessageTriggerState(raw: unknown): ScheduleMessageTrigg
       && typeof (f as any).at === 'string' && !Number.isNaN(Date.parse((f as any).at))
       && typeof (f as any).messageId === 'string' && MESSAGE_ID.test((f as any).messageId))
       .map(f => ({ at: f.at, messageId: f.messageId }))
-      .slice(-MAX_MESSAGE_TRIGGER_MAX_PER_DAY)
+      .slice(-MESSAGE_TRIGGER_FIRE_LEDGER_CAPACITY)
     : [];
   const p = r.pending as Record<string, unknown> | undefined;
   const payload = p && typeof p === 'object' ? normalizeMessageTriggerPayload(p) : {};
@@ -141,6 +148,7 @@ export function normalizeMessageTriggerState(raw: unknown): ScheduleMessageTrigg
     && typeof p.at === 'string' && !Number.isNaN(Date.parse(p.at))
     ? { messageId: p.messageId, at: p.at,
       ...(typeof p.senderId === 'string' && SENDER_ID.test(p.senderId) ? { senderId: p.senderId } : {}),
+      ...(typeof p.chatId === 'string' && CHAT_ID.test(p.chatId) ? { chatId: p.chatId } : {}),
       ...payload }
     : undefined;
   if (fires.length === 0 && !pending) return undefined;
@@ -230,6 +238,9 @@ export function decideMessageTrigger(input: {
   state: ScheduleMessageTriggerState | undefined;
   messageId: string;
   senderId?: string;
+  /** Group the message arrived in; stored with a queued message so the drain
+   *  can prove it still matches the trigger. */
+  chatId?: string;
   running: boolean;
   nowMs: number;
   /** Stored with a queued message so the drained run still receives it. */
@@ -254,12 +265,34 @@ export function decideMessageTrigger(input: {
     if (pending) return { kind: 'queue_full' };
     return { kind: 'queue', state: { ...(fires.length ? { fires } : {}), pending: { messageId: input.messageId, at,
       ...(input.senderId ? { senderId: input.senderId } : {}),
+      ...(input.chatId ? { chatId: input.chatId } : {}),
       ...(input.payload ? normalizeMessageTriggerPayload(input.payload) : {}) } } };
   }
   return {
     kind: 'fire',
-    state: { fires: [...fires, { at, messageId: input.messageId }].slice(-MAX_MESSAGE_TRIGGER_MAX_PER_DAY),
+    state: { fires: [...fires, { at, messageId: input.messageId }].slice(-MESSAGE_TRIGGER_FIRE_LEDGER_CAPACITY),
       ...(pending ? { pending } : {}) },
   };
 }
 
+/**
+ * Task shapes a message trigger cannot be attached to. A message-fired run is
+ * an extra run outside the timed plan, but run settlement (success, failure,
+ * precondition skip, delivery failure, deferred finish, restart recovery)
+ * accounts every run against the task's lifecycle: it consumes a one-shot,
+ * counts a finite repeat and re-plans an until-done task. Rather than thread a
+ * "this run does not count" bit through every one of those exits (and persist
+ * it across restarts), such tasks cannot carry a trigger, and one that became
+ * such a task later is refused at fire time.
+ */
+export type MessageTriggerLifecycleConflict = 'once' | 'finite_repeat' | 'until_done';
+
+export function messageTriggerLifecycleConflict(
+  task: Pick<ScheduledTask, 'parsed' | 'repeat' | 'untilDone'>,
+): MessageTriggerLifecycleConflict | undefined {
+  if (task.untilDone) return 'until_done';
+  if (task.parsed?.kind === 'once') return 'once';
+  const times = task.repeat?.times;
+  if (typeof times === 'number' && times > 0) return 'finite_repeat';
+  return undefined;
+}

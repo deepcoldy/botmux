@@ -19,6 +19,8 @@ import {
   messageTriggerContentMatches,
   normalizeMessageTrigger,
   normalizeMessageTriggerState,
+  MESSAGE_TRIGGER_FIRE_LEDGER_CAPACITY,
+  messageTriggerLifecycleConflict,
   readMessageTriggerInput,
   resolveMessageTriggerForTask,
   type MessageTriggerDeps,
@@ -398,7 +400,7 @@ describe('inbound handling', () => {
     captureFires();
     const { d, replies, fire } = deps(() => scheduler.getRuntimeTasks());
     expect(await handleScheduleMessageTrigger(inbound(), d)).toBe(true);
-    expect(fire).toHaveBeenCalledWith('a1b2c3d4', { messageId: 'om_mail_1', senderId: MAIL_BOT });
+    expect(fire).toHaveBeenCalledWith('a1b2c3d4', { messageId: 'om_mail_1', senderId: MAIL_BOT, chatId: CHAT });
     expect(replies).toEqual(['schedule.message_trigger.fired:a1b2c3d4']);
   });
 
@@ -437,7 +439,7 @@ describe('inbound handling', () => {
     expect(await handleScheduleMessageTrigger(inbound({ content: '请取数', attachments: [{ type: 'image', key: 'img_1', name: 'img_1.jpg' }] }), d))
       .toBe(true);
     expect(fire).toHaveBeenCalledWith('a1b2c3d4', {
-      messageId: 'om_mail_1', senderId: MAIL_BOT, content: '请取数',
+      messageId: 'om_mail_1', senderId: MAIL_BOT, chatId: CHAT, content: '请取数',
       attachments: [{ type: 'image', key: 'img_1', name: 'img_1.jpg' }],
     });
     expect(replies).toEqual(['schedule.message_trigger.fired:a1b2c3d4']);
@@ -478,6 +480,193 @@ describe('inbound daily limit notice', () => {
     await drain();
     expect(await handleScheduleMessageTrigger(msg('om_d2'), d)).toBe(true);
     expect(replies).toEqual(['schedule.message_trigger.fired:undefined', 'schedule.message_trigger.rate_limited_day:1']);
+  });
+});
+
+describe('timed lifecycle is never consumed by a message run', () => {
+  const refuse = (overrides: Partial<Parameters<typeof scheduler.addTask>[0]>) => {
+    addTask(overrides);
+    const before = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { messageTrigger: { senderIds: [MAIL_BOT] } }))
+      .toEqual({ ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' });
+    const after = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(after.messageTrigger).toBeUndefined();
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+    expect(after.enabled).toBe(true);
+  };
+
+  it('refuses a trigger on a one-shot task', () => refuse({ schedule: '30m' }));
+  it('refuses a trigger on a finite repeat task', () => refuse({ repeat: { times: 2 } } as any));
+  it('refuses a trigger on a recurring until-done task', () => {
+    refuse({ untilDone: {} } as any);
+  });
+  it('refuses a trigger on a one-shot until-done task', () => refuse({ schedule: '30m', untilDone: { retryMinutes: 60 } } as any));
+
+  it('classifies only unbounded recurring tasks as compatible', () => {
+    const recurring = { parsed: { kind: 'cron' } } as ScheduledTask;
+    expect(messageTriggerLifecycleConflict(recurring)).toBeUndefined();
+    expect(messageTriggerLifecycleConflict({ ...recurring, repeat: { times: null, completed: 5 } })).toBeUndefined();
+    expect(messageTriggerLifecycleConflict({ ...recurring, repeat: { times: 3, completed: 0 } })).toBe('finite_repeat');
+    expect(messageTriggerLifecycleConflict({ parsed: { kind: 'once' } } as ScheduledTask)).toBe('once');
+    expect(messageTriggerLifecycleConflict({ ...recurring, untilDone: { status: 'open' } } as ScheduledTask)).toBe('until_done');
+  });
+
+  it('refuses turning a triggered task into a one-shot and leaves it unchanged', () => {
+    addTask();
+    setTrigger();
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { schedule: '30m' }))
+      .toEqual({ ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' });
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.schedule).toBe('0 9 * * *');
+    // A recurring frequency change is still fine.
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { schedule: '0 10 * * *' })).toMatchObject({ ok: true });
+    // Clearing the trigger and becoming a one-shot in one edit is allowed.
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { schedule: '30m', messageTrigger: null })).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    ['one-shot', { parsed: { kind: 'once', runAt: '2099-01-01T00:00:00.000Z', display: 'x' } }],
+    ['finite repeat', { repeat: { times: 2, completed: 1 } }],
+    ['until-done', { untilDone: { status: 'open', attempts: 0 } }],
+  ])('refuses to fire a %s row that carries a trigger, without touching its plan', async (_label, patch) => {
+    addTask();
+    setTrigger();
+    scheduler.updateRuntimeTaskState('a1b2c3d4', patch as Partial<ScheduledTask>, APP);
+    const before = store.getRecord(APP, 'a1b2c3d4')!.task;
+    const fires = captureFires();
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toEqual({ ok: false, error: 'ineligible', reason: 'lifecycle_unsupported' });
+    await drain();
+    expect(fires).toHaveLength(0);
+    const after = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(after.enabled).toBe(before.enabled);
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+    expect(after.lastRunId).toBe(before.lastRunId);
+    expect(after.untilDone).toEqual(before.untilDone);
+    expect(after.repeat).toEqual(before.repeat);
+  });
+
+  it.each([true, false])('leaves a recurring task\'s plan intact after a message run settles (success=%s)', async ok => {
+    addTask();
+    setTrigger();
+    const before = store.getRecord(APP, 'a1b2c3d4')!.task;
+    scheduler.setExecuteCallback(async () => { if (!ok) throw new Error('boom'); });
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'fired' });
+    await drain();
+    const after = store.getRecord(APP, 'a1b2c3d4')!;
+    expect(after.state).toBe('active');
+    expect(after.task).toMatchObject({ enabled: true, nextRunAt: before.nextRunAt, lastStatus: ok ? 'ok' : 'error' });
+    expect(after.task.disabledReason).toBeUndefined();
+  });
+});
+
+describe('queued message drain re-checks eligibility', () => {
+  async function queueBehindRunningFire() {
+    addTask();
+    setTrigger('a1b2c3d4', { senderIds: [MAIL_BOT, 'ou_other_bot'] });
+    const fires = captureFires();
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'fired' });
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_2', senderId: MAIL_BOT, chatId: CHAT }, APP))
+      .toMatchObject({ outcome: 'queued' });
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toMatchObject({ messageId: 'om_2', chatId: CHAT });
+    await drain();
+    return fires;
+  }
+  async function settleAndTick(fires: Awaited<ReturnType<typeof queueBehindRunningFire>>) {
+    const warn = vi.spyOn((await import('../src/utils/logger.js')).logger, 'warn');
+    fires[0]!.release();
+    await drain();
+    vi.useFakeTimers();
+    scheduler.startScheduler();
+    await vi.advanceTimersByTimeAsync(31_000);
+    await vi.advanceTimersByTimeAsync(0);
+    return warn;
+  }
+
+  it('drops the queued message when the creator identity is gone', async () => {
+    const fires = await queueBehindRunningFire();
+    scheduler.updateRuntimeTaskState('a1b2c3d4', { ownerUnionId: undefined }, APP);
+    const warn = await settleAndTick(fires);
+    expect(fires).toHaveLength(1);
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
+    expect(warn.mock.calls.some(c => String(c[0]).includes('om_2') && String(c[0]).includes('identity_missing'))).toBe(true);
+  });
+
+  it('drops the queued message when the trigger is replaced', async () => {
+    const fires = await queueBehindRunningFire();
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { messageTrigger: { senderIds: ['ou_other_bot'] } }))
+      .toMatchObject({ ok: true });
+    const state = store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState;
+    expect(state?.pending).toBeUndefined();
+    // The fire ledger survives so the limits and dedupe are not reset.
+    expect(state?.fires?.map(f => f.messageId)).toEqual(['om_1']);
+    await settleAndTick(fires);
+    expect(fires).toHaveLength(1);
+  });
+
+  it('keeps the queued message when the same trigger is saved again', async () => {
+    const fires = await queueBehindRunningFire();
+    setTrigger('a1b2c3d4', { senderIds: [MAIL_BOT, 'ou_other_bot'] });
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending?.messageId).toBe('om_2');
+    await settleAndTick(fires);
+    expect(fires).toHaveLength(2);
+    fires[1]!.release();
+  });
+
+  it('drops the queued message when its sender was removed behind the update route', async () => {
+    const fires = await queueBehindRunningFire();
+    const trigger = store.getRecord(APP, 'a1b2c3d4')!.task.messageTrigger!;
+    scheduler.updateRuntimeTaskState('a1b2c3d4', { messageTrigger: { ...trigger, senderIds: ['ou_other_bot'] } }, APP);
+    const warn = await settleAndTick(fires);
+    expect(fires).toHaveLength(1);
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
+    expect(warn.mock.calls.some(c => String(c[0]).includes('sender_removed'))).toBe(true);
+  });
+
+  it('drops the queued message when the trigger group is no longer a task target', async () => {
+    const fires = await queueBehindRunningFire();
+    scheduler.updateRuntimeTaskState('a1b2c3d4', { chatId: 'oc_moved_elsewhere' }, APP);
+    const warn = await settleAndTick(fires);
+    expect(fires).toHaveLength(1);
+    expect(store.getRecord(APP, 'a1b2c3d4')!.task.messageTriggerState?.pending).toBeUndefined();
+    expect(warn.mock.calls.some(c => String(c[0]).includes('chat_mismatch'))).toBe(true);
+  });
+
+  it('refuses a live message from a group other than the trigger group', () => {
+    addTask();
+    setTrigger();
+    captureFires();
+    expect(scheduler.fireTaskByMessage('a1b2c3d4', { messageId: 'om_1', senderId: MAIL_BOT, chatId: 'oc_other' }, APP))
+      .toEqual({ ok: false, error: 'ineligible', reason: 'trigger_removed' });
+  });
+});
+
+describe('24-hour dedupe capacity', () => {
+  it('holds every fire the most permissive legal limits admit in a day', () => {
+    expect(MESSAGE_TRIGGER_FIRE_LEDGER_CAPACITY).toBeGreaterThanOrEqual(60 * 24);
+    const trigger = { chatId: CHAT, senderIds: [MAIL_BOT], maxPerHour: 60 };
+    const now = Date.parse('2026-12-01T10:00:00Z');
+    // 1439 fires a minute apart; 59 fall in the last hour, the oldest is ~23h59m old.
+    const fires = Array.from({ length: 1439 }, (_, i) => ({
+      at: new Date(now - ((1438 - i) * 60 + 61) * 1000).toISOString(), messageId: `om_${i}` }));
+    const decision = decideMessageTrigger({ trigger, state: { fires }, messageId: 'om_new', running: false, nowMs: now });
+    expect(decision.kind).toBe('fire');
+    const reloaded = normalizeMessageTriggerState((decision as { state: unknown }).state)!;
+    expect(reloaded.fires).toHaveLength(1440);
+    expect(decideMessageTrigger({ trigger, state: reloaded, messageId: 'om_0', running: false, nowMs: now + 1000 }).kind)
+      .toBe('duplicate');
+  });
+
+  it('keeps the oldest of 501 fires spaced two minutes apart (no early eviction)', () => {
+    const trigger = { chatId: CHAT, senderIds: [MAIL_BOT], maxPerHour: 60 };
+    const now = Date.parse('2026-12-01T10:00:00Z');
+    const fires = Array.from({ length: 500 }, (_, i) => ({
+      at: new Date(now - (499 - i) * 120_000).toISOString(), messageId: `om_${i}` }));
+    const decision = decideMessageTrigger({ trigger, state: { fires }, messageId: 'om_500', running: false, nowMs: now });
+    expect(decision.kind).toBe('fire');
+    expect(decideMessageTrigger({ trigger, state: (decision as any).state, messageId: 'om_0', running: false, nowMs: now }).kind)
+      .toBe('duplicate');
   });
 });
 

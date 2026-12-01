@@ -2053,6 +2053,8 @@ export interface ScheduleMessageTriggerState {
     messageId: string;
     at: string;
     senderId?: string;
+    /** Group the message arrived in (checked again when the slot drains). */
+    chatId?: string;
     /** Bounded copy of the message (untrusted data) for the drained run. */
     content?: string;
     attachments?: ScheduleMessageTriggerAttachment[];
