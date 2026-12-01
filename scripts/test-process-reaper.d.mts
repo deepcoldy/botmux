@@ -42,4 +42,14 @@ export declare function killPrivateTmuxServer(
   killServerError?: Error;
   tmuxFailed: RegisteredTmuxServer[];
 };
+export declare function killPrivateTmuxServerSettled(
+  tmux: string,
+  socket: string,
+  options?: TmuxRegistrationOptions,
+): {
+  ok: boolean;
+  killServerStatus: number | null;
+  killServerError?: Error;
+  tmuxFailed: RegisteredTmuxServer[];
+};
 export declare function reapRegisteredTestProcesses(root: string): ReapTestProcessesResult;

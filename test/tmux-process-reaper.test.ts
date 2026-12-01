@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   killPrivateTmuxServer,
+  killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
   reapRegisteredTestProcesses,
   registerSandboxScriptForCleanup,
@@ -86,6 +87,41 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     rmSync(dir, { recursive: true, force: true });
     expect(existsSync(dir)).toBe(false);
   });
+
+  it('settles immediately when the query pass found and reaped the server despite other pending clients', () => {
+    // Kimi R4 P2-1: the first kill pass finds the server via the pre-kill
+    // query and kill-server reaps it; post-kill discovery is empty. Other
+    // alive pending clients must not keep the settle loop alive for the full
+    // startup cap and produce a false startup_unsettled failure.
+    const dir = root('/tmp/bmx-reaper-settled-clients-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const serverPid = startServer(socket);
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    const client1 = spawn('sleep', ['30'], { stdio: 'ignore' });
+    const client2 = spawn('sleep', ['30'], { stdio: 'ignore' });
+    children.add(client1);
+    children.add(client2);
+    writeFileSync(serverLog,
+      `pending\t${socket}\t${client1.pid}\n`
+      + `pending\t${socket}\t${client2.pid}\n`);
+    const env = {
+      ...process.env,
+      BOTMUX_TMUX_SERVER_LOG: serverLog,
+      TMUX: undefined,
+      TMUX_PANE: undefined,
+    };
+
+    const startedAt = Date.now();
+    const result = killPrivateTmuxServerSettled(realTmux!, socket, { env });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(elapsedMs).toBeLessThan(8_000);
+    expect(alive(serverPid)).toBe(false);
+    for (const client of [client1, client2]) {
+      if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL');
+    }
+  }, 30_000);
 
   it('reaps through the fence registry after the custom socket directory is deleted', () => {
     const scratch = root('/tmp/bmx-reaper-scratch-');
@@ -283,5 +319,20 @@ describe('non-Linux lsof discovery', () => {
     const unknown = parseLsofTmuxServers(output, new Set(['/tmp/private-socket', '/tmp/unknown-identity']), identity);
     expect(unknown.ok).toBe(false);
     expect(unknown.refs.map(ref => ref.pid)).toEqual([42]);
+  });
+});
+
+// 源码结构护栏(K4)：scripts/test-process-reaper.mjs 是手写 .d.mts 声明面，
+// TS 测试/helper 经该声明导入；新增导出若漏声明，tsconfig.typecheck 又不覆盖
+// 全部测试 helper 时，bun run build 会绿但真实 tsc 报 TS2724（Kimi R4 P2-2）。
+// 这里机器校验运行时导出与声明面一致。
+describe('test-process-reaper declaration drift', () => {
+  it('declares every runtime export in the hand-written .d.mts', async () => {
+    const runtime = await import('../scripts/test-process-reaper.mjs');
+    const declarations = readFileSync(new URL('../scripts/test-process-reaper.d.mts', import.meta.url), 'utf8');
+    for (const name of Object.keys(runtime)) {
+      expect(declarations).toMatch(new RegExp(`export declare (?:function|const) ${name}\\b`));
+    }
+    expect(typeof runtime.killPrivateTmuxServerSettled).toBe('function');
   });
 });

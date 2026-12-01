@@ -288,7 +288,8 @@ function killSocketOnce(tmux, socket, options, registryRoot) {
     ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
     : [];
   const candidates = reapingCandidates(registered, new Set([socket]));
-  const tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(candidate => !reapServer(candidate))];
+  const socketRefs = candidates.refs.filter(candidate => candidate.socket === socket);
+  const tmuxFailed = [...candidates.unresolved, ...socketRefs.filter(candidate => !reapServer(candidate))];
   return {
     result: {
       ok: tmuxFailed.length === 0
@@ -297,7 +298,13 @@ function killSocketOnce(tmux, socket, options, registryRoot) {
       killServerError: result.error,
       tmuxFailed,
     },
-    discovered: candidates.discoveredRefs.filter(candidate => candidate.socket === socket).length,
+    // `handled` is true when the pass had a concrete server identity for the
+    // socket and ran the death postcondition. The pre-kill query ref is part of
+    // refs even when post-kill discovery is empty (kill-server already reaped
+    // it); counting only post-kill discoveredRefs made the settle loop wait the
+    // full cap and false-report startup_unsettled with other alive clients
+    // (Kimi R4 P2-1).
+    handled: socketRefs.length > 0,
   };
 }
 
@@ -329,7 +336,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   let result = pass.result;
   if (!registryRoot) return result;
   const start = Date.now();
-  let settled = pass.discovered > 0;
+  let settled = pass.handled;
   for (;;) {
     const intents = registeredServerIntents(registryRoot);
     const clients = intents.get(socket);
@@ -357,7 +364,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     sleep(25);
     pass = killSocketOnce(tmux, socket, options, registryRoot);
     result = pass.result;
-    if (pass.discovered > 0) settled = true;
+    if (pass.handled) settled = true;
   }
   return result;
 }
