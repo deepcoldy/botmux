@@ -279,7 +279,6 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     autoStartOnNewTopic: j?.autoStartOnNewTopic === true,
     chatManagerEnabled: j?.chatManagerEnabled === true,
     chatManagerSharedTopic: j?.chatManagerSharedTopic === true,
-    groupSecretaryEnabled: j?.groupSecretaryEnabled === true,
     autoStartExcludedChats: Array.isArray(j?.autoStartExcludedChats) ? j.autoStartExcludedChats : [],
     summaryRange: j?.summaryRange
       ?? summaryRangeFromLegacyContentTriggers(j?.contentTriggers)

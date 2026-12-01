@@ -307,6 +307,9 @@ export interface FailedTurnRecord {
   turnId: string;
   userPrompt: string;
   cliInput: string;
+  /** Provenance of the slim follow-up, retained so a cold retry can restore
+   *  its once-per-process declarations. Absent on openings/legacy records. */
+  isFollowUp?: true;
   /** Per-turn hook envelope stripped from `cliInput` in hook mode, retained for lossless replay. */
   hookEnvelope?: string;
   codexAppInput?: CodexAppTurnInput;
@@ -1242,6 +1245,9 @@ export interface Session {
   modelFallback?: ModelFallbackState;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Per-turn hook envelope stripped from lastCliInput in hook mode, retained for lossless retry/replay. */
   lastHookEnvelope?: string;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
@@ -2362,6 +2368,11 @@ export interface CodexAppGenerationCommit {
 /** A legacy CLI prompt plus an optional backend-specific structured sidecar. */
 export interface CliTurnPayload {
   content: string;
+  /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
+   *  Persisted with queued/replay records so a later cold fork can restore the
+   *  once-per-process declarations without changing the live slim payload.
+   *  Workers never consume this marker as instruction or authority. */
+  isFollowUp?: true;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under
    *  Claude Code UserPromptSubmit hook mode; retained by daemon for lossless
    *  failed-turn retries and replays. */
@@ -3088,7 +3099,17 @@ export type WorkerToDaemonBase =
       rpcGeneration: string;
       eligible: boolean;
     }
-  | { type: 'prompt_ready' }
+  | {
+      type: 'prompt_ready';
+      /** Set ONLY by PTY adapters without an explicit turn_terminal producer
+       *  (e.g. Antigravity in default mode) when a started turn finishes at
+       *  an idle prompt and releases active turn authority. */
+      settledTurn?: { turnId: string; dispatchAttempt?: number };
+      /** Earlier started turns explicitly displaced in this worker before
+       *  `settledTurn` finished (e.g. cross-principal isolation disabled
+       *  envelope takeover). Never inferred from daemon ACK ordering. */
+      displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>;
+    }
   /** Ack for prompt_cache_keepalive: queued into the CLI, or refused because
    *  the session is no longer quietly idle (pending input, prompt not ready…). */
   | { type: 'prompt_cache_keepalive_result'; injected: boolean; reason?: string }
@@ -3152,6 +3173,8 @@ export type WorkerToDaemonBase =
    *  person's turn from a local command's own repaint. */
   | { type: 'terminal_input'; submitted: true; at: number }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
+      /** Authoritative Claude viewport observation, never inferred from cropped card text. */
+      claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */
       usageLimitRecovery?: 'antigravity-ready-composer';
       /** Set ONLY on the working frame a Web Terminal / sandbox hook

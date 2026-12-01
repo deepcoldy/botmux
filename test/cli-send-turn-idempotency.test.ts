@@ -229,7 +229,7 @@ describe('botmux send per-turn final idempotency', () => {
 
   it.each([
     ['another chat', ['--top-level', '--chat-id', 'oc_other']],
-    ['another mention target', ['--mention', 'ou_other:Other']],
+    ['another mention target', ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939:Other']],
     ['voice instead of text', ['--voice']],
   ] as const)('refuses the same final body sent with %s instead of replaying success', (_label, args) => {
     const f = createFixture();

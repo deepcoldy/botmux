@@ -44,12 +44,12 @@ const zeroUsage = { input_tokens: 0, output_tokens: 0, cache_creation_input_toke
 async function startScriptedWorker(opts: {
   script: ScheduledRow[];
   workerEnv?: Record<string, string>;
-  delayUserRecord?: boolean;
+  delayedSubmissionSignal?: 'screen' | 'previous-turn-summary';
 }) {
   root = mkdtempSync(join(tmpdir(), 'botmux-claude-open-turn-'));
   const workDir = join(root, 'work');
   const dataDir = join(root, 'data');
-  const delayedSubmission = opts.delayUserRecord
+  const delayedSubmission = opts.delayedSubmissionSignal
     ? { showPrompt: join(root, 'show-prompt'), acceptInput: join(root, 'accept-input') }
     : undefined;
   mkdirSync(workDir, { recursive: true });
@@ -72,6 +72,11 @@ import('node:fs').then(fs => {
 const T = ${JSON.stringify(transcript)};
 const SCRIPT = ${JSON.stringify(opts.script)};
 const DELAYED_SUBMISSION = ${JSON.stringify(delayedSubmission)};
+const REPORT_PREVIOUS_SUMMARY = ${opts.delayedSubmissionSignal === 'previous-turn-summary'};
+const report = (state, summary) => {
+  const msg = summary ? ':msg=' + Buffer.from(summary).toString('base64') : '';
+  process.stdout.write('\\x1b]7501;state=' + state + ':app=claude-code' + msg + '\\x07');
+};
 const put = row => fs.appendFileSync(T, JSON.stringify({ timestamp: new Date().toISOString(), ...row }) + '\\n');
 const showPrompt = () => process.stdout.write('\\r\\n❯ \\r\\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\\r\\n');
 const afterGate = (gate, action) => {
@@ -84,6 +89,7 @@ const afterGate = (gate, action) => {
 if (DELAYED_SUBMISSION) process.stdin.setRawMode(true);
 // Render composer without "esc to interrupt" (matches custom statusLine suppression).
 process.stdout.write('❯ \\r\\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\\r\\n');
+if (REPORT_PREVIOUS_SUMMARY) report('done');
 let typed = '';
 process.stdin.on('data', chunk => {
   typed += chunk.toString();
@@ -92,18 +98,28 @@ process.stdin.on('data', chunk => {
   const prompt = typed.replace(/\\x1b\\[20[01]~/g, '').trim();
   typed = '';
   const acceptInput = () => {
+    if (REPORT_PREVIOUS_SUMMARY) report('working');
     put({ type: 'user', uuid: 'u1', parentUuid: 'd0', message: { role: 'user', content: prompt } });
     for (const step of SCRIPT) {
       setTimeout(() => {
         if (step.row) put(step.row);
         if (step.rows) for (const row of step.rows) put(row);
         if (step.stdout) process.stdout.write(step.stdout);
+        if (REPORT_PREVIOUS_SUMMARY && step.row?.subtype === 'turn_duration') report('done');
       }, step.delayMs);
     }
   };
   if (DELAYED_SUBMISSION) {
     if (!prompt) return; // Retries send bare Enter while the original input is pending.
-    afterGate(DELAYED_SUBMISSION.showPrompt, showPrompt);
+    afterGate(DELAYED_SUBMISSION.showPrompt, () => {
+      // Claude can update the previous root done frame with its completed summary.
+      if (REPORT_PREVIOUS_SUMMARY) {
+        report('done', 'Finished the previous review');
+        // The worker handles frames in order. Reaching this probe proves it
+        // consumed the preceding summary while acceptInput was still gated.
+        process.stdout.write('\\x1b]7501;?\\x07');
+      } else showPrompt();
+    });
     afterGate(DELAYED_SUBMISSION.acceptInput, acceptInput);
   } else {
     acceptInput();
@@ -234,10 +250,10 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
     expect(events.filter(m => m.type === 'turn_terminal' && m.turnId === turnId)).toHaveLength(1);
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
 
-  it('retains the managed origin when the PTY looks idle before Claude accepts the prompt', async () => {
+  it.each(['screen', 'previous-turn-summary'] as const)('retains the managed origin on pre-submit %s', async signal => {
     const finalAnswer = 'Late submission final answer.';
     const w = await startScriptedWorker({
-      delayUserRecord: true,
+      delayedSubmissionSignal: signal,
       script: [
         { delayMs: 100, row: { type: 'api-request', id: 'req_slow_submit', querySource: 'repl_main_thread' } },
         {
@@ -262,7 +278,14 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
     // Exercise the idle detector after the adapter's write fence has settled,
     // while the fake CLI still withholds both its submit hook and user row.
     await waitUntil(() => w.logs.slice(logFrom).join('').includes('submit not confirmed after retries'), w.logs);
+    const signalLogFrom = w.logs.length;
     writeFileSync(w.delayedSubmission!.showPrompt, '');
+    if (signal === 'previous-turn-summary') {
+      await waitUntil(
+        () => w.logs.slice(signalLogFrom).join('').includes('probe received; replying with OSC 7501 handshake'),
+        w.logs,
+      );
+    }
     await waitUntil(() => w.logs.slice(logFrom).join('').includes('Deferring prompt-ready while Claude PTY submission is unconfirmed')
       || w.messages.slice(from).some(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId), w.logs);
     writeFileSync(w.delayedSubmission!.acceptInput, '');

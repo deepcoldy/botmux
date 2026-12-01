@@ -50,7 +50,7 @@ function currentFileSize(path: string): number {
  *  whole lines, but only accept lines whose END is past `fromByte` (newly
  *  written / spanning the baseline) so a stale earlier record that happens to
  *  share the prefix can't produce a false positive. */
-function historyDeltaContains(path: string, fromByte: number, prefix: string): boolean {
+function historyDeltaContains(path: string, fromByte: number, expectedContent: string): boolean {
   if (!existsSync(path)) return false;
   let size: number;
   try { size = statSync(path).size; } catch { return false; }
@@ -88,7 +88,7 @@ function historyDeltaContains(path: string, fromByte: number, prefix: string): b
       if (line.includes('"mode":"user"')) {
         try {
           const parsed = JSON.parse(line);
-          if (typeof parsed.content === 'string' && parsed.content.startsWith(prefix)) {
+          if (typeof parsed.content === 'string' && parsed.content === expectedContent) {
             return true;
           }
         } catch {
@@ -111,14 +111,9 @@ async function waitForConfirm(confirm: () => boolean, timeoutMs: number): Promis
   return false;
 }
 
-/** First 40 chars of the original content — used as a prefix match against
- *  the JSON-decoded `content` field of each user-mode line in history.jsonl.
- *  Compare against decoded strings, NOT against raw file bytes: CoCo's Go
- *  marshaller HTML-escapes `<`, `>`, `&` so a JSON-encoded marker wouldn't
- *  match the stored bytes. 40 chars is unique enough across concurrent bots. */
-function submitPrefix(content: string): string {
-  return content.slice(0, 40);
-}
+/** Compare against JSON-decoded full content (not a 40-char prefix) so
+ *  concurrent CoCo sessions whose follow-ups start with identical boilerplate
+ *  (`<botmux_reminder>` / `<role>`) never falsely confirm each other's submit. */
 
 /** CoCo has dedicated worker branches for the live pane's native session at spawn
  *  and the missing session directory warning on adopt. */
@@ -255,14 +250,13 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       const traeHistory = traeHistoryPath();
       const baseByteLegacy = currentFileSize(legacyHistoryPath);
       const baseByteTrae = currentFileSize(traeHistory);
-      const prefix = submitPrefix(content);
 
       // Submit confirmation is ownership-INDEPENDENT: any full-content match
       // in either global submit log proves the Enter committed (mirrors the
       // traex adapter's anyMatch rationale — a foreign-first line or absent
       // pid must never suppress the confirmation).
       const submitConfirmed = (): boolean =>
-        historyDeltaContains(legacyHistoryPath, baseByteLegacy, prefix)
+        historyDeltaContains(legacyHistoryPath, baseByteLegacy, content)
         || traexHistoryMatchDelta(traeHistory, baseByteTrae, content).found;
 
       try {

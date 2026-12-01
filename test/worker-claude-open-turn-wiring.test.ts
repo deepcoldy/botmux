@@ -283,7 +283,7 @@ describe('Claude PTY readiness before native submit evidence', () => {
     return {
       scope, turnId, authority, detector, output, release, queue,
       localTracker, localTerminals,
-      defer: loadWorkerFunction<() => boolean>('deferClaudePtyReadyWhileStarting', scope),
+      defer: loadWorkerFunction<(expectedWrite?: unknown) => boolean>('deferClaudePtyReadyWhileStarting', scope),
       supersede: scope.revokeDeferredClaudePtyAuthority as () => void,
       blocksQueuedInput: () => Boolean((scope.currentUnstartedDeferredClaudePtyReady as () => unknown)()),
       snapshotLocal: () => (scope.snapshotClaudePreStartForLocalPassthrough as (msg: unknown) => unknown)(rawLocal),
@@ -292,6 +292,16 @@ describe('Claude PTY readiness before native submit evidence', () => {
       rotateTranscript: () => (scope.beginNewBridgeTranscriptGeneration as () => void)(),
     };
   }
+
+  it('honors a native start already on disk when a changed done summary arrives without a working report', () => {
+    const h = harness();
+    const write = (h.scope.currentClaudePtyStartEvidence as () => unknown)();
+    expect(write).toBeDefined();
+    h.scope.bridgeIngest = () => h.queue.ingest([mkUser('accepted', 'ordinary prompt')]);
+    expect(h.defer(write)).toBe(false);
+    expect(h.queue.peek()[0]?.started).toBe(true);
+    expect(h.detector.reset).not.toHaveBeenCalled();
+  });
 
   it('re-drives a quiet dropped input at the original write deadline even after repeated idle edges', () => {
     const h = harness();

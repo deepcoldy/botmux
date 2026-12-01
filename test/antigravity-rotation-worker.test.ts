@@ -821,7 +821,7 @@ describe('Antigravity worker-pool replay safety', () => {
       participants: [{ openId: 'ou_owner', isBot: false }],
     });
     h.ds.session.lastFailedTurn = {
-      turnId: 'turn-1', originalTurnId: 'turn-1', cliInput: 'do work', userPrompt: 'do work',
+      turnId: 'turn-1', originalTurnId: 'turn-1', cliInput: 'do work', isFollowUp: true, userPrompt: 'do work',
       failedAt: new Date().toISOString(), status: 'failed', retryCount: 0,
       limitedSnapshot: true, directFailure: true,
       ...(h.writeBoundary ? { antigravityWriteBoundary: h.writeBoundary } : {}),
@@ -844,10 +844,24 @@ describe('Antigravity worker-pool replay safety', () => {
 
     const replay1 = h.sent.find(m => m.type === 'message') as any;
     expect(replay1?.turnId).toMatch(/^agy-rotate-/);
+    expect(replay1?.content).toContain(`<session_id>${h.ds.session.sessionId}</session_id>`);
+    expect(replay1?.content).toContain('<botmux_formatting>');
+    expect(replay1?.content).toContain('do work');
     expect(h.ds.session.failedTurnRecovery?.originalTurnId).toBe('turn-1');
     expect(h.ds.session.failedTurnRecovery?.turnId).toBe(replay1.turnId);
 
     // Hop 2: acc2 immediately hits a new quota refusal on replay1.turnId -> records lastFailedTurn and replays onto acc3!
+    // The native proof must contain the exact compensated text that hop 1
+    // actually submitted, not the pre-compensation fixture prompt.
+    const replay1TranscriptLine = JSON.stringify({
+      step_index: 1,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      content: `<USER_REQUEST>\n${replay1.content}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>`,
+    }) + '\n';
+    writeFileSync(h.fullTranscriptPath, replay1TranscriptLine);
+    writeFileSync(h.compactTranscriptPath, replay1TranscriptLine);
     (h.ds as any).streamCardPending = false;
     const ep2 = {
       limited: true as const, kind: 'usage' as const, retryAtMs: h.nowMs + 3_600_000,

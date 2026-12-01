@@ -2112,6 +2112,456 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(larkB.status).toBe(200);
     expect(await larkB.json()).toMatchObject({ ok: true, credential: `token-for-${USER_B.requestUserOpenId}` });
   });
+
+  it('HELD_WAITING_BG with isPromptReady=false: IPC schedule, stranger behind schedule, and XPI serial turn never supersede User A hold; owner promotes past schedule', async () => {
+    const h = await createEndToEndHarness({ crossPrincipalIsolation: false });
+    const t0 = Date.now() - 60_000;
+    h.hold.reset(t0);
+    h.tracker.reset(t0);
+
+    const execA = await h.startManagedTurn('om_turn_a', USER_A);
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'u1', timestamp: evIso(t0 + 100), toolUseResult: { backgroundTaskId: 'bg_sched_hold' }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'bg' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'd1', timestamp: evIso(t0 + 200) },
+      ]);
+      h.env.emitTurnTerminal('om_turn_a', 'completed');
+    }, execA);
+    await h.drainIpc();
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+
+    const { automaticScheduledInputTask, pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
+    const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
+    const written: string[] = [];
+    let flushRef: (() => Promise<void>) | undefined;
+    Object.assign(h.env, {
+      backend: { isAlive: () => true },
+      effectiveBackendType: 'tmux',
+      cliRestartInProgress: false,
+      tuiPromptBlocking: false,
+      readyGate: { shouldHold: () => false },
+      isSettlingFirstFlush: false,
+      awaitingPostSessionStartPromptEvidence: false,
+      bridgeJsonlPath: null,
+      codexBridgeFallbackActive: () => false,
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
+      automaticScheduledInputTask,
+      pendingInputAllowsTypeAhead,
+      promoteInteractiveInputPastSchedules,
+      shouldStopPendingBatch,
+      parseScheduledTurnId,
+      directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      nativeSessionForkPending: () => false,
+      currentInputDeliveryQuarantine: () => false,
+      shouldDeferUserFlush: () => false,
+      codexModelMigrationCheckNeeded: () => false,
+      initialInputOwnershipPending: false,
+      shouldHoldCodexRunnerInput: () => false,
+      codexRunnerFreshness: {},
+      isCodexAppCliId: () => false,
+      putBackStoppedRewindCutBeforeWrites: () => false,
+      ambiguousSubmissionRecoveryHold: null,
+      remoteRunnerRecoveredTurnInFlight: false,
+      hasPendingInputForFlush: () => h.env.pendingMessages.length > 0,
+      resetTraexAutoModelBeforePendingTurn: () => false,
+      sessionRenameInFlight: () => false,
+      injectionFlushing: false,
+      traexNativeStartupInputIsPending: () => false,
+      webTerminalInputWireDirty: () => false,
+      bareShellLaunchBlocked: false,
+      hookReviewHoldsQueuedWrite: () => false,
+      pendingInputMayFlush: () => true,
+      rpcLifecycleFailClosedOwners: new Set(),
+      probeStartupBlocker: () => false,
+      commandLineWritesPending: 0,
+      pendingInjections: [],
+      pendingRawInputs: [],
+      pendingAdoptMessages: [],
+      pendingSessionRename: null,
+      isPromptReady: false,
+      awaitingFirstPrompt: false,
+      bareShellChecked: true,
+      hasRunStartupCommands: true,
+      firstWriteMayProceed: () => true,
+      openingInputBoxSettled: true,
+      traexAutoModelRuntimeEligible: () => false,
+      traexQuestionBridgeActive: () => false,
+      traexQuestionDeliveryOwnsInput: () => false,
+      sessionInputBlocksDeliveryNow: () => false,
+      CodexAppFlushPromptReplay,
+      codexRpcEngine: null,
+      publishedCliInputBacklog: undefined,
+      freshnessInputQueue: {
+        enqueueNormal: (item: any) => { h.env.pendingMessages.push(item); },
+        takeNormal: () => h.env.pendingMessages.shift(),
+      },
+      sendToPty: (content: string, turnId?: string, opts: any = {}) => {
+        h.env.pendingMessages.push({ content, ...(turnId ? { turnId } : {}), ...opts });
+        if (flushRef) void flushRef();
+        return true;
+      },
+      cliAdapter: {
+        id: 'claude-code',
+        reliableTurnTerminal: true,
+        writeInput: vi.fn(async (_be: unknown, text: string) => { written.push(text); return { submitted: true }; }),
+      },
+      SubmissionWriteError: class extends Error {},
+      adapterInputHandle: (be: unknown) => be,
+      t: (k: string) => k,
+      cliName: () => 'Claude',
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      armInputDeliveryQuarantine: vi.fn(),
+      maybeQueuePostSubmitNativeSessionTitle: () => false,
+      deferTurnInputCommitUntilSubmission: () => false,
+      redriveRejectedStructuredReady: vi.fn(),
+      recordStructuredInput: vi.fn(),
+      settleVerifiableSubmissionForJournal: vi.fn(),
+      runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite?: () => void) => {
+        beforeWrite?.();
+        return { result: await fn(), recoveryFailureReason: undefined };
+      },
+      runScheduledCliInputWrite: async (_item: unknown, _isCurrent: () => boolean, beforeWrite: () => void, writeFn: () => Promise<any>) => {
+        beforeWrite();
+        return await writeFn();
+      },
+      syncQueuedTurnsFromMarkerDisk: () => false,
+      currentTurnHasFinalEvidence: () => true,
+      queuedTypeAheadTurns: [],
+      inflightInputs: { onWrite: vi.fn() },
+      noteCliInputWritten: vi.fn(),
+      beginCliWriteCycle: vi.fn(() => { h.env.isPromptReady = false; }),
+      markTurnExecutionStart: vi.fn(),
+      resetFinalTransitionRetryBackoff: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+      cliSpawnGeneration: 1,
+      cliInterruptGeneration: 0,
+      webTerminalInputGeneration: 0,
+      cliGenerationTurnWrites: 0,
+      closeRequested: false,
+      inlineParkedTraexSkillCatalog: () => {},
+      attachDeferredPluginSkillCatalog: () => {},
+      applyMojoLivePatch: () => {},
+      settleFailedTurnRewindOffQueue: () => {},
+      failedTurnRewindWriteEdge: () => 'proceed',
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      admitTraexCatalogModelBeforeInput: () => false,
+      cliSubmissionInFlight: null,
+      codexAppTurnLiveness: { hasActiveTurn: () => false },
+    });
+    h.env.promotePendingHumanInterruption = loadWorkerFunction('promotePendingHumanInterruption', h.env);
+    const realFlushPending = loadWorkerFunction<() => Promise<void>>('flushPending', h.env);
+    flushRef = realFlushPending;
+
+    // 1A. A serial schedule arrives via real IPC `case 'message':` while isPromptReady=false and User A is in HELD_WAITING_BG.
+    // Neither `case 'message':` nor `flushPending()` may prematurely supersede User A's hold.
+    const scheduleMsg = {
+      type: 'message',
+      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
+      content: 'scheduled patrol',
+      queueAfterActiveTurn: true as const,
+      trustedCaller: { ...USER_A, source: 'schedule_creator' as const },
+    };
+    await h.handleMessage(scheduleMsg);
+    await h.drainIpc();
+    expect(written).toEqual([]);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+    expect(h.env.pendingMessages.map((m: any) => m.turnId)).toEqual([scheduleMsg.turnId]);
+
+    // 1B. An unrelated human (User B) arrives via real IPC `case 'message':` behind the queued schedule:
+    // MUST NOT strip User A's held authority or jump ahead of the schedule!
+    await h.handleMessage({ type: 'message', turnId: 'om_stranger', content: 'from B', trustedCaller: USER_B });
+    await h.drainIpc();
+    expect(written).toEqual([]);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+    expect(h.env.pendingMessages.map((m: any) => m.turnId)).toEqual([scheduleMsg.turnId, 'om_stranger']);
+
+    // 1C. Under XPI=ON, a same-principal `queueAfterActiveTurn: true` message arriving via IPC when
+    // isPromptReady=false cannot drain and must not strip User A's held authority.
+    const savedQueue = h.env.pendingMessages.splice(0);
+    h.env.crossPrincipalIsolationOn = () => true;
+    await h.handleMessage({
+      type: 'message',
+      turnId: 'om_group_fifo_a',
+      content: 'serial owner turn',
+      queueAfterActiveTurn: true,
+      trustedCaller: USER_A,
+    });
+    await h.drainIpc();
+    expect(written).toEqual([]);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+    h.env.crossPrincipalIsolationOn = () => false;
+    h.env.pendingMessages.splice(0, h.env.pendingMessages.length, savedQueue[0]!);
+
+    // 3A. When isPromptReady=true and the queued schedule is quota-blocked, HELD_WAITING_BG must NOT be superseded.
+    h.env.isPromptReady = true;
+    h.env.beginCliWriteCycle.mockClear();
+    h.env.usageLimitTracker = { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => true };
+    await realFlushPending();
+    expect(written).toEqual([]);
+    expect(h.env.beginCliWriteCycle).not.toHaveBeenCalled();
+    expect(h.env.isPromptReady).toBe(true);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+    h.env.usageLimitTracker = { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false };
+
+    // 3B. When isPromptReady=true and scheduled admission returns 'retain', HELD_WAITING_BG must NOT be superseded.
+    h.env.requestScheduledWriteAdmission = vi.fn(async () => 'retain');
+    h.env.scheduledAdmissionWasLiteralInvalidated = () => false;
+    h.env.scheduleScheduledAdmissionRetry = vi.fn();
+    h.env.cancelScheduledAdmissionRetry = vi.fn();
+    h.env.restoreSessionRenameReadiness = () => { h.env.isPromptReady = true; };
+    await realFlushPending();
+    expect(written).toEqual([]);
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    expect(h.authority.snapshot()?.turnId).toBe('om_turn_a');
+
+    // Back to busy (isPromptReady=false): owner (User A) arrives via IPC behind queued schedule ->
+    // promotes past schedule, supersedes idle hold, writes immediately, and leaves schedule queued!
+    h.env.isPromptReady = false;
+    const execOwner = h.controller.admitInput('om_owner_followup');
+    h.scope.noteAdmission({ ref: execOwner, phase: 'queued' });
+    flushRef = () => h.scope.run(h.runtimeBinding, () => realFlushPending(), execOwner);
+    await h.handleMessage({ type: 'message', turnId: 'om_owner_followup', content: 'owner question', trustedCaller: USER_A });
+    await Promise.resolve();
+    await h.drainIpc();
+
+    expect(written).toEqual(['owner question']);
+    expect(h.hold.isIdleWaiting()).toBe(false);
+    expect(h.authority.snapshot()?.turnId).toBe('om_owner_followup');
+    expect(h.env.pendingMessages.map((m: any) => m.turnId)).toEqual([scheduleMsg.turnId]);
+    expect(h.env.armInputDeliveryQuarantine).not.toHaveBeenCalled();
+
+    // 3B-allow: once owner turn enters HELD_WAITING_BG and CLI becomes idle (isPromptReady=true),
+    // scheduled admission returning 'allow' supersedes the idle hold and drains the schedule.
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'u2', timestamp: evIso(t0 + 400), toolUseResult: { backgroundTaskId: 'bg_sched_allow' }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'bg' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'd2', timestamp: evIso(t0 + 500) },
+      ]);
+      h.env.emitTurnTerminal('om_owner_followup', 'completed');
+    }, execOwner);
+    await h.drainIpc();
+    expect(h.hold.isIdleWaiting()).toBe(true);
+    h.env.isPromptReady = true;
+    h.env.requestScheduledWriteAdmission = vi.fn(async () => 'allow');
+    const execSched = h.controller.admitInput(scheduleMsg.turnId);
+    h.scope.noteAdmission({ ref: execSched, phase: 'queued' });
+    await h.scope.run(h.runtimeBinding, () => realFlushPending(), execSched);
+    await h.drainIpc();
+    expect(written).toEqual(['owner question', 'scheduled patrol']);
+    expect(h.hold.isIdleWaiting()).toBe(false);
+    expect(h.env.pendingMessages).toEqual([]);
+  });
+
+  it('WAKE_ACTIVE ending via revoke re-kicks flushPending exactly once (including !released fallback when authority already cleared)', async () => {
+    const h = await createEndToEndHarness({ crossPrincipalIsolation: false });
+    const t0 = Date.now() - 60_000;
+    h.hold.reset(t0);
+    h.tracker.reset(t0);
+
+    const execA = await h.startManagedTurn('om_turn_a', USER_A);
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'u1', timestamp: evIso(t0 + 100), toolUseResult: { backgroundTaskId: 'bg_wake_revoke' }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'bg' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'd1', timestamp: evIso(t0 + 200) },
+      ]);
+      h.env.emitTurnTerminal('om_turn_a', 'completed');
+      h.env.observeClaudeBackgroundTasks([
+        {
+          type: 'user', uuid: 'uw', timestamp: evIso(t0 + 500), isSidechain: false,
+          promptSource: 'system', turnOrigin: 'task_notification',
+          message: { role: 'user', content: '<task-notification>\n<task-id>bg_wake_revoke</task-id>\n<status>completed</status>\n</task-notification>' },
+        },
+      ]);
+    }, execA);
+    await h.drainIpc();
+    expect(h.hold.isWakeActive()).toBe(true);
+
+    const { pendingInputAllowsTypeAhead, promoteInteractiveInputPastSchedules, shouldStopPendingBatch } = await import('../src/utils/pending-input-queue.js');
+    const written: string[] = [];
+    Object.assign(h.env, {
+      backend: { isAlive: () => true },
+      effectiveBackendType: 'tmux',
+      cliRestartInProgress: false,
+      closeRequested: false,
+      tuiPromptBlocking: false,
+      readyGate: { shouldHold: () => false },
+      isSettlingFirstFlush: false,
+      awaitingPostSessionStartPromptEvidence: false,
+      bridgeJsonlPath: null,
+      codexBridgeFallbackActive: () => false,
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true }),
+      pendingInputAllowsTypeAhead,
+      promoteInteractiveInputPastSchedules,
+      shouldStopPendingBatch,
+      directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      nativeSessionForkPending: () => false,
+      currentInputDeliveryQuarantine: () => false,
+      shouldDeferUserFlush: () => false,
+      codexModelMigrationCheckNeeded: () => false,
+      initialInputOwnershipPending: false,
+      shouldHoldCodexRunnerInput: () => false,
+      codexRunnerFreshness: {},
+      isCodexAppCliId: () => false,
+      putBackStoppedRewindCutBeforeWrites: () => false,
+      ambiguousSubmissionRecoveryHold: null,
+      remoteRunnerRecoveredTurnInFlight: false,
+      hasPendingInputForFlush: () => h.env.pendingMessages.length > 0,
+      resetTraexAutoModelBeforePendingTurn: () => false,
+      sessionRenameInFlight: () => false,
+      injectionFlushing: false,
+      traexNativeStartupInputIsPending: () => false,
+      webTerminalInputWireDirty: () => false,
+      bareShellLaunchBlocked: false,
+      hookReviewHoldsQueuedWrite: () => false,
+      pendingInputMayFlush: () => true,
+      rpcLifecycleFailClosedOwners: new Set(),
+      probeStartupBlocker: () => false,
+      commandLineWritesPending: 0,
+      pendingInjections: [],
+      pendingRawInputs: [],
+      pendingAdoptMessages: [],
+      pendingSessionRename: null,
+      isPromptReady: false,
+      awaitingFirstPrompt: false,
+      bareShellChecked: true,
+      hasRunStartupCommands: true,
+      firstWriteMayProceed: () => true,
+      openingInputBoxSettled: true,
+      traexAutoModelRuntimeEligible: () => false,
+      traexQuestionBridgeActive: () => false,
+      traexQuestionDeliveryOwnsInput: () => false,
+      sessionInputBlocksDeliveryNow: () => false,
+      CodexAppFlushPromptReplay,
+      codexRpcEngine: null,
+      publishedCliInputBacklog: undefined,
+      freshnessInputQueue: { takeNormal: () => h.env.pendingMessages.shift() },
+      cliAdapter: {
+        id: 'claude-code',
+        reliableTurnTerminal: true,
+        writeInput: vi.fn(async (_be: unknown, text: string) => { written.push(text); return { submitted: true }; }),
+      },
+      SubmissionWriteError: class extends Error {},
+      adapterInputHandle: (be: unknown) => be,
+      t: (k: string) => k,
+      cliName: () => 'Claude',
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      armInputDeliveryQuarantine: vi.fn(),
+      maybeQueuePostSubmitNativeSessionTitle: () => false,
+      deferTurnInputCommitUntilSubmission: () => false,
+      redriveRejectedStructuredReady: vi.fn(),
+      recordStructuredInput: vi.fn(),
+      settleVerifiableSubmissionForJournal: vi.fn(),
+      runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite?: () => void) => {
+        beforeWrite?.();
+        return { result: await fn(), recoveryFailureReason: undefined };
+      },
+      runScheduledCliInputWrite: async (_item: unknown, _isCurrent: () => boolean, beforeWrite: () => void, writeFn: () => Promise<any>) => {
+        beforeWrite();
+        return await writeFn();
+      },
+      syncQueuedTurnsFromMarkerDisk: () => false,
+      currentTurnHasFinalEvidence: () => true,
+      queuedTypeAheadTurns: [],
+      inflightInputs: { onWrite: vi.fn() },
+      noteCliInputWritten: vi.fn(),
+      beginCliWriteCycle: vi.fn(() => { h.env.isPromptReady = false; }),
+      markTurnExecutionStart: vi.fn(),
+      resetFinalTransitionRetryBackoff: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+      cliSpawnGeneration: 1,
+      cliInterruptGeneration: 0,
+      webTerminalInputGeneration: 0,
+      cliGenerationTurnWrites: 0,
+      inlineParkedTraexSkillCatalog: () => {},
+      attachDeferredPluginSkillCatalog: () => {},
+      applyMojoLivePatch: () => {},
+      settleFailedTurnRewindOffQueue: () => {},
+      failedTurnRewindWriteEdge: () => 'proceed',
+      parseScheduledTurnId: () => null,
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      admitTraexCatalogModelBeforeInput: () => false,
+      cliSubmissionInFlight: null,
+      codexAppTurnLiveness: { hasActiveTurn: () => false },
+    });
+    h.env.promotePendingHumanInterruption = loadWorkerFunction('promotePendingHumanInterruption', h.env);
+    const realFlushPending = loadWorkerFunction<() => Promise<void>>('flushPending', h.env);
+    const execHuman = h.controller.admitInput('om_after_wake');
+    h.scope.noteAdmission({ ref: execHuman, phase: 'queued' });
+    const flushSpy = vi.fn(() => h.scope.run(h.runtimeBinding, () => realFlushPending(), execHuman));
+    h.env.flushPending = flushSpy;
+
+    const schedule = {
+      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
+      content: 'scheduled patrol',
+      queueAfterActiveTurn: true as const,
+      trustedCaller: { ...USER_A, source: 'schedule_creator' as const },
+    };
+    const human = { turnId: 'om_after_wake', content: 'after wake', trustedCaller: USER_A };
+    h.env.pendingMessages.push(schedule, human);
+
+    // Held during WAKE_ACTIVE
+    await h.env.flushPending();
+    expect(written).toEqual([]);
+    expect(h.env.pendingMessages).toEqual([schedule, human]);
+    flushSpy.mockClear();
+
+    // Clear activeTurnAuthority so releaseActiveTurnAuthority returns false ->
+    // proves the !released fallback in applyBackgroundAuthorityTransition re-kicks flushPending exactly once!
+    h.authority.clear();
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'system', subtype: 'turn_duration', uuid: 'dw-revoke', timestamp: evIso(t0 + 900) },
+      ]);
+    }, execA);
+    await Promise.resolve();
+    await Promise.resolve();
+    await h.drainIpc();
+
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(h.hold.phase()).toBe('FOREGROUND');
+    expect(h.hold.owner()).toEqual({ turnId: 'om_after_wake' });
+    expect(written).toEqual(['after wake']);
+    expect(h.env.pendingMessages).toEqual([schedule]);
+    expect(h.env.armInputDeliveryQuarantine).not.toHaveBeenCalled();
+
+    // Also verify normal released===true revoke schedules flushPending once (no double-kick).
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'user', uuid: 'u3', timestamp: evIso(t0 + 1100), toolUseResult: { backgroundTaskId: 'bg_wake_once' }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't3', content: 'bg' }] } },
+        { type: 'system', subtype: 'turn_duration', uuid: 'd3', timestamp: evIso(t0 + 1200) },
+      ]);
+      h.env.emitTurnTerminal('om_after_wake', 'completed');
+      h.env.observeClaudeBackgroundTasks([
+        {
+          type: 'user', uuid: 'uw3', timestamp: evIso(t0 + 1300), isSidechain: false,
+          promptSource: 'system', turnOrigin: 'task_notification',
+          message: { role: 'user', content: '<task-notification>\n<task-id>bg_wake_once</task-id>\n<status>completed</status>\n</task-notification>' },
+        },
+      ]);
+    }, execHuman);
+    await h.drainIpc();
+    expect(h.hold.isWakeActive()).toBe(true);
+    flushSpy.mockClear();
+    h.scope.run(h.runtimeBinding, () => {
+      h.env.observeClaudeBackgroundTasks([
+        { type: 'system', subtype: 'turn_duration', uuid: 'dw3', timestamp: evIso(t0 + 1400) },
+      ]);
+    }, execHuman);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 
