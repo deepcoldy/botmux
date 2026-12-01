@@ -68,7 +68,9 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
 /** Context size from the Claude Code statusline snapshot; undefined when absent/stale. */
 export function statuslineContextTokens(dataDir: string, sessionId: string, now: number): number | undefined {
   const snap = readStatuslineSnapshot(dataDir, sessionId, { now });
-  if (snap?.contextPercent === undefined || snap.contextWindowTokens === undefined) return undefined;
+  if (!snap) return undefined;
+  if (snap.contextUsedTokens !== undefined && snap.contextUsedTokens > 0) return snap.contextUsedTokens;
+  if (snap.contextPercent === undefined || snap.contextWindowTokens === undefined) return undefined;
   return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
 }
 

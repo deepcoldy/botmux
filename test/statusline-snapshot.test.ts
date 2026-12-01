@@ -526,4 +526,109 @@ describe('toCardQuota', () => {
     });
     expect(toCardQuota({ ts: NOW, fiveHourPercent: 21, sevenDayPercent: 7 }, { includeRateLimits: false })).toBeUndefined();
   });
+
+  it('extracts contextUsedTokens from current_usage and drops placeholder all-zero usage frames', () => {
+    const withCurrent = parseStatuslinePayload({
+      ...SAMPLE,
+      context_window: {
+        used_percentage: 26.6,
+        context_window_size: 1_000_000,
+        current_usage: {
+          input_tokens: 4_043,
+          cache_creation_input_tokens: 1_500,
+          cache_read_input_tokens: 260_378,
+          output_tokens: 542,
+        },
+      },
+    }, NOW)!;
+    expect(withCurrent.contextUsedTokens).toBe(265_921);
+    expect(withCurrent.contextPercent).toBe(26.6);
+    writeStatuslineSnapshot(dataDir, 'sid-used-tokens', withCurrent);
+    expect(readStatuslineSnapshot(dataDir, 'sid-used-tokens', { now: NOW })?.contextUsedTokens).toBe(265_921);
+    expect(toCardQuota(withCurrent)).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+      fiveHourPercent: 14,
+      fiveHourResetsAtMs: (Math.floor(NOW / 1000) + 3600) * 1000,
+      sevenDayPercent: 5,
+      sevenDayResetsAtMs: (Math.floor(NOW / 1000) + 86_400) * 1000,
+    });
+
+    // Proxy/gateway pending-zero intermediate response: current_usage sums to 0 and used_percentage=0
+    const pendingZero = parseStatuslinePayload({
+      ...SAMPLE,
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: {
+          input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          output_tokens: 0,
+        },
+      },
+    }, NOW)!;
+    expect(pendingZero.contextPercent).toBeUndefined();
+    expect(pendingZero.contextUsedTokens).toBeUndefined();
+    expect(pendingZero.contextWindowTokens).toBe(1_000_000);
+    expect(pendingZero.fiveHourPercent).toBe(14.000000000000002);
+
+    // Genuine small prompt that rounds to 0% still has positive current_usage and is kept
+    const tinyReal = parseStatuslinePayload({
+      ...SAMPLE,
+      context_window: {
+        used_percentage: 0.3,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 3_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    }, NOW)!;
+    expect(tinyReal.contextUsedTokens).toBe(3_000);
+    expect(tinyReal.contextPercent).toBe(0.3);
+    expect(toCardQuota(tinyReal, { includeRateLimits: false })).toEqual({
+      contextPercent: 0,
+      contextUsedTokens: 3_000,
+      contextWindowTokens: 1_000_000,
+    });
+  });
+
+  it('recovers contextPercent and contextUsedTokens from transcript fallback when statusline omitted or reported placeholder 0%', () => {
+    // Stripped pending-zero frame (contextPercent undefined, contextWindowTokens known)
+    expect(toCardQuota(
+      { ts: NOW, contextWindowTokens: 1_000_000 },
+      { includeRateLimits: false, fallbackContextUsedTokens: 265_921 },
+    )).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+    });
+
+    // Legacy / already-persisted placeholder 0% frame without contextUsedTokens while transcript shows 27%
+    expect(toCardQuota(
+      { ts: NOW, contextPercent: 0, contextWindowTokens: 1_000_000 },
+      { includeRateLimits: false, fallbackContextUsedTokens: 265_921 },
+    )).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+    });
+
+    // Genuine 0% (3K / 1M rounds to 0%) keeps 0% without fabricating mismatch
+    expect(toCardQuota(
+      { ts: NOW, contextPercent: 0, contextWindowTokens: 1_000_000 },
+      { includeRateLimits: false, fallbackContextUsedTokens: 3_000 },
+    )).toEqual({
+      contextPercent: 0,
+      contextWindowTokens: 1_000_000,
+    });
+
+    // Non-zero statusline contextPercent without contextUsedTokens does not mix transcript usedTokens
+    expect(toCardQuota(
+      { ts: NOW, contextPercent: 91, contextWindowTokens: 1_000_000 },
+      { includeRateLimits: false, fallbackContextUsedTokens: 159_861 },
+    )).toEqual({
+      contextPercent: 91,
+      contextWindowTokens: 1_000_000,
+    });
+  });
 });

@@ -444,9 +444,9 @@ export interface CardUsageSnapshot {
    *  by test/streaming-card-usage-arg.test.ts), so no call site can forget it.
    *  Not a usage metric, but the same class of runtime identity as `model`. */
   modelFallback?: ModelFallbackState;
-  /** Claude Code statusline 快照（`botmux statusline` 落盘，daemon 合并）。存在时
-   *  上下文段改渲染纯百分比 `ctx N%`，并追加 `5h N%` / `7d N%` 账号配额段。
-   *  缺省 / null ⇒ 与无 statusline 时逐字节相同（只看 `context`）。 */
+  /** Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘，daemon 合并）。存在时
+   *  上下文段渲染 `ctx N%`（含同源 `contextUsedTokens` 时渲染 `ctx 265.9K/1M (27%)`），并追加
+   *  `5h N%` / `7d N%` 账号配额段。缺省 / null ⇒ 与无 statusline 时逐字节相同（只看 `context`）。 */
   quota?: StatuslineQuota | null;
   /** Per-session idle auto-compact toggle (core/idle-auto-compact.ts). Rides
    *  this snapshot for the same reason as `modelFallback`: every live-card call
@@ -794,12 +794,25 @@ export function cardUsageFooterSegment(
   const quota = usage.quota ?? undefined;
   const quotaPct = quota ? contextPercentUsed(usage) : undefined;
   if (quota && quotaPct !== undefined) {
-    // statusline 路径（Claude Code）：只渲染纯百分比 `ctx 23%`——不带绝对值（statusline
-    // 的 used_percentage 与 transcript 的 usedTokens 口径不同，混排会自相矛盾）、不画
-    // 进度条、不渲染 resets_at。「建议压缩」提示与下方绝对值分支同源同阈值。
+    // statusline 路径（Claude Code / Antigravity）：
+    // 当 statusline 同源提供了 contextUsedTokens（或经同一口径从 transcript + statusline 窗口回退）
+    // 时，渲染 `ctx 265.9K/1M (27%)`（无窗口时 `ctx 265.9K (27%)`），既展示真实 token 量又避免
+    // 与不同口径的 transcript 混排；缺省时保持纯百分比 `ctx 23%`。「建议压缩」提示同源同阈值。
     const overThreshold = contextOverCompactThreshold(usage, opts?.compactHintThreshold);
+    const usedTokens = quota.contextUsedTokens;
+    const windowTokens = quota.contextWindowTokens;
+    let ctxText: string;
+    if (isNonNegativeFinite(usedTokens) && usedTokens > 0) {
+      const used = compactTokenCount(usedTokens);
+      const windowSuffix = isNonNegativeFinite(windowTokens) && windowTokens > 0
+        ? `/${compactTokenCount(windowTokens)}`
+        : '';
+      ctxText = `${t('card.usage.ctx', undefined, locale)} ${used}${windowSuffix} (${quotaPct}%)`;
+    } else {
+      ctxText = `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`;
+    }
     parts.push(
-      `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`
+      ctxText
       + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
     );
   } else if (usage.context && isNonNegativeFinite(usage.context.usedTokens)) {

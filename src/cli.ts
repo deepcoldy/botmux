@@ -8423,6 +8423,7 @@ async function readCardUsageSnapshotForSend(
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
           const quota = toCardQuota(snap, {
             includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
+            fallbackContextUsedTokens: resolvedCliId === 'claude-code' ? snapshot.context?.usedTokens : undefined,
           });
           if (quota) return { ...configuredRuntime, ...snapshot, quota };
         }

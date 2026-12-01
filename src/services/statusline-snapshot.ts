@@ -23,6 +23,8 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 export interface StatuslineSnapshot {
   /** context_window.used_percentage，0–100。 */
   contextPercent?: number;
+  /** context_window.current_usage 的当前上下文 token 总量（input + cache_creation + cache_read）。 */
+  contextUsedTokens?: number;
   /** context_window.context_window_size（token）。 */
   contextWindowTokens?: number;
   /** rate_limits.five_hour.used_percentage，0–100。 */
@@ -58,6 +60,7 @@ export function isClaudeStatuslineEffort(value: unknown): value is ClaudeStatusl
 /** 卡片用量段需要的子集（md-card 的 `CardUsageSnapshot.quota` 复用此类型）。 */
 export interface StatuslineQuota {
   contextPercent?: number;
+  contextUsedTokens?: number;
   contextWindowTokens?: number;
   fiveHourPercent?: number;
   fiveHourResetsAtMs?: number;
@@ -356,6 +359,22 @@ function parseAntigravityQuota(
 }
 
 /**
+ * 解析 Claude Code `context_window.current_usage` 的当次请求上下文 token 总量
+ * （`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`）。
+ * `current_usage` 缺失 / null / 不含任何有限数值字段 ⇒ undefined。
+ */
+function parseContextCurrentUsageTokens(cw: Record<string, any> | undefined): number | undefined {
+  const cu = cw?.current_usage;
+  if (!cu || typeof cu !== 'object' || Array.isArray(cu)) return undefined;
+  const input = finiteNumber(cu.input_tokens);
+  const cacheCreate = finiteNumber(cu.cache_creation_input_tokens);
+  const cacheRead = finiteNumber(cu.cache_read_input_tokens);
+  if (input === undefined && cacheCreate === undefined && cacheRead === undefined) return undefined;
+  const total = Math.max(0, input ?? 0) + Math.max(0, cacheCreate ?? 0) + Math.max(0, cacheRead ?? 0);
+  return Math.round(total);
+}
+
+/**
  * 把 Claude / Antigravity 喂进 stdin 的原始 JSON 规范成快照：逐字段容错（缺失 / 非数值的字段
  * 丢弃，不影响其它字段）；整体不是对象 → null。写端与读端共用，口径一致。
  */
@@ -373,10 +392,20 @@ export function parseStatuslinePayload(raw: unknown, now: number = Date.now()): 
   };
   const windowTokens = finiteNumber(cw?.context_window_size);
   const validWindowTokens = windowTokens !== undefined && windowTokens > 0 ? Math.round(windowTokens) : undefined;
-  // Antigravity 在启动/恢复早期模型窗口未就绪时会报 context_window_size=0, used_percentage=0；
-  // 此时跳过占位 0%，让卡片继续沿用 conversation db 的准确上下文百分比。
-  if (!isAntigravity || validWindowTokens !== undefined) {
-    set('contextPercent', percent(cw?.used_percentage));
+  const rawContextPercent = percent(cw?.used_percentage);
+  const currentUsageTokens = parseContextCurrentUsageTokens(cw);
+  // 两类占位 0% 不应覆盖真实上下文：
+  //  1. Antigravity 启动/恢复早期模型窗口未就绪时会报 context_window_size=0, used_percentage=0；
+  //  2. Claude Code 经代理/网关在中间步收到全 0 占位 usage（current_usage 的 input/cache 均为 0）
+  //     时会算出 used_percentage=0；真实 LLM 请求的输入 token 必 > 0，跳过该占位帧让读取端
+  //     沿用 transcript 的最近有效 usedTokens + statusline 的 contextWindowTokens。
+  const isPlaceholderZeroContext = (isAntigravity && validWindowTokens === undefined)
+    || (currentUsageTokens === 0 && rawContextPercent === 0);
+  if (!isPlaceholderZeroContext) {
+    set('contextPercent', rawContextPercent);
+    if (currentUsageTokens !== undefined && currentUsageTokens > 0) {
+      set('contextUsedTokens', currentUsageTokens);
+    }
   }
   set('contextWindowTokens', validWindowTokens);
   set('fiveHourPercent', percent(five?.used_percentage));
@@ -425,6 +454,8 @@ function readSnapshotFile(path: string): StatuslineSnapshot | undefined {
   const p = (v: unknown) => percent(v);
   const ms = (v: unknown) => { const n = finiteNumber(v); return n !== undefined && n > 0 ? n : undefined; };
   if (p(o.contextPercent) !== undefined) snap.contextPercent = p(o.contextPercent);
+  const ut = finiteNumber(o.contextUsedTokens);
+  if (ut !== undefined && ut > 0) snap.contextUsedTokens = Math.round(ut);
   const wt = finiteNumber(o.contextWindowTokens);
   if (wt !== undefined && wt > 0) snap.contextWindowTokens = wt;
   if (p(o.fiveHourPercent) !== undefined) snap.fiveHourPercent = p(o.fiveHourPercent);
@@ -499,16 +530,49 @@ export function removeStatuslineDir(dataDir: string, sessionId: string): void {
 
 /** 快照 → 卡片用量段子集。百分比四舍五入到整数（statusline 给的是
  *  `14.000000000000002` 这类浮点）；一个字段都没有时返回 undefined，调用方不带 key。
- *  `includeRateLimits: false` 时仅省略 5h / 7d 周期额度，保留上下文占用与窗口大小。 */
+ *  `includeRateLimits: false` 时仅省略 5h / 7d 周期额度，保留上下文占用与窗口大小。
+ *  `fallbackContextUsedTokens`（Claude Code transcript 最近一次非零提示大小）仅在
+ *  statusline 缺失或报出无 current_usage 佐证的占位 `0%` 且具备 `contextWindowTokens` 时，
+ *  按同一口径补齐 `contextPercent` 与 `contextUsedTokens`，避免网关全 0 占位响应把卡片刷成 `ctx 0%`。 */
 export function toCardQuota(
   snap: StatuslineSnapshot | undefined,
-  opts?: { includeRateLimits?: boolean },
+  opts?: { includeRateLimits?: boolean; fallbackContextUsedTokens?: number },
 ): StatuslineQuota | undefined {
   if (!snap) return undefined;
   const includeRateLimits = opts?.includeRateLimits !== false;
   const q: StatuslineQuota = {};
-  if (snap.contextPercent !== undefined) q.contextPercent = Math.round(snap.contextPercent);
-  if (snap.contextWindowTokens !== undefined) q.contextWindowTokens = snap.contextWindowTokens;
+  const fallbackUsed = finiteNumber(opts?.fallbackContextUsedTokens);
+  const validFallbackUsed = fallbackUsed !== undefined && fallbackUsed > 0 ? Math.round(fallbackUsed) : undefined;
+  const windowTokens = snap.contextWindowTokens !== undefined && snap.contextWindowTokens > 0
+    ? snap.contextWindowTokens
+    : undefined;
+  const snapUsedTokens = snap.contextUsedTokens !== undefined && snap.contextUsedTokens > 0
+    ? Math.round(snap.contextUsedTokens)
+    : undefined;
+
+  if (snapUsedTokens !== undefined) {
+    q.contextUsedTokens = snapUsedTokens;
+    if (snap.contextPercent !== undefined) {
+      q.contextPercent = Math.round(snap.contextPercent);
+    } else if (windowTokens !== undefined) {
+      q.contextPercent = Math.min(100, Math.round((snapUsedTokens / windowTokens) * 100));
+    }
+  } else {
+    const derivedFallbackPct = validFallbackUsed !== undefined && windowTokens !== undefined
+      ? Math.min(100, Math.round((validFallbackUsed / windowTokens) * 100))
+      : undefined;
+    if (
+      derivedFallbackPct !== undefined
+      && validFallbackUsed !== undefined
+      && (snap.contextPercent === undefined || (snap.contextPercent === 0 && derivedFallbackPct > 0))
+    ) {
+      q.contextPercent = derivedFallbackPct;
+      q.contextUsedTokens = validFallbackUsed;
+    } else if (snap.contextPercent !== undefined) {
+      q.contextPercent = Math.round(snap.contextPercent);
+    }
+  }
+  if (windowTokens !== undefined) q.contextWindowTokens = windowTokens;
   if (includeRateLimits) {
     if (snap.fiveHourPercent !== undefined) q.fiveHourPercent = Math.round(snap.fiveHourPercent);
     if (snap.fiveHourResetsAtMs !== undefined) q.fiveHourResetsAtMs = snap.fiveHourResetsAtMs;

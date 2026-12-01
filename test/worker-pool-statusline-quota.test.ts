@@ -618,6 +618,42 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
       quota: { fiveHourPercent: 21, sevenDayPercent: 7 },
     });
   });
+
+  it('recovers Claude context from transcript + statusline window when statusline reports placeholder 0% and renders token counts', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const claudeBase = { context: { usedTokens: 265_921 }, tokens: { in: 8_100_000, out: 29_200 } };
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue(claudeBase as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    const ds = { larkAppId: 'cli_claude_proxy', session: { sessionId: 's-placeholder-zero' }, workingDir: '/repo' } as any;
+    const now = Date.now();
+
+    // Case 1: already-persisted placeholder contextPercent=0 without contextUsedTokens
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', {
+      ts: now, contextPercent: 0, contextWindowTokens: 1_000_000, model: 'proxy/custom-model',
+    });
+    const recoveredFromZero = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(recoveredFromZero.quota).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+    });
+    expect(cardUsageFooterSegment(recoveredFromZero, 'zh', 'streaming'))
+      .toBe('ctx 265.9K/1M (27%) · 累计 ↑8.1M ↓29.2K');
+
+    // Case 2: fresh statusline snapshot with same-source contextUsedTokens
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', {
+      ts: now + 1000, contextPercent: 6.1, contextUsedTokens: 61_458, contextWindowTokens: 1_000_000, model: 'proxy/custom-model',
+    });
+    const withTokens = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(withTokens.quota).toEqual({
+      contextPercent: 6,
+      contextUsedTokens: 61_458,
+      contextWindowTokens: 1_000_000,
+    });
+    expect(cardUsageFooterSegment(withTokens, 'zh', 'footer')).toBe('ctx 61.5K/1M (6%)');
+  });
 });
 
 describe('getDaemonSessionUsageSnapshot × cardFooterExtension', () => {

@@ -837,7 +837,10 @@ function readDaemonSessionUsageSnapshot(
         });
         const expectedModel = resolveExpectedStatuslineModel(ds);
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          const quota = toCardQuota(snap, { includeRateLimits: showUsageQuota });
+          const quota = toCardQuota(snap, {
+            includeRateLimits: showUsageQuota,
+            fallbackContextUsedTokens: resolvedCliId === 'claude-code' ? snapshot.context?.usedTokens : undefined,
+          });
           if (quota) return { ...snapshot, quota };
         }
       } catch { /* best-effort */ }

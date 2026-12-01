@@ -1842,6 +1842,30 @@ describe('cardUsageFooterSegment — Claude Code statusline quota (ctx / 5h / 7d
     expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 23% · 5h 21% · 7d 7%');
     expect(cardUsageFooterSegment(usage, 'zh', 'streaming')).toBe('ctx 23% · 5h 21% · 7d 7% · 累计 ↑300K ↓12K');
   });
+
+  it('renders same-source token counts alongside percentage when quota includes contextUsedTokens', () => {
+    const usage = {
+      context: { usedTokens: 265_921 },
+      tokens: { in: 8_100_000, out: 29_200 },
+      turnTokens: { in: 2_700_000, out: 29_200 },
+      quota: { contextPercent: 27, contextUsedTokens: 265_921, contextWindowTokens: 1_000_000, fiveHourPercent: 18 },
+    };
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 265.9K/1M (27%) · 5h 18%');
+    expect(cardUsageFooterSegment(usage, 'zh', 'streaming'))
+      .toBe('ctx 265.9K/1M (27%) · 5h 18% · 本轮 ↑2.7M ↓29.2K · 累计 ↑8.1M ↓29.2K');
+    // Without windowTokens, still renders `ctx <used> (<pct>%)`
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 27, contextUsedTokens: 265_921 } },
+      'zh',
+    )).toBe('ctx 265.9K (27%)');
+    // Compact hint appends cleanly after token + percent form
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 91, contextUsedTokens: 910_000, contextWindowTokens: 1_000_000 } },
+      'zh',
+      'streaming',
+      { compactHintThreshold: 90 },
+    )).toBe('ctx 910K/1M (91%) · 建议压缩');
+  });
 });
 
 describe('unified diff reply cards', () => {
