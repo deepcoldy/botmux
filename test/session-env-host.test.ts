@@ -3,6 +3,7 @@
  * machine baseline, both tmux servers' frozen global env (read + one-off
  * removal), and a running CLI's real environment from /proc.
  */
+import './helpers/require-fenced-data-dir.js';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
