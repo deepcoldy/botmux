@@ -165,4 +165,31 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take({ ...owner, isLocal: true }, candidate)).toBeUndefined();
     expect(previews.take(owner, { ...candidate, uuid: 'file:200', text: 'BOTMUX_NOTHING_TO_SEND' })).toBeUndefined();
   });
+
+  it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
+    // Regression: when the transcript has no outstanding task/subagent but the
+    // TUI footer still shows a count (e.g. a reused subagent exiting via a
+    // differential redraw with no transcript record), the held candidate is
+    // released once through the normal trailing-final flush after the footer
+    // clears. Emitting a preview for the same uuid first would post the same
+    // body as two cards.
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_footer_only', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Footer-only report body.'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      h.tick(); // arm the two-tick candidate latch
+      vi.advanceTimersByTime(1000);
+      h.tick(); // stable tick: footer count blocks the flush, but no transcript work
+      expect(h.scope.send).not.toHaveBeenCalled();
+      // Footer evidence clears without any new transcript record.
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([
+        expect.objectContaining({ turnId: 'om_footer_only', finalText: 'Footer-only report body.' }),
+      ]);
+    } finally { h.close(); }
+  });
 });

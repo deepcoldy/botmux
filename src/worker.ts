@@ -23063,13 +23063,18 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     })) {
     return;
   }
-  // 原有任务终态守卫保留；先展示稳定的正文，避免 watcher 让话题永久失声。
+  // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
   // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
   const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
     || antigravityFooterTaskEvidenceForActiveTurn();
-  if (hasAntigravityPendingTasks(state) || blockedByFooterWorkEvidence
+  const transcriptWorkPending = hasAntigravityPendingTasks(state);
+  if (transcriptWorkPending || blockedByFooterWorkEvidence
     || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
-    if (owner && codexBridgeFallbackActive()) {
+    // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
+    // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
+    // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付
+    // 一次；若此时也发预览，用户会收到正文相同的两张卡片。
+    if (transcriptWorkPending && owner && codexBridgeFallbackActive()) {
       const preview = antigravityBackgroundReplyPreview.take(owner, candidate);
       if (preview) send(preview);
     }
