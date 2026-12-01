@@ -88,6 +88,8 @@ export function readGlobalSessionEnvLayer(): EnvLayer {
 
 export interface ResolvedSessionEnv {
   composed: ComposedSessionEnv;
+  /** Wrapper ownership used to compose this launch's overlay. */
+  lockContext: SessionEnvLockContext;
   /** Composed `set` for the worker's `env` field; undefined when empty. */
   env?: Record<string, string>;
   /** Composed `unset`; undefined when empty. */
@@ -105,6 +107,8 @@ export function resolveSessionEnv(input: {
   global?: EnvLayer;
   facts?: SessionEnvLaunchFacts;
 }): ResolvedSessionEnv {
+  // A session can pin a different backend than the bot default.
+  const lockContext = sessionEnvLockContextForBot({ ...input.bot, backendType: input.backendType }, input.facts);
   let composed: ComposedSessionEnv;
   if (!sessionEnvOverlayApplies(input.backendType)) {
     composed = { set: input.skipBotSet ? {} : sanitizePerBotEnv(input.bot.env), unset: [] };
@@ -112,13 +116,12 @@ export function resolveSessionEnv(input: {
     const bot = botEnvLayer(input.bot);
     composed = composeSessionEnv(
       [input.global ?? readGlobalSessionEnvLayer(), input.skipBotSet ? { set: {}, unset: bot.unset } : bot],
-      // The wrapper follows the backend this launch runs on, which a session can
-      // pin away from the bot's default (worker.ts usesLarkToolBinding).
-      sessionEnvLockContextForBot({ ...input.bot, backendType: input.backendType }, input.facts),
+      lockContext,
     );
   }
   return {
     composed,
+    lockContext,
     ...(Object.keys(composed.set).length ? { env: composed.set } : {}),
     ...(composed.unset.length ? { envUnset: composed.unset } : {}),
     fingerprint: sessionEnvFingerprint(composed, input.bot.envPolicy),
