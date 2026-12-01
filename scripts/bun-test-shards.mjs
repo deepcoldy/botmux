@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
@@ -70,6 +71,121 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
   selected.sort();
   skipped.sort();
   return { selected, skipped };
+}
+
+/**
+ * Additional files that must retain a process boundary even when their source
+ * does not expose a recognisable global mutation. Keep this list small and add a
+ * reason beside every entry; the batch runner fails closed when it discovers a
+ * batch-only failure, rather than silently treating isolated retries as green.
+ */
+export const BUN_ISOLATED_FILES = new Set([
+]);
+
+const GLOBAL_ROOTS = new Set([
+  'globalThis', 'global', 'process', 'Bun', 'Date', 'Math', 'console',
+  'window', 'document', 'navigator', 'location', 'fetch', 'crypto',
+  'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
+  'clearImmediate', 'queueMicrotask',
+]);
+const MUTATING_CALL_NAMES = new Set([
+  // Module mocks and spies can outlive the file that installed them. Restricting
+  // this to vi.spyOn would miss aliases and other test runners; any object's
+  // same-named call is therefore conservatively treated as stateful.
+  'mock', 'doMock', 'unmock', 'doUnmock', 'resetModules', 'spyOn',
+  'useFakeTimers', 'setSystemTime', 'stubGlobal', 'stubEnv',
+  'unstubAllGlobals', 'unstubAllEnvs', 'eval',
+]);
+const PROCESS_MUTATING_CALLS = new Set([
+  'chdir', 'umask', 'setuid', 'setgid', 'seteuid', 'setegid',
+  'setUncaughtExceptionCaptureCallback', 'on', 'once', 'addListener',
+  'prependListener', 'prependOnceListener',
+]);
+const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
+
+function unwrapExpression(node) {
+  let current = node;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)
+    || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
+    || ts.isSatisfiesExpression(current)) current = current.expression;
+  return current;
+}
+
+/** Return a stable property path without matching comments or string contents. */
+function accessPath(node) {
+  const expression = unwrapExpression(node);
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) {
+    const parent = accessPath(expression.expression);
+    return parent ? `${parent}.${expression.name.text}` : undefined;
+  }
+  if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+    const parent = accessPath(expression.expression);
+    return parent ? `${parent}.${expression.argumentExpression.text}` : undefined;
+  }
+  return undefined;
+}
+
+function rootOf(path) {
+  return path?.split('.', 1)[0];
+}
+
+/**
+ * Conservative batch eligibility. This is deliberately an AST walk, not a
+ * regular expression: classifier tests carry examples as strings, and comments
+ * describing vi.mock or process.chdir must not change which files execute.
+ * Unknown syntax is left to Bun itself; recognised process/global mutations
+ * always choose the pre-existing one-file-per-process path.
+ */
+export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_FILES) {
+  const reasons = [];
+  if (/\.integration\.(?:test|spec)\.ts$/.test(file)) reasons.push('integration filename');
+  if (isolatedFiles.has(file)) reasons.push('BUN_ISOLATED_FILES');
+
+  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const calls = new Set();
+  let globalWrite = false;
+  const visit = node => {
+    if (ts.isCallExpression(node)) {
+      const path = accessPath(node.expression);
+      const parts = path?.split('.') ?? [];
+      const name = parts.at(-1);
+      if (path && (MUTATING_CALL_NAMES.has(name)
+        || path.endsWith('mock.module') || path === 'expect.extend'
+        || (rootOf(path) === 'process' && PROCESS_MUTATING_CALLS.has(name)))) {
+        calls.add(`${path}()`);
+      }
+      if ((path === 'Object.assign' || path === 'Object.defineProperty'
+        || path === 'Object.defineProperties' || path === 'Reflect.set')
+        && GLOBAL_OBJECT_MUTATORS.has(name) && node.arguments.length > 0
+        && GLOBAL_ROOTS.has(rootOf(accessPath(node.arguments[0])))) {
+        globalWrite = true;
+      }
+    }
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      && GLOBAL_ROOTS.has(rootOf(accessPath(node.left)))) {
+      globalWrite = true;
+    }
+    if (ts.isDeleteExpression(node) && GLOBAL_ROOTS.has(rootOf(accessPath(node.expression)))) {
+      globalWrite = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  reasons.push(...[...calls].sort().map(call => `stateful call ${call}`));
+  if (globalWrite) reasons.push('global/process write');
+  return { file, batchable: reasons.length === 0, reasons };
+}
+
+export function partitionBunTestFiles(files, readSource = file => readFileSync(file, 'utf8')) {
+  const examined = files.map(file => classifyBunTestFile(file, readSource(file)));
+  return {
+    examined,
+    batchable: examined.filter(result => result.batchable).map(result => result.file),
+    isolated: examined.filter(result => !result.batchable).map(result => result.file),
+  };
 }
 
 /** Bootstrap with Node estimates until a complete Bun run supplies its own table. */
