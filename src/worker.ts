@@ -8469,6 +8469,8 @@ const inflightInputs = new InflightInputTracker();
 /** Alternate submit-confirmation signals. Some CLIs can consume PTY input and
  *  start work before their history/transcript submit marker is observable. */
 let lastPtyActivityAtMs = 0;
+// A TRAE color query proves the process is alive, even while its screen is blocked.
+let lastPtyProgressAtMs = 0;
 let currentBotmuxTurnId: string | undefined;
 let currentBotmuxDispatchAttempt: number | undefined;
 let currentBotmuxLinkRefMode: 'observe' | 'enabled' | undefined;
@@ -12710,7 +12712,7 @@ function structuredRateLimitAuthoritative(): boolean {
 const USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS = 15_000;
 
 function isOutputActivelyProgressing(): boolean {
-  return Date.now() - lastPtyActivityAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
+  return Date.now() - lastPtyProgressAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
 }
 
 // Per-turn usage-limit state machine (extracted to utils/usage-limit-tracker
@@ -26250,8 +26252,8 @@ function startStuckDetector(): void {
       // Anti-false-positive: if the PTY produced output recently the CLI is
       // still actively working (model streaming, tool output, spinner) — not
       // stuck. Require quiescence before firing.
-      const sincePty = Date.now() - lastPtyActivityAtMs;
-      if (sincePty < 15_000) return false;
+      const sinceProgress = Date.now() - lastPtyProgressAtMs;
+      if (sinceProgress < 15_000) return false;
       // Do NOT gate on durableTurnInFlight: the original hook-review incident
       // ran on a non-durable (ordinary IM) turn, and a durable turn's 20s
       // submit-recheck failure clears durableTurnInFlight before the 45s
@@ -30824,6 +30826,7 @@ function onPtyData(data: string, isLiveStream = true): void {
   for (const part of parts) {
     if (part.type === 'probe') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (isLiveStream) {
         log('[program-status] probe received; replying with OSC 7501 handshake');
         try {
@@ -30834,6 +30837,7 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
     } else if (part.type === 'status') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
@@ -30885,6 +30889,7 @@ function handlePtyDataChunk(data: string): void {
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
+  if (!colorQueryOnly) lastPtyProgressAtMs = lastPtyActivityAtMs;
   maybeReportDeferredTopicMaterialization(data);
   maybeCaptureKiroSessionId(data);
   maybeReportPiInstallChange(data);
@@ -30999,6 +31004,7 @@ async function onBackendScreenResync(snapshot: string): Promise<void> {
   const observedScreenBackend = backend;
   const now = Date.now();
   lastPtyActivityAtMs = now;
+  lastPtyProgressAtMs = now;
   lastPtyOutputAtMs = now;
   ptyOutputSeenThisSpawn = true;
   maybeReportDeferredTopicMaterialization(snapshot);
