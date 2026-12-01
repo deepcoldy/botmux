@@ -657,7 +657,7 @@ import {
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
 import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
-import { admitSelfContinue, normalizeSelfContinueKey, resolveSelfContinueThreadRoot } from './core/self-continue-budget.js';
+import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDeliveryTarget } from './core/self-continue-budget.js';
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -13011,7 +13011,9 @@ ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
 // 会话排入下一条指令，例如已获授权后补一句「继续发布」。它不走 Lark 自消息（那条
 // 会被 event-dispatcher 当 isSelfMessage 丢掉），也不假装是主人的新消息：
 // 校验同轮次能力、只投自己这张会话、按会话计预算，超预算拒绝而不是自我循环。
-const selfContinueBudgets = new Map<string, { windowStartedAt: number; count: number }>();
+const selfContinueAdmissions = new SelfContinueAdmissionController({
+  isSessionActive: sessionId => !!findActiveBySessionId(sessionId),
+});
 ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, params) => {
   const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
   const ds = findActiveBySessionId(params.sessionId);
@@ -13020,42 +13022,42 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!prompt || prompt.length > 2000) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
-  const activeTurnId = ds.managedTurnOrigin?.turnId;
-  if (!activeTurnId || ds.session.status !== 'active') {
-    return jsonRes(res, 409, { ok: false, error: 'active_turn_required' });
-  }
-  const budget = admitSelfContinue(selfContinueBudgets.get(ds.session.sessionId), Date.now());
-  if (!budget.ok) {
-    return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: budget.retryAfterMs });
-  }
-  // 准入后同步落账再投递：admit 是同步读改写，先写回可闭合并发请求基于同一旧
-  // 快照各拿一次配额的竞态；投递失败也消耗一次尝试——预算本身就是自循环闸。
-  selfContinueBudgets.set(ds.session.sessionId, budget.budget);
-  const key = normalizeSelfContinueKey(body.idempotencyKey);
-  const turnId = key ? `self:${key}` : `self:${randomUUID()}`;
-  const threadRootId = resolveSelfContinueThreadRoot(ds.scope, ds.session.rootMessageId);
-  const botAppId = ds.larkAppId;
+  const target = resolveSelfContinueDeliveryTarget(ds);
+  if (!target.ok) return jsonRes(res, 409, { ok: false, error: target.error });
+  const admission = admitSelfContinueTurn(ds, body);
+  if (!admission.ok) return jsonRes(res, 409, { ok: false, error: admission.error });
+  const idempotencyKey = normalizeSelfContinueKey(body.idempotencyKey);
+  const { caller, turnId: activeTurnId } = admission.snapshot;
   try {
-    const delivered = await withBotTurnAdmission(botAppId, () => deliverOwnerBatchTurn({
-      larkAppId: botAppId,
-      chatId: ds.session.chatId,
-      turnId,
-      prompt,
-      announcement: { texts: [], images: [] },
-      attachments: [],
-      // 目标会话必然已存在（上面已查到 ds 且锚点与注册表 key 恒等）；标题仅在
-      // 极端的 key 失配新建分支作为兜底，不影响既有会话。
-      sessionTitle: 'self-continue',
-      ...(ds.activeInteractiveTurn?.caller.requestUserOpenId
-        ? { ownerOpenId: ds.activeInteractiveTurn.caller.requestUserOpenId }
-        : {}),
-      ...(threadRootId ? { threadRootId } : {}),
-      silent: true,
-    }, activeSessions, refreshCliVersion, {
-      prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
-    }));
-    logger.info(`[self-continue] ${ds.session.sessionId} queued ${turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}`);
-    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId });
+    const admitted = await selfContinueAdmissions.admit({
+      sessionId: ds.session.sessionId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      freshTurnId: `self:${randomUUID()}`,
+      now: Date.now(),
+      deliver: turnId => withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+        larkAppId: ds.larkAppId,
+        chatId: target.chatId,
+        turnId,
+        prompt,
+        announcement: { texts: [], images: [] },
+        attachments: [],
+        sessionTitle: 'self-continue',
+        expectedSessionId: ds.session.sessionId,
+        trustedCaller: caller,
+        ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
+        silent: true,
+        queueAfterActiveTurn: true,
+      }, activeSessions, refreshCliVersion, {
+        prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+        assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
+      })),
+    });
+    if (!admitted.ok) {
+      return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: admitted.retryAfterMs });
+    }
+    const delivered = admitted.delivered;
+    logger.info(`[self-continue] ${ds.session.sessionId} queued ${delivered.turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}${admitted.replayed ? ' (replayed)' : ''}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId: delivered.turnId });
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }

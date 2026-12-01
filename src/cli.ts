@@ -7803,14 +7803,18 @@ async function cmdContinuation(argv: string[]): Promise<void> {
 /** `botmux self-continue --prompt "继续发布"`：在自己的活动轮次里，为同一个会话
  *  排入下一轮。与 `continuation`（只读任务续租）不同，它是给「已经获授权、但这一轮
  *  没法把话送回原会话」的 agent 用的受管入口：校验同轮次能力、只投自己这张会话，
- *  并受会话级预算（15 分钟 3 次）约束，超预算直接拒绝，避免自我循环。 */
+ *  并受会话级预算（15 分钟 3 次）约束，超预算直接拒绝，避免自我循环。
+ *  仅支持普通非 adopt 的 Lark thread/chat/p2p 会话之真人即时活动轮；bot、定时/恢复回合
+ *  以及 principal-lane、deferred/doc/HTTP/headless 等虚拟锚点明确拒绝。 */
 async function cmdSelfContinue(argv: string[]): Promise<void> {
-  const prompt = (argValue(argv, '--prompt') ?? argv.filter(a => !a.startsWith('--')).join(' ')).trim();
-  if (!prompt) {
+  const { parseSelfContinueArgs } = await import('./cli/self-continue-args.js');
+  const parsed = parseSelfContinueArgs(argv);
+  if (!parsed.ok) {
     console.error('用法: botmux self-continue --prompt "继续发布" [--once-key <幂等键>]');
     process.exitCode = 2;
     return;
   }
+  const { prompt, onceKey } = parsed;
   const ctx = findAncestorSessionContext();
   if (!ctx?.sessionId || !ctx.turnId) {
     console.error('✗ self-continue 只能由当前 BotMux 会话的活动轮次调用');
@@ -7825,7 +7829,6 @@ async function cmdSelfContinue(argv: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const onceKey = argValue(argv, '--once-key');
   const response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'self-continue', {
     prompt,
     originTurnId: ctx.turnId,
