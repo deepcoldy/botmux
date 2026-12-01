@@ -23,7 +23,7 @@ import {
 import MarkdownIt from 'markdown-it';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
-const runCaptureCli = createCliCaptureRunner({ fixturePath: fixture, concurrency: 4 });
+const runCaptureCli = createCliCaptureRunner({ fixturePath: fixture });
 const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' };
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 

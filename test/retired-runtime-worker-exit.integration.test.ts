@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { workerTestModules } from './helpers/worker-test-modules.js';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/im/lark/client.js')>()),
@@ -67,6 +68,10 @@ const caller = { requestUserOpenId: 'ou_requester', requestLarkAppId: APP, sende
 
 let previousDataDir: string | undefined;
 let closeContract: (() => void) | undefined;
+
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerTestModules();
+}, 60_000);
 
 afterEach(async () => {
   await cleanUpClaudeHarnesses();

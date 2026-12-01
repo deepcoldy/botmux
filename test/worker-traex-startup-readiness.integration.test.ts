@@ -2,10 +2,10 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { afterEach, beforeAll, expect, it } from 'vitest';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { workerTestModules, useWorkerTestModulesCleanup } from './helpers/worker-test-modules.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -30,16 +30,26 @@ function redraw(rows: string[]): string {
 // has none), so the submit receipt is only visible if the worker follows it.
 type Scenario = 'fresh' | 'resume' | 'loaded-banner' | 'blocked-screens' | 'hostile-first' | 'hostile-dialog' | 'per-bot-home' | 'repository-notice' | 'resumed-repository-notice' | 'resumed-repository-notice-held-idle' | 'native-viewport' | 'native-viewport-loading' | 'native-viewport-race' | 'native-viewport-retry' | 'session-lock' | 'shortcut-only-footer' | 'bare-hint-two-row-footer' | 'truncated-cwd-footer' | 'warning-hint-footer' | 'initialized-single-hint-fresh' | 'initialized-single-hint-resume' | 'provisional-thread-start' | 'provisional-thread-resume' | 'web-protocol-replies' | 'web-protocol-missing-resume' | 'web-color-query-heartbeat';
 
+beforeAll(() => {
+  workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
+}, 60_000);
 useWorkerTestModulesCleanup();
-const runLimited = createConcurrencyLimiter(4);
+const activeCleanups = new Set<() => Promise<void>>();
+afterEach(async () => {
+  const errors: unknown[] = [];
+  for (const cleanup of [...activeCleanups]) {
+    try { await cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw errors[0];
+});
 const tmuxAvailable = probeTmuxFunctional().ok;
 for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
   for (const mode of ['fresh', 'resume', 'loaded-banner', 'blocked-screens', 'hostile-first', 'hostile-dialog', 'per-bot-home', 'repository-notice', 'resumed-repository-notice', 'resumed-repository-notice-held-idle', 'native-viewport', 'native-viewport-loading', 'native-viewport-race', 'native-viewport-retry', 'session-lock', 'shortcut-only-footer', 'bare-hint-two-row-footer', 'truncated-cwd-footer', 'warning-hint-footer', 'initialized-single-hint-fresh', 'initialized-single-hint-resume', 'provisional-thread-start', 'provisional-thread-resume', 'web-protocol-replies', 'web-protocol-missing-resume', 'web-color-query-heartbeat'] as const) {
     if (mode.startsWith('native-viewport') && backendType !== 'tmux') continue;
-    it.concurrent.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `TraeX ${backendType} ${mode}: admits a quiet cursor-painted composer and submits the first input once`,
-      () => runLimited(() => runScenario(backendType, mode)),
-      mode === 'session-lock' ? 120_000 : 90_000,
+      () => runScenario(backendType, mode),
+      mode === 'session-lock' ? 120_000 : 65_000,
     );
   }
 }
@@ -349,6 +359,29 @@ process.send?.({ type: 'worker_ipc_ready' });
       await new Promise(resolveWait => setTimeout(resolveWait, 25));
     }
   }
+  let cleaned = false;
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return;
+    cleaned = true;
+    activeCleanups.delete(cleanup);
+    if (replyTimer) clearInterval(replyTimer);
+    web?.terminate();
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>(resolveExit => child!.once('exit', () => resolveExit()));
+      child.kill('SIGKILL');
+      await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 2_000))]);
+    }
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
+    }
+    if (backendType === 'tmux') {
+      const tmuxErrors = cleanupPrivateTmuxRoot(root, env, [preferredManagedTmuxSocket(env) ?? 'default', 'default']);
+      if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
+    } else {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  activeCleanups.add(cleanup);
   try {
     const options = { cwd: resolve('.'), env, serialization: 'json' as const, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
@@ -500,21 +533,6 @@ process.send?.({ type: 'worker_ipc_ready' });
     expect(readFileSync(inputFile, 'utf8').match(/only-this-traex-startup-input/g)).toHaveLength(1);
     expect(logs.join('')).not.toContain('WARN First prompt hard timeout');
   } finally {
-    if (replyTimer) clearInterval(replyTimer);
-    web?.terminate();
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>(resolveExit => child!.once('exit', () => resolveExit()));
-      child.kill('SIGKILL');
-      await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 2_000))]);
-    }
-    if (existsSync(pidFile)) {
-      try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
-    }
-    if (backendType === 'tmux') {
-      try {
-        execFileSync('tmux', [...tmuxSocketArgs(preferredManagedTmuxSocket(env)), 'kill-server'], { env, stdio: 'ignore' });
-      } catch { /* exited */ }
-    }
-    rmSync(root, { recursive: true, force: true });
+    await cleanup();
   }
 }

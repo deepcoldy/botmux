@@ -37,21 +37,32 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { killPrivateTmuxServer } from '../scripts/test-process-reaper.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { afterEach, beforeAll, expect, it } from 'vitest';
 import { claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
+beforeAll(() => {
+  workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
+}, 60_000);
 useWorkerTestModulesCleanup();
+const activeCleanups = new Set<() => Promise<void>>();
+afterEach(async () => {
+  const errors: unknown[] = [];
+  for (const cleanup of [...activeCleanups]) {
+    try { await cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw errors[0];
+});
 const tmuxAvailable = probeTmuxFunctional().ok;
 
 const FIRST_PROMPT = [
@@ -242,6 +253,22 @@ async function runScenario(
     }
   };
   const run: ScenarioRun = { events: [], messages, logs: '', transcript: '' };
+  let cleaned = false;
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return;
+    cleaned = true;
+    activeCleanups.delete(cleanup);
+    if (existsSync(eventsFile)) run.events = readEvents(eventsFile);
+    run.logs = logs.join('');
+    run.transcript = existsSync(transcript) ? readFileSync(transcript, 'utf8') : '';
+    if (child) await killProcessTree(child);
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
+    }
+    const tmuxErrors = cleanupPrivateTmuxRoot(root, privateTmuxEnv(root), ['default']);
+    if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
+  };
+  activeCleanups.add(cleanup);
   try {
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
@@ -325,19 +352,7 @@ async function runScenario(
     // Let a late retry Enter or a stray write surface before asserting.
     await new Promise(r => setTimeout(r, 2_000));
   } finally {
-    run.events = readEvents(eventsFile);
-    run.logs = logs.join('');
-    run.transcript = existsSync(transcript) ? readFileSync(transcript, 'utf8') : '';
-    // Together with any tmux call it still has in flight: TMUX_TMPDIR goes below.
-    if (child) await killProcessTree(child);
-    if (existsSync(pidFile)) {
-      try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
-    }
-    // Never a bare kill-server: should TMUX_TMPDIR be missing, tmux silently
-    // falls back to /tmp and the host's default server would be the target.
-    const privateSocket = join(root, `tmux-${process.getuid?.() ?? 0}`, 'default');
-    killPrivateTmuxServer('tmux', privateSocket, { env: privateTmuxEnv(root) });
-    rmSync(root, { recursive: true, force: true });
+    await cleanup();
   }
   return run;
 }

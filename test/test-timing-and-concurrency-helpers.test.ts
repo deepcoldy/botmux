@@ -1,3 +1,6 @@
+import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseTestMsEnv } from '../src/utils/timing.js';
 import {
@@ -5,15 +8,18 @@ import {
   TRAEX_FIRST_PROMPT_FAST_POLL_MS,
   TRAEX_FIRST_PROMPT_SLOW_POLL_MS,
 } from '../src/core/traex-first-prompt-readiness.js';
+import { readTraexCatalogWithRetry } from '../src/services/traex-model-catalog-retry.js';
 import {
   decideSessionStartGatedSubmitWarning,
   SUBMIT_GATED_MIN_WAIT_MS,
   SUBMIT_POST_SESSION_START_GRACE_MS,
 } from '../src/services/submit-failure-diagnosis.js';
-import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 
+const tempDirs: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 describe('parseTestMsEnv', () => {
@@ -44,6 +50,26 @@ describe('test-only timer overrides preserve production defaults when unset', ()
     vi.stubEnv('BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS', '300');
     expect(nextTraexFirstPromptPollDelayMs(0, 10_000)).toBe(300);
     expect(nextTraexFirstPromptPollDelayMs(10_000, 10_000)).toBe(TRAEX_FIRST_PROMPT_SLOW_POLL_MS);
+  });
+
+  it('readTraexCatalogWithRetry keeps 30s default retry wait when unset and honors env override when set', async () => {
+    const observedDefault: number[] = [];
+    vi.stubEnv('BOTMUX_TEST_TRAEX_CATALOG_RETRY_WAIT_MS', undefined);
+    await readTraexCatalogWithRetry({
+      read: async () => null,
+      isCurrent: () => true,
+      wait: async ms => { observedDefault.push(ms); },
+    });
+    expect(observedDefault).toEqual([30_000, 30_000]);
+
+    const observedOverride: number[] = [];
+    vi.stubEnv('BOTMUX_TEST_TRAEX_CATALOG_RETRY_WAIT_MS', '1000');
+    await readTraexCatalogWithRetry({
+      read: async () => null,
+      isCurrent: () => true,
+      wait: async ms => { observedOverride.push(ms); },
+    });
+    expect(observedOverride).toEqual([1_000, 1_000]);
   });
 
   it('decideSessionStartGatedSubmitWarning keeps default grace/minWait when unset and honors env overrides when set', () => {
@@ -85,72 +111,41 @@ describe('test-only timer overrides preserve production defaults when unset', ()
   });
 });
 
-describe('createConcurrencyLimiter', () => {
-  it('rejects non-positive or non-integer limits', () => {
-    expect(() => createConcurrencyLimiter(0)).toThrow();
-    expect(() => createConcurrencyLimiter(-1)).toThrow();
-    expect(() => createConcurrencyLimiter(1.5)).toThrow();
+describe('cleanupPrivateTmuxRoot', () => {
+  it('preserves tmuxRoot and reports failure when a live socket cannot be proven dead', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-tmux-cleanup-'));
+    tempDirs.push(root);
+    const uid = process.getuid?.() ?? 0;
+    const sockDir = join(root, `tmux-${uid}`);
+    mkdirSync(sockDir, { recursive: true });
+    writeFileSync(join(sockDir, 'botmux'), '');
+
+    const failures = cleanupPrivateTmuxRoot(root, {}, ['botmux', 'default'], {
+      killServer: (_tmux, socket) => socket.endsWith('/botmux')
+        ? { ok: false, killServerStatus: 42, tmuxFailed: ['inspection_unknown'] }
+        : { ok: false, killServerStatus: 1, tmuxFailed: [] },
+    });
+
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('inspection_unknown');
+    expect(existsSync(root)).toBe(true);
   });
 
-  it('caps active tasks to the configured limit and releases slots on throw', async () => {
-    const runLimited = createConcurrencyLimiter(2);
-    let active = 0;
-    let peak = 0;
+  it('removes tmuxRoot when started sockets prove dead and absent sockets have no failures', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-tmux-cleanup-'));
+    tempDirs.push(root);
+    const uid = process.getuid?.() ?? 0;
+    const sockDir = join(root, `tmux-${uid}`);
+    mkdirSync(sockDir, { recursive: true });
+    writeFileSync(join(sockDir, 'botmux'), '');
 
-    const results = await Promise.allSettled([1, 2, 3, 4, 5].map(id => runLimited(async () => {
-      active += 1;
-      peak = Math.max(peak, active);
-      await new Promise(resolve => setTimeout(resolve, 15));
-      try {
-        if (id === 2) throw new Error('boom');
-        return id * 10;
-      } finally {
-        active -= 1;
-      }
-    })));
-
-    expect(peak).toBe(2);
-    expect(active).toBe(0);
-    expect(results.map(r => (r.status === 'fulfilled' ? r.value : r.reason.message))).toEqual([
-      10, 'boom', 30, 40, 50,
-    ]);
-  });
-
-  it('never exceeds limit when a new task enters synchronously during a queued waiter handoff', async () => {
-    const runLimited = createConcurrencyLimiter(1);
-    let active = 0;
-    let peak = 0;
-    let markStarted!: () => void;
-    const firstStarted = new Promise<void>(resolve => { markStarted = resolve; });
-    let releaseFirst!: () => void;
-
-    const first = runLimited(async () => {
-      active += 1;
-      peak = Math.max(peak, active);
-      markStarted();
-      await new Promise<void>(resolve => { releaseFirst = resolve; });
-      active -= 1;
-    });
-    const queued = runLimited(async () => {
-      active += 1;
-      peak = Math.max(peak, active);
-      await new Promise(resolve => setTimeout(resolve, 10));
-      active -= 1;
+    const failures = cleanupPrivateTmuxRoot(root, {}, ['botmux', 'default'], {
+      killServer: (_tmux, socket) => socket.endsWith('/botmux')
+        ? { ok: true, killServerStatus: 0, tmuxFailed: [] }
+        : { ok: false, killServerStatus: 1, tmuxFailed: [] },
     });
 
-    await firstStarted;
-    // Release first so `queued` is woken, then synchronously enqueue `sneak`
-    // as soon as `first` settles (before `queued` completes).
-    releaseFirst();
-    await first;
-    const sneak = runLimited(async () => {
-      active += 1;
-      peak = Math.max(peak, active);
-      await new Promise(resolve => setTimeout(resolve, 10));
-      active -= 1;
-    });
-    await Promise.all([queued, sneak]);
-    expect(peak).toBe(1);
-    expect(active).toBe(0);
+    expect(failures).toEqual([]);
+    expect(existsSync(root)).toBe(false);
   });
 });

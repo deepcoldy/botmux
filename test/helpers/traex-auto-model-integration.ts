@@ -6,9 +6,8 @@ import { existsSync, lstatSync, unlinkSync, readFileSync, mkdtempSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach } from 'vitest';
-import { killPrivateTmuxServer } from '../../scripts/test-process-reaper.mjs';
-import { preferredManagedTmuxSocket } from '../../src/adapters/backend/tmux-socket.js';
+import { afterEach, beforeAll } from 'vitest';
+import { cleanupPrivateTmuxRoot } from './private-tmux-cleanup.js';
 import { nodeTsRunnerPrefix } from './ts-runner.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
 import { workerTestModules, useWorkerTestModulesCleanup } from './worker-test-modules.js';
@@ -87,12 +86,7 @@ async function cleanupFixtureScope(scope: FixtureCleanupScope): Promise<void> {
     killWorkerTmuxSession(`=${pane}`);
   }
   for (const server of scope.privateTmuxServers.splice(0)) {
-    const uid = process.getuid?.() ?? 0;
-    const managed = preferredManagedTmuxSocket(server.env);
-    for (const sockName of new Set(['default', 'botmux', ...(managed ? [managed] : [])])) {
-      killPrivateTmuxServer('tmux', join(server.root, `tmux-${uid}`, sockName), { env: server.env });
-    }
-    rmSync(server.root, { recursive: true, force: true });
+    cleanupErrors.push(...cleanupPrivateTmuxRoot(server.root, server.env, ['default', 'botmux']));
   }
   for (const item of scope.observedPanes.splice(0)) {
     const receipts = item.messages.flatMap((message, index) => {
@@ -169,14 +163,17 @@ const sharedScope: FixtureCleanupScope = {
   children, roots, panes, privateTmuxServers, observedPanes, contractHandles, contractEvents,
 };
 
-/** Each suite registers the shared worker/pane/contract cleanup once. */
-export function useTraexAutoModelIntegrationCleanup(options: { perTestAfterEach?: boolean } = {}): void {
+/** Each suite registers the shared worker/pane/contract cleanup once, and
+ *  pre-warms the compiled worker snapshot in `beforeAll` so test #1's own
+ *  timeout budget does not pay one-time compilation on loaded CI runners. */
+export function useTraexAutoModelIntegrationCleanup(): void {
+  beforeAll(() => {
+    workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
+  }, 60_000);
   useWorkerTestModulesCleanup();
-  if (options.perTestAfterEach !== false) {
-    afterEach(async () => {
-      await cleanupFixtureScope(sharedScope);
-    });
-  }
+  afterEach(async () => {
+    await cleanupFixtureScope(sharedScope);
+  });
 }
 
 export function rows(path: string): any[] {
@@ -195,12 +192,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
-  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string },
-  isolated = false) {
-  const scope: FixtureCleanupScope = isolated
-    ? { children: [], roots: [], panes: [], privateTmuxServers: [], observedPanes: [], contractHandles: [], contractEvents: [] }
-    : sharedScope;
-  try {
+  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
+  const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   scope.roots.push(root);
   if (observation) writeFileSync(join(root, '.zshrc'), '# Isolated test HOME: suppress first-run shell wizard.\n');
@@ -311,7 +304,9 @@ function idle() {
 }
 function queued(ticked = false) {
   const rank = model === 'core' ? 1590 : model === 'backup' ? 1000 : 10;
-  process.stdout.write('\\x1b[2J\\x1b[H◆ Queued for capacity (20s • esc to interrupt)\\n  └ Too many requests right now. You\\'re in the queue at position ' + rank + '.\\nContext 99% left\\n');
+  // Leading newline keeps the queue banner off row 0 so a 50-row tmux capture
+  // with trailing newline cannot scroll the banner line above the viewport.
+  process.stdout.write('\\x1b[2J\\x1b[H\\n◆ Queued for capacity (20s • esc to interrupt)\\n  └ Too many requests right now. You\\'re in the queue at position ' + rank + '.\\nContext 99% left\\n');
   // Real TraeX ticks its queue elapsed timer every second; one follow-up frame
   // ensures the async headless xterm renderer commits the queue view even if a
   // screen_update tick sampled PTY activity mid-parse.
@@ -500,26 +495,24 @@ setInterval(() => {
   const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND === 'tmux' ? 'tmux' : 'pty';
   let baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (backendType === 'tmux' && !observation) {
-    if (isolated) {
-      const tmuxRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-am-'));
-      baseEnv = privateTmuxEnv(tmuxRoot);
-      delete baseEnv.BOTMUX_TMUX_SOCKET;
-      scope.privateTmuxServers.push({ root: tmuxRoot, env: baseEnv });
-    } else {
-      scope.panes.push(`bmx-${sessionId.slice(0, 8)}`);
-    }
+    const tmuxRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-am-'));
+    baseEnv = privateTmuxEnv(tmuxRoot);
+    delete baseEnv.BOTMUX_TMUX_SOCKET;
+    scope.privateTmuxServers.push({ root: tmuxRoot, env: baseEnv });
   }
   const fastTimingEnv: NodeJS.ProcessEnv = observation ? {} : {
     BOTMUX_TEST_IDLE_QUIESCENCE_MS: '500',
     BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '700',
     BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '250',
-    // Coprime to retryTraexAutoModelAdmission (200ms + capture latency) so the
-    // screen ticker never phase-locks against `isFlushing` on tmux backends.
-    BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '370',
+    // Moderate coprime cadence avoids starving 2-core CI runners with tmux
+    // capture-pane forks while preventing phase-lock against admission retries.
+    BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '670',
     BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '700',
-    BOTMUX_TEST_TRAEX_QUEUE_TIMEOUT_MS: '900',
-    BOTMUX_TEST_TRAEX_BACKUP_CONFIRM_MS: '450',
-    BOTMUX_TEST_TRAEX_SWITCH_COOLDOWN_MS: '900',
+    BOTMUX_TEST_TRAEX_QUEUE_TIMEOUT_MS: '1200',
+    BOTMUX_TEST_TRAEX_BACKUP_CONFIRM_MS: '500',
+    BOTMUX_TEST_TRAEX_SWITCH_COOLDOWN_MS: '1200',
+    BOTMUX_TEST_TRAEX_ADMISSION_RETRY_MS: '500',
+    BOTMUX_TEST_TRAEX_CATALOG_RETRY_WAIT_MS: '1000',
     BOTMUX_TEST_TRAEX_CONTINUATION_GRANT_TIMEOUT_MS: '4000',
     BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '2000',
   };
@@ -703,28 +696,5 @@ if (__realSend) process.send = function (msg, callback) {
     child.send(message);
   };
   return { child, spawnWorker, messages, wait, submissions, launches, release, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
-    sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root,
-    scope,
-    cleanup: () => cleanupFixtureScope(scope) };
-  } catch (error) {
-    if (isolated) await cleanupFixtureScope(scope);
-    throw error;
-  }
-}
-
-/** Run one test against an isolated fixture with private cleanup in finally,
- *  safe for `it.concurrent` suites. */
-export async function withIsolatedFixture(
-  args: Parameters<typeof fixture>,
-  fn: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
-): Promise<void> {
-  const padded = [...args] as any[];
-  while (padded.length < 20) padded.push(undefined);
-  padded[20] = true;
-  const f = await (fixture as (...a: any[]) => ReturnType<typeof fixture>)(...padded);
-  try {
-    await fn(f);
-  } finally {
-    await f.cleanup();
-  }
+    sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }
