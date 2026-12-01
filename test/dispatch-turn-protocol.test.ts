@@ -62,9 +62,9 @@ describe('dispatch completion protocol as hidden turn context', () => {
     await deliver(async () => 'om_kickoff');
     const context = await inbound();
     const inlineFooter = buildDispatchCompletionBrief({ brief: '', dispatchRootId: 'om_root',
-      exactReportRootEnabled: true, sameTopicSendEnabled: false }).trim();
+      exactReportRootEnabled: true, sameTopicSendEnabled: false, kickoffId: 'om_kickoff' }).trim();
     expect(context).toContain(inlineFooter);
-    expect(context).toContain('botmux report --dispatch-root om_root "子项目完成 + 产出位置/摘要"');
+    expect(context).toMatch(/botmux report --dispatch-root om_root --dispatch-kickoff om_kickoff\b/);
     expect(context).toContain('不要在本话题 @ 来源 bot');
   });
 
