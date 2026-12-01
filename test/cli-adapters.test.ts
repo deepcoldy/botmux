@@ -2034,6 +2034,8 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).toContain('ou_x');
     expect(args).toContain('--locale');
     expect(args).toContain('zh');
+    expect(args).not.toContain('--no-transport');
+    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
   });
 
   it('ignores model (mircli model is a global file, not a flag)', () => {

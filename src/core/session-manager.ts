@@ -1,3 +1,4 @@
+import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
@@ -29,7 +30,7 @@ import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } fr
 import { logger } from '../utils/logger.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
-import { createCliAdapterSync, resolveCommandReal } from '../adapters/cli/registry.js';
+import { createCliAdapterSync, resolveCommandReal, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { precheckTraexRuntime, traexLaunchUsesSharedRuntimeGate } from '../services/traex-runtime-gate.js';
 import { releaseDirForExecutable } from '../services/traex-runtime-snapshot.js';
@@ -46,7 +47,8 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
-import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+export { needsFollowUpSessionIdMarker };
 import { usesLarkToolBinding } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
@@ -262,6 +264,7 @@ async function resumeRestoredPendingRepoSetup(
       anchor,
       localeForBot(ds.larkAppId),
       bot.config.worktreeMultiPicker,
+      undefined, recentRepoChoices(ds, projects),
     );
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = ds.scope === 'thread'
@@ -1510,7 +1513,7 @@ type NewTopicOpts = {
 };
 
 type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role'
-  | 'summaryMemory' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
+  | 'summaryMemory' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
   | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
@@ -1599,7 +1602,10 @@ function buildNewTopicBlocks(
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
     return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
   }
-  const adapter = createCliAdapterSync(cliId, cliPathOverride);
+  const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
+    ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
+    : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, cliPathOverride);
   if (adapter.inputEnvelope === 'service-user') {
     // service-user 适配器（ebsd）自带完整外壳，不参与分块：包成单块返回，
     // join 后与历史字符串逐字一致；hook 模式下该块不在 ENVELOPE_KEYS 里，
@@ -1747,6 +1753,14 @@ function buildNewTopicBlocks(
     larkAppId: opts?.larkAppId,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
+  // once in their system prompt / runner instructions; inline-prompt CLIs get
+  // it once here on the opening turn (and on cold refork) instead of repeating
+  // it on every follow-up. buildBotmuxShellHints already appends the full
+  // no_local_addresses rule when hideLocalAddresses is enabled.
+  const formattingBlock = !adapter.injectsSessionContext && !noTransport && cliId !== 'mira'
+    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale, compactTraexRpcContext ? hideLocalAddressesFor(opts?.larkAppId) : false)}</botmux_formatting>`
+    : '';
   const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = renderChatContextBlock(opts?.chatContext);
@@ -1815,6 +1829,7 @@ function buildNewTopicBlocks(
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   }
   if (summaryMemoryBlock) blocks.push({ key: 'summaryMemory', text: summaryMemoryBlock });
+  if (formattingBlock) blocks.push({ key: 'formatting', text: formattingBlock });
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
   if (groupJoinContextBlock) blocks.push({ key: 'groupJoin', text: groupJoinContextBlock });
   if (chatContextPolicyBlock) blocks.push({ key: 'chatContextPolicy', text: chatContextPolicyBlock });
@@ -2117,7 +2132,31 @@ type FollowUpOpts = {
    *  native thread already accepted happens only at the worker's RPC write
    *  edge, never in a payload that is queued, persisted or re-forked. */
   traexRpcContext?: true;
+  /** Set by `buildReforkCliInput` when re-spawning a dead/suspended worker:
+   *  for non-`injectsSessionContext` CLIs, re-declares `<botmux_formatting>`
+   *  and `<session_id>` once on the respawned turn instead of repeating them
+   *  on every ordinary live follow-up. */
+  isRefork?: boolean;
 };
+
+function followUpFormattingBlock(
+  opts: Pick<FollowUpOpts, 'cliId' | 'larkAppId' | 'locale' | 'isAdoptMode' | 'isRefork'> | undefined,
+  state: { noTransport: boolean; injectsSessionContext: boolean },
+): string {
+  if (state.noTransport || opts?.cliId === 'mira') return '';
+  const hideLocal = hideLocalAddressesFor(opts?.larkAppId);
+  if (opts?.isRefork && !opts.isAdoptMode && !state.injectsSessionContext) {
+    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocal)}</botmux_formatting>`;
+  }
+  // Ordinary follow-ups omit the static Feishu emphasis rule (declared once at
+  // session start via system prompt or opening turn). Keep only the opt-in
+  // hideLocalAddresses one-line reminder so toggling the switch takes effect
+  // immediately on already-running sessions.
+  if (hideLocal) {
+    return `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, opts?.locale)}</botmux_formatting>`;
+  }
+  return '';
+}
 
 function resolveFollowUpAttentionSupport(
   sessionId: string,
@@ -2191,12 +2230,17 @@ function buildFollowUpBlocks(
     larkAppId: opts?.larkAppId,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
-  const formattingBlock = opts?.cliId !== 'mira' && !noTransport
-    ? `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocalAddressesFor(opts?.larkAppId))}</botmux_formatting>`
-    : '';
-  const skipSessionId = opts?.isAdoptMode || (opts?.cliId
-    ? createCliAdapterSync(opts.cliId, opts.cliPathOverride).injectsSessionContext
-    : false);
+  const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
+    ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
+    : opts?.cliId;
+  const injectsSessionContext = effectiveCliId
+    ? createCliAdapterSync(effectiveCliId, opts?.cliPathOverride).injectsSessionContext === true
+    : false;
+  const formattingBlock = followUpFormattingBlock(opts, { noTransport, injectsSessionContext });
+  const includeSessionId = !opts?.isAdoptMode
+    && !injectsSessionContext
+    && (opts?.isRefork === true || needsFollowUpSessionIdMarker(opts?.cliId));
+  const needsInlineCredentialBoundary = !opts?.isAdoptMode && !injectsSessionContext;
 
   // Put stable context before the user's turn. Follow the new-topic order for
   // shared blocks: stable role first, then session id. The whiteboard block is
@@ -2204,11 +2248,11 @@ function buildFollowUpBlocks(
   // before <user_message> — consistent with new-topic/refork — not after the
   // user's text. Per-turn attribution (sender/attachments/mentions) stays after.
   if (roleBlock) blocks.push({ key: 'role', text: roleBlock });
-  if (!skipSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
+  if (includeSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   {
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
-    if (noTransport && !skipSessionId && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    if (noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2251,8 +2295,16 @@ function buildFollowUpBlocks(
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
 
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
+  // In transcript mode the daemon automatically routes the final reply back to
+  // the session chat, so same-chat `<message_location>` is redundant noise.
+  // Cross-chat followed replies (`crossChatOrigin`) carry `<cross_chat_reply_hint>`
+  // to prevent replying to the wrong group, so they MUST be kept even in
+  // transcript or bare mode. `send` mode keeps `<message_location>` unchanged.
+  const hasCrossChatOrigin = Boolean(opts?.messageLocation?.crossChatOrigin);
   const messageLocation = renderInboundMessageLocation(opts?.messageLocation);
-  if (messageLocation && !bare) blocks.push({ key: 'messageLocation', text: messageLocation });
+  if (messageLocation && (!transcript || hasCrossChatOrigin)) {
+    blocks.push({ key: 'messageLocation', text: messageLocation });
+  }
 
   // A positive system/opening prompt is process/session-lived and may predate a
   // later managed VC or document-comment turn. Put an authoritative negative
@@ -2757,7 +2809,7 @@ function finalizeCliTurnInput(
 }
 
 /** Follow-up counterpart of buildNewTopicCliInput. */
-export function buildFollowUpCliInput(
+function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
@@ -2842,9 +2894,10 @@ export function buildFollowUpCliInput(
     );
   }
   const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
-  const formattingBlock = sessionIsNoTransport(opts.larkAppId, opts.chatId)
-    ? ''
-    : `<botmux_formatting>${feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId))}</botmux_formatting>`;
+  const formattingBlock = followUpFormattingBlock(opts, {
+    noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
+    injectsSessionContext: true,
+  });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts.whiteboardId,
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
@@ -2880,6 +2933,14 @@ export function buildFollowUpCliInput(
       attachments: opts.attachments,
     }),
   }, content, opts);
+}
+
+export function buildFollowUpCliInput(
+  content: string,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): CliTurnPayload {
+  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
 }
 
 /**
@@ -3057,7 +3118,97 @@ export function buildReforkCliInput(
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
     traexRpcContext: traexRpcContextForSession(ds, opts?.cliId),
+    isRefork: true,
   });
+}
+
+function insertReforkDeclarations(content: string, declarations: readonly string[]): string {
+  if (declarations.length === 0) return content;
+  const rendered = declarations.join('\n\n');
+  // Keep stable role context first, matching buildFollowUpBlocks. All other
+  // existing blocks and the user body remain byte-identical and in place.
+  const roleClose = content.startsWith('<role') ? content.indexOf('</role>') : -1;
+  if (roleClose >= 0) {
+    const end = roleClose + '</role>'.length;
+    return `${content.slice(0, end)}\n\n${rendered}${content.slice(end)}`;
+  }
+  return `${rendered}\n\n${content}`;
+}
+
+/**
+ * Restore the once-per-process declarations on a persisted follow-up only when
+ * it is actually cold-forked. The live payload stays slim. This covers both a
+ * native resume and a fresh start of an existing/empty-started session.
+ *
+ * This boundary deliberately accepts the whole CliTurnPayload instead of
+ * rebuilding from the raw user text: queued activation, XPI and recovery records
+ * retain attachments, structured Codex input, hook envelopes and caller metadata
+ * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
+ * native commands; registry-only provider input is exact provider control text.
+ */
+export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
+  if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
+  const bot = getBot(ds.larkAppId);
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+  if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
+  const effectiveCliId = cliId === 'dsh'
+    ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
+    : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride);
+  if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
+
+  const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
+  const sessionMarker = `<session_id>${xmlEscape(ds.session.sessionId)}</session_id>`;
+  const userEnvelopeAt = input.content.indexOf('<user_message>');
+  const leading = userEnvelopeAt >= 0 ? input.content.slice(0, userEnvelopeAt) : input.content;
+  // A refork builder emits session_id first or directly after role. Restrict the
+  // idempotence check to that structural position so bare user prose quoting the
+  // same UUID cannot suppress the real declaration.
+  const hasSessionMarker = input.content.startsWith(sessionMarker)
+    || (input.content.startsWith('<role') && leading.includes(sessionMarker));
+  const formatting = followUpFormattingBlock({
+    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
+  }, { noTransport, injectsSessionContext: false });
+  const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
+  const formattingMatch = formattingPattern.exec(input.content);
+  // Only the structured header may be rewritten. Bare turns have no reliable
+  // user-body delimiter, so conservatively leave any existing formatting-shaped
+  // text untouched and prepend the full declaration when it is absent.
+  const hasHeaderFormatting = formattingMatch !== null
+    && userEnvelopeAt >= 0 && formattingMatch.index < userEnvelopeAt;
+  const hasFullFormatting = !!formatting && (userEnvelopeAt >= 0
+    ? leading.includes(formatting)
+    : input.content.includes(formatting));
+  const declarations = [
+    ...(!hasSessionMarker ? [sessionMarker] : []),
+    ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
+  ];
+  let content = insertReforkDeclarations(input.content, declarations);
+  // A non-bare live payload may carry the one-line hideLocalAddresses reminder
+  // in its structured header. Cold-fork replaces that header block with the
+  // complete declaration, never a same-shaped block inside the user body.
+  if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
+  if (content === input.content) return input;
+
+  const upgraded = { ...input, content };
+  if (ds.lastCliInput === input.content) ds.lastCliInput = content;
+  let sessionChanged = false;
+  if (ds.session.lastCliInput === input.content) {
+    ds.session.lastCliInput = content;
+    sessionChanged = true;
+  }
+  if (ds.session.queuedActivationInput === input) {
+    ds.session.queuedActivationInput = upgraded;
+    sessionChanged = true;
+  }
+  for (const entry of ds.session.queuedActivationTail ?? []) {
+    if (entry.cliInput === input) {
+      entry.cliInput = upgraded;
+      sessionChanged = true;
+    }
+  }
+  if (sessionChanged) sessionStore.updateSession(ds.session);
+  return upgraded;
 }
 
 /**
@@ -3132,7 +3283,13 @@ export function rememberLastCliInput(
   ds.suppressRecoveryCard = undefined;
   ds.lastUserPrompt = userPrompt;
   const normalized = typeof cliInput === 'string' ? { content: cliInput } : cliInput;
+  const dsInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.lastCliInput === normalized.content && ds.lastCliInputIsFollowUp === true);
+  const sessionInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.session.lastCliInput === normalized.content && ds.session.lastCliInputIsFollowUp === true);
   ds.lastCliInput = normalized.content;
+  if (dsInputIsFollowUp) ds.lastCliInputIsFollowUp = true;
+  else delete ds.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.lastHookEnvelope;
   ds.lastCliInputTurnId = inputTurnId;
@@ -3156,6 +3313,8 @@ export function rememberLastCliInput(
   else delete ds.lastCodexAppInput;
   ds.session.lastUserPrompt = userPrompt;
   ds.session.lastCliInput = normalized.content;
+  if (sessionInputIsFollowUp) ds.session.lastCliInputIsFollowUp = true;
+  else delete ds.session.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.session.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.session.lastHookEnvelope;
   ds.session.lastCliInputTurnId = inputTurnId;
@@ -6901,7 +7060,7 @@ async function forkOrShowRepoCard(
     const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
     const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions()) : [];
     if (projects.length > 0) {
-      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker);
+      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
       const { sendMessage } = await import('../im/lark/client.js');
       ds.pendingRepo = true;
       ds.pendingPrompt = userContent;

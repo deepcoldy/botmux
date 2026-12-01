@@ -1097,6 +1097,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
   let cachedBin: string | undefined;
   return {
     id: variant.id,
+    // Only the captured Claude billing notice; other family variants retain
+    // their existing blocking-page policy. No permission mode is changed.
+    ...(variant.id === 'claude-code' ? { stuckPageFamily: 'claude' as const } : {}),
     mcpGateway: {
       configPath: variant.stateJsonPath,
       format: 'claude-json',

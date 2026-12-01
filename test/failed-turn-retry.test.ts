@@ -31,6 +31,14 @@ describe('buildFailedTurnRecord', () => {
     });
   });
 
+  it('retains follow-up provenance for a later cold retry', () => {
+    const record = buildFailedTurnRecord(
+      { turnId: 't-follow-up', status: 'failed' },
+      { userPrompt: 'continue', cliInput: '<botmux_reminder>slim</botmux_reminder>', isFollowUp: true },
+    );
+    expect(record?.isFollowUp).toBe(true);
+  });
+
   it('returns undefined when there is no CLI input to re-inject', () => {
     expect(buildFailedTurnRecord(
       { turnId: 't1', status: 'failed' },

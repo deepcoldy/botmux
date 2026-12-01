@@ -436,7 +436,7 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   // ───────────────────── stage: 每条新消息 (followup) ──────────────────────
 
   { key: 'ai.followup.reminder', block: 'followup', stage: 'followup', label: '续轮提醒（默认）', kind: 'editable' },
-  { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'followup', label: '飞书安全强调格式', kind: 'editable' },
+  { key: 'ai.followup.feishu_safe_emphasis', block: 'followup', stage: 'new', stages: ['followup'], label: '飞书安全强调格式', kind: 'editable' },
   {
     key: 'ai.followup.no_local_addresses', block: 'followup', stage: 'followup', kind: 'editable',
     label: '飞书回复：用户可访问的地址（每轮一句）',

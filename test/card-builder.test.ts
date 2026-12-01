@@ -2482,6 +2482,15 @@ describe('buildRepoSelectCard', () => {
       return card.elements.filter((e: any) => e.tag === 'note').map((e: any) => e.elements[0].content);
     }
 
+    it('omits recent choices when they would push even the minimum picker over budget', () => {
+      const large = manyProjects(4);
+      for (const project of large.slice(1)) project.path += '仓'.repeat(9_000);
+      const json = buildRepoSelectCard(large, '/repo', 'om_root', 'zh', false, undefined, large.slice(1));
+      expect(Buffer.byteLength(json)).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+      expect(json).toContain(large[0].path);
+      expect(json).not.toContain('最近使用');
+    });
+
     it('keeps an oversized scan under the byte budget', () => {
       const json = buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root');
       expect(Buffer.byteLength(json, 'utf-8')).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
