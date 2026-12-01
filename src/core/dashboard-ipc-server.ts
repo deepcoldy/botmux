@@ -4356,7 +4356,7 @@ ipcRoute('POST', '/api/tmux-upgrade/suspend-idle', async (req, res) => {
  *  capability 只证明「我是这个会话当前这一轮的 CLI」——绑定 URL sessionId，
  *  拿到别的 sessionId 也伪造不了它的 capability。会话不存在时对未签名调用方
  *  同样回 origin_unproven，不提供「哪些 sessionId 活跃」的探针。 */
-function sessionCliIpcAuth(
+export function sessionCliIpcAuth(
   req: IncomingMessage,
   ds: DaemonSession | undefined,
   sessionId: string,
