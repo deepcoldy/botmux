@@ -61,7 +61,7 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
       return bridge ? [bridge.readonlyRoot] : [];
     },
 
-    buildArgs({ sessionId, workingDir, botName, botOpenId, larkAppId, locale, model, turnTimeoutMs, dshProfile }) {
+    buildArgs({ sessionId, resume, resumeSessionId, workingDir, botName, botOpenId, larkAppId, locale, model, turnTimeoutMs, dshProfile }) {
       // Pre-create the native dsh home + sessions subdir in the real HOME
       // before the worker enters the sandbox: the sandbox's keepExisting
       // filter drops authPaths that don't exist yet, and the runner can't
@@ -77,6 +77,10 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
         '--session-id', sessionId,
         '--dsh-bin', (cachedDshBin ??= resolveCommandReal(rawDshBin)),
       ];
+      if (resume) {
+        args.push('--resume');
+        pushOpt(args, '--resume-session-id', resumeSessionId);
+      }
       pushOpt(args, '--cwd', workingDir);
       // Native gateway core: display name only, never an open_id (runnerIdentityArgs).
       args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
