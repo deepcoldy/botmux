@@ -1,3 +1,4 @@
+import { normalizeSessionWaiting } from '../../core/session-wait-state.js';
 import { normalizeExecutionActivity } from '../../core/execution-activity.js';
 // 会话任务状态的展示文案：看板卡片、表格状态、状态筛选共用。推导本身在 core/session-task-status。
 import {
@@ -62,10 +63,16 @@ export function sessionExecutionActivityText(raw: unknown, now: number = Date.no
   return label + elapsed + progress;
 }
 
+export function sessionWaitingText(raw: unknown, now = Date.now()): string | undefined {
+  const waiting = normalizeSessionWaiting(raw, now);
+  return waiting ? `${t(`sessions.wait.${waiting.reason}`)} · ${t('sessions.wait.elapsed', { seconds: waiting.elapsedSeconds })}` : undefined;
+}
+
 /** 表格状态列：任务状态短语，休眠会话补一个「休眠」。 */
-export function sessionTaskStatusText(row: Record<string, any>): string {
+export function sessionTaskStatusText(row: Record<string, any>, now?: number): string {
   const status = deriveSessionTaskStatus(row);
-  const label = taskStatusLabel(status) + (status.kind === 'working' ? ` · ${sessionExecutionActivityText(row.executionActivity)}` : '');
+  const waiting = row.status === 'closed' ? undefined : sessionWaitingText(row.waiting, now);
+  const label = waiting ?? (taskStatusLabel(status) + (status.kind === 'working' ? ` · ${sessionExecutionActivityText(row.executionActivity)}` : ''));
   return row.status === 'dormant' ? `${label} · ${t('sessions.status.dormant')}` : label;
 }
 
@@ -76,7 +83,9 @@ export interface TaskCardLine {
 }
 
 /** 看板卡片上的状态行；空闲与已关闭不占行。 */
-export function sessionTaskCardLine(status: SessionTaskStatus, now: number = Date.now(), activity?: unknown): TaskCardLine | null {
+export function sessionTaskCardLine(status: SessionTaskStatus, now: number = Date.now(), activity?: unknown, waiting?: unknown): TaskCardLine | null {
+  const wait = status.kind === 'closed' ? undefined : sessionWaitingText(waiting, now);
+  if (wait) return { tone: status.kind === 'needs_you' ? 'need' : 'work', label: wait };
   switch (status.kind) {
     case 'needs_you':
       return { tone: 'need', label: needsYouReasonLabel(status.reason), ...(status.detail ? { detail: status.detail } : {}) };

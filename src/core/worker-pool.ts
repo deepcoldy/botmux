@@ -58,6 +58,8 @@ import { deploymentContinuationAuthority } from './deployment-continuation-autho
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
+import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
+import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
 import { captureCodexCleanupRelease, type CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
@@ -2688,11 +2690,16 @@ export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined 
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= Date.now() ? { due: true } : {}) };
   }
+  const waiting = sessionWaiting(ds);
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const observed = sessionExecutionActivity(ds);
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
-  return streamCardExecutionLabel(cliId, observed, notifyQueue) ?? idleCardLabel(ds);
+  const activity = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (waiting && (waiting.reason !== 'model_capacity' || notifyQueue)) {
+    return activity ? { ...activity, waiting } : { waiting };
+  }
+  return activity ?? idleCardLabel(ds);
 }
 
 /** Push the current-turn execution observation to Dashboard rows. `null`
@@ -2701,7 +2708,23 @@ export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined 
 function publishExecutionActivityPatch(ds: DaemonSession): void {
   const row = composeRowFromActive(ds, { includeTokenUsage: false });
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
-    patch: { executionActivity: row.executionActivity ?? null, ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}) } } });
+    patch: { executionActivity: row.executionActivity ?? null,
+        waiting: row.waiting ?? null, ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}) } } });
+}
+
+function publishWaitingPatch(ds: DaemonSession): void {
+  dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
+    patch: { waiting: sessionWaiting(ds) ?? null } } });
+}
+
+/** Presentation-only edge fan-out. A telemetry/repaint failure must never block admission. */
+function publishWaitingStateChange(ds: DaemonSession): void {
+  try { publishWaitingPatch(ds); }
+  catch (error) { logger.debug(`[${tag(ds)}] Waiting Dashboard update failed: ${String(error)}`); }
+  try {
+    syncUsageRefreshTimer(ds);
+    refreshStreamingCardUsage(ds, { stateChange: true });
+  } catch (error) { logger.debug(`[${tag(ds)}] Waiting card update failed: ${String(error)}`); }
 }
 
 const TURN_EXPLICIT_MENTION_MAX = 64;
@@ -3045,21 +3068,38 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   try {
     if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
       const label = streamCardLabel(ds);
-      return !!label && typeof label === 'object' && 'activity' in label;
+      return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
     }
   } catch { /* missing config → default streaming → allowed */ }
   return true;
 }
 
-/** Re-render the current streaming card with the freshest usage snapshot. The
+/** Waiting paint has its own eligibility: no worker, native usage transcript,
+ *  or working status is required. It rides the SAME bounded 12s scheduler as
+ *  usage so enabling both never doubles Feishu PATCH traffic. */
+function waitingRefreshShouldRun(ds: DaemonSession): boolean {
+  if (ds.session.status !== 'active' || streamingCardDisabled(ds) || ds.suppressRecoveryCard
+    || ds.streamCardPending || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
+  const label = streamCardLabel(ds);
+  if (!label || typeof label !== 'object' || !('waiting' in label) || !label.waiting) return false;
+  return sessionWaitingMatchesCardStatus(label.waiting.reason, effectiveCardRenderStatus(ds));
+}
+
+/** Re-render the current streaming card with usage and/or waiting timing. The
  *  interval tick is self-correcting: if the session no longer qualifies (turn
  *  settled, card gone, limit, etc.) it clears its own timer, bounding any missed
- *  explicit clear to a single interval. Reads with fresh:true so the periodic
- *  PATCH actually beats the cost reader's 15s reparse throttle. */
-export function refreshStreamingCardUsage(ds: DaemonSession): void {
-  if (!usageRefreshShouldRun(ds)) {
+ *  explicit clear to a single interval. Only a usage-qualified periodic tick
+ *  reads with fresh:true; waiting-only ticks reuse the cached usage snapshot. */
+export function refreshStreamingCardUsage(ds: DaemonSession, options?: { stateChange?: boolean }): void {
+  const usage = usageRefreshShouldRun(ds);
+  const waiting = waitingRefreshShouldRun(ds);
+  if (!usage && !waiting) {
     clearUsageRefreshTimer(ds);
-    return;
+    // State edges still repaint when usage is hidden, startup is pending, or
+    // the CLI has no native usage transcript. Keep exact card handoff fences.
+    if (!options?.stateChange || ds.session.status !== 'active' || streamingCardDisabled(ds)
+      || ds.suppressRecoveryCard || ds.streamCardPending || !ds.streamCardId
+      || ds.streamCardId === CARD_POSTING_SENTINEL) return;
   }
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
@@ -3084,9 +3124,9 @@ export function refreshStreamingCardUsage(ds: DaemonSession): void {
     cardUsageLimit(ds),
     writableTerminalLinkFor(ds),
     isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
-    // fresh:true — the whole point of the tick is to break the 15s throttle so
-    // the total/turn usage actually climbs on-screen every interval.
-    getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
+    // A periodic usage tick bypasses the reparse throttle. Waiting-only ticks
+    // and state edges reuse the cached snapshot and never force transcript I/O.
+    getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: usage && !options?.stateChange }),
     sessionRuntimeDisplayName(ds, botCfg),
     // Keep the Fast tier badge alive across the periodic refresh: this render
     // path fires every 12s while a turn works, so omitting it would drop the
@@ -3101,7 +3141,9 @@ export function refreshStreamingCardUsage(ds: DaemonSession): void {
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
   );
-  scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: ds.lastScreenStatus ?? 'working' });
+  scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: waiting && !usage
+    ? effectiveCardRenderStatus(ds)
+    : ds.lastScreenStatus ?? 'working' });
 }
 
 function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
@@ -3115,7 +3157,7 @@ function flushPendingCodexServiceTierPatch(ds: DaemonSession): void {
  *  lastScreenStatus assignment or streaming-card lifecycle change. This is the
  *  single choke point that makes the timer a state-boundary invariant. */
 export function syncUsageRefreshTimer(ds: DaemonSession): void {
-  if (usageRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
+  if (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds)) armUsageRefreshTimer(ds);
   else clearUsageRefreshTimer(ds);
 }
 
@@ -5522,7 +5564,11 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     ds.usageLimitPersistPending = true;
     persistStreamCardState(ds);
     ds.usageLimitPersistPending = false;
-    if (!wasReady) scheduleUsageLimitCardPatch(ds);
+    if (!wasReady) {
+      publishWaitingPatch(ds);
+      syncUsageRefreshTimer(ds);
+      scheduleUsageLimitCardPatch(ds);
+    }
     return;
   }
 
@@ -5544,6 +5590,8 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
     } catch (error) {
       logger.warn(`Usage-limit retry state persistence failed: ${error instanceof Error ? error.message : error}`);
     }
+    publishWaitingPatch(ds);
+    syncUsageRefreshTimer(ds);
     scheduleUsageLimitCardPatch(ds);
   }, delayMs);
 }
@@ -22731,6 +22779,13 @@ function forkWorkerPrepared(
     }
   }
   const admission = checkWorkerAdmission(readGlobalConfig().worker);
+  if (admission.allowed) {
+    let recoveringMemoryWait = false;
+    try { recoveringMemoryWait = sessionWaiting(ds)?.reason === 'host_memory'; }
+    catch (error) { logger.debug(`[${tag(ds)}] Waiting recovery probe failed: ${String(error)}`); }
+    clearMemoryWaiting(ds);
+    if (recoveringMemoryWait) publishWaitingStateChange(ds);
+  }
   for (const warning of admission.pressure.warnings) {
     if (hostPressureWarningsLogged.has(warning)) continue;
     hostPressureWarningsLogged.add(warning);
@@ -22738,6 +22793,8 @@ function forkWorkerPrepared(
   }
   if (!admission.allowed) {
     const notifyBlocked = (decision: WorkerAdmissionDecision, reclaimed: number): void => {
+      recordMemoryWaiting(ds, opts.memoryNoticeAudience === 'owner-only' ? initTurnId : fallbackTurnId(ds, initTurnId));
+      publishWaitingStateChange(ds);
       const reason = decision.reasons.join('; ');
       logger.warn(`[${tag(ds)}] Worker admission blocked by memory pressure: ${reason}`);
       if (reclaimed > 0) logger.info(`[${tag(ds)}] Memory admission reclaimed ${reclaimed} idle session(s)`);
@@ -22749,7 +22806,8 @@ function forkWorkerPrepared(
       // A missing turn id does not prove a background fork: voice-card actions
       // and terminal/dashboard wakes rely on the session's current reply target.
       const blockedTurnId = fallbackTurnId(ds, initTurnId);
-      const retry = tr('worker.memory_admission_unavailable', undefined, botLocale(botCfg));
+      const retry = tr('card.wait.host_memory', undefined, botLocale(botCfg)) + ' · '
+        + tr('card.wait.hint.host_memory', undefined, botLocale(botCfg));
       if (opts.onAdmissionBlocked) {
         opts.onAdmissionBlocked({
           content: retry,
@@ -26592,6 +26650,8 @@ function setupWorkerHandlers(
           if (msg.turnId) promoteTypeAheadPromptTurn(ds, msg.turnId);
           if (msg.turnId) activateStartingCardHealth(ds, msg.turnId);
           if (cardWasWaiting && !streamingCardTurnQueued(ds)) {
+            publishWaitingPatch(ds);
+            syncUsageRefreshTimer(ds);
             // The waiting turn has become the terminal producer. Repaint even
             // when the worker remains working→working and no status edge would
             // otherwise wake the card: this immediately removes the predecessor
@@ -26932,9 +26992,13 @@ function setupWorkerHandlers(
             execution.lastDashboardPublishedAtMs = Date.now();
             publishExecutionActivityPatch(ds);
           }
-          if (changed && sessionCliId(ds, getBot(ds.larkAppId).config) === 'traex') {
-            syncUsageRefreshTimer(ds);
-            refreshStreamingCardUsage(ds);
+          if (changed) {
+            try {
+              syncUsageRefreshTimer(ds);
+              refreshStreamingCardUsage(ds, { stateChange: true });
+            } catch (error) {
+              logger.debug(`[${t}] Waiting presentation update failed: ${String(error)}`);
+            }
           }
         }
         cliNotices.progress(msg.turnId, msg.dispatchAttempt, workerGeneration, msg.stage);
@@ -27923,6 +27987,7 @@ function setupWorkerHandlers(
         // 2026-09-11-command-router §5). The generation counter is monotonic —
         // clears below never touch it — so a cascade sequencer can capture it
         // and wait for the NEXT set instead of trusting a stale `true`.
+        const waitingBeforeReady = sessionWaiting(ds);
         ds.cliReady = true;
         ds.cliReadyGeneration = (ds.cliReadyGeneration ?? 0) + 1;
         if (ds.lastScreenStatus === 'interrupted' && !ds.cliStartupFailureReason) {
@@ -27943,6 +28008,7 @@ function setupWorkerHandlers(
             sessionStore.updateSession(ds.session);
           }
         }
+        if (waitingBeforeReady?.reason === 'cli_start') publishWaitingStateChange(ds);
         logger.info(`[${t}] ${sessionCliDisplayName(ds, botCfg)} is ready for input`);
         backendOutage.onPromptReady(ds.session.sessionId);
         // 到了 prompt 不等于恢复健康：CLI 可能每收到一条（被重投的）输入就退出，
@@ -28779,6 +28845,7 @@ function setupWorkerHandlers(
         const prevBackgroundTaskCount = ds.backgroundTaskCount;
         const prevActiveTurnSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
         const prevLabel = streamCardLabel(ds);
+        const prevWaiting = sessionWaiting(ds);
         const prevActivity = typeof prevLabel === 'object' && 'activity' in prevLabel ? prevLabel.activity : undefined;
         ds.lastScreenContent = msg.content;
         ds.lastScreenStatus = projectedScreenStatus;
@@ -28924,11 +28991,20 @@ function setupWorkerHandlers(
         // live card + UI gates); only the clear needs to be unconditional here.
         if (ds.lastScreenStatus !== 'working') clearUsageRefreshTimer(ds);
 
+        const nextWaiting = sessionWaiting(ds);
+        const waitingChanged = prevWaiting?.reason !== nextWaiting?.reason
+          || prevWaiting?.sinceMs !== nextWaiting?.sinceMs;
+
         // Dashboard: publish a patch only when status truly transitioned, so
         // SSE clients reflect real state changes (starting → working → idle)
         // without flooding on every PTY tick. The screen analyzer is the
         // upstream debouncer — by the time we get here, status flips are
         // already coarse-grained.
+        if (!stalePostTerminalBusy && waitingChanged && prevStatus === ds.lastScreenStatus) {
+          // Capacity/activity can change while status remains working. Publish
+          // the shared observation even when card notification is disabled.
+          publishExecutionActivityPatch(ds);
+        }
         if (prevStatus !== ds.lastScreenStatus) {
           ds.lastPublishedActiveTurnSilentSchedule = nextActiveTurnSilentSchedule;
           // fresh:true —— 这是「状态边沿触发的 refresh 读」，transcript 此刻刚追加完
@@ -28957,6 +29033,7 @@ function setupWorkerHandlers(
                 // Leaving working clears the previous turn's activity; entering it
                 // carries the new turn's (null survives JSON, undefined would not).
                 executionActivity: dashboardRow.executionActivity ?? null,
+                waiting: dashboardRow.waiting ?? null,
                 // Live background work is also a kanban keep-on-board fact.
                 // Null clears an earlier count when the worker stops reporting it.
                 backgroundTaskCount: ds.backgroundTaskCount ?? null,
@@ -29658,6 +29735,7 @@ function setupWorkerHandlers(
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
                 busySinceAt: ds.busySinceAt ?? null,
+                waiting: sessionWaiting(ds) ?? null,
               },
             },
           });
