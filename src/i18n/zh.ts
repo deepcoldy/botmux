@@ -1537,7 +1537,6 @@ export const messages: Record<string, string> = {
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
   'ai.routing.intro': '你在飞书（Lark）会话中。用户看不到终端输出，必须用 `botmux send` 发送回复。',
-  'ai.routing.no_local_addresses': '用户在自己的飞书客户端阅读回复，无法访问开发机文件或本机服务。所有回复、进度、协作说明和卡片禁止携带开发机绝对路径、文件协议或本机服务地址；技能只写名称，源码使用仓库相对引用，交付文件使用附件或真实可访问链接，没有链接时说明交付状态，禁止编造地址。',
   'card.local_address.internal_file': '【内部文件】',
   'card.local_address.unavailable_link': '（未提供可访问链接）',
   'worker.final_output_local_address_rejected': '结果卡包含无法供用户访问的本机跳转地址，完整结果未发送。已停止原样重试。',
@@ -1643,7 +1642,6 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。最终答复已成功交付时，终端无正文是正常的，不要重复发送；发送结果未知先核对。只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.followup.feishu_safe_emphasis': '短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。',
-  'ai.followup.no_local_addresses': '回复里不要放开发机路径、文件协议或本机服务地址，文件用附件或可访问链接。',
   // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：这是程序发起的请求-应答，无飞书
   // 会话、无其它 bot 协作，也不该 botmux send。哨兵语义只在本轮内容里的
   // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它），
