@@ -186,8 +186,9 @@ export function traeMigrationDoneMarkers(env: NodeJS.ProcessEnv = process.env): 
 const TRAEX_QUEUE_STATIC_ARMS = [
   'Queued for capacity',
   'Queued for next turn',
+  'Queued[ \\t]*[·•][ \\t]*lower priority',
   'esc to interrupt',
-  "Too many requests right now\\. You're in the queue",
+  "Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue|Your queue position is)",
 ];
 
 /** Capacity-only evidence for the experimental auto-model pool.
@@ -200,7 +201,9 @@ const TRAEX_QUEUE_STATIC_ARMS = [
 const TRAEX_CAPACITY_QUEUE_PATTERN = new RegExp(
   [
     `^[ \\t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+Queued for capacity[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
-    `^[ \\t]*(?:[└├│][ \\t]*)?Too many requests right now\\. You're in the queue(?: at position[ \\t]+\\d+)?\\.[ \\t]*$`,
+    // TRAE 0.218.0 renames the capacity queue to "Queued · lower priority (… esc to interrupt)".
+    `^[ \\t]*(?:[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+)?Queued[ \\t]*[·•][ \\t]*lower priority[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
+    `^[ \\t]*(?:[└├│][ \\t]*)?Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue(?: at position[ \\t]+\\d+)?|Your queue position is[ \\t]+\\d+)\\.?[ \\t]*$`,
   ].join('|'),
   'im',
 );
@@ -252,9 +255,9 @@ export function traexCapacityQueueVisible(screen: string): boolean {
 export function traexCapacityQueuePosition(screen: string): number | undefined {
   if (!traexCapacityQueueVisible(screen)) return undefined;
   const match = traexCurrentActivityRows(screen).join('\n').match(
-    /^[ \t]*(?:[└├│][ \t]*)?Too many requests right now\. You're in the queue at position[ \t]+(\d+)\.[ \t]*$/im,
+    /^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\. (?:You're in the queue at position[ \t]+(\d+)|Your queue position is[ \t]+(\d+))\.?[ \t]*$/im,
   );
-  const position = match ? Number(match[1]) : undefined;
+  const position = match ? Number(match[1] ?? match[2]) : undefined;
   return Number.isSafeInteger(position) && position! >= 0 ? position : undefined;
 }
 
