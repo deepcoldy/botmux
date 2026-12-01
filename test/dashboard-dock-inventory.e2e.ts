@@ -29,9 +29,11 @@ describe('dashboard-dock-inventory', () => {
 
   beforeEach(async () => {
     page = await browser.newPage({ viewport: { width: 1100, height: 750 } });
+    page.setDefaultTimeout(5000);
     await page.route(origin + '/**', route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: bundle });
+      // 非文本断言：读取真实样式用于 Chromium 渲染。
       if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body:
         ['design-tokens.css', 'style.css'].map(file => readFileSync('src/dashboard/web/' + file, 'utf8')).join('\n') });
       if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8',
@@ -64,7 +66,9 @@ describe('dashboard-dock-inventory', () => {
 
   it('waits for an explicitly linked session, and retains the user’s subsequent selection', async () => {
     await page.goto(origin + '/#/agent-workbench-dock/Beta');
-    await page.getByText('请选择一个会话。').waitFor();
+    // An older bookmark can show its lookup status before any inventory arrives.
+    await page.locator('.agent-workbench-dock').waitFor();
+    expect(await page.locator('.wb-dock-selected').count()).toBe(0);
     await inventory(['Alpha']);
     await page.getByRole('option').filter({ hasText: 'Alpha' }).waitFor();
     expect(await page.locator('.wb-dock-selected').count()).toBe(0);
