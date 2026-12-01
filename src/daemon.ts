@@ -34158,6 +34158,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: wrappedInput,
           resume: openingResume,
+          explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         markIngressAdmitted(ctx);
         if (openingTurn) releaseInitialUserTurn(ds);
@@ -34275,6 +34276,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: wrappedInput,
           resume: openingResume,
+          explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         markIngressAdmitted(ctx);
       }

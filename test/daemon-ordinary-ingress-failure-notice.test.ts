@@ -209,6 +209,7 @@ import {
   __testOnly_handleNewTopic as handleNewTopic,
   __testOnly_handleThreadReply as handleThreadReply,
   __testOnly_driveCrossPrincipalInterruptions as driveCrossPrincipalInterruptions,
+  __testOnly_driveNextXpiSharedCwdTurn as driveNextXpiSharedCwdTurn,
   __testOnly_forkReservedInitialSession as forkReservedInitialSession,
   __testOnly_notifyCrossPrincipalTerminal as notifyCrossPrincipalTerminal,
   __testOnly_notifyOrdinaryIngressFailure as notifyOrdinaryIngressFailure,
@@ -1414,6 +1415,87 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     const forwarded = mocks.sendWorkerInput.mock.calls.find(call => call[2] === turnId);
     expect(forwarded?.[0]).toBe(ds);
     expect(forwarded?.[1].rerouteEnvelope).toMatchObject({ turnId, inlineMention: true });
+  });
+
+  it.each([
+    { mode: 'leased', leaseHeld: true, expectedForkCalls: 0 },
+    { mode: 'refork-rejected', leaseHeld: false, expectedForkCalls: 1 },
+  ])('preserves an inline mention through dead-worker shared-cwd restart dispatch ($mode)', async ({ mode, leaseHeld, expectedForkCalls }) => {
+    const previousXpi = process.env.BOTMUX_XPI_ENABLED;
+    process.env.BOTMUX_XPI_ENABLED = 'true';
+    const anchor = `om_thread_inline_refork_restart_${mode}`;
+    const turnId = `om_inline_refork_restart_${mode}`;
+    const groupId = `xpi:inline-refork-restart-${mode}`;
+    const coordinatorId = `sess-inline-refork-coordinator-${mode}`;
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    getBot(APP).botOpenId = XPI_BOT_OPEN_ID;
+    ds.hasHistory = true;
+    ds.session.cliSessionId = `native-refork-restart-${mode}`;
+    Object.assign(ds.session, {
+      xpiSharedCwdAdmissionGroupId: groupId,
+      xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
+    });
+    const coordinator = {
+      sessionId: coordinatorId,
+      chatId: CHAT,
+      rootMessageId: `om_inline_refork_coordinator_${mode}`,
+      title: 'coordinator',
+      status: 'active' as const,
+      createdAt: NOW,
+      chatType: 'group' as const,
+      larkAppId: APP,
+      xpiSharedCwdAdmissionGroupId: groupId,
+      xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
+      ...(leaseHeld ? {
+        xpiSharedCwdAdmissionLease: {
+          version: 1 as const,
+          groupId,
+          holderSessionId: coordinatorId,
+          turnId: 'om_other_active_turn',
+          workerGeneration: 1,
+          acquiredAt: NOW,
+        },
+      } : {}),
+    };
+    mocks.sessions.set(coordinator.sessionId, coordinator);
+    mocks.sessions.set(ds.session.sessionId, ds.session);
+
+    try {
+      // leased: queue before any fork. refork-rejected: queue only after the
+      // mocked fork returns without admission. Both must retain the same evidence.
+      await handleThreadReply(
+        makeInlinePostEventData(turnId, '检查这条消息', anchor, XPI_BOT_OPEN_ID),
+        makeCtx(anchor, turnId),
+      );
+      const queued = mocks.sessions.get(ds.session.sessionId)
+        .xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === turnId);
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(expectedForkCalls);
+      expect(queued).toMatchObject({ turnId, explicitMention: true, dispatchState: 'queued' });
+      expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+
+      // Restart loses only runtime memory; the durable queue survives.
+      ds.turnExplicitMentions = new Set<string>();
+      ds.session.xpiSharedCwdQueuedTurns = structuredClone(
+        mocks.sessions.get(ds.session.sessionId).xpiSharedCwdQueuedTurns,
+      );
+      coordinator.xpiSharedCwdAdmissionLease = undefined;
+      mocks.sessions.set(coordinator.sessionId, coordinator);
+      const send = vi.fn((_message: unknown, ack?: (error: Error | null) => void) => {
+        ack?.(null);
+        return true;
+      });
+      ds.worker = { killed: false, connected: true, send } as any;
+      ds.workerGeneration = 1;
+      ds.session.workerGeneration = 1;
+
+      expect(await driveNextXpiSharedCwdTurn(groupId)).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId });
+      expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+    } finally {
+      if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
+      else process.env.BOTMUX_XPI_ENABLED = previousXpi;
+    }
   });
 
   it('creates an independent bot task without addressing the proposer bot in the child root', async () => {
