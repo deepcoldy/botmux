@@ -72,12 +72,11 @@ describe('fresh TRAE RPC bridge attachment', () => {
   });
 
   it('emits a structured final without waiting for TUI ready detection', () => {
-    const ingest = topLevelFunction('codexBridgeIngest');
     // Pi 的忙屏队首提前交付把 traex/pi 的终态直连 emit 收进同一个
-    // `if (hasAssistantFinal)` 块；TRAE 的语义不变；仍在该块内对
-    // assistant_final 无条件直接 emit，不经过 isPromptReady / 忙屏 defer。
-    expect(ingest).toContain(
-      "if (structuredBridgeIs('traex')) emitReadyCodexTurns();",
-    );
+    // `if (hasAssistantFinal)` 块；截取该块而不是全函数子串，防止 TRAE
+    // 直连漂移成每次 ingest 都 emit，或被套进 prompt-ready / 忙屏 defer。
+    const terminalEmit = bracedBlockFrom('if (hasAssistantFinal) {');
+    expect(terminalEmit).toContain("if (structuredBridgeIs('traex')) emitReadyCodexTurns();");
+    expect(terminalEmit).not.toMatch(/isPromptReady|deferPromptReadyWhileBusy/);
   });
 });
