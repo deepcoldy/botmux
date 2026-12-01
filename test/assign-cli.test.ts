@@ -56,6 +56,28 @@ describe('botmux assign CLI parser and runner', () => {
     expect(parseAssignArgs(['unknown-sub']).ok).toBe(false);
   });
 
+  it('parses topic dispatch passthrough flags and rejects incompatible combinations', () => {
+    const ok = parseAssignArgs([
+      'run', '--task', '修 bug', '--mode', 'topic',
+      '--into', 'om_root_1', '--session-mode', 'fresh',
+      '--result-delivery', 'publish-and-relay', '--kind', 'review',
+      '--task-id', 'T-1', '--task-url', 'https://example.com/t/1',
+    ]);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.value).toMatchObject({
+        into: 'om_root_1', sessionMode: 'fresh', resultDelivery: 'publish-and-relay',
+        kind: 'review', taskId: 'T-1', taskUrl: 'https://example.com/t/1',
+      });
+    }
+    expect(parseAssignArgs(['run', '--task', 'a', '--session-mode', 'fresh']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--into', 'om_root_1']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--kind', 'review']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--mode', 'topic', '--into', 'om_root_1', '--title', 'T']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--result-delivery', 'bad']).ok).toBe(false);
+    expect(parseAssignArgs(['recommend', '--task', 'a', '--kind', 'review']).ok).toBe(false);
+  });
+
   it('refuses cleanly when taskRouting is disabled by default and never creates sqlite', async () => {
     const { dataDir } = makeEnv();
     const errs: string[] = [];
@@ -391,12 +413,30 @@ describe('botmux assign CLI parser and runner', () => {
       task: 'task',
       workingDir: '/tmp/repo-a',
       sessionId: 'sess_1',
+      resultDelivery: 'publish-and-relay',
+      kind: 'review',
+      taskId: 'T-1',
+      taskUrl: 'https://example.com/t/1',
+      into: 'om_root_1',
+      sessionMode: 'fresh',
     });
     expect(successRes.ok).toBe(true);
     const dispatchArgv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
     const repoIndex = dispatchArgv.indexOf('--repo');
     expect(repoIndex).toBeGreaterThanOrEqual(0);
     expect(dispatchArgv.slice(repoIndex, repoIndex + 2)).toEqual(['--repo', '/tmp/repo-a']);
+    expect(dispatchArgv).toContain('--into');
+    expect(dispatchArgv[dispatchArgv.indexOf('--into') + 1]).toBe('om_root_1');
+    expect(dispatchArgv).not.toContain('--title');
+    for (const [flag, value] of [
+      ['--result-delivery', 'publish-and-relay'],
+      ['--kind', 'review'],
+      ['--task-id', 'T-1'],
+      ['--task-url', 'https://example.com/t/1'],
+      ['--session-mode', 'fresh'],
+    ] as const) {
+      expect(dispatchArgv[dispatchArgv.indexOf(flag) + 1]).toBe(value);
+    }
   });
 
   it('aborts topic fallback on mid-flight preflight kill-switch and surfaces settlement failures instead of exit 0', async () => {
