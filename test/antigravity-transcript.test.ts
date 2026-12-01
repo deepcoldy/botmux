@@ -1857,6 +1857,135 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     ].join(''));
     expect(hasAntigravityTranscriptPendingTasks(fullPath)).toBe(true);
   });
+
+  it('ignores historical background-task launch lines quoted inside GENERIC DONE foreground output', () => {
+    const ghostId = `${convId}/task-673`;
+    const realId = `${convId}/task-1070`;
+    writeFileSync(path, [
+      line(userRecord('好')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'run_command', args: { CommandLine: 'python3 -c inspect_log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: [
+          'Created At: 2026-11-30T17:41:43+08:00',
+          'Completed At: 2026-11-30T17:41:48+08:00',
+          'Command output:',
+          `Tool is running as a background task with task id: ${ghostId}`,
+        ].join('\n'),
+      }),
+      line(plannerStep({ step: 3, toolCalls: [{ name: 'run_command', args: { CommandLine: 'node verify.mjs' } }] })),
+      line(taskRunning(4, realId, 'node verify.mjs')),
+      line(taskDoneMsg(5, realId)),
+      line(plannerStep({ step: 6, content: '回归验证全部通过。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBeUndefined();
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['回归验证全部通过。']);
+  });
+
+  it('never latches hasPendingTask for GENERIC DONE or ERROR records even when content starts with a launch header', () => {
+    writeFileSync(path, [
+      line(userRecord('检查文件内容与错误输出')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'read_file', args: { Path: '/tmp/sample.log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Tool is running as a background task with task id: ${convId}/task-done-head\n`,
+      }),
+      line(plannerStep({ step: 3, toolCalls: [{ name: 'run_command', args: { CommandLine: 'grep fail out.log' } }] })),
+      line({
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        content: `Created At: 2026-11-30T17:42:00+08:00\nTool is running as a background task with task id: ${convId}/task-err-head\n`,
+      }),
+      line(plannerStep({ step: 5, content: '已完成排查。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBeUndefined();
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['已完成排查。']);
+  });
+
+  it('keeps an anonymous GENERIC RUNNING record anonymous even when Task Description mentions a task id', () => {
+    writeFileSync(path, [
+      line(userRecord('运行带 task id 文本的命令')),
+      line(plannerStep({ step: 1, toolCalls: [{ name: 'run_command', args: { CommandLine: 'grep "task id: bogus/task-1" out.log' } }] })),
+      line({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Created At: 2026-11-30T17:43:00+08:00\nTool is running as a background task\nTask Description: grep "task id: bogus/task-1" out.log\n',
+      }),
+      line(plannerStep({ step: 3, content: '命令执行中。' })),
+    ].join(''));
+
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBe(true);
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('requires header-line anchoring for legacy status-less GENERIC background-task records', () => {
+    writeFileSync(path, [
+      line(userRecord('旧格式仅匹配头部行')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Command output:\nTool is running as a background task with task id: legacy/task-quoted\n',
+      }),
+      line(plannerStep({ step: 2, content: '正文中引用不算后台任务。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+
+    writeFileSync(path, [
+      line(userRecord('旧格式同行前缀引用')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Command output: Tool is running as a background task with task id: legacy/task-same-line\n',
+      }),
+      line(plannerStep({ step: 2, content: '同一行前缀引用也不算后台任务。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    const sameLineDrained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(sameLineDrained.state.hasPendingTask).toBeUndefined();
+    expect(sameLineDrained.state.pendingTaskIds).toBeUndefined();
+    expect(sameLineDrained.events.filter(event => event.kind === 'assistant_final').map(event => event.text))
+      .toEqual(['同一行前缀引用也不算后台任务。']);
+
+    writeFileSync(path, [
+      line(userRecord('旧格式头部发起')),
+      line({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Created At: 2026-09-29T03:00:10-07:00\nTool is running as a background task with task id: legacy/task-real\n',
+      }),
+      line(plannerStep({ step: 2, content: '旧格式真实后台任务等待中。' })),
+    ].join(''));
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(drained.state.hasPendingTask).toBe(true);
+    expect(drained.state.pendingTaskIds).toEqual(['legacy/task-real']);
+    expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
 });
 
 describe('paired stat-bounded Antigravity transcript proofs', () => {
