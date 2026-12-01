@@ -9408,8 +9408,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   delete <id>      关闭指定会话（支持 ID 前缀匹配）
   delete all       关闭所有活跃会话
   delete stopped   清理所有进程已退出的僵尸会话
-  resume <id>      恢复一个已关闭的会话（支持 ID 前缀匹配）— 远程后端立即启动恢复，
-                   本地后端在下条消息时以 --resume 重新拉起 CLI 进程
+  resume <id>      重新激活已关闭的话题（支持 ID 前缀匹配）— 远程恢复立即启动，
+                   本地 CLI 在下条消息时启动；回执说明能否续接原上下文，或需新起会话
   suspend <id|all>     挂起活跃会话：杀 CLI/pane 但会话保持 active，下条消息冷启动续上下文
        --bot <appId>   挂起该 bot 的全部活跃会话
        --isolated      挂起所有读隔离 bot（凭证轮换后用；下次冷启动自动同步最新凭证）

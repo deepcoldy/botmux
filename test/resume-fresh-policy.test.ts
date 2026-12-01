@@ -98,6 +98,52 @@ describe('resumeStartsFresh', () => {
     }
   });
 
+  it('kimi custom KIMI_CODE_HOME via the composed probe env is found (not fresh)', () => {
+    // R2 regression for PR #4275: the daemon-side receipt probe must use the
+    // same effective env as the worker tier-1 probe. A Kimi bot with a custom
+    // `KIMI_CODE_HOME` in bots.json `env` keeps its native sessions only in
+    // that directory; the daemon process itself never receives that overlay.
+    // Forwarding the composed env must make the receipt agree with the worker's
+    // `--session` resume instead of promising a fresh conversation.
+    const root = mkdtempSync(join(tmpdir(), 'resume-kimi-env-'));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      delete process.env.KIMI_CODE_HOME;
+      const customHome = join(root, 'bot-kimi-home');
+      const work = join(root, 'work');
+      mkdirSync(work, { recursive: true });
+      const sid = '7d2c1f90-3a4e-4b6d-9c8f-1e2a3b4c5d6e';
+      const kdir = join(customHome, 'sessions', 'wd_work_0', 'session_custom');
+      mkdirSync(join(kdir, 'agents', 'main'), { recursive: true });
+      writeFileSync(
+        join(kdir, 'agents', 'main', 'wire.jsonl'),
+        `{"type":"metadata","protocol_version":"1.4"}\n{"content":"<session_id>${sid}</session_id>"}\n`,
+      );
+      writeFileSync(
+        join(customHome, 'session_index.jsonl'),
+        JSON.stringify({ sessionId: 'session_custom', sessionDir: kdir, workDir: work }) + '\n',
+      );
+
+      // Today's daemon call shape (no env forwarded): the daemon default home
+      // cannot see the bot-specific directory → the receipt says fresh.
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, workingDir: work })).toBe(true);
+      // The worker-composed effective env reaches the probe: the custom-home
+      // session carrying this botmux id is found → history is restored.
+      const probeEnv = { KIMI_CODE_HOME: customHome };
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, workingDir: work, env: probeEnv })).toBe(false);
+      const receipt = resumeSuccessMessage(
+        { ds: { session: { cliId: 'kimi', sessionId: sid, workingDir: work } } },
+        'Kimi Code', 'zh', undefined, probeEnv,
+      );
+      expect(receipt).toContain('会话已恢复');
+      expect(receipt).not.toContain('旧上下文不会带回');
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { cliId: 'opencode', table: 'part' },
     { cliId: 'opencode2', table: 'session_message' },

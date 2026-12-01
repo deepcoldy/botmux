@@ -14,17 +14,24 @@ type ResumeSuccessResult = {
  *  session whose bot selected the TUI resumes through the dsh-tui adapter,
  *  which never records a native id. Callers must pass it or the receipt
  *  describes the headless dsh adapter and claims a restored history the TUI
- *  cannot deliver. */
+ *  cannot deliver.
+ *
+ *  `probeEnv` is the session-composed effective env the worker's resume probe
+ *  and CLI spawn use (see `resumeProbeEnvForSession`). It is required for
+ *  adapters whose session store follows a bot-configured home variable (Kimi
+ *  `KIMI_CODE_HOME`); without it the receipt can contradict the actual resume.
+ */
 export function resumeSuccessMessage(
   result: ResumeSuccessResult,
   cliName: string,
   locale: Locale,
   dshRuntime?: 'official' | 'tui',
+  probeEnv?: NodeJS.ProcessEnv,
 ): string {
   if (result.recoveryPending) {
     return t('card.action.resume_started_remote', { cliName }, locale);
   }
-  return resumeStartsFresh({ ...result.ds.session, dshRuntime })
+  return resumeStartsFresh({ ...result.ds.session, dshRuntime, ...(probeEnv ? { env: probeEnv } : {}) })
     ? t('card.action.resume_success_fresh', { cliName }, locale)
     : t('card.action.resume_success', { cliName }, locale);
 }

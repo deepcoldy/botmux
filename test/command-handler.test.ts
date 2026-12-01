@@ -515,6 +515,11 @@ vi.mock('../src/core/worker-pool.js', () => ({
   // factory mock must export it or the call is `undefined` at runtime and the
   // resume reply dies inside handleCommand's catch. Default = headless.
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
+  // The R2 env-consistency fix routes the receipt freshness probe through the
+  // session-composed env helper. These /adopt unit fixtures have no bot env
+  // overlay, so the stub returns undefined → resumeSuccessMessage keeps the
+  // pre-fix no-probe-env behaviour the wording assertions expect.
+  resumeProbeEnvForSession: vi.fn((): NodeJS.ProcessEnv | undefined => undefined),
 }));
 
 vi.mock('../src/utils/daemon-discovery.js', () => ({
