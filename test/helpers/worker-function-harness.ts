@@ -67,6 +67,7 @@ import { isNativeReasoningEffort } from '../../src/services/native-reasoning-obs
 import { readNativeReasoningFooter } from '../../src/utils/native-reasoning-footer.js';
 import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-observer.js';
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
@@ -607,6 +608,13 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // load those functions but do not exercise background-task bookkeeping get
     // an inert no-op instead of an undefined call; a scope can still override it.
     if (key === 'observeClaudeBackgroundTasks') return scope.observeClaudeBackgroundTasks ?? (() => {});
+    // #4103 added a call to this worker.ts module import inside spawnCliBody.
+    // The extracted worker function runs under the scope Proxy, so the imported
+    // binding is not in its lexical scope; bridge the real pure predicate (a
+    // scope stub still wins for tests that need to force the scratch path).
+    if (key === 'shouldSkipAtomcodeScratchResumeProbe') {
+      return scope.shouldSkipAtomcodeScratchResumeProbe ?? shouldSkipAtomcodeScratchResumeProbe;
+    }
     if (key === 'awaySummaryFocusRefusal') return awaySummaryFocusRefusal;
     if (key === 'isBridgeNothingToSendFinal') return isBridgeNothingToSendFinal;
     if (key === 'TurnSendLedger') return TurnSendLedger;
