@@ -1055,18 +1055,51 @@ const DURATION_UNIT_MS: Record<string, number> = {
  * 分类与服务端 `parseSchedule` 的 ISO 分支（src/core/scheduler.ts）对齐：
  * 纯日期按 UTC；结尾带 `Z`、`±HH:MM`/`±HHMM`、`GMT`/`UTC`/`UT` 后接小时
  * 偏移（`GMT+8`、`GMT+08`、`UTC+08:00`、`GMT+0800` 等），以及 Date 旧版
- * 解析接受的命名时区后缀（`PST`/`EST`/`CST`…）都是确定瞬时。不带偏移的
- * 「日期+时间」由服务端按宿主本地时区解析，前端不能用浏览器时区算预览，
- * 调用方据此走 `usesHostClock` 提示。
- * 前提：调用方已确认 `new Date(s)` 有效——个别形态（如 `T10:00GMT+8`
- * 直接拼接）正则命中但 Date 解析失败，仍会落到格式错误分支。
+ * 解析接受的命名时区后缀（`PST`/`EST`/`CST`…）都是确定瞬时。
+ *
+ * 两个容易误判的边界：
+ * - `AM`/`PM`（含小写、`P.M.`、紧贴时间的 `10:00PM`）是 12 小时制时间
+ *   标记，不是时区；判定前先剔除末尾 meridiem，避免被「2–6 个字母后缀」
+ *   规则当成命名时区，重新算出浏览器时区的错误预览。
+ * - 末尾括号常是时区的人类可读说明（`GMT+0800 (China Standard Time)`、
+ *   `UTC (Coordinated Universal Time)`）：先剥离括号、只判定括号前的区
+ *   标识；括号内本身是区标识（如 `(PST)`）时也认可。
+ *
+ * 不带偏移的「日期+时间」（含 AM/PM）由服务端按宿主本地时区解析，前端
+ * 不能用浏览器时区算预览，调用方据此走 `usesHostClock` 提示。
+ * 前提：调用方已确认 `new Date(s)` 有效——个别形态正则命中但 Date 解析
+ * 失败时仍会落到格式错误分支。
  */
-export function scheduleInputHasInstant(s: string): boolean {
+export function scheduleInputHasInstant(raw: string): boolean {
+  const s = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return true;
+
+  const parenthesized = s.match(/^(.*?)\s*\(([^()]*)\)\s*$/);
+  const core = parenthesized ? parenthesized[1]!.trim() : s;
+  const parenLabel = parenthesized ? parenthesized[2]! : '';
+
+  // 剔除末尾的 12 小时制标记（`10:00 PM` / `10:00PM` / `10:00 P.M.`）。
+  const timeCore = core.replace(/\s*[APap]\.?[Mm]\.?\s*$/, '').trim();
+
+  if (scheduleZoneSuffix(timeCore)) return true;
+  if (parenLabel && scheduleZoneToken(parenLabel)) return true;
+  return false;
+}
+
+function scheduleZoneSuffix(t: string): boolean {
   return (
-    /^\d{4}-\d{2}-\d{2}$/.test(s) ||
-    /(?:Z|GMT|UTC|UT)(?:[+-]\d{1,2}(?::?\d{2})?)?$/i.test(s) ||
-    /[+-]\d{1,2}(?::?\d{2})?$/.test(s) ||
-    /[A-Z]{2,6}$/i.test(s)
+    /Z$/i.test(t) ||
+    /(?:GMT|UTC|UT)(?:[+-]\d{1,2}(?::?\d{2})?)?$/i.test(t) ||
+    /[+-]\d{1,2}(?::?\d{2})?$/.test(t) ||
+    /[A-Z]{2,6}$/i.test(t)
+  );
+}
+
+function scheduleZoneToken(label: string): boolean {
+  return (
+    /(?:GMT|UTC|UT)(?:[+-]\d{1,2}(?::?\d{2})?)?/i.test(label) ||
+    /[+-]\d{2}:?\d{2}/.test(label) ||
+    /\b[A-Z]{2,6}\b/i.test(label)
   );
 }
 

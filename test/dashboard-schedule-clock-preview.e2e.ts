@@ -70,7 +70,15 @@ describe('one-shot schedule clock preview in Chromium', () => {
   afterEach(async () => { await page?.close(); });
   afterAll(async () => { await browser?.close(); });
 
-  it.each([untimed, '2028-03-12T02:30', '2028-11-05T01:30'])(
+  it.each([
+    untimed,
+    '2028-03-12T02:30',
+    '2028-11-05T01:30',
+    // AM/PM 是 12 小时制时间标记，不是时区：仍按宿主挂钟时间处理（R3 边界）。
+    '2028-05-15 10:00 PM',
+    '2028-05-15 10:00 am',
+    '2028-05-15 10:00:00 PM',
+  ])(
     'leaves unqualified %s to the host instead of showing an instant computed by the browser',
     async input => {
       const dialog = page.locator('.schedule-form-dialog[open]');
@@ -103,6 +111,10 @@ describe('one-shot schedule clock preview in Chromium', () => {
     ['2028-05-15 10:00:00 UTC+8', '5/15/2028, 10:00:00 AM'],
     ['2028-05-15 10:00:00 GMT-5', '5/15/2028, 11:00:00 PM'],
     ['2028-05-15 10:00:00 PST', '5/16/2028, 2:00:00 AM'],
+    // 末尾括号是时区可读说明，显式区标识在括号前（R3 边界）。
+    ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', '5/15/2028, 6:00:00 PM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
     const dialog = page.locator('.schedule-form-dialog[open]');
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);

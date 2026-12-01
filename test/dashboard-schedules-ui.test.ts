@@ -107,33 +107,64 @@ describe('dashboard schedules React page helpers', () => {
     ['2028-05-15T10:00Z', true],
     ['2028-05-15T10:00+08:00', true],
     ['2028-05-15T10:00+0800', true],
+    ['2028-05-15T10:00:00+08:00', true],
     ['2028-05-15 10:00:00 GMT+8', true],
     ['2028-05-15 10:00:00 GMT+08', true],
     ['2028-05-15 10:00:00 UTC+8', true],
     ['2028-05-15 10:00:00 GMT+0800', true],
+    ['2028-05-15 10:00:00 GMT+08:00', true],
     ['2028-05-15 10:00:00 GMT-5', true],
     ['2028-05-15 10:00:00 PST', true],
+    ['2028-05-15 10:00:00 PDT', true],
+    ['2028-05-15 10:00:00 EST', true],
+    ['2028-05-15 10:00:00 CST', true],
+    // 括号里是时区的人类可读说明，显式区标识在括号前。
+    ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', true],
+    ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', true],
+    ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', true],
+    ['2028-05-15 10:00 (PST)', true],
+    // AM/PM 是 12 小时制时间标记，不是时区；带命名时区时以后缀区为准。
+    ['2028-05-15 10:00 PM PST', true],
     ['2028-05-15T10:00', false],
+    ['2028-05-15 10:00', false],
     ['2028-05-15 10:00:00', false],
     ['2028-05-15T10:00:00', false],
+    ['2028-03-12T02:30', false],
+    ['2028-11-05T01:30', false],
+    ['2028-05-15 10:00 PM', false],
+    ['2028-05-15 10:00 AM', false],
+    ['2028-05-15 10:00 pm', false],
+    ['2028-05-15 10:00 am', false],
+    ['2028-05-15 10:00:00 PM', false],
+    ['2028-05-15 10:00 P.M.', false],
+    ['2028-05-15 10:00PM', false],
   ])('scheduleInputHasInstant classifies %s as instant=%s', (input, expected) => {
     expect(scheduleInputHasInstant(input)).toBe(expected);
   });
 
-  it('routes explicit legacy zone forms to a preview and naive date-time to host clock', () => {
+  it('routes explicit zone forms (incl. parenthesized) to a preview and naive date-time (incl. AM/PM) to host clock', () => {
     for (const input of [
       '2028-05-15 10:00:00 GMT+8',
       '2028-05-15 10:00:00 UTC+8',
       '2028-05-15 10:00:00 PST',
+      '2028-05-15 10:00:00 GMT+0800 (China Standard Time)',
+      '2028-05-15 10:00:00 UTC (Coordinated Universal Time)',
     ]) {
       const result = checkSchedule(input, tr, 'Asia/Shanghai');
       expect(result.ok).toBe(true);
       expect(result.usesHostClock).toBeUndefined();
       expect(result.preview).toBeTruthy();
     }
-    const naive = checkSchedule('2028-05-15T10:00', tr, 'Asia/Shanghai');
-    expect(naive).toMatchObject({ ok: true, usesHostClock: true });
-    expect(naive.preview).toBeUndefined();
+    for (const input of [
+      '2028-05-15T10:00',
+      '2028-05-15 10:00 PM',
+      '2028-05-15 10:00 am',
+      '2028-05-15 10:00:00 PM',
+    ]) {
+      const naive = checkSchedule(input, tr, 'Asia/Shanghai');
+      expect(naive).toMatchObject({ ok: true, usesHostClock: true });
+      expect(naive.preview).toBeUndefined();
+    }
   });
 
   it('lets an unchanged legacy schedule save while still rejecting a new unknown value', () => {
