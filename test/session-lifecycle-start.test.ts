@@ -2436,6 +2436,25 @@ describe('host memory pressure worker admission', () => {
     );
   });
 
+  it('clears the host_memory projection when a later admission is allowed', () => {
+    checkWorkerAdmissionMock.mockReturnValueOnce({ allowed: false, reasons: ['host memory exhausted'],
+      pressure: { warnings: [] }, policy: {} } as any);
+    const ds = makeDs({ hasHistory: true, currentTurnId: 'om_memory_recovery' });
+    const waitingEvents = (): unknown[] => vi.mocked(dashboardEventBus.publish).mock.calls
+      .map(([event]) => event as any)
+      .filter(event => event.type === 'session.update' && event.body.sessionId === ds.session.sessionId
+        && Object.hasOwn(event.body.patch, 'waiting'))
+      .map(event => event.body.patch.waiting);
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toMatchObject({ reason: 'host_memory' });
+    expect(forkMock).not.toHaveBeenCalled();
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toBeNull();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+  });
+
   it('hands blocked admission to a durable caller without a direct provider reply', () => {
     const sessionReply = vi.fn(async () => 'om_pressure');
     initWorkerPool({

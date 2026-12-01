@@ -39,7 +39,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, parseBunRunnerArgs, selectBunShard, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 
 let options;
 try {
@@ -296,10 +296,31 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
   );
   exitCleanly(1);
 }
-const runnable = selfCheck ? [SELF_CHECK_FILE] : selectBunShard(allRunnable, options.shard);
-if (runnable.length === 0) {
-  console.error('Refusing to report success: the selected Bun shard contains no runnable files');
-  exitCleanly(1);
+let targetSelectionSkipped = [];
+let runnable;
+if (selfCheck) {
+  runnable = [SELF_CHECK_FILE];
+} else if (options.filesFrom) {
+  let rawList;
+  try {
+    rawList = readFileSync(options.filesFrom, 'utf8');
+  } catch (error) {
+    console.error(`Refusing to report success: cannot read --files-from "${options.filesFrom}": ${error instanceof Error ? error.message : String(error)}`);
+    exitCleanly(1);
+  }
+  const selection = selectBunTargetFiles(allRunnable, rawList.split(/\r?\n/));
+  runnable = selection.selected;
+  targetSelectionSkipped = selection.skipped;
+  if (runnable.length === 0) {
+    console.error(`Refusing to report success: --files-from "${options.filesFrom}" resolved to 0 runnable Bun test files`);
+    exitCleanly(1);
+  }
+} else {
+  runnable = selectBunShard(allRunnable, options.shard);
+  if (runnable.length === 0) {
+    console.error('Refusing to report success: the selected Bun shard contains no runnable files');
+    exitCleanly(1);
+  }
 }
 timingReport.suite = { count: allRunnable.length, hash: bunSuiteHash(allRunnable) };
 timingReport.plannedCount = runnable.length;
@@ -318,7 +339,7 @@ const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
 // 本机整机并发闸（scripts/test-concurrency.mjs）：全量 bun test 与 vitest 大批量运行
 // 共用同一组名额；CI 与 self-check 不排队。名额随本进程退出释放。
 const gate = resolveTestConcurrency();
-if (gate.gated && !selfCheck) {
+if (gate.gated && !selfCheck && runnable.length >= 50) {
   await acquireTestSlot({ slots: gate.slots, slotDir: gate.slotDir, label: `bun test ${runnable.length} files` });
 }
 
@@ -326,8 +347,10 @@ console.log(
   selfCheck
     ? `bun test SELF-CHECK: 1 of ${allRunnable.length} runnable files (${SELF_CHECK_FILE}) — `
       + 'exercising the runner itself, NOT a suite result'
-    : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, one process each, ${concurrency} at a time `
-      + `(${skipped.length} deferred to vitest — module-registry APIs)`,
+    : options.filesFrom
+      ? `bun test TARGETED: ${runnable.length} file(s) from ${options.filesFrom} (of ${allRunnable.length} runnable; ${targetSelectionSkipped.length} requested entry/entries deferred or absent), one process each, ${concurrency} at a time`
+      : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, one process each, ${concurrency} at a time `
+        + `(${skipped.length} deferred to vitest — module-registry APIs)`,
 );
 
 // Every child currently running, mapped to the scratch dir minted for it, so a

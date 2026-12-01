@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const h = vi.hoisted(() => ({
   bot: undefined as any,
@@ -34,8 +37,9 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
 import { checkRequiredScopes, ensureVcMeetingEventsSubscribed } from '../src/im/lark/event-dispatcher.js';
 import { readDefaultScopeManifest } from '../src/setup/open-platform-automation.js';
 import type { RegisterAppOptions } from '../src/setup/register-app.js';
-import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES } from '../src/setup/verify-permissions.js';
+import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from '../src/setup/verify-permissions.js';
 import { logger } from '../src/utils/logger.js';
+import { config } from '../src/config.js';
 
 const APP = 'cli_scope_selfcheck';
 const makeBot = (config: Record<string, unknown> = {}) => ({
@@ -96,6 +100,84 @@ beforeEach(() => {
   });
 });
 afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('checkRequiredScopes — VC permission notification deduplication', () => {
+  const voiceScope = 'vc:meeting.bot.realtime:write';
+  const vcScopes = [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES].map(scope => scope.name);
+  const grantExcept = (...missing: string[]) => stubLark({
+    granted: [...critical, ...optional, ...vcScopes.filter(scope => !missing.includes(scope))],
+  });
+  let dataDir: string;
+  let originalDataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-vc-scope-notify-'));
+    originalDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    h.bot = makeBot({ vcMeetingAgent: { enabled: true } });
+    grantExcept(voiceScope);
+  });
+
+  afterEach(() => {
+    config.session.dataDir = originalDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('notifies once for an unchanged missing-scope set across repeated startup checks', async () => {
+    await checkRequiredScopes(APP);
+    h.bot = makeBot({ vcMeetingAgent: { enabled: true } });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+    expect(h.dm.mock.calls[0]![2]).toContain(voiceScope);
+  });
+
+  it('does not silence a failed delivery and records only successful notification', async () => {
+    h.dm.mockRejectedValueOnce(new Error('network unavailable'));
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('notifies the new administrator after a recipient change', async () => {
+    await checkRequiredScopes(APP);
+    h.bot.resolvedAllowedUsers = ['ou_new_admin'];
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    expect(h.dm.mock.calls[1]![1]).toBe('ou_new_admin');
+  });
+
+  it('notifies when the missing set changes and when a fixed permission regresses', async () => {
+    await checkRequiredScopes(APP);
+    grantExcept(voiceScope, vcScopes.find(scope => scope !== voiceScope)!);
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    grantExcept();
+    await checkRequiredScopes(APP);
+    grantExcept(voiceScope);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+  });
+
+  it('serializes overlapping startup checks while notification is still in flight', async () => {
+    let releaseDelivery!: () => void;
+    let deliveryStarted!: () => void;
+    const started = new Promise<void>(resolve => { deliveryStarted = resolve; });
+    const pending = new Promise<void>(resolve => { releaseDelivery = resolve; });
+    h.dm.mockImplementationOnce(() => { deliveryStarted(); return pending; });
+    const first = checkRequiredScopes(APP);
+    await started;
+    const second = checkRequiredScopes(APP);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const callsWhilePending = h.dm.mock.calls.length;
+    releaseDelivery();
+    await Promise.all([first, second]);
+    expect(callsWhilePending).toBe(1);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('checkRequiredScopes — 官方增量确认', () => {
   it('有有效网页登录态时缺关键权限静默补齐，不发确认链接', async () => {

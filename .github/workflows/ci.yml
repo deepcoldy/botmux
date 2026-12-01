@@ -59,7 +59,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -80,7 +80,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates docs-only fast-paths has no docs_only output.
+          # A base that predates fast-path flags has no docs_only / bun_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -88,6 +88,10 @@ jobs:
           if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
             echo 'docs_only=false' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
+            echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
           fi
 
       # Even pure documentation PRs must pass the public domain leak check
@@ -185,7 +189,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -206,7 +210,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates docs-only fast-paths has no docs_only output.
+          # A base that predates fast-path flags has no docs_only / bun_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -214,6 +218,10 @@ jobs:
           if ! grep -q '^docs_only=' "$GITHUB_OUTPUT"; then
             echo 'docs_only=false' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
+          fi
+          if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
+            echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
           fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/3)
@@ -326,17 +334,18 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check docs-only fast-path
+      - name: Check docs-only and Bun test scope
         id: pr-gate
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BUN_TARGET_FILES_OUT: ${{ runner.temp }}/bun-target-files.txt
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -357,7 +366,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates docs-only fast-paths has no docs_only output.
+          # A base that predates fast-path flags has no docs_only / bun_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -366,10 +375,18 @@ jobs:
             echo 'docs_only=false' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
           fi
+          if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
+            echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
 
       - name: Docs-only fast-path skip (shard ${{ matrix.shard }}/2)
-        if: steps.pr-gate.outputs.docs_only == 'true'
+        if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'skip'
         run: echo "[docs-only] Skipping Bun shard ${{ matrix.shard }}/2 (doc consistency tests run in test 1/3)."
+
+      - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/2)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/2 (changed tests + Bun runtime canaries run in shard 1/2; Vitest runs 100% full suite)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -386,16 +403,16 @@ jobs:
       # linux runner and can only fail once bwrap is absent. Both jobs run the
       # same script, so the two copies cannot drift apart.
       - name: Enable bwrap sandbox for integration tests (best-effort)
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: bash scripts/ci-enable-bwrap.sh
 
       - uses: ./.github/actions/setup-bun
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
           bun-version: 1.4.4
-      - if: steps.pr-gate.outputs.docs_only != 'true'
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - if: steps.pr-gate.outputs.docs_only != 'true'
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: bun run build
       # Exercise the runner itself before the sharded suite. `node --check` cannot
       # catch a missing binding (a ReferenceError is a RUNTIME error, verified), so a
@@ -406,13 +423,16 @@ jobs:
       # This job is a blocking gate; if this self-check fails the suite result
       # below is meaningless, so it runs first and its failure is the one worth
       # reading.
-      - if: steps.pr-gate.outputs.docs_only != 'true'
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: bun run test:bun:self-check
+      - name: Bun targeted tests (changed tests + runtime canaries)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
+        run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
       - name: Bun tests (shard ${{ matrix.shard }}/2)
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         run: bun run test:bun -- --shard=${{ matrix.shard }}/2 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
-        if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' }}
+        if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
         with:
           name: bun-test-timings-${{ matrix.shard }}
@@ -452,7 +472,7 @@ jobs:
         run: |
           set -e
           fallback() {
-            printf 'run_binaries=true\ndocs_only=false\n' >> "$GITHUB_OUTPUT"
+            printf 'run_binaries=true\ndocs_only=false\nbun_mode=full\n' >> "$GITHUB_OUTPUT"
           }
           # Never let the PR version of the classifier approve its own changes.
           # A pull_request checkout must be GitHub's verified two-parent merge;
@@ -473,7 +493,7 @@ jobs:
             exit 0
           fi
           node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"
-          # A base that predates docs-only fast-paths has no docs_only output.
+          # A base that predates fast-path flags has no docs_only / bun_mode output.
           # Missing outputs always mean full CI, never an implicit fast-path.
           if ! grep -q '^run_binaries=' "$GITHUB_OUTPUT"; then
             echo 'run_binaries=true' >> "$GITHUB_OUTPUT"
@@ -482,20 +502,24 @@ jobs:
             echo 'docs_only=false' >> "$GITHUB_OUTPUT"
             echo '[ci-gate] base classifier has no docs_only output; failing safe to full suite'
           fi
-      - name: Docs-only fast-path summary
-        if: steps.pr-gate.outputs.docs_only == 'true'
-        run: echo "[docs-only] Bun shards skipped full suite; no timing artifacts to merge."
+          if ! grep -q '^bun_mode=' "$GITHUB_OUTPUT"; then
+            echo 'bun_mode=full' >> "$GITHUB_OUTPUT"
+            echo '[ci-gate] base classifier has no bun_mode output; failing safe to full Bun shards'
+          fi
+      - name: Fast-path summary (docs-only or targeted Bun)
+        if: steps.pr-gate.outputs.docs_only == 'true' || steps.pr-gate.outputs.bun_mode == 'targeted' || steps.pr-gate.outputs.bun_mode == 'skip'
+        run: echo "[bun-gate] Bun ran in mode=${{ steps.pr-gate.outputs.bun_mode }} (docs_only=${{ steps.pr-gate.outputs.docs_only }}); skipping full-shard timing artifact merge."
       - uses: actions/download-artifact@v4
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
           pattern: bun-test-timings-*
           path: artifacts/bun-shards
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=2 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
-        if: steps.pr-gate.outputs.docs_only != 'true'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         with:
           name: bun-test-timings
           path: artifacts/bun-shard-timings.json

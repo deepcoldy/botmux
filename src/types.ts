@@ -2943,6 +2943,24 @@ export type WorkerToDaemonBase =
   /** The worker received an ordinary turn but could not place it into its CLI
    * input queue. This is safe to retry within the same worker generation. */
   | { type: 'turn_input_rejected'; turnId: string; dispatchAttempt?: number; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }
+  /** Internal settlement for a previously committed/submitted turn whose
+   * bridge attribution was dropped or retired without emitting `turn_terminal`
+   * (e.g. Claude head-of-line dropped turn, expired unstarted bridge mark,
+   * rate-limited skip, or failed non-durable mark). Clears only the exact
+   * `(turnId, dispatchAttempt)` obligation from daemon `acceptedInputTurns`
+   * without triggering failure notices, card writes, or retry side effects. */
+  | {
+    type: 'turn_input_superseded';
+    turnId: string;
+    dispatchAttempt?: number;
+    reason:
+      | 'bridge_head_of_line_dropped'
+      | 'bridge_mark_expired'
+      | 'bridge_rate_limited'
+      | 'submit_failed_bridge_mark_dropped'
+      | 'structured_pre_start_expired';
+    rememberTerminal?: boolean;
+  }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -3064,7 +3082,17 @@ export type WorkerToDaemonBase =
       rpcGeneration: string;
       eligible: boolean;
     }
-  | { type: 'prompt_ready' }
+  | {
+      type: 'prompt_ready';
+      /** Set ONLY by PTY adapters without an explicit turn_terminal producer
+       *  (e.g. Antigravity in default mode) when a started turn finishes at
+       *  an idle prompt and releases active turn authority. */
+      settledTurn?: { turnId: string; dispatchAttempt?: number };
+      /** Earlier started turns explicitly displaced in this worker before
+       *  `settledTurn` finished (e.g. cross-principal isolation disabled
+       *  envelope takeover). Never inferred from daemon ACK ordering. */
+      displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>;
+    }
   /** Ack for prompt_cache_keepalive: queued into the CLI, or refused because
    *  the session is no longer quietly idle (pending input, prompt not ready…). */
   | { type: 'prompt_cache_keepalive_result'; injected: boolean; reason?: string }

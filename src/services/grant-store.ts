@@ -58,10 +58,12 @@ function resolvedAfterRemoval(larkAppId: string, openId: string): string[] {
 
 export async function addChatGrant(
   larkAppId: string, chatId: string, openId: string, quota?: number, expiresAt?: number,
+  beforeWrite?: (tx: GrantTx) => void,
 ): Promise<{ ok: true; created: boolean } | Fail> {
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const qk = chatQuotaKey(chatId, openId);
   const r = await mutateGrantState<{ created: boolean }>(larkAppId, (tx) => {
+    beforeWrite?.(tx);
     const created = tx.chatAdd(chatId, openId);
     // 带额度即（重）设记录；无额度则删除已有记录（转无限）。重新授权 = 续杯/重置。
     const qChanged = applyGrantQuota(tx, qk, quota);
