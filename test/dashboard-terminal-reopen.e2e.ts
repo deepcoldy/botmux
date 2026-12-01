@@ -30,6 +30,7 @@ describe('reopening a host terminal tab', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
+  // 非文本断言：把真实 Dashboard CSS 交给 Chromium 渲染，不断言其文本
   it.each(['success', 'failure', 'already discovered', 'selected twin', 'existing target'] as const)(
     'preserves the reopened slot and the user’s newer selection after a slow %s',
     async outcome => {
