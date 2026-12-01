@@ -95,6 +95,18 @@ function harness(opts: {
 }
 
 describe('a prompt-ready edge that is not the turn boundary keeps the turn authority', () => {
+  it('does not authorize a standalone restart note on a timeout-forced ready edge', () => {
+    const h = harness();
+    h.awaitingFirstPrompt = false;
+    h.cliSpawnGeneration = 2;
+    h.firstPromptTimeoutRestartGeneration = 2;
+    h.inflightInputs.takeStartedCarryOver = () => [];
+    h.deliverRestartInterruptionNote = vi.fn();
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.deliverRestartInterruptionNote).toHaveBeenCalledExactlyOnceWith(false);
+    expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
+  });
+
   it('keeps it while background agents of the turn are still running', () => {
     const h = harness({ backgroundAgents: 1 });
     loadWorkerFunction('markPromptReady', h)();

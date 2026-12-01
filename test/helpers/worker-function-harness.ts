@@ -456,7 +456,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
-    if (key === 'captureClaudePermissionNoticeScreen') {
+    if (key === 'captureClaudePermissionNoticeScreen' || key === 'settleTimeoutRestartBeforeFlush' || key === 'settleRestartAtFirstPrompt') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }

@@ -6283,6 +6283,7 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
       markPromptReady();
       return;
     }
+    settleTimeoutRestartBeforeFlush();
     void flushPending();
     return;
   }
@@ -13627,6 +13628,9 @@ let restartInterruptionScanEligible = false;
 /** What the previous process left unfinished, held until the resumed CLI
  *  first reaches its prompt (deliverRestartInterruptionNote). */
 let pendingRestartInterruption: InterruptedWork | undefined;
+// A timeout can hand readiness to a busy-screen probe; only that same
+// resumed process may settle the prior CLI's interruption when it is released.
+let firstPromptTimeoutRestartGeneration: number | undefined;
 /** The last input written to the CLI: the turn a standalone restart note
  *  continues when nothing else is queued. */
 let lastWrittenCliInput: PendingCliInput | undefined;
@@ -14123,13 +14127,29 @@ function discardDeploymentContinuation(): void {
   restartInterruptionScanBeforeMs = undefined;
 }
 
+function settleTimeoutRestartBeforeFlush(): void {
+  // A soft timeout can precede SessionStart. Keep the note for this
+  // generation until its selector guard and ensuing redraw settle have ended.
+  if (firstPromptTimeoutRestartGeneration === undefined || firstPromptTimeoutRestartGeneration !== cliSpawnGeneration) return;
+  if (readyGate.shouldHold() || isSettlingFirstFlush || busyReadyDeferral.active) return;
+  settleRestartAtFirstPrompt(false);
+}
+
+function settleRestartAtFirstPrompt(promptConfirmed = true): void {
+  firstPromptTimeoutRestartGeneration = undefined;
+  // Inputs that already started belong to the resumed conversation.
+  const resumedStarted = inflightInputs.takeStartedCarryOver().length;
+  if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+  deliverRestartInterruptionNote(promptConfirmed);
+}
+
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
  *  The note rides in front of the input about to be written (an in-flight
- *  carry-over or a new message); with nothing queued it goes in alone,
- *  continuing the last turn written to the old process. Durable / meeting /
+ *  carry-over or a new message). With nothing queued, only a confirmed prompt
+ *  can continue the last turn written to the old process. Durable / meeting /
  *  Codex App inputs, an argv-baked first prompt, or a worker that never wrote
  *  a turn get the notice only. */
-function deliverRestartInterruptionNote(): void {
+function deliverRestartInterruptionNote(promptConfirmed = true): void {
   // A baseline after this CLI's first prompt has nothing of the previous
   // process left to read.
   restartInterruptionScanBeforeMs = undefined;
@@ -14160,7 +14180,8 @@ function deliverRestartInterruptionNote(): void {
     }
   } else if (!spawnArgvNeedsWorkingSeed && !spawnArgvInitialPromptBusy && lastWrittenCliInput) {
     noticeTurnId = lastWrittenCliInput.turnId;
-    const input = restartNoteInput(lastWrittenCliInput, note);
+    // A type-ahead timeout permits existing input, but cannot initiate a new turn.
+    const input = promptConfirmed ? restartNoteInput(lastWrittenCliInput, note) : undefined;
     if (input) {
       pendingMessages.push(input);
       delivered = true;
@@ -32015,12 +32036,7 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     awaitingPostSessionStartPromptEvidence = false;
     clearPostHookEvidenceFallback();
     renderer?.markNewTurn();  // exclude history replay from streaming card
-    // This CLI is up on the resumed conversation, which holds the inputs the
-    // previous one had started: they are not re-delivered.
-    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
-    // Before the flush below, so the note lands as this CLI's first input.
-    deliverRestartInterruptionNote();
+    settleRestartAtFirstPrompt();
     if (requeuedInflightAtSpawn > 0) {
       // Informational: the daemon shows it only on a backend-outage card (the
       // outcome of the turn the outage cut); ordinary restarts stay silent.
@@ -32031,6 +32047,9 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       });
       requeuedInflightAtSpawn = 0;
     }
+  } else if (firstPromptTimeoutRestartGeneration !== undefined && firstPromptTimeoutRestartGeneration === cliSpawnGeneration) {
+    // The hard-cap fallback can call markPromptReady without a visible composer.
+    settleRestartAtFirstPrompt(false);
   }
   sandboxWrapperAwaitingFirstPrompt = undefined;
   // Kimi: publish the finished turn's last activity before its idle edge.
@@ -46283,6 +46302,7 @@ async function spawnCliBody(
       return;
     }
     const wasAwaitingPostHookPrompt = awaitingPostSessionStartPromptEvidence;
+    if (restartInterruptionScanEligible) firstPromptTimeoutRestartGeneration = cliSpawnGeneration;
     awaitingFirstPrompt = false;
     if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
     awaitingPostSessionStartPromptEvidence = false;
@@ -46349,6 +46369,7 @@ async function spawnCliBody(
       && !isCodexAppCliId(lastInitConfig?.cliId)
       && !activeTurnBlocks(pendingMessages[0] ?? {});
     if (!hardCapQuietReattachRelease && decideHardTimeoutAction(runtimePtyInputPolicy().supportsTypeAhead) === 'flush') {
+      settleTimeoutRestartBeforeFlush();
       const armPromptSeed = shouldArmFirstPromptTimeoutPromptSeed({
         wasAwaitingPostHookPrompt,
         hasPendingInput: hasPendingInputForFlush(),

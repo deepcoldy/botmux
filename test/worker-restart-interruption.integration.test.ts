@@ -1,3 +1,4 @@
+import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
 import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -371,7 +372,7 @@ function claudeBackgroundTaskRows(opts: { killedMinutesAgo?: number }): object[]
 
 let claudeWorkers = 0;
 
-function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean } = {}) {
+function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean; delayedPrompt?: boolean; readyHook?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'botmux-restart-claude-'));
   const sid = `sid-restart-claude-${++claudeWorkers}`;
   const workDir = join(root, 'work');
@@ -381,6 +382,9 @@ function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean } = {})
   const cliSessionId = 'deadbeef-1234-4678-9abc-def012345681';
   const projectDir = join(root, '.claude', 'projects', realpathSync(workDir).replace(/[^A-Za-z0-9-]/g, '-'));
   mkdirSync(projectDir, { recursive: true });
+  if (opts.readyHook) writeFileSync(join(root, '.claude', 'settings.json'), JSON.stringify({
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: sessionReadyHookCommand() }] }] },
+  }));
   const transcript = join(projectDir, `${cliSessionId}.jsonl`);
   writeFileSync(transcript, rows.map(row => `${JSON.stringify(row)}\n`).join(''));
   const fakeClaude = join(root, 'fake-claude');
@@ -392,7 +396,14 @@ function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean } = {})
   writeFileSync(fakeClaude, `#!/usr/bin/env node
 import('node:fs').then(fs => {
 fs.appendFileSync(${JSON.stringify(inputLog)}, '--- start\\n');
-process.stdout.write('❯ ');
+if (${!!opts.delayedPrompt}) {
+  const timer = setInterval(() => {
+    if (!fs.existsSync(${JSON.stringify(join(root, 'show-prompt'))})) return;
+    clearInterval(timer);
+    process.stdout.write('❯ ');
+  }, 30);
+}
+else process.stdout.write('❯ ');
 let typed = '';
 process.stdin.on('data', chunk => {
   const text = chunk.toString();
@@ -432,12 +443,13 @@ setInterval(() => {
   } satisfies DaemonToWorker);
   const notices = () => messages.filter((msg): msg is Extract<WorkerToDaemon, { type: 'user_notify' }> => msg.type === 'user_notify');
   const readies = () => messages.filter(msg => msg.type === 'prompt_ready').length;
+  const crashCli = () => writeFileSync(crashFlag, '1');
   /** Crash the CLI inside this worker, as the daemon's auto-restart answers. */
   const crashAndResume = async (): Promise<void> => {
     await waitUntil(() => readies() > 0, logs);
     const before = readies();
     const exits = messages.filter(msg => msg.type === 'claude_exit').length;
-    writeFileSync(crashFlag, '1');
+    crashCli();
     await waitUntil(() => messages.filter(msg => msg.type === 'claude_exit').length > exits, logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await waitUntil(() => readies() > before, logs, 45_000);
@@ -445,10 +457,95 @@ setInterval(() => {
   };
   const processInput = (n: number): string | undefined =>
     (existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [])[n];
-  return { transcript, messages, logs, notices, readies, crashAndResume, processInput };
+  const showPrompt = () => writeFileSync(join(root!, 'show-prompt'), '');
+  const hidePrompt = () => rmSync(join(root!, 'show-prompt'), { force: true });
+  return { transcript, messages, logs, notices, readies, crashAndResume, crashCli, processInput, showPrompt, hidePrompt };
 }
 
 describe('worker restart interruption notice (real worker, fake Claude Code)', () => {
+  it.each([false, true])('reports the interrupted task once at the first prompt timeout (queued=%s)', async queued => {
+    const w = startClaudeWorker(claudeBackgroundTaskRows({ killedMinutesAgo: 1 }), { delayedPrompt: true });
+    const marker = 'check pending tests';
+    if (queued) child!.send({ type: 'message', content: marker, turnId: 'om_delayed' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates and flushing queued messages'), w.logs, 40_000);
+    await waitUntil(() => w.notices().length > 0, w.logs, 2_000);
+    expect(w.notices()).toHaveLength(1);
+    expect(w.notices()[0].message).toContain('bqcj23cgb');
+    w.showPrompt();
+    if (queued) {
+      await waitUntil(() => !!w.processInput(0)?.includes(marker), w.logs, 12_000);
+      const typed = w.processInput(0)!;
+      expect(typed).toContain('bqcj23cgb');
+      expect(typed.indexOf('bqcj23cgb')).toBeLessThan(typed.indexOf(marker));
+      expect(typed.split(marker)).toHaveLength(2);
+      expect(w.notices()[0].turnId).toBe('om_delayed');
+    } else {
+      await waitUntil(() => w.readies() > 0, w.logs, 45_000);
+      expect(w.processInput(0) ?? '').not.toContain('bqcj23cgb');
+    }
+    expect(w.notices()).toHaveLength(1);
+  }, 90_000);
+
+  it('waits for the real ready hook when the first prompt timeout cannot release a queued input', async () => {
+    const w = startClaudeWorker(claudeBackgroundTaskRows({ killedMinutesAgo: 1 }), { delayedPrompt: true, readyHook: true });
+    await waitUntil(() => w.logs.join('').includes('Ready gate armed'), w.logs, 15_000);
+    child!.send({ type: 'message', content: 'behind the startup selector', turnId: 'om_gated' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates and flushing queued messages'), w.logs, 30_000);
+    expect(w.notices()).toHaveLength(0);
+    expect(w.processInput(0) ?? '').not.toContain('behind the startup selector');
+    child!.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+    w.showPrompt();
+    await waitUntil(() => !!w.processInput(0)?.includes('behind the startup selector'), w.logs, 20_000);
+    expect(w.processInput(0)).toContain('bqcj23cgb');
+    expect(w.notices().map(notice => notice.turnId)).toEqual(['om_gated']);
+  }, 70_000);
+
+  it('only notifies at a soft timeout when the previous input was consumed and no new input is queued', async () => {
+    const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
+    w.showPrompt();
+    await waitUntil(() => w.readies() > 0, w.logs);
+    const previous = 'summarize the changes';
+    child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
+    await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
+    await new Promise(done => setTimeout(done, 1_500));
+    w.hidePrompt();
+    w.crashCli();
+    await waitUntil(() => w.messages.some(message => message.type === 'claude_exit'), w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.notices().length > 0, w.logs);
+    expect(w.notices()[0]).toMatchObject({
+      turnId: 'om_consumed',
+      message: restartInterruptionNotice({ turnOpen: true, tasks: [] }, {
+        cliName: lookupCliDisplayName('claude-code') ?? 'CLI', noteDelivered: false,
+      }),
+    });
+    const before = w.readies();
+    w.showPrompt();
+    await waitUntil(() => w.readies() > before, w.logs);
+    expect(w.processInput(1)).not.toContain(TURN_NOTE);
+    expect(w.processInput(1)).not.toContain(previous);
+    expect(w.notices()).toHaveLength(1);
+  }, 70_000);
+
+  it('does not settle a replaced CLI timeout when the new session gate opens', async () => {
+    const w = startClaudeWorker(claudeBackgroundTaskRows({ killedMinutesAgo: 1 }), { delayedPrompt: true, readyHook: true });
+    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    expect(w.notices()).toHaveLength(0);
+    w.crashCli();
+    await waitUntil(() => w.messages.some(message => message.type === 'claude_exit'), w.logs);
+    child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
+    await waitUntil(() => w.processInput(1) !== undefined, w.logs);
+    child!.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
+    await waitUntil(() => w.logs.join('').includes('Ready-gate settle done'), w.logs);
+    expect(w.notices()).toHaveLength(0);
+    w.showPrompt();
+    await waitUntil(() => w.notices().length > 0, w.logs);
+    expect(w.notices()).toHaveLength(1);
+    expect(w.notices()[0].message).toContain('bqcj23cgb');
+    expect(w.processInput(1)).not.toContain('bqcj23cgb');
+  }, 75_000);
+
   it('reads the Claude transcript at the bridge baseline, names the killed background task, and says it once per worker', async () => {
     // Killed a minute ago: within any time bound, so only the per-worker
     // dedupe keeps the next crash from reporting it again.
