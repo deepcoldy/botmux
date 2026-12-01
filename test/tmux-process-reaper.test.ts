@@ -183,6 +183,43 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     if (liveClient.exitCode === null && liveClient.signalCode === null) liveClient.kill('SIGKILL');
   }, 30_000);
 
+  it('reconciles transient inspection_unknown after kill-server via the socket probe', () => {
+    // 申晗 12-01 CI 红：5 个分片的 PR 集成用例 afterEach 同报
+    // inspection_unknown（kill-server status=0、test body 全过），根因是高负载
+    // 下 post-kill /proc+ps 扫描瞬时不可信。这里用 PATH shim 让 ps 恒失败，
+    // 确定性制造 discovery ok=false；settled 路径应改用 tmux socket 协议直探
+    // 证明目标 server 已死，从而消除假 inspection_unknown（旧代码会原样返回
+    // 失败导致 afterEach 抛错）。
+    const dir = root('/tmp/bmx-reaper-reconcile-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const pid = startServer(socket);
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+    const previousPath = process.env.PATH;
+    const env = {
+      ...process.env,
+      PATH: `${fakeBin}:${previousPath ?? ''}`,
+      BOTMUX_TMUX_SERVER_LOG: serverLog,
+      TMUX: undefined,
+      TMUX_PANE: undefined,
+    };
+    let result: ReturnType<typeof killPrivateTmuxServerSettled>;
+    try {
+      process.env.PATH = env.PATH;
+      result = killPrivateTmuxServerSettled(realTmux!, socket, { env });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(alive(pid)).toBe(false);
+  });
+
   it('reaps through the fence registry after the custom socket directory is deleted', () => {
     const scratch = root('/tmp/bmx-reaper-scratch-');
     const fence = createTmuxFence({ ...process.env, BOTMUX_TMUX_FENCE_PARENT: scratch });

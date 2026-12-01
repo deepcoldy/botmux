@@ -74,6 +74,56 @@ function queryTmuxServer(tmux, socket, env) {
   return identity ? { pid, identity, socket } : null;
 }
 
+/**
+ * Raw socket-level liveness for the target tmux socket: a successful
+ * `display-message -p '#{pid}'` with a positive pid means a server is serving
+ * the socket. Unlike queryTmuxServer this does not gate on the ps identity
+ * probe, which can time out under a loaded CI shard.
+ */
+function socketServerResponding(tmux, socket, env) {
+  const r = spawnSync(tmux, ['-S', socket, 'display-message', '-p', '#{pid}'], {
+    encoding: 'utf8', env, timeout: 2_000,
+  });
+  if (r.error || r.status !== 0) return false;
+  const pid = Number(String(r.stdout ?? '').trim());
+  return Number.isSafeInteger(pid) && pid > 1;
+}
+
+/**
+ * The post-kill /proc scan plus ps identity probe can report
+ * `inspection_unknown` transiently on a loaded Ubuntu CI runner (concurrent
+ * test-file teardowns, ps spawn timeout). When `tmux kill-server` succeeded
+ * (status 0) for the target socket, corroborate death through the tmux socket
+ * protocol itself: two consecutive non-responding probes within the deadline
+ * prove the target server is gone, so the false inspection_unknown entry is
+ * dropped. Persistent uncertainty (socket still serving, or kill failed) is
+ * kept and stays fail-closed: callers retain the root and fail loudly.
+ * (申晗 12-01 CI 红：5 个 bun/vitest 分片的 PR 集成用例 afterEach 同报
+ * inspection_unknown，test body 均通过。)
+ */
+function reconcileSocketInspection(result, tmux, socket, env) {
+  const hasUnknown = result.tmuxFailed.some(
+    f => f.identity === 'inspection_unknown' && f.socket === socket,
+  );
+  if (!hasUnknown || result.killServerStatus !== 0) return result;
+  let deadStreak = 0;
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (!socketServerResponding(tmux, socket, env)) {
+      deadStreak++;
+      if (deadStreak >= 2) break;
+    } else {
+      deadStreak = 0;
+    }
+    sleep(150);
+  }
+  if (deadStreak < 2) return result;
+  const tmuxFailed = result.tmuxFailed.filter(
+    f => !(f.identity === 'inspection_unknown' && f.socket === socket),
+  );
+  return { ...result, tmuxFailed, ok: tmuxFailed.length === 0 };
+}
+
 function appendUnique(path, line, previous = '') {
   mkdirSync(dirname(path), { recursive: true });
   const existing = previous || (existsSync(path) ? readFileSync(path, 'utf8') : '');
@@ -339,6 +389,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   if (!registryRoot) return result;
   const start = Date.now();
   let settled = pass.handled;
+  result = reconcileSocketInspection(result, tmux, socket, env);
   for (;;) {
     const intents = registeredServerIntents(registryRoot);
     const clients = intents.get(socket);
@@ -350,8 +401,16 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
         : now - start < LEGACY_INTENT_GRACE_MS
     );
     if (!stillStarting) {
-      if (!settled) {
-        result = killSocketOnce(tmux, socket, options, registryRoot).result;
+      // Gap-close pass only when the current reconciled result still has
+      // failures and no current server was positively handled. A result already
+      // cleaned by reconcileSocketInspection (socket probe proved death) must
+      // not be re-passed: a second kill-server on the dead socket returns
+      // status 1 and could re-add a transient inspection_unknown.
+      if (!settled && result.tmuxFailed.length > 0) {
+        result = reconcileSocketInspection(
+          killSocketOnce(tmux, socket, options, registryRoot).result,
+          tmux, socket, env,
+        );
       }
       break;
     }
@@ -365,7 +424,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     }
     sleep(25);
     pass = killSocketOnce(tmux, socket, options, registryRoot);
-    result = pass.result;
+    result = reconcileSocketInspection(pass.result, tmux, socket, env);
     if (pass.handled) settled = true;
   }
   return result;
