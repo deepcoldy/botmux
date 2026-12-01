@@ -8,6 +8,7 @@ import { sameWorker } from '../src/services/session-contract.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { fixture, rows, children, contractHandles, contractEvents, useTraexAutoModelIntegrationCleanup } from './helpers/traex-auto-model-integration.js';
+import { killChildAndWaitExit } from './helpers/child-exit.js';
 
 useTraexAutoModelIntegrationCleanup();
 
@@ -28,12 +29,12 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     await f.wait(() => dropped > 0, 'approved receipt deliberately lost');
     expect(rows(f.submissions)).toHaveLength(1);
     const restartedDs = { ...f.ds, session: structuredClone(f.ds.session) };
-    const exited = new Promise<void>(resolveExit => {
-      if (f.child.exitCode !== null || f.child.signalCode !== null) resolveExit();
-      else f.child.once('exit', () => resolveExit());
-    });
-    f.child.kill('SIGKILL');
-    await Promise.race([exited, new Promise<void>(resolveWait => setTimeout(resolveWait, 3_000))]);
+    // Gate the replacement on the OLD worker actually exiting: SIGKILL delivery
+    // is not death, and racing a fixed 3s timeout could start two workers that
+    // share the tmux session/contract store/submission log (Kimi R3 P2-1). On
+    // timeout this throws before touching the store; the runner-level afterEach
+    // cleanup reaps f.child.
+    await killChildAndWaitExit(f.child, { timeoutMs: 10_000, label: 'approved-window restart old worker' });
     contractHandles.splice(contractHandles.indexOf(f.controller!.store), 1); f.controller!.store.close();
     const store = new SessionContractStore(f.options.env.SESSION_DATA_DIR, 'app_test'); contractHandles.push(store);
     const controller = new SessionController(restartedDs, store); const bootstrap = controller.bindWorker(2);

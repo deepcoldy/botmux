@@ -1,6 +1,6 @@
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { killPrivateTmuxServer } from '../../scripts/test-process-reaper.mjs';
+import { killPrivateTmuxServerSettled } from '../../scripts/test-process-reaper.mjs';
 import { preferredManagedTmuxSocket } from '../../src/adapters/backend/tmux-socket.js';
 
 export interface PrivateTmuxKillResult {
@@ -18,14 +18,18 @@ export type KillPrivateTmuxServerFn = (
 
 /**
  * Stop every private tmux server under `tmuxRoot` and remove `tmuxRoot` ONLY
- * when every started server is provably dead.
+ * when every started server is provably dead and no pending start intent can
+ * still bind a socket under it.
  *
  * Distinguishes a never-started socket (absent before kill and zero
- * `tmuxFailed`) from a live or unverifiable server: if `killPrivateTmuxServer`
- * reports `tmuxFailed` or fails to prove an existing socket dead, `tmuxRoot` is
- * kept intact for diagnostics and outer-fence reaping, and the failure messages
- * are returned so the caller can fail teardown loudly instead of detaching a
- * live tmux server from its deleted socket directory.
+ * `tmuxFailed`, with no pending fence intent) from a live or unverifiable
+ * server: the default kill goes through `killPrivateTmuxServerSettled`, which
+ * waits out a `pending` intent whose server has not bound yet. If the reaper
+ * reports `tmuxFailed` (including `startup_unsettled`/`inspection_unknown`) or
+ * an existing socket cannot be proven dead, `tmuxRoot` is kept intact for
+ * diagnostics and outer-fence reaping, and the failure messages are returned so
+ * the caller can fail teardown loudly instead of detaching a live tmux server
+ * from its deleted socket directory.
  */
 export function cleanupPrivateTmuxRoot(
   tmuxRoot: string,
@@ -37,7 +41,7 @@ export function cleanupPrivateTmuxRoot(
     removeDir?: (path: string) => void;
   } = {},
 ): string[] {
-  const killServer = deps.killServer ?? killPrivateTmuxServer;
+  const killServer = deps.killServer ?? killPrivateTmuxServerSettled;
   const exists = deps.exists ?? existsSync;
   const removeDir = deps.removeDir ?? ((dir: string) => rmSync(dir, { recursive: true, force: true }));
   const uid = process.getuid?.() ?? 0;

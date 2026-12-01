@@ -1,6 +1,7 @@
 import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseTestMsEnv } from '../src/utils/timing.js';
 import {
@@ -15,6 +16,9 @@ import {
   SUBMIT_POST_SESSION_START_GRACE_MS,
 } from '../src/services/submit-failure-diagnosis.js';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
+import { killChildAndWaitExit } from './helpers/child-exit.js';
+import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
+import { TMUX_SERVER_LOG_BASENAME } from '../scripts/test-process-reaper.mjs';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -60,7 +64,12 @@ describe('test-only timer overrides preserve production defaults when unset', ()
       isCurrent: () => true,
       wait: async ms => { observedDefault.push(ms); },
     });
-    expect(observedDefault).toEqual([30_000, 30_000]);
+    // P3 (Kimi R3): assert the contract — two equal, positive default waits —
+    // instead of copying the internal 30_000 literal; tuning the default must
+    // not turn this behavior test red.
+    expect(observedDefault).toHaveLength(2);
+    expect(observedDefault[0]).toBeGreaterThan(0);
+    expect(observedDefault[0]).toBe(observedDefault[1]);
 
     const observedOverride: number[] = [];
     vi.stubEnv('BOTMUX_TEST_TRAEX_CATALOG_RETRY_WAIT_MS', '1000');
@@ -148,4 +157,151 @@ describe('cleanupPrivateTmuxRoot', () => {
     expect(failures).toEqual([]);
     expect(existsSync(root)).toBe(false);
   });
+
+  it('keeps tmuxRoot and reports startup_unsettled when a pending intent cannot settle', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-tmux-cleanup-'));
+    tempDirs.push(root);
+    const uid = process.getuid?.() ?? 0;
+    const sockDir = join(root, `tmux-${uid}`);
+    mkdirSync(sockDir, { recursive: true });
+    writeFileSync(join(sockDir, 'botmux'), '');
+
+    const failures = cleanupPrivateTmuxRoot(root, {}, ['botmux', 'default'], {
+      killServer: (_tmux, socket) => socket.endsWith('/botmux')
+        ? { ok: false, killServerStatus: 1, tmuxFailed: [{ pid: 0, identity: 'startup_unsettled', socket }] }
+        : { ok: true, killServerStatus: 0, tmuxFailed: [] },
+    });
+
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain('startup_unsettled');
+    expect(existsSync(root)).toBe(true);
+  });
+});
+
+describe('killChildAndWaitExit', () => {
+  interface FakeChild {
+    exitCode: number | null;
+    signalCode: string | null;
+    killCalls: string[];
+    killReturn: boolean;
+    kill: (signal?: string) => boolean;
+    once: (event: string, fn: (...args: unknown[]) => void) => unknown;
+    emitExit: (code?: number) => void;
+  }
+
+  function fakeChild(init: { exitCode?: number | null; killReturn?: boolean } = {}): FakeChild {
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const child: FakeChild = {
+      exitCode: init.exitCode ?? null,
+      signalCode: null,
+      killCalls: [],
+      killReturn: init.killReturn ?? true,
+      kill(signal = 'SIGTERM') {
+        this.killCalls.push(signal);
+        return this.killReturn;
+      },
+      once(event, fn) {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+        return this;
+      },
+      emitExit(code = 9) {
+        child.exitCode = code;
+        for (const fn of listeners.get('exit') ?? []) fn(code, null);
+      },
+    };
+    return child;
+  }
+
+  it('returns immediately when the child already exited and never signals', async () => {
+    const child = fakeChild({ exitCode: 137 });
+    await killChildAndWaitExit(child as unknown as ChildProcess, { timeoutMs: 50 });
+    expect(child.killCalls).toEqual([]);
+  });
+
+  it('signals SIGKILL and resolves once the exit event fires', async () => {
+    const child = fakeChild();
+    const pending = killChildAndWaitExit(child as unknown as ChildProcess, { timeoutMs: 1_000, label: 'fake' });
+    expect(child.killCalls).toEqual(['SIGKILL']);
+    setImmediate(() => child.emitExit());
+    await pending;
+    expect(child.exitCode).toBe(9);
+  });
+
+  it('resolves when kill() returns false but the exit event still arrives', async () => {
+    const child = fakeChild({ killReturn: false });
+    const pending = killChildAndWaitExit(child as unknown as ChildProcess, { timeoutMs: 1_000 });
+    setImmediate(() => child.emitExit());
+    await pending;
+    expect(child.killCalls).toEqual(['SIGKILL']);
+  });
+
+  it('rejects on timeout instead of letting the caller start a replacement', async () => {
+    const child = fakeChild();
+    let thrown: unknown;
+    try {
+      await killChildAndWaitExit(child as unknown as ChildProcess, { timeoutMs: 20, label: 'slow-worker' });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(String((thrown as Error).message)).toContain('slow-worker');
+    expect(String((thrown as Error).message)).toContain('exit was not observed within 20ms');
+  });
+});
+
+describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
+  const tmuxFunctional = probeTmuxFunctional().ok;
+
+  it.skipIf(!tmuxFunctional)('reaps a server that binds its socket after the pending intent was registered and removes the root', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-tmux-pending-'));
+    tempDirs.push(root);
+    const uid = process.getuid?.() ?? 0;
+    const sockDir = join(root, `tmux-${uid}`);
+    mkdirSync(sockDir, { recursive: true });
+    const socket = join(sockDir, 'default');
+    const serverLog = join(root, TMUX_SERVER_LOG_BASENAME);
+    const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog };
+
+    // Announcing client pid that stays alive through the settle window,
+    // mirroring the fence's `pending\t<socket>\t<clientPid>` record.
+    const client = spawn('sleep', ['2'], { stdio: 'ignore' });
+    writeFileSync(serverLog, `pending\t${socket}\t${client.pid}\n`);
+
+    // The late binder runs in a SEPARATE process (cleanupPrivateTmuxRoot is
+    // synchronous and blocks the event loop between settle polls). It recreates
+    // the socket directory before binding, so under the old single-pass cleanup
+    // the root deletion at t≈0 is undone and the late server leaks alive.
+    const starter = spawn('bash', ['-c', `sleep 0.3; mkdir -p ${JSON.stringify(sockDir)}; exec tmux -S ${JSON.stringify(socket)} new-session -d -s anchor sleep 300`], {
+      env,
+      stdio: 'ignore',
+      detached: true,
+    });
+    starter.unref();
+
+    let failures: string[] = [];
+    try {
+      failures = cleanupPrivateTmuxRoot(root, env, ['default']);
+    } finally {
+      try { client.kill('SIGKILL'); } catch { /* already exited */ }
+    }
+
+    // Let the detached late-binder finish its start sequence; the settled
+    // cleanup has already reaped the server before returning, this wait only
+    // closes scheduling gaps for the post-conditions.
+    await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
+
+    expect(failures).toEqual([]);
+    expect(existsSync(root)).toBe(false);
+
+    // The reaped server must not answer on the socket.
+    let stillServing = true;
+    try {
+      execFileSync('tmux', ['-S', socket, 'display-message', '-p', '#{pid}'], { env, timeout: 3_000, stdio: 'ignore' });
+    } catch {
+      stillServing = false;
+    }
+    expect(stillServing).toBe(false);
+  }, 30_000);
 });

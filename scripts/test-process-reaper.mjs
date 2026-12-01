@@ -267,6 +267,40 @@ function reapServer(ref) {
   return sameLiveProcess(ref.pid, ref.identity) === false;
 }
 
+function resolveRegistryRoot(options, env) {
+  return options.registryRoot
+    ?? (options.serverLog ? dirname(options.serverLog)
+      : env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
+}
+
+/**
+ * One kill pass for a single socket: the `tmux kill-server` attempt plus
+ * registry/discovery fallback and the death postcondition. Returns the public
+ * result shape and how many current servers discovery found on the socket.
+ */
+function killSocketOnce(tmux, socket, options, registryRoot) {
+  const env = options.env ?? process.env;
+  const ref = registerTmuxServer(tmux, socket, options);
+  const result = spawnSync(tmux, ['-S', socket, 'kill-server'], {
+    env, stdio: 'ignore', timeout: 3_000,
+  });
+  const registered = ref ? [ref] : registryRoot
+    ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
+    : [];
+  const candidates = reapingCandidates(registered, new Set([socket]));
+  const tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(candidate => !reapServer(candidate))];
+  return {
+    result: {
+      ok: tmuxFailed.length === 0
+        && (ref !== null || result.status === 0 || candidates.refs.length > 0),
+      killServerStatus: result.status,
+      killServerError: result.error,
+      tmuxFailed,
+    },
+    discovered: candidates.discoveredRefs.filter(candidate => candidate.socket === socket).length,
+  };
+}
+
 /**
  * Kill a private server and prove its original process is gone before the
  * caller removes the socket directory. A failed kill-server is only the first
@@ -274,25 +308,58 @@ function reapServer(ref) {
  */
 export function killPrivateTmuxServer(tmux, socket, options = {}) {
   const env = options.env ?? process.env;
-  const ref = registerTmuxServer(tmux, socket, options);
-  const result = spawnSync(tmux, ['-S', socket, 'kill-server'], {
-    env, stdio: 'ignore', timeout: 3_000,
-  });
-  const registryRoot = options.registryRoot
-    ?? (options.serverLog ? dirname(options.serverLog)
-      : env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
-  const registered = ref ? [ref] : registryRoot
-    ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
-    : [];
-  const candidates = reapingCandidates(registered, new Set([socket]));
-  const tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(candidate => !reapServer(candidate))];
-  return {
-    ok: tmuxFailed.length === 0
-      && (ref !== null || result.status === 0 || candidates.refs.length > 0),
-    killServerStatus: result.status,
-    killServerError: result.error,
-    tmuxFailed,
-  };
+  return killSocketOnce(tmux, socket, options, resolveRegistryRoot(options, env)).result;
+}
+
+/**
+ * `killPrivateTmuxServer` plus settlement of a pending start intent for the
+ * socket. The tmux fence appends `pending\t<socket>\t<clientPid>` when a
+ * client announces a server start; on a loaded host the server may not bind the
+ * socket until after the first kill pass, which previously let callers delete
+ * the socket root while the late server stayed alive (R3 P2-2). Repeat kill
+ * passes while the announcing client is alive (pid-less records get the short
+ * legacy grace) and stop once a current server on the socket was reaped or the
+ * intent is gone; at the startup cap report `startup_unsettled` instead of
+ * success so callers keep the root and fail loudly.
+ */
+export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
+  const env = options.env ?? process.env;
+  const registryRoot = resolveRegistryRoot(options, env);
+  let pass = killSocketOnce(tmux, socket, options, registryRoot);
+  let result = pass.result;
+  if (!registryRoot) return result;
+  const start = Date.now();
+  let settled = pass.discovered > 0;
+  for (;;) {
+    const intents = registeredServerIntents(registryRoot);
+    const clients = intents.get(socket);
+    const pendingRecord = intents.has(socket);
+    const now = Date.now();
+    const stillStarting = !settled && pendingRecord && (
+      clients && clients.size > 0
+        ? [...clients].some(clientAlive)
+        : now - start < LEGACY_INTENT_GRACE_MS
+    );
+    if (!stillStarting) {
+      if (!settled) {
+        result = killSocketOnce(tmux, socket, options, registryRoot).result;
+      }
+      break;
+    }
+    if (now - start >= INTENT_STARTUP_CAP_MS) {
+      result = {
+        ...result,
+        ok: false,
+        tmuxFailed: [...result.tmuxFailed, { pid: 0, identity: 'startup_unsettled', socket }],
+      };
+      break;
+    }
+    sleep(25);
+    pass = killSocketOnce(tmux, socket, options, registryRoot);
+    result = pass.result;
+    if (pass.discovered > 0) settled = true;
+  }
+  return result;
 }
 
 function registeredSandboxScripts(root) {
