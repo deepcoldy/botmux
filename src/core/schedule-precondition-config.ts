@@ -19,6 +19,7 @@ import {
   type SchedulePreconditionSource,
 } from '../services/schedule-precondition-store.js';
 import type { ScheduledTask } from '../types.js';
+import { messageTriggerLifecycleConflict } from './schedule-message-trigger-shape.js';
 
 export type ScheduleCreateParams = Parameters<typeof scheduler.addTask>[0];
 export type ScheduleUpdateParams = Parameters<typeof scheduler.updateTask>[1];
@@ -273,11 +274,25 @@ export function updateTaskWithOptionalPrecondition(
   updates: ScheduleUpdateParams,
   appId: string,
   precondition?: SchedulePreconditionUpdateInput,
+  options: { messageTriggerCleared?: boolean; messageTriggerSet?: boolean } = {},
 ): SchedulePreconditionUpdateResult {
   // The rollback below writes this snapshot back into the authority, so it must
   // never come from the sandbox-writable schedules.json projection.
   const before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
+
+  // CLI managed updates and Dashboard edits share this seam. A schedule edit
+  // must not strand an active message trigger on a lifecycle that cannot accept
+  // it. The managed route may explicitly clear or newly install the trigger in
+  // the same edit, so judge the post-update candidate rather than only the row.
+  if (updates.schedule !== undefined
+    && (options.messageTriggerSet || (before.messageTrigger && !options.messageTriggerCleared))) {
+    let parsed: ScheduledTask['parsed'] | undefined;
+    try { parsed = scheduler.parseSchedule(updates.schedule); } catch { /* the update path owns parse errors */ }
+    if (parsed && messageTriggerLifecycleConflict({ ...before, parsed })) {
+      return { ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' };
+    }
+  }
 
   // Reject an oversized target change before staging or rewriting its sidecar.
   // An unchanged legacy binding remains editable even if it exceeds the cap.

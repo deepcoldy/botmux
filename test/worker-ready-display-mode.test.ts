@@ -41,6 +41,7 @@ vi.mock('../src/im/lark/client.js', () => {
   class MessageWithdrawnError extends Error {
     constructor(id: string) { super(`withdrawn: ${id}`); this.name = 'MessageWithdrawnError'; }
   }
+  class MessageUpdateExpiredError extends Error {}
   return {
     updateMessage: (...args: any[]) => updateMessageMock(...args),
     deleteMessage: (...args: any[]) => deleteMessageMock(...args),
@@ -48,6 +49,7 @@ vi.mock('../src/im/lark/client.js', () => {
     unpinMessage: (...args: any[]) => unpinMessageMock(...args),
     listChatPins: (...args: any[]) => listChatPinsMock(...args),
     MessageWithdrawnError,
+    MessageUpdateExpiredError,
   };
 });
 
@@ -102,6 +104,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),

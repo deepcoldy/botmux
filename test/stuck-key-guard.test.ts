@@ -278,6 +278,21 @@ describe('processStuckWarningTuiKeys — catalog key check and post-key observat
     };
   }
 
+  it.each([
+    { key: 'r', stillLocked: true, delivered: true },
+    { key: 'r', stillLocked: false, delivered: false },
+    { key: 'f', stillLocked: true, delivered: false },
+  ])('rechecks the Codex lock screen before sending $key (stillLocked=$stillLocked)', async ({ key, stillLocked, delivered }) => {
+    const lock = page('codex-0.164.0-session-lock.txt');
+    const screen = stillLocked ? lock : lock + '\n› Explain this codebase';
+    const deps = makeDeps({ backend: {}, lifetime: 1 }, {
+      capture: captureSequence(screen), match: classifyStuckPage, allowKeys: isAllowedStuckKeySequence,
+    });
+    const result = await processStuckWarningTuiKeys(makeMsg({ stuckPageType: 'session lock', keys: [key] }), deps);
+    expect(result.wroteKeys).toBe(delivered);
+    expect(deps.writeKeys).toHaveBeenCalledTimes(delivered ? 1 : 0);
+  });
+
   it('drops a key the catalog does not list for the re-matched page, without writing', async () => {
     // `t` (trust all) exists on the browser page but NOT on the startup menu.
     const state = { backend: {}, lifetime: 1 };

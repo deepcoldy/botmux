@@ -555,6 +555,10 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       existsSync,
       statSync,
       fsWatch: () => ({ close: () => {} }),
+      // The tick path resolves session-id persistence through the worker
+      // harness's real recursive load (which pulls the daemon IPC publisher);
+      // these rebind-ticker cases exercise the rebind decision, not publishing.
+      persistCliSessionId: vi.fn(),
       setInterval: (callback: () => void, interval: number) => {
         expect(interval).toBe(1_000);
         tickCallback = callback;
