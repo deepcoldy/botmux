@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
-import { bunSuiteHash, parseBunRunnerArgs, selectBunShard } from '../scripts/bun-test-shards.mjs';
+import { bunSuiteHash, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles } from '../scripts/bun-test-shards.mjs';
 import { mergeBunShardReports } from '../scripts/merge-bun-test-timings.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 
@@ -27,19 +27,45 @@ describe('Bun runner arguments and duration shards', () => {
       ['--shard', '2/4', '--timings-output', 'out.json', '--bail'],
     ]) {
       expect(parseBunRunnerArgs(args)).toEqual({
-        selfCheck: false, shard: { index: 2, count: 4 }, timingsOutput: 'out.json', extraArgs: ['--bail'],
+        selfCheck: false, shard: { index: 2, count: 4 }, timingsOutput: 'out.json', filesFrom: undefined, extraArgs: ['--bail'],
       });
     }
     expect(parseBunRunnerArgs(['--self-check']).selfCheck).toBe(true);
+    for (const args of [
+      ['--files-from=targets.txt', '--bail'],
+      ['--files-from', 'targets.txt', '--bail'],
+    ]) {
+      expect(parseBunRunnerArgs(args)).toEqual({
+        selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: 'targets.txt', extraArgs: ['--bail'],
+      });
+    }
   });
 
-  it('rejects invalid slices and refuses to label a self-check as suite evidence', () => {
+  it('rejects invalid slices and refuses to label a self-check or targeted subset as full suite evidence', () => {
     for (const args of [
       ['--shard=0/4'], ['--shard=5/4'], ['--shard=1/0'], ['--shard=1.5/4'],
       ['--shard=1/9007199254740992'], ['--shard'], ['--shard='],
       ['--shard=1/4', '--shard=2/4'], ['--self-check', '--shard=1/4'],
-      ['--self-check', '--timings-output=out.json'], ['--timings-output'],
+      ['--self-check', '--timings-output=out.json'], ['--self-check', '--files-from=a.txt'],
+      ['--files-from'], ['--files-from='], ['--files-from=a.txt', '--files-from=b.txt'],
+      ['--files-from=a.txt', '--shard=1/2'], ['--files-from=a.txt', '--timings-output=out.json'],
+      ['--timings-output'],
     ]) expect(() => parseBunRunnerArgs(args)).toThrow();
+  });
+
+  it('selects deduplicated runnable target files and reports absent/deferred entries', () => {
+    const allRunnable = ['test/a.test.ts', 'test/b.test.ts', 'test/sub/c.test.ts'];
+    expect(selectBunTargetFiles(allRunnable, [
+      '# comment line',
+      '',
+      './test/b.test.ts',
+      'test\\sub\\c.test.ts',
+      'test/b.test.ts',
+      'test/deferred-or-deleted.test.ts',
+    ])).toEqual({
+      selected: ['test/b.test.ts', 'test/sub/c.test.ts'],
+      skipped: ['test/deferred-or-deleted.test.ts'],
+    });
   });
 
   it('covers the current file list exactly once with missing, stale, or unequal weights', () => {
@@ -134,14 +160,17 @@ describe('Bun CI matrix and stable required check', () => {
     const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
     const uploadIf = unwrap(String(upload.if ?? ''));
     // Must still invoke always() so partial timings upload even when a shard fails,
-    // while skipping cleanly on docs-only PR fast-path (when no Bun tests ran).
+    // while skipping cleanly on docs-only or targeted PR fast-paths.
     expect(uploadIf).toMatch(/\balways\s*\(\s*\)/);
-    const evalUpload = (docsOnly: string) => isTruthy(evaluateExpression(uploadIf, {
-      steps: { 'pr-gate': { outputs: { docs_only: docsOnly } } },
+    const evalUpload = (docsOnly: string, bunMode: string) => isTruthy(evaluateExpression(uploadIf, {
+      steps: { 'pr-gate': { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
     }, { format, always: () => true }));
-    expect(evalUpload('false')).toBe(true);
-    expect(evalUpload('')).toBe(true);
-    expect(evalUpload('true')).toBe(false);
+    expect(evalUpload('false', 'full')).toBe(true);
+    expect(evalUpload('false', '')).toBe(true);
+    expect(evalUpload('', '')).toBe(true);
+    expect(evalUpload('true', 'skip')).toBe(false);
+    expect(evalUpload('false', 'targeted')).toBe(false);
+    expect(evalUpload('false', 'skip')).toBe(false);
     expect(upload.with.name).toBe('bun-test-timings-${{ matrix.shard }}');
     expect(upload.with.path).toBe('artifacts/bun-shard-${{ matrix.shard }}.json');
     expect(upload.with['if-no-files-found']).toBe('error');
@@ -163,19 +192,22 @@ describe('Bun CI matrix and stable required check', () => {
     expect(merge.run).toBe(`node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
     const upload = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
     expect(upload.with.overwrite).toBe(true);
-    // On docs-only PRs, shards skip running/uploading timings so the aggregator
-    // must skip download/merge/upload while still running full verification on
-    // normal PRs, master pushes, and fail-open (empty) outputs.
+    // On docs-only or targeted PRs, shards skip full-suite timings so the
+    // aggregator skips download/merge/upload while still running full
+    // verification on full PRs, master pushes, and fail-open (empty) outputs.
     const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
     for (const step of [download, merge, upload]) {
       const expr = unwrap(String(step.if ?? ''));
       expect(expr).toBeTruthy();
-      const evalStep = (docsOnly: string) => isTruthy(evaluateExpression(expr, {
-        steps: { 'pr-gate': { outputs: { docs_only: docsOnly } } },
+      const evalStep = (docsOnly: string, bunMode: string) => isTruthy(evaluateExpression(expr, {
+        steps: { 'pr-gate': { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
       }, { format }));
-      expect(evalStep('false')).toBe(true);
-      expect(evalStep('')).toBe(true);
-      expect(evalStep('true')).toBe(false);
+      expect(evalStep('false', 'full')).toBe(true);
+      expect(evalStep('false', '')).toBe(true);
+      expect(evalStep('', '')).toBe(true);
+      expect(evalStep('true', 'skip')).toBe(false);
+      expect(evalStep('false', 'targeted')).toBe(false);
+      expect(evalStep('false', 'skip')).toBe(false);
     }
   });
 });
