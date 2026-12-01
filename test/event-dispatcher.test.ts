@@ -2153,6 +2153,53 @@ describe('Lark event dispatcher — durable primary processor', () => {
     runtime.close();
   });
 
+  it('runs secretary-v2 owner observer after durable recovery union-id resolution', async () => {
+    // Review 6133967167 (R5): the observer must sit after the lark-history
+    // recovery leg fills sender union_id (secretary-v2 no-ops without union).
+    // Snapshot the union at observer-call time because the sender is mutated
+    // in place earlier in the handler. The message also satisfies substitute
+    // silence, so the final ordering is resolve-union -> observe -> silence return.
+    setupBotState({ allowedUsers: ['ou_someone_else'], substituteMode: {
+      enabled: true, ignoreMentionsBetweenTargets: true,
+      targets: [{ openId: USER_OPEN_ID }, { openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    mockResolveUnionIdFromOpenIdStrict.mockResolvedValueOnce({
+      status: 'resolved', unionId: 'on_owner',
+    });
+    const handlers = makeHandlers();
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    const unionAtObserve: Array<string | undefined> = [];
+    const observerSpy = vi.spyOn(secretaryV2Command, 'observeSecretaryV2OwnerMessage')
+      .mockImplementation((_appId: string, data: any) => {
+        unionAtObserve.push(data?.sender?.sender_id?.union_id);
+      });
+    const data = {
+      ...makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        content: JSON.stringify({ text: '@_user_1 help' }),
+        messageId: 'om_recovery_union_order',
+        chatId: 'chat-primary',
+        chatType: 'group',
+        mentions: [{ key: '@_user_1', name: 'ou_sub', id: { open_id: 'ou_sub' } }],
+      }),
+      __durableRecovery: { source: 'lark-history' },
+    };
+
+    try {
+      await processPrimary(runtime, data, 'om_recovery_union_order');
+
+      expect(observerSpy).toHaveBeenCalledTimes(1);
+      expect(unionAtObserve[0]).toBe('on_owner');
+      // The substitute silence still suppresses routing after the observer runs.
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    } finally {
+      observerSpy.mockRestore();
+      runtime.close();
+    }
+  });
+
   it('suppresses sessionless commands before replying and safely completes the claim', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
     mockGetChatMode.mockResolvedValue('group');

@@ -6554,11 +6554,6 @@ export function createLarkEventDispatcherRuntime(
         message = await resolveSubstituteAppMentions(larkAppId, message);
         data = { ...data, message };
       }
-      // Secretary v2 的主人回复消警观察必须在替身静默 return 之前执行：秘书主人
-      // 本人的任何回复都要清除升级告警，即使该消息命中替身互@/免触发规则被静默、
-      // 不进入会话路由。observer 内部只处理 user 发送者且永不抛出；bot 发送者直接返回。
-      observeSecretaryV2OwnerMessage(larkAppId, data, config.session.dataDir);
-      if (shouldSilenceSubstituteMention(larkAppId, data)) return;
 
       if (isBotSenderType) {
         const senderOpenId = sender.sender_id?.open_id ?? sender.sender_id?.app_id;
@@ -7079,7 +7074,15 @@ export function createLarkEventDispatcherRuntime(
         return commandConsumed();
       }
 
-      // Secretary v2 命令处理（主人回复消警观察已在替身静默判定之前执行）。
+      // Secretary v2：主人本人回复即消警（在 @ 闸之前，不 @ 秘书的回复也算；不改路由）。
+      // 位置必须在 durable recovery 的 sender union-id 补全（本函数前段 lark-history
+      // 腿）之后：secretary-v2 在 union 缺失时不清警，提前观察会空跑且不会再补观察。
+      observeSecretaryV2OwnerMessage(larkAppId, data, config.session.dataDir);
+
+      // 替身静默（互@/免触发）放在消警观察之后、秘书命令之前：被静默的主人回复
+      // 仍完成秘书消警，但不进入会话路由与后续命令。/ 开头的斜杠命令已在静默谓词放行。
+      if (shouldSilenceSubstituteMention(larkAppId, data)) return;
+
       if (await tryHandleSecretaryV2Command(larkAppId, message, sender, config.session.dataDir)) {
         return commandConsumed();
       }
