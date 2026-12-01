@@ -6555,8 +6555,6 @@ export function createLarkEventDispatcherRuntime(
         data = { ...data, message };
       }
       if (shouldSilenceSubstituteMention(larkAppId, data)) return;
-      // 群秘书旁听（/secretary on 的群）：只喂判定引擎，不改变下面的唤醒 / 权限判定，永不抛出。
-      if (chatType === 'group') observeGroupSecretaryMessage(data);
 
       if (isBotSenderType) {
         const senderOpenId = sender.sender_id?.open_id ?? sender.sender_id?.app_id;
