@@ -120,6 +120,40 @@ describe('durable Lark Session output', () => {
     await facade.stop();
   });
 
+  it('rejects an unproven older Session at the final CAS builder instead of rolling back a newer closed row', async () => {
+    const { store } = fakeStore();
+    const facade = createDurableSessionFacade({ store, ownerId: 'output-successor-proof' });
+    const newer = {
+      ...session(),
+      sessionId: 'newer-canonical',
+      status: 'closed' as const,
+      closedAt: '2026-10-06T00:00:00.000Z',
+    };
+    await admitDurableLarkSession({ facade, message: inbound('om_newer'), session: newer });
+    const before = await store.readSession('om_root::cli_test');
+    vi.mocked(store.writeSession).mockClear();
+    vi.mocked(store.enqueueOutbox).mockClear();
+
+    await expect(enqueueDurableLarkSessionOutput({
+      facade, store, inbound: inbound('schedule_task_run'), session: session(), message: outbox('pending'),
+    })).rejects.toThrow('without exact predecessor proof');
+    expect(store.writeSession).not.toHaveBeenCalled();
+    expect(store.enqueueOutbox).not.toHaveBeenCalled();
+    expect(await store.readSession('om_root::cli_test')).toEqual(before);
+
+    const proven = {
+      ...session(),
+      durablePrimaryPredecessor: { sessionId: 'newer-canonical', contractRevision: 0 },
+    };
+    const accepted = await enqueueDurableLarkSessionOutput({
+      facade, store, inbound: inbound('schedule_task_run'), session: proven, message: outbox('pending'),
+    });
+    expect(accepted.kind).toBe('accepted');
+    expect(parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!).session.sessionId)
+      .toBe('session-1');
+    await facade.stop();
+  });
+
   it('rejects a cross-Session outbox target before mutating Session state', async () => {
     const { store } = fakeStore();
     const facade = createDurableSessionFacade({ store, ownerId: 'output-boot' });
