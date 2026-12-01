@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import { traexCapacityQueueVisible } from '../adapters/cli/traex.js';
+import { traexCapacityQueueVisible } from '../adapters/cli/traex-footer.js';
 import { projectExecutionActivity } from './execution-activity.js';
 
 /** Shared source selection for the card, Dashboard row, and observe projection. */

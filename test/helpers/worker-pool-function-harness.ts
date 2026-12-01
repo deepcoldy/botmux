@@ -62,7 +62,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   postTerminalDirectSubmitSessions: () => new WeakSet(),
   // Streaming-card idempotent-uuid module-scope state (worker-pool.ts). Sliced
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
-  activeReadyFallbackTokens: () => new WeakMap(),
+  activeReadyFallbackPosts: () => new WeakMap(),
   dedupReconcileRetryTimers: () => new WeakMap(),
 };
 

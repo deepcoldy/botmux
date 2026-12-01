@@ -291,7 +291,7 @@ describe('saved launcher capability adversarial probes', () => {
 
   it('bounds a TERM-resistant launcher and cleans its child process at the probe deadline', async () => {
     const parentPid = join(dir, 'parent-pid'), childPid = join(dir, 'child-pid');
-    const launcher = executable('stubborn launcher', 'trap \'\' TERM\nprintf \'%s\' "$$" > "$PARENT_PID"\n/bin/sleep 60 &\nprintf \'%s\' "$!" > "$CHILD_PID"\nwait\n');
+    const launcher = executable('stubborn launcher', 'trap \'\' TERM\nprintf \'%s\' "$$" > "$PARENT_PID.tmp" && mv "$PARENT_PID.tmp" "$PARENT_PID"\n/bin/sleep 60 &\nprintf \'%s\' "$!" > "$CHILD_PID.tmp" && mv "$CHILD_PID.tmp" "$CHILD_PID"\nwait\n');
     let settled = false;
     const startedPromise = appeared(childPid);
     const pending = loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: `"${launcher}"`, env: { ...env(), PARENT_PID: parentPid, CHILD_PID: childPid } })
