@@ -82,6 +82,7 @@ import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.
 import { issueSessionCardClickTurn } from '../src/services/card-click-turn-secret.js';
 import { buildNextStepElement, NEXT_STEP_PROMPT_FIELD } from '../src/im/lark/next-step-card.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 
 const APP = 'cli_app_next';
 const ROOT = 'om_thread_root';
@@ -272,6 +273,18 @@ describe('editable Codex next step', () => {
     expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
     const [, input] = mocks.sendWorkerInput.mock.calls[0] as unknown as [unknown, { content: string }];
     expect(input.content).toBe('继续定时任务');
+  });
+
+  it('accepts a recovery-turn suggestion while preserving the previous IM cursor', async () => {
+    const recoveryTurnId = 'bmx-recovery-click-current';
+    const { ds, deps } = setup();
+    ds.lastTurnTerminalTurnId = recoveryTurnId;
+    noteReplyCardTurnStarted(ds, recoveryTurnId);
+    await click(editableClick('继续恢复轮', recoveryTurnId).data, deps);
+    expect(ds.currentTurnId).toBe('om_completed');
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const [, input] = mocks.sendWorkerInput.mock.calls[0] as unknown as [unknown, { content: string }];
+    expect(input.content).toBe('继续恢复轮');
   });
 
   it('accepts the latest persisted delivered turn after a daemon restart', async () => {
