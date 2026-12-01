@@ -16208,6 +16208,7 @@ async function cmdSend(
   // 删除需同步改测试。
   void dispatch;
   const crossChatFollowThread = effectiveFollowThreadMode;
+  let attachmentsExpected: number | undefined;
   const primaryMarkerMetadata = (
     sentContent: string,
     terminalCarrier?: TurnTerminalCarrierKind,
@@ -16217,6 +16218,7 @@ async function cmdSend(
     const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
     return {
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+      ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
       dispatchAttempt: originDispatchAttempt,
@@ -16799,6 +16801,7 @@ async function cmdSend(
           videoCount: videoAttachments.length,
           mentionCount: mentions.length,
         });
+    attachmentsExpected = Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0));
     const structuredReplyText = customCard
       ? customCardReplyText
       : (!pureFileSend && !pureVideoSend && text ? text : undefined);

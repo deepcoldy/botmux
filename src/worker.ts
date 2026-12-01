@@ -3250,13 +3250,11 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
   }
   if ((resolvedDelivery.responseKind ?? 'final') === 'final') {
     const terminal = trustedResultTerminalObservation(response.messageIds);
-    send({
-      type: 'explicit_reply_observed',
-      turnId: identity.turnId,
-      messageId: terminal.messageId,
-      responseKind: 'final',
-      terminalCarrier: terminal.terminalCarrier,
-    });
+    notifyExplicitRepliesObserved({ turnId: identity.turnId, dispatchAttempt: identity.dispatchAttempt }, [{
+      sentAtMs: Date.now(), deliveryKind: 'current_session_send', turnId: identity.turnId,
+      messageId: terminal.messageId, responseKind: 'final', terminalCarrier: terminal.terminalCarrier,
+      ...(identity.dispatchAttempt !== undefined ? { dispatchAttempt: identity.dispatchAttempt } : {}),
+    }]);
   }
   return {
     delivered: true as const,
@@ -15958,16 +15956,29 @@ function currentTurnHasFinalEvidence(): boolean {
 }
 
 function notifyExplicitRepliesObserved(
-  turnId: string,
+  result: { turnId: string; dispatchAttempt?: number },
   markers: readonly BridgeSendMarker[],
 ): void {
+  const { turnId, dispatchAttempt: resultDispatchAttempt } = result;
   for (const marker of markers) {
+    // A borrowed superseded final proves the successor's result, not a hybrid
+    // of successor turnId and predecessor attempt. Only an exact own-identity
+    // marker keeps its attempt; legacy and older-attempt markers use the result.
+    const ownExactIdentity = marker.turnId === turnId && marker.dispatchAttempt === resultDispatchAttempt;
+    const dispatchAttempt = ownExactIdentity ? marker.dispatchAttempt : resultDispatchAttempt;
     send({
       type: 'explicit_reply_observed',
       turnId,
       ...(marker.messageId ? { messageId: marker.messageId } : {}),
       ...(marker.attachmentsExpected !== undefined ? { attachmentsExpected: marker.attachmentsExpected } : {}),
       ...(marker.deliveryReceipt ? { deliveryReceipt: marker.deliveryReceipt } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(marker.deliveryKind ? { deliveryKind: marker.deliveryKind } : {}),
+      ...(marker.targetChatId ? { targetChatId: marker.targetChatId } : {}),
+      ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
+      ...(marker.targetSessionId ? { targetSessionId: marker.targetSessionId } : {}),
+      ...(marker.terminalIndependent ? { terminalIndependent: true as const } : {}),
+      ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
     });
@@ -16064,7 +16075,7 @@ function deliverRemoteTurnFinal(
     finalText: text,
   }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
   notifyExplicitRepliesObserved(
-    turnId,
+    { turnId, dispatchAttempt },
     attributableExplicitReplyMarkersForTurnWindow(turnId, gateInput, undefined, markers, adoptMode),
   );
   if (shouldSuppressBridgeEmit(gateInput, undefined, markers, adoptMode, replyDeliveryMode())) {
@@ -19240,7 +19251,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       explicitFinalMarkerByTurn.set(turn, explicitFinalMarker);
     }
     notifyExplicitRepliesObserved(
-      sendDedupTurnId,
+      { turnId: sendDedupTurnId, dispatchAttempt: turn.dispatchAttempt },
       explicitReplyMarkers,
     );
 
@@ -23973,7 +23984,7 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       : [];
     if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
     notifyExplicitRepliesObserved(
-      turn.turnId,
+      { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
       supersededFinalMarkers.length > 0
         ? [...ownExplicitMarkers, ...supersededFinalMarkers]
         : ownExplicitMarkers,
@@ -29919,7 +29930,7 @@ async function handleTrustedCodexAppMarker(
         finalText: finalContent,
       }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
       notifyExplicitRepliesObserved(
-        turnId,
+        { turnId, dispatchAttempt },
         attributableExplicitReplyMarkersForTurnWindow(
           turnId, gateInput, completedAtMs + 5_001, suppressMarkers, false,
         ),

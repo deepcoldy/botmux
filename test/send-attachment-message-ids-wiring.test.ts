@@ -19,6 +19,8 @@ import { describe, expect, it } from 'vitest';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { ReplyDeliveryStore } from '../src/services/reply-delivery-store.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { recordBridgeReplyMarkerSnapshot } from '../src/services/bridge-reply-marker.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -56,7 +58,8 @@ function send(args: string[], env: Record<string, string> = {}, prepareDataDir?:
     const value = JSON.parse(json!);
     // 只在 CLI 声称建了交付记录时回读；记录建失败的用例里交付目录本身就是坏的。
     return { ...value, ...(value.replyDeliveryId
-      ? { delivery: new ReplyDeliveryStore(data).read('cli_test', value.messageId, 'oc_test') } : {}) };
+      ? { delivery: new ReplyDeliveryStore(data).read('cli_test', value.messageId, 'oc_test') } : {}),
+      ledger: new TurnSendLedger(data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_turn' }) };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -69,6 +72,18 @@ describe('botmux send 成功 JSON 带出附件消息 id', () => {
     expect(out.failedAttachments ?? []).toEqual([]);
     expect(out.replyDeliveryId).toBeDefined();
     expect(out.delivery.attachments.map((item: { messageId: string }) => item.messageId)).toEqual(out.attachmentMessageIds);
+  }, 40000);
+
+  it('final ledger snapshot 保留附件预期，replay 不会退回无证据状态', () => {
+    const out = send(['result', '--response-kind', 'final', '--files', '@a.txt', '--files', '@b.txt']);
+    expect(out.ledger.final.marker.attachmentsExpected).toBe(2);
+    const root = mkdtempSync(join(tmpdir(), 'cli-send-replay-snapshot-'));
+    try {
+      const replay = recordBridgeReplyMarkerSnapshot({ ...out.ledger.final.marker,
+        dataDir: root, sessionId: 'sid', sentAtMs: out.ledger.final.sentAtMs ?? out.ledger.final.deliveredAtMs,
+        messageId: out.messageId, turnId: 'om_turn', responseKind: 'final' });
+      expect(replay.attachmentsExpected).toBe(2);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   }, 40000);
 
   it('附件全部上传失败时只报失败，不冒充成功', () => {

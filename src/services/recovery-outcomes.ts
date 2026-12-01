@@ -17,6 +17,8 @@ export interface RecoveryOutcome {
   silent: boolean;
   targetSessionId?: string;
   workerGeneration?: number;
+  /** Zero-based provider continuation currently owning execution evidence. */
+  recoveryAttempt?: number;
   dispatch: 'attempting' | 'accepted' | 'cancelled' | 'dispatch_unknown';
   startedAt?: number;
   execution?: TurnResult['execution'];
@@ -27,7 +29,17 @@ export interface RecoveryOutcome {
   deliberateSilence?: boolean;
   updatedAt: number;
 }
-export interface RecoveryResultRef { id: string; appId: string; sessionId: string; turnId: string; workerGeneration: number }
+export interface RecoveryResultRef {
+  id: string;
+  appId: string;
+  sessionId: string;
+  /** Exact turn that produced this observation (a continuation may differ from the archived turn). */
+  turnId: string;
+  /** Canonical turnId of the archived recovery request. */
+  recoveryTurnId?: string;
+  recoveryAttempt?: number;
+  workerGeneration: number;
+}
 export type RecoveryStage = 'queued' | 'running' | 'delivery_pending' | 'delivered' | 'failed' | 'cancelled' | 'needs_review' | 'completed_suppressed';
 export function recoveryStage(value: RecoveryOutcome): RecoveryStage {
   if (value.execution?.status === 'failed') return 'failed';
@@ -66,6 +78,7 @@ export class RecoveryOutcomeStore {
         || typeof value.silent !== 'boolean' || !value.reply || !value.attachments
         || !['pending', 'delivered', 'failed', 'unknown', 'suppressed', 'not_requested'].includes(value.reply.status)
         || !['not_requested', 'pending', 'delivered', 'partial', 'unknown'].includes(value.attachments.status)
+        || value.recoveryAttempt !== undefined && (!Number.isSafeInteger(value.recoveryAttempt) || value.recoveryAttempt < 0)
         || !Array.isArray(value.reply.messageIds) || !Array.isArray(value.attachments.messageIds)
         || value.reply.messageIds.some(id => !/^om_[A-Za-z0-9_-]+$/.test(id)) || value.attachments.messageIds.some(id => !/^om_[A-Za-z0-9_-]+$/.test(id))
         || value.execution && !['completed', 'failed', 'cancelled', 'ambiguous'].includes(value.execution.status)) return;
@@ -105,23 +118,49 @@ export class RecoveryOutcomeStore {
       if (value.targetSessionId && value.targetSessionId !== sessionId) throw new Error('recovery_target_conflict');
       value.targetSessionId = sessionId;
     });
-    if (value) atomicWriteFileSync(this.index(value.appId, sessionId, value.turnId), JSON.stringify({ id }), { mode: 0o600, durable: true, followTargetSymlink: false });
+    if (value) atomicWriteFileSync(this.index(value.appId, sessionId, value.turnId), JSON.stringify({ id, recoveryAttempt: 0 }), { mode: 0o600, durable: true, followTargetSymlink: false });
+  }
+  /** Add one exact continuation turn without changing the canonical recovery turn. */
+  linkContinuation(id: string, sessionId: string, turnId: string, recoveryAttempt: number): void {
+    if (!validId(turnId) || !Number.isSafeInteger(recoveryAttempt) || recoveryAttempt <= 0) throw new Error('invalid_recovery_continuation');
+    const value = this.read(id);
+    if (!value || value.targetSessionId !== sessionId || value.turnId === turnId) throw new Error('recovery_continuation_conflict');
+    atomicWriteFileSync(this.index(value.appId, sessionId, turnId), JSON.stringify({ id, recoveryAttempt }), { mode: 0o600, durable: true, followTargetSymlink: false });
   }
   find(app: string, session: string, turn: string, generation: number): RecoveryResultRef | undefined {
     try {
-      const id = JSON.parse(readFileSync(this.index(app, session, turn), 'utf8')).id;
-      const value = this.read(id);
-      if (!value || value.appId !== app || value.targetSessionId !== session || value.turnId !== turn
+      const index = JSON.parse(readFileSync(this.index(app, session, turn), 'utf8')) as { id?: unknown; recoveryAttempt?: unknown };
+      if (typeof index.id !== 'string') return;
+      const recoveryAttempt = index.recoveryAttempt ?? 0;
+      if (!Number.isSafeInteger(recoveryAttempt) || (recoveryAttempt as number) < 0) return;
+      const value = this.read(index.id);
+      if (!value || value.appId !== app || value.targetSessionId !== session
         || !Number.isSafeInteger(generation) || generation <= 0) return;
-      return { id, appId: app, sessionId: session, turnId: turn, workerGeneration: generation };
+      return { id: value.id, appId: app, sessionId: session, turnId: turn, workerGeneration: generation,
+        ...(value.turnId !== turn ? { recoveryTurnId: value.turnId } : {}),
+        ...((recoveryAttempt as number) > 0 ? { recoveryAttempt: recoveryAttempt as number } : {}) };
     } catch { return; }
   }
   dispatch(id: string, state: RecoveryOutcome['dispatch']): void { this.update(id, value => { value.dispatch = state; }); }
   private evidence(ref: RecoveryResultRef, use: (value: RecoveryOutcome) => void, start = false): void {
     if (!Number.isSafeInteger(ref.workerGeneration) || ref.workerGeneration <= 0) return;
     this.update(ref.id, value => {
-      if (value.appId !== ref.appId || value.targetSessionId !== ref.sessionId || value.turnId !== ref.turnId) return;
-      if (value.workerGeneration !== undefined && ref.workerGeneration !== value.workerGeneration) {
+      const recoveryTurnId = ref.recoveryTurnId ?? ref.turnId;
+      if (value.appId !== ref.appId || value.targetSessionId !== ref.sessionId || value.turnId !== recoveryTurnId) return;
+      const refAttempt = ref.recoveryAttempt ?? 0;
+      const currentAttempt = value.recoveryAttempt ?? 0;
+      if (refAttempt < currentAttempt || (!start && refAttempt > currentAttempt)) return;
+      if (refAttempt > currentAttempt) {
+        if (!start) return;
+        value.recoveryAttempt = refAttempt;
+        value.workerGeneration = undefined;
+        value.execution = undefined;
+        value.startedAt = undefined;
+        value.output = undefined;
+        value.deliberateSilence = false;
+        // A new provider continuation owns execution from here. Actual provider
+        // receipts from earlier attempts remain facts, never execution state.
+      } else if (value.workerGeneration !== undefined && ref.workerGeneration !== value.workerGeneration) {
         if (!start || value.execution || ref.workerGeneration < value.workerGeneration) return;
         value.startedAt = undefined; value.output = undefined; value.deliberateSilence = false;
         // Execution can move generations; actual provider receipts remain facts.
@@ -146,7 +185,8 @@ export class RecoveryOutcomeStore {
   delivery(ref: RecoveryResultRef, output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     if (!Number.isSafeInteger(ref.workerGeneration) || ref.workerGeneration <= 0) return;
     this.update(ref.id, value => {
-      if (value.appId !== ref.appId || value.targetSessionId !== ref.sessionId || value.turnId !== ref.turnId) return;
+      const recoveryTurnId = ref.recoveryTurnId ?? ref.turnId;
+      if (value.appId !== ref.appId || value.targetSessionId !== ref.sessionId || value.turnId !== recoveryTurnId) return;
       if (value.fullyDelivered && receipt.status !== 'delivered') return;
       value.output = output.status;
       const primary = receipt.messages.filter(m => m.kind === 'primary' && /^om_[A-Za-z0-9_-]+$/.test(m.messageId)).map(m => m.messageId);
@@ -155,10 +195,17 @@ export class RecoveryOutcomeStore {
       value.attachments.messageIds = [...new Set([...value.attachments.messageIds, ...attachments])].slice(0, 256);
       if (value.reply.messageIds.length) value.reply.status = 'delivered';
       else if (receipt.status === 'delivered' && attachments.length) value.reply.status = 'not_requested';
-      else if (value.reply.status !== 'delivered') value.reply.status = receipt.status === 'partial' ? 'pending' : receipt.status === 'delivered' ? 'unknown' : receipt.status;
+      else if (value.reply.status !== 'delivered'
+        // Attachment-only/failed evidence cannot resolve an unknown primary.
+        && !(value.reply.status === 'unknown' && receipt.status !== 'delivered')) {
+        value.reply.status = receipt.status === 'partial' ? 'pending' : receipt.status === 'delivered' ? 'unknown' : receipt.status;
+      }
       if (receipt.status === 'delivered' && (primary.length || attachments.length)) value.fullyDelivered = true;
       if (receipt.status === 'delivered') value.attachments.status = value.attachments.messageIds.length ? 'delivered' : 'not_requested';
-      else if (value.attachments.status !== 'delivered') value.attachments.status = receipt.status === 'partial' ? 'partial' : receipt.status === 'unknown' ? 'unknown' : value.attachments.status;
+      else if (value.attachments.status !== 'delivered') {
+        if (receipt.status === 'partial' && (attachments.length || value.attachments.status !== 'unknown')) value.attachments.status = 'partial';
+        else if (receipt.status === 'unknown') value.attachments.status = 'unknown';
+      }
     });
   }
 }

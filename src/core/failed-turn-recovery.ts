@@ -334,12 +334,12 @@ export function recordFailedTurnTerminal(
 
 export type FailedTurnRecoveryResult =
   | { ok: false; error: string }
-  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string };
+  | { ok: true; state: NonNullable<FailedTurnRecord['recovery']>['state']; sessionId: string; turnId: string; originalTurnId: string; resultId?: string };
 
 function receipt(record: FailedTurnRecord): FailedTurnRecoveryResult {
   const value = record.recovery!;
   return { ok: true, state: value.state, sessionId: value.sessionId, turnId: value.turnId,
-    originalTurnId: record.originalTurnId ?? record.turnId };
+    originalTurnId: record.originalTurnId ?? record.turnId, ...(value.resultId ? { resultId: value.resultId } : {}) };
 }
 
 function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTurnId?: string): boolean {
@@ -485,7 +485,8 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         const recoveredCaller: TrustedCaller = { ...caller,
           source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' };
         recoveryOutcomeStore().target(outcome.id, target.session.sessionId);
-        target.session.failedTurnRecovery = { resultId: outcome.id, originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
+        target.session.failedTurnRecovery = { resultId: outcome.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
+          originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
         const priorReply = pickTurnReplyTarget(ds.session, record.turnId);
         target.session.replyTargets = { ...target.session.replyTargets,
           [turnId]: { ...priorReply, rootMessageId: priorReply?.rootMessageId ?? ds.session.rootMessageId,

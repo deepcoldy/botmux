@@ -61,7 +61,7 @@ Codex CLI 恢复后的启动判断只使用底部空输入框及原生已初始�
 
 ## 恢复后的执行与交付结果
 
-新的恢复回执包含宿主创建的 `resultId`。GET failure-recovery 的 `outcome` 提供同一恢复请求的执行、正文和附件状态，原有 `recovery.state=accepted` 保持 Runtime 接受派发的含义。
+新的恢复回执包含宿主创建的 `resultId`；新恢复的 POST 成功响应也直接返回该字段，旧记录缺省时保持可选。GET failure-recovery 的 `outcome` 提供同一恢复请求的执行、正文和附件状态，原有 `recovery.state=accepted` 保持 Runtime 接受派发的含义。
 
 - `queued` / `running`：尚未取得执行终态，或原生执行已开始。
 - `delivery_pending`：执行已完成，但正文或附件尚未完全确认。
@@ -70,10 +70,12 @@ Codex CLI 恢复后的启动判断只使用底部空输入框及原生已初始�
 - `needs_review`：派发或投递结果不确定，需要核对，不能据此重跑原任务。
 - `completed_suppressed`：执行结束并明确没有对外回复，与已发送区分。
 
-正文和附件各自保存已确认的消息 ID；部分投递不会丢掉已经送达的正文或重复计算文件。旧版本恢复没有 resultId 时返回未跟踪状态，不推断历史成功。
+正文和附件各自保存已确认的消息 ID；部分投递不会丢掉已经送达的正文或重复计算文件。正文是否发布仍不确定时，后续仅有附件的 partial 不会把正文 unknown 清除；只有对应正文证据或完整收据才能解决该不确定性。旧版本恢复没有 resultId 时返回未跟踪状态，不推断历史成功。
 
 结果记录仅包含状态、时间和回执，不保存正文。元数据目录位于宿主保护的 `.dashboard-secret.recovery-outcomes`。它不创建新的模型/工具重试：checkpoint 续跑及有界 provider 重试沿用现有恢复机制，回复重试沿用现有发送与 outbox 路径。
 
-显式 `botmux send --response-kind final`、隔离 CLI 收据与 transcript 投递均接入同一结果记录。显式发送先标明附件数量，附件完成后补完整收据。临时归档写入故障会保留宿主保护的收据事件，恢复后只补写状态，不重新发送内容或重跑任务。代际变化保留已确认的消息 ID；部分或未知投递不会被后来的空输出覆盖。
+显式 `botmux send --response-kind final`、隔离 CLI 收据与 transcript 投递均接入同一结果记录。显式发送先标明附件数量，并把该预期一并保存在 final ledger snapshot 供 replay 使用；附件完成后补完整收据。缺少附件证据的 legacy/replay marker 只记为不确定，不回退推断整组 delivered。跨群、跨话题及其它 detoured final 不结算原会话结果。临时归档写入故障会保留宿主保护的收据事件，恢复后只补写状态，不重新发送内容或重跑任务。代际变化保留已确认的消息 ID；部分或未知投递不会被后来的空输出覆盖。
+
+既有 provider recovery continuation 沿用同一个 `resultId` 和 canonical recovery turn，并按零起点的 `recoveryAttempt` 编号接入新的精确 currentTurnId。新 continuation 的 started 会接续执行状态，旧 attempt 的迟到 terminal 不得覆盖新 attempt；续跑终态先于 started 回放时同样等待先决事件。这个过程只关联执行与交付事实，不增加任何模型或工具重试。
 
 归档与事件日志同时不可写时，daemon 保留待落盘的元数据并周期重试，查询结果显示 `needs_review`。存储恢复后补写收据；如果在两处都未能落盘时进程丢失，无法保证收据跨进程恢复，结果保留未确认状态，不能据此重跑原任务。

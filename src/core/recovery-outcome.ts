@@ -27,8 +27,17 @@ function eventRoot(): string { return recoveryOutcomeStore().root + '-events'; }
 function applyObservation(value: RecoveryObservation): boolean {
   const store = recoveryOutcomeStore();
   const record = store.read(value.ref.id);
-  if (!record || record.appId !== value.ref.appId || record.targetSessionId !== value.ref.sessionId || record.turnId !== value.ref.turnId) return false;
-  if (value.kind === 'terminal' && record.workerGeneration !== undefined && value.ref.workerGeneration > record.workerGeneration) return false;
+  const recoveryTurnId = value.ref.recoveryTurnId ?? value.ref.turnId;
+  if (!record || record.appId !== value.ref.appId || record.targetSessionId !== value.ref.sessionId || record.turnId !== recoveryTurnId) return false;
+  if (value.kind === 'terminal') {
+    const refAttempt = value.ref.recoveryAttempt ?? 0;
+    const currentAttempt = record.recoveryAttempt ?? 0;
+    // A future continuation terminal waits for its start, exactly like a future
+    // worker-generation terminal. Older attempts are consumed as no-ops.
+    if (refAttempt > currentAttempt) return false;
+    if (refAttempt < currentAttempt) return true;
+    if (record.workerGeneration !== undefined && value.ref.workerGeneration > record.workerGeneration) return false;
+  }
   if (value.kind === 'terminal') store.terminal(value.ref, value.execution, value.empty);
   else if (value.kind === 'started') store.started(value.ref, value.at);
   else store.delivery(value.ref, { status: value.output }, value.receipt);
@@ -89,17 +98,38 @@ export function prepareRecoveryOutcome(ds: DaemonSession, failure: FailedTurnRec
     failedTurnId: failure.turnId, failedAt: failure.failedAt, originalTurnId: failure.originalTurnId ?? failure.turnId,
     requestId, turnId, silent: failure.silent === true });
 }
+/** Bind the next exact provider-continuation turn before IPC can execute it.
+ * Returns the previous routing value so a rejected enqueue can restore it. */
+export function linkRecoveryOutcomeContinuation(
+  session: DaemonSession, logicalTurnId: string, turnId: string, recoveryAttempt: number,
+): { previous: DaemonSession['session']['failedTurnRecovery'] } | undefined {
+  const previous = session.session.failedTurnRecovery;
+  const recoveryLogicalTurnId = previous?.recoveryLogicalTurnId ?? previous?.turnId;
+  if (!previous?.resultId || recoveryLogicalTurnId !== logicalTurnId) return;
+  recoveryOutcomeStore().linkContinuation(previous.resultId, session.session.sessionId, turnId, recoveryAttempt);
+  session.session.failedTurnRecovery = { ...previous, turnId, recoveryLogicalTurnId, recoveryAttempt };
+  return { previous };
+}
 export function recoveryResultBinding(session: DaemonSession, turnId: string, generation: number | undefined): TurnResultBinding | undefined {
   if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0) return;
   try {
     const source = session.session.failedTurnRecovery;
-    const ref = recoveryOutcomeStore().find(session.larkAppId, session.session.sessionId, turnId, generation)
-      ?? (source?.turnId === turnId && source.resultId ? { id: source.resultId, appId: session.larkAppId,
-        sessionId: session.session.sessionId, turnId, workerGeneration: generation } : undefined);
+    const indexed = recoveryOutcomeStore().find(session.larkAppId, session.session.sessionId, turnId, generation);
+    const ref = indexed ?? (source?.turnId === turnId && source.resultId ? { id: source.resultId, appId: session.larkAppId,
+      sessionId: session.session.sessionId, turnId, workerGeneration: generation,
+      ...(source.recoveryAttempt ? { recoveryAttempt: source.recoveryAttempt } : {}) } : undefined);
     if (!ref) return;
     const value = recoveryOutcomeStore().read(ref.id);
+    // A source-carried ref must survive a temporarily unreadable archive: the
+    // observation can still be durably journaled and replayed after recovery.
+    if (value && (value.appId !== session.larkAppId || value.targetSessionId !== session.session.sessionId)) return;
+    const recoveryAttempt = ref.recoveryAttempt ?? 0;
+    const recoveryTurnId = value?.turnId ?? source?.recoveryLogicalTurnId ?? turnId;
+    const boundRef = { ...ref,
+      ...(recoveryTurnId !== turnId ? { recoveryTurnId } : {}),
+      ...(recoveryAttempt > 0 ? { recoveryAttempt } : {}) };
     return { ref: { botId: session.larkAppId, sessionId: session.session.sessionId, turnId }, workerGeneration: generation,
-      source: { kind: 'im', platform: 'lark', chatId: session.chatId, messageId: value?.failedTurnId ?? source?.originalTurnId }, recoveryResult: ref };
+      source: { kind: 'im', platform: 'lark', chatId: session.chatId, messageId: value?.failedTurnId ?? source?.originalTurnId }, recoveryResult: boundRef };
   } catch { return; }
 }
 export function observeRecoveryTerminal(binding: TurnResultBinding | undefined, execution: TurnResult['execution'], empty?: boolean): boolean {

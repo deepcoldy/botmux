@@ -1,4 +1,4 @@
-import { __testOnly_setRecoveryOutcomeStore, observeRecoveryDelivery, observeRecoveryStarted, observeRecoveryTerminal, replayRecoveryObservations, recoveryOutcomeView } from '../src/core/recovery-outcome.js';
+import { __testOnly_setRecoveryOutcomeStore, linkRecoveryOutcomeContinuation, observeRecoveryDelivery, observeRecoveryStarted, observeRecoveryTerminal, replayRecoveryObservations, recoveryOutcomeView, recoveryResultBinding } from '../src/core/recovery-outcome.js';
 import { mkdtempSync, rmSync, readFileSync, renameSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,13 +7,13 @@ import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-ou
 import type { TurnDeliveryReceipt } from '../src/services/turn-result.js';
 
 const roots: string[] = [];
-function fixture(silent = false) {
+function fixture(silent = false, turnId = 'recovery-turn') {
   const root = mkdtempSync(join(tmpdir(), 'recovery-results-')); roots.push(root);
   const store = new RecoveryOutcomeStore(root, () => 1000);
   const record = store.prepare({ appId: 'app', sourceSessionId: 'source', failedTurnId: 'om_failed', failedAt: '2026-12-01T00:00:00Z',
-    originalTurnId: 'om_failed', requestId: 'request', turnId: 'recovery-turn', silent });
+    originalTurnId: 'om_failed', requestId: 'request', turnId, silent });
   store.target(record.id, 'target');
-  const ref = store.find('app', 'target', 'recovery-turn', 1)!;
+  const ref = store.find('app', 'target', turnId, 1)!;
   const receipt = (status: TurnDeliveryReceipt['status'], messages: TurnDeliveryReceipt['messages'] = []): TurnDeliveryReceipt => ({ channel: 'im', platform: 'lark', status, messages });
   return { store, record, ref, root, receipt, value: () => store.read(record.id)!, stage: () => recoveryStage(store.read(record.id)!) };
 }
@@ -180,5 +180,65 @@ describe('recovery execution and delivery outcome', () => {
     f.store.delivery(f.ref, { status: 'available' }, f.receipt('delivered', [{ kind: 'primary', messageId: 'om_reply' }]));
     f.store.delivery(f.ref, { status: 'unavailable' }, f.receipt('unknown'));
     expect(f.stage()).toBe('delivered');
+  });
+  it('does not let attachment-only facts clear an unknown primary publication', () => {
+    const f = fixture(); f.store.terminal(f.ref, { status: 'completed' });
+    f.store.delivery(f.ref, { status: 'available' }, f.receipt('unknown'));
+    expect(f.stage()).toBe('needs_review');
+    f.store.delivery(f.ref, { status: 'available' }, f.receipt('partial', [{ kind: 'attachment', messageId: 'om_file' }]));
+    expect(f.value().reply.status).toBe('unknown');
+    expect(f.value().attachments).toMatchObject({ status: 'partial', messageIds: ['om_file'] });
+    expect(f.stage()).toBe('needs_review');
+    f.store.delivery(f.ref, { status: 'available' }, f.receipt('partial', [
+      { kind: 'primary', messageId: 'om_body' }, { kind: 'attachment', messageId: 'om_file' },
+    ]));
+    expect(f.value().reply.status).toBe('delivered');
+    expect(f.stage()).toBe('delivery_pending');
+  });
+  it('settles the original result through numbered continuations while fencing older attempts', () => {
+    const turnA = 'schedule:task:A'; const f = fixture(false, turnA);
+    f.store.terminal(f.ref, { status: 'failed', errorCode: 'provider_error' });
+    const ds = { larkAppId: 'app', session: { sessionId: 'target', failedTurnRecovery: {
+      resultId: f.record.id, recoveryLogicalTurnId: turnA, recoveryAttempt: 0,
+      originalTurnId: 'om_failed', turnId: turnA, caller: {},
+    } } } as never;
+    __testOnly_setRecoveryOutcomeStore(f.store);
+    const turnB = 'schedule:task:B';
+    expect(linkRecoveryOutcomeContinuation(ds, turnA, turnB, 1)).toBeDefined();
+    const bindingB = recoveryResultBinding(ds, turnB, 1);
+    expect(bindingB?.recoveryResult).toMatchObject({ turnId: turnB, recoveryTurnId: turnA, recoveryAttempt: 1 });
+    observeRecoveryStarted(ds, turnB, 1, 200);
+    expect(f.stage()).toBe('running'); expect(f.value().execution).toBeUndefined();
+    observeRecoveryTerminal(bindingB, { status: 'failed', errorCode: 'provider_error' });
+    expect(f.stage()).toBe('failed');
+    const turnC = 'schedule:task:C';
+    expect(linkRecoveryOutcomeContinuation(ds, turnA, turnC, 2)).toBeDefined();
+    const bindingC = recoveryResultBinding(ds, turnC, 1);
+    observeRecoveryStarted(ds, turnC, 1, 300);
+    observeRecoveryTerminal(bindingC, { status: 'completed' });
+    observeRecoveryDelivery(bindingC, { status: 'available' }, f.receipt('delivered', [{ kind: 'primary', messageId: 'om_final' }]));
+    expect(f.stage()).toBe('delivered'); expect(f.value().recoveryAttempt).toBe(2);
+    f.store.terminal(f.ref, { status: 'failed', errorCode: 'late_A' });
+    f.store.terminal(bindingB!.recoveryResult!, { status: 'failed', errorCode: 'late_B' });
+    expect(f.value().execution).toMatchObject({ status: 'completed' });
+    expect(f.stage()).toBe('delivered');
+  });
+  it('holds a future continuation terminal until its start has replayed', () => {
+    const turnA = 'schedule:task:A'; const f = fixture(false, turnA);
+    f.store.terminal(f.ref, { status: 'failed', errorCode: 'provider_error' });
+    const ds = { larkAppId: 'app', session: { sessionId: 'target', failedTurnRecovery: {
+      resultId: f.record.id, recoveryLogicalTurnId: turnA, recoveryAttempt: 0,
+      originalTurnId: 'om_failed', turnId: turnA, caller: {},
+    } } } as never;
+    __testOnly_setRecoveryOutcomeStore(f.store);
+    const turnB = 'schedule:task:B'; linkRecoveryOutcomeContinuation(ds, turnA, turnB, 1);
+    const bindingB = recoveryResultBinding(ds, turnB, 1);
+    observeRecoveryTerminal(bindingB, { status: 'completed' });
+    expect(f.value().execution?.status).toBe('failed');
+    observeRecoveryStarted(ds, turnB, 1, 200);
+    expect(f.value().execution).toBeUndefined(); expect(f.value().recoveryAttempt).toBe(1);
+    replayRecoveryObservations(); replayRecoveryObservations();
+    expect(f.value().execution?.status).toBe('completed');
+    expect(f.stage()).toBe('delivery_pending');
   });
 });
