@@ -248,13 +248,6 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Assistant-mode owner left / mode enabled: stops workers that cannot be suspended; '
       + 'no UI is waiting, the wrapper logs refusal and residual.',
   },
-  'daemon.ts::closePatrolSession::closeSessionForBackgroundCleanup': {
-    category: 'background',
-    why: 'Group-secretary patrol cleanup: only a session the patrol itself created, '
-      + 'with no human activity during the round, is closed after its ledger is written; '
-      + 'nobody is waiting on it, the wrapper logs refusal and residual, and the next '
-      + 'patrol re-opens a fresh session from the ledger.',
-  },
   'daemon.ts::handleThreadReplyAdmitted::closeSession': {
     category: 'user_surface',
     why: '`@session fresh` (dispatch --into --session-mode fresh) on a live topic session: a refusal '

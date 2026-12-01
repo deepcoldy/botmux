@@ -273,6 +273,8 @@ describe('attention signals', () => {
           previewBotState: null,
           queuedActivationPending: null,
           queuedActivationTailCount: null,
+          // #4053 waiting projection is cleared explicitly on close.
+          waiting: null,
         },
       },
     }]);
@@ -359,7 +361,14 @@ describe('attention signals', () => {
       type: 'session.update',
       body: {
         sessionId: 'sess-1',
-        patch: { pendingRepo: false, tuiPromptActive: true, agentAttention: null },
+        // The tuiPromptCardId fixture derives the user_input wait projection;
+        // timestamps are clock-derived, so assert the reason contract only.
+        patch: {
+          pendingRepo: false,
+          tuiPromptActive: true,
+          agentAttention: null,
+          waiting: expect.objectContaining({ reason: 'user_input' }),
+        },
       },
     });
   });
