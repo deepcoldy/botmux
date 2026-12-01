@@ -58,7 +58,7 @@ async function send(args: string[]): Promise<{ code: number | null; out: string;
     { larkAppId: 'cli_test', botName: 'Self', botOpenId: 'ou_self_own' },
     { larkAppId: 'cli_peer', botName: 'Peer', botOpenId: 'ou_peer_own' },
   ]));
-  writeFileSync(join(dataDir, 'bot-openids-cli_test.json'), JSON.stringify({ Peer: 'ou_peer_seen' }));
+  writeFileSync(join(dataDir, 'bot-openids-cli_test.json'), JSON.stringify({ Peer: 'ou_69e9ce5ba90525d3f70e5b318403bd18' }));
   seedPersistedSessionRows(dataDir, 'cli_test', {
     'test-handoff': {
       sessionId: 'test-handoff', larkAppId: 'cli_test', chatId: 'oc_test',
@@ -84,7 +84,7 @@ const handoffCalls = () => calls.filter(call => call.path.startsWith('/api/dispa
 
 describe('botmux send --mention handoff', () => {
   it('registers the handoff before the message leaves and binds it to the sent message id', async () => {
-    const result = await send(['send', '--mention', 'ou_peer_seen:Peer', '请接手这一步']);
+    const result = await send(['send', '--mention', 'ou_69e9ce5ba90525d3f70e5b318403bd18:Peer', '请接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
     const [prepare, bind] = handoffCalls();
     expect(prepare).toMatchObject({
@@ -101,23 +101,23 @@ describe('botmux send --mention handoff', () => {
   });
 
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
-    const result = await send(['send', '--mention', 'ou_human:Someone', '请 @Peer 接手这一步']);
+    const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
-    expect(result.out).toContain('ou_peer_seen');
+    expect(result.out).toContain('ou_69e9ce5ba90525d3f70e5b318403bd18');
     expect(handoffCalls()[0]).toMatchObject({
       path: '/api/dispatch-user/mention-prepare', body: { targetAppIds: ['cli_peer'] },
     });
   });
 
   it('asks nothing for a mention of a person', async () => {
-    const result = await send(['send', '--mention', 'ou_human:Someone', '看一下']);
+    const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '看一下']);
     expect(result.code, result.err + result.out).toBe(0);
     expect(handoffCalls()).toEqual([]);
   });
 
   it('sends unchanged and binds nothing when the daemon declines', async () => {
     prepareReply = { ok: true, delegated: false, reason: 'delegate_on_mention_off' };
-    const result = await send(['send', '--mention', 'ou_peer_seen:Peer', '请接手这一步']);
+    const result = await send(['send', '--mention', 'ou_69e9ce5ba90525d3f70e5b318403bd18:Peer', '请接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
     expect(handoffCalls().map(call => call.path)).toEqual(['/api/dispatch-user/mention-prepare']);
     expect(result.out).toContain('CAPTURE_MESSAGE=');
