@@ -36,7 +36,8 @@ import { buildChatAppLink } from './agent-workbench-chat.js';
 import { botDisplayName, t } from './ui.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { useDashboardStore } from './react-hooks.js';
-import { contentMatchesForQuery } from './store.js';
+import { contentMatchesForQuery, contentSearchForQuery, store } from './store.js';
+import { SessionContentSearchNotice } from './session-content-search-notice.js';
 
 /** 行操作按钮用短文字，不用图标——图标要靠猜，两个字直接说清楚做什么。 */
 
@@ -231,7 +232,9 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const [query, setQuery] = useState('');
   // 首屏只带最近的已关闭会话：搜索时去服务端补查更早的已关闭会话（合进 store 后按本地规则过滤）。
   useClosedHistorySearch(query, undefined, 'workbench');
+  const searchRef = useRef<HTMLInputElement | null>(null);
   const snapshot = useDashboardStore();
+  const contentUnavailable = contentSearchForQuery(snapshot.contentSearch, query, 'workbench')?.status === 'unavailable';
   const contentIds = useMemo(() => new Set(contentMatchesForQuery(snapshot.contentSearch, query, 'workbench').keys()),
     [snapshot.contentSearch, query]);
   const [scrollTop, setScrollTop] = useState(0);
@@ -453,25 +456,32 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
           <button type="button" aria-label="收起会话列表" title="收起会话列表" onClick={props.onToggleCollapsed}>«</button>
         ) : null}
       </div>
-      {dimension === 'worktree' && <p className="wb-worktree-hint">待处理会话在上方单独展示；未识别工作区不跨会话合并。</p>}
-      <label className="wb-session-search">
-        <span className="wb-visually-hidden">搜索会话</span>
-        <span aria-hidden="true">⌕</span>
-        <input
-          type="search"
-          placeholder="搜索…"
-          value={query}
-          onChange={event => changeQuery(event.currentTarget.value)}
-          onKeyDown={event => {
-            if (event.key === 'ArrowDown') {
-              event.preventDefault();
-              scrollerRef.current?.focus();
-              moveSelection(1);
-            }
-          }}
-        />
-        {query ? <button type="button" aria-label="清除搜索" onClick={() => changeQuery('')}>×</button> : null}
-      </label>
+      <div className="wb-session-search-tools">
+        {dimension === 'worktree' && <p className="wb-worktree-hint">待处理会话在上方单独展示；未识别工作区不跨会话合并。</p>}
+        <label className="wb-session-search">
+          <span className="wb-visually-hidden">搜索会话</span>
+          <span aria-hidden="true">⌕</span>
+          <input
+            ref={searchRef}
+            type="search"
+            placeholder="搜索…"
+            value={query}
+            onChange={event => changeQuery(event.currentTarget.value)}
+            onKeyDown={event => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                scrollerRef.current?.focus();
+                moveSelection(1);
+              }
+            }}
+          />
+          {query ? <button type="button" aria-label="清除搜索" onClick={() => changeQuery('')}>×</button> : null}
+        </label>
+        {contentUnavailable ? <SessionContentSearchNotice onRetry={() => {
+          searchRef.current?.focus();
+          void store.searchContent(query, 'workbench');
+        }} /> : null}
+      </div>
       <div
         ref={scrollerRef}
         className="wb-session-list"
