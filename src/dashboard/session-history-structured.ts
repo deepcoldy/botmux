@@ -35,6 +35,7 @@ import {
   structuredMentionRefs,
   unwrapUserDslContent,
 } from '../im/lark/message-parser.js';
+import { extractFeishuCardMarkdownImageKeys } from '../im/lark/card-markdown-image-references.js';
 import { fetchMergeForwardItems } from '../im/lark/merge-forward.js';
 import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
 import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-context-card.js';
@@ -1541,6 +1542,8 @@ function collectPartResourceKeys(parts: readonly HistoryMessagePart[] | undefine
   for (const part of parts) {
     if (part.type === 'paragraph') {
       keys.push(...collectPartResourceKeys(part.children));
+    } else if (part.type === 'markdown') {
+      keys.push(...extractFeishuCardMarkdownImageKeys(part.text));
     } else if (part.type === 'image') {
       keys.push(part.imageKey);
     } else if (part.type === 'file' || part.type === 'audio' || part.type === 'sticker') {

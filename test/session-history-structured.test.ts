@@ -570,6 +570,62 @@ describe('media proxy MIME sniffing, anti-XSS headers, and anti-IDOR checks', ()
     expect(missingRoot).toEqual({ ok: false, status: 403, error: 'message_not_in_session' });
   });
 
+  it('authorizes real images in restored Markdown tables without collecting code examples', async () => {
+    const realKey = 'img_v3_table_real_image';
+    const missingKey = 'img_v3_table_not_present';
+    const inlineCodeKey = 'img_v3_inline_code_example';
+    const fencedCodeKey = 'img_v3_fenced_code_example';
+    const escapedKey = 'img_v3_escaped_example';
+    const markdown = [
+      '| Image |',
+      '| --- |',
+      `| ![real](${realKey}) |`,
+      '',
+      `\`![inline](${inlineCodeKey})\``,
+      '',
+      '```md',
+      `![fenced](${fencedCodeKey})`,
+      '```',
+      '',
+      `\\![escaped](${escapedKey})`,
+    ].join('\n');
+    const item = {
+      message_id: 'om_md_table_image',
+      chat_id: 'oc_chat_md_table',
+      msg_type: 'post',
+      create_time: '1000',
+      sender: { id: 'ou_author', sender_type: 'user' },
+      body: {
+        content: JSON.stringify({
+          title: '',
+          content: [[{ tag: 'text', text: 'Diagram' }]],
+          content_v2: [[{ tag: 'md', text: markdown }]],
+        }),
+      },
+    };
+    expect(buildStructuredHistoryMessage(item).parts).toEqual([{ type: 'markdown', text: markdown }]);
+
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-md-table',
+      chatId: 'oc_chat_md_table',
+      scope: 'chat',
+      larkAppId: 'cli_md_table',
+    };
+    const deps = {
+      accessRegistry: new SessionHistoryAccessRegistry(),
+      getMessageDetail: vi.fn(async () => ({ items: [item] })),
+      getCardSnapshot: () => undefined,
+    };
+    const verify = (resourceKey: string) => verifySessionMessageAccess(
+      session, 'cli_md_table', 'om_md_table_image', resourceKey, deps,
+    );
+
+    expect(await verify(realKey)).toMatchObject({ ok: true });
+    for (const key of [missingKey, inlineCodeKey, fencedCodeKey, escapedKey]) {
+      expect(await verify(key)).toEqual({ ok: false, status: 403, error: 'resource_not_in_message' });
+    }
+  });
+
   it('rejects non-allowlisted media type query and serves verified download with nosniff', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-media',
