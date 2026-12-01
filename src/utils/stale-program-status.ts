@@ -20,6 +20,7 @@ import {
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
   isMainThreadApiRequestEvent,
+  isMeaningfulQueuedCommand,
   isPureToolResultUserEvent,
   isScheduledTurnStartEvent,
   isSyntheticNoModelReplyEvent,
@@ -48,6 +49,17 @@ function isDefinitiveMainThreadTurnClose(ev: TranscriptEvent): boolean {
 
 function isMainThreadToolResult(ev: TranscriptEvent): boolean {
   return hasTranscriptRole(ev, 'user') && isPureToolResultUserEvent(ev.message?.content);
+}
+
+/** Intra-turn `queued_command` machinery — peer progress reports, absorbed
+ *  task-notifications and other non-submitted queued attachments — is part of
+ *  the running response like a pure tool result: it must not displace the split
+ *  tool-response identity while correlating blocks. A real human type-ahead
+ *  queued prompt (`isMeaningfulQueuedCommand`) is a genuine new turn boundary
+ *  and is intentionally not skipped. */
+function isIntraTurnQueuedAttachment(ev: TranscriptEvent): boolean {
+  return ev.type === 'attachment' && ev.attachment?.type === 'queued_command'
+    && !isMeaningfulQueuedCommand(ev);
 }
 
 /** Main-thread conversation records — anything else (metadata, snapshots,
@@ -101,7 +113,7 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
         if (terminalResponseId !== undefined) {
           // Earlier tool results do not start a new response. Stop at the
           // next request, a real prompt, or an assistant with another ID.
-          if (isMainThreadToolResult(ev)) return false;
+          if (isMainThreadToolResult(ev) || isIntraTurnQueuedAttachment(ev)) return false;
           if (claudeToolResponseId(ev, terminalResponseId) !== terminalResponseId) return true;
           if (claudeToolResponseId(ev, undefined) !== terminalResponseId) return false;
           state = 'open';
@@ -135,7 +147,7 @@ export class ClaudeTranscriptTurnEnd {
         this.toolResponseId = undefined;
         this.endedAtMs ??= now;
       } else if (isMainThreadActivity(ev)) {
-        if (!isMainThreadToolResult(ev)) this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
+        if (!isMainThreadToolResult(ev) && !isIntraTurnQueuedAttachment(ev)) this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
         if (this.toolResponseId === undefined && isClaudeTurnTerminalEvent(ev)) {
           this.endedAtMs ??= now;
         } else {

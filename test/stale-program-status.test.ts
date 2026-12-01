@@ -309,6 +309,43 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
     expect(end.endedForMs(3_000)).toBe(2_000);
   });
 
+  it('keeps a split tool response open across intra-turn peer/task-notification queued attachments', () => {
+    // Kimi R2 P2-2: an intra-turn queued_command attachment (a peer progress
+    // report or an absorbed task-notification) is machinery inside the running
+    // response, not a new turn boundary. It must not displace the tool response
+    // identity in either the backward file scan or the forward fold.
+    const peer = (uuid: string): TranscriptEvent => ({
+      type: 'attachment', uuid,
+      attachment: {
+        type: 'queued_command', commandMode: 'prompt',
+        prompt: '<agent-message from="worker">Partial result</agent-message>',
+        origin: { kind: 'peer', from: 'worker', senderTaskId: 'agent-1' }, isMeta: true,
+      },
+    } as unknown as TranscriptEvent);
+    const notice = (uuid: string, taskId: string): TranscriptEvent => ({
+      type: 'attachment', uuid,
+      attachment: {
+        type: 'queued_command', commandMode: 'task-notification',
+        prompt: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n</task-notification>`,
+      },
+    } as unknown as TranscriptEvent);
+
+    for (const attachment of [peer('peer-1'), notice('notice-1', 'agent-1')]) {
+      const call = proxyToolResponse(toolUse('tool'));
+      const suffix = proxyToolResponse(finalAnswer('suffix'));
+      const path = write(`intra-attachment-${attachment.uuid}.jsonl`, [userLine('u1'), call, attachment, suffix]);
+      expect(claudeTranscriptLatestTurnState(path)).toBe('open');
+      appendFileSync(path, `${JSON.stringify(turnDuration('duration'))}\n`);
+      expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+
+      const end = new ClaudeTranscriptTurnEnd();
+      end.observe([userLine('u1'), call, attachment, suffix], 1_000);
+      expect(end.endedForMs(5_000)).toBeUndefined();
+      end.observe([turnDuration('duration')], 6_000);
+      expect(end.endedForMs(7_000)).toBe(1_000);
+    }
+  });
+
   it('looks past metadata and sidechain records to the latest main-thread one', () => {
     const path = write('t.jsonl', [
       userLine('u1'), finalAnswer('a1'),
