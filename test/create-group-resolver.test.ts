@@ -561,3 +561,28 @@ describe('createGroupCompletionStatus', () => {
     expect(shouldWriteCreateGroupCompletionStatus(partial, true)).toBe(true);
   });
 });
+
+describe('resolveTeamBotRefs (bots on other deployments)', () => {
+  const dir = [
+    { larkAppId: 'cli_alex', botName: 'Alex', source: 'http://hub:7891/mac' },
+    { larkAppId: 'cli_fox', botName: 'fox', source: 'federation:default/maxsvr' },
+    { larkAppId: 'cli_twin_a', botName: 'Twin', source: 'federation:default/a' },
+    { larkAppId: 'cli_twin_b', botName: 'Twin', source: 'federation:default/b' },
+  ];
+
+  it('matches by exact app id or case-insensitive name, deduped', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['alex', 'cli_fox', 'cli_alex'], dir);
+    expect(r.matched.map(m => m.larkAppId)).toEqual(['cli_alex', 'cli_fox']);
+    expect(r.ambiguous).toEqual([]);
+    expect(r.invalid).toEqual([]);
+  });
+
+  it('reports names shared by several apps as ambiguous and unknown refs as invalid', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['twin', 'nobody'], dir);
+    expect(r.matched).toEqual([]);
+    expect(r.ambiguous.map(a => [a.ref, a.candidates.map(c => c.larkAppId)])).toEqual([['twin', ['cli_twin_a', 'cli_twin_b']]]);
+    expect(r.invalid).toEqual(['nobody']);
+  });
+});

@@ -20225,6 +20225,9 @@ botmux create-group — 用一组机器人新建飞书群
                   cliId（如 claude-code）仅作 fallback —— 多个 bot 常共用同一个 cliId，重名命中只能取
                   bots.json 中第一个。重名 → 取 bots.json 中第一个匹配，stderr 打 warning。
                   重复 ref → 自动去重保留首次顺序。
+                  本机找不到的 ref 会再查团队名册（与群内 /invite 同一份：平台团队 + 联邦名册），
+                  命中的其他机器上的 bot 按 appId 拉进群；同名多个 → 报错要求改用 larkAppId。
+                  建群者总是第一个本机 bot；其他机器上的 bot 不做 --working-dir 绑定和 bot 对话授权。
   --name <群名>   可选；不传则用飞书默认无名群。
   --chat-mode <group|topic>
                  可选；建群时的群形态，仅在建群那一刻生效且之后不可通过接口更改。
@@ -20414,6 +20417,26 @@ botmux create-group — 用一组机器人新建飞书群
   );
 
   for (const w of resolved.ambiguousWarnings) console.error(`⚠️  ${w}`);
+  // Not on this machine: look the ref up in the team bot directory (platform
+  // team + federation rosters — the same directory in-group /invite uses).
+  // Such bots are invited by app_id; the creator is always a local bot.
+  let remoteBots: Array<{ larkAppId: string; botName: string; source: string }> = [];
+  if (resolved.invalid.length > 0) {
+    const { fetchTeamBotDirectory, hasAnyTeamDirectorySource } = await import('./services/team-bot-directory.js');
+    if (hasAnyTeamDirectorySource(dataDir)) {
+      const { resolveTeamBotRefs } = await import('./cli/create-group-resolver.js');
+      const team = resolveTeamBotRefs(resolved.invalid, await fetchTeamBotDirectory(dataDir));
+      if (team.ambiguous.length > 0) {
+        for (const a of team.ambiguous) {
+          console.error(`--bot ${a.ref} 在团队名册里对应多个 bot，请改用 larkAppId：`);
+          for (const c of a.candidates) console.error(`  - ${c.botName}  ${c.larkAppId}  (${c.source})`);
+        }
+        process.exit(1);
+      }
+      remoteBots = team.matched;
+      resolved.invalid = team.invalid;
+    }
+  }
   if (resolved.invalid.length > 0) {
     console.error(`无法解析的 --bot 引用: ${resolved.invalid.join(', ')}`);
     console.error('可用 bot：');
@@ -20424,9 +20447,12 @@ botmux create-group — 用一组机器人新建飞书群
     process.exit(1);
   }
   if (resolved.larkAppIds.length === 0) {
-    console.error('未解析到任何 bot，请检查 --bot 引用。');
+    console.error(remoteBots.length > 0
+      ? '至少要有一个本机 bot 来建群：其他机器上的 bot 只能被拉进群，不能作为建群者。'
+      : '未解析到任何 bot，请检查 --bot 引用。');
     process.exit(1);
   }
+  for (const b of remoteBots) console.error(`ℹ️  ${b.botName}（${b.larkAppId}）不在本机，按团队名册拉进群（来源 ${b.source}）`);
 
   const creatorLarkAppId = resolved.larkAppIds[0];
   const kickoff = resolveKickoff(
@@ -20474,6 +20500,7 @@ botmux create-group — 用一组机器人新建飞书群
     result = await createGroupWithBots({
       creatorLarkAppId,
       larkAppIds: resolved.larkAppIds,
+      remoteLarkAppIds: remoteBots.map(b => b.larkAppId),
       name: name?.trim() || undefined,
       chatMode: resolvedChatMode.chatMode,
       userOpenIds: targetOpenId ? [targetOpenId] : [],
@@ -20524,6 +20551,8 @@ botmux create-group — 用一组机器人新建飞书群
 
   const invalidBots = new Set(result.invalidBotIds);
   const joinedBotAppIds = [...new Set(resolved.larkAppIds)].filter(appId => !invalidBots.has(appId));
+  const joinedRemote = remoteBots.filter(b => !invalidBots.has(b.larkAppId));
+  if (joinedRemote.length > 0) console.error(`✅ 已拉入其他机器上的 bot：${joinedRemote.map(b => b.botName).join('、')}`);
   const collaborationReady = !result.collaborationError;
   const kickoffRequested = !!kickoff.targetLarkAppId && !!kickoff.prompt;
 
