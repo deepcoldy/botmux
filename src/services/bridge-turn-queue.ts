@@ -359,6 +359,13 @@ interface PendingBackgroundWake {
   emittedAnchorCot?: BackgroundTaskAnchor;
   /** Non-terminal Monitor task ids observed in this armed wake. */
   monitorTaskIds: Set<string>;
+  /** Response id of text-less leading assistant blocks (tool calls) that
+   *  arrived before the wake's first visible text synthesised its headless
+   *  turn; restored onto that turn's live state for split-response correlation. */
+  toolResponseId?: string;
+  /** Tool-use ids seen in those text-less leading blocks, restored onto the
+   *  headless wake turn so unmatched-tool evidence survives synthesis. */
+  pendingToolUseIds: Set<string>;
 }
 
 function sameBackgroundTaskAnchor(
@@ -1884,6 +1891,15 @@ export class BridgeTurnQueue {
           else this.queue.splice(insertAt, 0, headless);
           this.collecting = headless;
           this.onLocalTurnStarted?.(headless);
+          // Restore the text-less wake-leading tool blocks' response identity
+          // and pending tool ids so the triggering visible suffix correlates
+          // with them instead of being treated as a fresh terminal response
+          // (Kimi R2 P2-1). Ordinary headless turns have no armed wake.
+          if (wake && (wake.toolResponseId !== undefined || wake.pendingToolUseIds.size > 0)) {
+            const seededLive = this.liveStateFor(headless);
+            seededLive.toolResponseId = wake.toolResponseId;
+            for (const toolId of wake.pendingToolUseIds) seededLive.pendingToolUseIds.add(toolId);
+          }
         }
         let isKnownToolResponse = false;
         if (this.collecting) {
@@ -1923,13 +1939,20 @@ export class BridgeTurnQueue {
           // Text-less leading assistant record (thinking / tool_use) during an
           // armed background wake: do not synthesise early, but expose CoT
           // entries to the anchor observer while the wake stays a pure
-          // non-terminal Monitor mid-stream event.
-          this.pendingBackgroundWake.hasAssistantActivity = true;
+          // non-terminal Monitor mid-stream event. Preserve the split-response
+          // identity and tool ids so the first visible suffix that synthesises
+          // the headless wake turn correlates back to these blocks (R2 P2-1:
+          // without this the suffix is accepted as completed while the tool
+          // has not returned).
+          const wakeBuffer = this.pendingBackgroundWake;
+          wakeBuffer.toolResponseId = claudeToolResponseId(ev, wakeBuffer.toolResponseId);
+          for (const toolId of toolIds) wakeBuffer.pendingToolUseIds.add(toolId);
+          wakeBuffer.hasAssistantActivity = true;
           if (pendingWakeObserver?.onActivity
-            && this.pendingBackgroundWake.nonTerminalMonitor
-            && this.pendingBackgroundWake.anchor !== null) {
-            this.pendingBackgroundWake.emittedAnchorCot ??= { ...this.pendingBackgroundWake.anchor };
-            try { pendingWakeObserver.onActivity(ev, { ...this.pendingBackgroundWake.anchor }); } catch { /* observer channel */ }
+            && wakeBuffer.nonTerminalMonitor
+            && wakeBuffer.anchor !== null) {
+            wakeBuffer.emittedAnchorCot ??= { ...wakeBuffer.anchor };
+            try { pendingWakeObserver.onActivity(ev, { ...wakeBuffer.anchor }); } catch { /* observer channel */ }
           }
         }
         if (hasVisibleText) this.collecting?.assistantUuids.push(uuid);
@@ -2188,6 +2211,8 @@ export class BridgeTurnQueue {
             hasAssistantActivity: this.pendingBackgroundWake?.hasAssistantActivity ?? false,
             ...(this.pendingBackgroundWake?.emittedAnchorCot ? { emittedAnchorCot: this.pendingBackgroundWake.emittedAnchorCot } : {}),
             monitorTaskIds: this.pendingBackgroundWake?.monitorTaskIds ?? new Set(),
+            toolResponseId: this.pendingBackgroundWake?.toolResponseId,
+            pendingToolUseIds: this.pendingBackgroundWake?.pendingToolUseIds ?? new Set(),
           };
         } else {
           this.unrouteCollectingWake(undefined);
@@ -2213,6 +2238,7 @@ export class BridgeTurnQueue {
         nonTerminalMonitor: isNonTerminalMon,
         hasAssistantActivity: false,
         monitorTaskIds: new Set(isNonTerminalMon ? [notice.taskId] : []),
+        pendingToolUseIds: new Set(),
       };
     } else {
       const monitorTaskIds = prev.monitorTaskIds;
@@ -2223,6 +2249,8 @@ export class BridgeTurnQueue {
         hasAssistantActivity: prev.hasAssistantActivity,
         ...(prev.emittedAnchorCot ? { emittedAnchorCot: prev.emittedAnchorCot } : {}),
         monitorTaskIds,
+        toolResponseId: prev.toolResponseId,
+        pendingToolUseIds: prev.pendingToolUseIds,
       };
     }
   }
@@ -2259,6 +2287,7 @@ export class BridgeTurnQueue {
           nonTerminalMonitor: false,
           hasAssistantActivity: false,
           monitorTaskIds: new Set(),
+          pendingToolUseIds: new Set(),
         };
       }
       return;

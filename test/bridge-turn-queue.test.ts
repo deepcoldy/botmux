@@ -3286,6 +3286,68 @@ describe('Claude background-task wake turns', () => {
     expect(later?.replyAnchorTurnId).toBeUndefined();
   });
 
+  it('marker-less wake keeps a pre-text tool response open across its same-ID visible suffix', () => {
+    // Kimi R2 P2-1: while a background wake is armed, a text-less leading
+    // tool_use must buffer the response id and pending tool ids; the first
+    // visible suffix synthesises the headless wake turn and must correlate
+    // back to that tool block. Otherwise the suffix is accepted as completed
+    // while the tool has not returned.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_wake_split_tool', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('w2-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'w2-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'w2-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-w2' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'w2-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    expect(q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true })
+      .map(turn => turn.turnId)).toEqual(['om_wake_split_tool']);
+
+    // The settled task's completion notice opens the background wake.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-w2</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less leading tool block of the wake response (shared message id).
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'w2-call', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Visible suffix of the SAME response; no tool result yet.
+    q.ingest([{ type: 'assistant', uuid: 'w2-wake-suffix', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'w2-resp', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_wake_split_tool' });
+    expect(q.getOpenTurnEvidence(wakeHead!).unmatchedToolUseCount).toBe(1);
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+    // Tool result, then the next response closes the wake on its duration marker.
+    q.ingest([{ type: 'user', uuid: 'w2-wake-result', parentUuid: 'w2-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w2-call', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([
+      { type: 'assistant', uuid: 'w2-wake-final', parentUuid: 'w2-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+        message: { id: 'w2-resp-final', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent,
+      { type: 'system', subtype: 'turn_duration', uuid: 'w2-wake-duration', parentUuid: 'w2-wake-final', timestamp: isoAt(t + 8_200), isSidechain: false } as TranscriptEvent,
+    ]);
+    const ready = q.drainEmittable({ explicitTerminalOnly: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_wake_split_tool',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['w2-wake-suffix', 'w2-wake-final']);
+  });
+
   it('a wake cut by a provider error before any text lends nothing to a later headless turn (marker-writing transcript)', () => {
     // The Lark turn closed with its duration marker; the wake turn is cut by a
     // server error and writes no marker of its own; later assistant text
