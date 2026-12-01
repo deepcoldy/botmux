@@ -52,34 +52,60 @@ describe('Feishu history image recovery in Chromium', () => {
         await page.addStyleTag({ content: readFileSync('src/dashboard/web/' + file, 'utf8') });
       }
       await page.addScriptTag({ content: script });
-      const retry = page.getByRole('button', { name: /重试/ });
-      await expect.poll(() => retry.count(), { timeout: 2400 }).toBe(2);
+
+      // 每条消息行带 data-message-id；重试控件按消息容器限定，
+      // 避免两张图的错误按钮在时序交叠时被 retry.first() 误选。
+      const omImageRow = page.locator('[data-message-id="om_image"]');
+      const omPostRow = page.locator('[data-message-id="om_post"]');
+      const retryButtons = page.locator('button.fh-media-error');
+      const omImageRetry = omImageRow.locator('button.fh-media-error');
+      const omPostRetry = omPostRow.locator('button.fh-media-error');
+      const thumbButtons = page.locator('button.fh-image-thumb');
+
+      await expect.poll(() => retryButtons.count(), { timeout: 2400 }).toBe(2);
+      await expect.poll(() => omImageRetry.count(), { timeout: 2400 }).toBe(1);
+      await expect.poll(() => omPostRetry.count(), { timeout: 2400 }).toBe(1);
+
       const screenshot = process.env.BOTMUX_HISTORY_IMAGE_SCREENSHOT;
       if (screenshot) {
         mkdirSync(dirname(screenshot), { recursive: true });
         await page.locator('.fh-view').screenshot({ path: screenshot });
       }
-      await retry.first().click();
+
+      // 第一次点击 om_image 的重试：第二次请求仍按路由约定返回 502。
+      await omImageRetry.click();
       await expect.poll(() => paths.filter(path => path.includes('/om_image/')).length).toBe(2);
-      await retry.first().waitFor();
-      // A persistent upstream failure waits for another explicit click.
+      // 状态同步点：等待 om_image 自己的错误按钮在第二次失败后重新挂载，
+      // 不能用全局 first() + 固定等待（om_post 的错误按钮一直存在，会提前满足）。
+      await expect.poll(() => omImageRetry.count(), { timeout: 10_000 }).toBe(1);
+
+      // 固定等待只用于观察“不会自动重发”：请求数不再增长，且 om_post 从未被点到。
       await page.waitForTimeout(250);
       expect(paths.filter(path => path.includes('/om_image/'))).toHaveLength(2);
       expect(paths.filter(path => path.includes('/om_post/'))).toHaveLength(1);
-      await retry.first().click();
-      const preview = page.locator('button.fh-image-thumb');
-      await preview.click();
+      expect(await omPostRetry.count()).toBe(1);
+
+      // 第二次点击 om_image 的重试：第三次请求成功，该消息行内恢复缩略图。
+      await omImageRetry.click();
+      const omImagePreview = omImageRow.locator('button.fh-image-thumb');
+      await expect.poll(() => omImagePreview.count(), { timeout: 5000 }).toBe(1);
+      await omImagePreview.click();
       const lightbox = page.locator('.fh-lightbox');
       await lightbox.waitFor();
       expect(await lightbox.locator('a[download]').getAttribute('href')).toContain('/s-one/media/om_image/img_demo?');
       expect(paths.filter(path => path.includes('/om_post/'))).toHaveLength(1);
       await page.keyboard.press('Escape');
+      await expect.poll(() => lightbox.count(), { timeout: 5000 }).toBe(0);
+
+      // 切换会话：媒体 URL 身份变化触发内部组件重挂载，两张图独立加载、旧错误态清空。
       await page.evaluate(() => (window as unknown as { showSession: (id: string) => void }).showSession('s-two'));
-      await expect.poll(() => preview.count()).toBe(2);
-      await expect.poll(() => paths.filter(path => path.includes('/s-two/')).length).toBe(2);
-      expect(await retry.count()).toBe(0);
+      await expect.poll(() => thumbButtons.count(), { timeout: 5000 }).toBe(2);
+      await expect.poll(() => paths.filter(path => path.includes('/s-two/')).length, { timeout: 5000 }).toBe(2);
+      expect(await retryButtons.count()).toBe(0);
+
+      // 切回原会话：两张图都应独立恢复。
       await page.evaluate(() => (window as unknown as { showSession: (id: string) => void }).showSession('s-one'));
-      await expect.poll(() => preview.count(), { timeout: 2000 }).toBe(2);
+      await expect.poll(() => thumbButtons.count(), { timeout: 5000 }).toBe(2);
     } finally {
       await page.close();
     }
