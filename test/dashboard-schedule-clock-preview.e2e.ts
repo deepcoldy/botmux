@@ -78,6 +78,10 @@ describe('one-shot schedule clock preview in Chromium', () => {
     '2028-05-15 10:00 PM',
     '2028-05-15 10:00 am',
     '2028-05-15 10:00:00 PM',
+    '2028-05-15 10:00 (PST)',
+    '2028-05-15 10:00 PM (office)',
+    '2028-05-15 (UTC)',
+    '2028-05-15 10:00 May',
   ])(
     'leaves unqualified %s to the host instead of showing an instant computed by the browser',
     async input => {
@@ -115,6 +119,8 @@ describe('one-shot schedule clock preview in Chromium', () => {
     ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
     ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
     ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', '5/15/2028, 6:00:00 PM'],
+    ['2028-05-15 10:00:00 GMT-0500 (one) (two)', '5/15/2028, 11:00:00 PM'],
+    ['2028-05-15 10:00:00 GMT+0800 (note (PST))', '5/15/2028, 10:00:00 AM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
     const dialog = page.locator('.schedule-form-dialog[open]');
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);

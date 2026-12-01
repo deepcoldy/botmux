@@ -122,7 +122,12 @@ describe('dashboard schedules React page helpers', () => {
     ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', true],
     ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', true],
     ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', true],
-    ['2028-05-15 10:00 (PST)', true],
+    ['2028-05-15 10:00 (PST)', false],
+    ['2028-05-15 (UTC)', false],
+    ['2028-05-15 10:00 May', false],
+    ['2028-05-15 10:00 (note (GMT-0500))', false],
+    ['2028-05-15 10:00 PST (note (UTC))', true],
+    ['2028-05-15 10:00 -0500 (note) (UTC)', true],
     // AM/PM 是 12 小时制时间标记，不是时区；带命名时区时以后缀区为准。
     ['2028-05-15 10:00 PM PST', true],
     ['2028-05-15T10:00', false],
