@@ -366,6 +366,13 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
     expect(fixture.scope.backend).toBeNull();
     const completedBridge = fixture.scope.bridgeCliPid;
     fixture.timers.runNext();
+    // The TRAE resolver keeps a bounded post-selection liveness watch after a
+    // successful bind so a short-lived startup probe that matched the CLI comm
+    // can be replaced once it exits. The first resolver therefore arms one more
+    // tick; completion above nulled the backend and bumped the generation, so
+    // that watch tick must be fenced before any process probe or republish.
+    expect(fixture.timers.pending()).toBe(1);
+    fixture.timers.runNext();
     expect(fixture.timers.pending()).toBe(0);
     expect(fixture.scope.backend).toBeNull();
     expect(fixture.scope.bridgeCliPid).toBe(completedBridge);
