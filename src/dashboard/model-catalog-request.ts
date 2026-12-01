@@ -1,4 +1,4 @@
-import type { BotConfig } from '../bot-registry.js';
+import { getBot, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { botOneShotProbeEnv } from '../core/session-env-resolve.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
@@ -90,7 +90,11 @@ export function modelCatalogProbeContext(
   const runtimeExecutable = runtimeApplies
     ? runtimeExecutableForBotSelection(key, botConfig)
     : undefined;
-  const probe = runtimeApplies ? botOneShotProbeEnv(baseEnv, botConfig) : undefined;
+  const probe = runtimeApplies
+    ? botOneShotProbeEnv(baseEnv, botConfig)
+    : botConfig === undefined
+      ? botOneShotProbeEnv(baseEnv, {})
+      : undefined;
   const configDir = runtimeApplies ? botConfig.cliConfigDir : undefined;
   return {
     cliId,
@@ -103,11 +107,83 @@ export function modelCatalogProbeContext(
     probeSettingsEnv: probe?.settingsEnv,
     fingerprint: probe?.fingerprint,
     configDir,
-    // Without a Bot we probe the host default CLI (the pre-bot behaviour).
+    // Without a Bot we probe the host default CLI with the global sessionEnv layer.
     // With a Bot, only an exactly matching launch shape may be probed: an
     // unknown wrapper must not borrow the host's native catalogue. A native
     // Claude data root redirected by the worker is not visible to this probe.
     canProbe: (botConfig === undefined || runtimeApplies)
       && !(botConfig && runtimeApplies && redirectsClaudeDataAwayFromProbe(botConfig, baseEnv)),
   };
+}
+
+export interface DashboardBotConfigLookupDeps {
+  getRegisteredBot?: (appId: string) => { config: BotConfig };
+  loadConfigs?: () => readonly BotConfig[];
+}
+
+/**
+ * Resolve a BotConfig for Dashboard read-only CLI probes (`/api/cli-options/*`).
+ *
+ * Standalone `__dashboard` processes do not register bots in the in-memory
+ * daemon registry (`getBot` throws `Bot not registered`), and even when a
+ * helper lazily registers a client (e.g. `federation-api`), that snapshot can
+ * lag behind later `bots.json` saves from another daemon. Prefer fresh disk
+ * config from `loadBotConfigs()` while keeping in-memory `apiOnly` (core-only)
+ * configs authoritative (updated via `replaceCoreOnlyBotConfig` without disk)
+ * and falling back to the live registry when disk lookup does not find it.
+ */
+export function resolveDashboardProbeBotConfig(
+  appId: string | undefined,
+  deps: DashboardBotConfigLookupDeps = {},
+): BotConfig | undefined {
+  const trimmed = appId?.trim();
+  if (!trimmed) return undefined;
+  let live: BotConfig | undefined;
+  try {
+    live = (deps.getRegisteredBot ?? getBot)(trimmed).config;
+    if (live.apiOnly === true) return live;
+  } catch {
+    // Standalone dashboard processes do not populate the daemon bot registry.
+  }
+  try {
+    const persisted = (deps.loadConfigs ?? loadBotConfigs)().find(bot => bot.larkAppId === trimmed);
+    if (persisted) return persisted;
+  } catch {
+    // Fail-soft when bots.json is absent or unreadable.
+  }
+  return live;
+}
+
+/**
+ * Resolve the model-catalogue probe context for a Dashboard HTTP request.
+ *
+ * When `appId` is explicitly supplied but cannot be resolved (deleted bot or
+ * unreadable `bots.json`), fail closed (`canProbe: false`) instead of falling
+ * back to the host default catalogue, which would otherwise bypass per-bot
+ * sandbox/read-isolation guards.
+ */
+export function dashboardModelCatalogProbeContext(
+  key: string,
+  appId: string | undefined,
+  baseEnv: NodeJS.ProcessEnv,
+  deps: DashboardBotConfigLookupDeps = {},
+): ModelCatalogProbeContext {
+  const trimmed = appId?.trim();
+  if (!trimmed) {
+    return modelCatalogProbeContext(key, undefined, baseEnv);
+  }
+  const botConfig = resolveDashboardProbeBotConfig(trimmed, deps);
+  if (!botConfig) {
+    return {
+      cliId: resolveCliSelection(key).cliId,
+      runtimeExecutable: undefined,
+      runtimeContext: undefined,
+      probeEnv: undefined,
+      probeSettingsEnv: undefined,
+      fingerprint: undefined,
+      configDir: undefined,
+      canProbe: false,
+    };
+  }
+  return modelCatalogProbeContext(key, botConfig, baseEnv);
 }
