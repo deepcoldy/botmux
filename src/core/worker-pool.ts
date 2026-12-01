@@ -615,6 +615,15 @@ export function retiringWorkersForSession(sessionId: string): ChildProcess[] {
   return [...(lifecycleRetiringBySessionId.get(sessionId) ?? [])];
 }
 
+// A ChildProcess 'error' event can be a late IPC send failure. Only let the
+// exit/retirement owner settle it when the error identifies a broken channel.
+function isRetiredWorkerIpcError(ds: DaemonSession, worker: ChildProcess, err: NodeJS.ErrnoException): boolean {
+  const code = err?.code;
+  if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'ERR_IPC_CHANNEL_CLOSED') return false;
+  return ds.worker !== worker || worker.exitCode != null || worker.signalCode != null
+    || transferRetiringWorkers.has(worker) || lifecycleRetiringWorkers.get(ds)?.has(worker) === true;
+}
+
 function clearLifecycleRetirement(ds: DaemonSession, worker: ChildProcess): void {
   const workers = lifecycleRetiringWorkers.get(ds);
   workers?.delete(worker);
@@ -23787,6 +23796,10 @@ function forkWorkerPrepared(
   // exists, so this daemon-side branch must be the user-visible fallback.
   worker.on('error', (err) => {
     const reason = (err as Error)?.message ?? String(err);
+    if (isRetiredWorkerIpcError(ds, worker, err)) {
+      logger.warn(`[${t}] Late IPC error from retiring worker: ${reason}`);
+      return;
+    }
     logger.error(`[${t}] Worker fork error: ${reason}`);
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
       || ds.session.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
@@ -37083,6 +37096,10 @@ export function forkAdoptWorker(
   // like the normal-session fork guard.
   worker.on('error', (err) => {
     const reason = (err as Error)?.message ?? String(err);
+    if (isRetiredWorkerIpcError(ds, worker, err)) {
+      logger.warn(`[${t}] Late IPC error from retiring worker: ${reason}`);
+      return;
+    }
     logger.error(`[${t}] Adopt worker fork error: ${reason}`);
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration
       || ds.session.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
