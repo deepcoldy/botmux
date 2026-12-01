@@ -618,6 +618,12 @@ function isScheduleRunOutcome(value: unknown): value is ScheduleRunOutcome {
   return value === 'model_dispatched' || value === 'precondition_skipped' || value === 'calendar_skipped' || value === 'error';
 }
 
+function isScheduleRunListEntry(value: unknown): value is ScheduleRunLogEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<ScheduleRunLogEntry>;
+  return typeof entry.id === 'string' && entry.id.length > 0 && isScheduleRunOutcome(entry.outcome);
+}
+
 async function fetchScheduleRunHistoryPreview(
   taskId: string,
   signal: AbortSignal,
@@ -647,16 +653,11 @@ async function fetchScheduleRunHistoryPreview(
     throw new Error('invalid_response');
   }
   const rawLogs = (body as { logs: unknown[] }).logs;
-  if (rawLogs.some(log => (
-    !log
-    || typeof log !== 'object'
-    || typeof (log as { id?: unknown }).id !== 'string'
-    || !isScheduleRunOutcome((log as { outcome?: unknown }).outcome)
-  ))) {
+  if (!rawLogs.every(isScheduleRunListEntry)) {
     throw new Error('invalid_response');
   }
   return {
-    logs: rawLogs as ScheduleRunLogEntry[],
+    logs: rawLogs,
     total: Math.max(0, Math.floor((body as { total: number }).total)),
   };
 }
@@ -692,12 +693,14 @@ function ScheduleRunLogDialog(props: {
   const activeRequestRef = useRef<AbortController | null>(null);
   const [logs, setLogs] = useState<ScheduleRunLogEntry[]>([]);
   const [total, setTotal] = useState(0);
+  const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  type LoadMode = 'initial' | 'refresh' | 'more';
+  const [error, setError] = useState<{ message: string; mode: LoadMode } | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -708,6 +711,7 @@ function ScheduleRunLogDialog(props: {
         closeButtonRef.current?.focus();
         setLogs([]);
         setTotal(0);
+        setNextOffset(0);
         setHasMore(false);
         setSelectedId(null);
         setError(null);
@@ -725,9 +729,9 @@ function ScheduleRunLogDialog(props: {
     };
   }, [open, schedule?.id]);
 
-  async function loadLogs(mode: 'initial' | 'refresh' | 'more'): Promise<void> {
+  async function loadLogs(mode: LoadMode): Promise<void> {
     if (!schedule) return;
-    const offset = mode === 'more' ? logs.length : 0;
+    const offset = mode === 'more' ? nextOffset : 0;
     const controller = new AbortController();
     activeRequestRef.current?.abort();
     activeRequestRef.current = controller;
@@ -745,31 +749,36 @@ function ScheduleRunLogDialog(props: {
       if (!response.ok) {
         throw new Error(body?.error || `HTTP ${response.status}`);
       }
-      if (!body || !Array.isArray(body.logs)) {
+      if (!body || !Array.isArray(body.logs) || !body.logs.every(isScheduleRunListEntry)) {
         throw new Error(tr('schedules.logs.invalidResponse'));
       }
       if (activeRequestRef.current !== controller) return;
 
       const nextLogs = body.logs;
       const nextTotal = Number.isFinite(body.total) ? body.total : offset + nextLogs.length;
+      const consumed = offset + nextLogs.length;
       const nextHasMore = typeof body.hasMore === 'boolean'
         ? body.hasMore
-        : offset + nextLogs.length < nextTotal;
-      if (mode === 'more') {
-        setLogs(current => {
-          const existing = new Set(current.map(entry => entry.id));
-          return [...current, ...nextLogs.filter(entry => !existing.has(entry.id))];
-        });
-      } else {
-        setLogs(nextLogs);
-        setSelectedId(nextLogs[0]?.id ?? null);
+        : consumed < nextTotal;
+      if (nextHasMore && consumed === offset) throw new Error(tr('schedules.logs.invalidResponse'));
+      setLogs(current => {
+        const entries = new Map((mode === 'more' ? current : []).map(entry => [entry.id, entry]));
+        for (const entry of nextLogs) {
+          if (!entries.has(entry.id)) entries.set(entry.id, entry);
+        }
+        return [...entries.values()];
+      });
+      if (mode !== 'more') {
+        setSelectedId(current =>
+          nextLogs.some(entry => entry.id === current) ? current : nextLogs[0]?.id ?? null);
       }
       setTotal(nextTotal);
+      setNextOffset(consumed);
       setHasMore(nextHasMore);
     } catch (loadError) {
       if (loadError instanceof DOMException && loadError.name === 'AbortError') return;
       if (activeRequestRef.current !== controller) return;
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      setError({ message: loadError instanceof Error ? loadError.message : String(loadError), mode });
     } finally {
       if (activeRequestRef.current === controller) {
         setLoading(false);
@@ -863,9 +872,9 @@ function ScheduleRunLogDialog(props: {
             <div className="schedule-run-log-alert" role="alert">
               <div>
                 <strong>{tr('schedules.logs.loadFailed')}</strong>
-                <span>{error}</span>
+                <span>{error.message}</span>
               </div>
-              <button type="button" onClick={() => void loadLogs(logs.length ? 'refresh' : 'initial')}>
+              <button type="button" onClick={() => void loadLogs(error.mode)}>
                 {tr('schedules.logs.retry')}
               </button>
             </div>
@@ -915,7 +924,7 @@ function ScheduleRunLogDialog(props: {
                   <button
                     type="button"
                     className="schedule-run-log-more"
-                    disabled={loadingMore}
+                    disabled={loading || refreshing || loadingMore}
                     onClick={() => void loadLogs('more')}
                   >
                     {loadingMore ? tr('schedules.logs.loadingMore') : tr('schedules.logs.loadMore')}
