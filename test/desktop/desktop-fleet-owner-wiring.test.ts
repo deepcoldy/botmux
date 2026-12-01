@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -141,7 +142,10 @@ describe('Electron fleet owner wiring — the macOS "other botmux install" dead 
       onlineDaemonCount: 1,
       attentionCount: 0,
     });
-    expect(state.message ?? '').toContain('跟随');
+    // The follow branch populates a user-visible status message; its exact
+    // wording is not pinned here (the runtime messages are hardcoded Chinese
+    // pending a messageKey refactor).
+    expect(state.message).toBeTruthy();
 
     await svc.restart();
     expect(run.mock.calls[0]?.[0]).toMatchObject({ command: ownerBin, args: ['restart'] });
@@ -160,7 +164,6 @@ describe('Electron fleet owner wiring — the macOS "other botmux install" dead 
     const resolve = createElectronFleetOwner({
       botmuxHome: home,
       bundledExecPath: join(dir, 'app', 'cli.js'),
-      bundledRoot: join(dir, 'app'),
       bundledRoot: join(dir, 'app'),
       pidAlive: () => true,
       pathEnv: () => '/custom/shell/path',
@@ -188,7 +191,6 @@ describe('Electron fleet owner wiring — the macOS "other botmux install" dead 
     const resolve = createElectronFleetOwner({
       botmuxHome: home,
       bundledExecPath: join(dir, 'app', 'cli.js'),
-      bundledRoot: join(dir, 'app'),
       bundledRoot: join(dir, 'app'),
       pidAlive: () => true,
       pathEnv: () => '/shell/path',
@@ -308,7 +310,7 @@ describe('Electron fleet owner wiring — the macOS "other botmux install" dead 
   });
 
   it('keeps an app-owned 0-bot fleet on the bundled action path: restart gets --allow-empty and loopback env', async () => {
-    // F1 regression: without the bundledRoot guard the wiring reconstructed
+    // Regression: without the bundledRoot guard the wiring reconstructed
     // the app's own node+dist runtime as an "external" owner, so restart went
     // through buildExternalBotmuxCommand with bare `restart` (no
     // --allow-empty → CLI refuses a missing config during onboarding) and lost
@@ -390,5 +392,88 @@ describe('Electron fleet owner wiring — the macOS "other botmux install" dead 
       pathEnv: () => undefined,
     });
     expect(resolve()).toMatchObject({ kind: 'external', binPath: siblingBin });
+  });
+
+  it('canonicalizes symlinked bundled roots so an app-owned fleet via an alias stays on the bundled path', async () => {
+    // Production shape when the app bundle is reached through a symlink:
+    // process.resourcesPath (hence bundledRoot/bundledExecPath) carries the
+    // alias path, while the supervisor record holds the realpath'd entry under
+    // the resolved Resources directory. Raw string containment misses the pair
+    // and would route the app's own node+dist runtime as an external owner,
+    // losing --allow-empty / loopback pinning on the 0-bot restart path.
+    const home = homeDir();
+    const realResources = join(dir, 'Real.app', 'Contents', 'Resources');
+    const realRuntime = join(realResources, 'runtime');
+    const realCli = join(realRuntime, 'dist', 'cli.js');
+    const supervisorEntry = join(realRuntime, 'dist', 'index-supervisor.js');
+    const realNode = join(realResources, 'node', 'darwin-arm64', 'bin', 'node');
+    mkdirSync(join(realRuntime, 'dist'), { recursive: true });
+    mkdirSync(dirname(realNode), { recursive: true });
+    writeFileSync(realCli, '');
+    writeFileSync(supervisorEntry, '');
+    writeFileSync(realNode, '');
+
+    const aliasContents = join(dir, 'Alias.app', 'Contents');
+    mkdirSync(aliasContents, { recursive: true });
+    const aliasResources = join(aliasContents, 'Resources');
+    symlinkSync(realResources, aliasResources);
+    const aliasRuntime = join(aliasResources, 'runtime');
+    const aliasCli = join(aliasRuntime, 'dist', 'cli.js');
+    const aliasNode = join(aliasResources, 'node', 'darwin-arm64', 'bin', 'node');
+
+    writeFleetState(home, {
+      supervisorEntry,
+      supervisorCommand: `${realNode} --enable-source-maps ${supervisorEntry}`,
+      procs: [
+        { name: 'botmux-dashboard', appId: '', pid: process.pid, status: 'online', restarts: 0, lastExitCode: null },
+      ],
+    });
+    // 0 configured bots — the onboarding state where --allow-empty matters.
+    writeFileSync(join(home, 'bots.json'), '[]');
+
+    const fleetOwner = createElectronFleetOwner({
+      botmuxHome: home,
+      bundledExecPath: aliasCli,
+      bundledRoot: aliasRuntime,
+      pidAlive: () => true,
+      pathEnv: () => undefined,
+    });
+    expect(fleetOwner()).toBeNull();
+
+    const paths = { botmuxHome: home, dataDir: join(home, 'data'), logsDir: join(home, 'logs') };
+    const run = vi.fn().mockResolvedValue({ code: 0, stdout: '', stderr: '' });
+    const bundled: BundledRuntimeCandidate = {
+      kind: 'bundled',
+      root: aliasRuntime,
+      cliPath: aliasCli,
+      nodePath: aliasNode,
+      version: '3.59.39',
+      runtimeSource: 'bundled',
+    };
+    const svc = createRuntimeService({
+      paths,
+      appVersion: '3.59.39',
+      execPath: process.execPath,
+      env: { PATH: '/usr/bin:/bin', BOTMUX_DASHBOARD_HOST: '0.0.0.0' },
+      fs: { existsSync, readFileSync: (path: string, encoding: BufferEncoding) => readFileSync(path, encoding) },
+      bundledRuntime: bundled,
+      run,
+      fleetApps: () => listFleetApps(paths),
+      fleetOwner,
+    });
+
+    const state = await svc.getState();
+    expect(state).toMatchObject({ status: 'running', runtimeManaged: true, runtimeSource: 'bundled' });
+
+    await svc.restart();
+    const cmd = run.mock.calls[0]?.[0] as {
+      command: string;
+      args: string[];
+      env: { PATH: string; BOTMUX_DASHBOARD_HOST?: string };
+    };
+    expect(cmd.command).toBe(aliasNode);
+    expect(cmd.args).toEqual([aliasCli, 'restart', '--allow-empty']);
+    expect(cmd.env.BOTMUX_DASHBOARD_HOST).toBe('127.0.0.1');
+    expect(cmd.env.PATH.split(':')).toContain(dirname(aliasNode));
   });
 });

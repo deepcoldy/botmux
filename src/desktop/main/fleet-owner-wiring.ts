@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { join } from 'node:path';
 import { readFleetState } from '../../core/fleet-state-store.js';
 import { pidAlive } from '../../core/fleet-supervisor.js';
 import { classifyFleetOwnership } from '../host/fleet-owner.js';
+import { isPathInsideBoundary } from '../shared/path-boundary.js';
 import { probeShellPathEnv } from './external-runtime.js';
 import type { ExternalRuntimeCandidate } from './runtime-service.js';
 
@@ -96,9 +97,9 @@ export function createElectronFleetOwner(
       }
       const owner = ownership.runtime;
       if (
-        isInsidePath(owner.root, deps.bundledRoot)
-        || isInsidePath(owner.cliPath, deps.bundledRoot)
-        || (owner.binPath && isInsidePath(owner.binPath, deps.bundledRoot))
+        isPathInsideBoundary(owner.root, deps.bundledRoot)
+        || isPathInsideBoundary(owner.cliPath, deps.bundledRoot)
+        || (owner.binPath && isPathInsideBoundary(owner.binPath, deps.bundledRoot))
       ) {
         // The classifier reconstructed the APP'S OWN bundled runtime as an
         // "external" candidate: in the packaged node + dist layout the
@@ -124,11 +125,4 @@ export function createElectronFleetOwner(
       return null;
     }
   };
-}
-
-/** Path-boundary containment so a sibling like `runtime-old` never matches. */
-function isInsidePath(child: string, parent: string): boolean {
-  if (!child || !parent) return false;
-  const base = parent.endsWith(sep) ? parent.slice(0, -sep.length) : parent;
-  return child === base || child.startsWith(base + sep);
 }
