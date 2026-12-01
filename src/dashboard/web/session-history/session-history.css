@@ -706,6 +706,7 @@
 }
 
 .fh-media-error {
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
