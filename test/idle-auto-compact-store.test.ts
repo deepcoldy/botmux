@@ -204,6 +204,51 @@ describe('idle auto-compact after a physical Claude exit', () => {
     expect(compact).toHaveBeenCalledTimes(1);
   });
 
+  it('clears a newer direct-input arm at exit while keeping the unsettled compact claim for its receipt', async () => {
+    // Overlap found in independent R2 (review 6141138730): the first idle
+    // compact is still unsettled when a real Web-terminal submit arms a newer
+    // turn and the CLI crashes mid-busy. The exit reset must drop that newer
+    // arm/stretch (and the old idle clock) but preserve the inFlight claim so
+    // the compact's own cancelled receipt settles it. The replacement process
+    // then stays cold until it receives a business turn of its own.
+    const { ds, session, finishUserTurn, emit, compact, sweep, crash, recover } = fixture();
+    await finishUserTurn('om_turn');
+    vi.setSystemTime(T0 + 30 * MIN);
+    expect(sweep(Date.now())).toBe(1);
+    const compactTurnId = compact.mock.calls[0][1];
+    // One minute later a real terminal submit arms a NEW turn while C1 is
+    // unsettled; the screen goes busy and the turn never reaches its idle edge.
+    vi.setSystemTime(T0 + 31 * MIN);
+    await emit({ type: 'terminal_input', submitted: true, at: Date.now() });
+    await emit({ type: 'screen_update', content: 'user typing', status: 'working' });
+    expect(session.idleAutoCompact?.armed?.at).toBe(T0 + 31 * MIN);
+    expect(session.idleAutoCompact?.inFlight?.turnId).toBe(compactTurnId);
+    const attempt = await crash();
+    // The dead compact's own terminal receipt settles the claim as cancelled.
+    await emit({
+      type: 'turn_terminal', sessionId: session.sessionId, turnId: compactTurnId,
+      status: 'cancelled', errorCode: 'cli_exit',
+    });
+    expect(ds.idleAutoCompactPendingNotice?.kind).toBe('interrupted');
+    await recover(attempt);
+    // No new business turn after the crash: the boot working→idle repaint must
+    // not open a stretch from the leaked T0+31 arm.
+    expect(sweep(T0 + 60 * MIN)).toBe(0);
+    expect(sweep(T0 + 61 * MIN)).toBe(0);
+    expect(compact).toHaveBeenCalledTimes(1);
+    init(APP);
+    const row = getSession(session.sessionId)?.idleAutoCompact;
+    expect(row?.inFlight).toBeUndefined();
+    expect(row?.armed).toBeUndefined();
+    expect(row?.idleSince).toBeUndefined();
+    // A genuine business turn on the replacement still times from its own edge.
+    vi.setSystemTime(T0 + 61 * MIN);
+    await finishUserTurn('om_new_turn');
+    expect(sweep(T0 + 61 * MIN + 29 * MIN)).toBe(0);
+    expect(sweep(T0 + 61 * MIN + 30 * MIN)).toBe(1);
+    expect(compact).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps the replacement cold when SQLite rolls back the exit write', async () => {
     const { finishUserTurn, compact, sweep, crash, recover } = fixture();
     await finishUserTurn('om_turn');
