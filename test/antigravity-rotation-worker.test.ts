@@ -254,7 +254,7 @@ describe('Antigravity worker-pool replay safety', () => {
       return;
     }
     expect(h.ds.session.antigravityAccountId).toBe('acc2');
-    expect.soft(statuses).toEqual(['idle']);
+    expect(statuses).toEqual(['idle']);
     expect(writes).toHaveLength(1);
     expect(writes[0]?.id).toBe('om_live_rotation_card');
     expect(writes[0]?.json).not.toContain('限额');
@@ -282,6 +282,8 @@ describe('Antigravity worker-pool replay safety', () => {
     h.worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
     await vi.advanceTimersByTimeAsync(0);
     expect(failNextPatch).toBe(false);
+    // The rejected PATCH schedules its retry when the in-flight write settles.
+    await vi.waitFor(() => expect(h.ds).toHaveProperty('cardPatchInFlight', false));
     expect(writes).toEqual([]);
 
     if (newerWork) {
