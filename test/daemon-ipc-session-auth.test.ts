@@ -25,6 +25,7 @@ describe('daemon IPC session-scoped fallback', () => {
       '/api/asks/form-v1/', '/api/asks/form-v1/answer', '/api/asks/form-v10',
       '/api/asks/no-deadline-v1/', '/api/asks/no-deadline-v10',
       '/api/asks/answer', '/api/asks/pending',
+      '/api/protected-tool-confirmation', '/api/protected-tool-confirmation/',
       '/api/asks/managed/describe', '/api/asks/managed/inspect',
       '/api/asks/managed/retire', '/api/asks/managed/release',
       '/api/asks/cli-resolved/', '/api/asks/cli-resolved/x',

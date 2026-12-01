@@ -5601,6 +5601,123 @@ describe('GET /api/sessions', () => {
     }
   });
 
+  it('returns the same startup failure in the session list, detail and SSE replay without quarantining the row', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-'));
+    const previousDir = config.session.dataDir;
+    const registry = new Map<string, any>();
+    try {
+      config.session.dataDir = dir;
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore', 'om_restore', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const url = `http://127.0.0.1:${handle.port}/api`;
+      const list = await (await fetch(`${url}/sessions`)).json();
+      const detail = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      const replay = await readSseEvent(`${url}/events`, event =>
+        event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId);
+      for (const candidate of [list.sessions.find((s: any) => s.sessionId === row.sessionId), detail.session, replay?.body.session]) {
+        expect(candidate).toMatchObject({ status: 'idle', restoreFailed: true, quarantined: false });
+      }
+      expect(sessionStore.getSessionFresh(row.sessionId)).not.toHaveProperty('restoreQuarantinedAt');
+
+      delete row.codexAppDispatchLedger;
+      sessionStore.updateSession(row);
+      await restoreActiveSessions(registry);
+      const recovered = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      expect(recovered.session).not.toHaveProperty('restoreFailed');
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears the startup restore-failure marker on close then resume so the stale label cannot return', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-lifecycle-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const events: any[] = [];
+    const offEvents = dashboardEventBus.subscribe(event => events.push(event));
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    let handle: IpcServerHandle | undefined;
+    try {
+      config.session.dataDir = dir;
+      registerBot({
+        larkAppId: 'cli_restore_failure',
+        larkAppSecret: 'secret',
+        cliId: 'codex',
+        defaultWorkingDir: process.cwd(),
+        workingDir: process.cwd(),
+        workingDirs: [process.cwd()],
+      } as any);
+      setLarkAppId('cli_restore_failure');
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore_lifecycle', 'om_restore_lifecycle', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}/api`;
+
+      // The close route's auth layer is covered by the close describe; here we
+      // drive the same production close core the route calls after auth so the
+      // lifecycle event/patch behaviour is what is under test.
+      await workerPool.closeSession(row.sessionId);
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('closed');
+      const closePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch);
+      expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+
+      const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(resumeRes.status).toBe(200);
+      expect(await resumeRes.json()).toMatchObject({ ok: true });
+
+      // The resume patches must explicitly drop the client-side marker: the
+      // browser store shallow-merges session.update patches, so omitting the
+      // key would leave restoreFailed:true and the label would reappear once
+      // status flips back to active.
+      const resumePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch)
+        .filter(patch => patch?.status === 'active');
+      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+
+      // After resume the session is registered as a live runtime row and the
+      // detail projection carries no failure marker.
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      const detail = await (await fetch(`${base}/sessions/${row.sessionId}`)).json();
+      expect(detail.session).not.toHaveProperty('restoreFailed');
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('active');
+    } finally {
+      offEvents();
+      replySpy.mockRestore();
+      await handle?.close();
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('shows an unregistered quarantined active row as dormant in list and detail', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-quarantined-'));
     const prevConfigDataDir = config.session.dataDir;

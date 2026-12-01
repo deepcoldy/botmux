@@ -7,7 +7,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const globalConfig: { promptCache?: unknown } = {};
-const statusline: { contextPercent?: number; contextWindowTokens?: number } = {};
+const statusline: {
+  contextPercent?: number;
+  contextUsedTokens?: number;
+  contextWindowTokens?: number;
+  contextEmpty?: boolean;
+  contextPlaceholderZero?: boolean;
+  claudeSessionId?: string;
+} = {};
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: () => globalConfig,
@@ -25,6 +32,7 @@ import {
   resetPromptCacheKeepalive,
   resolvedPromptCacheTtl,
   runPromptCacheKeepaliveSweep,
+  statuslineContextTokens,
 } from '../src/core/prompt-cache-keepalive.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -58,7 +66,11 @@ function sweep(sessions: DaemonSession[], bot: { promptCache?: unknown } = {}, n
 beforeEach(() => {
   globalConfig.promptCache = undefined;
   statusline.contextPercent = 40;
+  statusline.contextUsedTokens = undefined;
   statusline.contextWindowTokens = 1_000_000;
+  statusline.contextEmpty = undefined;
+  statusline.contextPlaceholderZero = undefined;
+  statusline.claudeSessionId = undefined;
 });
 
 describe('prompt-cache keep-alive sweep', () => {
@@ -208,5 +220,31 @@ describe('resolvedPromptCacheTtl', () => {
     globalConfig.promptCache = { ttl: '5m' };
     expect(resolvedPromptCacheTtl({})).toBe('5m');
     expect(resolvedPromptCacheTtl({ promptCache: { ttl: '1h' } })).toBe('1h');
+  });
+});
+
+describe('statuslineContextTokens', () => {
+  it('prefers exact contextUsedTokens and returns 0 for explicit empty or rotated /clear sessions', () => {
+    statusline.contextUsedTokens = 265_921;
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime())).toBe(265_921);
+
+    // Explicit `/clear` empty frame returns 0 (never undefined, so idle auto-compact won't read old transcript)
+    statusline.contextUsedTokens = undefined;
+    statusline.contextPercent = undefined;
+    statusline.contextEmpty = true;
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime())).toBe(0);
+
+    // Rotated `/clear` session with placeholder zero returns 0 when native session mismatches
+    statusline.contextEmpty = undefined;
+    statusline.contextPlaceholderZero = true;
+    statusline.claudeSessionId = 'native-new';
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime(), {
+      claudeSession: { claudeSessionId: 'native-old' },
+    })).toBe(0);
+
+    // Same-session proxy placeholder zero returns undefined so caller can fall back to verified transcript
+    expect(statuslineContextTokens('/tmp/unused', 'sid', NOON.getTime(), {
+      claudeSession: { claudeSessionId: 'native-new' },
+    })).toBeUndefined();
   });
 });

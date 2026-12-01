@@ -57,6 +57,7 @@ const AGY_PERMISSION = page('agy-1.5.12-permission-run-command.txt');
 const AGY_PERMISSION_NARROW = page('agy-1.5.12-permission-run-command-44x30.txt');
 const AGY_HOOK_WAITING = page('agy-1.5.12-hook-waiting.txt');
 const AGY_COMPOSER = page('agy-1.5.12-composer-after-skip-all.txt');
+const CLAUDE_BILLING = page('claude-auto-mode-billing.snap');
 /** What a frame looks like while codex repaints its startup menu (rows cleared
  *  and redrawn): the heading is there, the options are not yet. */
 const GROK_LOGIN = readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers/grok-1.0.70-login.txt'), 'utf-8');
@@ -205,7 +206,10 @@ describe('input hold scope follows the adapter declaration', () => {
   });
 
   it('a CLI without the declaration keeps the hook-review-only hold', () => {
-    const h = harness('claude-code');
+    // claude-code now declares the 'claude' page family (its billing notice);
+    // the legacy hook-review-only fallback is guarded with a real adapter that
+    // still declares no stuckPageFamily.
+    const h = harness('grok');
     h.fn('refreshHookReviewInputHold')(TRAEX_MIGRATION);
     expect(h.scope.hookReviewInputHold).toBe(false);
     h.fn('refreshHookReviewInputHold')(TRAEX_LOCK);
@@ -616,6 +620,19 @@ describe('a held message raises the stuck card', () => {
     expect(h.sent[0].message).not.toContain('Hook');
   });
 
+  it('a Claude billing hold on a non-authoritative screen names the billing notice, not the Hook menu', () => {
+    const h = harness('claude-code', { screen: CLAUDE_BILLING, authoritative: false, pending: [{ turnId: 't' }] });
+    h.fn('refreshHookReviewInputHold')(CLAUDE_BILLING);
+    expect(h.scope.hookReviewInputHold).toBe(true);
+    h.fn('notifyHookReviewInputHold')();
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0].type).toBe('user_notify');
+    expect(h.sent[0].message).toContain('计费');
+    expect(h.sent[0].message).toContain('Enter to continue');
+    expect(h.sent[0].message).not.toContain('Hook');
+    expect(h.sent[0].message).not.toContain('Trust all');
+  });
+
   it('a CLI without the declaration never gets a key card', () => {
     const h = harness('claude-code', { screen: CODEX_L2, pending: [{ turnId: 't' }] });
     h.fn('refreshHookReviewInputHold')(CODEX_L2);
@@ -681,8 +698,9 @@ describe('codex-family hold across transient frames', () => {
     for (const chunk of ['\x1b]0;codex\x07', '\x1b]0;x\x1b\\', '\x1b[2 q', '\x1b(B\x1b[?25l', '\x1b=']) {
       expect(classifyStuckPage(`${CODEX_STARTUP}\n${chunk}`), JSON.stringify(chunk)).toBe('hook review startup');
       // Non-family CLIs still release on any frame without the page, so this
-      // is what keeps their hook-review hold up across such a chunk.
-      const h = harness('claude-code', { screen: CODEX_L2 });
+      // is what keeps their hook-review hold up across such a chunk. grok
+      // declares no stuckPageFamily and exercises that legacy path.
+      const h = harness('grok', { screen: CODEX_L2 });
       h.fn('refreshHookReviewInputHold')(CODEX_L2);
       h.fn('refreshHookReviewInputHold')(`${CODEX_L2}\n${chunk}`);
       expect(h.scope.hookReviewInputHold, JSON.stringify(chunk)).toBe(true);
@@ -777,7 +795,7 @@ describe('codex-family hold across transient frames', () => {
   });
 
   it('a CLI without the declaration still releases on the next frame without the page', () => {
-    const h = harness('claude-code', { screen: CODEX_L2, pending: [{ turnId: 't' }] });
+    const h = harness('grok', { screen: CODEX_L2, pending: [{ turnId: 't' }] });
     h.fn('refreshHookReviewInputHold')(CODEX_L2);
     h.fn('refreshHookReviewInputHold')(CODEX_COMPOSER);
     expect(h.scope.hookReviewInputHold).toBe(false);
