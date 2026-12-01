@@ -224,10 +224,49 @@ function writeRegistry(domain: TraexRuntimeDomain, registry: TraexRuntimeRegistr
   });
 }
 
-/** Remove the pre-relocation files inside the skills tree. Best effort: a
- *  failure (or an old-version process recreating them during a rolling
- *  upgrade) must never block a start. */
+/**
+ * Remove the pre-relocation files inside the skills tree — but only when no OLD
+ * worker can still be coordinating through them.
+ *
+ * The CLI is not a coordinator; the pre-relocation lock is held by an old
+ * version's WORKER. During a rolling upgrade that worker may still be alive
+ * while its CLI is already recorded in the relocated registry, so judging
+ * `cliPid` would delete the legacy file out from under a live coordinator and
+ * make the old worker read an empty domain. The guard therefore judges
+ * `workerPid` (with `workerStart` when present): any occupant that is not
+ * provably dead keeps both legacy files in place for a later attempt.
+ *
+ * A missing legacy registry is not a reason to keep a stale legacy lock. An
+ * unreadable/corrupt legacy registry is kept as-is (never guess), matching the
+ * fail-closed seed path. Best effort otherwise: unlink errors never block a
+ * start.
+ */
 function cleanupLegacyMetadata(domain: TraexRuntimeDomain): void {
+  if (existsSync(domain.legacyRegistryPath)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8'));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object'
+      || (parsed as { version?: unknown }).version !== TRAEX_RUNTIME_REGISTRY_VERSION
+      || !Array.isArray((parsed as { occupants?: unknown }).occupants)) {
+      return;
+    }
+    for (const candidate of (parsed as { occupants: unknown[] }).occupants) {
+      const occupant = candidate && typeof candidate === 'object'
+        ? candidate as Record<string, unknown>
+        : {};
+      const workerPid = typeof occupant.workerPid === 'number' && Number.isSafeInteger(occupant.workerPid)
+        ? occupant.workerPid
+        : undefined;
+      const workerStart = typeof occupant.workerStart === 'string' ? occupant.workerStart : undefined;
+      // 'alive' and 'unknown' both keep the legacy files: only a provably dead
+      // worker is safe to clean up after.
+      if (pidLiveness(workerPid, workerStart) !== 'dead') return;
+    }
+  }
   for (const path of [domain.legacyRegistryPath, domain.legacyLockPath]) {
     try {
       unlinkSync(path);

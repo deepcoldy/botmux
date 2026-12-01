@@ -376,6 +376,41 @@ describe('resolveTraexRuntimeDomain', () => {
       chmodSync(root, 0o755);
     }
   });
+
+  it('rejects a symlinked coordination root', () => {
+    const home = traeHome();
+    const first = resolveTraexRuntimeDomain(home);
+    expect(first.kind).toBe('ready');
+    if (first.kind !== 'ready') return;
+    const root = first.domain.coordinationRoot;
+    const target = tempDir('botmux-traex-symlink-target-');
+    rmSync(root, { recursive: true, force: true });
+    symlinkSync(target, root);
+    const resolved = resolveTraexRuntimeDomain(home);
+    expect(resolved.kind).toBe('uncoordinated');
+    if (resolved.kind === 'uncoordinated') {
+      expect(resolved.reason).toBe('identity-unprovable');
+      expect(resolved.detail).toContain('symlink');
+    }
+  });
+
+  it.skipIf(rootIgnoresWritePermissionBits)('rejects a world-writable coordination root', () => {
+    const home = traeHome();
+    const first = resolveTraexRuntimeDomain(home);
+    expect(first.kind).toBe('ready');
+    if (first.kind !== 'ready') return;
+    chmodSync(first.domain.coordinationRoot, 0o777);
+    try {
+      const resolved = resolveTraexRuntimeDomain(home);
+      expect(resolved.kind).toBe('uncoordinated');
+      if (resolved.kind === 'uncoordinated') {
+        expect(resolved.reason).toBe('identity-unprovable');
+        expect(resolved.detail).toContain('world-writable');
+      }
+    } finally {
+      chmodSync(first.domain.coordinationRoot, 0o700);
+    }
+  });
 });
 
 describe('contentCompatible', () => {
@@ -424,8 +459,10 @@ describe('traex runtime registry', () => {
         occupantId: 'legacy-a',
         comboKey: 'content-a',
         phase: 'running',
-        workerPid: process.pid,
-        daemonPid: process.pid,
+        // Old worker gone; its CLI is still alive — the real-world cleanup case.
+        workerPid: 2_000_000_000,
+        daemonPid: 2_000_000_000,
+        cliPid: process.pid,
         createdAt: Date.now(),
         heartbeatAt: Date.now(),
         leaseUntil: Date.now() + 60_000,
@@ -446,6 +483,96 @@ describe('traex runtime registry', () => {
     // Both legacy files leave the watched skills tree.
     expect(existsSync(domain.legacyRegistryPath)).toBe(false);
     expect(existsSync(domain.legacyLockPath)).toBe(false);
+  });
+
+  it('keeps the legacy registry while an old worker is still alive', async () => {
+    const domain = domainFor(traeHome());
+    // Create the relocated registry first: this exercises the cleanup path,
+    // not the seed path.
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({
+      version: 1,
+      occupants: [{
+        occupantId: 'legacy-live',
+        comboKey: 'content-b',
+        phase: 'running',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        createdAt: Date.now(),
+        heartbeatAt: Date.now(),
+        leaseUntil: Date.now() + 60_000,
+      }],
+    }));
+    writeFileSync(domain.legacyLockPath, '');
+
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
+  });
+
+  it('cleans the legacy registry once every old worker is provably dead', async () => {
+    const domain = domainFor(traeHome());
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({
+      version: 1,
+      occupants: [{
+        occupantId: 'legacy-dead',
+        comboKey: 'content-b',
+        phase: 'running',
+        workerPid: 2_000_000_000,
+        daemonPid: 2_000_000_000,
+        createdAt: Date.now(),
+        heartbeatAt: Date.now(),
+        leaseUntil: Date.now() + 60_000,
+      }],
+    }));
+    writeFileSync(domain.legacyLockPath, '');
+
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(existsSync(domain.legacyLockPath)).toBe(false);
+  });
+
+  it('keeps a corrupt legacy registry instead of guessing it is empty', async () => {
+    const domain = domainFor(traeHome());
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    writeFileSync(domain.legacyRegistryPath, '{broken');
+    writeFileSync(domain.legacyLockPath, '');
+
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
+  });
+
+  it.skipIf(rootIgnoresWritePermissionBits)('keeps an unreadable legacy registry instead of guessing', async () => {
+    const domain = domainFor(traeHome());
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({ version: 1, occupants: [] }));
+    chmodSync(domain.legacyRegistryPath, 0o000);
+    writeFileSync(domain.legacyLockPath, '');
+    try {
+      await acquireTraexRuntimeStart(domain, {
+        occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+      });
+      expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+      expect(existsSync(domain.legacyLockPath)).toBe(true);
+    } finally {
+      chmodSync(domain.legacyRegistryPath, 0o600);
+    }
   });
 
   it.each([
@@ -486,8 +613,10 @@ describe('traex runtime registry', () => {
         occupantId: 'legacy-a',
         comboKey: 'content-a',
         phase: 'running',
-        workerPid: process.pid,
-        daemonPid: process.pid,
+        // Old worker gone; its CLI is still alive — the real-world cleanup case.
+        workerPid: 2_000_000_000,
+        daemonPid: 2_000_000_000,
+        cliPid: process.pid,
         createdAt: Date.now(),
         heartbeatAt: Date.now(),
         leaseUntil: Date.now() + 60_000,
@@ -541,8 +670,10 @@ describe('traex runtime registry', () => {
           occupantId: 'legacy-seed',
           comboKey: 'shared-content',
           phase: 'running',
-          workerPid: process.pid,
-          daemonPid: process.pid,
+          // Old worker gone; its CLI is still alive, so the occupant stays.
+          workerPid: 2_000_000_000,
+          daemonPid: 2_000_000_000,
+          cliPid: process.pid,
           createdAt: Date.now(),
           heartbeatAt: Date.now(),
           leaseUntil: Date.now() + 60_000,
