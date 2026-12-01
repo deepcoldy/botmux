@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
+import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend } from './services/antigravity-background-reply.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -15296,8 +15296,33 @@ const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnRe
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
   if (structuredBridgeIs('antigravity') && ev.antigravityBackgroundProgress && ev.assistantMessage) {
     if (codexBridgeFallbackActive()) {
-      const preview = antigravityBackgroundReplyPreview.take(turn, { ...ev, text: ev.assistantMessage });
-      if (preview) send(preview);
+      const adoptMode = lastInitConfig?.adoptMode === true;
+      const preview = antigravityBackgroundReplyPreview.take(
+        turn,
+        { ...ev, text: ev.assistantMessage },
+        { adoptMode },
+      );
+      if (preview) {
+        if (antigravityPreviewSuppressedByFinalSend({
+          turnId: turn.turnId,
+          dispatchAttempt: turn.dispatchAttempt,
+          markTimeMs: turn.markTimeMs,
+          isLocal: turn.isLocal === true,
+          text: preview.answer,
+          markers: adoptMode ? [] : readSendMarkers(),
+          adoptMode,
+          replyDelivery: replyDeliveryMode(),
+          sessionId,
+          chatId: lastInitConfig?.chatId,
+          rootMessageId: lastInitConfig?.rootMessageId,
+        })) {
+          // 模型已用 botmux send 交付同一轮终稿：预览不再发卡，并把该 uuid
+          // 记为已确认，避免后续 tick 重复评估。
+          antigravityBackgroundReplyPreview.acknowledge(turn.turnId, turn.dispatchAttempt, ev.uuid);
+        } else {
+          send(preview);
+        }
+      }
     }
     return;
   }
@@ -23074,15 +23099,49 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
     || antigravityFooterTaskEvidenceForActiveTurn();
   const transcriptWorkPending = hasAntigravityPendingTasks(state);
+  const screenFooterBlocking = !transcriptWorkPending && (
+    blockedByFooterWorkEvidence
+    || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)
+  );
   if (transcriptWorkPending || blockedByFooterWorkEvidence
     || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
+    // 候选锁存只证明 uuid/offset 连续不变，不证明视口 footer 阻塞已解除。
+    // 屏幕-only footer 阻塞期间清空锁存，使阻塞权威清零后重新累计两个无阻塞
+    // quiet tick 才释放候选：避免清除当 tick 把 interim 旁白作为终态交付、随后
+    // 到达的回调真终稿因 owner 已结束而丢失（恢复 master 期 blocked 清锁存
+    // 守卫，并覆盖 task-count 同类缺口）。transcript 仍有未完成任务的预览路径
+    // 不清锁存，保持原有节流/去重行为。
+    if (screenFooterBlocking) {
+      antigravityQuietCandidateKey = undefined;
+      antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
     // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
     // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
-    // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付
-    // 一次；若此时也发预览，用户会收到正文相同的两张卡片。
+    // 真终态 flush。纯屏幕 footer 证据路径不发预览（见上锁存重武装），同一候选
+    // 在重新稳定后走下面的原有 flush 交付一次，避免同文两张卡。
     if (transcriptWorkPending && owner && codexBridgeFallbackActive()) {
-      const preview = antigravityBackgroundReplyPreview.take(owner, candidate);
-      if (preview) send(preview);
+      const adoptMode = lastInitConfig?.adoptMode === true;
+      const preview = antigravityBackgroundReplyPreview.take(owner, candidate, { adoptMode });
+      if (preview) {
+        if (antigravityPreviewSuppressedByFinalSend({
+          turnId: owner.turnId,
+          dispatchAttempt: owner.dispatchAttempt,
+          markTimeMs: owner.markTimeMs,
+          isLocal: owner.isLocal === true,
+          text: preview.answer,
+          markers: adoptMode ? [] : readSendMarkers(),
+          adoptMode,
+          replyDelivery: replyDeliveryMode(),
+          sessionId,
+          chatId: lastInitConfig?.chatId,
+          rootMessageId: lastInitConfig?.rootMessageId,
+        })) {
+          antigravityBackgroundReplyPreview.acknowledge(owner.turnId, owner.dispatchAttempt, candidate.uuid);
+        } else {
+          send(preview);
+        }
+      }
     }
     return;
   }

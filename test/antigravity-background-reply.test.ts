@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AntigravityBackgroundReplyPreview, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
+import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
@@ -43,6 +43,10 @@ function rig() {
     shouldFireIdleAfterAntigravityQuietFlush: () => false,
     STALE_PROGRAM_STATUS_QUIET_MS: 1000,
     lastInitConfig: { cliId: 'antigravity' },
+    replyDeliveryMode: () => 'send',
+    sendMarkers: [] as any[],
+    readSendMarkers: () => scope.sendMarkers ?? [],
+    antigravityPreviewSuppressedByFinalSend,
     send: vi.fn(),
     log: vi.fn(),
     codexBridgeIngest: vi.fn((options: any) => {
@@ -183,9 +187,14 @@ describe('Antigravity replies while background work is still running', () => {
       vi.advanceTimersByTime(1000);
       h.tick(); // stable tick: footer count blocks the flush, but no transcript work
       expect(h.scope.send).not.toHaveBeenCalled();
-      // Footer evidence clears without any new transcript record.
+      // Footer evidence clears without any new transcript record. The blocked
+      // stable tick cleared the stability latch, so the first clear tick only
+      // re-arms; the candidate is released on the next stable tick, once.
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(1000);
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([
         expect.objectContaining({ turnId: 'om_footer_only', finalText: 'Footer-only report body.' }),
@@ -215,5 +224,110 @@ describe('Antigravity replies while background work is still running', () => {
         { turnId: 'om_silent_exit', finalText: 'Subagent completed.' },
       ]);
     } finally { h.close(); }
+  });
+
+  it.each(['task', 'subagent'] as const)(
+    're-arms the quiet latch after %s footer evidence clears so the interim is not released early',
+    (kind) => {
+      // Kimi R1 blocker #1: the latch only proves candidate uuid/offset stability,
+      // not that the viewport footer evidence stayed clear. On the first tick
+      // after a non-zero footer becomes authoritative zero the old interim must
+      // not flush; a later transcript callback final wins after re-stabilisation.
+      vi.useFakeTimers();
+      const h = rig();
+      try {
+        h.queue.mark('om_rearm', 'Review status?', Date.now());
+        h.append(user('Review status?'), answer('INTERIM_WAITING_NARRATION'));
+        expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+        if (kind === 'subagent') {
+          h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 subagent(s)';
+        }
+        h.tick(); // arm the candidate latch
+        vi.advanceTimersByTime(1000);
+        h.tick(); // stable tick blocked by screen-only footer evidence -> latch cleared
+        expect(h.scope.send).not.toHaveBeenCalled();
+        // Footer evidence clears on one tick: this tick only re-arms. Use a
+        // complete ready viewport (the parser only treats a full footer line as
+        // an authoritative zero; the bare marker substring is not a frame).
+        h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh';
+        h.scope.newTask = false;
+        h.tick();
+        expect(h.queue.drainEmittable()).toEqual([]);
+        // The real callback final lands and becomes the current candidate.
+        h.append(answer('REAL_FINAL_AFTER_CALLBACK'));
+        h.tick(); // arm the new candidate
+        vi.advanceTimersByTime(1000);
+        h.tick(); // stable -> release the real final exactly once
+        expect(h.queue.drainEmittable().map((event: any) => event.finalText))
+          .toEqual(['REAL_FINAL_AFTER_CALLBACK']);
+      } finally { h.close(); }
+    },
+  );
+
+  it('suppresses the quiet-tick preview when the exact turn already sent a final marker', () => {
+    // Kimi R1 blocker #2 (default botmux send mode): an explicit final send for
+    // the same turn/thread deduplicates the automatic preview via the shared gate.
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_sent_quiet', 'Report?', Date.now());
+      h.append(user('Report?'), running, answer('Already explicitly delivered report.'));
+      h.scope.sendMarkers = [
+        { responseKind: 'final', turnId: 'om_sent_quiet', sentAtMs: Date.now() },
+      ];
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('suppresses the fold new-input preview when the old turn already sent a final marker', () => {
+    // The fast new-input fold entry point must apply the same exact-turn dedup.
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.scope.sendMarkers = [
+        { responseKind: 'final', turnId: 'om_first', sentAtMs: Date.now() },
+      ];
+      h.append(user('Start watcher'), running, answer('Report ready.'), user('Status?'), answer('Still running.'));
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  it('normalizes trailing, repeated and legacy sentinels before emitting preview text', () => {
+    // Kimi R1 blocker #3: internal protocol tokens must not reach the user via
+    // the preview card; reuse the normal final visible-text rules.
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_sentinel', dispatchAttempt: 0 };
+    const candidate = (text: string, uuid: string) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text });
+    expect(previews.take(owner, candidate('Report ready.\n\nBOTMUX_NOTHING_TO_SEND', 'a'))?.answer)
+      .toBe('Report ready.');
+    expect(previews.take(owner, candidate('BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', 'b')))
+      .toBeUndefined();
+    expect(previews.take(owner, candidate('BOTMUX_NO_REPLY', 'c'))).toBeUndefined();
+    expect(previews.take(owner, candidate('Report done.\nBOTMUX_NO_REPLY', 'd'))?.answer)
+      .toBe('Report done.');
+    // adopt mode keeps the transcript channel's sentinel convention.
+    const adopt = new AntigravityBackgroundReplyPreview();
+    expect(adopt.take(owner, candidate('Report ok.\nBOTMUX_NOTHING_TO_SEND', 'e'), { adoptMode: true })?.answer)
+      .toBe('Report ok.\nBOTMUX_NOTHING_TO_SEND');
+  });
+
+  it('exposes the exact-turn final-send suppression predicate', () => {
+    const markers = [
+      { responseKind: 'final' as const, turnId: 'om_x', dispatchAttempt: 0, sentAtMs: 1 },
+    ];
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_x', dispatchAttempt: 0, text: 'same body', markers,
+    })).toBe(true);
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_other', dispatchAttempt: 0, text: 'same body', markers,
+    })).toBe(false);
+    expect(antigravityPreviewSuppressedByFinalSend({
+      turnId: 'om_x', dispatchAttempt: 0, text: 'same body', markers, adoptMode: true,
+    })).toBe(false);
   });
 });
