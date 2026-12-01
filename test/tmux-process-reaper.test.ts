@@ -266,6 +266,28 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(Date.now() - t0).toBeLessThan(4_000); // timed out at ~2s, did not wait 5s
   }, 30_000);
 
+  it('fails closed when the tmux executable cannot be spawned (ENOENT)', () => {
+    // Kimi R9 P2: a spawn error (missing tmux binary) is recorded in
+    // killServerError but not tmuxFailed; the settled wrapper must promote it
+    // to an explicit failure so callers retain the root instead of reporting
+    // success with an empty failure list.
+    const dir = root('/tmp/bmx-reaper-enoent-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    mkdirSync(dirname(socket), { recursive: true });
+    writeFileSync(socket, ''); // pre-existing socket path, mirroring the cleanup scenario
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const missingTmux = join(dir, 'no-such-tmux-bin');
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    const result = killPrivateTmuxServerSettled(missingTmux, socket, { env });
+
+    expect(result.ok).toBe(false);
+    expect(result.tmuxFailed.length).toBeGreaterThan(0);
+    expect(result.tmuxFailed.some(f => f.identity.startsWith('spawn_error:'))).toBe(true);
+    expect(result.killServerError).toBeTruthy();
+  });
+
   it('reaps through the fence registry after the custom socket directory is deleted', () => {
     const scratch = root('/tmp/bmx-reaper-scratch-');
     const fence = createTmuxFence({ ...process.env, BOTMUX_TMUX_FENCE_PARENT: scratch });

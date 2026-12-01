@@ -461,8 +461,17 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   // probe only clears explicit absence). The single-pass `ok` heuristic also
   // keys off kill-server status/ref presence, which is muddled across multiple
   // passes on an already-dead socket; normalize so callers (and the helper's
-  // existedBefore && !ok check) see a consistent contract.
-  return { ...result, ok: result.tmuxFailed.length === 0 };
+  // existedBefore && !ok check) see a consistent contract. A spawn-level error
+  // (e.g. the tmux executable is missing / ENOENT, or the kill spawn timed
+  // out) is NOT part of tmuxFailed from killSocketOnce, so promote it to an
+  // explicit failure record here: otherwise `tmuxFailed.length === 0` would
+  // report success and the caller would delete the root (Kimi R9 P2).
+  const tmuxFailed = [...result.tmuxFailed];
+  if (result.killServerError) {
+    const code = result.killServerError?.code || 'spawn_failed';
+    tmuxFailed.push({ pid: 0, identity: `spawn_error:${code}`, socket });
+  }
+  return { ...result, tmuxFailed, ok: tmuxFailed.length === 0 };
 }
 
 function registeredSandboxScripts(root) {
