@@ -17,7 +17,7 @@
  * provable process-birth source, the lease + `kill(pid, 0)` policy is used and
  * an unprovable record keeps occupying the domain.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -143,6 +143,11 @@ type ReadResult =
   | { kind: 'corrupt'; detail: string }
   | { kind: 'unreadable'; detail: string };
 
+type SeedResult =
+  | { kind: 'ok' }
+  | { kind: 'corrupt'; detail: string }
+  | { kind: 'unreadable'; detail: string };
+
 function emptyRegistry(): TraexRuntimeRegistryFile {
   return { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: [] };
 }
@@ -217,6 +222,76 @@ function writeRegistry(domain: TraexRuntimeDomain, registry: TraexRuntimeRegistr
     durable: true,
     followTargetSymlink: false,
   });
+}
+
+/** Remove the pre-relocation files inside the skills tree. Best effort: a
+ *  failure (or an old-version process recreating them during a rolling
+ *  upgrade) must never block a start. */
+function cleanupLegacyMetadata(domain: TraexRuntimeDomain): void {
+  for (const path of [domain.legacyRegistryPath, domain.legacyLockPath]) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // ENOENT / permission / in-use: leave it for a later attempt.
+    }
+  }
+}
+
+/**
+ * Seed the relocated registry from the legacy in-skills file.
+ *
+ * MUST run inside the new domain's flock and BEFORE `readRegistry`, so the
+ * seeded occupants are visible to the same critical section. A copy outside
+ * the lock is a real clobber: two workers resolve with the new file absent,
+ * worker A copies, then A registers occupant X, then B's copy lands and
+ * overwrites the new file with the legacy content — X disappears, the domain
+ * looks free, and an incompatible runtime may start. Re-checking absence
+ * under the lock closes that window.
+ *
+ * The legacy file is copied raw only after it parses as a version-1 registry
+ * with an `occupants` array. Any existing legacy file that cannot be read,
+ * parsed, validated or copied makes the acquisition fail closed and is left
+ * untouched for a later retry. Continuing after such a failure would treat the
+ * absent relocated file as an empty registry and could discard live blockers.
+ */
+function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
+  if (existsSync(domain.registryPath)) {
+    // Already seeded (or actively used). Only the stale in-skills files remain.
+    cleanupLegacyMetadata(domain);
+    return { kind: 'ok' };
+  }
+  if (!existsSync(domain.legacyRegistryPath)) {
+    cleanupLegacyMetadata(domain);
+    return { kind: 'ok' };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(domain.legacyRegistryPath, 'utf8');
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry: ${errorText(err)}` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return { kind: 'corrupt', detail: `legacy registry: ${errorText(err)}` };
+  }
+  if (!parsed || typeof parsed !== 'object'
+    || (parsed as { version?: unknown }).version !== TRAEX_RUNTIME_REGISTRY_VERSION
+    || !Array.isArray((parsed as { occupants?: unknown }).occupants)) {
+    return { kind: 'corrupt', detail: 'legacy registry is not a version-1 object with an occupants array' };
+  }
+  try {
+    atomicWriteFileSync(domain.registryPath, raw, {
+      mode: 0o600,
+      durable: true,
+      followTargetSymlink: false,
+    });
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry copy failed: ${errorText(err)}` };
+  }
+  cleanupLegacyMetadata(domain);
+  return { kind: 'ok' };
 }
 
 export type OccupantLiveness = 'alive' | 'dead' | 'unknown';
@@ -510,6 +585,11 @@ export async function acquireTraexRuntimeStart(
 ): Promise<TraexGateDecision> {
   const now = request.now ?? Date.now();
   const locked = await withExclusiveFileLock(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, () => {
+    // Seed the relocated registry before the first read. Inside the flock and
+    // before `readRegistry`, so a concurrent seeder cannot overwrite an
+    // occupant this critical section is about to observe/register.
+    const seed = seedRegistryFromLegacy(domain);
+    if (seed.kind !== 'ok') return { kind: 'read-failed', read: seed } as const;
     const read = readRegistry(domain);
     if (read.kind !== 'ok') return { kind: 'read-failed', read } as const;
     const reconciled = reconcileStartingOrphans(read.registry.occupants, now);
