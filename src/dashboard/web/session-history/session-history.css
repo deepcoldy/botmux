@@ -1285,11 +1285,16 @@
 }
 
 .fh-drawer-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 14px;
   font-weight: 600;
 }
 
 .fh-drawer-close {
+  flex: none;
   width: 28px;
   height: 28px;
   border: 0;
@@ -1312,6 +1317,21 @@
   overflow-y: auto;
   padding: 14px 16px;
   background: var(--fh-canvas);
+}
+
+.fh-drawer-back,
+.fh-drawer-retry {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fh-drawer-retry {
+  display: block;
+  margin: 8px auto 0;
 }
 
 .fh-drawer-status {

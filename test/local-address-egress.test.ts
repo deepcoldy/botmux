@@ -70,7 +70,8 @@ function capture({ hideLocalAddresses = true }: { hideLocalAddresses?: boolean }
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 // The transport sees host-written bodies too: it checks card link fields and
-// leaves prose to the model output entries (send, final output, reply card, CoT).
+// leaves prose to the model output entries (send, card commands, final output,
+// reply card, CoT).
 describe('local addresses at the real Lark SDK write boundary', () => {
   it.each(['send', 'reply', 'dm', 'dm-deadline', 'ephemeral', 'update'] as const)(
     '%s leaves prose as written and preserves callback data', async surface => {

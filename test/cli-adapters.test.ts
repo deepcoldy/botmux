@@ -197,11 +197,12 @@ describe('Codex zero injection isolation', () => {
   });
 });
 
-// The full local-address rule rides the Botmux system prompt only for a bot that
-// turned on BotConfig.hideLocalAddresses; the worker hands the flag to every
-// adapter that builds that prompt.
-describe('local-address rule in adapter-built system prompts', () => {
-  const rule = t('ai.routing.no_local_addresses', undefined, 'zh');
+// The local-address rule is no longer injected into adapter system prompts
+// (removed by maintainer decision; the deterministic output policy handles
+// address rewriting). Every self-built adapter's routing block stays present
+// but must be free of the old rule copy.
+describe('local-address rule absent from adapter-built system prompts', () => {
+  const ruleFragment = '无法访问开发机文件或本机服务';
   const adapters = [
     ['claude-code', () => createClaudeCodeAdapter()],
     ['genius', () => createGeniusAdapter('/bin/genius')],
@@ -209,16 +210,14 @@ describe('local-address rule in adapter-built system prompts', () => {
     ['pi', () => createPiAdapter('/bin/pi', () => '/tmp/boundary.js')],
     ['oh-my-pi', () => createOhMyPiAdapter('/bin/omp', () => '/tmp/boundary.js')],
   ] as const;
-  it.each(adapters.flatMap(([name, create]) => [true, false, undefined].map(on => [name, create, on] as const)))(
-    '%s carries the rule when hideLocalAddresses=%s', (_name, create, hideLocalAddresses) => {
-      const env: Record<string, string> = {};
-      const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
-        botOpenId: 'ou_b', env, ...(hideLocalAddresses === undefined ? {} : { hideLocalAddresses }) });
-      const prompt = [...args, ...Object.values(env)].join('\n');
-      expect(prompt).toContain('<botmux_routing>');
-      if (hideLocalAddresses) expect(prompt).toContain(rule);
-      else expect(prompt).not.toContain(rule);
-    });
+  it.each(adapters)('%s keeps the routing block and drops the local-address rule', (_name, create) => {
+    const env: Record<string, string> = {};
+    const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
+      botOpenId: 'ou_b', env });
+    const prompt = [...args, ...Object.values(env)].join('\n');
+    expect(prompt).toContain('<botmux_routing>');
+    expect(prompt).not.toContain(ruleFragment);
+  });
 });
 
 describe('zero injection with structured final reply adapters', () => {
