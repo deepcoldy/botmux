@@ -51260,6 +51260,12 @@ function emitTurnTerminal(
 }
 
 function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
+  if (msg.type === 'ready' || msg.type === 'screen_update' || msg.type === 'screenshot_uploaded') {
+    // A warm reattach observes the SAME live CLI; a fresh spawn never carries
+    // this marker. The daemon uses it to carry prompt-cache keep-alive
+    // attribution across the Node worker replacement before projecting status.
+    return lastSpawnPersistentReattach ? { ...msg, persistentReattach: true } : msg;
+  }
   if (msg.type !== 'final_output') return msg;
   // Signed Codex finals already freeze the native completion instant. Other
   // bridges sample their exact turn before emitTurnTerminal consumes the clock.

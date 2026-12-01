@@ -146,11 +146,14 @@ import { whiteboardEnabled } from '../services/whiteboard-store.js';
 import { cliSupportsNativeUsage, resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
 import { confirmCodexModelLaunch, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
+  classifyStatuslineClaudeSession,
   isStatuslineModelCompatible,
   readStatuslineSnapshot,
+  shouldSuppressStaleTranscriptContext,
   toCardQuota,
+  type StatuslineClaudeSessionIdentity,
 } from '../services/statusline-snapshot.js';
-import { notePromptCacheKeepaliveResult, notePromptCacheKeepaliveScreenStatus, promptCacheKeepaliveInFlight, resolvedPromptCacheTtl } from './prompt-cache-keepalive.js';
+import { notePromptCacheKeepalivePersistentReattach, notePromptCacheKeepaliveResult, notePromptCacheKeepaliveScreenStatus, promptCacheKeepaliveInFlight, resetPromptCacheKeepalive, resolvedPromptCacheTtl } from './prompt-cache-keepalive.js';
 import { settleAutoCompactSafeComposerRefusal } from './auto-compact.js';
 import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdleAutoCompactStretch, idleAutoCompactMinutes, invalidateIdleAutoCompactRetryForTurn, noteIdleAutoCompactDirectInput, noteIdleAutoCompactTranscriptClock, noteIdleAutoCompactRefused, noteIdleAutoCompactScreenStatus, noteIdleAutoCompactTurnEnded, supportsIdleAutoCompact } from './idle-auto-compact.js';
 import { parseUnattendedInputRefusal } from './unattended-input-refusal.js';
@@ -801,18 +804,20 @@ function readDaemonSessionUsageSnapshot(
       // session id.
       return { context: null, tokens: null };
     }
+    const cliSessionId =
+      ds.session.cliSessionId
+      ?? ds.session.adoptedFrom?.sessionId
+      ?? ds.adoptedFrom?.sessionId;
+    const cwd =
+      ds.workingDir
+      ?? ds.session.workingDir
+      ?? ds.session.adoptedFrom?.cwd
+      ?? ds.adoptedFrom?.cwd;
     const snapshot = getSessionUsageSnapshot({
       cliId: resolvedCliId,
       sessionId: ds.session.sessionId,
-      cliSessionId:
-        ds.session.cliSessionId
-        ?? ds.session.adoptedFrom?.sessionId
-        ?? ds.adoptedFrom?.sessionId,
-      cwd:
-        ds.workingDir
-        ?? ds.session.workingDir
-        ?? ds.session.adoptedFrom?.cwd
-        ?? ds.adoptedFrom?.cwd,
+      cliSessionId,
+      cwd,
       // Enable the BOT_HOME transcript fallback for CLI-data-redirected /
       // sandboxed bots (same as the ledger and dashboard-row readers). Without
       // it a read-isolated bot's transcript is invisible and the card shows no
@@ -838,8 +843,55 @@ function readDaemonSessionUsageSnapshot(
         });
         const expectedModel = resolveExpectedStatuslineModel(ds);
         if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          const quota = toCardQuota(snap, { includeRateLimits: showUsageQuota });
-          if (quota) return { ...snapshot, quota };
+          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
+          let staleTranscriptContext = false;
+          let compactConfirmedEmpty = false;
+          if (resolvedCliId === 'claude-code') {
+            let transcriptPath: string | undefined;
+            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
+              try {
+                transcriptPath = resolveSessionTranscriptPath({
+                  cliId: 'claude-code',
+                  sessionId: ds.session.sessionId,
+                  cliSessionId,
+                  cwd,
+                  larkAppId,
+                })?.path;
+              } catch { /* best-effort */ }
+            }
+            claudeIdentity = {
+              claudeSessionId: cliSessionId ?? ds.session.sessionId,
+              ...(transcriptPath ? { transcriptPath } : {}),
+            };
+            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
+            // 旧 transcript 的 context 在三种零帧形态下都已过期，既不得作为占位 0% 的
+            // fallback，也不得落回卡片或 idle auto-compact：
+            //  1) 原生 `/clear` 轮换到新 session / 显式空上下文（contextEmpty 或 mismatch）；
+            //  2) 占位帧完全缺 native 身份（relation=unknown）——fail-closed；
+            //  3) `/compact` 后、下一次 API 响应前的全 0 帧：sid/path 不变（relation=match），
+            //     但 transcript 里 compact_boundary 晚于最后一次 context 测量，旧值是压缩前的。
+            const compactResetPending = snapshot.contextCompactResetPending === true;
+            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
+            compactConfirmedEmpty = snap.contextPlaceholderZero === true
+              && snap.contextEmpty !== true
+              && compactResetPending
+              && relation === 'match';
+          }
+          const quota = toCardQuota(snap, {
+            includeRateLimits: showUsageQuota,
+            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
+            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
+              ? {
+                fallbackContext: {
+                  usedTokens: snapshot.context.usedTokens,
+                  ...claudeIdentity,
+                },
+              }
+              : {}),
+          });
+          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
+          if (quota) return { ...effectiveSnapshot, quota };
+          if (staleTranscriptContext) return effectiveSnapshot;
         }
       } catch { /* best-effort */ }
     }
@@ -19872,7 +19924,7 @@ function noteAdmittedTurnSilentScheduleState(
   }
 }
 
-function scheduledRunTriggerForWorker(ds: DaemonSession, taskId: string, runId: string): 'scheduler' | 'dashboard' | undefined {
+function scheduledRunTriggerForWorker(ds: DaemonSession, taskId: string, runId: string): 'scheduler' | 'dashboard' | 'message' | undefined {
   return findScheduleRunTrigger(taskId, runId, ds.larkAppId, config.session.dataDir);
 }
 
@@ -27388,6 +27440,7 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored ready from stale/transferring worker generation`);
           break;
         }
+        notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         startupState.ready = true;
         startupState.onPreReadyExit = undefined;
         ds.workerReady = true;
@@ -28942,6 +28995,10 @@ function setupWorkerHandlers(
         // Any real screen frame supersedes the post-terminal fallback: the card
         // is once again driven by live worker evidence.
         if (!ownsLifecycleMutation()) break;
+        // Explicit human work outranks warm-reattach inference. Reset even if an
+        // earlier frame already rebound the old marker to this worker generation.
+        if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
+        else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
@@ -29790,6 +29847,7 @@ function setupWorkerHandlers(
           );
           break;
         }
+        if (ownsLifecycleMutation()) notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         const shotProvenTurn = provenScreenTurnId(
           frameVerdict.source.turnId,
           frameVerdict.source.dispatchAttempt,
