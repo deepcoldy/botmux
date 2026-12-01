@@ -62,7 +62,8 @@ export function hasDashboardVersionData(value: unknown): boolean {
       && typeof entry.binPath === 'string' && optionalText(entry.root))
     && (value.cliUpdates == null || (Array.isArray(value.cliUpdates)
       && value.cliUpdates.every(entry => isObject(entry)
-        && typeof entry.runtimeId === 'string'
+        // Older Codex update rows identify the runtime by cliId alone.
+        && (typeof entry.runtimeId === 'string' || (entry.runtimeId === undefined && entry.cliId === 'codex'))
         && optionalText(entry.displayName)
         && optionalText(entry.binPath) && optionalText(entry.updateCommand)
         && optionalText(entry.current) && optionalText(entry.latest))));

@@ -160,8 +160,8 @@ interface InstallEntry { binPath: string; root: string; kind: InstallKind }
 interface NodeCheck { version: string; major: number; required: number; ok: boolean }
 interface CliRuntimeUpdateStatus {
   cliId: 'codex';
-  runtimeId: string;
-  displayName: string;
+  runtimeId?: string;
+  displayName?: string;
   binPath: string;
   provider: 'internal' | 'auto' | 'self' | 'npm';
   managed: boolean;
@@ -2767,9 +2767,9 @@ export function CliRuntimeUpdates(props: { entries: CliRuntimeUpdateStatus[] }) 
       <strong>{tr('update.runtimeTitle')}</strong>
       <ul>
         {props.entries.map(entry => (
-          <li key={`${entry.runtimeId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
+          <li key={`${entry.runtimeId ?? entry.cliId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
             <div className="cli-runtime-update-head">
-              <span>{entry.displayName}</span>
+              <span>{entry.displayName ?? entry.cliId}</span>
               {entry.updateAvailable && entry.latest ? (
                 <span className="update-badge update-badge-new">
                   {tr('update.runtimeAvailable', { current: entry.current ?? '?', latest: entry.latest })}

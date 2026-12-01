@@ -441,6 +441,14 @@ describe('hasDashboardVersionData — malformed version responses', () => {
     expect(hasDashboardVersionData(older)).toBe(true);
   });
 
+  it('accepts legacy Codex rows with a cliId and no runtimeId', () => {
+    const legacy = { cliId: 'codex', binPath: '/opt/bin/codex', current: '0.140.0',
+      latest: '0.141.0', updateAvailable: true, updateCommand: 'codex update', lastCheckedAt: 1 };
+    expect(hasDashboardVersionData({ ...validStatus(), cliUpdates: [legacy] })).toBe(true);
+    expect(hasDashboardVersionData({ ...validStatus(), cliUpdates: [{ ...legacy, cliId: 'unknown' }] })).toBe(false);
+    expect(hasDashboardVersionData({ ...validStatus(), cliUpdates: [{ ...legacy, runtimeId: null }] })).toBe(false);
+  });
+
   it('rejects non-object bodies such as a proxy HTML page or an empty object', () => {
     expect(hasDashboardVersionData(null)).toBe(false);
     expect(hasDashboardVersionData('<!doctype html>')).toBe(false);

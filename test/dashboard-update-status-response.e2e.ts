@@ -24,6 +24,37 @@ describe('recovering from an unreadable version response', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
+  it('keeps Botmux version settings usable when a legacy Codex row omits runtimeId', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    const writes: string[] = [];
+    try {
+      await page.route('**/*', route => {
+        const request = route.request(), path = new URL(request.url()).pathname;
+        if (request.method() !== 'GET') writes.push(path);
+        if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+        if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: script });
+        if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+        if (path === '/api/update/status') return route.fulfill({ json: {
+          ...status,
+          cliUpdates: [{ cliId: 'codex', binPath: '/opt/bin/codex', current: '0.140.0', latest: '0.141.0',
+            managed: true, updateAvailable: true, updateCommand: 'codex update', lastCheckedAt: 1 }],
+        } });
+        if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+        if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+        return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+      });
+      await page.goto('http://dashboard.test/#/settings');
+      const card = page.locator('#settings-update');
+      await card.locator('.update-version').waitFor();
+      const runtime = card.locator('.cli-runtime-updates li');
+      expect(await runtime.first().textContent()).toContain('codex');
+      expect(await runtime.first().textContent()).toContain('/opt/bin/codex');
+      expect(await runtime.first().textContent()).toContain('0.141.0');
+      expect(writes).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'poisoned backup field', 'poisoned runtime key', 'missing behind flag', 'late failure after a good read'] as const)(
     'keeps settings usable on %s and accepts the next valid response', async fault => {
       const page = await browser.newPage();
