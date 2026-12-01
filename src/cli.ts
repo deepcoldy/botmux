@@ -9130,11 +9130,12 @@ async function cmdResume(): Promise<void> {
   let body: any = {};
   try { body = await res.json(); } catch { /* */ }
   if (res.ok && body?.ok) {
-    console.log(`${body.recoveryPending ? '🔄 远程恢复已启动' : '✅ 会话已恢复'}: ${session.sessionId.substring(0, 12)}  ${session.title}`);
+    const message = typeof body.resumeMessage === 'string' && body.resumeMessage.trim()
+      ? body.resumeMessage
+      : body.recoveryPending ? '🔄 远程恢复已启动，就绪后即可继续。' : '✅ 会话路由已重新激活，下一条消息可继续使用此话题。';
+    console.log(`${session.sessionId.substring(0, 12)}  ${session.title}`);
     if (body.workingDir) console.log(`   工作目录: ${body.workingDir}`);
-    console.log(body.recoveryPending
-      ? '   正在创建新的远端运行环境并恢复原会话；新任务会在就绪后执行。已在原话题留通知。'
-      : '   下一条消息会以 --resume 拉起 CLI；已在原话题留通知。');
+    console.log(message);
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;

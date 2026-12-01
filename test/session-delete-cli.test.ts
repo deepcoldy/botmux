@@ -180,6 +180,40 @@ function readRequestBody(req: IncomingMessage): Promise<Record<string, unknown>>
   });
 }
 
+describe('botmux resume receipts from the owning daemon', () => {
+  it.each([
+    { response: {}, expected: '会话路由已重新激活' },
+    { response: { recoveryPending: true }, expected: '远程恢复已启动' },
+    { response: { recoveryPending: true, resumeMessage: 'Recovery is starting on the remote runner.' }, expected: 'Recovery is starting on the remote runner.' },
+  ])('prints the reported progress without assuming history or chat delivery ($expected)', async ({ response, expected }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-resume-receipt-'));
+    tempDirs.push(dataDir);
+    mkdirSync(join(dataDir, '.botmux'));
+    writeFileSync(join(dataDir, '.botmux', '.dashboard-secret'), 'resume-fixture-secret', { mode: 0o600 });
+    const session = makeSession('sess-resume-receipt', { status: 'closed' });
+    writeSessions(dataDir, [session]);
+    const writes: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') writes.push(req.url ?? '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, sessionId: session.sessionId, workingDir: dataDir, ...response }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      writeDaemonDescriptor(dataDir, (server.address() as AddressInfo).port);
+      const result = await runCli(dataDir, ['resume', session.sessionId], { HOME: dataDir });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(expected);
+      expect(result.stdout).toContain(session.title);
+      expect(result.stdout).toContain(dataDir);
+      expect(result.stdout).not.toMatch(/--resume|已在原话题留通知/);
+      expect(writes).toEqual([`/api/sessions/${session.sessionId}/resume`]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
+});
+
 describe('primary coordination local lifecycle gate', () => {
   it.each([
     ['delete one', ['delete', 'sess-primary-local']],

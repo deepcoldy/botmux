@@ -9399,6 +9399,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
   jsonRes(res, 200, {
     ok: true,
     sessionId,
+    resumeMessage: notice,
     recoveryPending: result.recoveryPending === true,
     wake: woke,
     title: ds.session.title,

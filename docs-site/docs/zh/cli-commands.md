@@ -168,7 +168,7 @@ botmux list --json   # JSON 输出
 | `botmux delete <id>` | 关闭指定会话（别名 `del` / `rm`）。ID 写前几位即可，匹配到多个会提示你写长一点 |
 | `botmux delete all` | 关闭所有活跃会话 |
 | `botmux delete stopped` | 清理进程已退出的僵尸会话（休眠中、还能恢复的不动） |
-| `botmux resume <id>` | 恢复一个已关闭的会话，带着原上下文重新拉起 CLI（本地会话在下一条消息到来时拉起） |
+| `botmux resume <id>` | 重新激活已关闭的话题。本地 CLI 在收到下一条消息时启动。回执会提示是否需要开启没有旧上下文的新对话，或远程运行环境是否仍在恢复。 |
 | `botmux suspend <id\|all>` | 挂起会话：结束 CLI 进程，但会话保留，下条消息自动续上上下文 |
 | `botmux suspend --bot <appId>` | 挂起某个机器人的全部会话 |
 | `botmux suspend --isolated` | 挂起所有开了读隔离的机器人的会话。更新 CLI 登录凭证后用，下次启动会同步新凭证 |

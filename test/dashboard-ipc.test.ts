@@ -7129,6 +7129,55 @@ describe('PUT /api/bot-read-isolation', () => {
 });
 
 describe('POST /api/sessions/:sessionId/resume', () => {
+  it.each([false, true])('reports whether the native CLI history can return through the real resume command (native ID: %s)', async nativeId => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-cli-resume-native-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const appId = 'cli_resume_receipt';
+    const lark = await import('../src/im/lark/client.js');
+    const reply = vi.spyOn(lark, 'replyMessage').mockRejectedValue(new Error('chat notification unavailable'));
+    let server: IpcServerHandle | undefined;
+    try {
+      config.session.dataDir = dataDir;
+      const dir = join(dataDir, '.botmux');
+      mkdirSync(dir);
+      writeFileSync(join(dir, '.dashboard-secret'), 'isolated-resume-fixture', { mode: 0o600 });
+      registerBot({ larkAppId: appId, larkAppSecret: 'dummy', cliId: 'copilot', workingDir: dataDir, workingDirs: [dataDir] } as any);
+      setLarkAppId(appId);
+      sessionStore.init(appId);
+      workerPool.setActiveSessionsRegistry(new Map());
+      const session = sessionStore.createSession('oc_synthetic', 'om_synthetic', 'Known conversation', 'group');
+      Object.assign(session, { scope: 'thread', larkAppId: appId, cliId: 'copilot', workingDir: dataDir,
+        ...(nativeId ? { cliSessionId: 'existing-native-id' } : {}) });
+      sessionStore.updateSession(session);
+      sessionStore.closeSession(session.sessionId);
+      server = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, appId + '.json'), JSON.stringify({ larkAppId: appId, ipcPort: server.port, lastHeartbeat: Date.now() }));
+      const child = spawnTsScript('src/cli.ts', ['resume', session.sessionId], {
+        env: { PATH: process.env.PATH, HOME: dataDir, USERPROFILE: dataDir, SESSION_DATA_DIR: dataDir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '', stderr = '';
+      child.stdout!.on('data', chunk => { stdout += String(chunk); });
+      child.stderr!.on('data', chunk => { stderr += String(chunk); });
+      const exit = await new Promise<number | null>((done, fail) => { child.on('error', fail); child.on('close', done); });
+      expect(exit, stderr).toBe(0);
+      expect(sessionStore.getSession(session.sessionId)?.status).toBe('active');
+      expect(stdout).toContain('Known conversation');
+      expect(stdout.includes('旧上下文不会带回')).toBe(!nativeId);
+      expect(stdout).not.toContain('已在原话题留通知');
+      expect(reply).toHaveBeenCalledOnce();
+    } finally {
+      await server?.close();
+      reply.mockRestore();
+      config.session.dataDir = previousDir;
+      workerPool.setActiveSessionsRegistry(previousRegistry ?? new Map());
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('treats a null JSON body as empty and still resumes the closed session', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-resume-null-body-'));
     const prevConfigDataDir = config.session.dataDir;
