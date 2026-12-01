@@ -1906,6 +1906,10 @@ describe('RiffBackend', () => {
       expect(system).toContain('&lt;message_id&gt;');
       expect(system).toContain('&lt;open_id&gt;');
       expect(system).toContain('&lt;sender&gt;');
+      expect(system).toContain("botmux send 'your message'");
+      expect(system).not.toContain('botmux send "your message"');
+      expect(system).toContain('backticks');
+      expect(system).toContain('botmux send "..."');
       expect(system).toContain("botmux send <<'EOF'");
       expect(system).not.toContain("botmux send &lt;&lt;'EOF'");
       expect(systemProse.match(/<[^<>\r\n]+>/g) ?? []).toEqual([]);
