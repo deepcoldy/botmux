@@ -8,6 +8,7 @@ import {
 } from '../utils/daemon-discovery.js';
 import {
   listHeadlessSessions,
+  readHeadlessInventory,
   readHeadlessSession,
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
@@ -510,13 +511,18 @@ export async function cmdHeadless(args: readonly string[]): Promise<number> {
 
   try {
     if (parsed.kind === 'list') {
-      const records = listHeadlessSessions()
-        .filter(record => !parsed.bot || record.larkAppId === parsed.bot)
-        .map(compactSession);
-      if (parsed.json) printJson({ ok: true, sessions: records });
-      else if (records.length === 0) process.stdout.write('No headless sessions.\n');
-      else for (const record of records) process.stdout.write(`${record.id}  ${record.sessionId}  ${record.title ?? ''}\n`);
-      return 0;
+      const { sessions, error } = readHeadlessInventory(parsed.bot);
+      const records = sessions.map(compactSession);
+      if (parsed.json) {
+        printJson(error ? { ok: false, error, sessions: records } : { ok: true, sessions: records });
+      } else {
+        if (!records.length && !error) process.stdout.write('No headless sessions.\n');
+        for (const record of records) process.stdout.write(`${record.id}  ${record.sessionId}  ${record.title ?? ''}\n`);
+        if (error) process.stderr.write(error === 'headless_inventory_partial'
+          ? 'Headless session list is incomplete: one or more records could not be read.\n'
+          : 'Could not read the headless session directory.\n');
+      }
+      return error ? 1 : 0;
     }
 
     if (parsed.kind === 'create') {

@@ -155,25 +155,42 @@ export function readHeadlessSession(idOrSessionId: string): HeadlessSessionRecor
 }
 
 export function listHeadlessSessions(): HeadlessSessionRecord[] {
+  return readHeadlessInventory().sessions;
+}
+
+export function readHeadlessInventory(bot?: string): {
+  sessions: HeadlessSessionRecord[];
+  error?: 'headless_inventory_unavailable' | 'headless_inventory_partial';
+} {
   const d = dir();
-  if (!existsSync(d)) return [];
-  let names: string[] = [];
+  let names: string[];
   try {
     names = readdirSync(d);
-  } catch {
-    return [];
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { sessions: [] } : { sessions: [], error: 'headless_inventory_unavailable' };
   }
-  const out: HeadlessSessionRecord[] = [];
+  const sessions: HeadlessSessionRecord[] = [];
+  let partial = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    let raw: unknown;
     try {
-      const parsed = parseRecord(JSON.parse(readFileSync(join(d, name), 'utf-8')));
-      if (parsed) out.push(parsed);
-    } catch {
-      // Keep listing best-effort; a corrupt row should not hide healthy rows.
+      raw = JSON.parse(readFileSync(join(d, name), 'utf-8'));
+    } catch (error) {
+      // A concurrent deletion is already absent from the current inventory.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+    }
+    const parsed = parseRecord(raw);
+    if (parsed) {
+      if (!bot || parsed.larkAppId === bot) sessions.push(parsed);
+    } else if (isHeadlessId(name.slice(0, -5)) && (!bot || (isRecord(raw) && raw.larkAppId === bot))) {
+      // A bot-filtered listing cannot attribute an unreadable row to its scope.
+      partial = true;
     }
   }
-  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return partial ? { sessions, error: 'headless_inventory_partial' } : { sessions };
 }
 
 export function updateHeadlessSession(

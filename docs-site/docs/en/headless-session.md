@@ -70,6 +70,8 @@ Every command supports `--json`, which prints JSON that is easy to parse with `j
 
 `send` / `wait` / `result` / `list` / `bind` (and `create` / `run`) are passed straight through to the matching `botmux headless` subcommand with the same arguments.
 
+If the local headless directory cannot be read, listing exits with code 1 and `--json` reports `headless_inventory_unavailable`. An unreadable session record gives `headless_inventory_partial` and keeps the readable sessions in the response. With `--bot`, only damaged records attributable to that bot affect the result. A new installation with no headless directory returns an empty list successfully.
+
 ## Common options
 
 | Option | Used by | Notes |
