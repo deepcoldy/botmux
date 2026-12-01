@@ -1,4 +1,5 @@
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
+import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
@@ -260,6 +261,7 @@ async function resumeRestoredPendingRepoSetup(
       anchor,
       localeForBot(ds.larkAppId),
       bot.config.worktreeMultiPicker,
+      undefined, recentRepoChoices(ds, projects),
     );
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = ds.scope === 'thread'
@@ -6821,7 +6823,7 @@ async function forkOrShowRepoCard(
     const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
     const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions()) : [];
     if (projects.length > 0) {
-      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker);
+      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
       const { sendMessage } = await import('../im/lark/client.js');
       ds.pendingRepo = true;
       ds.pendingPrompt = userContent;
