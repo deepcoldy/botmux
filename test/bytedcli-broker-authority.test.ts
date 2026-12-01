@@ -24,6 +24,16 @@ const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
 describe('frozen peer business authority',()=>{
+  it('freezes the administrator Git host and fences missing or changed host configuration', async () => {
+    const f=setup(), push=parseBytedcliOperation(['botmux-git','push','--repo','ecom/mix','--branch','topic/test','--commit','a'.repeat(40)]);
+    expect(await resolve(f,push)).toMatchObject({ok:false,errorCode:'git_host_required'});
+    let policy={...f.deps.policy(f.ds)!,gitHost:'code.example.com'};
+    const deps={...f.deps,policy:()=>policy};
+    const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},push);
+    expect(result).toMatchObject({ok:true,authority:{gitHost:'code.example.com',executionIdentity:'actor'}});
+    policy={...policy,gitHost:'another.example.com'};
+    if(result.ok)expect(await result.authority.recheck()).toBe('policy_changed');
+  });
   it('unknown requires a verified personal actor and follows authority revocation',async()=>{
     const unknown=parseBytedcliOperation(['unreviewed','mutate']);
     const f=setup();const result=await resolve(f,unknown);expect(result.ok).toBe(true);
@@ -50,6 +60,18 @@ describe('frozen peer business authority',()=>{
     f.ds.managedTurnOrigin.trustedCaller={senderType:'bot'};
     rememberLarkToolDelegation(dataDir,'s-authority','executing-A',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_human',tools:['bytedcli'],dispatchRoot:'root'});
     const delegated=await resolve(f,write);expect(delegated.ok).toBe(true);if(delegated.ok)expect(delegated.authority.actor?.credentialOpenId).toBe('ou_source');
+  });
+  it('only a verified attended requester may receive a broker authorization card',async()=>{
+    const f=setup();
+    const direct=await resolve(f,write);
+    expect(direct).toMatchObject({ok:true,authority:{personalAuthOpenId:'ou_A'}});
+    const machine=await resolve(f,read);
+    if(machine.ok)expect(machine.authority).not.toHaveProperty('personalAuthOpenId');
+    f.ds.managedTurnOrigin.trustedCaller={senderType:'bot'};
+    rememberLarkToolDelegation(dataDir,'s-authority','executing-A',{targetOpenId:'ou_target',credentialOpenId:'ou_source',unionId:'on_human',tools:['bytedcli'],dispatchRoot:'root'});
+    const delegated=await resolve(f,write);
+    expect(delegated.ok).toBe(true);
+    if(delegated.ok)expect(delegated.authority).not.toHaveProperty('personalAuthOpenId');
   });
   it.each(['policy','acl','containment','epoch','binding','worker','identityTurn'])('rejects %s changes after admission',async key=>{
     const f=setup();const result=await resolve(f,write);expect(result.ok).toBe(true);if(!result.ok)return;f.change(key);

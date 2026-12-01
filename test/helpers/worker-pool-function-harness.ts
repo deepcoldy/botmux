@@ -22,6 +22,7 @@ import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons }
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
+import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -113,6 +114,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;
+  // worker-pool's sliced suspend/close closures call the opt-in preview-card
+  // session-close hook; the slice runs with module imports erased, so wire the
+  // real function here instead of letting the Proxy fall back to globalThis.
+  if (key === 'notifySessionClose') return notifySessionClose;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};

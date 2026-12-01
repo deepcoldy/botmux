@@ -127,6 +127,25 @@ describe('/botconfig model change with incompatible effort', () => {
     expect(registry.getBot('app_config').config).toMatchObject({ model: 'MiniMax-M3.1-Flash#thinking', reasoningEffort: 'xhigh' });
   });
 
+  it('refreshes the card without exposing the internal reason on a picker precondition conflict', async () => {
+    const { registry, handler } = await fresh();
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config[0].allowedUsers = ['ou_other'];
+    writeFileSync(configPath, JSON.stringify(config));
+    const before = readFileSync(configPath, 'utf8');
+
+    const result = await handler.handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: 'config_set', field: 'model', loc: 'en' }, option: 'sonnet' },
+    }, deps, 'app_config');
+
+    expect(result?.toast?.type).toBe('warning');
+    expect(result?.toast?.content).not.toContain('config_selection_changed');
+    expect(result?.card?.data?.elements).toBeDefined();
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+    expect(registry.getBot('app_config').config.model).toBeUndefined();
+  });
+
   it('still reports unrelated write failures as errors with their reason', async () => {
     const { handler } = await fresh();
     const result = await handler.handleCardAction({

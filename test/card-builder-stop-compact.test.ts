@@ -58,6 +58,15 @@ function findButton(actions: any[], action: string): any {
   return actions.find((a: any) => a.tag === 'button' && a.value?.action === action);
 }
 
+function reasoningSelect(card: any): any {
+  const walk = (node: any): any[] => !node || typeof node !== 'object' ? [] : [
+    node,
+    ...Object.values(node).flatMap(value => Array.isArray(value) ? value.flatMap(walk) : walk(value)),
+  ];
+  return walk(card.elements).find((node: any) =>
+    node.tag === 'select_static' && node.value?.action === 'set_reasoning_effort');
+}
+
 /** The idle auto-compact toggle lives in the titled more-actions panel;
  *  the button value carries the desired target state. */
 function idleCompactButton(card: any, desired: 'on' | 'off'): any {
@@ -472,7 +481,7 @@ describe('session reasoning selector', () => {
       context: null, tokens: null, reasoningEffort: 'high',
       reasoningControl: { choices: ['high', 'max'], selected: 'max', pending: true, nextTurn: true },
     } });
-    const select = card.elements.flatMap((e: any) => e.actions ?? []).find((a: any) => a.tag === 'select_static');
+    const select = reasoningSelect(card);
     expect(select.initial_option).toBe('high');
     expect(JSON.stringify(card)).toContain('下一轮生效');
     expect(JSON.stringify(card)).not.toContain('下次冷启动');
@@ -483,7 +492,7 @@ describe('session reasoning selector', () => {
       context: null, tokens: null, reasoningEffort,
       reasoningControl: { choices: ['low', 'high', 'xhigh'], selected: 'high', pending: true },
     } });
-    const select = card.elements.flatMap((e: any) => e.actions ?? []).find((a: any) => a.tag === 'select_static');
+    const select = reasoningSelect(card);
     expect(select.initial_option).toBe('high');
     expect(select.value.expected_effort).toBe('high');
   });
@@ -492,7 +501,7 @@ describe('session reasoning selector', () => {
       context: null, tokens: null, model: 'gpt-5.6-sol', reasoningEffort: 'ultra',
       reasoningControl: { choices: ['low', 'high', 'ultra'], selected: 'high', pending: true },
     } });
-    const select = card.elements.flatMap((e: any) => e.actions ?? []).find((a: any) => a.tag === 'select_static');
+    const select = reasoningSelect(card);
     expect(select.options.find((o: any) => o.value === 'high').text.content).toBe('思考强度: 高');
     expect(select.initial_option).toBe('ultra');
     expect(select.value).toMatchObject({ action: 'set_reasoning_effort', root_id: ROOT, session_id: SID, expected_effort: 'high' });
@@ -508,7 +517,7 @@ describe('session reasoning selector', () => {
         claude: { model: 'gateway/opus:1', disabledBy: 'env' },
       },
     } });
-    const select = card.elements.flatMap((e: any) => e.actions ?? []).find((a: any) => a.tag === 'select_static');
+    const select = reasoningSelect(card);
     expect(select).toMatchObject({
       initial_option: 'xhigh', disabled: true,
       value: { action: 'set_reasoning_effort', expected_model: 'gateway/opus:1', expected_effort: 'xhigh' },

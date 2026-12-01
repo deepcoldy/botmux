@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, openSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync, type Stats } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
@@ -449,21 +449,94 @@ function execDoubaoProbe(
   maxBuffer = 64 * 1024,
 ): Promise<{ err: Error | null; stdout: string; stderr: string }> {
   return new Promise(resolve => {
+    let dir: string | undefined;
+    let fd: number | undefined;
     try {
-      execFile(bin, [...args], {
+      // Node's default subprocess stdin can be a socket, which the native CLI
+      // rejects. These probes consume no input: give them a private readable
+      // empty file, without changing stdin for interactive/task execution.
+      dir = mkdtempSync(join(tmpdir(), 'botmux-doubao-probe-'));
+      fd = openSync(join(dir, 'stdin'), 'wx+', 0o600);
+      const processGroup = process.platform !== 'win32';
+      const child = spawn(bin, [...args], {
         timeout: timeoutMs,
-        maxBuffer,
+        killSignal: 'SIGKILL',
         windowsHide: true,
+        detached: processGroup,
+        stdio: [fd, 'pipe', 'pipe'],
         env,
-      }, (err, stdout, stderr) => {
-        resolve({
-          err: err ?? null,
-          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-          stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-        });
       });
+      closeSync(fd);
+      fd = undefined;
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (!dir) return;
+        try {
+          rmSync(dir, { recursive: true, force: true });
+          dir = undefined;
+        } catch { /* Retry on child close if the platform still holds stdin. */ }
+      };
+      const finish = (err: Error | null, discardOutput = false) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        cleanup();
+        resolve({
+          err,
+          stdout: discardOutput ? '' : Buffer.concat(stdout).toString('utf8'),
+          stderr: discardOutput ? '' : Buffer.concat(stderr).toString('utf8'),
+        });
+      };
+      const stop = (err: Error) => {
+        if (settled) return;
+        // A launcher can leave descendants holding stdout/stderr after it exits.
+        // Retire only this probe's process group, and do not await pipe closure.
+        if (processGroup && child.pid) {
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* May already be gone. */ }
+        }
+        try { child.kill('SIGKILL'); } catch { /* May already be gone. */ }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(err, true);
+      };
+      child.stdout!.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        outBytes += chunk.length;
+        if (outBytes > maxBuffer) stop(new Error('Doubao probe stdout exceeds maxBuffer'));
+        else stdout.push(chunk);
+      });
+      child.stderr!.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        errBytes += chunk.length;
+        if (errBytes > maxBuffer) stop(new Error('Doubao probe stderr exceeds maxBuffer'));
+        else stderr.push(chunk);
+      });
+      child.once('error', stop);
+      child.once('close', (code, signal) => {
+        cleanup();
+        const err = code === 0 ? null : new Error(`Doubao probe exited ${code ?? signal ?? 'unknown'}`);
+        if (signal) stop(err!);
+        else finish(err);
+      });
+      // Independent deadline also bounds launchers whose descendants retain
+      // the captured pipes; spawn's timeout alone only signals the direct child.
+      timer = setTimeout(() => stop(new Error('Doubao probe timed out')), timeoutMs);
     } catch (err) {
+      if (fd !== undefined) {
+        closeSync(fd);
+        fd = undefined;
+      }
+      if (dir) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* Preserve the probe error. */ }
+      }
       resolve({ err: err instanceof Error ? err : new Error(String(err)), stdout: '', stderr: '' });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   });
 }
@@ -679,7 +752,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         const deadline = now() + DOUBAO_DETECT_TIMEOUT_MS;
         const remainingTimeoutMs = (): number | null => {
           const remaining = Math.floor(deadline - now());
-          // Avoid passing <= 0 to execFile, where timeout: 0 disables timeouts.
+          // Avoid passing <= 0 to spawn, where timeout: 0 disables timeouts.
           return remaining >= 1 ? remaining : null;
         };
         const versionTimeout = remainingTimeoutMs();

@@ -701,6 +701,22 @@ export class SessionController {
     if (message.type === 'prompt_ready' && liveRuntime) event = { type: 'runtime_ready', runtime: liveRuntime };
     if (message.type === 'screen_update' && liveRuntime && message.status === 'working') event = { type: 'runtime_busy', runtime: liveRuntime };
     if (message.type === 'claude_exit' && runtime) event = { type: 'runtime_lost', runtime, confirmed: true, reason: 'native_exit' };
+    if (message.type === 'turn_input_superseded' && message.rememberTerminal !== false && typeof message.turnId === 'string') {
+      // This is a current-worker queue observation, deliberately admitted without
+      // runtime/execution scope so it can retire an unbound predecessor. Resolve
+      // the exact persisted admission only AFTER the gateway authenticated it.
+      // Reconfirmable drops (rememberTerminal:false) never mint a terminal.
+      const superseded = this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0];
+      if (superseded) {
+        const terminalRuntime = superseded.runtime ?? this.currentRuntime();
+        event = {
+          type: 'execution_terminal', execution: superseded.ref,
+          ...(terminalRuntime ? { runtime: terminalRuntime } : {}),
+          status: 'cancelled', evidence: 'worker_superseded',
+          ...(typeof message.reason === 'string' ? { errorCode: message.reason } : {}),
+        };
+      }
+    }
     if (message.type === 'turn_execution_started' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'submitting' };
     if (message.type === 'native_input_consumed' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'accepted' };
     if (message.type === 'turn_terminal' && runtime && execution) {
