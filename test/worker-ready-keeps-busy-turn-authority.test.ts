@@ -156,6 +156,26 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.restartCarryRetireGeneration).toBe(7);
   });
 
+  it('retires the carry on a source-less normal first-ready while awaitingFirstPrompt', () => {
+    // R7 regression: transcript-final external / Herdr authoritative idle calls
+    // markPromptReady() with no source while the entry-time awaitingFirstPrompt
+    // is still true. The central condition must treat that as confirmed even
+    // without a source or settle opts.
+    const h = harness();
+    h.awaitingFirstPrompt = true;
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    h.renderer = { snapshot: () => ({ content: '' }), markNewTurn: vi.fn() };
+    h.deliverRestartInterruptionNote = vi.fn();
+    h.clearPostHookEvidenceFallback = vi.fn();
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'turn-old' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
+    expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
+
   it('retires the carry when the settle completion reports observed prompt evidence', () => {
     // R4 path: settleThenFlush completes with promptReadyDetectedDuringSettle /
     // readyPatternSeenDuringHold and passes promptEvidenceConfirmed via opts

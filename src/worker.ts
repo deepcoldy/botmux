@@ -31682,6 +31682,12 @@ function holdForNativeSessionFork(): boolean {
 }
 
 function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceConfirmed?: boolean }): void {
+  // Entry-time first-prompt state. The normal authoritative first-ready edge
+  // (including source-less transcript-final / Herdr / external idle calls)
+  // arrives while awaitingFirstPrompt is still true. Timeout/gate forced paths
+  // clear it (releaseFirstPromptTimeout) before their markPromptReady call, so
+  // this also separates a genuine first prompt from an unconfirmed forced ready.
+  const wasAwaitingFirstPrompt = awaitingFirstPrompt;
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
@@ -32027,8 +32033,15 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   // actual prompt evidence — an evidence-bearing idle/PTY edge (source set) or
   // settle-observed evidence passed via opts — so an unconfirmed forced ready
   // preserves the queue for a later fresh-spawn requeue. The generation gate
-  // makes the retirement one-shot.
-  retireStartedCarryForConfirmedPrompt(source !== undefined || opts?.promptEvidenceConfirmed === true);
+  // makes the retirement one-shot. The entry-time awaitingFirstPrompt covers the
+  // normal authoritative first-ready even when the call is source-less
+  // (transcript-final external / Herdr idle); timeout/gate forced paths cleared
+  // it before calling, so they stay unconfirmed unless evidence/opts says so.
+  retireStartedCarryForConfirmedPrompt(
+    wasAwaitingFirstPrompt
+      || source !== undefined
+      || opts?.promptEvidenceConfirmed === true,
+  );
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
