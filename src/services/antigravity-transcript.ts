@@ -473,12 +473,15 @@ export interface AntigravityTranscriptState {
  *  sourceTurnId) and no unrecovered error is latched. */
 export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
 
-/** Every GENERIC record in observed logs with this phrase has status RUNNING;
- *  the phrase is the deterministic "the TUI is back at ready but the turn is
- *  still alive" marker. Status RUNNING alone is accepted too (it never occurs
- *  for foreground tool results in observed logs). */
-const BACKGROUND_TASK_PHRASE_RE = /running as a background task/i;
-const BACKGROUND_TASK_ID_RE = /(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
+/** Real background-task launches emit GENERIC with status RUNNING (and optional
+ *  leading `Created At:` metadata before the launch header line). Completed or
+ *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
+ *  run_command can quote historical transcript/log text containing the same
+ *  phrase and must never latch a phantom pending task. Only status-less
+ *  legacy records fall back to matching the header line. (PR #4063) */
+const BACKGROUND_TASK_HEADER_LINE_RE = /^(?:Created At: [^\r\n]+\r?\n|\r?\n)*([^\r\n]+)/i;
+const BACKGROUND_TASK_PHRASE_RE = /^(?:Tool is |Command )?running as a background task\b/i;
+const BACKGROUND_TASK_ID_RE = /\b(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
 const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
 const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
 // Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
@@ -488,15 +491,24 @@ const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)
 const SYSTEM_CANCEL_RE = /^(?:(?:the\s+)?user\s+)?(?:cancell?ed|interrupted|aborted)\b|^(?:the\s+)?(?:(?:user\s+)?request|turn)\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
 const SYSTEM_SINGLE_TASK_CANCEL_RE = /^(?:the\s+)?(?:background\s+)?task\s+(?:was\s+)?(?:cancell?ed|interrupted|aborted)\b/i;
 
+function backgroundTaskHeaderLine(obj: any): string {
+  const content = typeof obj?.content === 'string' ? obj.content : '';
+  const line = content.match(BACKGROUND_TASK_HEADER_LINE_RE)?.[1]?.trim() ?? '';
+  if (!line || /^Created At:/i.test(line)) return '';
+  return line;
+}
+
 function isBackgroundTaskRunningRecord(obj: any): boolean {
   if (obj?.type !== 'GENERIC') return false;
-  return obj?.status === 'RUNNING'
-    || (typeof obj?.content === 'string' && BACKGROUND_TASK_PHRASE_RE.test(obj.content));
+  if (obj?.status === 'RUNNING') return true;
+  if (obj?.status !== undefined) return false;
+  return BACKGROUND_TASK_PHRASE_RE.test(backgroundTaskHeaderLine(obj));
 }
 
 function backgroundTaskId(obj: any): string | undefined {
-  const content = typeof obj?.content === 'string' ? obj.content : '';
-  return content.match(BACKGROUND_TASK_ID_RE)?.[1];
+  const header = backgroundTaskHeaderLine(obj);
+  if (!header || /^Task Description:/i.test(header)) return undefined;
+  return header.match(BACKGROUND_TASK_ID_RE)?.[1];
 }
 
 function backgroundTaskDescription(obj: any): string | undefined {

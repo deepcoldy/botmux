@@ -100,7 +100,10 @@ function bgRunningRecord(step: number, iso: string, taskId: string, description 
     source: 'TOOL',
     type: 'GENERIC',
     status: 'RUNNING',
-    content: `Task Description: ${description}\nTool is running as a background task with task id: ${taskId}`,
+    // Real launch records put the header line (phrase + task id) first, with
+    // optional `Created At:` prefix; `Task Description:` follows (PR #4063's
+    // header-only parser keys off the first non-metadata line).
+    content: `Tool is running as a background task with task id: ${taskId}\nTask Description: ${description}`,
   };
 }
 

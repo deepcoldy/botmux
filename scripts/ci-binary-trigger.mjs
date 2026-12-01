@@ -1,22 +1,33 @@
 #!/usr/bin/env node
 /**
- * Decide whether the heavy standalone-binary CI jobs (`bun-binary`,
- * `bun-binary-musl`, `bun-binary-darwin`) must run for the current event.
+ * Classify changed paths for CI gates:
+ *   1. `run_binaries=true|false`: whether the heavy standalone-binary CI jobs
+ *      (`bun-binary`, `bun-binary-musl`, `bun-binary-darwin`) must run.
+ *   2. `docs_only=true|false`: whether a pull request touches ONLY pure
+ *      documentation/static media assets and may use the docs-only fast-path.
  *
  * Policy:
- *   • Non-PR events (`push` to master, manual dispatch, unknown): ALWAYS `true`,
- *     so every master merge runs full glibc 2.28 / Alpine musl / macOS darwin
- *     compilation, signing, and smoke verification with zero gate weakening.
- *   • `pull_request`: inspect the PR's changed file paths and return `true`
- *     only when a path touches packaging, native addons, embedded assets,
- *     standalone binary entrypoints, supervisor/reaper/self-spawn layers, or
- *     CI/release build configuration. Routine business PRs skip the 3 heavy
- *     runners (especially the scarce macos-15 pool and Docker builds).
- *   • Fail-closed: any git error, shallow-history gap, or missing diff context
- *     returns `true` so a broken checkout never silently skips binary gates.
+ *   • Non-PR events (`push` to master, manual dispatch, unknown):
+ *     ALWAYS `run_binaries=true` and `docs_only=false`, so every master merge
+ *     runs the full build, full Vitest/Bun suites, and full glibc 2.28 / Alpine
+ *     musl / macOS darwin binary verification with zero gate weakening.
+ *   • `pull_request`:
+ *     - `run_binaries`: `true` when any changed path touches packaging, native
+ *       addons, embedded assets, standalone binary entrypoints, supervisor/
+ *       reaper/self-spawn layers, or CI/release build configuration.
+ *     - `docs_only`: `true` ONLY when there is at least one changed file AND
+ *       every changed file matches the strict pure-documentation allowlist
+ *       (never `.ts`/`.tsx`/`.js`/`.mjs`/`.cjs`/`.json`/`.yml`/`.yaml`/`.lock`/
+ *       `src/**`/`test/**`/`scripts/**`/`packages/**`/`desktop/**`/
+ *       `package.json`, etc.).
+ *   • Fail-safe on diff errors: any git error, shallow-history gap, or missing
+ *     diff context falls back to `run_binaries=true` and `docs_only=false` so a
+ *     broken checkout never silently skips tests or binary gates.
  *
  * Output:
- *   When `GITHUB_OUTPUT` is set, appends `run_binaries=true|false`.
+ *   When `GITHUB_OUTPUT` is set, appends:
+ *     run_binaries=true|false
+ *     docs_only=true|false
  */
 
 import { execFileSync } from 'node:child_process';
@@ -151,8 +162,39 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
   }),
 ]);
 
+/**
+ * Unit tests that read real repository documentation files (`README*.md`,
+ * `docs-site/docs/{en,zh}/slash-commands.md`). Even on a docs-only PR,
+ * `test (1/3)` still executes all of these (and `build` still executes
+ * `scripts/audit-public-domains.mjs`) so doc regressions never slip through.
+ */
+export const DOCS_CONSISTENCY_TESTS = Object.freeze([
+  'test/slash-commands-doc-sync.test.ts',
+  'test/update-badges.test.ts',
+]);
+
+const DOCS_ONLY_PATTERNS = Object.freeze([
+  // Top-level repository documentation files
+  /^README(?:\.[A-Za-z0-9_-]+)?\.md$/i,
+  /^CHANGELOG(?:\.[A-Za-z0-9_-]+)?\.md$/i,
+  /^CONTRIBUTING(?:\.[A-Za-z0-9_-]+)?\.md$/i,
+  /^SECURITY(?:\.[A-Za-z0-9_-]+)?\.md$/i,
+  /^LICENSE(?:-[A-Za-z0-9_]+)?(?:\.(?:md|txt))?$/i,
+  /^(?:CLAUDE|AGENTS|CONTEXT)\.md$/,
+  /^cover\.svg$/i,
+  // Pure Markdown/text notes and static media under docs/ (excludes .py/.json/.html/etc.)
+  /^docs\/.+\.(?:md|mdx|txt|png|jpe?g|gif|webp|svg|ico|mp4|webm|avif)$/i,
+  // Pure Markdown/MDX docs and static media under docs-site/ (excludes rspress.config.ts, package.json, lockfile, deploy.sh, scripts/**, index.html)
+  /^docs-site\/.+\.(?:md|mdx)$/i,
+  /^docs-site\/(?:docs|static)\/.+\.(?:png|jpe?g|gif|webp|svg|ico|mp4|webm|avif)$/i,
+  // Root promo GIFs/images
+  /^gif\/.+\.(?:png|jpe?g|gif|webp|svg|mp4|webm|avif)$/i,
+]);
+
+const DOCS_FORBIDDEN_EXTENSION = /\.(?:[cm]?[jt]sx?|json|ya?ml|lock|sh|py|html?|css|toml|node|env|example)$/i;
+
 /** Normalize a repo-relative path to POSIX form without leading `./`. */
-export function normalizeRepoPath(rawPath) {
+function normalizeRepoPath(rawPath) {
   return String(rawPath ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
@@ -168,7 +210,19 @@ export function matchBinaryTriggerPath(filePath) {
   return null;
 }
 
-/** Classify a list of changed repo-relative paths. */
+/** Strict allowlist predicate for pure documentation / static doc media files. */
+export function isDocsOnlyPath(filePath) {
+  const normalized = normalizeRepoPath(filePath);
+  if (!normalized || normalized.startsWith('/') || normalized.split('/').includes('..')) {
+    return false;
+  }
+  if (DOCS_FORBIDDEN_EXTENSION.test(normalized)) {
+    return false;
+  }
+  return DOCS_ONLY_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/** Classify a list of changed repo-relative paths for binary trigger rules. */
 export function classifyChangedFiles(files) {
   const unique = [...new Set(files.map(normalizeRepoPath).filter(Boolean))].sort();
   const matched = [];
@@ -180,6 +234,17 @@ export function classifyChangedFiles(files) {
     runBinaries: matched.length > 0,
     changedCount: unique.length,
     matched,
+  };
+}
+
+/** Classify whether a non-empty list of changed paths touches ONLY pure docs. */
+export function classifyDocsOnlyFiles(files) {
+  const unique = [...new Set(files.map(normalizeRepoPath).filter(Boolean))].sort();
+  const nonDocFiles = unique.filter((file) => !isDocsOnlyPath(file));
+  return {
+    docsOnly: unique.length > 0 && nonDocFiles.length === 0,
+    changedCount: unique.length,
+    nonDocFiles,
   };
 }
 
@@ -335,8 +400,12 @@ export function resolvePullRequestChangedFiles({
   };
 }
 
-/** Top-level gate decision: non-PR always runs; PR filters paths and fails closed on diff errors. */
-export function decideBinaryRun({
+/**
+ * Unified top-level CI gate decision: resolves PR diff at most once and computes
+ * both `runBinaries` and `docsOnly`. Non-PR events and diff errors always fall
+ * back to full CI (`runBinaries: true, docsOnly: false`).
+ */
+export function decideCiGates({
   eventName = '',
   cwd = process.cwd(),
   baseRef = '',
@@ -346,13 +415,17 @@ export function decideBinaryRun({
 } = {}) {
   const normalizedEvent = String(eventName ?? '').trim();
   if (normalizedEvent !== 'pull_request') {
+    const label = normalizedEvent || 'unknown';
     return {
       runBinaries: true,
+      docsOnly: false,
       failClosed: false,
       strategy: 'non-pr-event',
-      reason: `event "${normalizedEvent || 'unknown'}" always runs all binary jobs`,
+      reason: `event "${label}" always runs full CI and all binary jobs`,
+      docsReason: `event "${label}" always runs full suite`,
       changedCount: 0,
       matched: [],
+      nonDocFiles: [],
     };
   }
 
@@ -360,29 +433,40 @@ export function decideBinaryRun({
   if (!resolved.ok) {
     return {
       runBinaries: true,
+      docsOnly: false,
       failClosed: true,
       strategy: 'fail-closed',
-      reason: `unable to compute PR diff (${resolved.error}); failing closed to run all binary jobs`,
+      reason: `unable to compute PR diff (${resolved.error}); failing safe to run full CI and all binary jobs`,
+      docsReason: `unable to compute PR diff (${resolved.error}); failing open to full suite`,
       changedCount: 0,
       matched: [],
+      nonDocFiles: [],
     };
   }
 
-  const classified = classifyChangedFiles(resolved.files);
+  const binary = classifyChangedFiles(resolved.files);
+  const docs = classifyDocsOnlyFiles(resolved.files);
   return {
-    runBinaries: classified.runBinaries,
+    runBinaries: binary.runBinaries,
+    docsOnly: docs.docsOnly,
     failClosed: false,
     strategy: resolved.strategy,
-    reason: classified.runBinaries
-      ? `${classified.matched.length} of ${classified.changedCount} changed file(s) matched binary trigger rules`
-      : `0 of ${classified.changedCount} changed file(s) touched binary packaging/native/embedded paths`,
-    changedCount: classified.changedCount,
-    matched: classified.matched,
+    reason: binary.runBinaries
+      ? `${binary.matched.length} of ${binary.changedCount} changed file(s) matched binary trigger rules`
+      : `0 of ${binary.changedCount} changed file(s) touched binary packaging/native/embedded paths`,
+    docsReason: docs.docsOnly
+      ? `all ${docs.changedCount} changed file(s) matched strict docs-only allowlist`
+      : docs.changedCount === 0
+        ? '0 changed files in diff; failing open to full suite'
+        : `${docs.nonDocFiles.length} of ${docs.changedCount} changed file(s) outside docs-only allowlist`,
+    changedCount: binary.changedCount,
+    matched: binary.matched,
+    nonDocFiles: docs.nonDocFiles,
   };
 }
 
 function main(env = process.env) {
-  const decision = decideBinaryRun({
+  const decision = decideCiGates({
     eventName: env.GITHUB_EVENT_NAME || '',
     cwd: process.cwd(),
     baseRef: env.PR_BASE_REF || env.GITHUB_BASE_REF || '',
@@ -390,20 +474,26 @@ function main(env = process.env) {
     headSha: env.PR_HEAD_SHA || '',
   });
 
-  const value = decision.runBinaries ? 'true' : 'false';
-  console.log(`[binary-gate] run_binaries=${value} (strategy=${decision.strategy}): ${decision.reason}`);
+  const runBinaries = decision.runBinaries ? 'true' : 'false';
+  const docsOnly = decision.docsOnly ? 'true' : 'false';
+  console.log(`[ci-gate] run_binaries=${runBinaries} docs_only=${docsOnly} (strategy=${decision.strategy})`);
+  console.log(`[ci-gate] binaries: ${decision.reason}`);
+  console.log(`[ci-gate] docs: ${decision.docsReason}`);
   if (decision.failClosed) {
-    console.log(`::warning::binary-gate failed closed and enabled all binary jobs: ${decision.reason}`);
+    console.log(`::warning::ci-gate failed safe and enabled full CI + all binary jobs: ${decision.reason}`);
   }
   if (decision.matched.length > 0) {
-    console.log('[binary-gate] matched files:');
+    console.log('[ci-gate] binary-matched files:');
     for (const entry of decision.matched) {
       console.log(`  - ${entry.file} [${entry.rule}]`);
     }
   }
+  if (decision.docsOnly) {
+    console.log(`[ci-gate] docs-only fast-path active; doc consistency tests: ${DOCS_CONSISTENCY_TESTS.join(', ')}`);
+  }
 
   if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, `run_binaries=${value}\n`, 'utf8');
+    appendFileSync(env.GITHUB_OUTPUT, `run_binaries=${runBinaries}\ndocs_only=${docsOnly}\n`, 'utf8');
   }
 }
 

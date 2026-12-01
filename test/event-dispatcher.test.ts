@@ -305,7 +305,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 // ─── Imports (must be after mocks) ──────────────────────────────────────────
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
-import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
 import { writeGroupCollaborationMode } from '../src/services/group-collaboration-mode-store.js';
@@ -1238,6 +1238,18 @@ describe('startLarkEventDispatcher — connection wiring', () => {
     client.close();
     expect(capturedHandlers['im.message.receive_v1']).toBeTypeOf('function');
     expect(capturedHandlers['card.action.trigger']).toBeTypeOf('function');
+  });
+});
+
+describe('durable primary recovery scope', () => {
+  it.each([
+    [undefined, 'all'],
+    ['', 'all'],
+    ['all', 'all'],
+    ['unexpected', 'all'],
+    ['recent', 'recent'],
+  ] as const)('maps env %s to %s so only explicit recent narrows durable recovery', (value, expected) => {
+    expect(primaryIngressRecoveryScope(value)).toBe(expected);
   });
 });
 
@@ -2410,7 +2422,9 @@ describe('Lark event dispatcher — durable primary processor', () => {
     expect(recovery.client).toBe(client);
     await recovery.ready;
 
-    expect(mockListChats).toHaveBeenCalledTimes(3);
+    // Socket was already connected when leadership arrived: skip the redundant
+    // pre-ready pass and run only the post-ready scan + settle confirmation.
+    expect(mockListChats).toHaveBeenCalledTimes(2);
     expect(enqueuePrimaryRecovery).not.toHaveBeenCalled();
     leadership.abort();
     runtime.close();
@@ -2599,8 +2613,10 @@ describe('Lark event dispatcher — durable primary processor', () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await recovery.ready;
 
-      expect(mockListChatMessagesUntil).toHaveBeenCalledTimes(6);
-      expect(enqueuePrimary).toHaveBeenCalledTimes(4);
+      // Per-chat progress preserves the completed first pass and records the
+      // changed settle observation, so round 2 only re-verifies settle (4 scans).
+      expect(mockListChatMessagesUntil).toHaveBeenCalledTimes(4);
+      expect(enqueuePrimary).toHaveBeenCalledTimes(2);
       expect(enqueuePrimary).toHaveBeenCalledWith(expect.objectContaining({
         eventId: `im.message.receive_v1:${MY_APP_ID}:om_primary_delayed_history`,
       }));
@@ -2820,7 +2836,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
       expect(enqueuePrimaryControl).toHaveBeenCalledTimes(1);
       expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
         eventId: `card.action.trigger:${MY_APP_ID}:evt_${action}_1`,
-        partitionKey: `lark-session-control:${MY_APP_ID}:session-primary`,
+        partitionKey: `lark-session-control:${MY_APP_ID}:interactive:session-primary`,
       }));
       // The enqueued payload must already be normalized, including the nested
       // event of an envelope, because the durable ingress validates strictly.

@@ -22,7 +22,10 @@ import { join } from 'node:path';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from '../utils/child-env.js';
 
 import { readProcessStartIdentity } from '../utils/process-identity.js';
+import { darwinReadExecutableImage } from '../utils/darwin-libproc.js';
+import { isPrivateDarwinRuntimeFile } from '../utils/darwin-runtime-directory.js';
 import {
+  readRunningExeIdentity,
   resolveInstallIdentity,
   sameExecutableObject,
   type ExecutableIdentity,
@@ -167,7 +170,7 @@ export interface TraexRuntimeLease {
   markRunning(
     cliPid: number,
     cliStart?: string,
-    identity?: { comboKey?: string; installSignature?: string },
+    identity?: { comboKey?: string; installSignature?: string; validateContent?: () => boolean },
   ): Promise<void>;
   /** The process behind this lease does not run the object we registered.
    *  Downgrade the occupant to unknown so it blocks instead of authorizing a
@@ -289,17 +292,18 @@ function leaseFor(
     async markRunning(
       cliPid: number,
       cliStart?: string,
-      identity?: { comboKey?: string; installSignature?: string },
+      identity?: { comboKey?: string; installSignature?: string; validateContent?: () => boolean },
     ): Promise<void> {
-      await markTraexRuntimeRunning(domain, occupantId, {
+      const marked = await markTraexRuntimeRunning(domain, occupantId, {
         cliPid,
         ...(cliStart ? { cliStart } : {}),
         ...(snapshot.dir ? { snapshotDir: snapshot.dir } : {}),
         ...(identity?.comboKey ? { comboKey: identity.comboKey } : {}),
         ...(identity?.comboKey && identity.installSignature
           ? { installSignature: identity.installSignature } : {}),
+        ...(identity?.validateContent ? { validateContent: identity.validateContent } : {}),
       });
-      if (identity?.comboKey && snapshot.comboKey === '') snapshot.comboKey = identity.comboKey;
+      if (marked && identity?.comboKey && snapshot.comboKey === '') snapshot.comboKey = identity.comboKey;
     },
     async markUnknown(cliPid?: number, cliStart?: string): Promise<void> {
       await markTraexRuntimeUnknown(domain, occupantId, {
@@ -850,6 +854,52 @@ export async function captureTraexRunningContentIdentity(
     comboKey,
     ...(installSignature ? { installSignature } : {}),
   };
+}
+
+/**
+ * Reattach proof for a real native TRAE leaf, including Darwin. Keep this
+ * separate from generic install-watch identity: enabling shared-cache recovery
+ * must not enable automatic stale-process reclamation for other CLIs.
+ *
+ * A PID/birth tuple alone is insufficient: exec preserves both. Match the
+ * kernel's mapped vnode to the file we hash, then recheck after hashing and
+ * once more inside the registry write lock. A replaced/unlinked/unreadable
+ * image stays unknown rather than borrowing the current install's identity.
+ */
+export async function captureTraexRunningPidContentIdentity(
+  pid: number,
+  expectedStart?: string,
+): Promise<{ comboKey: string; installSignature?: string; validateContent: () => boolean } | undefined> {
+  if (!expectedStart || readProcessStartIdentity(pid) !== expectedStart) return undefined;
+  const readObject = (): { executable: ExecutableIdentity; birth: string } | undefined => {
+    if (process.platform !== 'darwin') {
+      const executable = readRunningExeIdentity(pid, expectedStart);
+      return executable ? { executable, birth: expectedStart } : undefined;
+    }
+    const image = darwinReadExecutableImage(pid);
+    if (!image || !isPrivateDarwinRuntimeFile(image.path)) return undefined;
+    const executable = resolveInstallIdentity(image.path);
+    if (!executable || BigInt.asUintN(32, BigInt(executable.dev)).toString() !== image.dev
+      || executable.ino !== image.ino) return undefined;
+    const after = darwinReadExecutableImage(pid);
+    if (!after || after.procStart !== image.procStart || after.path !== image.path
+      || after.dev !== image.dev || after.ino !== image.ino) return undefined;
+    return { executable, birth: image.procStart };
+  };
+  const original = readObject();
+  if (!original) return undefined;
+  const releaseDir = releaseDirForExecutable(original.executable.path);
+  const releaseSignature = computeTraexInstallSignature(releaseDir, original.executable.path);
+  if (!releaseSignature) return undefined;
+  const identity = await captureTraexRunningContentIdentity(original.executable);
+  const validateContent = (): boolean => {
+    if (readProcessStartIdentity(pid) !== expectedStart) return false;
+    if (computeTraexInstallSignature(releaseDir, original.executable.path) !== releaseSignature) return false;
+    const current = readObject();
+    return !!current && current.birth === original.birth
+      && sameExecutableObject(current.executable, original.executable);
+  };
+  return identity && validateContent() ? { ...identity, validateContent } : undefined;
 }
 
 /** Birth token for the worker's own daemon parent (used when reserving). */

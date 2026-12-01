@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { parse } from 'yaml';
 import { bunSuiteHash, parseBunRunnerArgs, selectBunShard } from '../scripts/bun-test-shards.mjs';
 import { mergeBunShardReports } from '../scripts/merge-bun-test-timings.mjs';
+import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 
 const names = Array.from({ length: 97 }, (_, i) => `test/file-${i}.test.ts`);
 
@@ -130,7 +131,17 @@ describe('Bun CI matrix and stable required check', () => {
     const run = shards.steps.find((step: { run?: string }) => step.run?.includes('--shard='));
     expect(run.run).toBe(`bun run test:bun -- --shard=\${{ matrix.shard }}/${count} --timings-output=artifacts/bun-shard-\${{ matrix.shard }}.json`);
     const upload = shards.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
-    expect(upload.if).toBe('always()');
+    const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    const uploadIf = unwrap(String(upload.if ?? ''));
+    // Must still invoke always() so partial timings upload even when a shard fails,
+    // while skipping cleanly on docs-only PR fast-path (when no Bun tests ran).
+    expect(uploadIf).toMatch(/\balways\s*\(\s*\)/);
+    const evalUpload = (docsOnly: string) => isTruthy(evaluateExpression(uploadIf, {
+      steps: { 'pr-gate': { outputs: { docs_only: docsOnly } } },
+    }, { format, always: () => true }));
+    expect(evalUpload('false')).toBe(true);
+    expect(evalUpload('')).toBe(true);
+    expect(evalUpload('true')).toBe(false);
     expect(upload.with.name).toBe('bun-test-timings-${{ matrix.shard }}');
     expect(upload.with.path).toBe('artifacts/bun-shard-${{ matrix.shard }}.json');
     expect(upload.with['if-no-files-found']).toBe('error');
@@ -147,9 +158,24 @@ describe('Bun CI matrix and stable required check', () => {
     expect(guard).toContain('${{ needs.bun-test-shards.result }}');
     expect(guard).toMatch(/^\s*success\) exit 0 ;;$/m);
     expect(guard).toMatch(/^\s*\*\).*exit 1 ;;$/m);
+    const download = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/download-artifact@'));
     const merge = aggregate.steps.find((step: { run?: string }) => step.run?.includes('merge-bun-test-timings'));
     expect(merge.run).toBe(`node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
     const upload = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
     expect(upload.with.overwrite).toBe(true);
+    // On docs-only PRs, shards skip running/uploading timings so the aggregator
+    // must skip download/merge/upload while still running full verification on
+    // normal PRs, master pushes, and fail-open (empty) outputs.
+    const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    for (const step of [download, merge, upload]) {
+      const expr = unwrap(String(step.if ?? ''));
+      expect(expr).toBeTruthy();
+      const evalStep = (docsOnly: string) => isTruthy(evaluateExpression(expr, {
+        steps: { 'pr-gate': { outputs: { docs_only: docsOnly } } },
+      }, { format }));
+      expect(evalStep('false')).toBe(true);
+      expect(evalStep('')).toBe(true);
+      expect(evalStep('true')).toBe(false);
+    }
   });
 });
