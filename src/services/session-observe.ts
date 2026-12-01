@@ -1,3 +1,5 @@
+import { normalizeSessionWaiting, type SessionWaiting } from '../core/session-wait-state.js';
+
 // Canonical worker/session observe projection.
 //
 // The `botmux observe` CLI uses this shape as the single, machine-readable fact
@@ -58,7 +60,10 @@ export type ObserveProbeStatus =
   | 'unauthorized'
   | 'unreachable'
   | 'not_found'
-  | 'daemon_offline';
+  | 'daemon_offline'
+  /** 指定的 Bot 不在本机 bots.json 里（多半在 federation 的另一台机器上）。
+   *  本机观察不到它，不代表它离线。 */
+  | 'not_hosted_here';
 
 export interface ObserveProbe {
   status: ObserveProbeStatus;
@@ -101,6 +106,7 @@ export interface ObserveTask {
 }
 
 export interface ObserveSession {
+  waiting?: SessionWaiting;
   executionActivity?: ExecutionActivity;
   schemaVersion: typeof OBSERVE_SCHEMA_VERSION;
   observedAt: number;
@@ -361,6 +367,10 @@ export function normalizeSessionRow(
   }
   if (hasRuntimeFacts && typeof row.pendingRepo === 'boolean') observe.pendingRepo = row.pendingRepo;
   if (hasRuntimeFacts && typeof row.tuiPromptActive === 'boolean') observe.tuiPromptActive = row.tuiPromptActive;
+  if (hasKnownStatus && status !== 'closed') {
+    const waiting = normalizeSessionWaiting(row.waiting, options.observedAt);
+    if (waiting) observe.waiting = waiting;
+  }
   if (hasRuntimeFacts && row.agentAttention && typeof row.agentAttention === 'object') {
     const att = row.agentAttention as { kind?: unknown; reason?: unknown; at?: unknown };
     if (typeof att.kind === 'string' && typeof att.reason === 'string' && typeof att.at === 'number') {
@@ -405,6 +415,7 @@ export function normalizeSessionRow(
 }
 
 export interface RawSessionRow {
+  waiting?: unknown;
   executionActivity?: unknown;
   sessionId?: unknown;
   larkAppId?: unknown;

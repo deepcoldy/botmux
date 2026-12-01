@@ -1,6 +1,7 @@
 /** Execute the real CLI command and message.get wrappers without booting the CLI
  * entry point. Only transport, session storage and daemon IPC are substituted. */
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
@@ -8,7 +9,7 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
-import { buildDispatchCompletionBrief, buildDispatchMessages, buildProjectDispatchSyncAction,
+import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
@@ -120,7 +121,8 @@ function harness(mode: Mode, options: {
     return controller.signal;
   });
   const state = {
-    parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchMessages, buildProjectDispatchSyncAction,
+    randomUUID,
+    parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
@@ -149,9 +151,6 @@ function harness(mode: Mode, options: {
     // pre-card shape (no attemptAt, no /dispatch-tree IPC). An explicit
     // taskTreeCardEnabled:true exercises the on path.
     isDispatchTaskTreeCardEnabled: () => options.taskTreeCardEnabled === true,
-    // Extracted cmdDispatch checks for a group-secretary patrol turn; these
-    // harness turns are ordinary bot turns, so no patrol root applies.
-    parseSecretaryPatrolRoot: () => undefined,
     loadSessions: () => new Map([
       ['source', {
         sessionId: 'source', chatId: 'oc_chat', larkAppId: 'cli_source',
@@ -667,5 +666,51 @@ describe('dispatch --into completion protocol gating', () => {
     });
     await h.run();
     expect(kickoffText(h)).not.toContain('botmux report --dispatch-root');
+  });
+});
+
+describe('kickoff completion protocol placement', () => {
+  const deliveryBody = (h: ReturnType<typeof harness>) => {
+    const call = h.postCurrentSessionDaemonRoute.mock.calls
+      .map(([input]) => input as { path: string; body: any })
+      .find(input => input.path === '/api/dispatch-user/deliver');
+    if (!call) throw new Error('no delivery request');
+    return call.body;
+  };
+  const postText = (json: string) => JSON.parse(json).zh_cn.content.flat()
+    .map((node: { tag: string; text?: string }) => node.text ?? '').join('\n');
+
+  it.each(['dispatch', 'into'] as const)('%s --bot-app posts the brief only and hands the protocol over as hidden context', async mode => {
+    // `--into` keeps the protocol only for a verified binding to this caller.
+    const secret = 'test-placement-binding-secret';
+    const h = harness(mode, mode === 'into' ? {
+      acceptance: 'accepted',
+      bindingSecret: secret,
+      dispatchRegistry: { om_existing: { reportBinding: createDispatchReportBinding(secret, {
+        dispatchRoot: 'om_existing', targetLarkAppId: 'cli_source', targetSessionId: 'source',
+        targetChatId: 'oc_chat', targetScope: 'thread', sourceName: '子任务', issuedAt: '2026-11-24T00:00:00.000Z',
+      }) } },
+    } : { acceptance: 'accepted' });
+    await h.run();
+    const body = deliveryBody(h);
+    expect(postText(body.visibleContent)).toContain('完成任务');
+    expect(postText(body.visibleContent)).not.toContain('完成回报');
+    expect(postText(body.visibleContent)).not.toContain('botmux report');
+    expect(body.completionProtocol).toEqual({ dispatchRoot: h.root, resultDelivery: 'relay', sameTopicSendEnabled: false });
+    // An older source daemon ignores the new fields and posts `content`: the
+    // protocol must still be there, so a deploy skew never loses it.
+    expect(postText(body.content)).toContain(`botmux report --dispatch-root ${h.root}`);
+  });
+
+  it.each(['dispatch', 'into'] as const)('%s legacy --bot (possibly another machine) keeps the visible footer', async mode => {
+    const h = harness(mode);
+    await h.run();
+    const body = deliveryBody(h);
+    // No hidden protocol: a registered root posts `content` (inline footer);
+    // the brief-only copy is used only when the root is not a dispatch at all.
+    expect(body.completionProtocol).toBeUndefined();
+    expect(postText(body.visibleContent)).not.toContain('完成回报');
+    expect(postText(body.content)).toContain('— 完成回报 —');
+    expect(postText(body.content)).toContain('--legacy-dispatch');
   });
 });
