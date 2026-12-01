@@ -58,7 +58,10 @@ describe('worker memory admission', () => {
         platform: 'linux', totalMemoryBytes: 3 * GIB,
         readFile: path => {
           if (path === '/sys/fs/cgroup/memory.max') throw Object.assign(new Error('missing root limit'), { code: 'ENOENT' });
-          return fixtureReader(files)(path);
+          if (path in files) return files[path]!;
+          // Real readFileSync reports ENOENT for absent files (e.g. the
+          // non-root-only cgroup.events probe at the genuine v2 root).
+          throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
         },
       });
       expect(pressure).toMatchObject({ availableMemoryBytes: GIB / 4,
@@ -87,6 +90,86 @@ describe('worker memory admission', () => {
     });
     expect(pressure.availableMemorySource).toBe('unavailable');
     expect(pressure.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('does not treat a cgroup-namespace root carrying cgroup.events as the real v2 root', () => {
+    // A child cgroup namespace or delegated bind mount can report mountinfo
+    // root `/` while the mount point is a non-root cgroup: the non-root-only
+    // cgroup.events file exists there (verified on kernel 5.15: the genuine
+    // root lacks both memory.max and cgroup.events; a child has cgroup.events
+    // even without the memory controller). Hidden ancestor limits still apply,
+    // so host metrics must not be substituted.
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': '0::/\n',
+      '/proc/self/mountinfo': '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+      '/sys/fs/cgroup/cgroup.events': 'populated 1\nfrozen 0\n',
+      '/proc/meminfo': 'MemAvailable: 1048576 kB\n',
+      '/proc/pressure/memory': 'full avg10=99.00 avg60=0.00 avg300=0.00 total=0\n',
+    };
+    const reads: string[] = [];
+    const pressure = readHostMemoryPressure({
+      platform: 'linux', totalMemoryBytes: 8 * GIB,
+      readFile: path => {
+        reads.push(path);
+        if (path === '/sys/fs/cgroup/memory.max') {
+          throw Object.assign(new Error('missing root limit'), { code: 'ENOENT' });
+        }
+        if (path in files) return files[path]!;
+        throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.memoryFullAvg10Source).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+    expect(reads).not.toContain('/proc/meminfo');
+    expect(reads).not.toContain('/proc/pressure/memory');
+  });
+
+  it.each([
+    {
+      name: 'delegated v1 memory mount with a finite leaf limit',
+      cgroup: '0::/\n4:memory:/docker/demo\n',
+      mountinfo: '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n'
+        + '30 29 0:30 /docker /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n',
+      v1LimitPath: '/sys/fs/cgroup/memory/demo/memory.limit_in_bytes',
+      v1Limit: String(8 * GIB),
+    },
+    {
+      name: 'v1 root memory limit unreadable (EACCES)',
+      cgroup: '0::/\n9:memory:/\n',
+      mountinfo: '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n'
+        + '30 29 0:31 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n',
+      v1LimitPath: '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+      v1Limit: undefined as string | undefined,
+    },
+  ])('keeps host metrics off when v2 proves unlimited but v1 is unavailable: $name', shape => {
+    const files: Record<string, string> = {
+      '/proc/self/cgroup': shape.cgroup,
+      '/proc/self/mountinfo': shape.mountinfo,
+      '/proc/meminfo': 'MemAvailable: 1048576 kB\n',
+      '/proc/pressure/memory': 'full avg10=99.00 avg60=0.00 avg300=0.00 total=0\n',
+    };
+    if (shape.v1Limit !== undefined) files[shape.v1LimitPath] = shape.v1Limit;
+    const reads: string[] = [];
+    const pressure = readHostMemoryPressure({
+      platform: 'linux', totalMemoryBytes: 8 * GIB,
+      readFile: path => {
+        reads.push(path);
+        if (path === '/sys/fs/cgroup/memory.max') {
+          throw Object.assign(new Error('missing v2 root limit'), { code: 'ENOENT' });
+        }
+        if (path === shape.v1LimitPath && shape.v1Limit === undefined) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+        if (path in files) return files[path]!;
+        throw Object.assign(new Error(`ENOENT: no such file: ${path}`), { code: 'ENOENT' });
+      },
+    });
+    expect(pressure.availableMemorySource).toBe('unavailable');
+    expect(pressure.memoryFullAvg10Source).toBe('unavailable');
+    expect(pressure.warnings.length).toBeGreaterThan(0);
+    expect(reads).not.toContain('/proc/meminfo');
+    expect(reads).not.toContain('/proc/pressure/memory');
   });
 
   it('parses host MemAvailable and memory full PSI fixtures', () => {
