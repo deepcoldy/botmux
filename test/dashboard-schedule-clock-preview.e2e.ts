@@ -2,10 +2,18 @@ import { existsSync, readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 const origin = 'http://schedule-clock-preview.test';
 const untimed = '2028-05-15T10:00';
 const timed = `${untimed}+08:00`;
+
+// 交互锚点文案一律取真实 zh translator 的键值，改措辞不会让行为测试变红；
+// 浏览器上下文固定 en-US，使预览里的日期时间格式断言保持稳定。
+const zhTr = createDashboardTranslator('zh');
+const HOST_CLOCK_HELP = zhTr('schedules.form.hostClockHelp');
+const SCHEDULE_HELP_PLACEHOLDER = zhTr('schedules.form.scheduleHelp');
+const SAVE_BUTTON_LABEL = zhTr('schedules.form.save');
 
 describe('one-shot schedule clock preview in Chromium', () => {
   let browser: Browser;
@@ -66,16 +74,19 @@ describe('one-shot schedule clock preview in Chromium', () => {
     'leaves unqualified %s to the host instead of showing an instant computed by the browser',
     async input => {
       const dialog = page.locator('.schedule-form-dialog[open]');
-      const field = dialog.getByPlaceholder(/每日9:00/);
+      const field = dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER);
       await field.fill(input);
-      await dialog.getByText(/由 Botmux 宿主时区解释/).waitFor({ timeout: 3500 });
+      await dialog.getByText(HOST_CLOCK_HELP).waitFor({ timeout: 3500 });
       expect(await dialog.locator('.schedule-form-preview').count()).toBe(0);
-      const help = await field.evaluate(element => document.getElementById(element.getAttribute('aria-describedby') ?? '')?.textContent);
-      expect(help).toContain('由 Botmux 宿主时区解释');
+      const described = await field.evaluate(element => {
+        const id = element.getAttribute('aria-describedby');
+        return id ? document.getElementById(id)?.textContent ?? '' : '';
+      });
+      expect(described).toContain(HOST_CLOCK_HELP);
       if (process.env.BOTMUX_SCHEDULE_CLOCK_SCREENSHOT && input === untimed) {
         await dialog.screenshot({ path: process.env.BOTMUX_SCHEDULE_CLOCK_SCREENSHOT, animations: 'disabled' });
       }
-      await dialog.getByRole('button', { name: '保存', exact: true }).click();
+      await dialog.getByRole('button', { name: SAVE_BUTTON_LABEL, exact: true }).click();
       await expect.poll(() => requested.length).toBe(1);
       expect(requested[0]).toMatchObject({ schedule: input });
     },
@@ -85,14 +96,21 @@ describe('one-shot schedule clock preview in Chromium', () => {
     [timed, '5/15/2028, 10:00:00 AM'],
     ['2028-05-15T02:00:00Z', '5/15/2028, 10:00:00 AM'],
     ['2028-05-15', '5/15/2028, 8:00:00 AM'],
+    // 显式 GMT/UTC 小时偏移与命名时区：Date 与服务端解析均为确定瞬时，
+    // 不得回退成「宿主时区解释」提示（R2 回归）。
+    ['2028-05-15 10:00:00 GMT+8', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+08', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 UTC+8', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT-5', '5/15/2028, 11:00:00 PM'],
+    ['2028-05-15 10:00:00 PST', '5/16/2028, 2:00:00 AM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
     const dialog = page.locator('.schedule-form-dialog[open]');
-    await dialog.getByPlaceholder(/每日9:00/).fill(input);
+    await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);
     const preview = dialog.locator('.schedule-form-preview');
     await preview.waitFor({ timeout: 3500 });
     expect(await preview.textContent()).toContain(shown);
-    expect(await dialog.getByText(/由 Botmux 宿主时区解释/).count()).toBe(0);
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    expect(await dialog.getByText(HOST_CLOCK_HELP, { exact: true }).count()).toBe(0);
+    await dialog.getByRole('button', { name: SAVE_BUTTON_LABEL, exact: true }).click();
     await expect.poll(() => requested.length).toBe(1);
     expect(requested[0]).toMatchObject({ schedule: input });
   });

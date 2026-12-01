@@ -1050,6 +1050,26 @@ const DURATION_UNIT_MS: Record<string, number> = {
   d: 86_400_000,
 };
 
+/**
+ * 判定日期时间输入是否自带确定时区契约（即 `new Date(s)` 会解析为绝对瞬时）。
+ * 分类与服务端 `parseSchedule` 的 ISO 分支（src/core/scheduler.ts）对齐：
+ * 纯日期按 UTC；结尾带 `Z`、`±HH:MM`/`±HHMM`、`GMT`/`UTC`/`UT` 后接小时
+ * 偏移（`GMT+8`、`GMT+08`、`UTC+08:00`、`GMT+0800` 等），以及 Date 旧版
+ * 解析接受的命名时区后缀（`PST`/`EST`/`CST`…）都是确定瞬时。不带偏移的
+ * 「日期+时间」由服务端按宿主本地时区解析，前端不能用浏览器时区算预览，
+ * 调用方据此走 `usesHostClock` 提示。
+ * 前提：调用方已确认 `new Date(s)` 有效——个别形态（如 `T10:00GMT+8`
+ * 直接拼接）正则命中但 Date 解析失败，仍会落到格式错误分支。
+ */
+export function scheduleInputHasInstant(s: string): boolean {
+  return (
+    /^\d{4}-\d{2}-\d{2}$/.test(s) ||
+    /(?:Z|GMT|UTC|UT)(?:[+-]\d{1,2}(?::?\d{2})?)?$/i.test(s) ||
+    /[+-]\d{1,2}(?::?\d{2})?$/.test(s) ||
+    /[A-Z]{2,6}$/i.test(s)
+  );
+}
+
 export function checkSchedule(
   input: string,
   tr: ReturnType<typeof useT>,
@@ -1086,8 +1106,7 @@ export function checkSchedule(
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
-      const hasInstant = /^\d{4}-\d{2}-\d{2}$/.test(s) || /(?:Z|GMT|UTC|[+-]\d{2}:?\d{2})$/i.test(s);
-      if (!hasInstant) return { ok: true, usesHostClock: true };
+      if (!scheduleInputHasInstant(s)) return { ok: true, usesHostClock: true };
       return { ok: true, preview: fmtScheduleDate(dt.toISOString(), timeZone) };
     }
   }

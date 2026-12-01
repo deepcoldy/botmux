@@ -13,6 +13,7 @@ import {
   isSchedulePreconditionAbsolutePath,
   isSchedulePreconditionPathWithinTrustedRoot,
   schedulePreconditionFileExamplePath,
+  scheduleInputHasInstant,
   scheduleRunTargetResults,
   scheduleRunHistoryForBackdrop,
   schedulePreconditionEditorInitialState,
@@ -99,6 +100,40 @@ describe('dashboard schedules React page helpers', () => {
     '工作日每天 09:00',
   ])('accepts the server-supported Chinese schedule prefix %s', input => {
     expect(checkSchedule(input, tr, 'Asia/Shanghai').ok).toBe(true);
+  });
+
+  it.each([
+    ['2028-05-15', true],
+    ['2028-05-15T10:00Z', true],
+    ['2028-05-15T10:00+08:00', true],
+    ['2028-05-15T10:00+0800', true],
+    ['2028-05-15 10:00:00 GMT+8', true],
+    ['2028-05-15 10:00:00 GMT+08', true],
+    ['2028-05-15 10:00:00 UTC+8', true],
+    ['2028-05-15 10:00:00 GMT+0800', true],
+    ['2028-05-15 10:00:00 GMT-5', true],
+    ['2028-05-15 10:00:00 PST', true],
+    ['2028-05-15T10:00', false],
+    ['2028-05-15 10:00:00', false],
+    ['2028-05-15T10:00:00', false],
+  ])('scheduleInputHasInstant classifies %s as instant=%s', (input, expected) => {
+    expect(scheduleInputHasInstant(input)).toBe(expected);
+  });
+
+  it('routes explicit legacy zone forms to a preview and naive date-time to host clock', () => {
+    for (const input of [
+      '2028-05-15 10:00:00 GMT+8',
+      '2028-05-15 10:00:00 UTC+8',
+      '2028-05-15 10:00:00 PST',
+    ]) {
+      const result = checkSchedule(input, tr, 'Asia/Shanghai');
+      expect(result.ok).toBe(true);
+      expect(result.usesHostClock).toBeUndefined();
+      expect(result.preview).toBeTruthy();
+    }
+    const naive = checkSchedule('2028-05-15T10:00', tr, 'Asia/Shanghai');
+    expect(naive).toMatchObject({ ok: true, usesHostClock: true });
+    expect(naive.preview).toBeUndefined();
   });
 
   it('lets an unchanged legacy schedule save while still rejecting a new unknown value', () => {
