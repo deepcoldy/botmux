@@ -11,6 +11,8 @@ describe('dashboard history pagination in Chromium', () => {
   let browser: Browser;
   let page: Page;
   let script: string;
+  let failSingleSessionRead = false;
+  let holdSingleSessionRead: Promise<void> | undefined;
   const requests: string[] = [];
   const rows = Array.from({ length: 2098 }, (_, index) => ({
     sessionId: `s-${String(index).padStart(4, '0')}`,
@@ -47,6 +49,10 @@ describe('dashboard history pagination in Chromium', () => {
       if (url.pathname === '/style.css') return route.fulfill({ contentType: 'text/css', body: readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8') });
       if (url.pathname === '/api/sessions') {
         requests.push(url.search);
+        if (url.searchParams.get('view') === 'single') {
+          await holdSingleSessionRead;
+          if (failSingleSessionRead) return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+        }
         return route.fulfill({ json: selectSessionPage(rows, url.searchParams) });
       }
       return route.fulfill({ json: { bots: [], groups: [], failures: [], sessions: [], schedules: [] } });
@@ -55,8 +61,61 @@ describe('dashboard history pagination in Chromium', () => {
 
   afterAll(async () => { await browser?.close(); });
 
+  it('keeps the session list usable and lets users dismiss an unavailable link', async () => {
+    await page.goto('http://pagination.test/#/sessions?session=missing-history&from=fixture');
+    const hint = page.getByText('无法查看链接指向的会话。');
+    await hint.waitFor({ timeout: 3000 });
+    await page.getByRole('button', { name: '忽略会话链接' }).click();
+    await hint.waitFor({ state: 'hidden' });
+    expect(new URL(page.url()).hash).toBe('#/sessions?from=fixture');
+    expect(await page.getByRole('searchbox').isVisible()).toBe(true);
+  });
+
+  it('offers a targeted retry after the link lookup fails and opens the same session', async () => {
+    requests.length = 0;
+    failSingleSessionRead = true;
+    await page.goto('http://pagination.test/#/sessions?session=s-0069');
+    await page.reload();
+    const retry = page.getByRole('button', { name: '重试打开会话' });
+    await retry.waitFor({ timeout: 3000 });
+    expect(new URL(page.url()).hash).toBe('#/sessions?session=s-0069');
+    if (process.env.BOTMUX_DEEP_LINK_SCREENSHOT) {
+      const path = process.env.BOTMUX_DEEP_LINK_SCREENSHOT;
+      mkdirSync(dirname(path), { recursive: true });
+      await page.screenshot({ path });
+    }
+    failSingleSessionRead = false;
+    await retry.click();
+    await page.getByText('Fixture session 69', { exact: true }).first().waitFor();
+    expect(requests.filter(query => query === '?view=single&sessionId=s-0069')).toHaveLength(2);
+    expect(await retry.count()).toBe(0);
+  });
+
+  it('does not open a dismissed link when its successful response arrives late', async () => {
+    requests.length = 0;
+    let releaseRead!: () => void;
+    holdSingleSessionRead = new Promise(resolve => { releaseRead = resolve; });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0070&from=fixture');
+      await page.reload();
+      await expect.poll(() => requests).toContain('?view=single&sessionId=s-0070');
+      await page.getByRole('button', { name: '忽略会话链接' }).click();
+      releaseRead();
+      await page.waitForFunction(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.has('s-0070'));
+      expect(await page.getByRole('dialog').filter({ hasText: 'Fixture session 70' }).count()).toBe(0);
+      expect(await page.locator('.sessions-link-feedback').count()).toBe(0);
+      expect(new URL(page.url()).hash).toBe('#/sessions?from=fixture');
+    } finally {
+      releaseRead();
+      holdSingleSessionRead = undefined;
+    }
+  });
+
   it('starts with 69 active and 50 closed rows, loads one history page per click, and resolves old deep links', async () => {
+    requests.length = 0;
+    failSingleSessionRead = false;
     await page.goto('http://pagination.test/#/sessions');
+    await page.reload();
     const more = page.getByRole('button', { name: '加载更早的已关闭会话' });
     await more.waitFor();
     expect(requests).toEqual(['?view=board']);

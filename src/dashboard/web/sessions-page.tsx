@@ -126,6 +126,7 @@ type SessionRow = Record<string, any> & { sessionId: string; status: string };
 type FiltersState = SessionRowFilters;
 
 type ChatFilterOption = { value: string; label: string };
+type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
@@ -2061,11 +2062,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
-  useEffect(() => {
-    if (bootstrapped && drawerSessionId) {
-      void store.ensureSession(drawerSessionId).catch(() => toast(t('sessions.historyLoadError')));
-    }
-  }, [bootstrapped, drawerSessionId, sessionSnapshotVersion]);
+  const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
+  const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
   /** Load another history page without changing the active-session snapshot. */
   const loadMoreHistory = async (): Promise<void> => {
@@ -2171,6 +2169,32 @@ export function SessionsPage(): React.JSX.Element {
   }, [filters, sortDir, sortKey]);
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
+  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const drawerResolved = drawerRow !== null;
+  useEffect(() => {
+    if (!drawerSessionId || drawerResolved) {
+      setSessionLink(null);
+      return;
+    }
+    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (!bootstrapped) return;
+
+    let active = true;
+    void store.ensureSession(drawerSessionId).then(() => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+      }
+    }, () => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      }
+    });
+    return () => { active = false; };
+  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  const closeDetails = useCallback(() => {
+    setDrawerSessionId(null);
+    clearHashQueryParam('session');
+  }, []);
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2870,7 +2894,6 @@ export function SessionsPage(): React.JSX.Element {
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
-  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
     setCreateLoading(false);
@@ -2939,6 +2962,18 @@ export function SessionsPage(): React.JSX.Element {
       </div>
 
       <DocCommentFailures />
+
+      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+        <div className="sessions-link-feedback">
+          <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
+          {sessionLink.state !== 'loading' ? (
+            <button type="button" onClick={() => setSessionLinkAttempt(attempt => attempt + 1)}>
+              {t('sessions.link.retry')}
+            </button>
+          ) : null}
+          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+        </div>
+      ) : null}
 
       <div className="session-runtime-stats" aria-live="polite">
         <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
@@ -3057,10 +3092,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <SessionDetailsDrawer
         row={drawerRow}
-        onClose={() => {
-          setDrawerSessionId(null);
-          clearHashQueryParam('session');
-        }}
+        onClose={closeDetails}
         locateSession={locateSession}
         openHistory={openHistoryModal}
         resumeSession={resumeSession}
