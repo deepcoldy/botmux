@@ -3,6 +3,7 @@
  * context-rewind module; daemon collaborators mocked (same harness as
  * command-retry.test.ts).
  */
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
