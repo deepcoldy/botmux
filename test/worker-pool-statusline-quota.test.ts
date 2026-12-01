@@ -619,20 +619,33 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
     });
   });
 
-  it('recovers Claude context from transcript + statusline window when statusline reports placeholder 0% and renders token counts', async () => {
+  it('recovers same-session proxy placeholder 0%, blocks /clear cross-session leakage, and renders token-only quota', async () => {
     const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
     const claudeBase = { context: { usedTokens: 265_921 }, tokens: { in: 8_100_000, out: 29_200 } };
     vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue(claudeBase as any);
     vi.spyOn(botRegistry, 'getBot').mockReturnValue({
       config: { cliId: 'claude-code', name: 'claude' },
     } as any);
-    const ds = { larkAppId: 'cli_claude_proxy', session: { sessionId: 's-placeholder-zero' }, workingDir: '/repo' } as any;
+    const ds = {
+      larkAppId: 'cli_claude_proxy',
+      session: { sessionId: 's-placeholder-zero', cliSessionId: 'native-old' },
+      workingDir: '/repo',
+    } as any;
     const now = Date.now();
 
-    // Case 1: already-persisted placeholder contextPercent=0 without contextUsedTokens
-    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', {
-      ts: now, contextPercent: 0, contextWindowTokens: 1_000_000, model: 'proxy/custom-model',
-    });
+    // Case 1: Same native session receives proxy placeholder all-zero usage → recovers 265.9K/1M (27%)
+    const sameSessionPlaceholder = parseStatuslinePayload({
+      session_id: 'native-old',
+      transcript_path: '/home/u/.claude/projects/repo/native-old.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, now)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', sameSessionPlaceholder);
     const recoveredFromZero = getDaemonSessionUsageSnapshot(ds, 'claude-code');
     expect(recoveredFromZero.quota).toEqual({
       contextPercent: 27,
@@ -642,9 +655,71 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
     expect(cardUsageFooterSegment(recoveredFromZero, 'zh', 'streaming'))
       .toBe('ctx 265.9K/1M (27%) · 累计 ↑8.1M ↓29.2K');
 
-    // Case 2: fresh statusline snapshot with same-source contextUsedTokens
+    // Case 2: `/clear` rotated to `native-new` with `current_usage: null, used_percentage: 0`
+    // while daemon still reads old `native-old` transcript (265,921) → shows `ctx 0%` and clears stale context
+    const clearZeroFrame = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: { used_percentage: 0, context_window_size: 1_000_000, current_usage: null },
+    }, now + 1000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearZeroFrame);
+    const clearedZero = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(clearedZero.context).toBeNull();
+    expect(clearedZero.quota).toEqual({ contextPercent: 0, contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(clearedZero, 'zh', 'footer')).toBe('ctx 0%');
+
+    // Case 3: `/clear` rotated to `native-new` with `current_usage: null, used_percentage: null`
+    // → clears stale old transcript context so footer omits ctx instead of showing `上下文 265.9K`
+    const clearNullFrame = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: { used_percentage: null, context_window_size: 1_000_000, current_usage: null },
+    }, now + 2000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearNullFrame);
+    const clearedNull = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(clearedNull.context).toBeNull();
+    expect(cardUsageFooterSegment(clearedNull, 'zh', 'footer')).toBeNull();
+
+    // Case 4: `/clear` rotated to `native-new` and emitted all-zero `current_usage` during overlap window
+    // → session mismatch blocks fallback AND clears stale context
+    const clearPlaceholderOverlap = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, now + 3000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearPlaceholderOverlap);
+    const overlapSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(overlapSnap.context).toBeNull();
+    expect(overlapSnap.quota).toEqual({ contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(overlapSnap, 'zh', 'footer')).toBeNull();
+
+    // Case 5: Token-only statusline (`current_usage.input_tokens = 4096`, no percent/window)
+    // → renders same-source `ctx 4.1K`, never falls back to stale transcript `上下文 265.9K`
+    const tokenOnlyFrame = parseStatuslinePayload({
+      session_id: 'native-old',
+      model: { id: 'proxy/custom-model' },
+      context_window: { current_usage: { input_tokens: 4_096 } },
+    }, now + 4000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', tokenOnlyFrame);
+    const tokenOnlySnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(tokenOnlySnap.quota).toEqual({ contextUsedTokens: 4_096 });
+    expect(cardUsageFooterSegment(tokenOnlySnap, 'zh', 'footer')).toBe('ctx 4.1K');
+
+    // Case 6: Fresh statusline snapshot with same-source contextUsedTokens + percent + window
     writeStatuslineSnapshot(dataDir, 's-placeholder-zero', {
-      ts: now + 1000, contextPercent: 6.1, contextUsedTokens: 61_458, contextWindowTokens: 1_000_000, model: 'proxy/custom-model',
+      ts: now + 5000,
+      claudeSessionId: 'native-old',
+      contextPercent: 6.1,
+      contextUsedTokens: 61_458,
+      contextWindowTokens: 1_000_000,
+      model: 'proxy/custom-model',
     });
     const withTokens = getDaemonSessionUsageSnapshot(ds, 'claude-code');
     expect(withTokens.quota).toEqual({

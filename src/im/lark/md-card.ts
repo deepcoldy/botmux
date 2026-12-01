@@ -772,8 +772,14 @@ export function contextOverCompactThreshold(
  *  {@link contextOverCompactThreshold} can never disagree on the value. */
 export function contextPercentUsed(usage: CardUsageSnapshot): number | undefined {
   // statusline 给的 contextPercent 优先（Claude Code 的 transcript 本身没有窗口字段，
-  // 这是它唯一的百分比来源）；其余 CLI 仍走 transcript 的 percentUsed。
-  const pct = usage.quota?.contextPercent ?? usage.context?.percentUsed;
+  // 这是它唯一的百分比来源）；当 quota 仅携带同源 contextUsedTokens（缺 contextPercent）时，
+  // 不回退到不同来源的 usage.context.percentUsed，避免把两套口径混拼。
+  const hasQuotaTokens = usage.quota != null
+    && isNonNegativeFinite(usage.quota.contextUsedTokens)
+    && usage.quota.contextUsedTokens > 0;
+  const pct = hasQuotaTokens
+    ? usage.quota?.contextPercent
+    : (usage.quota?.contextPercent ?? usage.context?.percentUsed);
   return isNonNegativeFinite(pct)
     ? Math.min(100, Math.round(pct))
     : undefined;
@@ -792,22 +798,25 @@ export function cardUsageFooterSegment(
 ): string | null {
   const parts: string[] = [];
   const quota = usage.quota ?? undefined;
+  const quotaUsedTokens = quota && isNonNegativeFinite(quota.contextUsedTokens) && quota.contextUsedTokens > 0
+    ? quota.contextUsedTokens
+    : undefined;
   const quotaPct = quota ? contextPercentUsed(usage) : undefined;
-  if (quota && quotaPct !== undefined) {
+  if (quota && (quotaUsedTokens !== undefined || quotaPct !== undefined)) {
     // statusline 路径（Claude Code / Antigravity）：
-    // 当 statusline 同源提供了 contextUsedTokens（或经同一口径从 transcript + statusline 窗口回退）
-    // 时，渲染 `ctx 265.9K/1M (27%)`（无窗口时 `ctx 265.9K (27%)`），既展示真实 token 量又避免
-    // 与不同口径的 transcript 混排；缺省时保持纯百分比 `ctx 23%`。「建议压缩」提示同源同阈值。
+    // 当 statusline 同源提供了 contextUsedTokens（或经同一会话 transcript + statusline 窗口回退）
+    // 时，渲染 `ctx 265.9K/1M (27%)`（缺窗口时 `ctx 265.9K (27%)`，缺百分比时 `ctx 4.1K`），
+    // 不回落到不同来源的 transcript 绝对值；缺省时保持纯百分比 `ctx 23%`。「建议压缩」提示同源同阈值。
     const overThreshold = contextOverCompactThreshold(usage, opts?.compactHintThreshold);
-    const usedTokens = quota.contextUsedTokens;
     const windowTokens = quota.contextWindowTokens;
     let ctxText: string;
-    if (isNonNegativeFinite(usedTokens) && usedTokens > 0) {
-      const used = compactTokenCount(usedTokens);
+    if (quotaUsedTokens !== undefined) {
+      const used = compactTokenCount(quotaUsedTokens);
       const windowSuffix = isNonNegativeFinite(windowTokens) && windowTokens > 0
         ? `/${compactTokenCount(windowTokens)}`
         : '';
-      ctxText = `${t('card.usage.ctx', undefined, locale)} ${used}${windowSuffix} (${quotaPct}%)`;
+      const percentSuffix = quotaPct !== undefined ? ` (${quotaPct}%)` : '';
+      ctxText = `${t('card.usage.ctx', undefined, locale)} ${used}${windowSuffix}${percentSuffix}`;
     } else {
       ctxText = `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`;
     }

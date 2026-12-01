@@ -17,7 +17,7 @@
  * dataDir 由调用方传入（daemon 用 config.session.dataDir，CLI 用 resolveDataDir()）。
  */
 import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 
 export interface StatuslineSnapshot {
@@ -27,6 +27,10 @@ export interface StatuslineSnapshot {
   contextUsedTokens?: number;
   /** context_window.context_window_size（token）。 */
   contextWindowTokens?: number;
+  /** Claude Code 显式上报 `context_window.current_usage: null`（新会话或 `/clear` 后的真实空上下文）。 */
+  contextEmpty?: boolean;
+  /** Claude Code 收到代理/网关中间步全 0 占位 usage（`current_usage` 输入项求和为 0 且 `used_percentage === 0`）。 */
+  contextPlaceholderZero?: boolean;
   /** rate_limits.five_hour.used_percentage，0–100。 */
   fiveHourPercent?: number;
   /** rate_limits.five_hour.resets_at，已换算为毫秒。 */
@@ -394,13 +398,25 @@ export function parseStatuslinePayload(raw: unknown, now: number = Date.now()): 
   const validWindowTokens = windowTokens !== undefined && windowTokens > 0 ? Math.round(windowTokens) : undefined;
   const rawContextPercent = percent(cw?.used_percentage);
   const currentUsageTokens = parseContextCurrentUsageTokens(cw);
+  // Claude Code 在新会话或 `/clear` 轮换到空上下文时显式发送 `current_usage: null`。
+  // 这是合法的真实空上下文，必须与代理全 0 占位区分开，禁止被旧 transcript 覆盖。
+  const isExplicitEmptyContext = !isAntigravity
+    && cw !== undefined
+    && Object.prototype.hasOwnProperty.call(cw, 'current_usage')
+    && cw.current_usage === null;
   // 两类占位 0% 不应覆盖真实上下文：
   //  1. Antigravity 启动/恢复早期模型窗口未就绪时会报 context_window_size=0, used_percentage=0；
-  //  2. Claude Code 经代理/网关在中间步收到全 0 占位 usage（current_usage 的 input/cache 均为 0）
-  //     时会算出 used_percentage=0；真实 LLM 请求的输入 token 必 > 0，跳过该占位帧让读取端
-  //     沿用 transcript 的最近有效 usedTokens + statusline 的 contextWindowTokens。
-  const isPlaceholderZeroContext = (isAntigravity && validWindowTokens === undefined)
-    || (currentUsageTokens === 0 && rawContextPercent === 0);
+  //  2. Claude Code 经代理/网关在中间步收到全 0 占位 usage（current_usage 为对象且 input/cache 均为 0）
+  //     时会算出 used_percentage=0；真实 LLM 请求的输入 token 必 > 0，跳过该占位帧并标记
+  //     contextPlaceholderZero，让读取端在核验同一 native session 后沿用 transcript 有效用量。
+  const isProxyPlaceholderZero = !isAntigravity && currentUsageTokens === 0 && rawContextPercent === 0;
+  const isPlaceholderZeroContext = (isAntigravity && validWindowTokens === undefined) || isProxyPlaceholderZero;
+  if (isExplicitEmptyContext) {
+    snap.contextEmpty = true;
+  }
+  if (isProxyPlaceholderZero) {
+    snap.contextPlaceholderZero = true;
+  }
   if (!isPlaceholderZeroContext) {
     set('contextPercent', rawContextPercent);
     if (currentUsageTokens !== undefined && currentUsageTokens > 0) {
@@ -458,6 +474,8 @@ function readSnapshotFile(path: string): StatuslineSnapshot | undefined {
   if (ut !== undefined && ut > 0) snap.contextUsedTokens = Math.round(ut);
   const wt = finiteNumber(o.contextWindowTokens);
   if (wt !== undefined && wt > 0) snap.contextWindowTokens = wt;
+  if (o.contextEmpty === true) snap.contextEmpty = true;
+  if (o.contextPlaceholderZero === true) snap.contextPlaceholderZero = true;
   if (p(o.fiveHourPercent) !== undefined) snap.fiveHourPercent = p(o.fiveHourPercent);
   if (ms(o.fiveHourResetsAtMs) !== undefined) snap.fiveHourResetsAtMs = ms(o.fiveHourResetsAtMs);
   if (o.fiveHourResetRelative === true) snap.fiveHourResetRelative = true;
@@ -528,20 +546,75 @@ export function removeStatuslineDir(dataDir: string, sessionId: string): void {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort */ }
 }
 
+export interface StatuslineClaudeSessionIdentity {
+  claudeSessionId?: string;
+  transcriptPath?: string;
+}
+
+export type StatuslineSessionRelation = 'match' | 'mismatch' | 'unknown';
+
+function claudeSessionIdFromTranscriptPath(transcriptPath: string | undefined): string | undefined {
+  const trimmed = nonEmptyString(transcriptPath);
+  if (!trimmed) return undefined;
+  const base = basename(trimmed);
+  if (!/\.jsonl$/i.test(base)) return undefined;
+  return nonEmptyString(base.slice(0, -'.jsonl'.length));
+}
+
+function normalizePathForCompare(transcriptPath: string | undefined): string | undefined {
+  const trimmed = nonEmptyString(transcriptPath);
+  return trimmed ? resolve(trimmed) : undefined;
+}
+
+/**
+ * 判断 statusline 快照与 transcript 读取侧是否属于同一个 Claude native session：
+ * - 任一可比对维度（`transcriptPath` 或 `claudeSessionId`）冲突 ⇒ `'mismatch'`（例如 `/clear` 轮换交叠窗口）；
+ * - 无冲突且至少有一个维度正向一致 ⇒ `'match'`；
+ * - 任一侧缺少原生身份信息 ⇒ `'unknown'`（fallback 侧 fail-closed，不放行跨会话回退）。
+ */
+export function classifyStatuslineClaudeSession(
+  snap: Pick<StatuslineSnapshot, 'claudeSessionId' | 'transcriptPath'> | undefined,
+  target: StatuslineClaudeSessionIdentity | undefined,
+): StatuslineSessionRelation {
+  if (!snap || !target) return 'unknown';
+  const snapPath = normalizePathForCompare(snap.transcriptPath);
+  const targetPath = normalizePathForCompare(target.transcriptPath);
+  if (snapPath && targetPath && snapPath !== targetPath) return 'mismatch';
+  const snapSid = nonEmptyString(snap.claudeSessionId) ?? claudeSessionIdFromTranscriptPath(snap.transcriptPath);
+  const targetSid = nonEmptyString(target.claudeSessionId) ?? claudeSessionIdFromTranscriptPath(target.transcriptPath);
+  if (snapSid && targetSid && snapSid !== targetSid) return 'mismatch';
+  if ((snapPath && targetPath && snapPath === targetPath) || (snapSid && targetSid && snapSid === targetSid)) {
+    return 'match';
+  }
+  return 'unknown';
+}
+
+export interface ToCardQuotaOptions {
+  includeRateLimits?: boolean;
+  /**
+   * Claude Code transcript 最近一次非零提示大小及其原生会话身份。
+   * 仅当快照显式标记 `contextPlaceholderZero`（代理全 0 占位帧）、未标记 `contextEmpty`，
+   * 且 `classifyStatuslineClaudeSession` 返回 `'match'` 时才按同一口径补齐上下文占比与 token 数；
+   * 不会覆盖 `/clear` / 空会话的显式 `0%`，也不会把旧会话 transcript 恢复到新会话。
+   */
+  fallbackContext?: {
+    usedTokens?: number;
+    claudeSessionId?: string;
+    transcriptPath?: string;
+  };
+}
+
 /** 快照 → 卡片用量段子集。百分比四舍五入到整数（statusline 给的是
  *  `14.000000000000002` 这类浮点）；一个字段都没有时返回 undefined，调用方不带 key。
- *  `includeRateLimits: false` 时仅省略 5h / 7d 周期额度，保留上下文占用与窗口大小。
- *  `fallbackContextUsedTokens`（Claude Code transcript 最近一次非零提示大小）仅在
- *  statusline 缺失或报出无 current_usage 佐证的占位 `0%` 且具备 `contextWindowTokens` 时，
- *  按同一口径补齐 `contextPercent` 与 `contextUsedTokens`，避免网关全 0 占位响应把卡片刷成 `ctx 0%`。 */
+ *  `includeRateLimits: false` 时仅省略 5h / 7d 周期额度，保留上下文占用与窗口大小。 */
 export function toCardQuota(
   snap: StatuslineSnapshot | undefined,
-  opts?: { includeRateLimits?: boolean; fallbackContextUsedTokens?: number },
+  opts?: ToCardQuotaOptions,
 ): StatuslineQuota | undefined {
   if (!snap) return undefined;
   const includeRateLimits = opts?.includeRateLimits !== false;
   const q: StatuslineQuota = {};
-  const fallbackUsed = finiteNumber(opts?.fallbackContextUsedTokens);
+  const fallbackUsed = finiteNumber(opts?.fallbackContext?.usedTokens);
   const validFallbackUsed = fallbackUsed !== undefined && fallbackUsed > 0 ? Math.round(fallbackUsed) : undefined;
   const windowTokens = snap.contextWindowTokens !== undefined && snap.contextWindowTokens > 0
     ? snap.contextWindowTokens
@@ -557,20 +630,17 @@ export function toCardQuota(
     } else if (windowTokens !== undefined) {
       q.contextPercent = Math.min(100, Math.round((snapUsedTokens / windowTokens) * 100));
     }
-  } else {
-    const derivedFallbackPct = validFallbackUsed !== undefined && windowTokens !== undefined
-      ? Math.min(100, Math.round((validFallbackUsed / windowTokens) * 100))
-      : undefined;
-    if (
-      derivedFallbackPct !== undefined
-      && validFallbackUsed !== undefined
-      && (snap.contextPercent === undefined || (snap.contextPercent === 0 && derivedFallbackPct > 0))
-    ) {
-      q.contextPercent = derivedFallbackPct;
-      q.contextUsedTokens = validFallbackUsed;
-    } else if (snap.contextPercent !== undefined) {
-      q.contextPercent = Math.round(snap.contextPercent);
-    }
+  } else if (
+    snap.contextPlaceholderZero === true
+    && snap.contextEmpty !== true
+    && validFallbackUsed !== undefined
+    && windowTokens !== undefined
+    && classifyStatuslineClaudeSession(snap, opts?.fallbackContext) === 'match'
+  ) {
+    q.contextPercent = Math.min(100, Math.round((validFallbackUsed / windowTokens) * 100));
+    q.contextUsedTokens = validFallbackUsed;
+  } else if (snap.contextPercent !== undefined) {
+    q.contextPercent = Math.round(snap.contextPercent);
   }
   if (windowTokens !== undefined) q.contextWindowTokens = windowTokens;
   if (includeRateLimits) {

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 
 import {
   __testOnly_resetStatuslineCache,
+  classifyStatuslineClaudeSession,
   clearStatuslineSnapshot,
   isStatuslineModelCompatible,
   parseStatuslinePayload,
@@ -571,8 +572,52 @@ describe('toCardQuota', () => {
     }, NOW)!;
     expect(pendingZero.contextPercent).toBeUndefined();
     expect(pendingZero.contextUsedTokens).toBeUndefined();
+    expect(pendingZero.contextPlaceholderZero).toBe(true);
+    expect(pendingZero.contextEmpty).toBeUndefined();
     expect(pendingZero.contextWindowTokens).toBe(1_000_000);
     expect(pendingZero.fiveHourPercent).toBe(14.000000000000002);
+    writeStatuslineSnapshot(dataDir, 'sid-placeholder-zero', pendingZero);
+    expect(readStatuslineSnapshot(dataDir, 'sid-placeholder-zero', { now: NOW })?.contextPlaceholderZero).toBe(true);
+
+    // Explicit `/clear` or new empty session (`current_usage: null`): marked contextEmpty, never placeholder
+    const clearWithZero = parseStatuslinePayload({
+      ...SAMPLE,
+      session_id: 'claude-sid-after-clear',
+      transcript_path: '/home/u/.claude/projects/x/claude-sid-after-clear.jsonl',
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: null,
+      },
+    }, NOW)!;
+    expect(clearWithZero.contextEmpty).toBe(true);
+    expect(clearWithZero.contextPlaceholderZero).toBeUndefined();
+    expect(clearWithZero.contextPercent).toBe(0);
+    expect(clearWithZero.contextUsedTokens).toBeUndefined();
+    writeStatuslineSnapshot(dataDir, 'sid-clear-zero', clearWithZero);
+    expect(readStatuslineSnapshot(dataDir, 'sid-clear-zero', { now: NOW })?.contextEmpty).toBe(true);
+
+    const clearWithNullPct = parseStatuslinePayload({
+      ...SAMPLE,
+      session_id: 'claude-sid-after-clear-2',
+      context_window: {
+        used_percentage: null,
+        context_window_size: 1_000_000,
+        current_usage: null,
+      },
+    }, NOW)!;
+    expect(clearWithNullPct.contextEmpty).toBe(true);
+    expect(clearWithNullPct.contextPercent).toBeUndefined();
+
+    // Token-only frame: current_usage has tokens, used_percentage & context_window_size omitted
+    const tokenOnly = parseStatuslinePayload({
+      session_id: 'claude-sid',
+      context_window: { current_usage: { input_tokens: 4_096 } },
+    }, NOW)!;
+    expect(tokenOnly.contextUsedTokens).toBe(4_096);
+    expect(tokenOnly.contextPercent).toBeUndefined();
+    expect(tokenOnly.contextWindowTokens).toBeUndefined();
+    expect(toCardQuota(tokenOnly)).toEqual({ contextUsedTokens: 4_096 });
 
     // Genuine small prompt that rounds to 0% still has positive current_usage and is kept
     const tinyReal = parseStatuslinePayload({
@@ -592,31 +637,60 @@ describe('toCardQuota', () => {
     });
   });
 
-  it('recovers contextPercent and contextUsedTokens from transcript fallback when statusline omitted or reported placeholder 0%', () => {
-    // Stripped pending-zero frame (contextPercent undefined, contextWindowTokens known)
-    expect(toCardQuota(
-      { ts: NOW, contextWindowTokens: 1_000_000 },
-      { includeRateLimits: false, fallbackContextUsedTokens: 265_921 },
-    )).toEqual({
+  it('binds placeholder-zero fallback to the same Claude native session and never overrides /clear or explicit 0%', () => {
+    const placeholderSameSession = {
+      ts: NOW,
+      contextPlaceholderZero: true as const,
+      contextWindowTokens: 1_000_000,
+      claudeSessionId: 'claude-sid-1',
+      transcriptPath: '/home/u/.claude/projects/x/claude-sid-1.jsonl',
+    };
+
+    expect(classifyStatuslineClaudeSession(placeholderSameSession, { claudeSessionId: 'claude-sid-1' })).toBe('match');
+    expect(classifyStatuslineClaudeSession(placeholderSameSession, { transcriptPath: '/home/u/.claude/projects/x/claude-sid-1.jsonl' })).toBe('match');
+    expect(classifyStatuslineClaudeSession(placeholderSameSession, { claudeSessionId: 'claude-sid-2' })).toBe('mismatch');
+    expect(classifyStatuslineClaudeSession(placeholderSameSession, { transcriptPath: '/home/u/.claude/projects/x/claude-sid-2.jsonl' })).toBe('mismatch');
+    expect(classifyStatuslineClaudeSession({ ts: NOW }, { claudeSessionId: 'claude-sid-1' })).toBe('unknown');
+
+    // Same native session + proxy placeholder zero → recovers real context from transcript + window
+    expect(toCardQuota(placeholderSameSession, {
+      includeRateLimits: false,
+      fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1' },
+    })).toEqual({
       contextPercent: 27,
       contextUsedTokens: 265_921,
       contextWindowTokens: 1_000_000,
     });
 
-    // Legacy / already-persisted placeholder 0% frame without contextUsedTokens while transcript shows 27%
+    // `/clear` overlap: rotated native session → mismatch, refuses old transcript fallback
     expect(toCardQuota(
-      { ts: NOW, contextPercent: 0, contextWindowTokens: 1_000_000 },
-      { includeRateLimits: false, fallbackContextUsedTokens: 265_921 },
+      { ...placeholderSameSession, claudeSessionId: 'claude-sid-2', transcriptPath: '/home/u/.claude/projects/x/claude-sid-2.jsonl' },
+      { includeRateLimits: false, fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1', transcriptPath: '/home/u/.claude/projects/x/claude-sid-1.jsonl' } },
     )).toEqual({
-      contextPercent: 27,
-      contextUsedTokens: 265_921,
       contextWindowTokens: 1_000_000,
     });
 
-    // Genuine 0% (3K / 1M rounds to 0%) keeps 0% without fabricating mismatch
+    // Fail-closed when snapshot lacks native session identity
     expect(toCardQuota(
-      { ts: NOW, contextPercent: 0, contextWindowTokens: 1_000_000 },
-      { includeRateLimits: false, fallbackContextUsedTokens: 3_000 },
+      { ts: NOW, contextPlaceholderZero: true, contextWindowTokens: 1_000_000 },
+      { includeRateLimits: false, fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1' } },
+    )).toEqual({
+      contextWindowTokens: 1_000_000,
+    });
+
+    // Explicit `/clear` empty frame (`contextEmpty: true`, `contextPercent: 0`) preserves 0%
+    expect(toCardQuota(
+      { ts: NOW, contextEmpty: true, contextPercent: 0, contextWindowTokens: 1_000_000, claudeSessionId: 'claude-sid-1' },
+      { includeRateLimits: false, fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1' } },
+    )).toEqual({
+      contextPercent: 0,
+      contextWindowTokens: 1_000_000,
+    });
+
+    // Explicit `contextPercent: 0` without `contextPlaceholderZero` (e.g. `current_usage` omitted) preserves 0%
+    expect(toCardQuota(
+      { ts: NOW, contextPercent: 0, contextWindowTokens: 1_000_000, claudeSessionId: 'claude-sid-1' },
+      { includeRateLimits: false, fallbackContext: { usedTokens: 265_921, claudeSessionId: 'claude-sid-1' } },
     )).toEqual({
       contextPercent: 0,
       contextWindowTokens: 1_000_000,
@@ -624,8 +698,8 @@ describe('toCardQuota', () => {
 
     // Non-zero statusline contextPercent without contextUsedTokens does not mix transcript usedTokens
     expect(toCardQuota(
-      { ts: NOW, contextPercent: 91, contextWindowTokens: 1_000_000 },
-      { includeRateLimits: false, fallbackContextUsedTokens: 159_861 },
+      { ts: NOW, contextPercent: 91, contextWindowTokens: 1_000_000, claudeSessionId: 'claude-sid-1' },
+      { includeRateLimits: false, fallbackContext: { usedTokens: 159_861, claudeSessionId: 'claude-sid-1' } },
     )).toEqual({
       contextPercent: 91,
       contextWindowTokens: 1_000_000,

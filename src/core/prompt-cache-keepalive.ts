@@ -18,7 +18,11 @@
 import type { DaemonSession } from './types.js';
 import type { BotConfig } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
-import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import {
+  classifyStatuslineClaudeSession,
+  readStatuslineSnapshot,
+  type StatuslineClaudeSessionIdentity,
+} from '../services/statusline-snapshot.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import {
@@ -65,13 +69,31 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
   return undefined;
 }
 
-/** Context size from the Claude Code statusline snapshot; undefined when absent/stale. */
-export function statuslineContextTokens(dataDir: string, sessionId: string, now: number): number | undefined {
+/** Context size from the Claude Code statusline snapshot; undefined when absent/stale.
+ *  Returns 0 on an explicit empty/reset context (`contextEmpty` or a rotated `/clear` session
+ *  whose placeholder-zero frame no longer matches the previous native session) so callers like
+ *  idle auto-compact do not fall through to a stale pre-`/clear` transcript. */
+export function statuslineContextTokens(
+  dataDir: string,
+  sessionId: string,
+  now: number,
+  opts?: { claudeSession?: StatuslineClaudeSessionIdentity },
+): number | undefined {
   const snap = readStatuslineSnapshot(dataDir, sessionId, { now });
   if (!snap) return undefined;
+  if (snap.contextEmpty) return 0;
   if (snap.contextUsedTokens !== undefined && snap.contextUsedTokens > 0) return snap.contextUsedTokens;
-  if (snap.contextPercent === undefined || snap.contextWindowTokens === undefined) return undefined;
-  return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  if (snap.contextPercent !== undefined && snap.contextWindowTokens !== undefined) {
+    return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  }
+  if (
+    snap.contextPlaceholderZero
+    && opts?.claudeSession
+    && classifyStatuslineClaudeSession(snap, opts.claudeSession) === 'mismatch'
+  ) {
+    return 0;
+  }
+  return undefined;
 }
 
 export interface PromptCacheKeepaliveSweepOptions {
