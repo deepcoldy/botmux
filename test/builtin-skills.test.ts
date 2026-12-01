@@ -30,6 +30,8 @@ describe('built-in botmux-send skill', () => {
     expect(skill!.content).toContain('正文包含反引号（`code`）');
     expect(skill!.content).toContain('禁止放进双引号 `botmux send "..."`');
     expect(skill!.content).toContain('命令替换');
+    expect(skill!.content).toContain('apostrophe');
+    expect(skill!.content).toContain('unmatched quote');
     expect(skill!.content).toContain("botmux send '分析完成，核心问题是 `service_name` 配置缺失'");
     expect(skill!.content).not.toContain('（\\`code\\`）');
   });

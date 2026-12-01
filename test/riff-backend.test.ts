@@ -1910,6 +1910,9 @@ describe('RiffBackend', () => {
       expect(system).not.toContain('botmux send "your message"');
       expect(system).toContain('backticks');
       expect(system).toContain('botmux send "..."');
+      expect(system).toContain('apostrophe');
+      expect(system).toContain('unmatched quote');
+      expect(system).toContain('ONLY when the body contains no single quote');
       expect(system).toContain("botmux send <<'EOF'");
       expect(system).not.toContain("botmux send &lt;&lt;'EOF'");
       expect(systemProse.match(/<[^<>\r\n]+>/g) ?? []).toEqual([]);
