@@ -2865,6 +2865,32 @@ export class BridgeTurnQueue {
           break;
         }
       }
+      // A background-wake headless turn is local and therefore bypasses the
+      // non-local open-turn and Scenario3 re-attached holds above. While its
+      // split tool response is unresolved (active response identity, pending
+      // tool ids, or post-tool assistant in flight), an idle terminalBoundary
+      // drain must not pop the partial reply: the later real final would
+      // otherwise synthesise a fresh local-headless turn and lose
+      // isBackgroundWake/replyAnchorTurnId, detaching the answer from the
+      // launching Lark topic. Bounded by CLI_QUEUE_HOLD_MAX_MS so stale
+      // evidence can never stall the queue; teardown (releaseHeldTerminals)
+      // and the bounded onlyTurn watchdog still release.
+      if (head.isBackgroundWake
+        && !head.terminalObserved
+        && !opts.releaseHeldTerminals
+        && !opts.onlyTurn) {
+        const live = this.liveStates.get(head);
+        const holdStartMs = head.markTimeMs ?? live?.reattachedAtMs;
+        const withinCap = holdStartMs === undefined
+          || (Date.now() - holdStartMs) < CLI_QUEUE_HOLD_MAX_MS;
+        if (withinCap && live
+          && (live.toolResponseId !== undefined
+            || live.pendingToolUseIds.size > 0
+            || live.apiRequestInFlight
+            || live.awaitingPostToolAssistant)) {
+          break;
+        }
+      }
       this.queue.shift();
       head.stopHookReopened = false;
       if (this.collecting === head) this.collecting = null;

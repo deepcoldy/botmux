@@ -3460,6 +3460,67 @@ describe('Claude background-task wake turns', () => {
     },
   );
 
+  it('holds a background wake at the idle terminalBoundary while its split tool is unresolved and keeps the final anchored', () => {
+    // R7 P2: ingest-side correlation only suppresses terminalObserved. The
+    // idle terminalBoundary drain can still pop the local isBackgroundWake
+    // headless turn mid-tool (local turns skip the non-local open-turn and
+    // Scenario3 re-attached holds). The later real final would then synthesise
+    // a fresh local-headless turn and lose isBackgroundWake/replyAnchorTurnId.
+    // The idle drain must hold the wake (bounded) through tool result -> final.
+    const q = new BridgeTurnQueue();
+    markLark(q, 'om_r7_chain', '盯一下后台任务');
+    const t = Date.now();
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    q.ingest([
+      user('r7-launch-user', '盯一下后台任务', isoAt(t)),
+      { type: 'assistant', uuid: 'r7-launch-tool', timestamp: isoAt(t + 10), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'call-task', name: 'Bash', input: { command: 'watch' } }] } } as TranscriptEvent,
+      { type: 'user', uuid: 'r7-launch-ack', timestamp: isoAt(t + 20), isSidechain: false,
+        toolUseResult: { backgroundTaskId: 'task-r7' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-task', content: 'running' }] } } as TranscriptEvent,
+      { type: 'assistant', uuid: 'r7-launch-final', timestamp: isoAt(t + 30), isSidechain: false,
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '已启动' }] } } as TranscriptEvent,
+    ]);
+    q.noteDurationMarkerWaitExpired();
+    q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+
+    q.ingest([{ type: 'user', uuid: 'r7-wake-notice', timestamp: isoAt(t + 1_000), isSidechain: false,
+      promptSource: 'system',
+      message: { role: 'user', content: '<task-notification>\n<task-id>task-r7</task-id>\n<status>completed</status>\n</task-notification>' } } as TranscriptEvent]);
+
+    // Text-less tool response buffered on the wake.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-tool', timestamp: isoAt(t + 1_100), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-tool', name: 'Bash', input: { command: 'check' } }] } } as TranscriptEvent]);
+    // Same-ID visible suffix synthesises the local background-wake headless turn.
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-suffix', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 1_200), isSidechain: false,
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking the result.' }] } } as TranscriptEvent]);
+
+    const wakeHead = q.peek()[0];
+    expect(wakeHead).toMatchObject({ isBackgroundWake: true, replyAnchorTurnId: 'om_r7_chain' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the wake mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(wakeHead);
+
+    // Tool result resolves the pending tool; the next response final closes it.
+    q.ingest([{ type: 'user', uuid: 'r7-wake-result', parentUuid: 'r7-wake-tool', timestamp: isoAt(t + 8_000), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tool', content: 'ok' }] } } as TranscriptEvent]);
+    q.ingest([{ type: 'assistant', uuid: 'r7-wake-final', parentUuid: 'r7-wake-result', timestamp: isoAt(t + 8_200), isSidechain: false,
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'All done.' }] } } as TranscriptEvent]);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const wake = ready.find(turn => turn.isBackgroundWake);
+    expect(wake).toMatchObject({
+      isBackgroundWake: true,
+      replyAnchorTurnId: 'om_r7_chain',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(wake?.assistantUuids).toEqual(['r7-wake-suffix', 'r7-wake-final']);
+  });
+
   it('reconciles a pre-text tool result against the armed wake buffer before suffix synthesis', () => {
     // When the tool result lands while the wake is still in its text-less
     // pre-text phase, its tool id must leave the wake buffer so the headless
