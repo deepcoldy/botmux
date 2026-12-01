@@ -42,6 +42,14 @@ const PROMPT = Array.from({ length: 6 }, (_, i) => `line ${i + 1}`).join('\n');
 async function write(pty: PtyHandle, content = PROMPT): Promise<number> {
   const started = Date.now();
   const done = createCursorAdapter('/bin/cursor-agent').writeInput(pty, content);
+  // The first keystroke is preceded by an awaited screen-capture probe. Drain
+  // that microtask chain up to the first emit before pumping the fake clock.
+  // Under `bun test` with vitest's fake timers, advanceTimersByTimeAsync(10)
+  // drains the probe continuation after advancing Date by one step, stamping
+  // the first key +10 ms and breaking the exact first-offset equality against
+  // the synchronous second write. The inter-key gaps below remain the pace
+  // guard on both runners.
+  for (let i = 0; i < 16; i++) await Promise.resolve();
   await flushFakeTimers(5_000, 10);
   await done;
   return started;
