@@ -8,6 +8,7 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
 import {
   updateResponseNeedsRestart,
+  hasDashboardVersionData,
   pollUpdateStatus,
   classifyOtherUpdate,
   observedInstallCompleted,
@@ -440,6 +441,11 @@ export function SettingsPage() {
         setUpStatusError(body?.error ?? `HTTP ${r.status}`);
         return;
       }
+      if (!hasDashboardVersionData(body)) {
+        setUpStatus(null);
+        setUpStatusError(tr('update.invalidStatusResponse'));
+        return;
+      }
       setUpStatus(body as UpdateStatus);
       setUpStatusError(null);
     } catch (e) {
@@ -447,7 +453,7 @@ export function SettingsPage() {
       setUpStatus(null);
       setUpStatusError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [tr]);
 
   const fetchAutostart = useCallback(async () => {
     setAutostartLoading(true);

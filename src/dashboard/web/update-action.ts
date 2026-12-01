@@ -29,6 +29,36 @@ export function updateResponseNeedsRestart(
   return body.restartRequired === true || body.changed === true;
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function optionalText(value: unknown): boolean {
+  return value == null || typeof value === 'string';
+}
+
+/** Validate fields read directly by the two version controls. Optional metadata
+ * from newer daemons is not required to show an older version snapshot. */
+export function hasDashboardVersionData(value: unknown): boolean {
+  if (!isObject(value) || typeof value.current !== 'string' || !value.current.trim()
+    || !optionalText(value.latest) || !optionalText(value.runningDaemonRestartHint)
+    || !isObject(value.node) || typeof value.node.ok !== 'boolean'
+    || !optionalText(value.node.version)
+    || (value.node.required != null && typeof value.node.required !== 'number' && typeof value.node.required !== 'string')
+    || !isObject(value.installs) || typeof value.installs.multiple !== 'boolean') return false;
+
+  const capabilities = ['updateSupported', 'rollbackSupported', 'localDevInstall', 'localDevUpdatable',
+    'sourceReleaseAvailable', 'sourceReleasePending'];
+  return capabilities.every(key => value[key] == null || typeof value[key] === 'boolean')
+    && Array.isArray(value.installs.entries)
+    && value.installs.entries.every(entry => isObject(entry)
+      && typeof entry.binPath === 'string' && optionalText(entry.root))
+    && (value.cliUpdates == null || (Array.isArray(value.cliUpdates)
+      && value.cliUpdates.every(entry => isObject(entry) && optionalText(entry.displayName)
+        && optionalText(entry.binPath) && optionalText(entry.updateCommand)
+        && optionalText(entry.current) && optionalText(entry.latest))));
+}
+
 async function responseBody(response: Response): Promise<Record<string, unknown>> {
   const body = await response.json().catch(() => null);
   return body && typeof body === 'object' ? body as Record<string, unknown> : {};

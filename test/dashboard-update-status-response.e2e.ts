@@ -1,0 +1,86 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, type Browser } from 'playwright';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const status = {
+  current: '3.59.20', latest: null, behind: false, localDevInstall: false,
+  updateSupported: true, updateCommand: 'botmux update', node: { ok: true, version: '22', required: 22 },
+  installs: { multiple: false, entries: [] },
+};
+
+describe('recovering from an unreadable version response', () => {
+  let script: string;
+  let browser: Browser;
+  beforeAll(async () => {
+    const result = await build({
+      entryPoints: ['src/dashboard/web/app.tsx'], bundle: true, write: false, format: 'iife',
+      platform: 'browser', loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    script = result.outputFiles[0].text;
+    const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE
+      ?? ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
+    browser = await chromium.launch({ executablePath });
+  });
+  afterAll(async () => { await browser?.close(); });
+
+  it.each(['proxy HTML', 'missing version fields', 'invalid installs', 'unreadable runtime', 'invalid capability', 'late failure after a good read'] as const)(
+    'keeps settings usable on %s and accepts the next valid response', async fault => {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(3000);
+      const errors: string[] = [], writes: string[] = [];
+      let healthy = fault === 'late failure after a good read';
+      page.on('pageerror', error => errors.push(error.message));
+      try {
+        await page.route('**/*', route => {
+          const request = route.request(), path = new URL(request.url()).pathname;
+          if (request.method() !== 'GET') writes.push(path);
+          if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div id="app-root"></div><script src="/app.js"></script>' });
+          if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: script });
+          if (path === '/api/settings') return route.fulfill({ json: { authed: true, lang: 'zh', settings: {} } });
+          if (path === '/api/update/status') {
+            if (healthy) return route.fulfill({ json: fault === 'late failure after a good read'
+              ? { ...status, latest: '3.60.0', behind: true } : status });
+            if (fault === 'proxy HTML') return route.fulfill({ contentType: 'text/html', body: '<html>Unavailable</html>' });
+            return route.fulfill({ json: fault === 'missing version fields' ? { ok: true }
+              : fault === 'invalid installs' ? { ...status, installs: { multiple: true, entries: null } }
+              : fault === 'invalid capability' ? { ...status, updateSupported: 'false', sourceReleaseAvailable: 'false' }
+              : { ...status, cliUpdates: [{ runtimeId: 'codex', displayName: { nested: true } }] } });
+          }
+          if (path === '/api/sessions') return route.fulfill({ json: { sessions: [] } });
+          if (path === '/api/groups') return route.fulfill({ json: { bots: [], chats: [] } });
+          return route.fulfill({ status: 404, json: { error: 'unavailable' } });
+        });
+        await page.goto('http://dashboard.test/#/settings');
+        const card = page.locator('#settings-update');
+        if (fault === 'late failure after a good read') {
+          await card.locator('.update-version').waitFor();
+          const chip = page.locator('.dashboard-version-chip');
+          await chip.click();
+          healthy = false;
+          await page.locator('.dashboard-version-refresh').click();
+          await page.locator('.dashboard-version-message[role=alert]').waitFor();
+          expect(await chip.textContent()).toContain('3.59.20');
+          expect(await page.locator('.dashboard-version-rollback').count()).toBe(0);
+          await page.locator('.dashboard-version-primary').click();
+          await page.waitForURL('**/#/settings');
+          expect(errors).toEqual([]);
+          expect(writes).toEqual([]);
+          return;
+        }
+        await card.locator('.hint-warn').waitFor();
+        expect(await card.locator('[data-up=update],[data-up=restart]').count()).toBe(0);
+        expect(await page.locator('.dashboard-version-chip').count()).toBe(0);
+        expect(errors).toEqual([]);
+        if (fault === 'proxy HTML' && process.env.BOTMUX_UPDATE_STATUS_SCREENSHOT) {
+          for (const name of ['design-tokens.css', 'style.css']) await page.addStyleTag({ content: readFileSync('src/dashboard/web/' + name, 'utf8') });
+          await card.screenshot({ path: process.env.BOTMUX_UPDATE_STATUS_SCREENSHOT });
+        }
+        healthy = true;
+        await card.locator('[data-up=check]').click();
+        await expect.poll(() => card.locator('.update-version').textContent()).toContain('3.59.20');
+        expect(writes).toEqual([]);
+      } finally { await page.close(); }
+    },
+  );
+});
