@@ -319,7 +319,7 @@ async function resumeRestoredPendingRepoSetup(
     );
     rememberLastCliInput(ds, setup.prompt, input, setup.turnId);
     if (setup.turnId) {
-      recordTurnExplicitMention(ds, setup.turnId, messageMentionsBot(
+      recordTurnExplicitMention(ds, setup.turnId, ds.pendingInlineMention === true || messageMentionsBot(
         { mentions: ds.pendingMentions },
         ds.larkAppId,
         bot.botOpenId,
@@ -7086,6 +7086,7 @@ async function forkOrShowRepoCard(
     ds.pendingGroupJoinContext = undefined;
     ds.pendingTrustedCaller = undefined;
     ds.pendingAttachments = undefined;
+    ds.pendingInlineMention = undefined;
     ds.pendingMentions = undefined;
     ds.pendingSender = undefined;
     ds.pendingFollowUps = undefined;

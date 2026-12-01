@@ -432,6 +432,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
   /** Sender (open_id + type + resolved name/email) of the initial message — stashed

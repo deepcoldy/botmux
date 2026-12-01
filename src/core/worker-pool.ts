@@ -21184,6 +21184,9 @@ export function promoteQueuedActivationTail(
     return false;
   }
 
+  // A picker follower owns a receipt only when this exact queued turn starts.
+  if (head.explicitMention !== undefined) recordTurnExplicitMention(ds, head.turnId, head.explicitMention);
+
   finishPreparedInputTitle(ds, promotedTitleUpdate);
   publishQueuedActivationStatePatch(ds);
   if (opts.send === false) return true;
