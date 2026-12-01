@@ -17460,6 +17460,9 @@ function judgeClaudeBridgeTurn(): void {
     promptReadyEdge: promptReadyEdges,
     writtenInput: lastWrittenCliInput,
     webSubmitGeneration: webTerminalSubmitGeneration,
+    // 判定之后若再有附着终端提交，记录对象会被整体替换；身份比较即可在重查时
+    // 认出扰动（与 webTerminalSubmitGeneration 的代次比较同口径）。
+    attachSubmit: lastClaudeAttachSubmit,
   };
   if (located !== 'mid-rewrite') {
     notifyUnreadClaudeTurn(run);
@@ -17484,6 +17487,10 @@ interface UnreadClaudeTurnRun {
   promptReadyEdge: number;
   writtenInput: typeof lastWrittenCliInput;
   webSubmitGeneration: number;
+  /** The per-client attach submit evidence captured at judgement; a replaced
+   *  record object in `lastClaudeAttachSubmit` means a later attach submit
+   *  disturbed the run during the relocate-retry window. */
+  attachSubmit: typeof lastClaudeAttachSubmit;
 }
 
 function scheduleUnreadClaudeTurnLook(run: UnreadClaudeTurnRun, attempt: number): void {
@@ -17502,7 +17509,8 @@ function unreadClaudeTurnUndisturbed(run: UnreadClaudeTurnRun): boolean {
     && promptReadyEdges === run.promptReadyEdge
     && !bridgeBlindTurnWatch.turnInProgress()
     && lastWrittenCliInput === run.writtenInput
-    && webTerminalSubmitGeneration === run.webSubmitGeneration;
+    && webTerminalSubmitGeneration === run.webSubmitGeneration
+    && lastClaudeAttachSubmit === run.attachSubmit;
 }
 
 /** A reply the switch's ingest actually attributed to a turn. Raw transcript

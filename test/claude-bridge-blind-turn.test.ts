@@ -252,6 +252,58 @@ describe('worker：空闲压缩期间的输入与漏读通知', () => {
     expect([w.scope.webTerminalSubmitGeneration, w.scope.lastWebTerminalSubmitAtMs]).toEqual([0, 0]);
   });
 
+  it('per-client Web attach：mid-rewrite 重查窗口内第二笔提交先于 busy 边沿到达，按扰动当场告警且不再 relocate', async () => {
+    // 延迟重查的 run 快照必须携带附着提交证据：否则窗口内第二笔 attach 提交
+    // 已写入 PTY、但新 busy 边沿尚未观测到时，未扰动判定仍为真，重查会继续
+    // 补读并结清，可能混轮补读或把 transcript 切换操作的内容误当原轮送达。
+    const w = compactionWorker(() => 'mid-rewrite');
+    const ws = { readyState: 1, once: vi.fn() };
+    const write = vi.fn();
+    const wire = new WebTerminalInputWireState();
+    Object.assign(w.scope, {
+      WebSocket: { OPEN: 1 }, authedClients: new Set([ws]), workerSessionEventScope: undefined,
+      cliLifetimeNonce: 'attach', cliSpawnGeneration: 1, backend: {},
+      nativeSessionForkPending: () => false, webTerminalInputTargetCurrent: () => true,
+      webTerminalInputWireState: () => wire, cancelDeploymentForTerminalInput: async () => true,
+      codexCliEffortOperation: undefined, noteTerminalEffortInput: vi.fn(),
+      auditTerminalInput: vi.fn(), revokeDeferredClaudePtyAuthority: vi.fn(),
+      supersedeBackgroundAuthorityHold: vi.fn(), invalidateHeldForLiteralWrite: vi.fn(), recheckAfterWebInput: vi.fn(),
+    });
+    const connect = loadWorkerFunction<(ws: unknown, audit: undefined,
+      write: (target: unknown, data: string, owner: symbol, submits: boolean) => void,
+    ) => WebTerminalInputController<unknown>>('makeWebTerminalInputController', w.scope);
+    const attach = connect(ws, undefined, () => { write(); });
+
+    const hookAt = Date.now();
+    w.compactionSignal(hookAt);
+    w.busy();
+    vi.advanceTimersByTime(500);
+    await attach.accept('first\r');
+    expect(write).toHaveBeenCalledTimes(1);
+
+    // 首次 prompt-ready 判定：attach 证据使该 span 判 blind；relocate=mid-rewrite
+    // → 排 1 秒后的第一次重查，此刻不告警、只 relocate 一次。
+    vi.advanceTimersByTime(LONG);
+    w.judgeNow();
+    expect(w.notices()).toBe(0);
+    expect(w.relocateUnreadClaudeTranscript).toHaveBeenCalledTimes(1);
+    expect(w.scope.unreadClaudeTurnLook).toBeDefined();
+
+    // 重查窗口内第二笔 attach 提交已写出；刻意不调 w.busy()，模拟 busy 边沿
+    // 尚未被轮询观测到的交叠顺序。
+    vi.advanceTimersByTime(100);
+    await attach.accept('second\r');
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(w.scope.lastClaudeAttachSubmit).toMatchObject({ generation: 1 });
+
+    // 第一次重查：未扰动判定必须认出判定之后的第二笔提交 → 当场告警、
+    // 清掉 look，且不再发起第二次 relocate（与共享 relay 扰动用例同口径）。
+    vi.advanceTimersByTime(UNREAD_TURN_RELOCATE_RETRY_MS);
+    expect(w.notices()).toBe(1);
+    expect(w.relocateUnreadClaudeTranscript).toHaveBeenCalledTimes(1);
+    expect(w.scope.unreadClaudeTurnLook).toBeUndefined();
+  });
+
   it.each(['web', 'written', 'pending'])('压缩期间出现 %s 输入时仍报告漏读；重复的开始信号不重置输入快照', (input) => {
     const w = compactionWorker();
     const hookStartedAtMs = Date.now();
