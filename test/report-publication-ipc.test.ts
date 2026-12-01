@@ -102,20 +102,20 @@ async function report(overrides: Record<string, unknown> = {}, trusted = false) 
   });
   return { status: response.status, body: await response.json() as any };
 }
-async function kickoff(messageId: string, targetAppId = APP) {
+async function kickoff(messageId: string, targetAppId = APP, send = async () => messageId) {
   await deliverWithDispatchTurnProtocol({ dataDir: root,
     secret: loadOrCreateDashboardSecret(dispatchReportBindingSecretPath(root)),
     sourceAppId: 'cli_lead', chatId: CHAT, rootId: 'om_dispatch', targetAppIds: [targetAppId],
     protocol: { dispatchRoot: 'om_dispatch', resultDelivery: 'relay', sameTopicSendEnabled: false },
-    send: async () => messageId,
+    send,
   });
 }
-function acceptKickoff(messageId: string) {
+function acceptKickoff(messageId: string, attempt?: number) {
   ds.session.workerGeneration = 1;
-  expect(recordDispatchInputCommit(ds.session, messageId, 1)).toBe(true);
+  expect(recordDispatchInputCommit(ds.session, messageId, 1, undefined, attempt)).toBe(true);
 }
 
- describe('dispatch report continuity IPC', () => {
+describe('dispatch report continuity IPC', () => {
   it('relays after the live origin is cleared, using the exact accepted signed kickoff', async () => {
     await kickoff('om_kickoff');
     acceptKickoff('om_kickoff');
@@ -125,6 +125,81 @@ function acceptKickoff(messageId: string) {
     });
     expect(mocks.fetch.mock.calls.filter(([, path]) => path === '/api/trigger')).toHaveLength(1);
     expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('authenticates a restored wake but reuses the original turn’s publication receipt', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff', 2);
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'om_kickoff', dispatchAttempt: 2 };
+    const live = await report();
+    expect(live).toMatchObject({ status: 200, body: { publishedMessageId: 'om_reply' } });
+    sessionStore.init(APP);
+    sessionStore.updateSession(ds.session);
+    sessions.clear();
+    sessionStore.init(APP);
+    const session = sessionStore.getSession('source')!;
+    const wakeCap = 'd'.repeat(64);
+    ds = { ...ds, session, managedTurnOrigin: { capability: wakeCap, turnId: 'schedule:wake', dispatchAttempt: 1 } };
+    sessions.set(activeSessionKey(ds), ds);
+    expect((await report({ dispatchKickoffId: 'om_kickoff' })).status).toBe(403);
+    expect(await report({ originCapability: wakeCap, dispatchKickoffId: 'om_kickoff' })).toMatchObject({
+      status: 200, body: { publishedMessageId: 'om_reply', deliveryKey: live.body.deliveryKey,
+        reportOrigin: { turnId: 'om_kickoff', dispatchAttempt: 2 } },
+    });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a selector alone, an unrelated session, and a mismatched topic', async () => {
+    await kickoff('om_kickoff');
+    const selection = { dispatchKickoffId: 'om_kickoff' };
+    expect(await report(selection)).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+    acceptKickoff('om_kickoff');
+    expect((await report({ ...selection, sessionId: 'unrelated' })).status).toBe(403);
+    expect(await report({ ...selection, dispatchRoot: 'om_elsewhere' })).toMatchObject({
+      status: 403, body: { error: 'dispatch_route_mismatch' },
+    });
+    expect((await report({ dispatchKickoffId: 'om_unproven' })).status).toBe(403);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires an exact selector after redispatch, even if both kickoffs were accepted', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    await kickoff('om_replacement');
+    acceptKickoff('om_replacement');
+    expect(await report()).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+    expect((await report({ dispatchKickoffId: 'om_kickoff' })).status).toBe(403);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect((await report({ dispatchKickoffId: 'om_replacement' })).status).toBe(200);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks a write when a pending redispatch now targets another bot', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    let release!: (id: string) => void;
+    const outcome = new Promise<string>(resolve => { release = resolve; });
+    const provider = vi.fn(async () => 'om_reply');
+    let replacement: Promise<void> | undefined;
+    mocks.reply.mockImplementationOnce(async (...args) => {
+      let entered!: () => void;
+      const pending = new Promise<void>(resolve => { entered = resolve; });
+      replacement = kickoff('om_replacement', 'cli_other', () => { entered(); return outcome; });
+      await Promise.race([pending, replacement]);
+      await (args.at(-1) as { beforeWrite: () => Promise<void> }).beforeWrite();
+      return provider();
+    });
+    try {
+      expect(await report({ dispatchKickoffId: 'om_kickoff' })).toMatchObject({
+        status: 403, body: { error: 'turn_provenance_stale' },
+      });
+      expect(provider).not.toHaveBeenCalled();
+      expect(journals()).toEqual([]);
+    } finally {
+      release('om_replacement');
+      await replacement;
+    }
   });
 });
 
