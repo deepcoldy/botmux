@@ -385,6 +385,9 @@ export async function buildModelChoicesResponse(
   );
   const browserCapabilities = live?.modelCapabilities?.map(entry => ({
     slug: entry.slug,
+    ...(entry.displayName ? { displayName: entry.displayName } : {}),
+    ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+    ...(entry.nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
     serviceTiers: entry.serviceTiers,
     ...(selectedCliId === 'traex' ? {
       ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),

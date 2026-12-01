@@ -21,6 +21,12 @@ import { promisify } from 'node:util';
  */
 export interface DebugModelCapabilities {
   slug: string;
+  /** Human-readable label; slug remains the authoritative launch value. */
+  displayName?: string;
+  /** Retained name evidence when one launch value has conflicting labels. */
+  aliases?: string[];
+  /** False when named rows lack IDs, so name-to-ID uniqueness is unproven. */
+  nameAliasesComplete?: boolean;
   serviceTiers: string[];
   reasoningEfforts?: string[];
   /** Parsed for future default-selection UX; deliberately not sent to Dashboard clients yet. */
