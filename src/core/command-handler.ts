@@ -6050,7 +6050,11 @@ export async function handleCommand(
           break;
         }
 
-        if (sessions.length === 0 && resumable.length === 0) {
+        // A direct `/adopt <id>` must still reach the ID-precise re-query below
+        // when the bounded first collection is empty (e.g. newer candidates starve
+        // the scan caps); that block replies not-found if the precise lookup also
+        // misses. The picker card (no direct target) keeps the empty-list reply.
+        if (!directTarget && sessions.length === 0 && resumable.length === 0) {
           await sessionReply(rootId, t('cmd.adopt.no_sessions', undefined, loc));
           break;
         }
@@ -6087,7 +6091,10 @@ export async function handleCommand(
               botCfgForAdopt?.cliPathOverride,
               activeSessions,
               ADOPT_RESUME_LIMIT,
-              undefined,
+              // Reuse the exact live-pane exclusion set from the first collection:
+              // an external running pane's native id is not in activeSessions, so
+              // omitting it here would re-import the live session as history.
+              candidates.liveSessionIds,
               adoptBotEnv,
               directTarget,
             );

@@ -3471,7 +3471,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds } = await import('../../services/adopt-picker.js');
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
@@ -3483,7 +3483,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // expired snapshot falls back to the query without live ids.
       const snapshot = getCachedAdoptCandidates(rootId, Date.now());
       const liveSessionIds = snapshot
-        ? new Set(snapshot.sessions.flatMap(s => s.sessionId ? [s.sessionId] : []))
+        ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
       const adoptBotEnv = botCfg.cliId === 'atomcode'
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)

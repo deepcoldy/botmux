@@ -10181,6 +10181,98 @@ describe('handleCommand', () => {
           else vi.mocked(getBot).mockReset();
         }
       });
+
+      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the precise re-query (no second import of a running pane)', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        // A live herdr AtomCode pane whose native id is the bare UUID (the shape
+        // `atomcode resume` prints); its on-disk history is the `acp-<uuid>` row.
+        const liveNative = '11111111-1111-4111-8111-111111111111';
+        vi.mocked(discoverAdoptableSessions).mockReturnValueOnce([{
+          source: 'herdr',
+          herdrSessionName: 'default',
+          herdrTarget: 'default:w1.p1',
+          herdrPaneId: 'w1.p1',
+          herdrAgentName: 'atomcode',
+          cliId: 'atomcode',
+          cwd: '/work/demo',
+          paneCols: 120,
+          paneRows: 40,
+          sessionId: liveNative,
+        }] as any);
+        try {
+          const rows = [history(`acp-${liveNative}`, 1), history('acp-other-old', 2)];
+          // Mirror the real atomcode adapter's dual-shape exclude (wire id + bare native).
+          const list = vi.fn(async (opts: {
+            limit: number;
+            exclude?: ReadonlySet<string>;
+            targetId?: string;
+          }) => {
+            const visible = rows.filter((r) => {
+              if (!opts.exclude) return true;
+              const bare = r.cliSessionId.replace(/^acp-/, '');
+              return !opts.exclude.has(r.cliSessionId) && !opts.exclude.has(bare);
+            });
+            if (opts.targetId) {
+              const want = opts.targetId.startsWith('acp-') ? opts.targetId : `acp-${opts.targetId}`;
+              return visible.filter(r => r.cliSessionId === want);
+            }
+            return visible.slice(0, opts.limit);
+          });
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${liveNative}`), deps, LARK_APP_ID);
+
+          // The running live pane must not be resume-imported a second time.
+          expect(forkWorker).not.toHaveBeenCalled();
+          expect(ds.session.cliSessionId).toBeUndefined();
+          const precise = list.mock.calls.find(call => call[0].targetId === liveNative);
+          expect(precise).toBeTruthy();
+          // Both the first collection and the precise re-query carry the live id.
+          expect(list.mock.calls[0]![0].exclude?.has(liveNative)).toBe(true);
+          expect(precise?.[0].exclude?.has(liveNative)).toBe(true);
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
+
+      it('/adopt <atomcode id> still runs the precise re-query when the capped first collection is empty', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          // The bounded listing returns nothing (newer candidates starve the scan
+          // caps); only the ID-precise query can see the valid older session.
+          const list = vi.fn(async (opts: { limit: number; targetId?: string }) =>
+            opts.targetId ? [history('acp-old-target', 1)] : []);
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-target'), deps, LARK_APP_ID);
+
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-old-target');
+          expect(list.mock.calls.some(call => call[0].targetId === 'old-target')).toBe(true);
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
     });
   });
 

@@ -787,4 +787,33 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
     const title = rows.find(r => r.cliSessionId === 'acp-emoji-cut')?.title;
     expect(title).toBe(`${prefix}😀…`);
   });
+
+  it('targetId reaches an old valid session when 200 newer event-less candidates exhaust the default scan caps', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // 200 newer native/manual indexes without .events consume the events-inspection cap.
+    for (let i = 0; i < 200; i++) {
+      writeAtomcodeSession({
+        home,
+        nativeId: `starve-${String(i).padStart(3, '0')}`,
+        indexOverrides: { updated_at: 30_000 + i },
+        omitEvents: true,
+      });
+    }
+    const { indexPath: oldIdx } = writeAtomcodeSession({
+      home,
+      nativeId: 'old-target',
+      indexOverrides: { updated_at: 1_000 },
+      userMessages: ['Old valid target'],
+    });
+    utimesSync(oldIdx, new Date(1_000), new Date(1_000));
+
+    // The capped listing starves before the oldest valid session.
+    const capped = await discoverAtomcodeSessions({ limit: 20, dataDir: home });
+    expect(capped).toEqual([]);
+
+    // The ID-precise query narrows to the target and still validates it fully.
+    const precise = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'old-target' });
+    expect(precise.map(r => r.cliSessionId)).toEqual(['acp-old-target']);
+    expect(precise[0]?.title).toBe('Old valid target');
+  });
 });
