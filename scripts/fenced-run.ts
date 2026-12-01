@@ -48,6 +48,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fenceHomeRootedEnv } from '../test/helpers/fence-home-env.js';
@@ -72,6 +73,49 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 export const FENCE_DENIED_EXIT = 3;
 
+/** Ports above the base reserved for bot indices and startIpcServer's probe span. */
+export const FENCED_RUN_IPC_HEADROOM_PORTS = 256;
+const MAX_TCP_PORT = 65_535;
+const MAX_IPC_ALLOCATION_ATTEMPTS = 32;
+
+/**
+ * Allocate a free loopback port for the fenced child's daemon IPC base. The
+ * kernel-assigned port lives in the ephemeral range, so a fenced supervisor
+ * fleet can never fall back onto the production segment 7950+botIndex (the
+ * 2026-11-30 F1 collision: an orphaned fenced fleet held 7950/7951 and crashed
+ * production bot index 0/1 for 2h16m). The socket is closed before the child
+ * starts; the race window is negligible for probe workloads and the daemon's
+ * probe-fallback scan handles the rare reuse.
+ *
+ * A free base near 65535 is not enough: daemon.ts adds botIndex and the IPC
+ * listener may probe upward, neither of which can recover from an invalid port.
+ * Retry high allocations until the whole reserved span fits in the TCP range.
+ */
+function requestFreeLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+export async function allocateFreeLoopbackPort(
+  requestPort: () => Promise<number> = requestFreeLoopbackPort,
+): Promise<number> {
+  for (let attempt = 0; attempt < MAX_IPC_ALLOCATION_ATTEMPTS; attempt++) {
+    const port = await requestPort();
+    if (Number.isInteger(port) && port > 1024
+      && port + FENCED_RUN_IPC_HEADROOM_PORTS <= MAX_TCP_PORT) return port;
+  }
+  throw new Error(
+    `could not allocate a loopback IPC base with ${FENCED_RUN_IPC_HEADROOM_PORTS} ports of headroom`,
+  );
+}
+
 export function parseFencedRunArgs(argv: readonly string[]): { keepUserBus: boolean; command: string[] } | { error: string } {
   const sep = argv.indexOf('--');
   const flags = sep === -1 ? [] : argv.slice(0, sep);
@@ -87,7 +131,7 @@ export function fencedRunEnv(
   base: NodeJS.ProcessEnv,
   home: string,
   fences: { tmux: TmuxFence; hc: HcFence },
-  opts: { keepUserBus: boolean; isBusSocket?: (path: string) => boolean },
+  opts: { keepUserBus: boolean; isBusSocket?: (path: string) => boolean; ipcBasePort?: number },
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   env.HOME = home;
@@ -106,6 +150,13 @@ export function fencedRunEnv(
   // identity binding. Without this a probe can talk to the real daemon / act
   // as this session even with a fenced HOME.
   scrubSessionTurnMarkerEnv(env);
+  // The scrub above removes the per-session BOTMUX_DAEMON_IPC_PORT, but a
+  // spawned supervisor/daemon resolves its BASE from BOTMUX_DAEMON_IPC_BASE_PORT
+  // and otherwise defaults to the production 7950 segment. Give every fenced
+  // run a private allocated base unless the invoker explicitly chose one.
+  if (!env.BOTMUX_DAEMON_IPC_BASE_PORT && opts.ipcBasePort) {
+    env.BOTMUX_DAEMON_IPC_BASE_PORT = String(opts.ipcBasePort);
+  }
   if (!opts.keepUserBus) {
     delete env.DBUS_SESSION_BUS_ADDRESS;
   } else {
@@ -120,7 +171,7 @@ export function fencedRunEnv(
   return env;
 }
 
-function main(): number {
+async function main(): Promise<number> {
   const parsed = parseFencedRunArgs(process.argv.slice(2));
   if ('error' in parsed) {
     console.error(`fenced-run: ${parsed.error}`);
@@ -131,7 +182,8 @@ function main(): number {
   const fences = { tmux: createTmuxFence(process.env), hc: createHcFence(process.env) };
   let status = 1;
   try {
-    const env = fencedRunEnv(process.env, home, fences, parsed);
+    const ipcBasePort = await allocateFreeLoopbackPort();
+    const env = fencedRunEnv(process.env, home, fences, { ...parsed, ipcBasePort });
     const [cmd, ...args] = parsed.command;
     const child = spawnSync(cmd!, args, { stdio: 'inherit', env });
     if (child.error) {
@@ -158,4 +210,9 @@ function main(): number {
   return status;
 }
 
-if (import.meta.main) process.exit(main());
+if (import.meta.main) {
+  main().then((code) => process.exit(code)).catch((err) => {
+    console.error('fenced-run:', err);
+    process.exit(1);
+  });
+}
