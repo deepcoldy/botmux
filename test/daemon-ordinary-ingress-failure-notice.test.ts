@@ -98,6 +98,7 @@ const mocks = vi.hoisted(() => {
     forkWorker: vi.fn((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
     }),
+    forkAdoptWorker: vi.fn(),
     sendWorkerInput: vi.fn(() => true),
     updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
     scanMultipleProjects: vi.fn(() => [] as any[]),
@@ -153,6 +154,7 @@ vi.mock('../src/services/session-store.js', async () => {
 vi.mock('../src/core/worker-pool.js', async () => {
   const actual = await vi.importActual<any>('../src/core/worker-pool.js');
   return { ...actual, forkWorker: mocks.forkWorker,
+    forkAdoptWorker: mocks.forkAdoptWorker,
     sendWorkerInput: (...args: any[]) => String(args[2] ?? '').startsWith('om_effort')
       ? mocks.sendWorkerInput(...args) : actual.sendWorkerInput(...args),
     updateCodexCliEffort: mocks.updateCodexCliEffort };
@@ -1491,6 +1493,90 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       expect(await driveNextXpiSharedCwdTurn(groupId)).toBe(true);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId });
+      expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+    } finally {
+      if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
+      else process.env.BOTMUX_XPI_ENABLED = previousXpi;
+    }
+  });
+
+  // B/C 站点：dead-worker grouped refork 走 forkAdoptWorker（adopt 会话）或
+  // forkWorker（普通会话）时，显式 @ 判定在 onWorkerGenerationReserved 回调里
+  // 作为 claimExact 的 explicitMention 入 durable 队列。默认 fork mock 不触发
+  // 回调，这里让 mock 在 reservation 边界同步 firing，断言证据落到 claim 记录。
+  async function seedGroupedCallbackStampRefork(kind: 'normal' | 'adopt') {
+    const previousXpi = process.env.BOTMUX_XPI_ENABLED;
+    process.env.BOTMUX_XPI_ENABLED = 'true';
+    const tag = kind === 'normal' ? 'c' : 'b';
+    const anchor = `om_thread_inline_callback_stamp_${tag}`;
+    const turnId = `om_inline_callback_stamp_${tag}`;
+    const groupId = `xpi:inline-callback-stamp-${tag}`;
+    const coordinatorId = `sess-inline-callback-coordinator-${tag}`;
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    getBot(APP).botOpenId = XPI_BOT_OPEN_ID;
+    ds.hasHistory = true;
+    ds.session.cliSessionId = `native-callback-stamp-${tag}`;
+    Object.assign(ds.session, {
+      xpiSharedCwdAdmissionGroupId: groupId,
+      xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
+    });
+    if (kind === 'adopt') ds.adoptedFrom = { sessionId: `adopted-source-${tag}` };
+    const coordinator = {
+      sessionId: coordinatorId,
+      chatId: CHAT,
+      rootMessageId: `om_inline_callback_coordinator_${tag}`,
+      title: 'coordinator',
+      status: 'active' as const,
+      createdAt: NOW,
+      chatType: 'group' as const,
+      larkAppId: APP,
+      xpiSharedCwdAdmissionGroupId: groupId,
+      xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
+    };
+    mocks.sessions.set(coordinator.sessionId, coordinator);
+    mocks.sessions.set(ds.session.sessionId, ds.session);
+    return { previousXpi, anchor, turnId, ds };
+  }
+
+  it('pins the inline-mention stamp through the normal fork reservation callback (C site)', async () => {
+    const { previousXpi, anchor, turnId, ds } = await seedGroupedCallbackStampRefork('normal');
+    mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, options: any) => {
+      options?.onWorkerGenerationReserved?.(1);
+      target.worker = { killed: false, connected: true, send: vi.fn() };
+      return true;
+    });
+    try {
+      await handleThreadReply(
+        makeInlinePostEventData(turnId, '检查这条消息', anchor, XPI_BOT_OPEN_ID),
+        makeCtx(anchor, turnId),
+      );
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      const queued = mocks.sessions.get(ds.session.sessionId)
+        .xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === turnId);
+      expect(queued).toMatchObject({ turnId, explicitMention: true, dispatchState: 'attempting' });
+      expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+    } finally {
+      if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
+      else process.env.BOTMUX_XPI_ENABLED = previousXpi;
+    }
+  });
+
+  it('pins the inline-mention stamp through the adopt fork reservation callback (B site)', async () => {
+    const { previousXpi, anchor, turnId, ds } = await seedGroupedCallbackStampRefork('adopt');
+    mocks.forkAdoptWorker.mockImplementation((target: any, options: any) => {
+      options?.onWorkerGenerationReserved?.(1);
+      target.worker = { killed: false, connected: true, send: vi.fn() };
+      return 'accepted';
+    });
+    try {
+      await handleThreadReply(
+        makeInlinePostEventData(turnId, '检查这条消息', anchor, XPI_BOT_OPEN_ID),
+        makeCtx(anchor, turnId),
+      );
+      expect(mocks.forkAdoptWorker).toHaveBeenCalledTimes(1);
+      const queued = mocks.sessions.get(ds.session.sessionId)
+        .xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === turnId);
+      expect(queued).toMatchObject({ turnId, explicitMention: true, dispatchState: 'attempting' });
       expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
     } finally {
       if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
