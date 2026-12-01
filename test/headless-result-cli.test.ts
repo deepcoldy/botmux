@@ -26,7 +26,11 @@ beforeEach(async () => {
   triggerReply = { ok: true, triggerId };
   stallBody = false;
   server = createServer((req, res) => {
-    requests.push(`${req.method} ${req.url}`);
+    // Sequence assertions cover the botmux IPC calls only. Host loopback
+    // probers may GET / on every newly bound random port (Go-http-client,
+    // Host 127.0.0.1 then localhost); recording those ambient probes would
+    // make the exact request arrays fail on machines running such a hook.
+    if (req.url?.startsWith('/api/')) requests.push(`${req.method} ${req.url}`);
     const [status, body]: [number, object] = req.method === 'POST' && req.url === '/api/trigger'
       ? [202, triggerReply]
       : replies.length > 1 ? replies.shift()! : replies[0] ?? [500, { error: 'unexpected_request' }];
