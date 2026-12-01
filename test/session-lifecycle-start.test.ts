@@ -4,6 +4,8 @@
 // 2026-11-06 一次绕过 setupFiles 的全量运行里，真实的 opencode 插件就是这样被改写的。
 import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { EventEmitter, once } from 'node:events';
+import { uploadFile } from '../src/im/lark/client.js';
+import * as replyFile from '../src/im/lark/reply-file.js';
 import type { ChildProcess } from 'node:child_process';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js';
@@ -92,6 +94,7 @@ vi.mock('../src/im/lark/client.js', () => {
   return {
     updateMessage: vi.fn(async () => {}),
     deleteMessage: vi.fn(async () => {}),
+    uploadFile: vi.fn(async () => 'file_reply'),
     MessageWithdrawnError,
   };
 });
@@ -13017,6 +13020,51 @@ describe('folded-turn reply relay', () => {
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+
+  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('lark transient failure'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.finalOutputDeliveriesInFlight?.size).toBe(1);
+    worker.emit('message', { type: 'turn_terminal', turnId: 'om_bg', status: 'ambiguous', terminalErrorCode: 'antigravity_turn_superseded' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
+      .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const prepare = vi.spyOn(replyFile, 'prepareReplyFile').mockImplementation(async source => ({
+      sourceDigest: 'source', policy: 'test', bytes: Buffer.from(source), digest: 'digest',
+    }));
+    try {
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[2] === 'file' && !fileFailed) { fileFailed = true; throw new Error('temporary file send failure'); }
+        return 'om_reply';
+      });
+      let fileFailed = false;
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
+      worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(worker.send.mock.calls.some(call => call[0]?.type === 'absorbed_reply_delivered')).toBe(false);
+      expect(vi.mocked(uploadFile).mock.calls.at(-1)?.[1].bytes.toString()).toBe(report);
+      await vi.advanceTimersByTimeAsync(5000);
+      const files = sessionReply.mock.calls.filter(call => call[2] === 'file');
+      expect(files).toHaveLength(2);
+      expect(files.map(call => call[4])).toEqual(['om_long_bg', 'om_long_bg']);
+      expect((files[0][5] as { uuid: string }).uuid).toBe((files[1][5] as { uuid: string }).uuid);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_long_bg' }));
+    } finally { prepare.mockRestore(); }
+  });
 
   it('replies under the folded message, capping a long answer', async () => {
     const { sessionReply, worker } = forkWithReply(adopted);

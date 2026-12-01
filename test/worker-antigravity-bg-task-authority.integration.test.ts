@@ -251,8 +251,7 @@ setInterval(() => {}, 1_000);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
-    // Default replyDelivery=send with ordinary prompt injection. The terminal
-    // transcript supplies the answer if the model did not send it explicitly.
+    // Zero-prompt 模式直接由原生 transcript 交付正文与最终结果。
     child.send({
       type: 'init',
       sessionId,
@@ -263,6 +262,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
+      promptInjection: 'none',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -309,6 +309,12 @@ setInterval(() => {}, 1_000);
       .filter(m => m.type === 'screen_update' && m.status === 'idle');
     expect(idleUpdatesAfterTurnStarted, `Unexpected idle screen_updates after turn started:\n${JSON.stringify(postTurnMessages, null, 2)}\nLogs:\n${logTextWhileRunning}`).toEqual([]);
 
+    // 正文先送达，但仍在等待的任务不能被当作成功终态。
+    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+    expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
+      { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
+    ]);
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
     // Now complete the background task and emit the final planner response.
     writeFileSync(finishGate, 'done');
 

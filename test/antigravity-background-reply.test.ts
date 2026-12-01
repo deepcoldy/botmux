@@ -1,0 +1,168 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AntigravityBackgroundReplyPreview, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
+import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+afterEach(() => vi.useRealTimers());
+
+function rig() {
+  const root = mkdtempSync(join(tmpdir(), 'agy-background-reply-'));
+  const path = join(root, 'transcript.jsonl');
+  const queue = new CodexBridgeQueue();
+  const scope: Record<string, any> = {
+    structuredBridgeIs: (id: string) => id === 'antigravity',
+    antigravityPendingRebind: false,
+    antigravityBridgeState: () => scope.state,
+    state: {},
+    hasAntigravityPendingTasks,
+    antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
+    codexBridgeFallbackActive: () => true,
+    codexBridgeQueue: queue,
+    codexBridgeOffset: 0,
+    codexBridgePendingTail: '',
+    backend: {},
+    backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    cliAdapter: createAntigravityAdapter(),
+    screen: '>\n────────\n? for shortcuts · 1 task(s) · /tasks',
+    captureAntigravityFooterScreen: () => scope.screen,
+    busyProbeRegion: (s: string) => s,
+    stripAnsiScreenText: (s: string) => s,
+    isAntigravityInterruptedScreen,
+    parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents,
+    antigravityInterruptedFallbackWatchdog: { observe: () => false },
+    antigravityFooterSubagents: 0,
+    antigravityHeldForFooterSubagents: false,
+    antigravityFooterTaskEvidenceForActiveTurn: () => scope.newTask,
+    newTask: true,
+    shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+    shouldFireIdleAfterAntigravityQuietFlush: () => false,
+    STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+    lastInitConfig: { cliId: 'antigravity' },
+    send: vi.fn(),
+    log: vi.fn(),
+    codexBridgeIngest: vi.fn((options: any) => {
+      const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state, {
+        flushTrailingFinal: options.flushAntigravityTrailingFinal,
+        expectedTrailingFinal: options.expectedAntigravityTrailingFinal,
+      });
+      scope.state = result.state;
+      queue.ingest(result.events);
+      options.onDrainedEvents(result.events);
+    }),
+  };
+  const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+  const observe = loadWorkerFunction<(event: any, turn: any) => void>('observeCodexMidTurnReply', scope);
+  queue.setMidTurnReplyObserver(observe);
+  let step = 0;
+  const append = (...records: object[]) => {
+    appendFileSync(path, records.map(record => JSON.stringify({ step_index: step++, created_at: new Date().toISOString(), ...record }) + '\n').join(''));
+    const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state);
+    scope.state = result.state;
+    scope.codexBridgeOffset = result.newOffset;
+    scope.codexBridgePendingTail = result.pendingTail;
+    queue.ingest(result.events);
+  };
+  return { scope, queue, append, tick, close: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const user = (content: string) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content });
+const answer = (content: string) => ({ type: 'PLANNER_RESPONSE', content });
+const running = { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-watcher' };
+
+describe('Antigravity replies while background work is still running', () => {
+  it('publishes the ready answer without settling work and lets a new turn finish over the old footer count', () => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.append(user('Start watcher'), running, answer('Watcher started. Here is the completed report.'));
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_first', answer: 'Watcher started. Here is the completed report.',
+        progress: true, backgroundProgress: true,
+      }));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Still watching; the report is ready.'));
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([
+        expect.objectContaining({ turnId: 'om_first', terminalErrorCode: 'antigravity_turn_superseded' }),
+        expect.objectContaining({ turnId: 'om_second', finalText: 'Still watching; the report is ready.' }),
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('does not publish while busy, blocked, torn or locally owned; a completion still emits its own final', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.append(user('Start watcher'), running, answer('Waiting for watcher'));
+      h.tick();
+      h.scope.screen = 'esc to cancel\n? for shortcuts';
+      h.scope.noteAntigravityWorkingOwner = () => {};
+      h.tick();
+      h.scope.screen = '? for shortcuts · 1 task(s)';
+      h.scope.codexBridgePendingTail = '{';
+      h.tick();
+      h.scope.codexBridgePendingTail = '';
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => true;
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => false;
+      h.append({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }, answer('Watcher finished with its result.'));
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_first', finalText: 'Watcher finished with its result.' }]);
+    } finally { h.close(); }
+  });
+
+  it('retains the previous answer when a follow-up arrives before any quiet tick, including one-batch replay', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_first', 'Start watcher', Date.now());
+      h.queue.mark('om_second', 'Status?', Date.now());
+      h.append(user('Start watcher'), running, answer('Report ready.'), user('Status?'), answer('Still running.'));
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ turnId: 'om_first', answer: 'Report ready.', backgroundProgress: true }));
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.scope.newTask = false;
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_first', terminalErrorCode: 'antigravity_turn_superseded' },
+        { turnId: 'om_second', finalText: 'Still running.' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('retries an unacknowledged preview, fences receipts by owner/attempt and suppresses the silence sentinel', () => {
+    vi.useFakeTimers();
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_first', dispatchAttempt: 2 };
+    const candidate = { kind: 'assistant_final' as const, uuid: 'file:100', timestampMs: Date.now(), text: 'Report' };
+    const first = previews.take(owner, candidate)!;
+    expect(isAntigravityBackgroundReply('antigravity', first)).toBe(true);
+    expect(isAntigravityBackgroundReply('codex', first)).toBe(false);
+    expect(previews.take(owner, candidate)).toBeUndefined();
+    previews.acknowledge(owner.turnId, 1, candidate.uuid);
+    vi.advanceTimersByTime(60_000);
+    expect(previews.take(owner, candidate)).toEqual(first);
+    previews.acknowledge(owner.turnId, 2, candidate.uuid);
+    vi.advanceTimersByTime(60_000);
+    expect(previews.take(owner, candidate)).toBeUndefined();
+    expect(previews.take({ ...owner, isLocal: true }, candidate)).toBeUndefined();
+    expect(previews.take(owner, { ...candidate, uuid: 'file:200', text: 'BOTMUX_NOTHING_TO_SEND' })).toBeUndefined();
+  });
+});

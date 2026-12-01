@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -15293,6 +15294,13 @@ codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
 // with the turn's own reply.
 const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnReplyCollector>();
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
+  if (structuredBridgeIs('antigravity') && ev.antigravityBackgroundProgress && ev.assistantMessage) {
+    if (codexBridgeFallbackActive()) {
+      const preview = antigravityBackgroundReplyPreview.take(turn, { ...ev, text: ev.assistantMessage });
+      if (preview) send(preview);
+    }
+    return;
+  }
   if (!followUpReplyEnabled() || !structuredBridgeIs('codex') || turn.isLocal) return;
   // Under `botmux send` the model may already have sent this itself.
   if (lastInitConfig?.adoptMode !== true && replyDeliveryMode() !== 'transcript') return;
@@ -22885,6 +22893,8 @@ function observeAntigravityWorkingData(data: string): void {
   noteAntigravityWorkingOwner();
 }
 
+const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview();
+
 /**
  * Confirm an Antigravity held (provisional) terminal only after one complete
  * quiet bridge tick AND a viewport that is on the ready marker with no busy
@@ -22980,10 +22990,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       && observed.finalText === undefined && codexBridgeQueue.peek().includes(observed);
     if (!stillAwaitingTranscriptStart) antigravityObservedWorkingOwner = undefined;
   }
-  if (!candidate || hasAntigravityPendingTasks(state)) {
-    // No candidate, or the transcript itself proves a background task is still
-    // outstanding (the TUI shows the ready composer during that wait — do not
-    // arm the quiet latch on screen evidence the transcript contradicts).
+  if (!candidate) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
@@ -23041,14 +23048,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     || hasVisibleActiveWork
   );
   if (codexBridgePendingTail || !screen || busy
-    || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))
-    || (footerTotal ?? 0) > 0
-    || blockedByFooterWorkEvidence) {
-    if (blockedByFooterWorkEvidence) {
-      antigravityQuietCandidateKey = undefined;
-      antigravityQuietCandidateCompleteOffset = undefined;
-      antigravityQuietCandidateFirstSeenAtMs = undefined;
-    }
+    || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))) {
     return;
   }
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
@@ -23061,6 +23061,18 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         : 0,
       staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
     })) {
+    return;
+  }
+  // 原有任务终态守卫保留；先展示稳定的正文，避免 watcher 让话题永久失声。
+  // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
+  const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
+    || antigravityFooterTaskEvidenceForActiveTurn();
+  if (hasAntigravityPendingTasks(state) || blockedByFooterWorkEvidence
+    || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
+    if (owner && codexBridgeFallbackActive()) {
+      const preview = antigravityBackgroundReplyPreview.take(owner, candidate);
+      if (preview) send(preview);
+    }
     return;
   }
   antigravityQuietCandidateKey = undefined;
@@ -55049,6 +55061,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'absorbed_reply_delivered': {
+      antigravityBackgroundReplyPreview.acknowledge(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
       noteAbsorbedReplyDelivered(msg.turnId, msg.dispatchAttempt, msg.replyUuid);
       break;
     }

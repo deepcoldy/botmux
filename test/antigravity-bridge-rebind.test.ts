@@ -910,7 +910,7 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     expect(h.queue.peek()).toEqual([]);
   });
 
-  it('discards waiting narration through the real ingest path when managed input supersedes a pending turn', () => {
+  it('retains waiting text as progress through real ingest before a new input supersedes its pending turn', () => {
     const path = join(root, 'managed-retirement.jsonl');
     writeFileSync(path, '');
     writeAntigravityUserStep(path, 1, 'Old request');
@@ -935,9 +935,10 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       offset: number,
     ) => ReturnType<typeof drainAntigravityTranscript>>('structuredBridgeIngestPath', scope);
     const retired = ingest(path, first.newOffset);
-    expect(retired.events.map(event => event.kind)).toEqual(['turn_aborted', 'user']);
-    expect(retired.events[0]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
-    expect(retired.events[1]).toMatchObject({ text: 'Intermediate request' });
+    expect(retired.events.map(event => event.kind)).toEqual(['cot', 'turn_aborted', 'user']);
+    expect(retired.events[0]).toMatchObject({ assistantMessage: 'Waiting for subagent', antigravityBackgroundProgress: true });
+    expect(retired.events[1]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
+    expect(retired.events[2]).toMatchObject({ text: 'Intermediate request' });
   });
 
   it.each(['held answer', 'running tool'])('retires an interrupted %s without publishing a reply', phase => {

@@ -1073,6 +1073,14 @@ function foldRecord(
     if (state.provisionalFinal && !pending) {
       events.push(state.provisionalFinal);
     } else if (state.sourceTurnId || pending || state.endedWithError) {
+      // 新输入可能早于 quiet tick：先保留旧正文的展示事件，再结束旧 owner。
+      // 该事件不是终态，不能把仍在等待的构建/子任务当作成功完成。
+      if (state.provisionalFinal && pending && !state.endedWithError) {
+        events.push({
+          ...state.provisionalFinal, kind: 'cot', text: '',
+          assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+        });
+      }
       // Managed states have no native id; the queue's current collecting owner
       // receives this abort. Adopt states route by their exact sourceTurnId.
       // When the prior turn ended on an unrecovered error, keep the abort
