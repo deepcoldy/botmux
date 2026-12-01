@@ -8508,6 +8508,11 @@ const v3BlockedReassignDeps: V3BlockedReassignDeps = {
   mainSessionDir: v3MainSessionDirOf,
 };
 
+// One host-authority loader shared by gate approval and every relay verb family.
+function loadV3ScheduledTaskFromHost(appId: string, taskId: string) {
+  return readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId);
+}
+
 // v3 humanGate run-controller: drives daemon-side v3 runs, posts/​re-posts
 // approval cards to the run's bound topic, and re-arms pending gates on startup
 // (cold-attach).  postCard / notifyTerminal use the daemon's Lark sender; the
@@ -8515,8 +8520,7 @@ const v3BlockedReassignDeps: V3BlockedReassignDeps = {
 const v3GateRunner = createV3GateRunner({
   isWorkflowGateActorAllowed: approval => authorizeWorkflowGateActor(approval, {
     canOperate,
-    loadScheduledTask: (appId, taskId) =>
-      readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+    loadScheduledTask: loadV3ScheduledTaskFromHost,
   }),
   // Handed to the runtime only for runs whose run.json pins nodeExecutor "bot".
   externalExecutor: workflowNodeDaemon.executor,
@@ -12554,7 +12558,7 @@ function v3RelaySessionView(ds: DaemonSession): import('./workflows/v3/session-r
  *  status/edit ship without them (the initiator's scheduled turns 403'd). */
 function v3RelayScheduleAuth(ds: DaemonSession | undefined) {
   return v3ScheduleTurnRelayAuth({
-    loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+    loadTask: loadV3ScheduledTaskFromHost,
     // Mirror canOperate: a bot with no allowlist configured is open; a
     // locked-down bot admits only dashboard admins.
     isOwnerAllowed: (larkAppId, ownerOpenId) => {
