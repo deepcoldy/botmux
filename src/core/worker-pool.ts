@@ -3666,6 +3666,10 @@ function enqueueContinuationFailureNotice(
 ): void {
   if (typeof failure.notice !== 'string' || !failure.notice) return;
   const execution = failure.continuation.execution;
+  // 静默定时轮本来就只在后台推进；换模续接没接上会按原计划再执行，失败由任务自身的
+  // --notify 策略升级。这里再把「原始请求不会重发，请核对后恢复任务」推到主人私聊，
+  // 既和事实不符（任务可能已继续），也会把真正需要拍板的消息顶下去。
+  if (isSilentScheduledTurn(ds, execution.turnId)) return;
   const uuid = createHash('sha256').update(JSON.stringify([
     'traex-continuation-failure', ds.larkAppId, ds.session.sessionId, execution.executionId,
   ])).digest('hex').slice(0, 32);
