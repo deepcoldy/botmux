@@ -34,6 +34,7 @@ describe('message card examples in Bot Defaults', () => {
     await page.route('http://cards.test/', route => route.fulfill({ contentType: 'text/html',
       body: '<html lang="en"><main id="root" class="bot-defaults-page"></main></html>' }));
     await page.goto('http://cards.test/');
+    // 非文本断言：style.css 仅作为真实样式表注入 Chromium 夹具，本测试不断言其源码文本；窄屏不溢出、元素显隐与计数均由 Playwright 行为断言。
     await page.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
     await page.addScriptTag({ content: script });
     return page;
