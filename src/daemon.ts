@@ -1281,6 +1281,7 @@ import { runCompletionProposalContinuation } from './core/completion-proposal-co
 import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
 import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
 import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
+import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
@@ -11510,6 +11511,12 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
   let body: ProtectedToolConfirmationRequest;
   try { body = await readJsonBody<ProtectedToolConfirmationRequest>(req, 32 * 1024); }
   catch { return jsonRes(res, 400, { ok: false, error: 'invalid_tool_confirmation' }); }
+  const challenge = req.headers[PROTECTED_TOOL_CHALLENGE_HEADER];
+  if (!validProtectedToolChallenge(challenge) || !selfV3BootInstanceId || !req.socket.localPort) {
+    return jsonRes(res, 403, { ok: false, error: 'invalid_tool_confirmation' });
+  }
+  const target = { larkAppId: selfDaemonLarkAppId ?? '', ipcPort: req.socket.localPort, bootInstanceId: selfV3BootInstanceId };
+  const requestBody = JSON.stringify(body);
   const ds = body?.caller?.sessionId ? findActiveBySessionId(body.caller.sessionId) : undefined;
   const authority = captureProtectedToolAuthority({ session: ds, expectedAppId: selfDaemonLarkAppId ?? null,
     getSession: () => findActiveBySessionId(body.caller.sessionId), responseAlive: () => !res.destroyed,
@@ -11523,10 +11530,14 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
       ask: (questions, answererOpenId, timeoutMs) => registerAskForResponse({
         larkAppId: caller.appId, sessionId: caller.sessionId, chatId: ds.chatId,
         rootMessageId: ds.session.scope === 'chat' ? null : (ds.session.rootMessageId ?? null),
-        chatType: ds.chatType, originKind: 'explicit', questions, answererOpenId, timeoutMs,
+        chatType: ds.chatType, originKind: 'explicit', literalPrompt: true, questions, answererOpenId, timeoutMs,
       }, res),
     });
-    if (!res.destroyed) return jsonRes(res, 200, result);
+    if (!res.destroyed) {
+      res.setHeader(PROTECTED_TOOL_RESPONSE_HEADER, signProtectedToolResponse({ secret: loadDaemonIpcSecret(),
+        challenge, requestBody, responseBody: JSON.stringify(result), status: 200, target }));
+      return jsonRes(res, 200, result);
+    }
   } catch {
     if (!res.destroyed) return jsonRes(res, 403, { ok: false, error: 'tool_confirmation_denied' });
   }

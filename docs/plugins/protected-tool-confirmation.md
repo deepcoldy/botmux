@@ -4,10 +4,10 @@
 
 ## 接入边界
 
-- 入口为宿主 IPC `POST /api/protected-tool-confirmation`，使用现有 `fetchDaemonIpc` 的认证；不加入 sandbox/session-capability 的未信任入口白名单。
+- 入口为宿主 IPC `POST /api/protected-tool-confirmation`，使用现有 `fetchDaemonIpc` 的请求认证，客户端验证绑定随机 challenge、完整请求、原始响应、HTTP 状态、应用、端口及 daemon boot ID 的 HMAC 后才解析结果；不加入 sandbox/session-capability 的未信任入口白名单。
 - `requestProtectedToolConfirmation` 供可信宿主执行器调用，不能作为普通模型工具暴露。平台提供的 loopback 连接本身不代表宿主身份。
 - daemon 从当前活动会话取得应用、真人 open ID / union ID、turn、worker 代次和原话题；请求中同名字段只能用于精确匹配，不能决定确认人或投递位置。
-- 仅已启用 `protectedResults`、oncall 沙盒及受管 Lark 绑定的真人活动会话可用。机器人、定时任务、代用 owner、跨应用身份和恢复后旧代次不能借用该入口。
+- 仅已启用 `protectedResults`、oncall 沙盒及受管 Lark 绑定的真人活动会话可用。还须当前 worker 的实际隔离报告与 PID/代次吻合且无冲突，按冻结会话形状确认绑定生效；缺报告、远端、adopt、外部 app-server 和 workflow 均拒绝。机器人、定时任务、代用 owner、跨应用身份和恢复后旧代次不能借用该入口。
 
 ## 请求与返回
 
@@ -23,9 +23,9 @@
 | `command` / `method` / `url` / `body` | 本次操作的完整请求；不要包含认证头或凭据 |
 | `intentHash` | SHA-256(JSON.stringify([command, method, url, SHA-256(body)])) |
 
-deadline 必须在未来五分钟内。原请求和转义后的完整问题均有大小限制；过大直接拒绝，不将被截断的问题作为批准依据。卡片复用既有 Ask 的样式，不新建业务卡片协议。
+deadline 必须在未来五分钟内。原请求和转义后的完整问题均有大小限制；过大直接拒绝；生产 dispatcher 按最终卡片预算再次检查，任何问题或说明截断、无法完整容纳均在发送卡片和附件前拒绝。请求原文走 literal 转义，不识别或规范化其中的 Markdown 链接。卡片复用既有 Ask 的样式，不新建业务卡片协议。
 
-只有绑定真人明确点击“批准本次操作”，且确认结束时身份、worker、原话题、配置及 deadline 仍有效，才返回 `allowed=true`。额外备注、自定义文字、其它人点击、取消、超时、断连均不构成同意。客户端冻结请求并核对操作 ID 和意图哈希，迟到的响应不予接受，也不自动重试。
+只有绑定真人明确点击“批准本次操作”，且确认结束时身份、worker、原话题、配置及 deadline 仍有效，才返回 `allowed=true`。额外备注、自定义文字、其它人点击、取消、超时、断连均不构成同意。客户端冻结请求并核对操作 ID 和意图哈希，未认证、串请求、跨挑战重放或迟到的响应不予接受，也不自动重试。
 
 返回只有 `ok`、`allowed` 及确认请求的 `operationId` / `intentHash`；不返回业务结果或凭据。调用方仍须检查当前结果版本、资源范围、权限、操作账本及执行 ACK。一次确认不能清除旧 unknown 或授权其它操作；API 成功/失败和副作用状态由执行器自己的账本负责，不能用确认收据代替。
 

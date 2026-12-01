@@ -2,6 +2,26 @@ import { createHash } from 'node:crypto';
 import type { AskQuestion, AskResult } from '../core/ask-types.js';
 import type { DaemonSession } from '../core/types.js';
 import type { BotConfig } from '../bot-registry.js';
+import { usesLarkToolBinding } from '../core/lark-tool-binding.js';
+
+// Config expresses intent; only the live worker report establishes isolation.
+function runtimeSnapshot(ds: DaemonSession, policy: Pick<BotConfig, 'apiOnly'> | undefined): string | undefined {
+  const init = ds.initConfig, report = ds.reportedIdentityModel;
+  if (!init || !report || report.conflict || report.sandboxEngaged !== true
+    || !['single', 'proven'].includes(report.model) || typeof report.loopbackShared !== 'boolean'
+    || report.workerGeneration !== ds.workerGeneration || !ds.worker?.pid || report.workerPid !== ds.worker.pid
+    || !Number.isFinite(report.reportedAt) || report.cliExecution && report.cliExecution.mode !== 'managed'
+    || !(init.sandbox === true || init.sandbox === 'oncall')
+    || init.chatId !== ds.chatId || init.sessionId !== ds.session.sessionId || init.larkAppId !== ds.larkAppId
+    || ds.session.backendType && ds.session.backendType !== init.backendType) return undefined;
+  const workflow = !!(init.workflowNodeSession || ds.session.workflowNode || init.env?.BOTMUX_WORKFLOW === '1');
+  const facts = { ...init, apiOnly: policy?.apiOnly === true || init.apiOnly, headless: ds.session.headless,
+    adoptMode: !!(init.adoptMode || ds.session.adoptedFrom || ds.adoptedFrom),
+    existingAppServerEndpoint: ds.session.existingAppServerEndpoint ?? init.existingAppServerEndpoint };
+  if (!usesLarkToolBinding(facts, undefined, workflow)) return undefined;
+  return JSON.stringify([report, facts.backendType, facts.apiOnly, facts.headless, facts.adoptMode,
+    facts.existingAppServerEndpoint, facts.larkToolBinding, init.sandbox, workflow]);
+}
 
 export interface ProtectedToolCaller {
   appId: string; sessionId: string; openId: string; unionId: string; turnId: string;
@@ -17,7 +37,7 @@ const callerKeys = ['appId', 'sessionId', 'openId', 'unionId', 'turnId'] as cons
 export function captureProtectedToolAuthority(input: {
   session: DaemonSession | undefined; expectedAppId: string | null;
   getSession: () => DaemonSession | undefined;
-  getPolicy: () => Pick<BotConfig, 'protectedResults' | 'sandbox' | 'larkToolBinding'> | undefined;
+  getPolicy: () => Pick<BotConfig, 'protectedResults' | 'sandbox' | 'larkToolBinding' | 'apiOnly'> | undefined;
   responseAlive: () => boolean;
 }): { caller: ProtectedToolCaller; isCurrent: () => boolean } | undefined {
   const ds = input.session, origin = ds?.managedTurnOrigin, actor = origin?.trustedCaller;
@@ -38,6 +58,8 @@ export function captureProtectedToolAuthority(input: {
     || ds.session.status !== 'active' || !ds.worker || ds.worker.killed || ds.worker.exitCode !== null
     || !ds.worker.connected || ds.session.vcMeetingReceiver || ds.initConfig?.protectedResults !== true
     || ds.initConfig.sandboxWithholdBotSecret !== true || !protectedPolicy()) return undefined;
+  const runtime = runtimeSnapshot(ds, policy);
+  if (!runtime) return undefined;
   const worker = ds.worker, generation = ds.workerGeneration, originSnapshot = JSON.stringify(origin);
   const policySnapshot = JSON.stringify(policy), initConfig = ds.initConfig;
   const destination = () => JSON.stringify([ds.chatId, ds.chatType, ds.session.scope, ds.session.rootMessageId]);
@@ -48,6 +70,7 @@ export function captureProtectedToolAuthority(input: {
     && ds.session.status === 'active' && ds.worker === worker && !worker.killed && worker.exitCode === null
     && worker.connected && ds.workerGeneration === generation && ds.managedTurnOrigin === origin
     && JSON.stringify(ds.managedTurnOrigin) === originSnapshot && JSON.stringify(input.getPolicy()) === policySnapshot
+    && runtimeSnapshot(ds, input.getPolicy()) === runtime
     && protectedPolicy() && ds.initConfig === initConfig && initConfig.protectedResults === true
     && initConfig.sandboxWithholdBotSecret === true && destination() === destinationSnapshot };
 }

@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from '../src/services/protected-tool-confirmation.js';
-const ipc = vi.hoisted(() => ({ discover: vi.fn(), fetch: vi.fn() }));
-vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: ipc.discover }));
-vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: ipc.fetch }));
+import { signProtectedToolResponse, PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER } from '../src/services/protected-tool-confirmation-auth.js';
+const state = vi.hoisted(() => ({ discover: vi.fn(), secret: 'fake-host-only-test-secret' }));
+vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: state.discover }));
+vi.mock('../src/core/daemon-ipc-auth.js', async original => ({ ...await original<object>(), loadDaemonIpcSecret: () => state.secret }));
 import { requestProtectedToolConfirmation } from '../src/services/protected-tool-confirmation-client.js';
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 function request(): ProtectedToolConfirmationRequest {
@@ -13,60 +16,72 @@ function request(): ProtectedToolConfirmationRequest {
     revision: { version: 1, generationId: 'component' }, command, method, url, body,
     intentHash: hash(JSON.stringify([command, method, url, hash(body)])) };
 }
-beforeEach(() => { ipc.discover.mockReset().mockReturnValue({ ipcPort: 12345 }); ipc.fetch.mockReset(); });
-describe('private confirmation client and host service handoff', () => {
-  it('routes to the exact app and uses the true service result and approved actor', async () => {
-    const input = request();
-    ipc.fetch.mockImplementation(async (port, path, init) => {
-      expect(port).toBe(12345); expect(path).toBe('/api/protected-tool-confirmation');
-      const posted = JSON.parse(init.body);
-      const response = await confirmProtectedToolRequest(posted, { caller: input.caller, isCurrent: () => true,
-        ask: async (_questions, by) => ({ kind: 'answered', by, answers: [['allow']], timedOut: false, comment: null }) });
-      return Response.json(response);
-    });
+let closeServer: (() => Promise<void>) | undefined;
+afterEach(async () => { await closeServer?.(); closeServer = undefined; state.discover.mockReset(); vi.restoreAllMocks(); });
+async function server(mode = 'signed') {
+  const target = { larkAppId: 'cli_component', ipcPort: 0, bootInstanceId: 'a'.repeat(43) };
+  const seen: string[] = [];
+  let previousSignature = '';
+  let expired = false;
+  if (mode === 'late') vi.spyOn(Date, 'now').mockImplementation(() => expired ? 9_000_000_000_000 : 1_900_000_000_000);
+  const http = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    seen.push(raw);
+    const input = JSON.parse(raw), challenge = String(req.headers[PROTECTED_TOOL_CHALLENGE_HEADER]);
+    const value = await confirmProtectedToolRequest(input, { caller: input.caller, isCurrent: () => true,
+      ask: async (_questions, by) => ({ kind: 'answered', by, answers: [[mode === 'deny' ? 'deny' : 'allow']], timedOut: false, comment: null }) });
+    if (mode === 'mismatch') value.operationId = 'foreign';
+    const responseBody = mode === 'malformed' ? '{not-json' : JSON.stringify(value);
+    let signature = signProtectedToolResponse({ secret: state.secret, challenge, requestBody: mode === 'wrong-request' ? raw + ' ' : raw, responseBody, status: mode === 'wrong-status' ? 201 : 200,
+      target: mode === 'wrong-boot' ? { ...target, bootInstanceId: 'b'.repeat(43) } : target });
+    if (mode === 'wrong-signature') signature = 'b'.repeat(43);
+    if (mode === 'replay' && previousSignature) signature = previousSignature;
+    previousSignature = signature;
+    if (mode !== 'unsigned') res.setHeader(PROTECTED_TOOL_RESPONSE_HEADER, signature);
+    if (mode === 'late') expired = true;
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(mode === 'tampered-body' ? responseBody + ' ' : responseBody);
+  });
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+  target.ipcPort = (http.address() as AddressInfo).port;
+  state.discover.mockReturnValue(target);
+  closeServer = () => new Promise(resolve => { http.closeAllConnections(); http.close(() => resolve()); });
+  return { target, seen };
+}
+describe('confirmation client authenticates the actual loopback server response', () => {
+  it('accepts the signed service result for the exact current app and human', async () => {
+    const f = await server(), input = request();
     expect(await requestProtectedToolConfirmation(input)).toBe(true);
-    expect(ipc.discover).toHaveBeenCalledWith(input.caller.appId);
-    expect(ipc.fetch).toHaveBeenCalledTimes(1);
+    expect(state.discover).toHaveBeenCalledWith(input.caller.appId);
+    expect(f.seen).toEqual([JSON.stringify(input)]);
   });
-  it('rejects mismatched operation ACK, malformed response and transport failure without fallback', async () => {
-    for (const response of [{ ok: true, allowed: true, operationId: 'foreign', intentHash: 'foreign' }, { ok: true, allowed: 'true' }]) {
-      ipc.fetch.mockResolvedValueOnce(Response.json(response));
-      await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('confirmation_unavailable');
-    }
-    ipc.fetch.mockRejectedValueOnce(new Error('private detail must not escape'));
+  it.each(['unsigned', 'wrong-signature', 'wrong-boot', 'mismatch', 'wrong-request', 'wrong-status', 'tampered-body', 'malformed', 'late'])('rejects %s replies without retry or fallback', async mode => {
+    const f = await server(mode);
     await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('protected_tool_confirmation_unavailable');
-    expect(ipc.fetch).toHaveBeenCalledTimes(3);
+    expect(f.seen).toHaveLength(1);
   });
-  it('does not dispatch a cancelled, expired or unavailable actor request', async () => {
-    const abort = new AbortController(); abort.abort();
+  it('rejects a previously valid signed approval replayed to a new challenge', async () => {
+    const f = await server('replay'), input = request();
+    expect(await requestProtectedToolConfirmation(input)).toBe(true);
+    await expect(requestProtectedToolConfirmation(input)).rejects.toThrow('protected_tool_confirmation_unavailable');
+    expect(f.seen).toHaveLength(2);
+  });
+  it('freezes the request during the real IPC wait', async () => {
+    const f = await server(), input = request(), original = structuredClone(input);
+    const waiting = requestProtectedToolConfirmation(input);
+    input.caller.appId = 'foreign'; input.intentHash = 'mutated';
+    expect(await waiting).toBe(true); expect(f.seen).toEqual([JSON.stringify(original)]);
+  });
+  it('preserves a valid signed denial', async () => {
+    await server('deny'); expect(await requestProtectedToolConfirmation(request())).toBe(false);
+  });
+  it('does not dispatch cancelled, expired, stale-discovery or foreign-app requests', async () => {
+    const f = await server(), abort = new AbortController(); abort.abort();
     await expect(requestProtectedToolConfirmation(request(), abort.signal)).rejects.toThrow('confirmation_unavailable');
     await expect(requestProtectedToolConfirmation({ ...request(), deadlineMs: Date.now() - 1 })).rejects.toThrow('confirmation_unavailable');
-    ipc.discover.mockReturnValue(undefined);
+    state.discover.mockReturnValueOnce({ ...f.target, bootInstanceId: undefined });
     await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('confirmation_unavailable');
-    expect(ipc.fetch).not.toHaveBeenCalled();
-  });
-  it('rejects late ACKs and cancellation while parsing without retrying', async () => {
-    vi.useFakeTimers();
-    try {
-      for (const cancelled of [false, true]) {
-        const input = request(), abort = new AbortController();
-        ipc.fetch.mockResolvedValueOnce({ ok: true, json: async () => {
-          if (cancelled) abort.abort();
-          else vi.setSystemTime(input.deadlineMs);
-          return { ok: true, allowed: true, operationId: input.operationId, intentHash: input.intentHash };
-        } });
-        await expect(requestProtectedToolConfirmation(input, abort.signal)).rejects.toThrow('confirmation_unavailable');
-      }
-      expect(ipc.fetch).toHaveBeenCalledTimes(2);
-    } finally { vi.useRealTimers(); }
-  });
-  it('freezes the request across the IPC wait and never follows caller mutation', async () => {
-    const input = request(), original = structuredClone(input);
-    ipc.fetch.mockImplementation(async (_port, _path, init) => {
-      input.intentHash = 'changed'; input.caller.appId = 'cli_foreign';
-      expect(JSON.parse(init.body)).toEqual(original);
-      return Response.json({ ok: true, allowed: true, operationId: original.operationId, intentHash: original.intentHash });
-    });
-    expect(await requestProtectedToolConfirmation(input)).toBe(true);
+    state.discover.mockReturnValueOnce({ ...f.target, larkAppId: 'foreign' });
+    await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('confirmation_unavailable');
+    expect(f.seen).toHaveLength(0);
   });
 });

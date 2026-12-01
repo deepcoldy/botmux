@@ -8,8 +8,10 @@ function fixture() {
   let current: DaemonSession;
   const ds = { larkAppId: 'cli_component', chatId: 'oc_component', chatType: 'group', workerGeneration: 1,
     session: { sessionId: 'session-component', status: 'active', scope: 'thread', rootMessageId: 'om_root' },
-    worker: { killed: false, exitCode: null, connected: true },
-    initConfig: { protectedResults: true, sandboxWithholdBotSecret: true },
+    worker: { pid: 1234, killed: false, exitCode: null, connected: true },
+    reportedIdentityModel: { model: 'single', sandboxEngaged: true, loopbackShared: true, workerPid: 1234, workerGeneration: 1, reportedAt: 100 },
+    initConfig: { protectedResults: true, sandboxWithholdBotSecret: true, sandbox: 'oncall',
+      backendType: 'pty', chatId: 'oc_component', sessionId: 'session-component', larkAppId: 'cli_component' },
     managedTurnOrigin: { turnId: 'om_component', capability: 'component-only', callerOpenId: 'ou_component',
       trustedCaller: { senderType: 'user', requestLarkAppId: 'cli_component', requestUserOpenId: 'ou_component', requestUserUnionId: 'on_component' } },
   } as unknown as DaemonSession;
@@ -123,4 +125,42 @@ describe('host-private concrete tool confirmation', () => {
       return { kind: 'answered', by, answers: [['allow']], timedOut: false, comment: null };
     } });
   });
+});
+
+it('requires actual current-generation sandbox and managed binding for every session shape', () => {
+  for (const mutate of [
+    (ds: DaemonSession) => { ds.reportedIdentityModel = undefined; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.sandboxEngaged = false; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.workerGeneration = 0; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.workerPid = 4321; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.conflict = 'structural conflict'; },
+    (ds: DaemonSession) => { ds.initConfig!.backendType = 'riff'; },
+    (ds: DaemonSession) => { ds.initConfig!.adoptMode = true; },
+    (ds: DaemonSession) => { ds.initConfig!.existingAppServerEndpoint = 'ws://example.invalid'; },
+    (ds: DaemonSession) => { ds.initConfig!.workflowNodeSession = true; },
+    (ds: DaemonSession) => { ds.initConfig!.env = { BOTMUX_WORKFLOW: '1' }; },
+    (ds: DaemonSession) => { ds.initConfig!.sandbox = 'scratch'; },
+    (ds: DaemonSession) => { ds.initConfig!.larkToolBinding = false; },
+    (ds: DaemonSession) => { ds.initConfig!.apiOnly = true; },
+  ]) {
+    const f = fixture(); mutate(f.ds); expect(f.capture()).toBeUndefined();
+  }
+  for (const model of ['single', 'proven'] as const) {
+    const f = fixture(); f.ds.reportedIdentityModel!.model = model;
+    expect(f.capture()?.isCurrent()).toBe(true);
+  }
+});
+it('invalidates a pending approval if runtime isolation or its report changes', async () => {
+  for (const mutate of [
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.sandboxEngaged = false; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel!.workerGeneration++; },
+    (ds: DaemonSession) => { ds.reportedIdentityModel = undefined; },
+    (ds: DaemonSession) => { ds.initConfig!.adoptMode = true; },
+    (ds: DaemonSession) => { ds.initConfig!.workflowNodeSession = true; },
+  ]) {
+    const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
+    await expect(confirmProtectedToolRequest(request(authority.caller, now), { ...authority, now: () => now,
+      ask: async () => { mutate(f.ds); return { kind: 'answered', by: authority.caller.openId, answers: [['allow']], timedOut: false, comment: null }; },
+    })).rejects.toThrow('current_actor_unverified');
+  }
 });
