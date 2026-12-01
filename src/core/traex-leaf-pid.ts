@@ -40,6 +40,8 @@ const TRAEX_LEAF_RETRY_MAX_ATTEMPTS = 600;
 export interface TraexLeafProbes {
   childrenOf?: (pid: number) => number[];
   commOf?: (pid: number) => string | undefined;
+  cmdlineOf?: (pid: number) => string[];
+  isZombie?: (pid: number) => boolean;
 }
 
 export function isTraexProcess(pid: number, commOf: TraexLeafProbes['commOf'] = readComm): boolean {
@@ -53,6 +55,8 @@ export function findTraexLeafPid(launcherPid: number, probes: TraexLeafProbes = 
   return findLaunchedCliPid(launcherPid, 'traex', TRAEX_LEAF_SEARCH_DEPTH, {
     childrenOf: probes.childrenOf ?? snapshotChildPids(),
     ...(probes.commOf ? { commOf: probes.commOf } : {}),
+    ...(probes.cmdlineOf ? { cmdlineOf: probes.cmdlineOf } : {}),
+    ...(probes.isZombie ? { isZombie: probes.isZombie } : {}),
   });
 }
 
@@ -80,15 +84,30 @@ export type TraexLeafResolveDeps = Omit<WrapperRealPidResolveDeps, 'findRealPid'
 /** Retry loop binding the TRAE leaf under `launcherPid` (see the budget note). */
 export function scheduleTraexLeafPidResolve(launcherPid: number, deps: TraexLeafResolveDeps): void {
   const { probes, ...rest } = deps;
+  let appliedPid = launcherPid;
+  const applyRealPid = (pid: number): unknown => {
+    const result = rest.applyRealPid(pid);
+    if (result !== false) appliedPid = pid;
+    return result;
+  };
   scheduleWrapperRealCliPid(launcherPid, {
     ...rest,
+    applyRealPid,
+    // macOS may not expose exact argv, so a metadata probe can still match.
+    // Keep watching it until the bounded startup loop ends or the root execs.
+    isAppliedPidValid: rest.isAppliedPidValid ?? (pid => isTraexProcess(pid, probes?.commOf)),
     findRealPid: lp => {
       const leaf = findTraexLeafPid(lp, probes);
       return isTraexProcess(lp, probes?.commOf) ? lp : leaf;
     },
     // A direct install (or launcher which exec'd TRAE) already is the owned
     // root. A descendant may be a subagent, not a more authoritative CLI.
-    isDirectLeaf: lp => isTraexProcess(lp, probes?.commOf),
+    isDirectLeaf: lp => {
+      if (!isTraexProcess(lp, probes?.commOf)) return false;
+      // A shell can run a short-lived traex probe before exec'ing the TUI at
+      // the original PID. Publish that root before stopping discovery.
+      return appliedPid === lp || applyRealPid(lp) !== false;
+    },
     intervalMs: TRAEX_LEAF_RETRY_INTERVAL_MS,
     maxAttempts: TRAEX_LEAF_RETRY_MAX_ATTEMPTS,
   });

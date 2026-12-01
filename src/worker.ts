@@ -21788,10 +21788,14 @@ function currentTraexObservedPid(): number | undefined {
   const wired = (backend as { cliPid?: number } | null)?.cliPid;
   // A launch layer can still be wired (the leaf not forked yet, or a payload
   // binding that landed first); keep descending instead of trusting it.
-  if (wired) return resolveTraexOwnershipPid(wired, lastSpawnTraexLauncherActive);
+  const observed = wired ? resolveTraexOwnershipPid(wired, lastSpawnTraexLauncherActive) : undefined;
+  if (observed && (!lastSpawnTraexLauncherActive || isTraexProcess(observed))) return observed;
   const child = backend?.getChildPid?.();
-  if (child) return resolveTraexOwnershipPid(child, lastSpawnTraexLauncherActive);
-  return codexAdoptPendingPid;
+  const liveChild = child ? resolveTraexOwnershipPid(child, lastSpawnTraexLauncherActive) : undefined;
+  // A previously selected startup helper may have exited. The live pane is
+  // still the ownership root; never let a stale wired PID shadow it forever.
+  if (liveChild && isTraexProcess(liveChild)) return liveChild;
+  return observed ?? liveChild ?? codexAdoptPendingPid;
 }
 
 /** Ownership gate for binding a TRAE session id that came from the GLOBAL

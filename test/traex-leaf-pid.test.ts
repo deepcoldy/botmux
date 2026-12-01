@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { describe, it, expect, vi } from 'vitest';
-import { snapshotChildPids } from '../src/core/session-discovery.js';
-import { findTraexLeafPid, resolveTraexOwnershipPid, scheduleTraexLeafPidResolve } from '../src/core/traex-leaf-pid.js';
+import { isNonInteractiveTraexArgv, snapshotChildPids } from '../src/core/session-discovery.js';
+import { findTraexLeafPid, isTraexProcess, resolveTraexOwnershipPid, scheduleTraexLeafPidResolve } from '../src/core/traex-leaf-pid.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // Launch chain measured on a real network-policy sandbox (unshare + slirp4netns
@@ -16,6 +16,8 @@ const NETWORK_SANDBOX_COMMS: Record<number, string> = {
 const probesFor = (tree: Record<number, number[]>, comms: Record<number, string>) => ({
   childrenOf: (pid: number) => tree[pid] ?? [],
   commOf: (pid: number) => comms[pid],
+  cmdlineOf: () => [],
+  isZombie: () => false,
 });
 
 function makeScheduler() {
@@ -35,6 +37,38 @@ describe('findTraexLeafPid', () => {
   it('returns null while the launcher has not forked traex yet', () => {
     const tree = { ...NETWORK_SANDBOX_TREE, 9: [] };
     expect(findTraexLeafPid(1, probesFor(tree, NETWORK_SANDBOX_COMMS))).toBeNull();
+  });
+
+  it('skips a startup mcp probe and selects the interactive sibling', () => {
+    const probes = {
+      ...probesFor({ 1: [2, 3] }, { 1: 'sh', 2: 'traex', 3: 'traex' }),
+      cmdlineOf: (pid: number) => pid === 2
+        ? ['traex', 'mcp', 'get', 'figma', '--json'] : ['traex'],
+    };
+    expect(findTraexLeafPid(1, probes)).toBe(3);
+  });
+
+  it('waits when only a metadata probe or zombie is present', () => {
+    const probes = {
+      ...probesFor({ 1: [2, 3] }, { 1: 'sh', 2: 'traex', 3: 'traex' }),
+      cmdlineOf: (pid: number) => pid === 2 ? ['traex', '--version'] : ['traex'],
+      isZombie: (pid: number) => pid === 3,
+    };
+    expect(findTraexLeafPid(1, probes)).toBeNull();
+  });
+});
+
+describe('isNonInteractiveTraexArgv', () => {
+  it.each(['mcp', 'exec', 'login', 'app-server', '--help', '--version'])('rejects %s probes', command => {
+    expect(isNonInteractiveTraexArgv(['traex', command])).toBe(true);
+  });
+
+  it.each([
+    [], ['traex'], ['traex', '-m', 'mcp'], ['traex', '-c', 'model="mcp"'],
+    ['traex', '--', 'mcp'], ['traex', 'resume', 'thread-id', 'mcp'],
+    ['traex', 'fork', 'thread-id', 'exec'],
+  ].map(argv => ({ argv })))('preserves interactive arguments $argv', ({ argv }) => {
+    expect(isNonInteractiveTraexArgv(argv)).toBe(false);
   });
 });
 
@@ -63,6 +97,62 @@ describe('resolveTraexOwnershipPid', () => {
 });
 
 describe('scheduleTraexLeafPidResolve', () => {
+  it('restores the original PID when a shell probe exits and the shell execs the TUI', () => {
+    // macOS may not expose exact argv: the short-lived mcp probe initially has
+    // the same comm as the TUI, but must not own the session after it exits.
+    const scheduler = makeScheduler();
+    const backend = {};
+    const tree: Record<number, number[]> = { 1: [2] };
+    const comms: Record<number, string> = { 1: 'sh', 2: 'traex' };
+    const applyRealPid = vi.fn();
+    scheduleTraexLeafPidResolve(1, {
+      getBackend: () => backend, getChildPid: () => 1, applyRealPid,
+      schedule: scheduler.schedule, probes: probesFor(tree, comms),
+    });
+    scheduler.runAll(1);
+    expect(applyRealPid).toHaveBeenCalledExactlyOnceWith(2);
+    expect(scheduler.pending()).toBe(1);
+    delete comms[2];
+    tree[1] = [];
+    comms[1] = 'traex';
+    scheduler.runAll();
+    expect(applyRealPid.mock.calls.map(([pid]) => pid)).toEqual([2, 1]);
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('replaces an exited probe with the later interactive child of a persistent wrapper', () => {
+    const scheduler = makeScheduler();
+    const backend = {};
+    const tree: Record<number, number[]> = { 1: [2] };
+    const comms: Record<number, string> = { 1: 'node', 2: 'traex' };
+    const applyRealPid = vi.fn();
+    scheduleTraexLeafPidResolve(1, {
+      getBackend: () => backend, getChildPid: () => 1, applyRealPid,
+      schedule: scheduler.schedule, probes: probesFor(tree, comms),
+    });
+    scheduler.runAll(1);
+    delete comms[2];
+    tree[1] = [3];
+    comms[3] = 'traex';
+    scheduler.runAll();
+    expect(applyRealPid.mock.calls.map(([pid]) => pid)).toEqual([2, 3]);
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('leaves an already interactive root in place when it has traex children', () => {
+    const scheduler = makeScheduler();
+    const backend = {};
+    const applyRealPid = vi.fn();
+    scheduleTraexLeafPidResolve(1, {
+      getBackend: () => backend, getChildPid: () => 1, applyRealPid,
+      schedule: scheduler.schedule,
+      probes: probesFor({ 1: [2] }, { 1: 'traex', 2: 'traex' }),
+    });
+    scheduler.runAll();
+    expect(applyRealPid).not.toHaveBeenCalled();
+    expect(scheduler.pending()).toBe(0);
+  });
+
   it('still binds a leaf the launcher forks after a slow (network) setup', () => {
     // The network runner may wait ~10s for its namespace and ~10s for its
     // link before bwrap even starts; model a leaf that appears 25s in.
@@ -137,6 +227,7 @@ describe('worker currentTraexObservedPid', () => {
     lastSpawnTraexLauncherActive: launcherActive,
     codexAdoptPendingPid: undefined,
     resolveTraexOwnershipPid: (pid: number, active: boolean) => resolveTraexOwnershipPid(pid, active, probes),
+    isTraexProcess: (pid: number) => isTraexProcess(pid, probes.commOf),
   });
 
   it('descends from a wired launch layer to the leaf', () => {
@@ -145,6 +236,17 @@ describe('worker currentTraexObservedPid', () => {
 
   it('returns the wired pid unchanged outside launcher shapes', () => {
     expect(load(3, false)()).toBe(3);
+  });
+
+  it('does not let an exited wired helper shadow the actual pane process', () => {
+    const liveProbes = probesFor({}, { 1: 'traex' });
+    const observed = loadWorkerFunction<() => number | undefined>('currentTraexObservedPid', {
+      backend: { cliPid: 2, getChildPid: () => 1 },
+      lastSpawnTraexLauncherActive: true, codexAdoptPendingPid: undefined,
+      resolveTraexOwnershipPid: (pid: number, active: boolean) => resolveTraexOwnershipPid(pid, active, liveProbes),
+      isTraexProcess: (pid: number) => isTraexProcess(pid, liveProbes.commOf),
+    });
+    expect(observed()).toBe(1);
   });
 });
 

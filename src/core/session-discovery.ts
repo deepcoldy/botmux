@@ -376,6 +376,29 @@ export function isNonInteractiveCodexArgv(argv: string[]): boolean {
   return false;
 }
 
+const TRAEX_NONINTERACTIVE_COMMANDS = new Set([
+  'mcp', 'mcp-server', 'app-server', 'exec', 'e', 'review', 'login', 'logout',
+  'completion', 'features', 'help', 'update', 'doctor', 'plugin', 'plugins', 'channel',
+]);
+
+/** Startup probes share the interactive executable's comm. Only inspect the
+ * root command, preserving option values and resume/fork prompts. Missing exact
+ * argv is handled by the launcher's post-selection liveness monitor. */
+export function isNonInteractiveTraexArgv(argv: string[]): boolean {
+  let interactiveSubcommand = false;
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--') return false;
+    if (CODEX_VALUE_OPTIONS.has(arg)) { index++; continue; }
+    if (['--help', '-h', '--version', '-V', '-v'].includes(arg)) return true;
+    if (arg.startsWith('-')) continue;
+    if (interactiveSubcommand) continue;
+    if (arg === 'resume' || arg === 'fork') { interactiveSubcommand = true; continue; }
+    return TRAEX_NONINTERACTIVE_COMMANDS.has(arg);
+  }
+  return false;
+}
+
 /** Claude's bare help/version commands are metadata probes, not the resident
  * interactive CLI. Keep this deliberately narrow: other short-lived helpers
  * are handled by the startup liveness monitor rather than an argv blacklist. */
@@ -794,6 +817,8 @@ function findLaunchedCliPidWithUnknownState(
         && !(cursorArgv && isElectronHelperProcessArgv(cursorArgv))) {
         if (targetCliId === 'codex'
           && (isZombie(pid) || isNonInteractiveCodexArgv(cmdlineOf(pid)))) continue;
+        if (targetCliId === 'traex'
+          && (isZombie(pid) || isNonInteractiveTraexArgv(cmdlineOf(pid)))) continue;
         if (probes.isUnknownWrapper?.(pid, comm)) {
           // An unidentified wrapper may hide the real CLI in its pruned subtree.
           // Do not let a same-level helper become the fallback merely because
