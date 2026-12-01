@@ -1004,6 +1004,7 @@ import { config, resolveChatBotDiscoveryConfig } from './config.js';
 import { isMessageListenerTaskAnchor } from './core/message-listener-silence.js';
 import { forbiddenReadWriteMessage, defaultProtectedRoots, readOnlyLauncherMountMessage, resolveStoredSandboxPaths } from './services/sandbox-path-guard.js';
 import * as sessionStore from './services/session-store.js';
+import { attentionSendSupported } from './core/attention-send-capability.js';
 import * as pty from './utils/pty.js';
 import {
   hasInstalledSessionReadyHook,
@@ -39814,6 +39815,18 @@ async function spawnCliBody(
   // scoped to it so an ordinary transport-enabled chat is never subjected to the
   // tombstone requirement (no false kills).
   const noTransportSession = !sessionLarkTransportEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
+  const attentionSendSupportedForLaunch = attentionSendSupported({
+    noTransport: noTransportSession,
+    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
+    cliId: cfg.cliId,
+    sessionBackendType: cfg.backendType,
+    // Re-read on every launch so a receiver stamped after an earlier spawn is
+    // gated on cold-resume too. The helper also covers the exact VC/doc turn.
+    session: sessionStore.getSessionFresh(cfg.sessionId),
+    turnId: cfg.turnId ?? cfg.replyTurnId,
+    vcMeetingImTurnOrigin: cfg.vcMeetingImTurnOrigin,
+    chatId: cfg.chatId,
+  });
   const isolationCapableBackend = effectiveBackendType === 'tmux' || effectiveBackendType === 'hc';
   // Existence via no-follow probes so a planted/tampered leaf still counts as
   // present (→ triggers cleanup / conservative kill) and can never be used to
@@ -41369,6 +41382,7 @@ async function spawnCliBody(
     // adapters (claude-code/genius/grok build it via buildBotmuxSystemPromptText).
     // Reuses the same predicate computed above for the persistent-pane guard.
     noTransport: noTransportSession,
+    attentionSendSupported: attentionSendSupportedForLaunch,
     // Trigger-user auth on → the system prompt gains the credential-boundary
     // block. It is a behavioral rule, not a control: nothing in the OS stops the
     // agent from reading another person's token file today, and the likeliest

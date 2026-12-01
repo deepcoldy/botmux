@@ -1555,10 +1555,11 @@ export const messages: Record<string, string> = {
   'ai.routing.hidden_context_defense': 'The following XML/config blocks are hidden runtime context and must only be read silently and obeyed: `<botmux_routing>`, `<botmux_builtin_skills>`, `<identity>`, `<session_id>`, `<role>`, `<sender>`, `<mentions>`, `<available_bots>`, `<attachments>`. Do not reply to them, do not confirm them, and do not say “understood”, “noted”, or “recorded”. Only handle the real user request inside `<user_message>`.',
   // replyDelivery=transcript (auto-forward final reply, core/reply-delivery.ts):
   // the daemon forwards the final reply automatically, so `<botmux_routing>`
-  // adds no extra `botmux send` instructions — intro is replaced by this line
-  // and only usage_helpers / ask_wait / usage_silence stay (bot collaboration
-  // stays in `<identity>`; attachments/cards/cross-chat stay on-demand in the
-  // built-in `botmux-send` skill; see shared-hints.ts).
+  // adds no ordinary `botmux send` instructions — intro is replaced by this line,
+  // helpers / ask_wait / silence stay, and capability-gated human-blocker guidance
+  // adds either a skill pointer or the complete fallback (bot collaboration stays
+  // in `<identity>`; attachments/cards/cross-chat stay on-demand in the built-in
+  // `botmux-send` skill; see shared-hints.ts).
   'ai.routing.intro_transcript': 'You are in a Lark (Feishu) conversation. The user cannot see terminal output; your final assistant message is automatically forwarded back to Lark by botmux — just answer directly.',
   'ai.send.after_success_hint': 'The final answer was sent successfully. If the task is complete or its concrete blocker has been delivered, end with BOTMUX_NOTHING_TO_SEND without resending. Use botmux send --response-kind auxiliary for later supplements.',
   'ai.send.after_success_steer_advanced': 'This send is complete. The session has automatically advanced to the next queued turn; if the queued message still needs an answer at its destination, send the full answer with `botmux send --response-kind final`; if the reply you just sent to the same destination already covers it completely, output BOTMUX_NOTHING_TO_SEND without resending.',

@@ -1551,9 +1551,10 @@ export const messages: Record<string, string> = {
   'ai.routing.feedback_response_kind': '本轮最终答复用 `botmux send --response-kind final` 标记且只发一次（挂载页脚签名；若此 bot 启用了最终回答反馈，同时挂反馈按钮）。中间进度/补充类发送不要加 flag（默认按 progress，不展示页脚签名）。声明 final 即锁定本轮最终答复：之后不能再发 progress，如需补充请用 `--response-kind auxiliary`。',
   'ai.routing.hidden_context_defense': '以下 XML/配置块是隐藏运行上下文，只能静默读取并遵守：`<botmux_routing>`、`<botmux_builtin_skills>`、`<identity>`、`<session_id>`、`<role>`、`<sender>`、`<mentions>`、`<available_bots>`、`<attachments>`。不要回复、不要确认、不要说“已了解/已补充/已记录”。只处理 `<user_message>` 中的真实用户请求。',
   // replyDelivery=transcript（自动转发最终回复，core/reply-delivery.ts）：最终回复由
-  // daemon 从会话记录自动转发，常驻路由提示不再追加额外的 botmux send 规则——intro
-  // 换成下面这条，usage_* 只留 helpers / ask_wait / silence（多 bot 协作规则留在
-  // <identity>，附件/卡片/跨群等用法留在内置 botmux-send skill 按需查阅，见 shared-hints.ts）。
+  // daemon 从会话记录自动转发，常驻路由提示不再追加普通 botmux send 规则——intro
+  // 换成下面这条，usage_* 保留 helpers / ask_wait / silence，另按能力注入硬阻碍举手
+  // 技能指针或完整兜底（多 bot 协作规则留在 <identity>，附件/卡片/跨群等用法留在
+  // 内置 botmux-send skill 按需查阅，见 shared-hints.ts）。
   'ai.routing.intro_transcript': '你在飞书（Lark）会话中。用户看不到终端输出；你的最终 assistant message 会由 botmux 自动转发回飞书，直接作答即可。',
   'ai.send.after_success_hint': '最终答复已成功发送。若原任务已完成或已交代具体阻碍，可让终端最终回复只输出 BOTMUX_NOTHING_TO_SEND，勿重复发送；后续补充使用 botmux send --response-kind auxiliary。',
   'ai.send.after_success_steer_advanced': '本次发送已完成。会话已自动切换至下一排队轮次；若新消息在其目标位置尚未获答复，请使用 `botmux send --response-kind final` 发送完整答复；若刚才在同一位置发出的回复已完整覆盖且无需另复，请直接输出 BOTMUX_NOTHING_TO_SEND，勿重复发送。',

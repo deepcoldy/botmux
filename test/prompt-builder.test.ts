@@ -199,6 +199,7 @@ describe('buildNewTopicPrompt', () => {
     expect(output).toContain('<botmux_builtin_skills>');
     expect(output).toContain('botmux-schedule');
     expect(output).toContain('Remote Runner 临时环境');
+    expect(output).not.toContain('botmux send --attention');
     expect(output).toContain('必须使用持久化的 `botmux schedule`');
     expect(output).toContain('cron_create');
     expect(output).not.toContain('<botmux_schedule_policy>');
@@ -239,6 +240,56 @@ describe('buildNewTopicPrompt', () => {
     );
     expect(output).toBe('帮我定个提醒');
     expect(output).not.toContain('Remote Runner 临时环境');
+  });
+
+  describe('attention-send opening gates', () => {
+    const previousCoordinationMode = process.env.BOTMUX_COORDINATION_MODE;
+    afterEach(() => {
+      mockGetSession.mockReset();
+      if (previousCoordinationMode === undefined) delete process.env.BOTMUX_COORDINATION_MODE;
+      else process.env.BOTMUX_COORDINATION_MODE = previousCoordinationMode;
+    });
+
+    const opening = (opts: {
+      chatId?: string;
+      turnId?: string;
+      sessionBackendType?: 'remote-runner';
+    } = {}) => buildNewTopicPrompt(
+      '需要授权才能继续', SESSION_ID, 'codex', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', ...opts },
+    );
+
+    it('keeps the guidance in an ordinary session', () => {
+      expect(opening()).toContain('botmux send --attention');
+    });
+
+    it('drops it in durable primary while preserving ordinary send guidance', () => {
+      process.env.BOTMUX_COORDINATION_MODE = 'primary';
+      const output = opening();
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain('botmux send "消息内容"');
+    });
+
+    it('drops it for a Remote Runner backend even when the CLI id is different', () => {
+      expect(opening({ sessionBackendType: 'remote-runner' })).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for a document-comment sink', () => {
+      const output = opening({ chatId: 'doc:file-token' });
+      expect(output).not.toContain('botmux send --attention');
+      expect(output).toContain('botmux send "消息内容"');
+    });
+
+    it('drops it for a stamped VC receiver session', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingReceiver: {} });
+      expect(opening()).not.toContain('botmux send --attention');
+    });
+
+    it('drops it for an exact VC origin turn without gating unrelated sessions', () => {
+      mockGetSession.mockReturnValue({ sessionId: SESSION_ID, chatId: 'oc_1', vcMeetingImTurnOrigins: { om_vc: {} } });
+      expect(opening({ turnId: 'om_vc' })).not.toContain('botmux send --attention');
+    });
   });
 
   it('puts the Cursor background-task note inside <botmux_routing> for cursor only (#1504)', () => {

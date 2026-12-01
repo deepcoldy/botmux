@@ -118,6 +118,7 @@ import {
   larkTransportEnabled,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
+import { attentionSendSupported } from './attention-send-capability.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
 import { noteTurnStarted } from './turn-outcome.js';
@@ -1513,8 +1514,11 @@ function buildCompactTraexRoutingHints(
   locale: Locale | undefined,
   noTransport: boolean,
   replyDelivery: ReplyDelivery,
+  attentionSupported: boolean,
 ): string[] {
-  const full = buildBotmuxShellHints(locale, noTransport, replyDelivery);
+  const full = buildBotmuxShellHints(locale, noTransport, replyDelivery, undefined, {
+    attentionSendSupported: attentionSupported,
+  });
   if (noTransport || replyDelivery === 'transcript') return full;
 
   const verboseKeys = [
@@ -1608,6 +1612,16 @@ function buildNewTopicBlocks(
   // transcript + solo，首轮同样去壳。
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const replyDelivery: ReplyDelivery = noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
+  const session = sessionStore.getSession(sessionId);
+  const attentionSupported = attentionSendSupported({
+    noTransport,
+    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
+    cliId,
+    sessionBackendType: opts?.sessionBackendType,
+    session,
+    turnId: opts?.turnId,
+    chatId: opts?.chatId,
+  });
   let compactTraexRpcContext = false;
   if (cliId === 'traex') {
     try {
@@ -1627,11 +1641,12 @@ function buildNewTopicBlocks(
   const hints = adapter.injectsSessionContext
     ? []
     : compactTraexRpcContext
-      ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery)
+      ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery, attentionSupported)
       : buildBotmuxShellHints(locale, noTransport, replyDelivery, cliId, {
         sessionKind,
         hideLocalAddresses: hideLocalAddressesFor(opts?.larkAppId),
         hasNativeSkillChannel: Boolean(adapter.skillsDir || adapter.pluginDir),
+        attentionSendSupported: attentionSupported,
       });
 
   const routingBlock = hints.length > 0

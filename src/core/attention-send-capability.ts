@@ -1,0 +1,58 @@
+import type { BackendType } from '../adapters/backend/types.js';
+import type { Session } from '../types.js';
+
+export interface AttentionSendCapabilityContext {
+  /** apiOnly / HTTP virtual chat: no Feishu conversation can receive the hand. */
+  noTransport?: boolean;
+  /** Durable primary currently accepts only its single-text outbox shape. */
+  coordinationMode?: string;
+  cliId?: string;
+  sessionBackendType?: BackendType;
+  /** Latest persisted session row, when the caller has one. */
+  session?: Pick<Session,
+    'chatId' | 'backendType' | 'vcMeetingReceiver' | 'vcMeetingImTurnOrigins' | 'docCommentTargets'>;
+  /** Exact opening/launch turn used to index per-turn origin maps. */
+  turnId?: string;
+  /** Current launch's explicit VC origin, if already resolved by the caller. */
+  vcMeetingImTurnOrigin?: unknown;
+  /** Current conversation id; `doc:` is a durable document-comment sink marker. */
+  chatId?: string;
+}
+
+/**
+ * Whether the current session may be taught `botmux send --attention`.
+ *
+ * This is a prompt-capability predicate, not a new send-side authorization gate:
+ * the CLI remains the authority and already rejects attention in each excluded
+ * context. Keeping the two in sync prevents always-on routing hints from
+ * teaching a command that fails before any provider effect.
+ *
+ * VC receivers are gated at SESSION level rather than only for one VC turn.
+ * Ordinary IM and managed VC turns can share a receiver session, while system
+ * prompts and opening Shell hints are process/session-lived and cannot be
+ * retracted when a later VC turn arrives. Conservatively omitting the optional
+ * hand for every stamped receiver keeps those later turns safe; ordinary final
+ * replies and their existing `--no-mention` managed output remain unchanged.
+ */
+export function attentionSendSupported(ctx: AttentionSendCapabilityContext): boolean {
+  if (ctx.noTransport === true) return false;
+  if (ctx.coordinationMode?.trim() === 'primary') return false;
+
+  const backendType = ctx.sessionBackendType ?? ctx.session?.backendType;
+  if (backendType === 'remote-runner' || ctx.cliId === 'remote-runner') return false;
+
+  const vcOriginForTurn = ctx.turnId
+    ? ctx.session?.vcMeetingImTurnOrigins?.[ctx.turnId] !== undefined
+    : false;
+  if (ctx.session?.vcMeetingReceiver !== undefined
+    || ctx.vcMeetingImTurnOrigin !== undefined
+    || vcOriginForTurn) return false;
+
+  const chatId = ctx.chatId ?? ctx.session?.chatId;
+  const docTargetForTurn = ctx.turnId
+    ? ctx.session?.docCommentTargets?.[ctx.turnId] !== undefined
+    : false;
+  if (chatId?.startsWith('doc:') || docTargetForTurn) return false;
+
+  return true;
+}
