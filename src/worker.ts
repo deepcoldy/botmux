@@ -865,6 +865,7 @@ import {
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
 import { registerScratchView, scratchViewPath, scratchLinuxMappings } from './services/scratch-host-view.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from './services/atomcode-sessions.js';
 import {
   reconcileSandboxTreeFlavour,
   recordedSandboxTreeFlavour,
@@ -18104,9 +18105,16 @@ function localPassthroughClaudePreStartBlocksReady(): boolean {
   return true;
 }
 
-function deferClaudePtyReadyWhileStarting(): boolean {
+function deferClaudePtyReadyWhileStarting(expectedWrite?: CurrentClaudePtyStartEvidence): boolean {
+  if (expectedWrite) {
+    if (idleDetector !== expectedWrite.detector || backend !== expectedWrite.backend
+      || cliSpawnGeneration !== expectedWrite.key.cliGeneration) return false;
+    // A fast turn may already have reached the transcript before this status.
+    try { bridgeIngest(); } catch { /* best effort */ }
+  }
   const current = currentClaudePtyStartEvidence();
   if (!current) return false;
+  if (expectedWrite && (current.head !== expectedWrite.head || current.writeAt !== expectedWrite.writeAt)) return false;
   const { head, key, writeAt, webAtWrite, interruptAtWrite } = current;
   const remainingMs = writeAt + CLAUDE_PTY_START_GRACE_MS - Date.now();
   if (remainingMs <= 0 || webAtWrite !== webTerminalInputGeneration
@@ -35494,6 +35502,11 @@ async function flushPending(): Promise<void> {
         markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
         });
+        if (claudeBridgeActive && idleDetector) {
+          const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
+          idleDetector.noteClaudePtyWrite(start && start.head.turnId === item.turnId
+            ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
+        }
         resetFinalTransitionRetryBackoff();
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
@@ -41535,7 +41548,11 @@ async function spawnCliBody(
     && !effectiveCliSessionId
     && cliAdapter.resumeRequiresCliSessionId === true;
   let tier1ProbeFalse = false;
-  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId) {
+  // AtomCode sessions created in scratch mode live inside the per-session COW
+  // overlay, which is mounted later in spawnCli; probing the host ATOMCODE_HOME
+  // here would falsely demote valid scratch resumes (Tier 2 still guards loops).
+  const skipTier1ScratchProbe = shouldSkipAtomcodeScratchResumeProbe(effectiveCliId, scratchRequested);
+  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
@@ -41581,6 +41598,15 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    if (effectiveCliId === 'atomcode') {
+      // AtomCode creates its replacement ACP session lazily on the next turn;
+      // clear the stale wire ID now so an interim /cd, /model, or /restart
+      // cannot resurrect the dropped conversation or trigger redundant notices.
+      cfg.cliSessionId = undefined;
+      if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+        lastInitConfig.cliSessionId = undefined;
+      }
+    }
     if (cfg.cliId === 'zcode') {
       // The recorded native conversation is gone; let the hook bind the new one
       // instead of silently discarding every later identity/receipt event.
@@ -46085,7 +46111,7 @@ async function spawnCliBody(
     claudeTranscriptTurnEnd.reset();
     wireIdleDetectorBusyTransition(idleDetector, `${cliName()} PTY`);
     idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
-      log('Prompt detected (idle)');
+      log(`Prompt detected (idle) source=${evidenceSource}`);
       // Snapshot-only backends (ZMX) must complete one authoritative refresh
       // before a turn is declared idle, or a final burst lands after finalize.
       const idleBackend = backend;
@@ -51575,6 +51601,12 @@ function emitTurnTerminal(
 }
 
 function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
+  if (msg.type === 'ready' || msg.type === 'screen_update' || msg.type === 'screenshot_uploaded') {
+    // A warm reattach observes the SAME live CLI; a fresh spawn never carries
+    // this marker. The daemon uses it to carry prompt-cache keep-alive
+    // attribution across the Node worker replacement before projecting status.
+    return lastSpawnPersistentReattach ? { ...msg, persistentReattach: true } : msg;
+  }
   if (msg.type !== 'final_output') return msg;
   // Signed Codex finals already freeze the native completion instant. Other
   // bridges sample their exact turn before emitTurnTerminal consumes the clock.

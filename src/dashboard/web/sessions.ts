@@ -12,7 +12,7 @@ import { sessionTerminalHref } from './session-terminal.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
+import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
 import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
 
@@ -397,7 +397,7 @@ export function historySenderKey(message: any): string {
 }
 
 export function deriveSessionBoardColumn(s: any): BoardColumnId | null {
-  switch (deriveSessionTaskStatus(s).kind) {
+  switch (deriveDisplayTaskStatus(s).kind) {
     case 'closed': return null;
     case 'needs_you': return 'needs-you';
     case 'working': return 'working';
