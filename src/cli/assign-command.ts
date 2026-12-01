@@ -222,9 +222,16 @@ export function parseAssignArgs(argv: readonly string[]): AssignArgsParseResult 
     if (flag === '--task-id' || flag === '--task-url' || flag === '--into') {
       const r = takeValue(rest, i, flag, eqVal);
       if (!r.ok) return r;
-      if (flag === '--task-id') out.taskId = r.value.trim();
-      else if (flag === '--task-url') out.taskUrl = r.value.trim();
-      else out.into = r.value.trim();
+      // A whitespace-only explicit value must be rejected, not normalised to
+      // absent: for --into an empty string would silently switch the dispatch
+      // from "append to this topic" back to "create a new topic".
+      const trimmed = r.value.trim();
+      if (!trimmed) {
+        return { ok: false, error: `${flag} 需要非空值（不能只含空白），收到：${JSON.stringify(r.value)}` };
+      }
+      if (flag === '--task-id') out.taskId = trimmed;
+      else if (flag === '--task-url') out.taskUrl = trimmed;
+      else out.into = trimmed;
       i = r.nextIdx; continue;
     }
     if (flag === '--session-mode') {

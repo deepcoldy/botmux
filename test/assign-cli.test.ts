@@ -76,6 +76,11 @@ describe('botmux assign CLI parser and runner', () => {
     expect(parseAssignArgs(['run', '--task', 'a', '--mode', 'topic', '--into', 'om_root_1', '--title', 'T']).ok).toBe(false);
     expect(parseAssignArgs(['run', '--task', 'a', '--result-delivery', 'bad']).ok).toBe(false);
     expect(parseAssignArgs(['recommend', '--task', 'a', '--kind', 'review']).ok).toBe(false);
+    // Whitespace-only explicit metadata values are invalid input, not "absent":
+    // a blank --into must not silently fall back to creating a new topic.
+    expect(parseAssignArgs(['run', '--task', 'a', '--mode', 'topic', '--into', '   ']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--mode', 'topic', '--task-id', '  ']).ok).toBe(false);
+    expect(parseAssignArgs(['run', '--task', 'a', '--mode', 'topic', '--task-url', '\t']).ok).toBe(false);
   });
 
   it('refuses cleanly when taskRouting is disabled by default and never creates sqlite', async () => {
@@ -537,5 +542,109 @@ describe('botmux assign CLI parser and runner', () => {
     });
     expect(warnCode).toBe(1);
     expect(warnErrs.join('\n')).toContain('结算回写失败');
+  });
+
+  it('passes every topic metadata field through runAssignCommand to each fallback dispatch and continues after a retryable incompatible candidate', async () => {
+    const { dataDir } = makeEnv();
+    const dispatchInputs: Array<Record<string, unknown>> = [];
+    const settledBodies: Record<string, unknown>[] = [];
+
+    const plan = {
+      ok: true,
+      planned: true,
+      settlementToken: 'tok_meta',
+      record: {
+        id: 'tr_topic_meta',
+        createdAt: 1000,
+        updatedAt: 1000,
+        mode: 'topic',
+        taskSummary: '元数据透传',
+        callerKind: 'owner_turn',
+        constraints: {},
+        selectedAppId: 'cli_zero',
+        selectedName: 'ZeroInjection',
+        matcherKind: 'rule',
+        confidence: 'medium',
+        reason: 'rule',
+        candidates: [
+          { larkAppId: 'cli_zero', name: 'ZeroInjection', cliId: 'claude-code', costTier: 'low', participating: true, eligible: true, runtimeSummary: '在线 · 空闲', runtime: {} },
+          { larkAppId: 'cli_normal', name: 'Normal', cliId: 'claude-code', costTier: 'high', participating: true, eligible: true, runtimeSummary: '在线 · 空闲', runtime: {} },
+        ],
+        excluded: [],
+        attempts: [],
+        outcome: 'pending',
+      },
+      decision: {
+        selectedAppId: 'cli_zero',
+        selectedName: 'ZeroInjection',
+        fallbackOrder: ['cli_zero', 'cli_normal'],
+        matcherKind: 'rule',
+        confidence: 'medium',
+        reason: 'rule',
+        candidates: [
+          { larkAppId: 'cli_zero', name: 'ZeroInjection', cliId: 'claude-code', costTier: 'low', participating: true, eligible: true, runtimeSummary: '在线 · 空闲', runtime: {} },
+          { larkAppId: 'cli_normal', name: 'Normal', cliId: 'claude-code', costTier: 'high', participating: true, eligible: true, runtimeSummary: '在线 · 空闲', runtime: {} },
+        ],
+        excluded: [],
+      },
+    };
+
+    const code = await runAssignCommand([
+      'run', '--task', '元数据透传任务', '--mode', 'topic', '--json',
+      '--into', 'om_root_meta', '--session-mode', 'fresh',
+      '--result-delivery', 'publish-and-relay', '--kind', 'review',
+      '--task-id', 'T-META', '--task-url', 'https://example.com/t/meta',
+    ], {
+      dataDir,
+      stdout: () => {},
+      stderr: () => {},
+      detectSandbox: () => ({ inSandbox: false }),
+      detectLinuxAncestorSession: () => null,
+      sessionTransport: {
+        detectSessionId: () => 'sess_owner_meta',
+        resolveSessionAppId: async () => 'cli_orch',
+        postSessionTaskRouting: async req => {
+          if (req.body.action === 'run') return { status: 200, body: plan };
+          if (req.body.action === 'preflight-topic-candidate') {
+            return { status: 200, body: { ok: true, allowed: true } };
+          }
+          settledBodies.push(req.body);
+          return { status: 200, body: { ok: true, record: { ...plan.record, outcome: req.body.outcome, attempts: req.body.attempts } } };
+        },
+      },
+      dispatchTopic: async input => {
+        dispatchInputs.push({ ...input });
+        if (input.targetAppId === 'cli_zero') {
+          // Mirrors createCliTopicDispatcher's classification of the structured
+          // RESULT_DELIVERY_TARGET_UNSUPPORTED receipt from the dispatch gate.
+          return { ok: false, retryable: true, error: 'RESULT_DELIVERY_TARGET_UNSUPPORTED' };
+        }
+        return { ok: true, chatId: 'oc_meta', rootMessageId: 'om_root_meta' };
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(dispatchInputs.map(i => i.targetAppId)).toEqual(['cli_zero', 'cli_normal']);
+    for (const input of dispatchInputs) {
+      expect(input).toMatchObject({
+        into: 'om_root_meta',
+        sessionMode: 'fresh',
+        resultDelivery: 'publish-and-relay',
+        kind: 'review',
+        taskId: 'T-META',
+        taskUrl: 'https://example.com/t/meta',
+      });
+    }
+    expect(settledBodies).toHaveLength(1);
+    expect(settledBodies[0]).toMatchObject({
+      action: 'record-topic-attempt',
+      outcome: 'fallback_dispatched',
+      selectedAppId: 'cli_normal',
+    });
+    const settledAttempts = settledBodies[0]!.attempts as Array<{ appId: string; outcome: string }>;
+    expect(settledAttempts.map(a => [a.appId, a.outcome])).toEqual([
+      ['cli_zero', 'failed'],
+      ['cli_normal', 'dispatched'],
+    ]);
   });
 });
