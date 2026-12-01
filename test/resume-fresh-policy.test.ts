@@ -19,12 +19,13 @@
  * Run: pnpm vitest run test/resume-fresh-policy.test.ts
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resumeStartsFresh } from '../src/services/resume-fresh-policy.js';
 import { findKimiSessionForBotmuxSession } from '../src/adapters/cli/kimi-session.js';
+import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { findTraexSessionIdByBotmuxSessionId } from '../src/services/traex-transcript.js';
 import { resumeSuccessMessage } from '../src/core/resume-result-message.js';
@@ -236,6 +237,62 @@ describe('resumeStartsFresh', () => {
       // against the test process cwd (the repo root), where no such session
       // exists → fresh, which is exactly the wrong receipt the fix removes.
       expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, env: probeEnv })).toBe(true);
+    } finally {
+      if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
+      else process.env.KIMI_CODE_HOME = prevKimiHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // R4 regression (PR #4275 review 6139589031): when the session working dir is
+  // a symlink, the lexical cfg.workingDir (symlink path) and the worker's
+  // physical process.cwd / Kimi's physical index sessionDir differ. The
+  // containment prefix check must normalise both sides with realpath or a valid
+  // resumable session is rejected and the worker drops --session → fresh.
+  // Covers all three surfaces: the adapter probe, buildArgs --session, receipt.
+  it('kimi symlinked working dir keeps the session across probe, buildArgs and receipt (R4)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'resume-kimi-symlink-'));
+    const prevKimiHome = process.env.KIMI_CODE_HOME;
+    try {
+      delete process.env.KIMI_CODE_HOME;
+      const physicalWork = join(root, 'physical-work');
+      const linkedWork = join(root, 'linked-work');
+      mkdirSync(physicalWork, { recursive: true });
+      symlinkSync(physicalWork, linkedWork);
+      const relHome = '.kimi-code';
+      const sid = 'c3d4e5f6-0000-4000-8000-333344445555';
+      const kimiSessionId = 'session_symlink_cwd';
+      // Kimi records the PHYSICAL sessionDir/workDir (its process.cwd is real).
+      const physicalKimiHome = join(physicalWork, relHome);
+      const kdir = join(physicalKimiHome, 'sessions', 'wd_phys', kimiSessionId);
+      mkdirSync(join(kdir, 'agents', 'main'), { recursive: true });
+      writeFileSync(
+        join(kdir, 'agents', 'main', 'wire.jsonl'),
+        `{"content":"<session_id>${sid}</session_id>"}\n`,
+      );
+      writeFileSync(
+        join(physicalKimiHome, 'session_index.jsonl'),
+        JSON.stringify({ sessionId: kimiSessionId, sessionDir: kdir, workDir: physicalWork }) + '\n',
+      );
+      const probeEnv = { KIMI_CODE_HOME: relHome };
+      const adapter = createCliAdapterSync('kimi');
+
+      // 1) Helper lookup with the LEXICAL symlink cwd base still finds it.
+      expect(findKimiSessionForBotmuxSession(sid, linkedWork, probeEnv)).toBe(kimiSessionId);
+      // 2) The worker's adapter probe reports the target exists (not fresh).
+      expect(adapter.checkResumeTargetExists?.({ sessionId: sid, workingDir: linkedWork, env: probeEnv })).toBe(true);
+      expect(resumeStartsFresh({ cliId: 'kimi', sessionId: sid, workingDir: linkedWork, env: probeEnv })).toBe(false);
+      // 3) The worker launch args keep --session <id> (no fresh demotion).
+      const args = adapter.buildArgs({ sessionId: sid, resume: true, workingDir: linkedWork, env: probeEnv } as never);
+      expect(args).toContain('--session');
+      expect(args).toContain(kimiSessionId);
+      // 4) The receipt rendered through the shared message seam is restored.
+      const receipt = resumeSuccessMessage(
+        { ds: { session: { cliId: 'kimi', sessionId: sid } } },
+        'Kimi', 'zh', undefined, probeEnv, linkedWork,
+      );
+      expect(receipt).toContain('会话已恢复');
+      expect(receipt).not.toContain('旧上下文不会带回');
     } finally {
       if (prevKimiHome === undefined) delete process.env.KIMI_CODE_HOME;
       else process.env.KIMI_CODE_HOME = prevKimiHome;

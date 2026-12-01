@@ -61,6 +61,11 @@ export function sameKimiWorkDir(a: string, b: string): boolean {
   return variants(b).some(v => left.includes(v));
 }
 
+/** Physical path when it exists (symlinks resolved), else the lexical absolute path. */
+function physicalPath(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
 /**
  * The Kimi session id that belongs to `botmuxSessionId` in `workingDir`, or
  * undefined. Newest first: a later index line wins over an earlier one.
@@ -79,12 +84,16 @@ export function findKimiSessionForBotmuxSession(
   // process.cwd() would make the receipt probe disagree with the worker. Never
   // chdir the shared daemon; the explicit base keeps both paths identical.
   const home = isAbsolute(homeRaw) ? homeRaw : resolve(workingDir ?? process.cwd(), homeRaw);
-  const sessionsRoot = resolve(join(home, 'sessions')) + sep;
+  // Containment is compared on PHYSICAL paths on both sides: the explicit
+  // workingDir may be a symlink (lexical cfg.workingDir) while Kimi's index
+  // sessionDir / the worker process cwd are physical. A lexical prefix compare
+  // would reject a valid session and make the worker drop --session → fresh.
+  const sessionsRoot = physicalPath(resolve(join(home, 'sessions'))) + sep;
   const marker = `<session_id>${botmuxSessionId}</session_id>`;
   const entries = readKimiSessionIndex(home).reverse();
   for (const entry of entries) {
     if (workingDir && entry.workDir && !sameKimiWorkDir(entry.workDir, workingDir)) continue;
-    const dir = resolve(entry.sessionDir);
+    const dir = physicalPath(resolve(entry.sessionDir));
     // Same containment rule Kimi applies to index entries.
     if (!dir.startsWith(sessionsRoot) || dir.split(sep).pop() !== entry.sessionId) continue;
     let wire: string;
