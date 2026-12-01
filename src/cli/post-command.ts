@@ -2,17 +2,20 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
-import { HOST_POST_MAX_TEXT_BYTES, HOST_POST_PATH, hostPostRequest } from '../core/host-post-request.js';
+import { HOST_POST_MAX_RECALL_AFTER_SEC, HOST_POST_MAX_TEXT_BYTES, HOST_POST_PATH, hostPostRequest } from '../core/host-post-request.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 
 const USAGE = `botmux post — 从宿主 shell 以指定 Bot 的身份发送飞书文本
 
 用法
-  botmux post --bot <cli_...> --chat-id <oc_...> [--into <om_...>] --text <正文>
-  botmux post --bot <cli_...> --user-open-id <ou_...> --text <正文>
+  botmux post --bot <cli_...> --chat-id <oc_...> [--into <om_...>] --text <正文> [--urgent app|sms|phone --urgent-user <ou_...>]
+  botmux post --bot <cli_...> --user-open-id <ou_...> --text <正文> [--urgent app|sms|phone] [--recall-after <秒>]
 
 --into 是目标群中话题的根消息 ID。私聊 open_id 必须属于发送 Bot 的应用。
 --bot 只接受 cli_ 开头的飞书 App ID。
+--urgent 可选 app|sms|phone；私聊默认加急 --user-open-id，群/话题须配 --urgent-user（逗号分隔可多个）。
+  sms/phone 会消耗租户额度；主消息已发出后加急失败不会重发消息。
+--recall-after <1..${HOST_POST_MAX_RECALL_AFTER_SEC}> 发送成功后由 daemon 在指定秒数后自动撤回该消息（幂等重放不重复计时）。
 自动化可用 --request-id 指定稳定的事件 ID（8–64 个字母、数字、下划线或连字符），省略则自动生成。
 超时或连接中断返回 outcome_unknown。retryable 为 true 时，用原 ID、目的地和正文在首次尝试后 50 分钟内重试。
 retryable 为 false 时请检查错误并核对投递结果。
@@ -39,6 +42,9 @@ export async function cmdPost(args: string[]): Promise<number> {
         'user-open-id': { type: 'string' },
         text: { type: 'string' },
         'text-file': { type: 'string' },
+        urgent: { type: 'string' },
+        'urgent-user': { type: 'string' },
+        'recall-after': { type: 'string' },
       },
     });
     const seen = new Set<string>();
@@ -55,6 +61,16 @@ export async function cmdPost(args: string[]): Promise<number> {
     if ((values.text === undefined) === (textFile === undefined)) {
       throw new Error('请指定 --text 或 --text-file');
     }
+    const urgentUsersRaw = values['urgent-user'];
+    const urgentUserOpenIds = urgentUsersRaw === undefined
+      ? undefined
+      : urgentUsersRaw.split(',').map(id => id.trim()).filter(Boolean);
+    const recallRaw = values['recall-after'];
+    let recallAfterSec: number | undefined;
+    if (recallRaw !== undefined) {
+      if (!/^\d+$/.test(recallRaw.trim())) throw new Error('--recall-after 必须为正整数秒数');
+      recallAfterSec = Number(recallRaw.trim());
+    }
     const parsed = hostPostRequest.safeParse({
       larkAppId: values.bot,
       requestId: values['request-id'] ?? randomUUID(),
@@ -62,8 +78,11 @@ export async function cmdPost(args: string[]): Promise<number> {
       rootMessageId: values.into,
       userOpenId: values['user-open-id'],
       text: textFile === undefined ? values.text : readFileSync(textFile === '-' ? 0 : textFile, 'utf8'),
+      ...(values.urgent !== undefined ? { urgent: values.urgent } : {}),
+      ...(urgentUserOpenIds !== undefined ? { urgentUserOpenIds } : {}),
+      ...(recallAfterSec !== undefined ? { recallAfterSec } : {}),
     });
-    if (!parsed.success) throw new Error('Bot App ID、目的地或正文无效，请查看 botmux post --help');
+    if (!parsed.success) throw new Error('Bot App ID、目的地、正文或加急参数无效，请查看 botmux post --help');
     request = parsed.data;
   } catch (error) {
     return fail(2, 'invalid_arguments', { detail: error instanceof Error ? error.message : String(error) });

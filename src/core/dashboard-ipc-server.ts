@@ -359,6 +359,7 @@ import { findOnlineDaemon, listOnlineDaemons } from '../utils/daemon-discovery.j
 import { ensureBotChatGrantMatrix } from '../cli/exact-chat-grant-client.js';
 import { loadDaemonIpcSecret } from './daemon-ipc-auth.js';
 import { HOST_POST_MAX_BODY_BYTES, HOST_POST_PATH, hostPostRequest } from './host-post-request.js';
+import { urgentMessage } from '../im/lark/client.js';
 import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
 import { isSessionStopped } from './session-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
@@ -11038,7 +11039,7 @@ ipcRoute('POST', HOST_POST_PATH, requireBoundBot(async (req, res) => {
   if (body === BAD_JSON) return;
   const parsed = hostPostRequest.safeParse(body);
   if (!parsed.success) return jsonRes(res, 400, { ok: false, error: 'invalid_request' });
-  const { larkAppId, text, requestId, ...target } = parsed.data;
+  const { larkAppId, text, requestId, urgent, urgentUserOpenIds, recallAfterSec, ...target } = parsed.data;
   const { chatId, rootMessageId, userOpenId } = target;
   // Discovery can race an IPC port being reused. The bound Bot must match.
   if (larkAppId !== cachedLarkAppId) return jsonRes(res, 409, { ok: false, error: 'bot_mismatch' });
@@ -11067,7 +11068,42 @@ ipcRoute('POST', HOST_POST_PATH, requireBoundBot(async (req, res) => {
       return jsonRes(res, result.status, { ok: false, error, retryable: result.retryable ?? false, requestId,
         ...('providerCode' in result ? { providerCode: result.providerCode } : {}), });
     }
-    return jsonRes(res, 200, { ok: true, larkAppId, ...target, messageId: result.messageId, requestId, replayed: result.replayed });
+    let urgentReceipt: { mode: 'app' | 'sms' | 'phone'; sent: boolean; skippedReplay?: boolean; error?: string } | undefined;
+    if (urgent) {
+      if (result.replayed) {
+        urgentReceipt = { mode: urgent, sent: false, skippedReplay: true };
+      } else {
+        const recipients = urgentUserOpenIds ?? (userOpenId ? [userOpenId] : []);
+        try {
+          await urgentMessage(larkAppId, result.messageId, recipients, urgent);
+          urgentReceipt = { mode: urgent, sent: true };
+        } catch (urgentErr) {
+          const detail = urgentErr instanceof Error ? urgentErr.message : String(urgentErr);
+          logger.warn(`[host-post] urgent(${urgent}) failed for ${result.messageId}: ${detail}`);
+          urgentReceipt = { mode: urgent, sent: false, error: detail };
+        }
+      }
+    }
+    let recallScheduledSec: number | undefined;
+    if (recallAfterSec !== undefined && !result.replayed) {
+      recallScheduledSec = recallAfterSec;
+      const timer = setTimeout(() => {
+        void deleteMessage(larkAppId, result.messageId, { acceptWithdrawn: true }).catch((recallErr) => {
+          logger.warn(`[host-post] scheduled recall failed for ${result.messageId}: ${recallErr instanceof Error ? recallErr.message : String(recallErr)}`);
+        });
+      }, recallAfterSec * 1000);
+      timer.unref?.();
+    }
+    return jsonRes(res, 200, {
+      ok: true,
+      larkAppId,
+      ...target,
+      messageId: result.messageId,
+      requestId,
+      replayed: result.replayed,
+      ...(urgentReceipt ? { urgent: urgentReceipt } : {}),
+      ...(recallScheduledSec !== undefined ? { recallScheduledSec } : {}),
+    });
   } catch (error) {
     if (error instanceof HostPostDestinationError) {
       return jsonRes(res, error.status, { ok: false, error: error.message, retryable: error.status === 502, providerCode: error.providerCode, requestId });

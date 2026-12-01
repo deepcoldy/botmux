@@ -188,7 +188,7 @@ function parseSessionArgs(args: readonly string[]): SessionParsedCommand {
       return { ok: false, error: 'session start currently requires --headless' };
     }
     const promptFile = one(rest, '--prompt-file')?.trim();
-    const prompt = one(rest, '--prompt') ?? stdinText();
+    const prompt = one(rest, '--prompt') ?? (promptFile ? '' : stdinText());
     if (!promptFile && !prompt.trim()) {
       return { ok: false, error: 'pass --prompt-file, --prompt, or stdin' };
     }
