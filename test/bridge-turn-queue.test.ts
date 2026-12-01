@@ -2123,7 +2123,61 @@ describe('BridgeTurnQueue', () => {
       expect(ready[0].replyAnchorTurnId).toBe('om_A');
     });
 
-    it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
+    it('holds a scheduled turn at the idle terminalBoundary while its split tool is unresolved and keeps the create-topic anchor', () => {
+    // R8 P2: the wake idle hold must also cover isScheduled headless turns,
+    // which carry replyAnchorTurnId to the topic where the CronCreate task was
+    // created. An early idle pop would detach the later final into an ordinary
+    // local-headless turn and lose isScheduled/replyAnchorTurnId.
+    const q = new BridgeTurnQueue();
+    q.mark('om_anchor', makeFingerprint('create a cron please'));
+    q.ingest([
+      user('uA', 'create a cron please full text'),
+      cronCreateCall('block-1'),
+      cronCreateAck('block-1', 'job1'),
+      assistant('aA', 'scheduled it'),
+    ]);
+    q.drainEmittable({ terminalBoundary: true }); // registers job1 -> om_anchor
+
+    q.ingest([scheduledFire('sf1', { taskId: 'job1', fireId: 'fire1' })]);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-tool', parentUuid: 'sf1',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'tool_use', id: 'tu-sched', name: 'Bash', input: { command: 'pwd' } }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-suffix', parentUuid: 'sched-tool',
+      message: { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content',
+        content: [{ type: 'text', text: 'Checking.' }] },
+    }] as TranscriptEvent);
+
+    const schedHead = q.peek()[0];
+    expect(schedHead).toMatchObject({ turnId: 'scheduled-fire1', isScheduled: true, isLocal: true, replyAnchorTurnId: 'om_anchor' });
+    expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    // The screen-idle terminalBoundary drain must not pop the scheduled turn mid-tool.
+    expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
+    expect(q.peek()[0]).toBe(schedHead);
+
+    q.ingest([{
+      type: 'user', uuid: 'sched-result', parentUuid: 'sched-tool',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-sched', content: 'ok' }] },
+    }] as TranscriptEvent);
+    q.ingest([{
+      type: 'assistant', uuid: 'sched-final', parentUuid: 'sched-result',
+      message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+    }] as TranscriptEvent);
+
+    const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+    const scheduled = ready.find(turn => turn.isScheduled);
+    expect(scheduled).toMatchObject({
+      turnId: 'scheduled-fire1',
+      isScheduled: true,
+      replyAnchorTurnId: 'om_anchor',
+      terminalOutcome: { status: 'completed' },
+    });
+    expect(scheduled?.assistantUuids).toEqual(['sched-suffix', 'sched-final']);
+  });
+
+  it('keeps the create-time topic when OTHER topics receive messages before a fire', () => {
       const q = new BridgeTurnQueue();
       // Task created inside topic A.
       q.mark('om_A', makeFingerprint('set up cron in A'));
