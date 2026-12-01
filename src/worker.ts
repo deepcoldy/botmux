@@ -375,6 +375,7 @@ import {
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from './services/codex-adopt-recovery.js';
 import {
   defaultGatewayEntry,
+  ensureAtomcodeGatewayForEnv,
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
@@ -44730,6 +44731,26 @@ async function spawnCliBody(
           }
         }
       }
+    }
+    if (
+      cfg.cliId === 'atomcode'
+      && !cfg.adoptMode
+      && !scratchRequested
+      && !isRemoteBackendType(effectiveBackendType)
+      && (mcpRuntimeManifest?.entries.length ?? 0) > 0
+    ) {
+      const effectiveChildEnv: NodeJS.ProcessEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
+      for (const key of spawnEnvPlan.unsetEnv ?? []) {
+        if (!(key in (spawnEnvPlan.injectEnv ?? {}))) delete effectiveChildEnv[key];
+      }
+      // On cold spawn, reuse the canonical data dir already pinned by buildArgs()
+      // so `--data-dir`, `authPaths`, and pre-spawn `mcp.json` agree by construction
+      // even for relative ATOMCODE_HOME or strict envPolicy.
+      const atomcodeEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
+        ? { ...effectiveChildEnv, ATOMCODE_HOME: dirname(cliAdapter.mcpGateway.configPath) }
+        : effectiveChildEnv;
+      const report = ensureAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv);
+      if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,

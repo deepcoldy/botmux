@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1212,5 +1212,90 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     });
     await lateCloseSession.runTurn({ content: 'close-check', onUserInput: async () => ({}) }, new AbortController().signal);
     expect(lateCloseRuntimes).toEqual([{ model: 'demo-default' }]);
+  });
+
+  it('repairs AtomCode mcp.json before ACP spawn only when BOTMUX_MCP_GATEWAY_REQUIRED=1 and surfaces warnings non-fatally', async () => {
+    // Without BOTMUX_MCP_GATEWAY_REQUIRED=1: never touches mcp.json.
+    const noGw = createFixture();
+    const noGwHome = join(noGw.root, 'atom-nogw');
+    mkdirSync(noGwHome, { recursive: true });
+    const noGwSession = new AtomcodeAcpSession({
+      executable: noGw.bin,
+      cwd: noGw.root,
+      env: { ...noGw.env, ATOMCODE_HOME: noGwHome },
+      permission: 'full',
+      idleTimeoutMs: 0,
+    });
+    await noGwSession.runTurn({ content: 'no-gw', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(existsSync(join(noGwHome, 'mcp.json'))).toBe(false);
+
+    // With BOTMUX_MCP_GATEWAY_REQUIRED=1: installs before initial open AND repairs if disabled before idle reopen.
+    const withGw = createFixture();
+    const gwHome = join(withGw.root, 'atom-gw');
+    mkdirSync(gwHome, { recursive: true });
+    const gwConfig = join(gwHome, 'mcp.json');
+    const warnings: string[] = [];
+    const gwSession = new AtomcodeAcpSession({
+      executable: withGw.bin,
+      cwd: withGw.root,
+      env: {
+        ...withGw.env,
+        ATOMCODE_HOME: gwHome,
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+        BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify({
+          command: '/bin/frozen-botmux',
+          args: ['mcp', 'serve'],
+          maxToolTimeoutMs: 420_000,
+        }),
+      },
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onWarning: w => warnings.push(w),
+    });
+    await gwSession.runTurn({ content: 'turn-1', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(warnings).toEqual([]);
+    expect(JSON.parse(readFileSync(gwConfig, 'utf8')).mcpServers.botmux).toEqual({
+      args: ['mcp', 'serve'],
+      command: '/bin/frozen-botmux',
+      disabled: false,
+      env: { BOTMUX_MCP_GATEWAY: '1' },
+      timeout_ms: 420_000,
+    });
+
+    // Externally disable botmux between idle ACP spawns; Turn 2 must repair it before spawning again.
+    writeFileSync(gwConfig, JSON.stringify({
+      mcpServers: {
+        keep: { command: '/bin/keep', args: [] },
+        botmux: { command: '/bin/frozen-botmux', args: ['mcp', 'serve'], disabled: true, env: { BOTMUX_MCP_GATEWAY: '1' }, timeout_ms: 420_000 },
+      },
+    }));
+    await gwSession.runTurn({ content: 'turn-2', onUserInput: async () => ({}) }, new AbortController().signal);
+    const repaired = JSON.parse(readFileSync(gwConfig, 'utf8'));
+    expect(repaired.mcpServers.keep.command).toBe('/bin/keep');
+    expect(repaired.mcpServers.botmux.disabled).toBe(false);
+
+    // Commented/malformed mcp.json emits a warning without aborting the turn or clobbering the file.
+    const commented = '// user comment\n{"mcpServers":{}}\n';
+    writeFileSync(gwConfig, commented);
+    const res3 = await gwSession.runTurn({ content: 'turn-3', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(res3.content).toContain('echo:turn-3');
+    expect(warnings).toEqual(['invalid_cli_mcp_json_config']);
+    expect(readFileSync(gwConfig, 'utf8')).toBe(commented);
+
+    // A throwing onWarning observer must remain strictly non-fatal.
+    const throwingWarnSession = new AtomcodeAcpSession({
+      executable: withGw.bin,
+      cwd: withGw.root,
+      env: {
+        ...withGw.env,
+        ATOMCODE_HOME: gwHome,
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+      },
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onWarning: () => { throw new Error('observer_boom'); },
+    });
+    const res4 = await throwingWarnSession.runTurn({ content: 'turn-4', onUserInput: async () => ({}) }, new AbortController().signal);
+    expect(res4.content).toContain('echo:turn-4');
   });
 });

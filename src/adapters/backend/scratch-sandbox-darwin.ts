@@ -67,6 +67,7 @@ const CLONE_TIMEOUT_BESTEFFORT_MS = 20_000;
 /** CLI state dirs cloned REQUIRED (fail-closed): sessions/auth/config of the
  *  supported CLIs must be writable COW for scratch to function. */
 const CORE_CLONE_HOME_DIRS = new Set([
+  '.atomcode',
   '.claude',
   '.codex',
   '.trae',
@@ -306,6 +307,31 @@ export type MacScratchPrepareResult =
   | { ok: true; spawn: MacScratchSandboxSpawn }
   | { ok: false; failure: ScratchFailure };
 
+/**
+ * Remap runner `--data-dir` arguments pointing under host HOME into the COW clone
+ * so scratch sessions (e.g. AtomCode) write state/mcp.json inside the clone rather
+ * than hitting Seatbelt denies on real host `$HOME/.atomcode`.
+ */
+export function remapMacScratchCliArgs(
+  cliArgs: readonly string[],
+  homeReal: string,
+  homeCloneRoot: string,
+): string[] {
+  const remapped = [...cliArgs];
+  for (let i = 0; i < remapped.length - 1; i++) {
+    if (remapped[i] === '--data-dir') {
+      const val = canonical(remapped[i + 1]);
+      if (val === homeReal) {
+        remapped[i + 1] = homeCloneRoot;
+      } else if (val.startsWith(`${homeReal}${sep}`)) {
+        remapped[i + 1] = join(homeCloneRoot, val.slice(homeReal.length + 1));
+      }
+      i++;
+    }
+  }
+  return remapped;
+}
+
 /** prepareMacScratchSandboxDetailed without the reason: null on any failure. */
 export function prepareMacScratchSandbox(opts: PrepareMacScratchOpts): MacScratchSandboxSpawn | null {
   const r = prepareMacScratchSandboxDetailed(opts);
@@ -541,6 +567,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     TMPDIR: tmp,
     TMP: tmp,
     TEMP: tmp,
+    ATOMCODE_HOME: join(homeCloneRoot, '.atomcode'),
     CODEX_HOME: join(homeCloneRoot, '.codex'),
     TRAE_HOME: join(homeCloneRoot, '.trae'),
     SESSION_DATA_DIR: dataDir,
@@ -610,7 +637,7 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
 
   let execBin: string;
   try { execBin = realpathSync(opts.cliBin); } catch { execBin = opts.cliBin; }
-  const args = ['-f', profilePath, execBin, ...opts.cliArgs];
+  const args = ['-f', profilePath, execBin, ...remapMacScratchCliArgs(opts.cliArgs, homeReal, homeCloneRoot)];
 
   const meta: MacScratchMeta = {
     v: 2,

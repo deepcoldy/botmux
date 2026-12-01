@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   atomcodeConfigPath,
   atomcodeDataDir,
+  atomcodeMcpConfigPath,
   detectAtomcodeModels,
   parseAtomcodeConfigModels,
 } from '../src/services/atomcode-models.js';
@@ -33,9 +34,13 @@ describe('atomcodeDataDir', () => {
       .toBe('/tmp/u/.atomcode');
   });
 
-  it('resolves config.toml inside the data directory', () => {
+  it('resolves config.toml and mcp.json inside the data directory and preserves trailing whitespace in HOME', () => {
     expect(atomcodeConfigPath({ HOME: '/tmp/u', ATOMCODE_HOME: '/opt/ac' }))
       .toBe('/opt/ac/config.toml');
+    expect(atomcodeMcpConfigPath({ HOME: '/tmp/u', ATOMCODE_HOME: '/opt/ac' }))
+      .toBe('/opt/ac/mcp.json');
+    expect(atomcodeMcpConfigPath({ HOME: '/tmp/space-home  ' }))
+      .toBe('/tmp/space-home  /.atomcode/mcp.json');
   });
 });
 
