@@ -46,6 +46,13 @@ it('copies just the chosen Markdown fence from a card or post and never confirms
     expect(await blocks.allTextContents()).toEqual([code, 'SELECT 2;\n', '', 'line $1\n  indented\n']);
     const buttons = page.locator('.fh-markdown button');
     expect(await buttons.count()).toBe(4);
+    // 每个围栏复用 .fh-code-block 外壳；内部 <pre> 不得再带独立边框/背景，
+    // 否则同一块代码会画出内外两层框（与原生 code_block 外观不一致）。
+    const innerPres = page.locator('.fh-markdown .fh-code-block > pre');
+    expect(await innerPres.count()).toBe(4);
+    for (let i = 0; i < 4; i++) {
+      expect(await innerPres.nth(i).evaluate(el => getComputedStyle(el).borderTopWidth)).toBe('0px');
+    }
     if (process.env.BOTMUX_HISTORY_CODE_SCREENSHOT) await page.locator('.fh-list').screenshot({ path: process.env.BOTMUX_HISTORY_CODE_SCREENSHOT });
     const label = await buttons.first().innerText();
     await buttons.first().click();
