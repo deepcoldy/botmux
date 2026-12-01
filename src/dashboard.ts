@@ -465,6 +465,7 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
@@ -7342,6 +7343,15 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleDashboardImUserBridgeHttp(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      ownerOf: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      statusDeps: { forbiddenPorts: pluginProxyForbiddenPorts },
+    })) {
+      return;
+    }
     // 单会话元信息（状态/标题/cli/工作目录等）。dashboard 之前只代理了
     // GET /api/sessions（列表），没有单会话 :id 路由，编程式调用方（如任务
     // 编排器的「任务详情」面板）走 getMeta 会落到最底的 404 not_found_yet。
