@@ -18635,7 +18635,7 @@ export async function transferSession(
      *  (test doubles don't observe a real fence). */
     detachTimeoutMs?: number;
   },
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true; routeRevision?: number } | { ok: false; error: string }> {
   // Depth defense — unreachable per TS narrowing above, but guards against
   // raw-string casting at module boundaries (mocks, HTTP body parses, etc.).
   if ((targetChatType as string) !== 'group' && (targetChatType as string) !== 'p2p') {
@@ -18929,6 +18929,10 @@ export async function transferSession(
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
+  // The committed generation is the authoritative route identity for callers'
+  // post-transfer guards: a queued transfer may have advanced the revision
+  // between the caller's pre-call read and this commit.
+  const committedRouteRevision = ds.session.projectRouteRevision;
   ds.session.projectImportSource = opts?.importSource ?? 'relay';
   markProjectImportPending(ds.session);
   ds.session.lastMessageAt = new Date().toISOString();
@@ -19017,7 +19021,7 @@ export async function transferSession(
     `[${tagPrefix}] transferred ${oldChatId} → ${targetChatId} ` +
     `(anchor ${oldAnchor.substring(0, 8)} → ${newAnchor.substring(0, 8)})`,
   );
-  return { ok: true };
+  return { ok: true, routeRevision: committedRouteRevision };
   } finally {
     if (
       sourceDetached

@@ -9,13 +9,22 @@ import { type DaemonSession, sessionKey } from '../src/core/types.js';
 import { setActiveSessionsRegistry, transferSession } from '../src/core/worker-pool.js';
 import { decideRouting } from '../src/im/lark/event-dispatcher.js';
 import * as sessions from '../src/services/session-store.js';
+import { clearChatReplyMode, __testOnly_resetReplyModeIntentMarkers } from '../src/services/chat-reply-mode-store.js';
 import { createGroupWithBots } from '../src/services/group-creator.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { sendMessage } from '../src/im/lark/client.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { readPersistedSessionRows } from './helpers/session-store-disk.js';
 
-const replacement = vi.hoisted(() => ({ started: () => {} }));
+const replacement = vi.hoisted(() => ({
+  started: () => {},
+  // When set, the worker-pool transferSession wrapper delegates entirely to
+  // this scripted commit (used to simulate a queued higher revision).
+  transferImpl: null as null | ((...args: any[]) => Promise<{ ok: boolean; routeRevision?: number }>),
+  // Synchronization hooks for the real-transfer queue interleaving probe.
+  detachStarted: null as null | (() => void),
+  detachGate: null as null | Promise<void>,
+}));
 vi.mock('../src/services/group-creator.js', () => ({
   createGroupWithBots: vi.fn(async () => ({ chatId: 'oc_new', inviteLink: 'https://example.test/invite' })),
 }));
@@ -41,10 +50,21 @@ vi.mock('../src/core/worker-pool.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/core/worker-pool.js')>();
   return {
     ...actual,
-    transferSession: (...args: Parameters<typeof actual.transferSession>) => actual.transferSession(
-      args[0], args[1], args[2], args[3], args[4],
-      { ...args[5], detachWorkerImpl: async () => true, forkWorkerImpl: () => { replacement.started(); return true; } },
-    ),
+    transferSession: (...args: Parameters<typeof actual.transferSession>) => {
+      if (replacement.transferImpl) return replacement.transferImpl(...args);
+      return actual.transferSession(
+        args[0], args[1], args[2], args[3], args[4],
+        {
+          ...args[5],
+          detachWorkerImpl: async () => {
+            replacement.detachStarted?.();
+            if (replacement.detachGate) await replacement.detachGate;
+            return true;
+          },
+          forkWorkerImpl: () => { replacement.started(); return true; },
+        },
+      );
+    },
   };
 });
 
@@ -63,6 +83,9 @@ beforeEach(() => {
   process.env.BOTS_CONFIG = file;
   vi.clearAllMocks();
   replacement.started = () => {};
+  replacement.transferImpl = null;
+  replacement.detachStarted = null;
+  replacement.detachGate = null;
 });
 
 afterEach(() => {
@@ -72,6 +95,7 @@ afterEach(() => {
   if (oldConfig === undefined) delete process.env.BOTS_CONFIG;
   else process.env.BOTS_CONFIG = oldConfig;
   __testOnly_resetBotRegistry();
+  __testOnly_resetReplyModeIntentMarkers();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -187,7 +211,7 @@ it('a second transfer supersedes a pending policy write and the old announcement
     replacement.started = started.resolve;
     moved = relay();
     await started.promise;
-    expect(await transferSession(row.sessionId, 'oc_third', 'om_third', 'group', 'chat')).toEqual({ ok: true });
+    expect(await transferSession(row.sessionId, 'oc_third', 'om_third', 'group', 'chat')).toMatchObject({ ok: true, routeRevision: 3 });
   });
   await moved;
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(entries);
@@ -220,4 +244,68 @@ it('pins only the creator when a regular source group also requests a peer trans
   expect(disk[0].chatReplyModes).toEqual({ oc_other: 'shared', [target]: 'chat-topic' });
   expect(disk[1]).toEqual(entries[1]);
   expect(await decideRouting(peer, { message_id: 'om_peer', chat_id: target, chat_type: 'group' })).toEqual({ scope: 'thread', anchor: 'om_peer' });
+});
+
+it('lets an explicit /reply-mode inherit chosen during the move window win over the pin', async () => {
+  const { entries, row, relay, report } = open();
+  let clearDone: Promise<unknown> | undefined;
+  replacement.started = () => {
+    // Fires inside the relay transfer's fork hook — after its route commit but
+    // before the handler enqueues the pin. clear and pin share the per-app
+    // serialized write queue, so the explicit inherit intent is recorded first.
+    clearDone = clearChatReplyMode(app, target);
+  };
+  await relay();
+  await clearDone;
+  // Explicit inherit means "follow the bot default (new-topic)": the pin must
+  // not write a group override over that choice.
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(entries);
+  expect(stored(row.sessionId).chatId).toBe(target);
+  expect((await route()).anchor).toBe('om_next');
+  // The unconfirmed-continuity hint still reaches both receipts.
+  expect(report.mock.calls[0]![1]).toContain('/reply-mode chat-topic');
+  expect(vi.mocked(sendMessage).mock.calls[0]![2]).toContain('/reply-mode chat-topic');
+});
+
+it('bases the destination guard on the transfer-committed revision, not a pre-call N+1', async () => {
+  const { row, ds, activeSessions, relay } = open();
+  // Queued-interleave from R2: the handler reads revision 1 and pre-computes
+  // expected 2, but an earlier queued commit advances 1 -> 2 and this relay
+  // transfer actually commits 2 -> 3 at the new group.
+  row.projectRouteRevision = 1;
+  sessions.updateSession(row);
+  replacement.transferImpl = async (_sessionId, chatId) => {
+    row.projectRouteRevision = 3;
+    row.chatId = chatId;
+    row.rootMessageId = chatId; // placeholder targetRootMessageId = newChatId
+    row.scope = 'chat';
+    sessions.updateSession(row);
+    activeSessions.delete(sessionKey('oc_direct', app));
+    activeSessions.set(sessionKey(chatId, app), ds);
+    return { ok: true as const, routeRevision: 3 };
+  };
+  await relay();
+  // The guard accepts the ACTUAL committed revision: the real M1 id is patched
+  // onto the session and the pin writes chat-topic, so the next top-level
+  // message routes to the migrated chat anchor.
+  expect(stored(row.sessionId)).toMatchObject({ chatId: target, rootMessageId: 'om_announcement' });
+  expect(JSON.parse(readFileSync(file, 'utf8'))[0].chatReplyModes).toMatchObject({ [target]: 'chat-topic' });
+  expect(activeSessions.get(sessionKey((await route()).anchor, app))?.session.sessionId).toBe(row.sessionId);
+});
+
+it('returns the revision each queued concurrent transfer actually committed', async () => {
+  const { row } = open();
+  row.projectRouteRevision = 1;
+  sessions.updateSession(row);
+  const [first, second] = await Promise.all([
+    transferSession(row.sessionId, 'oc_first', 'om_first', 'group', 'chat'),
+    transferSession(row.sessionId, 'oc_third', 'om_third', 'group', 'chat'),
+  ]);
+  expect(first.ok).toBe(true);
+  expect(second.ok).toBe(true);
+  if (first.ok && second.ok) {
+    expect([first.routeRevision, second.routeRevision].sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([2, 3]);
+  }
+  expect(row.projectRouteRevision).toBe(3);
+  expect(row.chatId).toBe('oc_third');
 });

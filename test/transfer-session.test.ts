@@ -658,7 +658,7 @@ describe('transferSession', () => {
       oldWorker.emit('message', { type: 'transfer_detached', requestId: detachMessage!.requestId });
       oldWorker.exitCode = 0;
       oldWorker.emit('exit', 0, null);
-      expect(await moving).toEqual({ ok: true });
+      expect(await moving).toMatchObject({ ok: true });
       expect(replacementSend.mock.calls.some(call => call[0]?.type === 'raw_input'
         && call[0]?.content === '/model opus')).toBe(false);
     } finally {
@@ -785,7 +785,7 @@ describe('transferSession', () => {
     oldWorker.emit('exit', 0, null);
     const result = await moving;
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     expect(lifecycle).toEqual([
       'old:detach_for_transfer',
       'old:transfer_detached',
@@ -1320,7 +1320,7 @@ describe('transferSession', () => {
     expect(sendWorkerInput(ds, 'preserve me', 'turn-preserve')).toBe(true);
     releaseDetach(true);
 
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(ds.chatId).toBe('oc_target');
     expect(throwingFork).toHaveBeenCalled();
     expect(isSessionTransferring(ds)).toBe(true);
@@ -1382,7 +1382,7 @@ describe('transferSession', () => {
     forkWorker(ds, '', true);
     expect(replacementFork).not.toHaveBeenCalled();
     releaseDetach(true);
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(replacementFork).toHaveBeenCalledTimes(1);
     expect(ds.session.ownerOpenId).toBe('ou_user');
 
@@ -1530,7 +1530,7 @@ describe('transferSession', () => {
       'om_M1_target',
     );
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     // Disk-only scratch has no live worker, so closeSession cleans up bridge
     // markers on the persisted close.
     expect(sessionStore.closeSession).toHaveBeenCalledWith(legacyScratch.sessionId, { cleanupBridgeMarkers: true });
@@ -1689,7 +1689,7 @@ describe('transferSession', () => {
       botName: 'TestBot',
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(unpinMessageMock).not.toHaveBeenCalled();
@@ -1705,7 +1705,7 @@ describe('transferSession', () => {
       botName: 'TestBot',
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(pinMessageMock).not.toHaveBeenCalled();
@@ -1736,7 +1736,7 @@ describe('transferSession', () => {
       return releaseUnpin.promise;
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await unpinStarted.promise;
     expect(unpinMessageMock).toHaveBeenCalledWith('cli_app_test', 'om_old_card');
 
@@ -1777,7 +1777,7 @@ describe('transferSession', () => {
       operatorIdType: 'open_id',
     }]);
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(listChatPinsMock).toHaveBeenCalledWith('cli_app_test', 'oc_source');
@@ -1820,7 +1820,7 @@ describe('transferSession', () => {
     ds.session.status = 'closed';
 
     patch.resolve();
-    await expect(transferring).resolves.toEqual({ ok: true });
+    await expect(transferring).resolves.toMatchObject({ ok: true });
     expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
     expect(registry.has(sessionKey('oc_target', 'cli_app_test'))).toBe(false);
   });
@@ -1873,7 +1873,7 @@ describe('transferSession', () => {
     await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
 
     const r = await moving;
-    expect(r).toEqual({ ok: true });
+    expect(r).toMatchObject({ ok: true });
     expect(detachWorkerSpy).toHaveBeenCalledWith(ds);
     expect(forkWorkerSpy).toHaveBeenCalledWith(ds, '', true);
     expect(ds.chatId).toBe('oc_target');
@@ -1975,7 +1975,7 @@ describe('transferSession', () => {
     releaseDetach(true);
     const result = await moving;
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     expect(replacementFork).toHaveBeenCalledTimes(1);
     expect(replacementFork).toHaveBeenCalledWith(ds, '', true);
     expect(replacementSend).toHaveBeenCalledWith(expect.objectContaining({

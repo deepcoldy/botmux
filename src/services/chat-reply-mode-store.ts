@@ -228,6 +228,54 @@ function serializeReplyModeWrite<T>(larkAppId: string, task: () => Promise<T>): 
   return run;
 }
 
+/**
+ * Explicit `/reply-mode inherit` intent recorded in-process per (bot, chat).
+ *
+ * An idempotent clear on a chat that has no override writes nothing (see
+ * clearChatReplyModeNow), so the disk RMW inside the relay pin cannot see that
+ * the user explicitly chose to follow the bot default for the newly created
+ * group. The relay command and the `/reply-mode` command run in the same daemon
+ * and their writes share {@link serializeReplyModeWrite}'s per-app queue, so a
+ * clear enqueued before the pin has already recorded the marker when the pin's
+ * lock callback runs. The pin guard consumes the marker once; it only bridges
+ * the seconds-long relay command window and needs no persistence (a daemon
+ * restart mid-command kills the in-flight relay handler before the pin).
+ * Entries expire after the window below and are swept on write so ordinary
+ * inherit commands on pre-existing groups cannot grow the map unbounded.
+ */
+const EXPLICIT_INHERIT_INTENT_TTL_MS = 5 * 60_000;
+const explicitInheritIntents = new Map<string, number>();
+
+function inheritIntentKey(larkAppId: string, chatId: string): string {
+  return `${larkAppId}\u0000${chatId}`;
+}
+
+function sweepExpiredInheritIntents(now: number): void {
+  for (const [key, at] of explicitInheritIntents) {
+    if (now - at > EXPLICIT_INHERIT_INTENT_TTL_MS) explicitInheritIntents.delete(key);
+  }
+}
+
+function markExplicitInherit(larkAppId: string, chatId: string): void {
+  const now = Date.now();
+  sweepExpiredInheritIntents(now);
+  explicitInheritIntents.set(inheritIntentKey(larkAppId, chatId), now);
+}
+
+/** Consume (and clear) the explicit-inherit marker for one pin decision. */
+function consumeExplicitInherit(larkAppId: string, chatId: string): boolean {
+  const key = inheritIntentKey(larkAppId, chatId);
+  const at = explicitInheritIntents.get(key);
+  if (at === undefined) return false;
+  explicitInheritIntents.delete(key);
+  return Date.now() - at <= EXPLICIT_INHERIT_INTENT_TTL_MS;
+}
+
+/** Test isolation for the in-memory inherit-intent markers. */
+export function __testOnly_resetReplyModeIntentMarkers(): void {
+  explicitInheritIntents.clear();
+}
+
 export function setChatReplyMode(
   larkAppId: string,
   chatId: string,
@@ -256,7 +304,12 @@ async function setChatReplyModeNow(
   // 悄悄改变这个群。恢复继承只走 clearChatReplyMode（`/reply-mode inherit`）。
   const r = await rmwBotEntry<Record<string, ChatReplyMode>>(larkAppId, (entry) => {
     const next = normalizeChatReplyModeMap(entry.chatReplyModes);
-    if (stillAtRelayDestination && (!stillAtRelayDestination() || next[chatId]
+    // Only the relay pin passes stillAtRelayDestination; a plain /reply-mode
+    // set never consumes inherit-intent markers.
+    const explicitInherit = stillAtRelayDestination
+      ? consumeExplicitInherit(larkAppId, chatId)
+      : false;
+    if (stillAtRelayDestination && (explicitInherit || !stillAtRelayDestination() || next[chatId]
       || normalizeChatReplyMode(entry.regularGroupReplyMode) !== 'new-topic')) {
       return { write: false, result: next };
     }
@@ -292,6 +345,11 @@ async function clearChatReplyModeNow(
 ): Promise<({ ok: true; cleared: boolean } & ChatReplyModeState) | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+
+  // Record the explicit inheritance choice even when the clear is idempotent
+  // (no override key to delete and no disk write): the relay pin's guard in
+  // the same serialized queue must honor it instead of re-pinning the chat.
+  markExplicitInherit(larkAppId, chatId);
 
   const r = await rmwBotEntry<{ cleared: boolean; modes?: Record<string, ChatReplyMode> }>(larkAppId, (entry) => {
     const raw = entry.chatReplyModes;

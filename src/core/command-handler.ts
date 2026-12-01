@@ -7327,7 +7327,6 @@ export async function handleCommand(
           const { transferSession } = await import('./worker-pool.js');
           // Target chat was just built by createGroupWithBots — by
           // construction a regular group, chat-scope.
-          const expectedRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           const leaderResult = await transferSession(ds.session.sessionId, newChatId, placeholderRootMessageId, 'group', 'chat');
           if (!leaderResult.ok) {
             // Real session, real failure (worker busy / unsupported target
@@ -7340,8 +7339,16 @@ export async function handleCommand(
           }
           reportLines.push(t('cmd.relay.report_leader_ok', { bot: leaderName }, loc));
           successBotNames.push(leaderName);
+          // Anchor the destination guard to the revision THIS transfer
+          // actually committed. A pre-call N+1 guess is wrong when the
+          // transfer queues in withBotTurnMutation behind another mutation
+          // whose commit advances the revision first; the returned token is
+          // the commit identity, while re-reading the shared ds later could
+          // already belong to a subsequent transfer.
+          const committedRouteRevision = leaderResult.routeRevision;
           atRelayedDestination = () => ds.session.status === 'active' && ds.session.chatId === newChatId
-            && ds.session.projectRouteRevision === expectedRevision && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
+            && (committedRouteRevision === undefined || ds.session.projectRouteRevision === committedRouteRevision)
+            && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
           // Confirm the saved policy even if this daemon has an older default.
           // A failed policy write cannot undo or invalidate the completed move.
           const pin = await pinCreatedRelayChatMode(creatorAppId, newChatId, atRelayedDestination).catch(err => {
