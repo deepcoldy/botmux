@@ -23,6 +23,7 @@ import {
   hostTerminalTargetKey,
   hostTerminalWsPath,
   parseServerControl,
+  parseHostTerminalTarget,
   type HostTerminalClientControl,
   type HostTerminalInfo,
   type HostTerminalTarget,
@@ -125,6 +126,15 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await r.json().catch(() => ({})) as { ok?: boolean; error?: string } & T;
   if (!r.ok || body.ok === false) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
+}
+
+async function readHostTerminalInventory(): Promise<HostTerminalInfo[]> {
+  const body = await api<{ terminals?: HostTerminalInfo[] }>(HOST_TERMINAL_API);
+  if (!Array.isArray(body.terminals) || !body.terminals.every(row =>
+    typeof row?.id === 'string' && row.id.length > 0 && parseHostTerminalTarget(row.target))) {
+    throw new Error('invalid_terminal_inventory');
+  }
+  return body.terminals;
 }
 
 const encoder = new TextEncoder();
@@ -760,6 +770,8 @@ export class HostTerminalView {
 type Listener = () => void;
 
 export class HostTerminalWorkspace {
+  inventoryState: 'loading' | 'ready' | 'failed' = 'loading';
+  private inventoryRead = 0;
   views: HostTerminalView[] = [];
   activeUid: string | null = null;
   fontSize = DEFAULT_FONT_SIZE;
@@ -796,14 +808,26 @@ export class HostTerminalWorkspace {
 
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
   async syncFromServer(): Promise<void> {
+    const read = ++this.inventoryRead;
+    const coldRead = this.views.length === 0;
+    this.inventoryState = 'loading';
+    this.emit();
     this.synced = true;
     let terminals: HostTerminalInfo[] = [];
     try {
-      terminals = (await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API)).terminals;
+      terminals = await readHostTerminalInventory();
     } catch {
-      this.synced = false;
+      if (read === this.inventoryRead) {
+        this.inventoryState = 'failed';
+        this.synced = false;
+        this.emit();
+      }
       return;
     }
+    // On a cold page, only the latest inventory may establish the first
+    // connection. Normal refreshes still merge tabs discovered by other clients.
+    if (coldRead && read !== this.inventoryRead) return;
+    if (read === this.inventoryRead) this.inventoryState = 'ready';
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
       if (known.has(info.id)) continue;

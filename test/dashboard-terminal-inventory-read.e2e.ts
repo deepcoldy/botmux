@@ -1,0 +1,92 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { chromium, type Browser, type Page, type Route } from 'playwright';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+
+let browser: Browser;
+let script: string;
+beforeAll(async () => {
+  const compiled = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
+    import { renderTerminalPage } from './src/dashboard/web/terminal-page.tsx';
+    import { ui } from './src/dashboard/web/ui.ts';
+    ui.hostTerminal = true; ui.setLocale('zh');
+    renderTerminalPage(document.querySelector('main'));
+  ` }, bundle: true, write: false, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' } });
+  script = compiled.outputFiles[0].text;
+  const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE ?? ['/usr/bin/chromium','/usr/bin/google-chrome'].find(existsSync);
+  browser = await chromium.launch({ executablePath });
+});
+afterAll(async () => { await browser?.close(); });
+
+async function openTerminal(page: Page) {
+
+  const reads: Route[] = [];
+  const writes: string[] = [];
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.routeWebSocket('**/host-terminal/*/ws', ws => ws.send(Buffer.from('fixture')));
+  await page.route('**/*', route => {
+    if (new URL(route.request().url()).pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<main style="height:80vh"></main>' });
+    if (new URL(route.request().url()).pathname.endsWith('/targets')) return route.fulfill({ json: {
+      targets: { shell: { name: 'shell' }, tmux: { available: true, sessions: [] }, herdr: { available: false, sessions: [] } },
+    } });
+    if (new URL(route.request().url()).pathname === '/api/host-terminal') {
+      if (route.request().method() === 'GET') { reads.push(route); return; }
+      writes.push(route.request().method());
+    }
+    return route.fulfill({ status: 404 });
+  });
+  await page.goto('http://terminal.test/');
+  // 非文本断言：实际 Dashboard 样式仅供 Chromium 绘制截图。
+  for (const file of ['design-tokens.css','style.css']) await page.addStyleTag({ content: readFileSync('src/dashboard/web/' + file, 'utf8') });
+  await page.addScriptTag({ content: script });
+  await expect.poll(() => reads.length).toBe(1);
+  return { reads, writes, errors };
+}
+
+const info = { id: 'existing', label: 'Build monitor', target: { kind: 'tmux', session: 'Build monitor' }, createdAt: 1, cols: 80, rows: 24, clients: 0 };
+
+it.each(['unavailable', 'malformed'] as const)('recovers an existing terminal after a %s first inventory without creating one', async fault => {
+  const page = await browser.newPage();
+  try {
+    const { reads, writes, errors } = await openTerminal(page);
+    if (fault === 'unavailable') await reads[0].fulfill({ status: 503 });
+    else await reads[0].fulfill({ contentType: 'text/html', body: '<h1>temporarily offline</h1>' });
+    const retry = page.getByRole('button', { name: '重新读取终端' });
+    await retry.waitFor({ timeout: 2000 });
+    if (process.env.BOTMUX_TERM_READ_SCREENSHOT && fault === 'unavailable') {
+      await page.locator('.terminal-page').screenshot({ path: process.env.BOTMUX_TERM_READ_SCREENSHOT });
+    }
+    await retry.click();
+    await expect.poll(() => reads.length).toBe(2);
+    await reads[1].fulfill({ json: { terminals: [info] } });
+    await page.getByRole('tab', { name: /Build monitor/ }).waitFor();
+    expect(await retry.count()).toBe(0);
+    expect(writes).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+});
+
+it('ignores an older cold inventory after a newer denial and can verify a genuinely empty host', async () => {
+  const page = await browser.newPage();
+  try {
+    const { reads, writes } = await openTerminal(page);
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await expect.poll(() => reads.length).toBe(2);
+    await page.keyboard.press('Escape');
+    await reads[1].fulfill({ status: 403 });
+    const retry = page.getByRole('button', { name: '重新读取终端' });
+    await retry.waitFor();
+    const completed = page.waitForEvent('requestfinished', request =>
+      request.url().endsWith('/api/host-terminal') && request.method() === 'GET');
+    await reads[0].fulfill({ json: { terminals: [info] } });
+    await completed;
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await page.getByRole('tab').count()).toBe(0);
+    await retry.click();
+    await expect.poll(() => reads.length).toBe(3);
+    await reads[2].fulfill({ json: { terminals: [] } });
+    await page.getByRole('heading', { name: '本机网页终端' }).waitFor();
+    expect(writes).toEqual([]);
+  } finally { await page.close(); }
+});
