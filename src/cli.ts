@@ -20566,6 +20566,8 @@ botmux create-group — 用一组机器人新建飞书群
   }
   if (result.invalidBotIds.length > 0) {
     console.error(`⚠️  飞书拒绝邀请的 bot: ${result.invalidBotIds.join(', ')}`);
+    console.error('   常见原因：被拉的应用没开「允许其他应用将机器人拉入群聊」（飞书错误码 230003），'
+      + '需要它的管理员在开发者后台「机器人」页打开并发布新版本。');
   }
   if (result.botCountMismatch) {
     const { expected, actual } = result.botCountMismatch;
