@@ -227,6 +227,7 @@ import {
 } from './services/durable-session-facade.js';
 import { durableSessionShadowProjection } from './services/durable-session-shadow.js';
 import {
+  setDurablePrimaryInboxClaimsPaused,
   startDurableLarkPrimaryRuntime,
   type DurableLarkPrimaryRuntime,
 } from './services/durable-lark-primary-runtime.js';
@@ -35970,14 +35971,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const durablePrimaryEventRuntimes: LarkEventDispatcherRuntime[] = [];
   const durablePrimaryRuntimeByApp = new Map<string, DurableLarkPrimaryRuntime>();
   const durableConfigReloadWatchers: DurableConfigReloadWatcher[] = [];
+  const replicaPoolConfig = durableCoordinationRuntime?.mode === 'primary'
+    ? durableReplicaPoolEnvConfig(process.env, 'daemon')
+    : undefined;
   let durableReplicaPoolRuntime: DurableReplicaPoolRuntime | undefined;
   let daemonShuttingDown = false;
-  const syncPrimaryInboxClaims = () => {
+  const syncPrimaryInboxClaims = (): void | Promise<void> => {
     const shouldPause = daemonShuttingDown || Boolean(durableReplicaPoolRuntime?.shouldPauseClaims());
-    for (const runtime of durablePrimaryRuntimes) {
-      if (shouldPause) runtime.inbox.pauseClaims();
-      else runtime.inbox.resumeClaims();
-    }
+    return setDurablePrimaryInboxClaimsPaused(durablePrimaryRuntimes, shouldPause);
   };
   const durableSessionFacade = durableCoordinationRuntime?.mode === 'shadow'
     ? createDurableSessionFacade({ store: durableCoordinationRuntime.store })
@@ -38583,6 +38584,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           primaryRuntime = startDurableLarkPrimaryRuntime({
             store: durableCoordinationRuntime.store,
             larkAppId: cfg.larkAppId,
+            inboxInitiallyPaused: replicaPoolConfig?.enabled === true,
             handleCanonical: eventRuntime.processDurableMessage,
             resolveOrderingKey: ({ eventType, data }) => {
               const raw = data && typeof data === 'object' ? data as Record<string, any> : undefined;
@@ -39021,8 +39023,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         },
       });
     });
-    const replicaPoolConfig = durableReplicaPoolEnvConfig(process.env, 'daemon');
-    if (replicaPoolConfig.enabled) {
+    if (replicaPoolConfig?.enabled) {
       durableReplicaPoolRuntime = startDurableReplicaPoolRuntime({
         store: durableCoordinationRuntime.store,
         ownerId: `replica-pool-daemon:${replicaPoolConfig.replicaId}:${cfg.larkAppId}:${getDaemonBootId()}`,
@@ -39039,9 +39040,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           for (const ds of activeSessions.values()) {
             if (ds.worker && !ds.worker.killed && ds.activeInteractiveTurn) activeTurns += 1;
           }
+          // Include provider claim calls and admitted rows whose worker is not
+          // established yet. Overlap with an interactive turn is deliberately
+          // conservative: zero remains the drain quiescence invariant.
+          const inFlightAdmissions = durablePrimaryRuntimes.reduce(
+            (total, runtime) => total + runtime.inbox.inFlightClaims(),
+            0,
+          );
           return {
             activeSessions: getActiveCount(),
-            activeTurns,
+            activeTurns: activeTurns + inFlightAdmissions,
           };
         },
         onClaimGateChange: decision => {
@@ -39050,7 +39058,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             + `(pause=${decision.pauseClaims}, reason=${decision.reason}, status=${decision.effectiveStatus}, `
             + `gen=${decision.appliedControlGeneration})`,
           );
-          syncPrimaryInboxClaims();
+          // Close every gate synchronously through the same production helper
+          // exercised by the overlap tests; await only actual admissions.
+          return syncPrimaryInboxClaims();
         },
         onWarn: message => logger.warn(`[replica-pool] ${message}`),
       });

@@ -512,13 +512,16 @@ export function aggregateReplicaCluster(input: {
     const activeSessions = onlineBots.reduce((sum, b) => sum + b.activeSessions, 0);
     const activeTurns = onlineBots.reduce((sum, b) => sum + b.activeTurns, 0);
 
-    // If bots report per-replica maxSessions (or host reports it), pick the tightest configured bound.
-    const maxCandidates: number[] = [];
-    if (hostOnline && bucket.host?.maxSessions !== undefined) maxCandidates.push(bucket.host.maxSessions);
-    for (const bot of onlineBots) {
-      if (bot.maxSessions !== undefined) maxCandidates.push(bot.maxSessions);
-    }
-    const maxSessions = maxCandidates.length > 0 ? Math.min(...maxCandidates) : undefined;
+    // BOTMUX_REPLICA_MAX_SESSIONS is scoped to one bot daemon. Aggregate a
+    // replica capacity only when every online bot is bounded; otherwise the
+    // replica has no finite aggregate utilization ratio.
+    const allBotsBounded = onlineBots.length > 0
+      && onlineBots.every(bot => bot.maxSessions !== undefined);
+    const maxSessions = allBotsBounded
+      ? onlineBots.reduce((sum, bot) => sum + bot.maxSessions!, 0)
+      : onlineBots.length === 0 && hostOnline
+        ? bucket.host?.maxSessions
+        : undefined;
     const utilizationRatio = maxSessions !== undefined && maxSessions > 0
       ? Number((activeSessions / maxSessions).toFixed(4))
       : undefined;
@@ -648,7 +651,9 @@ export function aggregateReplicaCluster(input: {
 
 /**
  * Deterministic least-loaded replica selector for placement/routing.
- * Excludes offline, draining, and saturated (`activeSessions >= maxSessions`) replicas.
+ * App-scoped selection uses only the matching online bot. Utilization is used
+ * only when every candidate has a finite cap; otherwise every candidate is
+ * compared by absolute sessions, never by mixing ratios with raw counts.
  */
 export function selectTargetReplica(
   replicas: readonly AggregatedReplicaSnapshot[],
@@ -657,35 +662,52 @@ export function selectTargetReplica(
     excludeReplicaIds?: ReadonlySet<string>;
   },
 ): AggregatedReplicaSnapshot | undefined {
-  const candidates = replicas.filter(replica => {
-    if (replica.liveness !== 'online' || replica.effectiveStatus !== 'serving') return false;
-    if (options?.excludeReplicaIds?.has(replica.replicaId)) return false;
-    if (replica.maxSessions !== undefined && replica.activeSessions >= replica.maxSessions) return false;
+  const candidates: Array<{
+    replica: AggregatedReplicaSnapshot;
+    activeSessions: number;
+    activeTurns: number;
+    maxSessions?: number;
+  }> = [];
+  for (const replica of replicas) {
+    if (replica.liveness !== 'online' || replica.effectiveStatus !== 'serving') continue;
+    if (options?.excludeReplicaIds?.has(replica.replicaId)) continue;
     if (options?.larkAppId) {
       const bot = replica.bots.find(b => b.larkAppId === options.larkAppId);
-      if (!bot || bot.liveness !== 'online' || bot.status !== 'serving') return false;
-      if (bot.maxSessions !== undefined && bot.activeSessions >= bot.maxSessions) return false;
+      if (!bot || bot.liveness !== 'online' || bot.status !== 'serving') continue;
+      if (bot.maxSessions !== undefined && bot.activeSessions >= bot.maxSessions) continue;
+      candidates.push({
+        replica,
+        activeSessions: bot.activeSessions,
+        activeTurns: bot.activeTurns,
+        ...(bot.maxSessions !== undefined ? { maxSessions: bot.maxSessions } : {}),
+      });
+      continue;
     }
-    return true;
-  });
+    // Without an app filter, aggregate capacity is the sum of per-bot caps and
+    // exists only when every online bot is bounded (see aggregateReplicaCluster).
+    if (replica.maxSessions !== undefined && replica.activeSessions >= replica.maxSessions) continue;
+    candidates.push({
+      replica,
+      activeSessions: replica.activeSessions,
+      activeTurns: replica.activeTurns,
+      ...(replica.maxSessions !== undefined ? { maxSessions: replica.maxSessions } : {}),
+    });
+  }
   if (candidates.length === 0) return undefined;
 
+  const compareUtilization = candidates.every(candidate => candidate.maxSessions !== undefined);
   candidates.sort((a, b) => {
-    const aRatio = a.maxSessions !== undefined && a.maxSessions > 0
-      ? a.activeSessions / a.maxSessions
-      : a.activeSessions;
-    const bRatio = b.maxSessions !== undefined && b.maxSessions > 0
-      ? b.activeSessions / b.maxSessions
-      : b.activeSessions;
-    if (aRatio !== bRatio) return aRatio - bRatio;
+    const aLoad = compareUtilization ? a.activeSessions / a.maxSessions! : a.activeSessions;
+    const bLoad = compareUtilization ? b.activeSessions / b.maxSessions! : b.activeSessions;
+    if (aLoad !== bLoad) return aLoad - bLoad;
     if (a.activeTurns !== b.activeTurns) return a.activeTurns - b.activeTurns;
     if (a.activeSessions !== b.activeSessions) return a.activeSessions - b.activeSessions;
-    const aCpu = a.cpuPercent ?? Number.POSITIVE_INFINITY;
-    const bCpu = b.cpuPercent ?? Number.POSITIVE_INFINITY;
+    const aCpu = a.replica.cpuPercent ?? Number.POSITIVE_INFINITY;
+    const bCpu = b.replica.cpuPercent ?? Number.POSITIVE_INFINITY;
     if (aCpu !== bCpu) return aCpu - bCpu;
-    return a.replicaId.localeCompare(b.replicaId);
+    return a.replica.replicaId.localeCompare(b.replica.replicaId);
   });
-  return candidates[0];
+  return candidates[0]!.replica;
 }
 
 /**
@@ -726,7 +748,6 @@ export function evaluateReplicaClaimGate(input: {
     const hasLighterHealthyPeer = input.cluster.replicas.some(peer => {
       if (peer.replicaId === input.selfReplicaId) return false;
       if (peer.liveness !== 'online' || peer.effectiveStatus !== 'serving') return false;
-      if (peer.maxSessions !== undefined && peer.activeSessions >= peer.maxSessions) return false;
       const peerBot = peer.bots.find(b => b.larkAppId === input.larkAppId);
       if (!peerBot || peerBot.liveness !== 'online' || peerBot.status !== 'serving') return false;
       if (peerBot.maxSessions !== undefined && peerBot.activeSessions >= peerBot.maxSessions) return false;

@@ -26,8 +26,8 @@
 ### 状态机与不变量
 
 1. **无写冲突**：daemon 心跳只写 `node::`，运维排空/恢复只写 `control::`；二者永不竞争同一记录。
-2. **排空确认证明**：副本每次心跳对账 `control::<replicaId>`，进入 `draining` 并暂停 `inbox.pauseClaims()` 后把 `appliedControlGeneration` 回写到 `node::`。只有副本内全部存活 Bot 组件都满足 `appliedControlGeneration >= control.generation`，聚合视图才标记 `drainConfirmed: true`；同时满足 `activeTurns === 0`（可选要求 `activeSessions === 0`）才标记 `drained: true`。
-3. **故障与优雅下线**：优雅停机时尽力写入 `status: 'offline'` 且 `expiresAt: now` 的墓碑；进程硬崩后由 `expiresAt <= now` 自动过期为 `offline`，不参与选点也不阻塞同行。
+2. **排空确认证明**：副本每次心跳对账 `control::<replicaId>`，进入 `draining` 时同步暂停 `inbox.pauseClaims()`；已经在途的 provider claim 调用与已认领但尚未完成 admission 的行必须全部结算，在途期间经历 pause 的 claim（即使随后 resume）通过 `retryInboxClaim` 回到队列，不进入本地 dispatch。副本在途量包含这些 admission；只有栅栏完成后才回写 `appliedControlGeneration`。等待期间心跳继续，但保持旧代次。只有副本内全部存活 Bot 组件都满足 `appliedControlGeneration >= control.generation`，聚合视图才标记 `drainConfirmed: true`；同时满足 `activeTurns === 0` 且 `activeSessions === 0` 才标记 `drained: true`。
+3. **故障与优雅下线**：优雅停机时尽力写入 `status: 'offline'` 且 `expiresAt: now` 的墓碑；仍有未结算 admission 栅栏时停止必须超时且不得写墓碑。进程硬崩后由 `expiresAt <= now` 自动过期为 `offline`，不参与选点也不阻塞同行。
 4. **损坏记录隔离**：分页遍历 `listAuxiliaryStates` 校验游标严格单调递增与页数上限；损坏或非法信封按 `quarantined` 计数跳过，不击穿整群查询。
 
 ## 容量感知认领门控与最小负载选点
@@ -37,17 +37,18 @@
 daemon 在每次心跳周期评估本副本是否应继续认领新 inbox 分区：
 
 1. **优先级 1 — 运维排空（`operator_drain`）**：`control.mode === 'draining'` → 立即 `pauseClaims()`。
-2. **优先级 2 — 容量封顶（`capacity_full`）**：若配置 `BOTMUX_REPLICA_MAX_SESSIONS` 且本副本活跃会话数 `>= maxSessions` → `pauseClaims()`，让有余量的健康同行承接新会话。
-3. **优先级 3 — 负载偏斜让渡（`load_skew`）**：若显式配置 `BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD`（正整数 `K`），且集群中存在至少一个**未过期、非 draining、未达容量上限**的同行副本满足 `peer.activeSessions + K <= self.activeSessions` → 暂时 `pauseClaims()` 让更空闲的副本抢占新分区。
+2. **优先级 2 — 容量封顶（`capacity_full`）**：`BOTMUX_REPLICA_MAX_SESSIONS` 是 **per-bot-daemon** 软上限；若本进程对应 `larkAppId` 的活跃会话数 `>= maxSessions` → `pauseClaims()`，让同 app 有余量的健康同行承接新会话。
+3. **优先级 3 — 负载偏斜让渡（`load_skew`）**：若显式配置 `BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD`（正整数 `K`），且集群中存在至少一个**未过期、非 draining、同 app bot 未达自身容量上限**的同行满足 `peerBot.activeSessions + K <= self.activeSessions` → 暂时 `pauseClaims()` 让更空闲的副本抢占新分区。其它 app 的负载/满载状态不参与这个判定。
    - **防死锁不变量**：由于条件要求存在严格更轻的健康同行（`<` 严格偏序），全集群负载相等、同行离线或同行均在排空/满载时，`load_skew` 永远不会触发，不可能出现全员互相谦让的活锁。
 4. 停机期间（`shuttingDown === true`）始终冻结认领；若停机被拒绝回退，恢复认领前重新按当前门控判定，不会把正在 `draining` 的副本错误恢复接单。
+5. **启动栅栏**：pool 启用时 inbox 初始暂停；首次成功读取控制态并完成门控应用后才可放行 serving。首次控制读失败保持暂停，并在写路径可用时发布 `draining`、代次 0、携带当前恢复指标的 fail-closed 心跳，后续周期继续重试；不得因缺少 node 记录而形成 control-only 的 offline/drained 假像。
 
 ### 2. `selectTargetReplica`（最小负载选点原语）
 
 面向统一网关、Dashboard 及后续跨副本转发模块（1C），从集群快照中过滤出 `liveness === 'online'`、`effectiveStatus === 'serving'` 且具备容量余量的副本，按以下确定性全序选出最佳目标：
 
-1. 若配置了 `maxSessions`，优先比较利用率 `activeSessions / maxSessions`（无上限副本与有上限副本并存时按有效负载比较）；
-2. 活跃在途轮次 `activeTurns` 更少者优先；
+1. 指定 `larkAppId` 时只比较该 app 的在线 bot；无 app 过滤时使用全副本聚合负载。只有候选集**全部**具有有限容量时才比较利用率 `activeSessions / maxSessions`，否则整组统一比较绝对活跃会话数，绝不混排比值与计数；多 bot 的聚合上限在各在线 bot 均有上限时求和；
+2. 活跃在途轮次 `activeTurns` 更少者优先（app 过滤时取匹配 bot 的在途量）；
 3. 活跃会话数 `activeSessions` 更少者优先；
 4. 已上报的 `cpuPercent` 更低者优先；
 5. 稳定字典序 `replicaId` 打破平局。
@@ -60,7 +61,7 @@ daemon 在每次心跳周期评估本副本是否应继续认领新 inbox 分区
 | `BOTMUX_REPLICA_POOL_ENABLED` | `primary` 下默认启用，`0` 关闭 | 是否启用副本池心跳与排空对账（`disabled`/`shadow` 下永不激活） |
 | `BOTMUX_REPLICA_HEARTBEAT_MS` | `10000` | 心跳与控制面对账周期（ms，范围 `1000–60000`） |
 | `BOTMUX_REPLICA_TTL_MS` | `35000` | 节点心跳 TTL（ms，范围 `5000–300000`，且须 `> heartbeatMs`） |
-| `BOTMUX_REPLICA_MAX_SESSIONS` | 未设置（不封顶） | 单副本活跃会话软上限，达到后暂停认领新 inbox |
+| `BOTMUX_REPLICA_MAX_SESSIONS` | 未设置（不封顶） | **单个 bot daemon（按 larkAppId）**活跃会话软上限，达到后暂停该进程认领新 inbox；同 replica 多 bot 的展示容量在全有上限时求和 |
 | `BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD` | 未设置（关闭偏斜让渡） | 比最闲健康同行多出至少 `K` 个活跃会话时主动让渡新认领 |
 
 ## Dashboard 统一管理接口

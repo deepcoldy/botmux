@@ -222,9 +222,10 @@ describe('durable replica pool', () => {
       offline: 0,
       totalActiveSessions: 6,
       totalActiveTurns: 2,
-      totalMaxSessions: 20,
+      totalMaxSessions: 30,
     });
-    // pod-2 has 1/10 utilization vs pod-1's 5/10 -> pod-2 is recommended.
+    // pod-2 has 1/10 utilization vs pod-1's 5/20 -> pod-2 is recommended.
+    // Per-bot capacities add up; they are not a minimum across bot daemons.
     expect(cluster.recommendedTarget).toBe('pod-2');
 
     const pod1 = cluster.replicas.find(r => r.replicaId === 'pod-1')!;
@@ -379,6 +380,52 @@ describe('durable replica pool', () => {
       loadSkewThreshold: 1,
       cluster: balanced,
     })).toMatchObject({ pauseClaims: false, reason: 'none' });
+
+    // A different app at capacity must not hide a lighter matching bot.
+    const multiBot = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-hot', activeSessions: 5, activeTurns: 0, maxSessions: 10 },
+        { ...base, replicaId: 'pod-light', activeSessions: 1, activeTurns: 0, maxSessions: 10 },
+        {
+          ...base,
+          replicaId: 'pod-light',
+          larkAppId: 'cli_other',
+          activeSessions: 10,
+          activeTurns: 0,
+          maxSessions: 10,
+          claimPausedReason: 'capacity_full' as const,
+        },
+      ],
+    });
+    expect(multiBot.replicas.find(r => r.replicaId === 'pod-light')).toMatchObject({
+      activeSessions: 11,
+      maxSessions: 20,
+      utilizationRatio: 0.55,
+    });
+    expect(evaluateReplicaClaimGate({
+      selfReplicaId: 'pod-hot',
+      larkAppId: 'cli_app',
+      localActiveSessions: 5,
+      maxSessions: 10,
+      loadSkewThreshold: 2,
+      cluster: multiBot,
+    })).toMatchObject({ pauseClaims: true, reason: 'load_skew' });
+    expect(selectTargetReplica(multiBot.replicas, { larkAppId: 'cli_app' })?.replicaId).toBe('pod-light');
+    expect(selectTargetReplica(multiBot.replicas, { larkAppId: 'cli_other' })).toBeUndefined();
+
+    // Never compare a capped ratio directly with an uncapped raw count.
+    const mixedCaps = aggregateReplicaCluster({
+      now,
+      controls: [],
+      nodes: [
+        { ...base, replicaId: 'pod-capped', activeSessions: 99, activeTurns: 0, maxSessions: 100 },
+        { ...base, replicaId: 'pod-uncapped', activeSessions: 1, activeTurns: 0 },
+      ],
+    });
+    expect(selectTargetReplica(mixedCaps.replicas, { larkAppId: 'cli_app' })?.replicaId)
+      .toBe('pod-uncapped');
   });
 
   it('rejects malformed envelopes on strict parsing', () => {

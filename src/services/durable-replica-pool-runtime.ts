@@ -29,7 +29,7 @@ export interface StartDurableReplicaPoolRuntimeInput {
   versionTag?: string;
   now?: () => number;
   sampleMetrics(): DurableReplicaPoolMetricsSample;
-  onClaimGateChange(decision: ReplicaClaimGateDecision): void;
+  onClaimGateChange(decision: ReplicaClaimGateDecision): void | Promise<void>;
   onWarn?(message: string): void;
 }
 
@@ -55,6 +55,17 @@ function boundedRace<T>(promise: Promise<T>, timeoutMs: number): Promise<'done' 
   });
 }
 
+function sameClaimGateDecision(
+  a: ReplicaClaimGateDecision | undefined,
+  b: ReplicaClaimGateDecision,
+): boolean {
+  return Boolean(a
+    && a.pauseClaims === b.pauseClaims
+    && a.reason === b.reason
+    && a.effectiveStatus === b.effectiveStatus
+    && a.appliedControlGeneration === b.appliedControlGeneration);
+}
+
 export function startDurableReplicaPoolRuntime(
   input: StartDurableReplicaPoolRuntimeInput,
 ): DurableReplicaPoolRuntime {
@@ -71,14 +82,103 @@ export function startDurableReplicaPoolRuntime(
 
   let stopped = false;
   let lastKnownControl: DurableReplicaControlState | undefined;
+  let hasSuccessfulControlRead = false;
+  // Pool-enabled consumers start paused too. Before the first control read has
+  // succeeded, publish only a fail-closed draining report with real metrics and
+  // generation zero; never mistake an unread control state for serving.
   let lastDecision: ReplicaClaimGateDecision = {
-    pauseClaims: false,
+    pauseClaims: true,
     reason: 'none',
-    effectiveStatus: 'serving',
+    effectiveStatus: 'draining',
     appliedControlGeneration: 0,
   };
+  let lastAppliedDecision: ReplicaClaimGateDecision | undefined;
+  let gateTarget: {
+    decision: ReplicaClaimGateDecision;
+    application: Promise<void>;
+  } | undefined;
   let inFlight: Promise<ReplicaClaimGateDecision> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function applyClaimGate(decision: ReplicaClaimGateDecision): void {
+    if (stopped || sameClaimGateDecision(lastAppliedDecision, decision)) return;
+    if (gateTarget && sameClaimGateDecision(gateTarget.decision, decision)) return;
+    // Invalidate an older asynchronous application before starting this one.
+    // Its late completion must not reopen or re-pause a newer target.
+    gateTarget = undefined;
+    let application: void | Promise<void>;
+    try {
+      application = input.onClaimGateChange(decision);
+    } catch (error) {
+      input.onWarn?.(
+        `onClaimGateChange(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    if (!application) {
+      lastAppliedDecision = decision;
+      return;
+    }
+    const target = { decision, application: Promise.resolve(application) };
+    gateTarget = target;
+    void target.application.then(
+      () => {
+        if (gateTarget !== target) return;
+        gateTarget = undefined;
+        lastAppliedDecision = decision;
+      },
+      (error: unknown) => {
+        if (gateTarget === target) gateTarget = undefined;
+        input.onWarn?.(
+          `onClaimGateChange(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
+  }
+
+  function reportedControlGeneration(decision: ReplicaClaimGateDecision): number {
+    if (sameClaimGateDecision(lastAppliedDecision, decision)) {
+      return decision.appliedControlGeneration;
+    }
+    // The callback is still applying this decision (for example draining an
+    // in-flight admission). Keep heartbeats alive, but never acknowledge the
+    // new control generation before that application has completed.
+    return Math.min(
+      decision.appliedControlGeneration,
+      lastAppliedDecision?.appliedControlGeneration ?? 0,
+    );
+  }
+
+  async function publishDecision(
+    decision: ReplicaClaimGateDecision,
+    metrics: DurableReplicaPoolMetricsSample,
+  ): Promise<void> {
+    if (stopped) return;
+    try {
+      const published = await registry.publishBotNode({
+        replicaId: input.replicaId,
+        larkAppId: input.larkAppId,
+        status: decision.effectiveStatus,
+        claimPausedReason: decision.reason,
+        activeSessions: metrics.activeSessions,
+        activeTurns: metrics.activeTurns,
+        ...(input.maxSessions !== undefined ? { maxSessions: input.maxSessions } : {}),
+        ...(metrics.cpuPercent !== undefined ? { cpuPercent: metrics.cpuPercent } : {}),
+        ...(metrics.memoryUsedBytes !== undefined ? { memoryUsedBytes: metrics.memoryUsedBytes } : {}),
+        ...(metrics.memoryLimitBytes !== undefined ? { memoryLimitBytes: metrics.memoryLimitBytes } : {}),
+        ...(input.versionTag !== undefined ? { versionTag: input.versionTag } : {}),
+        startedAt,
+        appliedControlGeneration: reportedControlGeneration(decision),
+      });
+      if (published.kind !== 'published' && published.kind !== 'occupied') {
+        input.onWarn?.(`publishBotNode(${input.replicaId}) returned ${published.kind}`);
+      }
+    } catch (error) {
+      input.onWarn?.(
+        `publishBotNode(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
 
   async function runReconcile(): Promise<ReplicaClaimGateDecision> {
     if (stopped) return lastDecision;
@@ -86,12 +186,26 @@ export function startDurableReplicaPoolRuntime(
 
     try {
       lastKnownControl = await registry.readControl(input.replicaId);
+      hasSuccessfulControlRead = true;
     } catch (error) {
       // Fail-safe: keep lastKnownControl so a transient store error never
-      // un-drains a draining replica.
+      // un-drains a draining replica. Before the first success there is no
+      // known serving state, so the startup gate remains closed.
       input.onWarn?.(
         `readControl(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+
+    if (!hasSuccessfulControlRead) {
+      lastDecision = {
+        pauseClaims: true,
+        reason: 'none',
+        effectiveStatus: 'draining',
+        appliedControlGeneration: 0,
+      };
+      applyClaimGate(lastDecision);
+      await publishDecision(lastDecision, metrics);
+      return lastDecision;
     }
 
     let cluster: DurableReplicaClusterSnapshot | undefined;
@@ -115,47 +229,10 @@ export function startDurableReplicaPoolRuntime(
       ...(cluster ? { cluster } : {}),
     });
 
-    const changed = decision.pauseClaims !== lastDecision.pauseClaims
-      || decision.reason !== lastDecision.reason
-      || decision.effectiveStatus !== lastDecision.effectiveStatus
-      || decision.appliedControlGeneration !== lastDecision.appliedControlGeneration;
     lastDecision = decision;
-    if (changed && !stopped) {
-      try {
-        input.onClaimGateChange(decision);
-      } catch (error) {
-        input.onWarn?.(
-          `onClaimGateChange(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    applyClaimGate(decision);
 
-    if (!stopped) {
-      try {
-        const published = await registry.publishBotNode({
-          replicaId: input.replicaId,
-          larkAppId: input.larkAppId,
-          status: decision.effectiveStatus,
-          claimPausedReason: decision.reason,
-          activeSessions: metrics.activeSessions,
-          activeTurns: metrics.activeTurns,
-          ...(input.maxSessions !== undefined ? { maxSessions: input.maxSessions } : {}),
-          ...(metrics.cpuPercent !== undefined ? { cpuPercent: metrics.cpuPercent } : {}),
-          ...(metrics.memoryUsedBytes !== undefined ? { memoryUsedBytes: metrics.memoryUsedBytes } : {}),
-          ...(metrics.memoryLimitBytes !== undefined ? { memoryLimitBytes: metrics.memoryLimitBytes } : {}),
-          ...(input.versionTag !== undefined ? { versionTag: input.versionTag } : {}),
-          startedAt,
-          appliedControlGeneration: decision.appliedControlGeneration,
-        });
-        if (published.kind !== 'published' && published.kind !== 'occupied') {
-          input.onWarn?.(`publishBotNode(${input.replicaId}) returned ${published.kind}`);
-        }
-      } catch (error) {
-        input.onWarn?.(
-          `publishBotNode(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    await publishDecision(decision, metrics);
 
     return decision;
   }
@@ -204,6 +281,12 @@ export function startDurableReplicaPoolRuntime(
         const waitRes = await boundedRace(inFlight, halfBudget);
         if (waitRes === 'timed_out') return { kind: 'timed_out' };
       }
+      const pendingGate = gateTarget?.application;
+      if (pendingGate) {
+        const beforeGate = Math.max(0, deadline - Date.now());
+        const waitRes = await boundedRace(pendingGate, Math.ceil(beforeGate / 2));
+        if (waitRes === 'timed_out') return { kind: 'timed_out' };
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { kind: 'timed_out' };
       const metrics = input.sampleMetrics();
@@ -218,7 +301,7 @@ export function startDurableReplicaPoolRuntime(
         ...(input.maxSessions !== undefined ? { maxSessions: input.maxSessions } : {}),
         ...(input.versionTag !== undefined ? { versionTag: input.versionTag } : {}),
         startedAt,
-        appliedControlGeneration: lastDecision.appliedControlGeneration,
+        appliedControlGeneration: lastAppliedDecision?.appliedControlGeneration ?? 0,
         expiresAt: ts,
       }).catch(error => {
         input.onWarn?.(
@@ -276,6 +359,7 @@ export function startDurableHostReplicaHeartbeat(
     try {
       lastKnownControl = await registry.readControl(input.replicaId);
     } catch { /* retain last known control */ }
+    if (stopped) return;
     const metrics = input.sampleHostMetrics();
     try {
       await registry.publishHostNode({
@@ -327,7 +411,14 @@ export function startDurableHostReplicaHeartbeat(
       }
       const deadline = Date.now() + Math.max(0, budgetMs);
       if (inFlight) {
-        await boundedRace(inFlight, Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 2))));
+        const waitResult = await boundedRace(
+          inFlight,
+          Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 2))),
+        );
+        // Never place a tombstone behind an unresolved older publish. The
+        // stopped recheck in publishOnce covers a pending read; an already
+        // pending provider write is left to TTL rather than risk inversion.
+        if (waitResult === 'timed_out') return;
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return;

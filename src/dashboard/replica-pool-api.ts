@@ -35,6 +35,7 @@ export interface ReplicaPoolApiDeps {
   enforceControlCsrf(req: IncomingMessage, res: ServerResponse): boolean;
   resolveActor?(req: IncomingMessage): string | undefined;
   readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown>;
+  isBodyTooLarge(error: unknown): boolean;
   jsonRes(res: ServerResponse, status: number, body: unknown): void;
   onWarn?(message: string): void;
 }
@@ -177,7 +178,7 @@ export async function handleReplicaPoolApi(
       body = parsed as Record<string, unknown>;
     }
   } catch (error) {
-    const isTooLarge = error instanceof Error && error.name === 'DashboardJsonBodyTooLargeError';
+    const isTooLarge = deps.isBodyTooLarge(error);
     deps.jsonRes(res, isTooLarge ? 413 : 400, {
       ok: false,
       error: isTooLarge ? 'body_too_large' : 'bad_json',

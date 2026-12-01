@@ -4,6 +4,8 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
 import { handleReplicaPoolApi, type ReplicaPoolApiDeps } from '../src/dashboard/replica-pool-api.js';
 
+class TestJsonBodyTooLargeError extends Error {}
+
 function makeReq(method: string): IncomingMessage {
   return { method } as IncomingMessage;
 }
@@ -40,6 +42,7 @@ describe('dashboard replica pool API', () => {
       isAdminAuthorized: () => true,
       enforceControlCsrf: () => true,
       readJsonBody: async () => ({}),
+      isBodyTooLarge: error => error instanceof TestJsonBodyTooLargeError,
       jsonRes: out.jsonRes,
     };
 
@@ -118,6 +121,7 @@ describe('dashboard replica pool API', () => {
           enforceControlCsrf: () => true,
           resolveActor: () => 'ou_admin_1',
           readJsonBody: async () => ({ reason: 'release 1.2.3' }),
+          isBodyTooLarge: error => error instanceof TestJsonBodyTooLargeError,
           jsonRes: out.jsonRes,
           ...overrides,
         },
@@ -137,6 +141,30 @@ describe('dashboard replica pool API', () => {
       await handleReplicaPoolApi(makeReq('POST'), out.res, new URL('http://127.0.0.1/api/replicas/bad::id/drain'), deps);
       expect(out.status).toBe(400);
       expect(out.body).toEqual({ ok: false, error: 'invalid_replica_id' });
+    }
+
+    // CSRF rejection writes no control state.
+    {
+      const { deps, out } = baseDeps();
+      deps.enforceControlCsrf = (_req, res) => {
+        deps.jsonRes(res, 403, { ok: false, error: 'csrf_forbidden' });
+        return false;
+      };
+      await handleReplicaPoolApi(makeReq('POST'), out.res, new URL('http://127.0.0.1/api/replicas/pod-2/drain'), deps);
+      expect(out.status).toBe(403);
+      expect(await registry.readControl('pod-2')).toBeUndefined();
+    }
+
+    // The production body reader supplies an instanceof predicate, not a
+    // subclass name that Error does not set automatically.
+    {
+      const { deps, out } = baseDeps({
+        readJsonBody: async () => { throw new TestJsonBodyTooLargeError('too large'); },
+      });
+      await handleReplicaPoolApi(makeReq('POST'), out.res, new URL('http://127.0.0.1/api/replicas/pod-2/drain'), deps);
+      expect(out.status).toBe(413);
+      expect(out.body).toEqual({ ok: false, error: 'body_too_large' });
+      expect(await registry.readControl('pod-2')).toBeUndefined();
     }
 
     // Admin drains pod-2 cleanly.

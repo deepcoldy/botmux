@@ -446,7 +446,10 @@ import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleRe
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
   createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+  DURABLE_REPLICA_TTL_DEFAULT_MS,
   durableReplicaPoolEnvConfig,
+  resolveReplicaIdFromEnv,
 } from './services/durable-replica-pool.js';
 import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -1004,7 +1007,17 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
 const dashboardStartedAt = Date.now();
-const replicaPoolConfig = durableReplicaPoolEnvConfig(process.env, 'dashboard');
+const replicaPoolConfig = dashboardCoordinationRuntime?.mode === 'primary'
+  ? durableReplicaPoolEnvConfig(process.env, 'dashboard')
+  : {
+      // Non-primary mode never starts the pool or consumes its tuning knobs.
+      // Resolve only the display/routing identity; invalid pool tuning must not
+      // prevent an otherwise standalone Dashboard from starting.
+      enabled: false,
+      replicaId: resolveReplicaIdFromEnv(process.env, 'dashboard'),
+      heartbeatMs: DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+      ttlMs: DURABLE_REPLICA_TTL_DEFAULT_MS,
+    };
 const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableReplicaPoolRegistry({
       store: dashboardCoordinationRuntime.store,
@@ -5257,6 +5270,7 @@ const server = createServer(async (req, res) => {
       enforceControlCsrf: (r, s) => Boolean(requestIdentity && enforceControlCsrf(r, s, requestIdentity)),
       resolveActor: () => requestIdentity?.userId ?? (legacyAuthed ? 'legacy-admin' : undefined),
       readJsonBody,
+      isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
       jsonRes,
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })) {
