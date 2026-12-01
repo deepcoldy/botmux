@@ -31395,6 +31395,13 @@ function setupWorkerHandlers(
           // already told are noise, not attention events) — the same reports
           // master's worker never sent at all.
           logger.warn(`[${t}] Worker user_notify: ${msg.message}`);
+          if (ownsLifecycleMutation() && sessionCliId(ds, bot.config) === 'atomcode' && ds.session.cliSessionId) {
+            // AtomCode creates its replacement ACP session lazily on the first turn;
+            // drop the stale native ID synchronously BEFORE awaiting Lark delivery so
+            // a fast replacement `cli_session_id` IPC cannot be overwritten later.
+            ds.session.cliSessionId = undefined;
+            sessionStore.updateSession(ds.session);
+          }
           const auxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
           await handleResumeFallbackReport({
             ds,
