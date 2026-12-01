@@ -96,7 +96,17 @@ function wakeSuspendedSession() {
   // bound the CLI's runtime, so the native session id first arrives with the
   // write — the identity update this file is about. (A record readable at the
   // first binding puts the id there and there is no later update to retire on.)
-  const h = setupFakeClaude({ turnMs: 800, pidStateGated: true });
+  const h = setupFakeClaude({
+    turnMs: 800,
+    pidStateGated: true,
+    workerEnv: {
+      // Compress the SessionStart ready-gate fallback (45s -> 2s) and idle
+      // quiescence (2s -> 0.8s) so every test still exercises the full armed
+      // gate -> timeout fallback -> startup command -> late identity sequence.
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '800',
+      BOTMUX_TEST_READY_SIGNAL_TIMEOUT_MS: '2000',
+    },
+  });
   const transcript = h.transcript(h.sessionId);
   const ago = (ms: number) => new Date(Date.now() - 3_600_000 + ms).toISOString();
   mkdirSync(dirname(transcript), { recursive: true });

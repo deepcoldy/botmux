@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { workerTestModules, useWorkerTestModulesCleanup } from './helpers/worker-test-modules.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -30,14 +31,15 @@ function redraw(rows: string[]): string {
 type Scenario = 'fresh' | 'resume' | 'loaded-banner' | 'blocked-screens' | 'hostile-first' | 'hostile-dialog' | 'per-bot-home' | 'repository-notice' | 'resumed-repository-notice' | 'resumed-repository-notice-held-idle' | 'native-viewport' | 'native-viewport-loading' | 'native-viewport-race' | 'native-viewport-retry' | 'session-lock' | 'shortcut-only-footer' | 'bare-hint-two-row-footer' | 'truncated-cwd-footer' | 'warning-hint-footer' | 'initialized-single-hint-fresh' | 'initialized-single-hint-resume' | 'provisional-thread-start' | 'provisional-thread-resume' | 'web-protocol-replies' | 'web-protocol-missing-resume' | 'web-color-query-heartbeat';
 
 useWorkerTestModulesCleanup();
+const runLimited = createConcurrencyLimiter(4);
 const tmuxAvailable = probeTmuxFunctional().ok;
 for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
   for (const mode of ['fresh', 'resume', 'loaded-banner', 'blocked-screens', 'hostile-first', 'hostile-dialog', 'per-bot-home', 'repository-notice', 'resumed-repository-notice', 'resumed-repository-notice-held-idle', 'native-viewport', 'native-viewport-loading', 'native-viewport-race', 'native-viewport-retry', 'session-lock', 'shortcut-only-footer', 'bare-hint-two-row-footer', 'truncated-cwd-footer', 'warning-hint-footer', 'initialized-single-hint-fresh', 'initialized-single-hint-resume', 'provisional-thread-start', 'provisional-thread-resume', 'web-protocol-replies', 'web-protocol-missing-resume', 'web-color-query-heartbeat'] as const) {
     if (mode.startsWith('native-viewport') && backendType !== 'tmux') continue;
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+    it.concurrent.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `TraeX ${backendType} ${mode}: admits a quiet cursor-painted composer and submits the first input once`,
-      () => runScenario(backendType, mode),
-      mode === 'session-lock' ? 120_000 : 65_000,
+      () => runLimited(() => runScenario(backendType, mode)),
+      mode === 'session-lock' ? 120_000 : 90_000,
     );
   }
 }
@@ -180,19 +182,19 @@ function paint() {
 }
 paint();
 // tmux pipe-pane may subscribe after the first draw. Repaint during boot;
-// after 900ms the fixture stays silent, so later redraws cannot rescue readySeen.
-for (const delay of [200, 500, 900]) setTimeout(() => { lastFrame = 0; paint(); }, delay);
+// after 450ms the fixture stays silent, so later redraws cannot rescue readySeen.
+for (const delay of [100, 250, 450]) setTimeout(() => { lastFrame = 0; paint(); }, delay);
 // Real TRAE with an attached xterm viewer emits this non-rendering query
 // every second. Input-only response fixtures do not exercise the output-side
 // quiescence starvation: keep queries active across the resolved composer.
 if (${JSON.stringify(mode === 'web-color-query-heartbeat')}) {
-  setInterval(() => process.stdout.write('\\x1b]11;?\\x1b\\\\'), 250);
+  setInterval(() => process.stdout.write('\\x1b]11;?\\x1b\\\\'), 150);
 }
 // A standalone worker cannot import the source observer below. Its fixture
 // instead completes a native initialization stage after the quiescence window;
 // the parent observes that event or early bytes, then releases thread readiness.
 if (${JSON.stringify(provisionalThread && !!process.env.BOTMUX_TEST_WORKER_BINARY)}) {
-  setTimeout(() => fs.writeFileSync(${JSON.stringify(startupVetoed)}, 'initialization stage completed'), 10_000);
+  setTimeout(() => fs.writeFileSync(${JSON.stringify(startupVetoed)}, 'initialization stage completed'), 3_500);
 }
 process.stdin.on('data', chunk => {
   fs.appendFileSync(${JSON.stringify(inputFile)}, chunk);
@@ -226,6 +228,14 @@ setInterval(() => {
       && key !== 'BOTMUX_FENCED_RUN' && !key.includes('TEST') && !key.includes('FENCE')) delete env[key];
   }
   env.BOTMUX_WRAPPER_BIN = join(root, 'wrapper-bin');
+  // Compress quiescence (2s -> 600ms), spinner guard (3s -> 900ms) and fast
+  // viewport polling (1s -> 300ms) uniformly while preserving every gate order.
+  env.BOTMUX_TIME_SCALE = '0.25';
+  env.BOTMUX_TEST_IDLE_QUIESCENCE_MS = '600';
+  env.BOTMUX_TEST_IDLE_SPINNER_GUARD_MS = '900';
+  env.BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS = '300';
+  env.BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS = '800';
+  env.BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS = '500';
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   let workerScript = join(root, `worker-bootstrap.${modules.scriptExtension}`);
@@ -386,10 +396,10 @@ process.send?.({ type: 'worker_ipc_ready' });
         if (web?.readyState === WebSocket.OPEN) web.send(JSON.stringify({ type: 'input', data: reply }));
       };
       sendReply();
-      replyTimer = setInterval(sendReply, 250);
+      replyTimer = setInterval(sendReply, 150);
       // No keyboard action: the actual writable WS keeps delivering the
       // neutral response while native thread initialization is still pending.
-      await new Promise(resolveWait => setTimeout(resolveWait, 4_000));
+      await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
       const early = existsSync(inputFile) ? readFileSync(inputFile, 'utf8') : '';
       expect(early).toContain(reply);
       expect(early).not.toContain('only-this-traex-startup-input');
@@ -407,9 +417,9 @@ process.send?.({ type: 'worker_ipc_ready' });
       // stalls); an Enter there is dropped. Idle alone must not admit.
       writeFileSync(threadReady, 'ready');
       await waitFor(() => existsSync(idleReported), 'native idle on the provisional composer');
-      // Past the next quiet-screen idle edge (~3s), which is where an
+      // Past the next scaled quiet-screen/spinner idle edge (~1s), where an
       // idle-trusting admission would write.
-      await new Promise(resolveWait => setTimeout(resolveWait, 5_000));
+      await new Promise(resolveWait => setTimeout(resolveWait, 1_800));
       expect(existsSync(inputFile), logs.join('')).toBe(false);
       expect(messages.some(message => message.type === 'prompt_ready')).toBe(false);
       // The model/context row resolves: the first admission happens now.
@@ -434,13 +444,13 @@ process.send?.({ type: 'worker_ipc_ready' });
         await waitFor(() => readFileSync(seenFile, 'utf8') === String(id), 'loading repaint after captured ready viewport');
         await new Promise(resolveWait => setTimeout(resolveWait, 200));
         writeFileSync(captureReleased, 'release stale ready capture');
-        await new Promise(resolveWait => setTimeout(resolveWait, 3_200));
+        await new Promise(resolveWait => setTimeout(resolveWait, 1_300));
         expect(existsSync(inputFile), logs.join('')).toBe(false);
         expect(messages.some(message => message.type === 'prompt_ready')).toBe(false);
         paint(COMPOSER);
       }
       if (mode === 'native-viewport-loading') {
-        await new Promise(resolveWait => setTimeout(resolveWait, 6_200));
+        await new Promise(resolveWait => setTimeout(resolveWait, 2_200));
         expect(existsSync(inputFile), logs.join('')).toBe(false);
         expect(messages.some(message => message.type === 'prompt_ready')).toBe(false);
         paint(COMPOSER);
@@ -449,7 +459,7 @@ process.send?.({ type: 'worker_ipc_ready' });
     if (mode === 'hostile-first' || mode === 'hostile-dialog') {
       // No loading banner precedes these frames: only the viewport predicate
       // can reject them after PTY silence and the spinner guard both expire.
-      await new Promise(resolveWait => setTimeout(resolveWait, 6_200));
+      await new Promise(resolveWait => setTimeout(resolveWait, 2_200));
       expect(existsSync(inputFile), initial.join('\n') + '\n' + logs.join('')).toBe(false);
       expect(messages.some(message => message.type === 'prompt_ready')).toBe(false);
       paint(['TraeCode CLI (v0.211.1)', '', ...COMPOSER]);
@@ -470,7 +480,7 @@ process.send?.({ type: 'worker_ipc_ready' });
       for (const frame of blocked) {
         const id = paint(frame);
         await waitFor(() => readFileSync(seenFile, 'utf8') === String(id), 'blocked frame painted');
-        await new Promise(resolveWait => setTimeout(resolveWait, 3_200));
+        await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
         expect(existsSync(inputFile), frame.join('\n') + '\n' + logs.join('')).toBe(false);
         expect(messages.some(message => message.type === 'prompt_ready')).toBe(false);
       }

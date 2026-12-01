@@ -47,10 +47,11 @@ import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
+useWorkerTestModulesCleanup();
 const tmuxAvailable = probeTmuxFunctional().ok;
 
 const FIRST_PROMPT = [
@@ -85,7 +86,7 @@ const record = content => {
 let busy = null;
 const startRedraws = () => {
   let n = 0;
-  if (!busy) busy = setInterval(() => { process.stdout.write('\\x1b[1;1H Fake Claude Code ' + '|/-+'[n++ % 4] + '\\r\\n'); }, 700);
+  if (!busy) busy = setInterval(() => { process.stdout.write('\\x1b[1;1H Fake Claude Code ' + '|/-+'[n++ % 4] + '\\r\\n'); }, 300);
 };
 const submit = () => {
   const text = composer;
@@ -188,7 +189,10 @@ function readEvents(file: string): FakeEvent[] {
   return readJsonLines<FakeEvent>(file);
 }
 
-async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
+async function runScenario(
+  scenario: Scenario,
+  modules: ReturnType<typeof workerTestModules>,
+): Promise<ScenarioRun> {
   const sessionId = randomUUID();
   const botmuxDir = join(homedir(), '.botmux');
   mkdirSync(botmuxDir, { recursive: true, mode: 0o700 });
@@ -244,12 +248,22 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
       env: privateTmuxEnv(root, {
         SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId,
         LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+        // Uniformly compress startup/recheck timers (~10x) while preserving
+        // every ordering invariant (bootMs > firstPromptTimeout, lateSessionStartMs
+        // > 5x deferred recheck, post-SessionStart grace + rescue + warning).
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '800',
+        BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '2500',
+        BOTMUX_TEST_STARTUP_COMMAND_ACK_TIMEOUT_MS: '3000',
+        BOTMUX_TEST_READY_SIGNAL_TIMEOUT_MS: '3500',
+        BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '2000',
+        BOTMUX_TEST_SUBMIT_POST_SESSION_START_GRACE_MS: '1000',
+        BOTMUX_TEST_SUBMIT_GATED_MIN_WAIT_MS: '4000',
       }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+      : modules.spawn(modules.path('worker.ts'), [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));
@@ -272,8 +286,8 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
       child.send({ type: 'session_ready', source: 'startup' } satisfies DaemonToWorker);
       if (scenario.holdPromptRecord) {
         writeFileSync(releaseFile, 'hooks done');
-        // Several 20s recheck periods after the record lands.
-        await new Promise(r => setTimeout(r, 50_000));
+        // Several 2s (scaled from 20s) recheck periods after the record lands.
+        await new Promise(r => setTimeout(r, 5_000));
       } else {
         await waitFor(() => submitWarnings().length > 0, 60_000, 'the warning after SessionStart');
       }
@@ -351,15 +365,16 @@ function expectCleanStartupSequence(run: ScenarioRun): void {
 it.skipIf(!tmuxAvailable)(
   'startup command, multi-line first prompt and an opening passthrough survive a cold start and a swallowed command Enter',
   async () => {
+    const modules = workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
     const [cold, swallowed, passthrough, held, stuck] = await Promise.all([
-      runScenario({ name: 'A cold start', bootMs: 20_000, swallowCommandEnter: false }),
-      // Cold boot + the command acknowledgement wait exceed the old 60s
-      // spawn-relative notice budget, even on an otherwise idle runner.
-      runScenario({ name: 'B swallowed command Enter', bootMs: 45_000, swallowCommandEnter: true }),
-      runScenario({ name: 'C cold-start passthrough', bootMs: 20_000, swallowCommandEnter: false, rawInput: '/model opus' }),
-      // Past the ~100s after which PTY activity no longer held the old warning back.
-      runScenario({ name: 'D record held until late SessionStart', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 125_000, holdPromptRecord: true }),
-      runScenario({ name: 'E prompt stuck in composer', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 125_000, stuckPrompt: true }),
+      runScenario({ name: 'A cold start', bootMs: 3_500, swallowCommandEnter: false }, modules),
+      // Cold boot + the command acknowledgement wait still outlive the scaled
+      // first-prompt and command-ack budgets.
+      runScenario({ name: 'B swallowed command Enter', bootMs: 5_000, swallowCommandEnter: true }, modules),
+      runScenario({ name: 'C cold-start passthrough', bootMs: 3_500, swallowCommandEnter: false, rawInput: '/model opus' }, modules),
+      // Past 5x deferred recheck (10s) after which PTY activity no longer held the old warning back.
+      runScenario({ name: 'D record held until late SessionStart', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 12_500, holdPromptRecord: true }, modules),
+      runScenario({ name: 'E prompt stuck in composer', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 12_500, stuckPrompt: true }, modules),
     ]);
 
     // A: a write before the fake booted would have been read as one paste burst.

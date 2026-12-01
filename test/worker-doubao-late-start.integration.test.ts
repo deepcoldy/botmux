@@ -12,46 +12,49 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { describe, expect, it } from 'vitest';
+import { killPrivateTmuxServer } from '../scripts/test-process-reaper.mjs';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
+import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
-let child: ChildProcess | undefined;
-let root: string | undefined;
-let sessionName: string | undefined;
-let tmuxEnv: NodeJS.ProcessEnv | undefined;
-let tmuxRoot: string | undefined;
 const tmuxAvailable = (() => {
   try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
-afterEach(async () => {
-  if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = new Promise<void>(done => child!.once('exit', () => done()));
-    child.kill('SIGKILL');
-    await Promise.race([exited, new Promise<void>(done => setTimeout(done, 2_000))]);
-  }
-  child = undefined;
-  if (sessionName) killWorkerTmuxSession(sessionName, tmuxEnv);
-  if (tmuxEnv) {
-    try { execFileSync('tmux', ['-L', 'botmux', 'kill-server'], { env: tmuxEnv, timeout: 3_000, stdio: 'ignore' }); }
-    catch { /* This test may not have started its private server. */ }
-  }
-  sessionName = undefined;
-  tmuxEnv = undefined;
-  if (tmuxRoot) rmSync(tmuxRoot, { recursive: true, force: true });
-  tmuxRoot = undefined;
-  if (root) rmSync(root, { recursive: true, force: true });
-  root = undefined;
-});
+useWorkerTestModulesCleanup();
+const runLimited = createConcurrencyLimiter(3);
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
 
-function startScenario(opts: { submitDelayMs?: number } = {}) {
+async function startScenario(opts: { submitDelayMs?: number } = {}) {
+  let root: string | undefined;
+  let tmuxRoot: string | undefined;
+  let tmuxEnv: NodeJS.ProcessEnv | undefined;
+  let sessionName: string | undefined;
+  let child: ChildProcess | undefined;
+  const cleanup = async () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>(done => child!.once('exit', () => done()));
+      child.kill('SIGKILL');
+      await Promise.race([exited, new Promise<void>(done => setTimeout(done, 2_000))]);
+    }
+    if (sessionName) killWorkerTmuxSession(sessionName, tmuxEnv);
+    if (tmuxRoot && tmuxEnv) {
+      const uid = process.getuid?.() ?? 0;
+      for (const sockName of ['botmux', 'default']) {
+        killPrivateTmuxServer('tmux', join(tmuxRoot, `tmux-${uid}`, sockName), { env: tmuxEnv });
+      }
+    }
+    if (tmuxRoot) rmSync(tmuxRoot, { recursive: true, force: true });
+    if (root) rmSync(root, { recursive: true, force: true });
+  };
+  try {
+  const modules = workerTestModules();
   root = mkdtempSync(join(tmpdir(), 'doubao-late-start-'));
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -75,20 +78,36 @@ function startScenario(opts: { submitDelayMs?: number } = {}) {
     { env: tmuxEnv, timeout: 5_000 });
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  child = spawnTsScript(resolve('src/worker.ts'), [], {
+  child = modules.spawn(modules.path('worker.ts'), [], {
     cwd: resolve('.'),
     env: {
       ...tmuxEnv, HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, '.local', 'share'),
       SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, BOTMUX_NO_CLAIM: '1',
+      // Uniformly compress pre-start lease (20s -> 3s), deferred recheck (20s -> 2.5s),
+      // receipt budget (10s -> 2.5s) and idle quiescence/spinner guard while preserving
+      // every state-machine ordering invariant.
+      BOTMUX_TIME_SCALE: '0.2',
+      BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '2500',
+      BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '3000',
+      BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: '3000',
+      BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '5000',
+      BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS: '2500',
+      BOTMUX_TEST_DOUBAO_COMPOSER_SETTLE_MS: '500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+      BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '900',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '900',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       LARK_APP_ID: 'app_doubao', LARK_APP_SECRET: 'test-only',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
-  child.on('message', raw => messages.push(raw as WorkerToDaemon));
-  child.stdout?.on('data', data => logs.push(data.toString()));
-  child.stderr?.on('data', data => logs.push(data.toString()));
-  sessionName = TmuxBackend.sessionName(sessionId);
-  child.send({
+  const liveChild = child;
+  const liveTmuxEnv = tmuxEnv;
+  liveChild.on('message', raw => messages.push(raw as WorkerToDaemon));
+  liveChild.stdout?.on('data', data => logs.push(data.toString()));
+  liveChild.stderr?.on('data', data => logs.push(data.toString()));
+  const liveSessionName = sessionName = TmuxBackend.sessionName(sessionId);
+  liveChild.send({
     type: 'init', sessionId, daemonBootId: 'doubao-late-start-boot', chatId: 'oc_test', chatType: 'group',
     rootMessageId: 'om_root', workingDir: dataDir, cliId: 'doubao', cliPathOverride: fakeCli,
     cliSessionId: nativeId, resume: true, backendType: 'tmux', launchShell: '/bin/bash',
@@ -98,7 +117,7 @@ function startScenario(opts: { submitDelayMs?: number } = {}) {
   const waitUntil = async (check: () => boolean, what: string, timeoutMs = 20_000) => {
     const deadline = Date.now() + timeoutMs;
     while (!check()) {
-      if (Date.now() >= deadline || child?.exitCode != null || child?.signalCode != null) {
+      if (Date.now() >= deadline || liveChild.exitCode != null || liveChild.signalCode != null) {
         throw new Error(`timed out: ${what}\n${logs.join('').slice(-8000)}`);
       }
       await pause(50);
@@ -113,23 +132,41 @@ function startScenario(opts: { submitDelayMs?: number } = {}) {
   const finals = (turnId: string) => messages.filter(msg => msg.type === 'final_output' && msg.turnId === turnId);
   const uncollected = (turnId: string) => messages.filter(msg => msg.type === 'user_notify'
     && (msg as { kind?: string }).kind === 'structured_turn_not_collected' && msg.turnId === turnId);
-  const sendMessage = (turnId: string, content: string, dispatchAttempt?: number) => child!.send({
+  const sendMessage = (turnId: string, content: string, dispatchAttempt?: number) => liveChild.send({
     type: 'message', turnId, content, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
   } satisfies DaemonToWorker);
   /** A person pressing keys in the Web terminal. */
-  const pressInTerminal = (...keys: string[]) => execFileSync('tmux', ['-L', 'botmux', 'send-keys', '-t', sessionName!, ...keys],
-    { env: tmuxEnv, timeout: 5_000 });
+  const pressInTerminal = (...keys: string[]) => execFileSync('tmux', ['-L', 'botmux', 'send-keys', '-t', liveSessionName, ...keys],
+    { env: liveTmuxEnv, timeout: 5_000 });
   const pressEnterInTerminal = () => pressInTerminal('Enter');
-  const pane = () => execFileSync('tmux', ['-L', 'botmux', 'capture-pane', '-p', '-t', sessionName!],
-    { env: tmuxEnv, timeout: 5_000 }).toString();
+  const pane = () => execFileSync('tmux', ['-L', 'botmux', 'capture-pane', '-p', '-t', liveSessionName],
+    { env: liveTmuxEnv, timeout: 5_000 }).toString();
   const notices = (turnId: string) => messages.filter(msg => msg.type === 'user_notify' && msg.turnId === turnId);
   return {
     messages, logs, waitUntil, control, clear, assignmentText, pastes, finals, uncollected, sendMessage,
-    pressEnterInTerminal, pressInTerminal, pane, notices,
+    pressEnterInTerminal, pressInTerminal, pane, notices, cleanup,
   };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 
-async function finishFirstTurn(s: ReturnType<typeof startScenario>): Promise<void> {
+function withScenario(
+  opts: { submitDelayMs?: number },
+  fn: (s: Awaited<ReturnType<typeof startScenario>>) => Promise<void>,
+): Promise<void> {
+  return runLimited(async () => {
+    const s = await startScenario(opts);
+    try {
+      await fn(s);
+    } finally {
+      await s.cleanup();
+    }
+  });
+}
+
+async function finishFirstTurn(s: Awaited<ReturnType<typeof startScenario>>): Promise<void> {
   await s.waitUntil(() => s.messages.some(msg => msg.type === 'ready'), 'worker ready');
   await s.waitUntil(() => s.assignmentText().includes('first task'), 'turn 1 native start', 30_000);
   s.control('finish-1', 'FIRST_ANSWER');
@@ -138,19 +175,18 @@ async function finishFirstTurn(s: ReturnType<typeof startScenario>): Promise<voi
 }
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input accepted while the CLI is busy', () => {
-  it('holds a follow-up in botmux while Doubao is still running, then delivers it and its reply', async () => {
-    const s = startScenario({ submitDelayMs: 3_000 });
+  it.concurrent('holds a follow-up in botmux while Doubao is still running, then delivers it and its reply', () => withScenario({ submitDelayMs: 1_200 }, async s => {
     await s.waitUntil(() => s.messages.some(msg => msg.type === 'ready'), 'worker ready');
     await s.waitUntil(() => s.pastes('first task') === 1, 'turn 1 pasted', 30_000);
     // Arrives while turn 1's write still waits for its receipt.
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'turn 1 native start', 30_000);
-    await pause(1_000);
+    await pause(500);
     // Doubao writes a content-only assistant record mid-turn and keeps
     // running tools; its busy footer stays on screen.
     s.control('midfinal-1', 'Interim note.');
-    // Well past the 20s pre-start lease that used to expire the follow-up.
-    await pause(26_000);
+    // Well past the scaled 3s pre-start lease that used to expire the follow-up.
+    await pause(4_500);
     // Nothing is typed into Doubao while it visibly works.
     expect(s.pastes('second task: summarize the failures')).toBe(0);
     expect(s.uncollected('om_turn_2')).toEqual([]);
@@ -159,21 +195,20 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 native start', 30_000);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.uncollected('om_turn_2')).toEqual([]);
     expect(s.pastes('second task: summarize the failures')).toBe(1);
-  }, 120_000);
+  }), 120_000);
 
-  it('keeps an input that Doubao queued behind its own work attributable until Doubao sends it', async () => {
-    const s = startScenario();
+  it.concurrent('keeps an input that Doubao queued behind its own work attributable until Doubao sends it', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     // Doubao looks idle, but the Enter finds it busy with work that is not a
     // botmux turn: the input waits in Doubao's own send queue.
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(30_000);
+    await pause(4_500);
     expect(s.assignmentText()).not.toContain('second task');
     expect(s.uncollected('om_turn_2')).toEqual([]);
 
@@ -181,19 +216,18 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 native start', 15_000);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.notices('om_turn_2')).toEqual([]);
     expect(s.pastes('second task: summarize the failures')).toBe(1);
-  }, 120_000);
+  }), 120_000);
 
-  it('stops holding once the queued input is removed in Doubao, reports it once and keeps the session usable', async () => {
-    const s = startScenario();
+  it.concurrent('stops holding once the queued input is removed in Doubao, reports it once and keeps the session usable', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(5_000);
+    await pause(1_500);
     // The user removes it from Doubao's queue; Doubao then goes idle without sending it.
     s.control('drop-queue');
     s.clear('background-busy');
@@ -205,15 +239,14 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('third task'), 'next input delivered', 20_000);
     s.control('finish-2', 'THIRD_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_3').length > 0, 'next reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.uncollected('om_turn_2')).toHaveLength(1);
     expect(s.finals('om_turn_2')).toEqual([]);
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['THIRD_ANSWER']);
     expect(s.pastes('second task: summarize the failures')).toBe(1);
-  }, 120_000);
+  }), 120_000);
 
-  it('keeps a draft Doubao did not submit for a manual Enter, holding later input instead of re-pasting', async () => {
-    const s = startScenario();
+  it.concurrent('keeps a draft Doubao did not submit for a manual Enter, holding later input instead of re-pasting', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     // Doubao's composer refuses the Enter (canSubmit=false): the draft stays.
     s.control('drop-enter');
@@ -222,9 +255,8 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     // A follow-up must not be pasted onto the parked draft.
     s.sendMessage('om_turn_3', 'third task: list the owners');
     // The user is told once that the submit was not confirmed.
-    // Two 20s receipt rechecks precede the single warning.
     await s.waitUntil(() => s.notices('om_turn_2').length > 0, 'unconfirmed-submit notice', 75_000);
-    await pause(5_000);
+    await pause(1_500);
     expect(s.pastes('third task: list the owners')).toBe(0);
     expect(s.uncollected('om_turn_2')).toEqual([]);
 
@@ -238,19 +270,18 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('third task'), 'held follow-up delivered', 20_000);
     s.control('finish-3', 'THIRD_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_3').length > 0, 'follow-up reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['THIRD_ANSWER']);
     expect(s.pastes('second task: summarize the failures')).toBe(1);
     expect(s.pastes('third task: list the owners')).toBe(1);
     expect(s.assignmentText().split('third task').length - 1).toBe(1);
-  }, 180_000);
+  }), 180_000);
 
-  it.each([
+  it.concurrent.each([
     ['an ordinary turn', undefined],
     ['a durable delivery attempt', 1],
-  ] as const)('stops holding later input once the parked draft of %s is cleared by hand', async (_kind, dispatchAttempt) => {
-    const s = startScenario();
+  ] as const)('stops holding later input once the parked draft of %s is cleared by hand', (_kind, dispatchAttempt) => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('drop-enter');
     s.sendMessage('om_turn_2', 'second task: summarize the failures', dispatchAttempt);
@@ -265,7 +296,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('third task'), 'held follow-up delivered after the draft is gone', 90_000);
     s.control('finish-2', 'THIRD_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_3').length > 0, 'follow-up reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['THIRD_ANSWER']);
     expect(s.finals('om_turn_2')).toEqual([]);
     // An ordinary turn is told once that it was not submitted (a durable
@@ -273,93 +304,88 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     expect(s.notices('om_turn_2')).toHaveLength(dispatchAttempt === undefined ? 1 : 0);
     expect(s.pastes('second task: summarize the failures')).toBe(1);
     expect(s.pastes('third task: list the owners')).toBe(1);
-  }, 180_000);
+  }), 180_000);
 
-  it('does not let a removed queued input park the next turn behind it', async () => {
-    const s = startScenario();
+  it.concurrent('does not let a removed queued input park the next turn behind it', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(3_000);
+    await pause(800);
     // Removed from Doubao's queue by hand; the other work then ends.
     s.control('drop-queue');
-    await pause(600);
+    await pause(300);
     s.clear('background-busy');
-    await pause(1_000);
+    await pause(400);
     s.clear('drop-queue');
-    await pause(1_000);
-    // Within 20s of Doubao going idle the next message comes. Its receipt
-    // proves the removed input will never be sent, so its own start and
-    // answer are not parked behind that dead head's lease.
+    await pause(400);
+    // Within the pre-start lease of Doubao going idle the next message comes.
+    // Its receipt proves the removed input will never be sent, so its own start
+    // and answer are not parked behind that dead head's lease.
     s.sendMessage('om_turn_3', 'third task: list the owners');
     await s.waitUntil(() => s.assignmentText().includes('third task'), 'turn 3 native start', 30_000);
-    await pause(3_000);
+    await pause(1_000);
     s.control('finish-2', 'THIRD_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_3').length > 0, 'turn 3 reply forwarded promptly', 8_000);
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['THIRD_ANSWER']);
     expect(s.uncollected('om_turn_2')).toHaveLength(1);
     expect(s.uncollected('om_turn_3')).toEqual([]);
-  }, 150_000);
+  }), 150_000);
 
-  it('keeps a queued input attributable when a panel briefly covers Doubao\'s screen', async () => {
-    const s = startScenario();
+  it.concurrent('keeps a queued input attributable when a panel briefly covers Doubao\'s screen', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(3_000);
+    await pause(1_000);
     // The user glances at Doubao's queue manager: footer, composer and queue
     // line are all covered for a moment, nothing is changed.
     s.control('panel');
-    await pause(3_000);
+    await pause(1_000);
     s.clear('panel');
-    await pause(30_000);
+    await pause(4_500);
     expect(s.uncollected('om_turn_2')).toEqual([]);
     s.clear('background-busy');
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 native start', 15_000);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.uncollected('om_turn_2')).toEqual([]);
-  }, 150_000);
+  }), 150_000);
 
-  it('collects a reply whose request row reaches trajectory.jsonl long before its assignment section', async () => {
-    const s = startScenario();
+  it.concurrent('collects a reply whose request row reaches trajectory.jsonl long before its assignment section', () => withScenario({}, async s => {
     await finishFirstTurn(s);
-    s.control('row-first', '15000');
+    s.control('row-first', '2500');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
     // The answer is written while the section is still missing.
-    await pause(4_000);
+    await pause(800);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 section', 30_000);
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.uncollected('om_turn_2')).toEqual([]);
-  }, 120_000);
+  }), 120_000);
 
-  it('keeps a reply whose request row came first while Doubao went idle long before the section', async () => {
-    const s = startScenario();
+  it.concurrent('keeps a reply whose request row came first while Doubao went idle long before the section', () => withScenario({}, async s => {
     await finishFirstTurn(s);
-    s.control('row-first', '45000');
+    s.control('row-first', '7500');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    // Doubao answers within seconds and is idle well past the 20s lease.
-    await pause(2_000);
+    // Doubao answers quickly and is idle well past the scaled 3s lease.
+    await pause(600);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 section', 60_000);
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
     expect(s.uncollected('om_turn_2')).toEqual([]);
-  }, 150_000);
+  }), 150_000);
 
-  it('keeps earlier work\'s answer away when the request row of the queued input lands a poll later', async () => {
-    const s = startScenario();
+  it.concurrent('keeps earlier work\'s answer away when the request row of the queued input lands a poll later', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('submit-delay', '1');
     s.control('row-after', '400');
@@ -367,31 +393,30 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(5_000);
+    await pause(1_500);
     s.clear('background-busy');
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 native start', 15_000);
-    await pause(1_500);
+    await pause(800);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
-  }, 120_000);
+  }), 120_000);
 
-  it('keeps the answer of earlier work away from a queued input Doubao sends right after it', async () => {
-    const s = startScenario();
+  it.concurrent('keeps the answer of earlier work away from a queued input Doubao sends right after it', () => withScenario({}, async s => {
     await finishFirstTurn(s);
     s.control('submit-delay', '1');
     s.control('background-final', 'LOCAL_ANSWER_NOT_FOR_TURN_2');
     s.control('background-busy');
     s.sendMessage('om_turn_2', 'second task: summarize the failures');
     await s.waitUntil(() => s.pastes('second task: summarize the failures') === 1, 'turn 2 pasted');
-    await pause(5_000);
+    await pause(1_500);
     s.clear('background-busy');
     await s.waitUntil(() => s.assignmentText().includes('second task'), 'turn 2 native start', 15_000);
-    await pause(1_500);
+    await pause(800);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 reply forwarded');
-    await pause(1_500);
+    await pause(800);
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['SECOND_ANSWER']);
-  }, 120_000);
+  }), 120_000);
 });

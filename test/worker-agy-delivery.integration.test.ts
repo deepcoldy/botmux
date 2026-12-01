@@ -3,63 +3,81 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { describe, expect, it } from 'vitest';
+import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
 import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
 
-const children = new Set<ChildProcess>();
-const cliPidFiles = new Set<string>();
-const roots = new Set<string>();
+useWorkerTestModulesCleanup();
+const runLimited = createConcurrencyLimiter(3);
 
 function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-async function stopChildren(): Promise<void> {
-  await Promise.all([...children].map(async child => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise<void>((resolve, reject) => {
-      const forceKill = setTimeout(() => child.kill('SIGKILL'), 3_000);
-      const deadline = setTimeout(() => {
-        child.off('exit', onExit);
-        reject(new Error(`Worker ${child.pid} did not exit during fixture cleanup`));
-      }, 8_000);
-      const onExit = () => {
-        clearTimeout(forceKill);
-        clearTimeout(deadline);
-        resolve();
-      };
-      child.once('exit', onExit);
-      // Give the worker a chance to stop its watchers and PTY child. The IPC
-      // callback also contains a concurrent disconnect during cleanup.
-      if (child.connected) child.send({ type: 'close' } satisfies DaemonToWorker, () => {});
-      else child.kill('SIGTERM');
-    });
-  }));
-  children.clear();
-  // A forced worker exit does not prove that its separate PTY child exited.
-  // Reap only the fake CLI PIDs this fixture recorded, before deleting their
-  // history directory (PR #1616: a pending write raced rmSync with ENOTEMPTY).
-  const pids = [...cliPidFiles].filter(existsSync).map(file => Number(readFileSync(file, 'utf8')));
-  for (const pid of pids) {
-    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid fixture CLI PID: ${pid}`);
-    if (processAlive(pid)) {
-      try { process.kill(pid, 'SIGKILL'); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+class FixtureScope {
+  readonly children = new Set<ChildProcess>();
+  readonly cliPidFiles = new Set<string>();
+  readonly roots = new Set<string>();
+
+  async stopChildren(): Promise<void> {
+    await Promise.all([...this.children].map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise<void>((resolveStop, rejectStop) => {
+        const forceKill = setTimeout(() => child.kill('SIGKILL'), 3_000);
+        const deadline = setTimeout(() => {
+          child.off('exit', onExit);
+          rejectStop(new Error(`Worker ${child.pid} did not exit during fixture cleanup`));
+        }, 8_000);
+        const onExit = () => {
+          clearTimeout(forceKill);
+          clearTimeout(deadline);
+          resolveStop();
+        };
+        child.once('exit', onExit);
+        // Give the worker a chance to stop its watchers and PTY child. The IPC
+        // callback also contains a concurrent disconnect during cleanup.
+        if (child.connected) child.send({ type: 'close' } satisfies DaemonToWorker, () => {});
+        else child.kill('SIGTERM');
+      });
+    }));
+    this.children.clear();
+    // A forced worker exit does not prove that its separate PTY child exited.
+    // Reap only the fake CLI PIDs this fixture recorded, before deleting their
+    // history directory (PR #1616: a pending write raced rmSync with ENOTEMPTY).
+    const pids = [...this.cliPidFiles].filter(existsSync).map(file => Number(readFileSync(file, 'utf8')));
+    for (const pid of pids) {
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid fixture CLI PID: ${pid}`);
+      if (processAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
       }
     }
+    await waitFor(() => pids.every(pid => !processAlive(pid)), ['Waiting for fixture CLI processes to exit'], 5_000);
+    this.cliPidFiles.clear();
   }
-  await waitFor(() => pids.every(pid => !processAlive(pid)), ['Waiting for fixture CLI processes to exit'], 5_000);
-  cliPidFiles.clear();
+
+  async cleanup(): Promise<void> {
+    await this.stopChildren();
+    for (const root of this.roots) rmSync(root, { recursive: true, force: true });
+    this.roots.clear();
+  }
 }
 
-afterEach(async () => {
-  await stopChildren();
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
-  roots.clear();
-});
+function runIsolated(fn: (scope: FixtureScope) => Promise<void>): Promise<void> {
+  return runLimited(async () => {
+    const scope = new FixtureScope();
+    try {
+      await fn(scope);
+    } finally {
+      await scope.cleanup();
+    }
+  });
+}
 
 async function waitFor(check: () => boolean, logs: string[], timeout = 10_000): Promise<void> {
   const deadline = Date.now() + timeout;
@@ -71,6 +89,7 @@ async function waitFor(check: () => boolean, logs: string[], timeout = 10_000): 
 }
 
 function startWorker(
+  scope: FixtureScope,
   mode: 'prompt' | 'delayed' | 'interrupted' | 'manual' | 'native-error' | 'quota' | 'quota-with-footer' | 'expired-quota' | 'running' | 'foreground-tool',
   cliId: 'antigravity' | 'traex' = 'antigravity',
   opts: { ownTranscript?: boolean; followupDelayMs?: number; transcriptLagMs?: number; followupTranscriptLagMs?: number } = {},
@@ -79,7 +98,7 @@ function startWorker(
   // let parallel runtime/test invocations terminate each other's fake CLI.
   const sessionId = `agy-delivery-${randomUUID()}`;
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-delivery-'));
-  roots.add(root);
+  scope.roots.add(root);
   const dataDir = join(root, 'session');
   const cliHome = join(root, '.gemini', 'antigravity-cli');
   const nativeId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -89,7 +108,7 @@ function startWorker(
   const transcript = join(transcriptDir, 'transcript.jsonl');
   const inputLog = join(root, 'input.log');
   const cliPidFile = join(root, 'fake-cli.pid');
-  cliPidFiles.add(cliPidFile);
+  scope.cliPidFiles.add(cliPidFile);
   const history = cliId === 'antigravity'
     ? join(cliHome, 'history.jsonl') : join(root, '.trae', 'cli', 'history.jsonl');
   mkdirSync(join(history, '..'), { recursive: true });
@@ -190,11 +209,12 @@ process.stdin.on('data', chunk => {
         fs.appendFileSync(fullTranscript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
           content: '<USER_REQUEST>\\n' + marker + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnow\\n</ADDITIONAL_METADATA>' }) + '\\n');
       }, marker === 'FOLLOWUP_UNIQUE_MARKER' ? ${opts.followupTranscriptLagMs ?? opts.transcriptLagMs ?? 0} : ${opts.transcriptLagMs ?? 0});
-    }, marker === 'FOLLOWUP_UNIQUE_MARKER' && ${opts.followupDelayMs ?? -1} >= 0 ? ${opts.followupDelayMs ?? -1} : delayed ? 9_000 : 0);
+    }, marker === 'FOLLOWUP_UNIQUE_MARKER' && ${opts.followupDelayMs ?? -1} >= 0 ? ${opts.followupDelayMs ?? -1} : delayed ? 2_900 : 0);
     if (foregroundTool) continue; // Keep the same composer on screen while the tool runs.
-    // Force several idle edges before the delayed receipt appears. Re-enqueueing
-    // the activation on a false submit result used to paste the whole input again.
-    for (const ms of [1_000, 4_000, 7_000]) {
+    // Force several real quiescence idle edges (>500ms apart, past 600ms spinner
+    // guard) before the delayed receipt lands at 2.9s. Re-enqueueing the
+    // activation on a false submit result used to paste the whole input again.
+    for (const ms of [200, 1_100, 2_000]) {
       setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), ms);
     }
   }
@@ -204,7 +224,8 @@ setInterval(() => {}, 1_000);
   chmodSync(fakeCli, 0o755);
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+  const modules = workerTestModules();
+  const child = modules.spawn(modules.path('worker.ts'), [], {
     cwd: resolve('.'),
     env: {
       ...process.env,
@@ -213,12 +234,17 @@ setInterval(() => {}, 1_000);
       SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sessionId,
       BOTMUX_TIME_SCALE: '0.05',
+      BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '3500',
+      BOTMUX_TEST_IDLE_QUIESCENCE_MS: '500',
+      BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '600',
+      BOTMUX_TEST_IDLE_PROBE_INTERVAL_MS: '800',
+      BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       LARK_APP_ID: 'app_test',
       LARK_APP_SECRET: 'secret',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
-  children.add(child);
+  scope.children.add(child);
   child.on('message', raw => {
     const message = raw as WorkerToDaemon;
     messages.push(message);
@@ -246,59 +272,60 @@ setInterval(() => {}, 1_000);
 }
 
 describe('worker delayed activation and interrupted Antigravity delivery', () => {
-  it('publishes idle for a resumed native error with a footerless empty composer', async () => {
-    const worker = startWorker('native-error');
+  it.concurrent('publishes idle for a resumed native error with a footerless empty composer', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'native-error');
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.logs, 30_000);
     await waitFor(() => worker.messages.some(m => m.type === 'screen_update' && m.status === 'idle'), worker.logs, 20_000);
     expect(worker.input()).toBe('');
-  }, 60_000);
+  }), 60_000);
 
-  it('publishes a usage limit for a resumed relative-countdown quota refusal', async () => {
-    const worker = startWorker('quota');
+  it.concurrent('publishes a usage limit for a resumed relative-countdown quota refusal', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'quota');
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.logs, 30_000);
     await waitFor(() => worker.messages.some(m => m.type === 'screen_update' && m.status === 'limited'
       && m.usageLimit?.kind === 'usage' && m.usageLimit.source === 'antigravity-error-composer'), worker.logs, 20_000);
     expect(worker.input()).toBe('');
-  }, 60_000);
+  }), 60_000);
 
-  it('does not re-report an older past-reset quota banner on worker reattach', async () => {
-    const worker = startWorker('expired-quota');
+  it.concurrent('does not re-report an older past-reset quota banner on worker reattach', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'expired-quota');
     const quotaFrame = () => worker.messages.find(m => m.type === 'screen_update'
       && (m.status === 'idle' || m.status === 'limited') && m.content.includes('Individual quota reached'));
     await waitFor(() => quotaFrame() !== undefined, worker.logs, 20_000);
     expect(quotaFrame()).toMatchObject({ status: 'idle' });
     expect(worker.messages.some(m => m.type === 'screen_update' && m.usageLimit)).toBe(false);
-  }, 60_000);
+  }), 60_000);
 
-  it('keeps an active command working despite its visible empty composer', async () => {
-    const worker = startWorker('running');
+  it.concurrent('keeps an active command working despite its visible empty composer', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'running');
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.logs, 30_000);
     await waitFor(() => worker.messages.some(m => m.type === 'screen_update' && m.status === 'working'
       && m.content.includes('Running command')), worker.logs, 20_000);
     expect(worker.messages.some(m => m.type === 'prompt_ready')).toBe(false);
     expect(worker.input()).toBe('');
-  }, 60_000);
+  }), 60_000);
 
-  it('holds a submitted tool call across the post-submit idle probe until the transcript final', async () => {
-    const worker = startWorker('foreground-tool');
+  it.concurrent('holds a submitted tool call across the post-submit idle probe until the transcript final', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'foreground-tool');
     await waitFor(() => worker.messages.some(m => m.type === 'screen_update'
       && m.status === 'idle' && m.content.includes('? for shortcuts')), worker.logs, 30_000);
     const start = worker.messages.length;
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_tool' } satisfies DaemonToWorker);
     const frames = () => worker.messages.slice(start);
     await waitFor(() => frames().some(m => m.type === 'turn_input_committed' && m.turnId === 'om_tool'), worker.logs, 15_000);
-    // Hold the fake CLI at the type-ahead composer through two 3.5s probe intervals.
-    await new Promise(resolve => setTimeout(resolve, 7_500));
+    // Hold the fake CLI at the type-ahead composer past the 600ms spinner guard
+    // and two 800ms probe intervals.
+    await new Promise(resolveWait => setTimeout(resolveWait, 2_500));
     expect(frames().some(m => m.type === 'prompt_ready')).toBe(false);
 
     appendFileSync(worker.transcript, JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Finished.' }) + '\n');
     await waitFor(() => frames().some(m => m.type === 'prompt_ready'), worker.logs, 15_000);
-  }, 60_000);
+  }), 60_000);
 
   const consumedReceipts = (messages: WorkerToDaemon[]) => messages.filter(m => m.type === 'native_input_consumed');
 
-  it('acknowledges native consumption of the activation and a follow-up once the own transcript records them', async () => {
-    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true });
+  it.concurrent('acknowledges native consumption of the activation and a follow-up once the own transcript records them', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'prompt', 'antigravity', { ownTranscript: true });
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_initial'),
       worker.logs, 30_000);
     expect(consumedReceipts(worker.messages)).toEqual([expect.objectContaining({
@@ -311,53 +338,52 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
       worker.logs, 20_000);
     expect(consumedReceipts(worker.messages).filter(m => m.type === 'native_input_consumed' && m.turnId === 'om_followup'))
       .toEqual([expect.objectContaining({ proofKind: 'antigravity_transcript_user_input' })]);
-  }, 60_000);
+  }), 60_000);
 
-  it('acknowledges native consumption of a follow-up whose receipt only the deferred recheck sees', async () => {
-    // History lands before the 20s recheck; agy feeds the input only after it.
-    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, followupDelayMs: 600, followupTranscriptLagMs: 22_000 });
+  it.concurrent('acknowledges native consumption of a follow-up whose receipt only the deferred recheck sees', () => runIsolated(async scope => {
+    // History lands before the 3.5s recheck; agy feeds the input only after it.
+    const worker = startWorker(scope, 'prompt', 'antigravity', { ownTranscript: true, followupDelayMs: 600, followupTranscriptLagMs: 4_500 });
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_initial'),
       worker.logs, 30_000);
     await waitFor(() => worker.messages.some(m => m.type === 'prompt_ready'), worker.logs, 20_000);
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_late' } satisfies DaemonToWorker);
-    // The deferred recheck runs on its unscaled 20s timer.
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_late'),
       worker.logs, 45_000);
     expect(worker.logs.join('')).toMatch(/Deferred recheck found submit/);
     expect(worker.input().match(/FOLLOWUP_UNIQUE_MARKER/g)).toHaveLength(1);
-  }, 100_000);
+  }), 100_000);
 
-  it('acknowledges native consumption that agy records only after the submit returned', async () => {
-    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, transcriptLagMs: 1_500 });
+  it.concurrent('acknowledges native consumption that agy records only after the submit returned', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'prompt', 'antigravity', { ownTranscript: true, transcriptLagMs: 1_500 });
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 30_000);
     expect(consumedReceipts(worker.messages)).toEqual([]);
     await waitFor(() => consumedReceipts(worker.messages).length > 0, worker.logs, 15_000);
     expect(consumedReceipts(worker.messages)).toEqual([expect.objectContaining({
       type: 'native_input_consumed', turnId: 'om_initial', proofKind: 'antigravity_transcript_user_input',
     })]);
-  }, 60_000);
+  }), 60_000);
 
-  it('does not acknowledge native consumption from a history line alone', async () => {
-    const worker = startWorker('prompt', 'antigravity');
+  it.concurrent('does not acknowledge native consumption from a history line alone', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'prompt', 'antigravity');
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 30_000);
     // Outlast the in-band transcript poll.
-    await new Promise(resolve => setTimeout(resolve, 2_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 1_000));
     expect(consumedReceipts(worker.messages)).toEqual([]);
-  }, 45_000);
+  }), 45_000);
 
-  it('acknowledges native consumption of a slow activation through its deferred receipt', async () => {
-    const worker = startWorker('delayed', 'antigravity', { ownTranscript: true });
+  it.concurrent('acknowledges native consumption of a slow activation through its deferred receipt', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'delayed', 'antigravity', { ownTranscript: true });
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 40_000);
     await waitFor(() => consumedReceipts(worker.messages).length > 0, worker.logs, 5_000);
     expect(consumedReceipts(worker.messages)).toEqual([expect.objectContaining({
       type: 'native_input_consumed', turnId: 'om_initial', proofKind: 'antigravity_transcript_user_input',
     })]);
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
-  }, 60_000);
+  }), 60_000);
 
-  it('keeps watching when the activation observer settles on history before USER_INPUT', async () => {
-    const worker = startWorker('delayed', 'antigravity', { ownTranscript: true, transcriptLagMs: 22_000 });
-    // The 20s activation observer sees history, but agy feeds the input at ~31s.
+  it.concurrent('keeps watching when the activation observer settles on history before USER_INPUT', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'delayed', 'antigravity', { ownTranscript: true, transcriptLagMs: 3_500 });
+    // The 3.5s activation observer sees history from 2.9s, while agy feeds USER_INPUT at ~6.4s.
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 40_000);
     expect(consumedReceipts(worker.messages)).toEqual([]);
     await waitFor(() => consumedReceipts(worker.messages).length > 0, worker.logs, 20_000);
@@ -365,12 +391,12 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
       type: 'native_input_consumed', turnId: 'om_initial', proofKind: 'antigravity_transcript_user_input',
       nativeSessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
     })]);
-  }, 70_000);
+  }), 70_000);
 
-  it.each(['antigravity', 'traex'] as const)('%s writes a slow activation once and acknowledges its deferred receipt', async cliId => {
-    const worker = startWorker('delayed', cliId);
+  it.concurrent.each(['antigravity', 'traex'] as const)('%s writes a slow activation once and acknowledges its deferred receipt', cliId => runIsolated(async scope => {
+    const worker = startWorker(scope, 'delayed', cliId);
     await waitFor(() => worker.input().includes('ACTIVATION_UNIQUE_MARKER'), worker.logs, 30_000);
-    await new Promise(resolve => setTimeout(resolve, 10_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 3_100));
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 20_000);
     expect(worker.messages.filter(m => m.type === 'queued_activation_submitted')).toEqual([{
@@ -378,10 +404,10 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     }]);
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
     expect(worker.messages.some(m => m.type === 'user_notify')).toBe(false);
-  }, 45_000);
+  }), 60_000);
 
-  it('delivers a follow-up from the interrupted empty composer despite a stale tool-result transcript', async () => {
-    const worker = startWorker('interrupted');
+  it.concurrent('delivers a follow-up from the interrupted empty composer despite a stale tool-result transcript', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'interrupted');
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.logs, 30_000);
     // ready opens the fixture's first-frame gate; do not submit until that
     // interrupted composer has actually been consumed by the worker.
@@ -390,29 +416,29 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_followup' } satisfies DaemonToWorker);
     await waitFor(() => worker.input().includes('FOLLOWUP_UNIQUE_MARKER'), worker.logs);
     expect(worker.input().match(/FOLLOWUP_UNIQUE_MARKER/g)).toHaveLength(1);
-  }, 60_000);
+  }), 60_000);
 
-  it.each([false, true])('waits for the worker and its CLI to exit before deleting their home (worker already killed: %s)', async alreadyKilled => {
-    const worker = startWorker('interrupted');
+  it.concurrent.each([false, true])('waits for the worker and its CLI to exit before deleting their home (worker already killed: %s)', alreadyKilled => runIsolated(async scope => {
+    const worker = startWorker(scope, 'interrupted');
     await waitFor(() => existsSync(worker.cliPidFile), worker.logs);
     const cliPid = Number(readFileSync(worker.cliPidFile, 'utf8'));
     expect(processAlive(cliPid)).toBe(true);
     if (alreadyKilled) {
-      const exited = new Promise<void>(resolve => worker.child.once('exit', () => resolve()));
+      const exited = new Promise<void>(resolveExit => worker.child.once('exit', () => resolveExit()));
       worker.child.kill('SIGKILL');
       await exited;
     }
-    await stopChildren();
+    await scope.stopChildren();
     expect(worker.child.exitCode !== null || worker.child.signalCode !== null).toBe(true);
     expect(processAlive(cliPid)).toBe(false);
     expect(existsSync(worker.root)).toBe(true);
     // Directory removal needs no retry once all its writers have exited.
     rmSync(worker.root, { recursive: true, force: true });
     expect(existsSync(worker.root)).toBe(false);
-  }, 20_000);
+  }), 60_000);
 
-  it('acknowledges a manual terminal submission after the warning chain has ended without writing again', async () => {
-    const worker = startWorker('manual');
+  it.concurrent('acknowledges a manual terminal submission after the warning chain has ended without writing again', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'manual');
     await waitFor(() => worker.messages.some(m => m.type === 'user_notify'), worker.logs, 65_000);
     const warning = worker.messages.find(m => m.type === 'user_notify');
     expect(warning?.type === 'user_notify' ? warning.message : '').toMatch(/首条消息|Opening message/);
@@ -426,10 +452,10 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     expect(worker.messages.filter(m => m.type === 'user_notify')).toHaveLength(1);
     expect(originalInput.match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
     expect(worker.input()).toBe(originalInput);
-  }, 100_000);
+  }), 100_000);
 
-  it('promotes agy 1.5.15+ shortcuts-footer quota screen to antigravity-native-log with recovery cursor over real worker/PTY IPC', async () => {
-    const worker = startWorker('quota-with-footer');
+  it.concurrent('promotes agy 1.5.15+ shortcuts-footer quota screen to antigravity-native-log with recovery cursor over real worker/PTY IPC', () => runIsolated(async scope => {
+    const worker = startWorker(scope, 'quota-with-footer');
     await waitFor(() => worker.messages.some(m => m.type === 'ready'), worker.logs, 30_000);
     await waitFor(
       () => worker.messages.some(
@@ -457,5 +483,5 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
       },
       recoveredEpisodeKey: null,
     });
-  }, 60_000);
+  }), 60_000);
 });

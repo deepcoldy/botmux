@@ -8,25 +8,29 @@ import type { WorkerToDaemon } from '../src/types.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { createConcurrencyLimiter } from './helpers/test-concurrency-limiter.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { workerTmuxArgs } from './helpers/worker-tmux-session.js';
 import { normaliseTraexInputNewlines, stripTraexInputCorrelation } from '../src/services/traex-skill-input.js';
 
 const delay = (ms: number) => new Promise<void>(done => setTimeout(done, ms));
 /** Longest gap between two polls that still counts against a step budget. */
 const MAX_POLL_CHARGE_MS = 250;
+const DEFERRED_RECHECK_MS = 2_500;
+const runLimited = createConcurrencyLimiter(3);
 type Submission = { text: string; nativeTurnId: string };
 
+useWorkerTestModulesCleanup();
+
 describe('TraeX input delivery evidence ordering', () => {
-  it.each(['early-terminal', 'early-send', 'late-terminal', 'history', 'unknown',
+  it.concurrent.each(['early-terminal', 'early-send', 'late-terminal', 'history', 'unknown',
     'skill-adopt-history', 'skill-adopt-terminal', 'parked-rescue', 'parked-manual'] as const)(
     'delivers successors exactly once with %s evidence',
-    async mode => {
-      // Keep the UNIX socket path short on macOS (104-byte socket limit).
-      // To reproduce under a long inherited TMPDIR, run with TMPDIR=/tmp.
+    mode => runLimited(async () => {
+      // Keep the UNIX socket path short on POSIX (104/108-byte socket limit).
       // Every CLI/home and tmux
       // server belongs to this fixture; inherited fleet pointers are removed.
-      const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'bmx-rcpt-'));
+      const root = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-rcpt-'));
       const dataDir = join(root, 'session');
       const traeHome = join(root, '.trae');
       const socketRoot = join(root, 'tmux');
@@ -68,7 +72,7 @@ function complete(id) {
   idle();
 }
 idle();
-for (const ms of [500,1000]) setTimeout(() => { if (!count && !parkedText) idle(); }, ms);
+for (const ms of [150,350]) setTimeout(() => { if (!count && !parkedText) idle(); }, ms);
 setInterval(() => { if (!count && !parkedText) idle(); }, 5_000);
 const collect = (${createBracketedPasteCollector.toString()})(text => {
   count++;
@@ -116,7 +120,14 @@ setInterval(() => {
       fenceHomeRootedEnv(root, env);
       Object.assign(env, {
         TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, CLI_ID: 'traex',
-        BOTMUX_TIME_SCALE: '1', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'dummy_test_secret',
+        BOTMUX_TIME_SCALE: '1',
+        BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: String(DEFERRED_RECHECK_MS),
+        BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '3000',
+        BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: '3000',
+        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '5000',
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
+        BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '300',
+        LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'dummy_test_secret',
       });
       delete env.CLI_EXTRA_ARGS;
       delete env.BOTMUX_GOAL_PATH;
@@ -125,9 +136,10 @@ setInterval(() => {
       const logs: string[] = [];
       const options: SpawnOptions = { cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] };
       const binary = process.env.BOTMUX_TEST_WORKER_BINARY;
+      const modules = workerTestModules({ forceSource: !!binary });
       const child: ChildProcess = binary
         ? spawn(binary, ['__worker'], options)
-        : spawnNodeTsScript(resolve('src/worker.ts'), [], options);
+        : modules.spawn(modules.path('worker.ts'), [], options);
       child.on('message', message => messages.push(message as WorkerToDaemon));
       child.stdout?.on('data', chunk => logs.push(chunk.toString()));
       child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -173,7 +185,7 @@ setInterval(() => {
         await wait(() => messages.some(m => m.type === 'prompt_ready'), 'initial readiness', 30_000);
         sent(adopt ? '/receipt check version' : 'check version', 'om_first');
         if (mode.startsWith('parked-')) {
-          await wait(() => logs.join('').includes('deferred 20000ms recheck queued'), 'parked submit budget exhausted');
+          await wait(() => logs.join('').includes(`deferred ${DEFERRED_RECHECK_MS}ms recheck queued`), 'parked submit budget exhausted');
           sent('diagnose one', 'om_follow_one');
           sent('diagnose two', 'om_follow_two');
           if (mode === 'parked-manual') {
@@ -201,7 +213,7 @@ setInterval(() => {
         }
         if (mode === 'early-send') await wait(() => existsSync(sendMarker), 'send during adapter wait');
         if (mode !== 'history' && mode !== 'early-terminal' && mode !== 'skill-adopt-history') {
-          await wait(() => logs.join('').includes('deferred 20000ms recheck queued'), 'adapter receipt exhausted');
+          await wait(() => logs.join('').includes(`deferred ${DEFERRED_RECHECK_MS}ms recheck queued`), 'adapter receipt exhausted');
         }
         sent('diagnose one', 'om_follow_one');
         sent('diagnose two', 'om_follow_two');
@@ -276,7 +288,7 @@ setInterval(() => {
         }
         rmSync(root, { recursive: true, force: true });
       }
-    },
+    }),
     // Wall clock: unlike the step budgets it includes runner stalls.
     120_000,
   );
