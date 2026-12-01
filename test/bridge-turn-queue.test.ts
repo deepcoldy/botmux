@@ -4749,6 +4749,70 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     expect(q.drainEmittable({ terminalBoundary: true })).toEqual([]);
   });
 
+  it.each([
+    ['Stop hook feedback', {
+      type: 'user', uuid: 's3-hook-feedback', isMeta: true,
+      message: { role: 'user', content: 'Stop hook feedback: rewrite the answer.' },
+    }, false],
+    ['continuation attachment', {
+      type: 'attachment', uuid: 's3-hook-attachment',
+      attachment: { type: 'hook_blocking_error', hookEvent: 'Stop', hookName: 'Stop' },
+    }, true],
+    ['blocking summary', {
+      type: 'system', subtype: 'stop_hook_summary', uuid: 's3-hook-summary',
+      preventedContinuation: false, hookAdditionalContext: ['Continue.'],
+    }, true],
+  ] satisfies [string, TranscriptEvent, boolean][])(
+    'Scenario3 anchor drops the tool identity at the %s boundary so the reused-id final settles',
+    (_label, hookEv, recoversAnchor) => {
+      // Kimi R6: the bounded unobserved drain snapshots recentUnobservedTurn
+      // with toolResponseId=m1 from the original split response. A Stop-hook
+      // continuation while only the anchor exists must invalidate that id;
+      // otherwise the same-ID final recovers the Scenario3 turn and promotes
+      // the stale id, sticking the final as a tool-response sibling.
+      const q = new BridgeTurnQueue();
+      const path = '/t/s.jsonl';
+      q.mark('om_r6_s3', makeFingerprint('check'), Date.now(), 'check');
+      q.ingest([mkUser('u1', 'check')], path);
+      const message = { id: 'm1', role: 'assistant', stop_reason: 'prohibited_content' };
+      q.ingest([
+        {
+          type: 'assistant', uuid: 'a_tool', parentUuid: 'u1',
+          message: { ...message, content: [{ type: 'tool_use', id: 'tu1', name: 'Read' }] },
+        },
+        {
+          type: 'assistant', uuid: 'a_text', parentUuid: 'a_tool',
+          message: { ...message, content: [{ type: 'text', text: 'Checking.' }] },
+        },
+      ], path);
+      const popped = q.drainEmittable({ terminalBoundary: true });
+      expect(popped[0]?.turnId).toBe('om_r6_s3');
+      expect(q.openLiveNonLocalTurn()).toBeUndefined();
+
+      q.ingest([hookEv], path);
+      q.ingest([{
+        type: 'assistant', uuid: 'a_final', parentUuid: 'a_text',
+        message: { id: 'm1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] },
+      }], path);
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true, releaseHeldTerminals: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0].terminalOutcome).toEqual({ status: 'completed' });
+      if (recoversAnchor) {
+        // The anchor already carried trailing text at the bounded drain, so the
+        // late final restores as a `late-recovery-*` turn anchored to the
+        // original Lark turn (Scenario 3A in-place card patching).
+        expect(ready[0].turnId).toBe('late-recovery-a_final');
+        expect(ready[0].replyAnchorTurnId).toBe('om_r6_s3');
+      } else {
+        // The feedback user record is a non-tool user event that invalidates
+        // the late-recovery anchor (Wall 1); the final then synthesises a
+        // local headless turn, which still settles completed.
+        expect(ready[0].turnId.startsWith('local-headless-')).toBe(true);
+      }
+    },
+  );
+
   it('Scenario 3 re-attachment restores execution evidence and survives another idle before the final', () => {
     for (const resultFirst of [false, true]) {
       const q = new BridgeTurnQueue();
