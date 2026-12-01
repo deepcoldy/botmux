@@ -73,10 +73,13 @@ function feedbackResponseKindHint(locale?: Locale): string {
   return t('ai.routing.feedback_response_kind', undefined, locale);
 }
 
-/** Per-turn Lark presentation rules, shared by inline and hook envelopes. Every
- *  follow-up carries these, so the local-address rule is one sentence here; the
- *  full rule rides once in the system prompt or opening routing hints. Both
- *  appear only for a bot that hides local addresses (BotConfig.hideLocalAddresses). */
+/** Lark presentation rules shared by system prompts, opening/refork envelopes,
+ *  and service-user prompts. The Feishu emphasis line is declared once per
+ *  session (system prompt for `injectsSessionContext` CLIs, opening/refork for
+ *  others) rather than repeated on every follow-up; the one-line local-address
+ *  reminder rides only when `BotConfig.hideLocalAddresses` is enabled (and is
+ *  the only line still sent on live follow-ups so toggling it takes effect
+ *  immediately without restarting active sessions). */
 export function feishuReplyPresentationGuidance(locale?: Locale, hideLocalAddresses = false): string {
   return [
     t('ai.followup.feishu_safe_emphasis', undefined, locale),
@@ -149,6 +152,45 @@ function zcodeProgressReportNote(cliId: CliId | undefined, locale?: Locale): str
  *  therefore keeps the original no-send wording. */
 export function transcriptPromptTeachesSend(cliId: string | undefined): boolean {
   return cliId !== 'doubao';
+}
+
+/**
+ * CLIs whose runtime session discovery, per-turn event filtering, or
+ * submission correlation relies on `<session_id>{botmuxSessionId}</session_id>`
+ * being present on ordinary follow-up turns (not only on the opening turn):
+ *
+ *  - `kimi`: `kimiSessionPromptOwner` (`services/kimi-transcript.ts`) and
+ *    `kimi-cot.ts` read `state.json.lastPrompt` (latest turn only) to bind
+ *    sessions and track mid-session `/new` rotations.
+ *  - `hermes`: `filterHermesEventsForBotmuxSession`
+ *    (`services/hermes-session-filter.ts`) binds/re-binds `sourceSessionId` per
+ *    turn in the shared `state.db` (after restart reattach or `/clear`).
+ *  - `doubao`: `doubaoContentWithCaptureId` (`adapters/cli/doubao.ts`) gates
+ *    per-launch `botmux_input_id` correlation on `<session_id>`, and
+ *    `launch.capture` stays armed across follow-ups until capture succeeds.
+ *  - `opencode` / `opencode2` / `mimocode`: `latestOpenCodeSessionForBotmuxSession`
+ *    queries global SQLite user parts newest-first (tracking `/new` switches
+ *    and fallback resume), and `detectNewSubmit` disambiguates concurrent
+ *    global-DB writes by exact prompt text.
+ *
+ * All other CLIs either inject session context via system prompt
+ * (`injectsSessionContext: true`) or only need `<session_id>` on opening/refork
+ * turns (`codex`, `traex`, `coco`, `cursor`, `antigravity`, `aiden`, `mtr`,
+ * `zcode`, `copilot`, `kiro-cli`, `reasonix`, `dsh-tui`, `minimax`, `codem`,
+ * `nca`, `atomcode`, `remote-runner`, `ebsd`).
+ */
+export const FOLLOW_UP_SESSION_ID_MARKER_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
+  'kimi',
+  'hermes',
+  'doubao',
+  'opencode',
+  'opencode2',
+  'mimocode',
+]);
+
+/** Whether ordinary follow-up turns for `cliId` must keep `<session_id>`. */
+export function needsFollowUpSessionIdMarker(cliId: CliId | undefined): boolean {
+  return cliId !== undefined && FOLLOW_UP_SESSION_ID_MARKER_CLI_IDS.has(cliId);
 }
 
 export function buildBotmuxShellHints(
@@ -562,6 +604,9 @@ export function buildBotmuxSystemPromptText(opts: {
       hiddenContextDefense(locale),
       ...whiteboardRouting,
     ];
+  if (!noTransport && cliId !== 'mira') {
+    routingInner.push(escapeXmlTagLikeTokens(feishuReplyPresentationGuidance(locale, false)));
+  }
   if (!noTransport && hideLocalAddresses) routingInner.push(prose('ai.routing.no_local_addresses'));
   // Trigger-user auth: this session acts with ONE person's credentials, and the
   // token store on disk holds everyone else's. Nothing in the OS stops a curious
