@@ -22991,6 +22991,18 @@ dialog select[multiple]:hover:not(:disabled) {
   margin-top: 12px;
 }
 
+.bd-card-example { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; }
+.bd-card-example summary { cursor: pointer; font-weight: 600; }
+.bd-card-example select { max-width: 100%; }
+.bd-card-example > p { color: var(--muted); }
+.bd-card-example-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px; margin-top: 12px; }
+.bd-card-example-stages section { min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+.bd-card-example-stages h4 { margin: 0 0 8px; }
+.bd-card-example-stages p { margin: 6px 0; padding: 6px 9px; border-inline-start: 3px solid var(--accent); background: var(--surface); }
+.bd-card-example-stages .bd-card-example-prompt { margin-inline-start: 18px; border-inline-start-color: var(--muted); }
+.bd-card-example-stages strong, .bd-card-example-stages small { display: block; }
+.bd-card-example-stages small { color: var(--muted); }
+
 .bot-defaults-page .bd-card-setting-group {
   min-width: 0;
 }
