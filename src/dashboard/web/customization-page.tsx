@@ -340,6 +340,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
   const [preview, setPreview] = useState<any>(null);
   const [pending, setPending] = useState<'preview' | 'apply' | null>(null);
   const revision = useRef(0);
+  const fileReadSeq = useRef(0);
   useEffect(() => () => { revision.current += 1; }, []);
   const edit = (value: string) => {
     revision.current += 1;
@@ -365,7 +366,9 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
         setPreview(res.preview);
       }
     } catch (e: any) {
-      if (version === revision.current) props.onError(e?.message ?? '导入失败');
+      // 过期预览响应属于已被替换的输入，必须静默；确认导入是已发出的写操作，
+      // 弹窗即使已关闭（卸载 cleanup 会递增 revision），失败结果也要交给页面提示。
+      if (apply || version === revision.current) props.onError(e?.message ?? '导入失败');
     } finally {
       if (version === revision.current) setPending(null);
     }
@@ -373,11 +376,23 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
 
   const onFile = (f: File) => {
     if (pending === 'apply') return;
-    edit('');
-    const version = revision.current;
+    const seq = ++fileReadSeq.current;
+    const baseRevision = revision.current + 1;
+    // 选择文件的瞬间作废旧差异与在途预览代际；输入文本暂留，读取成功后才替换，
+    // 读取失败时恢复已审差异并提示，不清空用户已粘贴的内容。
+    revision.current = baseRevision;
+    const previousPreview = preview;
+    setPreview(null);
+    setPending(null);
     const reader = new FileReader();
     reader.onload = () => {
-      if (revision.current === version) edit(String(reader.result ?? ''));
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      edit(String(reader.result ?? ''));
+    };
+    reader.onerror = () => {
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      setPreview(previousPreview);
+      props.onError('文件读取失败，请重新选择文件或直接粘贴 bundle JSON');
     };
     reader.readAsText(f);
   };

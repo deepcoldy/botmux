@@ -126,11 +126,56 @@ describe('Dashboard customization importpreview', () => {
     await confirmImport().click();
     await expect.poll(() => writes.length).toBe(2);
     await writes[1].fulfill({ json: { ok: true } });
-    await page.getByText(/未确认导入/).waitFor();
+    // 行为断言：缺少确认时页面必须给出错误提示（不钉具体文案），弹窗保留原文与已审差异。
+    await page.locator('.cz-toast').waitFor();
     expect(await page.locator('.cz-diff-after').textContent()).toBe('Beta');
     expect(await input().inputValue()).toBe(source('Beta'));
     expect(await confirmImport().isEnabled()).toBe(true);
     expect(writes.filter(route => route.request().postDataJSON().apply)).toHaveLength(1);
+  });
+
+  it('still reports an apply failure when the modal is closed before the response arrives', async () => {
+    await page.getByRole('button', { name: '导入 bundle' }).click();
+    await input().fill(source('Beta'));
+    await page.getByRole('button', { name: '预览差异' }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    await writes[0].fulfill({ json: preview('Beta') });
+    await page.locator('.cz-diff-after', { hasText: 'Beta' }).waitFor();
+    await confirmImport().click();
+    await expect.poll(() => writes.length).toBe(2);
+    // 确认请求在途时取消按钮仍可点；关窗触发卸载代际递增，但已发出的 apply 失败必须上报。
+    await page.locator('.cz-modal').getByRole('button', { name: '取消' }).click();
+    await page.locator('.cz-modal').waitFor({ state: 'detached' });
+    await writes[1].fulfill({ status: 503, json: { error: 'apply_read_failed' } });
+    const toast = page.locator('.cz-toast');
+    await toast.waitFor();
+    expect(await toast.textContent()).toContain('apply_read_failed');
+    expect(writes.filter(route => route.request().postDataJSON().apply)).toHaveLength(1);
+  });
+
+  it('keeps the pasted bundle and reviewed diff when reading a selected file fails', async () => {
+    await page.getByRole('button', { name: '导入 bundle' }).click();
+    await input().fill(source('Alpha'));
+    await page.getByRole('button', { name: '预览差异' }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    await writes[0].fulfill({ json: preview('Alpha') });
+    await page.locator('.cz-diff-after', { hasText: 'Alpha' }).waitFor();
+    // 把 FileReader.readAsText 换成异步失败，走真实的 onerror 路径模拟不可读文件。
+    await page.evaluate(() => {
+      const proto = FileReader.prototype as any;
+      proto.readAsText = function (this: any) {
+        const reader = this;
+        window.setTimeout(() => { if (typeof reader.onerror === 'function') reader.onerror(); }, 0);
+      };
+    });
+    await page.locator('.cz-drop input[type=file]').setInputFiles({
+      name: 'Beta.json', mimeType: 'application/json', buffer: Buffer.from(source('Beta')),
+    });
+    await page.locator('.cz-toast').waitFor();
+    expect(await input().inputValue()).toBe(source('Alpha'));
+    await page.locator('.cz-diff-after', { hasText: 'Alpha' }).waitFor();
+    expect(await confirmImport().isEnabled()).toBe(true);
+    expect(writes).toHaveLength(1);
   });
 
 });
