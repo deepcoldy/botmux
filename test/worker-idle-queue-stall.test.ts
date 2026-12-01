@@ -527,6 +527,7 @@ describe('scheduled queue heads do not swallow human input', () => {
       workerSessionEventScope: {
         canSubmit: (tid: string) => tid !== 'om_h1_drop',
         enterTurn: () => {},
+        currentBinding: () => undefined,
       },
       cliAdapter: {
         id: 'claude-code',
