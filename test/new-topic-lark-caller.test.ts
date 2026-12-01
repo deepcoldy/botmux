@@ -68,6 +68,8 @@ const callerSource = extract(daemon, 'startAutoWorktreePending');
 const helperSource = extract(card, 'runAutoWorktreeCommit');
 const commitSource = extract(card, 'commitRepoSelection');
 const noop = () => {};
+// These identity fixtures open plain-text turns without inline mentions.
+const openingPostMention = () => undefined;
 
 async function runCase(name: string, options: Record<string, any> = {}) {
   const events: string[] = [], errors: string[] = [];
@@ -79,6 +81,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   let senderId = options.senderId ?? 'ou_real_sender';
   const verifiedCaller = options.anonymous && !options.replaceOpening ? undefined : {requestLarkAppId:'test-app', requestUserOpenId:senderId, senderType:'user'};
   const ds = options.autoCreate ? autoCreate({
+    openingPostMention,
     session: {sessionId:'test-session', status:'active', cliId:'codex', createdAt:new Date().toISOString(),
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app', autoCreateChatId:'test-chat', autoCreateChatType:'p2p', scope:'thread', now:Date.now(),
@@ -98,6 +101,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     ownerOpenId:'ou_real_sender',
     threadTrustedCaller:verifiedCaller,
   }) : newTopic({
+    openingPostMention,
     session: {sessionId:'test-session', status:'active', cliId:'codex', createdAt:new Date().toISOString(),
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
@@ -142,6 +146,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           requestLarkAppId: 'test-app', requestUserOpenId: senderId, senderType: 'user',
         };
         await compile('async function bufferOpening(){' + daemon.slice(start, end) + '}', 'bufferOpening', {
+          openingPostMention,
           ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
           codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],
           followUpSender:{openId:senderId,type:'user'}, codexAppSteerable:true, threadTrustedCaller:replacementCaller,
