@@ -268,6 +268,7 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'antigravityQuietFooterTaskHolds') return (scope[key] ??= new WeakMap());
   // The recovery's own tests inject its real controller. Older isolated
   // function fixtures have no backend lifecycle and must not start one.
   if (key === 'requestMissingBackendRecovery') return (scope.requestMissingBackendRecovery ??= () => {});

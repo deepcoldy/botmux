@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
@@ -13,6 +13,7 @@ afterEach(() => vi.useRealTimers());
 function rig() {
   const root = mkdtempSync(join(tmpdir(), 'agy-background-reply-'));
   const path = join(root, 'transcript.jsonl');
+  const markerPath = join(root, 'turn-sends.jsonl');
   const queue = new CodexBridgeQueue();
   const scope: Record<string, any> = {
     structuredBridgeIs: (id: string) => id === 'antigravity',
@@ -22,6 +23,11 @@ function rig() {
     hasAntigravityPendingTasks,
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
     codexBridgeFallbackActive: () => true,
+    sessionId: 'sid-background',
+    replyDeliveryMode: () => 'send',
+    bridgeMarkerPath: () => markerPath,
+    closeRequested: false,
+    existsSync, readFileSync,
     codexBridgeQueue: queue,
     codexBridgeOffset: 0,
     codexBridgePendingTail: '',
@@ -42,11 +48,7 @@ function rig() {
     shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
     shouldFireIdleAfterAntigravityQuietFlush: () => false,
     STALE_PROGRAM_STATUS_QUIET_MS: 1000,
-    lastInitConfig: { cliId: 'antigravity' },
-    replyDeliveryMode: () => 'send',
-    sendMarkers: [] as any[],
-    readSendMarkers: () => scope.sendMarkers ?? [],
-    antigravityPreviewSuppressedByFinalSend,
+    lastInitConfig: { cliId: 'antigravity', chatId: 'oc_test', rootMessageId: 'om_root', promptInjection: 'default' },
     send: vi.fn(),
     log: vi.fn(),
     codexBridgeIngest: vi.fn((options: any) => {
@@ -59,6 +61,8 @@ function rig() {
       options.onDrainedEvents(result.events);
     }),
   };
+  scope.readSendMarkers = loadWorkerFunction('readSendMarkers', scope);
+  scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
   const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
   const observe = loadWorkerFunction<(event: any, turn: any) => void>('observeCodexMidTurnReply', scope);
   queue.setMidTurnReplyObserver(observe);
@@ -71,7 +75,9 @@ function rig() {
     scope.codexBridgePendingTail = result.pendingTail;
     queue.ingest(result.events);
   };
-  return { scope, queue, append, tick, close: () => rmSync(root, { recursive: true, force: true }) };
+  return { scope, queue, append, tick,
+    markers: (records: object[]) => writeFileSync(markerPath, records.map(record => JSON.stringify(record) + '\n').join('')),
+    close: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 const user = (content: string) => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content });
@@ -187,14 +193,11 @@ describe('Antigravity replies while background work is still running', () => {
       vi.advanceTimersByTime(1000);
       h.tick(); // stable tick: footer count blocks the flush, but no transcript work
       expect(h.scope.send).not.toHaveBeenCalled();
-      // Footer evidence clears without any new transcript record. The blocked
-      // stable tick cleared the stability latch, so the first clear tick only
-      // re-arms; the candidate is released on the next stable tick, once.
+      // Footer evidence clears without any new transcript record.
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([]);
-      vi.advanceTimersByTime(1000);
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([
         expect.objectContaining({ turnId: 'om_footer_only', finalText: 'Footer-only report body.' }),
@@ -226,6 +229,153 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
+  it.each([['task', 1], ['task', 2], ['subagent', 1], ['subagent', 2]] as const)('re-arms after a %s footer clears following %i blocked ticks, preserving the callback final', (kind, blockedTicks) => {
+    vi.useFakeTimers();
+    const h = rig();
+    try {
+      h.queue.mark('om_callback', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM_WAITING_NARRATION'));
+      h.scope.screen = `>\n────────\n? for shortcuts · 1 ${kind}(s)`;
+      for (let i = 0; i < blockedTicks; i++) h.tick();
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL_AFTER_CALLBACK'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_callback', finalText: 'REAL_FINAL_AFTER_CALLBACK' }]);
+      expect(h.scope.send).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
+  describe.each(['quiet', 'fold'] as const)('%s entry delivery policy', entry => {
+    const drive = (h: ReturnType<typeof rig>, text: string) => {
+      h.queue.mark('om_report', 'Report', Date.now(), 2);
+      h.append(user('Report'), running, answer(text));
+      if (entry === 'quiet') { h.tick(); h.tick(); }
+      else {
+        h.queue.mark('om_next', 'Next', Date.now());
+        h.append(user('Next'));
+      }
+    };
+
+    it.each([
+      ['same source', {}, false],
+      ['different session', { sessionId: 'another-session' }, true],
+      ['different turn', { turnId: 'another-turn' }, true],
+      ['different attempt', { dispatchAttempt: 1 }, true],
+      ['different chat', { targetChatId: 'oc_elsewhere', deliveryKind: 'detoured_send' }, true],
+    ] as const)('uses exact send receipts: %s', (_name, override, emits) => {
+      const h = rig();
+      try {
+        h.markers([{ sessionId: 'sid-background', turnId: 'om_report', dispatchAttempt: 2,
+          sentAtMs: Date.now(), responseKind: 'final', deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test', targetRootMessageId: 'om_root', ...override }]);
+        drive(h, 'Already explicitly delivered report.');
+        expect(h.scope.send).toHaveBeenCalledTimes(emits ? 1 : 0);
+      } finally { h.close(); }
+    });
+
+    it.each([
+      ['Report ready.\n\nBOTMUX_NOTHING_TO_SEND', 'Report ready.'],
+      ['BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', ''],
+      ['BOTMUX_NO_REPLY', ''],
+    ])('normalizes public text for %s', (text, visible) => {
+      const h = rig();
+      try {
+        drive(h, text);
+        if (visible) expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ answer: visible }));
+        else expect(h.scope.send).not.toHaveBeenCalled();
+      } finally { h.close(); }
+    });
+
+    it('keeps adopt text literal rather than interpreting the managed send sentinel', () => {
+      const h = rig();
+      try {
+        h.scope.lastInitConfig.adoptMode = true;
+        drive(h, 'Report ready.\n\nBOTMUX_NOTHING_TO_SEND');
+        expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ answer: 'Report ready.\n\nBOTMUX_NOTHING_TO_SEND' }));
+      } finally { h.close(); }
+    });
+  });
+
+  it.each(['busy', 'blocked'] as const)('requires a new quiet interval after a %s viewport veto', veto => {
+    const h = rig();
+    try {
+      h.queue.mark('om_veto', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s)\nesc to cancel';
+      h.scope.noteAntigravityWorkingOwner = () => {};
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => veto === 'blocked';
+      if (veto === 'blocked') h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s)';
+      h.tick(); h.tick();
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = () => false;
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_veto', finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it('retains a known task hold across unknown footer frames until an authoritative zero arrives', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_unknown', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_unknown', finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it('tracks screen tasks before any candidate exists and waits across an unknown frame', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_before_answer', 'Status?', Date.now());
+      h.append(user('Status?'));
+      h.tick();
+      h.scope.screen = '? for shortcuts';
+      h.append(answer('INTERIM_AFTER_PREVIOUS_FOOTER'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.scope.screen = '>\n────────\n? for shortcuts';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.append(answer('REAL_FINAL'));
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
+
+  it.each([false, true])('hands screen waits to transcript completion, including one-drain completion (fast: %s)', fast => {
+    const h = rig();
+    try {
+      h.queue.mark('om_handoff', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      const launch = [{ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: {} }] }, running];
+      const completion = [{ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }, answer('REAL_FINAL')];
+      if (fast) h.append(...launch, ...completion);
+      else {
+        h.append(...launch);
+        expect(h.scope.state.provisionalFinal).toBeUndefined();
+        h.tick();
+        h.append(...completion);
+      }
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
+    } finally { h.close(); }
+  });
   it.each(['task', 'subagent'] as const)(
     're-arms the quiet latch after %s footer evidence clears so the interim is not released early',
     (kind) => {
@@ -272,9 +422,9 @@ describe('Antigravity replies while background work is still running', () => {
     try {
       h.queue.mark('om_sent_quiet', 'Report?', Date.now());
       h.append(user('Report?'), running, answer('Already explicitly delivered report.'));
-      h.scope.sendMarkers = [
+      h.markers([
         { responseKind: 'final', turnId: 'om_sent_quiet', sentAtMs: Date.now() },
-      ];
+      ]);
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
@@ -288,9 +438,9 @@ describe('Antigravity replies while background work is still running', () => {
     try {
       h.queue.mark('om_first', 'Start watcher', Date.now());
       h.queue.mark('om_second', 'Status?', Date.now());
-      h.scope.sendMarkers = [
+      h.markers([
         { responseKind: 'final', turnId: 'om_first', sentAtMs: Date.now() },
-      ];
+      ]);
       h.append(user('Start watcher'), running, answer('Report ready.'), user('Status?'), answer('Still running.'));
       expect(h.scope.send).not.toHaveBeenCalled();
     } finally { h.close(); }
@@ -329,5 +479,19 @@ describe('Antigravity replies while background work is still running', () => {
     expect(antigravityPreviewSuppressedByFinalSend({
       turnId: 'om_x', dispatchAttempt: 0, text: 'same body', markers, adoptMode: true,
     })).toBe(false);
+  });
+
+  it('remembers positive explicit-delivery evidence even if a later marker read is unavailable', () => {
+    vi.useFakeTimers();
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_delivered', dispatchAttempt: 2 };
+    const candidate = { kind: 'assistant_final' as const, uuid: 'report:1', timestampMs: Date.now(), text: 'Report' };
+    expect(previews.take(owner, candidate)).toBeDefined();
+    vi.advanceTimersByTime(6000);
+    expect(previews.take(owner, candidate, { markers: [
+      { turnId: owner.turnId, dispatchAttempt: 2, sentAtMs: Date.now(), responseKind: 'final' },
+    ] })).toBeUndefined();
+    vi.advanceTimersByTime(6000);
+    expect(previews.take(owner, candidate)).toBeUndefined();
   });
 });

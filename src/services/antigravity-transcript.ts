@@ -383,6 +383,9 @@ export function unwrapAntigravityUserInput(content: string): string {
  *  later record proves continuation (it gets dropped) or the quiet-tick/next
  *  user turn confirms it (it gets emitted). */
 export interface AntigravityTranscriptState {
+  /** 最近一次已确认的后台完成记录。保留原生记录身份，使屏幕等待不依赖 ticker
+   *  恰好采样到 RUNNING；同一次 drain 内启动并完成的任务也能解除旧屏幕证据。 */
+  backgroundWorkSettledUuid?: string;
   provisionalFinal?: CodexBridgeEvent;
   sourceTurnId?: string;
   /** Legacy command wait, separate from subagent waits: foreground work can
@@ -547,6 +550,7 @@ export function recordTimestampMs(rec: any): number {
 function cloneState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const candidate = state?.provisionalFinal;
   return {
+    ...(state?.backgroundWorkSettledUuid ? { backgroundWorkSettledUuid: state.backgroundWorkSettledUuid } : {}),
     ...(candidate ? { provisionalFinal: { ...candidate } } : {}),
     ...pendingState(state),
     ...daemonHintState(state),
@@ -1490,10 +1494,19 @@ export function drainAntigravityTranscript(
 
   const events: CodexBridgeEvent[] = [];
   let state = cloneState(incomingState);
+  const fold = (obj: any, lineStart: number) => {
+    const wasPending = hasAntigravityPendingTasks(state);
+    const previousSettlement = state.backgroundWorkSettledUuid;
+    const next = foldRecord(path, lineStart, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
+    const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
+    const settled = !explicitUser && obj?.type === 'SYSTEM_MESSAGE' && wasPending && !hasAntigravityPendingTasks(next);
+    const settlement = explicitUser ? undefined : settled ? `${path}:${lineStart}` : previousSettlement;
+    state = settlement ? { ...next, backgroundWorkSettledUuid: settlement } : next;
+  };
   for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
     let obj: any;
     try { obj = JSON.parse(line); } catch { continue; }
-    state = foldRecord(path, lineStart, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
+    fold(obj, lineStart);
   }
 
   // The final object may sit at EOF without a trailing \n until the next turn.
@@ -1501,7 +1514,7 @@ export function drainAntigravityTranscript(
   if (pendingTail.length > 0) {
     try {
       const obj = JSON.parse(pendingTail);
-      state = foldRecord(path, newOffset, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
+      fold(obj, newOffset);
       newOffset = size;
       pendingTail = '';
     } catch {

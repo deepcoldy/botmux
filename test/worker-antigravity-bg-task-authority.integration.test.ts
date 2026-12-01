@@ -66,7 +66,7 @@ afterEach(async () => {
 });
 
 describe('Antigravity worker background task turn authority (default send mode)', () => {
-  it('keeps active turn authority across post-submit idle probe while a background run_command is running and releases it after completion', async () => {
+  it.each(['none', 'default'] as const)('keeps authority during background work and releases it after completion (prompt injection: %s)', async promptInjection => {
     const sessionId = `agy-bg-auth-${randomUUID()}`;
     const root = mkdtempSync(join(tmpdir(), 'botmux-agy-bg-auth-'));
     roots.add(root);
@@ -251,7 +251,7 @@ setInterval(() => {}, 1_000);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
-    // Zero-prompt 模式直接由原生 transcript 交付正文与最终结果。
+    // 覆盖 zero-prompt 与默认 send 模式的原生 transcript 回退路径。
     child.send({
       type: 'init',
       sessionId,
@@ -262,7 +262,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
-      promptInjection: 'none',
+      promptInjection,
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

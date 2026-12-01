@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend } from './services/antigravity-background-reply.js';
+import { AntigravityBackgroundReplyPreview } from './services/antigravity-background-reply.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -15293,37 +15293,25 @@ codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
 // steer first the answer to the steered message. The final answer still comes
 // with the turn's own reply.
 const codexMidTurnReplyCollectors = new WeakMap<CodexPendingTurn, CodexMidTurnReplyCollector>();
+function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: CodexBridgeEvent): void {
+  if (!codexBridgeFallbackActive()) return;
+  const adoptMode = lastInitConfig?.adoptMode === true;
+  const pending = codexBridgeQueue.peek();
+  const index = pending.indexOf(turn);
+  // 未开始的 type-ahead 输入不能截断当前轮次的显式发送归因窗口。
+  const nextBoundaryMs = index >= 0
+    ? pending.slice(index + 1).find(next => next.started)?.markTimeMs
+    : undefined;
+  const preview = antigravityBackgroundReplyPreview.take(turn, candidate, {
+    sessionId, chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId,
+    adoptMode, replyDelivery: replyDeliveryMode(), markers: adoptMode ? [] : readSendMarkers(), nextBoundaryMs,
+  });
+  if (preview) send(preview);
+}
+
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
   if (structuredBridgeIs('antigravity') && ev.antigravityBackgroundProgress && ev.assistantMessage) {
-    if (codexBridgeFallbackActive()) {
-      const adoptMode = lastInitConfig?.adoptMode === true;
-      const preview = antigravityBackgroundReplyPreview.take(
-        turn,
-        { ...ev, text: ev.assistantMessage },
-        { adoptMode },
-      );
-      if (preview) {
-        if (antigravityPreviewSuppressedByFinalSend({
-          turnId: turn.turnId,
-          dispatchAttempt: turn.dispatchAttempt,
-          markTimeMs: turn.markTimeMs,
-          isLocal: turn.isLocal === true,
-          text: preview.answer,
-          markers: adoptMode ? [] : readSendMarkers(),
-          adoptMode,
-          replyDelivery: replyDeliveryMode(),
-          sessionId,
-          chatId: lastInitConfig?.chatId,
-          rootMessageId: lastInitConfig?.rootMessageId,
-        })) {
-          // 模型已用 botmux send 交付同一轮终稿：预览不再发卡，并把该 uuid
-          // 记为已确认，避免后续 tick 重复评估。
-          antigravityBackgroundReplyPreview.acknowledge(turn.turnId, turn.dispatchAttempt, ev.uuid);
-        } else {
-          send(preview);
-        }
-      }
-    }
+    publishAntigravityBackgroundReply(turn, { ...ev, text: ev.assistantMessage });
     return;
   }
   if (!followUpReplyEnabled() || !structuredBridgeIs('codex') || turn.isLocal) return;
@@ -22919,6 +22907,7 @@ function observeAntigravityWorkingData(data: string): void {
 }
 
 const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview();
+const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
 
 /**
  * Confirm an Antigravity held (provisional) terminal only after one complete
@@ -23015,19 +23004,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       && observed.finalText === undefined && codexBridgeQueue.peek().includes(observed);
     if (!stillAwaitingTranscriptStart) antigravityObservedWorkingOwner = undefined;
   }
-  if (!candidate) {
+  if (!candidate && !owner) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
-    return;
-  }
-  const now = Date.now();
-  const key = candidate.uuid;
-  if (antigravityQuietCandidateKey !== key
-    || antigravityQuietCandidateCompleteOffset !== codexBridgeOffset) {
-    antigravityQuietCandidateKey = key;
-    antigravityQuietCandidateCompleteOffset = codexBridgeOffset;
-    antigravityQuietCandidateFirstSeenAtMs = now;
     return;
   }
   const footerEvidence = screen && typeof parseAntigravityFooterEvidence === 'function'
@@ -23078,8 +23058,45 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     || (parsedSubagents === undefined && hasSubagentHold)
     || hasVisibleActiveWork
   );
+  const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
+    || antigravityFooterTaskEvidenceForActiveTurn();
+  const transcriptWorkPending = hasAntigravityPendingTasks(state);
+  const footerTaskCount = footerCounts?.tasks
+    ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
+  if (owner) {
+    const held = antigravityQuietFooterTaskHolds.get(owner);
+    // transcript 已接管任务状态时，完成回调本身足以结束等待，不遗留屏幕侧锁存。
+    if (transcriptWorkPending || !footerTasksBelongToTurn || footerTaskCount === 0
+      || (held && held.settledUuid !== state.backgroundWorkSettledUuid)) antigravityQuietFooterTaskHolds.delete(owner);
+    if (!transcriptWorkPending && footerTasksBelongToTurn
+      && (footerTaskCount ?? inconclusiveVisibleCounts?.tasks ?? 0) > 0) {
+      antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });
+    }
+  }
+  // 未知/遮挡帧不是任务归零证据；等待属于当前 owner 的新鲜零计数。
+  const heldForFooterTasks = !!owner && footerTasksBelongToTurn && antigravityQuietFooterTaskHolds.has(owner);
+  // 没有正文时仍维护 owner 的任务证据：任务可以先于正文出现，也可能在前台
+  // 工具调用取消旧候选后转由 transcript 跟踪，不能留下屏幕侧旧锁存。
+  if (!candidate) {
+    antigravityQuietCandidateKey = undefined;
+    antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateFirstSeenAtMs = undefined;
+    return;
+  }
+  const now = Date.now();
+  const key = candidate.uuid;
+  const quietCandidateStable = antigravityQuietCandidateKey === key
+    && antigravityQuietCandidateCompleteOffset === codexBridgeOffset;
+  if (!quietCandidateStable) {
+    antigravityQuietCandidateKey = key;
+    antigravityQuietCandidateCompleteOffset = codexBridgeOffset;
+    antigravityQuietCandidateFirstSeenAtMs = now;
+  }
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))) {
+    antigravityQuietCandidateKey = undefined;
+    antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
@@ -23092,59 +23109,32 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         : 0,
       staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
     })) {
+    antigravityQuietCandidateKey = undefined;
+    antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
   // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
-  const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
-    || antigravityFooterTaskEvidenceForActiveTurn();
-  const transcriptWorkPending = hasAntigravityPendingTasks(state);
-  const screenFooterBlocking = !transcriptWorkPending && (
-    blockedByFooterWorkEvidence
-    || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)
-  );
-  if (transcriptWorkPending || blockedByFooterWorkEvidence
+  if (transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
     || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
-    // 候选锁存只证明 uuid/offset 连续不变，不证明视口 footer 阻塞已解除。
-    // 屏幕-only footer 阻塞期间清空锁存，使阻塞权威清零后重新累计两个无阻塞
-    // quiet tick 才释放候选：避免清除当 tick 把 interim 旁白作为终态交付、随后
-    // 到达的回调真终稿因 owner 已结束而丢失（恢复 master 期 blocked 清锁存
-    // 守卫，并覆盖 task-count 同类缺口）。transcript 仍有未完成任务的预览路径
-    // 不清锁存，保持原有节流/去重行为。
-    if (screenFooterBlocking) {
+    // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
+    // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
+    // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付
+    // 一次；若此时也发预览，用户会收到正文相同的两张卡片。
+    if (transcriptWorkPending && owner && quietCandidateStable) {
+      publishAntigravityBackgroundReply(owner, candidate);
+    }
+    if (!transcriptWorkPending) {
+      // footer 阻塞期间的静止不代表回调已经结束；清零后重新等待完整 quiet tick，
+      // 让随后到达的工具记录/真正终稿有机会替换等待文案。
       antigravityQuietCandidateKey = undefined;
       antigravityQuietCandidateCompleteOffset = undefined;
       antigravityQuietCandidateFirstSeenAtMs = undefined;
     }
-    // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
-    // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
-    // 真终态 flush。纯屏幕 footer 证据路径不发预览（见上锁存重武装），同一候选
-    // 在重新稳定后走下面的原有 flush 交付一次，避免同文两张卡。
-    if (transcriptWorkPending && owner && codexBridgeFallbackActive()) {
-      const adoptMode = lastInitConfig?.adoptMode === true;
-      const preview = antigravityBackgroundReplyPreview.take(owner, candidate, { adoptMode });
-      if (preview) {
-        if (antigravityPreviewSuppressedByFinalSend({
-          turnId: owner.turnId,
-          dispatchAttempt: owner.dispatchAttempt,
-          markTimeMs: owner.markTimeMs,
-          isLocal: owner.isLocal === true,
-          text: preview.answer,
-          markers: adoptMode ? [] : readSendMarkers(),
-          adoptMode,
-          replyDelivery: replyDeliveryMode(),
-          sessionId,
-          chatId: lastInitConfig?.chatId,
-          rootMessageId: lastInitConfig?.rootMessageId,
-        })) {
-          antigravityBackgroundReplyPreview.acknowledge(owner.turnId, owner.dispatchAttempt, candidate.uuid);
-        } else {
-          send(preview);
-        }
-      }
-    }
     return;
   }
+  if (!quietCandidateStable) return;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateFirstSeenAtMs = undefined;

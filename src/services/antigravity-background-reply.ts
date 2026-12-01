@@ -1,24 +1,8 @@
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { WorkerToDaemon } from '../types.js';
-import {
-  bridgeGateInputForTurn,
-  bridgePostText,
-  shouldSuppressBridgeEmit,
-  type BridgeSendMarker,
-} from './bridge-fallback-gate.js';
+import { bridgeGateInputForTurn, bridgePostText, shouldSuppressBridgeEmit, type BridgeSendMarker } from './bridge-fallback-gate.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
-
-export interface AntigravityPreviewOwner {
-  turnId: string;
-  dispatchAttempt?: number;
-  isLocal?: boolean;
-}
-
-export interface AntigravityPreviewTakeOptions {
-  /** Adopt sessions keep the transcript channel's sentinel convention. */
-  adoptMode?: boolean;
-}
 
 /** 已生成的正文可以展示；后台任务是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
@@ -26,12 +10,12 @@ export class AntigravityBackgroundReplyPreview {
   private seen = new Set<string>();
   private pending = new Map<string, number>();
 
-  take(
-    owner: AntigravityPreviewOwner,
-    candidate: CodexBridgeEvent,
-    options: AntigravityPreviewTakeOptions = {},
+  take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
+    supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
+    delivery: { sessionId?: string; chatId?: string; rootMessageId?: string; adoptMode?: boolean;
+      replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number } = {},
   ): BackgroundReply | undefined {
-    if (owner.isLocal || !candidate.text.trim() || candidate.text.trim() === 'BOTMUX_NOTHING_TO_SEND') return;
+    if (owner.isLocal) return;
     const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
     if (key !== this.ownerKey) {
       this.ownerKey = key;
@@ -39,19 +23,24 @@ export class AntigravityBackgroundReplyPreview {
       this.pending.clear();
     }
     if (this.seen.has(candidate.uuid)) return;
+    const adoptMode = delivery.adoptMode === true;
+    if (antigravityPreviewSuppressedByFinalSend({
+      ...owner, ...delivery, text: candidate.text, markers: delivery.markers ?? [],
+    })) {
+      this.pending.delete(candidate.uuid);
+      this.seen.add(candidate.uuid);
+      return;
+    }
+    const text = bridgePostText(candidate.text, adoptMode);
+    if (!text.trim()) return;
     const now = Date.now();
     const previous = this.pending.get(candidate.uuid);
     if (previous !== undefined && now - previous < 5_000) return;
-    // 复用正常 final 的可见正文规则：剥掉尾部/重复的 BOTMUX_NOTHING_TO_SEND
-    // 与旧 BOTMUX_NO_REPLY 标记（adopt 模式按既有协议保留原文），避免内部
-    // 协议 token 随预览卡片发给用户；归一化后无可见正文则不发预览。
-    const answer = bridgePostText(candidate.text, options.adoptMode === true);
-    if (!answer.trim()) return;
     this.pending.set(candidate.uuid, now);
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
-      answer, replyUuid: candidate.uuid, source: 'text',
+      answer: text, replyUuid: candidate.uuid, source: 'text',
       progress: true, backgroundProgress: true,
     };
   }
@@ -73,6 +62,8 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   turnId: string;
   dispatchAttempt?: number;
   markTimeMs?: number;
+  supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>;
+  nextBoundaryMs?: number;
   isLocal?: boolean;
   text: string;
   markers: readonly BridgeSendMarker[];
@@ -85,7 +76,7 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   if (input.adoptMode) return false;
   const gateInput = bridgeGateInputForTurn(
     input.sessionId,
-    { turnId: input.turnId, dispatchAttempt: input.dispatchAttempt },
+    { turnId: input.turnId, dispatchAttempt: input.dispatchAttempt, supersededTurns: input.supersededTurns },
     {
       markTimeMs: input.markTimeMs,
       isLocal: input.isLocal === true,
@@ -96,7 +87,7 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
   return shouldSuppressBridgeEmit(
     gateInput,
-    undefined,
+    input.nextBoundaryMs,
     input.markers,
     false,
     input.replyDelivery ?? 'send',
