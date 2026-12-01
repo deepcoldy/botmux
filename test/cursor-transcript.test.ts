@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { isBridgeNothingToSendFinal } from '../src/services/bridge-fallback-gate.js';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -178,6 +179,153 @@ describe('drainCursorTranscript', () => {
     const r = drainCursorTranscript(path, 0);
     expect(r.events).toHaveLength(1);
     expect(r.events[0].text).toBe('Hi, received.');
+  });
+
+  it('strips Gemini/Cursor reasoning summaries appended after BOTMUX_NOTHING_TO_SEND so silence still suppresses', () => {
+    const leakedFinals = [
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Delivering Final Adaptation**',
+        '',
+        'My latest progress has successfully delivered the final poster.',
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        "I'm reviewing the footer of a Sent Lark card.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Processing Intentual Kills**',
+        '',
+        "I'm reflecting on the recent intentional termination of a background process.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Discovered Key Insight**',
+        '',
+        "I've unearthed a significant detail in the transcript.",
+      ].join('\r\n'),
+      [
+        'BOTMUX_NO_REPLY',
+        '',
+        '**Final Check**',
+        '',
+        'My latest progress is complete.',
+      ].join('\n'),
+    ];
+    for (const raw of leakedFinals) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('strips reasoning summary joined across 2 or 3 text blocks after BOTMUX_NOTHING_TO_SEND', () => {
+    const multiBlockCases = [
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Delivering Final Adaptation**\n\nMy latest progress has delivered the summary.' },
+      ],
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Final Check**' },
+        { type: 'text', text: 'My latest progress is complete.' },
+      ],
+    ];
+    for (const content of multiBlockCases) {
+      writeFileSync(path, line({ role: 'assistant', message: { content } }));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('strips open-ended Gemini -ing reasoning headings with internal narration (including comma-prefixed interjections and curly apostrophes)', () => {
+    const cases = [
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        "I've just received the latest batch of image files.",
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        'Okay,I should check the transcript offset before replying.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        'I’m reviewing the footer of a Sent Lark card.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Verifying Delivery**',
+        '',
+        'Wait, let me verify the footer line.',
+      ].join('\n'),
+    ];
+    for (const raw of cases) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('已完成交付。');
+    }
+  });
+
+  it('preserves ordinary prose/docs after sentinel, mixed-language headings, normal first-person prose, and fenced or indented code blocks', () => {
+    const cases = [
+      'BOTMUX_NOTHING_TO_SEND\n\nActually here is the real answer.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Getting Started**\n\nInstall the CLI with bun.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Reading the documentation**\n\nInstall the CLI with bun.',
+      '操作手册：\n\n**Reviewing 配置**\n\n编辑配置后重启。',
+      '操作手册：\n\n**Updating 配置**\n\n编辑配置后重启。',
+      'Here is the guide:\n\n**Getting Started**\n\nI have just used bun for this guide.',
+      'Example:\n\n```md\nHi\n\n**Considering options**\n\nThis paragraph is internal reasoning.\n```\n\nDone.',
+      'Example:\n\n    **Reading input**\n\n    I\'m reviewing this code sample.\n\nDone.',
+      'Transcript example:\n\n**Building a reply**\n\n    I\'m reviewing this code sample.\n\nThis is a literal example, not internal reasoning.',
+    ];
+    for (const text of cases) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+  });
+
+  it('stays linear-time on adversarial long newline runs and thousands of fenced headings', () => {
+    const manyNewlines = 'BOTMUX_NOTHING_TO_SEND' + '\n'.repeat(32_000) + 'tail';
+    const manyFencedHeadings = [
+      'Header',
+      '',
+      '```md',
+      ...Array.from({ length: 4_000 }, (_, i) => `**Considering item ${i}**\n\nBody ${i}\n`),
+      '```',
+      '',
+      'Done.',
+    ].join('\n');
+    const started = performance.now();
+    for (const text of [manyNewlines, manyFencedHeadings]) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it('skips assistant lines with no visible text (tool_use only)', () => {

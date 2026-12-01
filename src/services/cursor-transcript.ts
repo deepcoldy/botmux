@@ -68,6 +68,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { JsonlCursor } from './jsonl-cursor.js';
+import {
+  BRIDGE_NOTHING_TO_SEND_SENTINEL,
+  BRIDGE_NO_REPLY_SENTINEL_LEGACY,
+} from './bridge-fallback-gate.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 
@@ -176,37 +180,163 @@ function hasToolUse(content: unknown): boolean {
   return content.some(b => b && typeof b === 'object' && (b as any).type === 'tool_use');
 }
 
-const CURSOR_REASONING_LEAK_HEADING_RE = new RegExp([
-  '\\n{2,}\\*\\*(?:',
+const BRIDGE_SENTINEL_LINE_RE = new RegExp(
+  `^(?:${BRIDGE_NOTHING_TO_SEND_SENTINEL}|${BRIDGE_NO_REPLY_SENTINEL_LEGACY})$`,
+);
+
+/** Pure-English bold summary title emitted by Cursor / Gemini reasoning mirrors
+ *  (e.g. "**Delivering Final Adaptation**", "**Discovered Key Insight**",
+ *  "**Final Check**"). Matched against `raw.trimEnd()` (no leading spaces/tabs)
+ *  so Markdown indented code blocks and mixed-language headings like
+ *  "**Reviewing 配置**" never match. */
+const ENGLISH_BOLD_HEADING_RE =
+  /^\*\*[A-Z][A-Za-z0-9'’/-]*(?:[ \t]+[A-Za-z0-9'’/:-]+){0,12}\*\*$/;
+
+/** Pure-English `-ing` activity title used after normal replies (covers all
+ *  observed Cursor/Gemini gerund headings such as "**Considering user
+ *  response**" and "**Acquiring New Assets**"). */
+const ENGLISH_GERUND_HEADING_RE =
+  /^\*\*[A-Z][a-z]{2,}ing(?:[ \t]+[A-Za-z0-9'’/:-]+){0,12}\*\*$/;
+
+const REASONING_AGENT_VERB_ING =
+  '(?:reviewing|checking|reflecting|investigating|processing|digging|analyzing|analysing|looking|confirming|verifying|wrapping|updating|sending|delivering|monitoring|waiting|noting|preparing|fixing|working|reading|scanning|examining|tracking|drafting|running|testing|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|completing|resolving|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|moving|switching|rechecking|retaining|keeping|skipping|acknowledging|handling|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|building|generating|creating|composing)';
+
+const REASONING_AGENT_VERB_PAST =
+  '(?:identified|unearthed|spotted|found|confirmed|verified|delivered|sent|completed|finished|received|updated|fixed|resolved|checked|noticed|discovered|captured|gathered|reviewed|examined|analyzed|analysed|located|isolated|reproduced|narrowed|pinned|wrapped|processed|determined|concluded|decided|prepared|handled)';
+
+const REASONING_AGENT_VERB_BASE =
+  '(?:check|verify|look|inspect|review|dig|read|confirm|update|send|fix|run|test|examine|investigate|analyze|analyse|recheck|trace|locate|find|search|grep|ensure|make sure|double-check|handle|resolve|wrap|deliver|proceed|continue|wait|keep|skip|note|report|reply|respond|acknowledge|summarize|summarise)';
+
+/** Positive internal-narration guard for Cursor/Gemini thought-summary bodies
+ *  so normal English documentation ("Install the CLI with bun.", "I have just
+ *  used bun for this guide.") is never stripped even under a bold heading. */
+const INTERNAL_REASONING_BODY_RE = new RegExp([
+  '^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\\s*)?',
+  '(?:',
   [
-    'Considering',
-    'Thinking',
-    'Planning',
-    'Inspecting',
-    'Exploring',
-    'Reviewing',
-    'Troubleshooting',
-    'Diagnosing',
-    'Evaluating',
-    'Running',
-    'Checking',
-    'Reading',
-    'Understanding',
-    'Analyzing',
-    'Debugging',
-    'Responding',
+    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?${REASONING_AGENT_VERB_ING}\\b`,
+    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?${REASONING_AGENT_VERB_PAST}\\b`,
+    `I(?:['’]ll|\\s+will|\\s+need\\s+to|\\s+should|\\s+can\\s+now|\\s+just\\s+need\\s+to)\\s+${REASONING_AGENT_VERB_BASE}\\b`,
+    `Let\\s+me\\s+${REASONING_AGENT_VERB_BASE}\\b`,
+    `My\\s+(?:latest\\s+progress|analysis|current\\s+(?:focus|goal|plan|step)|next\\s+step|goal|plan)\\s+(?:has|is|aims|was|will)\\b`,
+    `The\\s+user(?:['’]s\\s+(?:question|request|message|prompt)|\\s+(?:asked|wants|requested|replied|mentioned|is\\s+asking))\\b`,
+    `This\\s+(?:paragraph\\s+is\\s+internal\\s+reasoning|finding\\s+appears\\s+to\\s+be|task\\s+(?:is|has|was))\\b`,
   ].join('|'),
-  ')\\b[^*\\n]{0,80}\\*\\*\\n{2,}',
-].join(''));
+  ')',
+].join(''), 'i');
+
+interface IndexedLine {
+  start: number;
+  raw: string;
+  trimmed: string;
+}
+
+function splitIndexedLines(text: string): IndexedLine[] {
+  const result: IndexedLine[] = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i === text.length || text.charCodeAt(i) === 10 /* \n */) {
+      const end = i > start && text.charCodeAt(i - 1) === 13 /* \r */ ? i - 1 : i;
+      const raw = text.slice(start, end);
+      result.push({ start, raw, trimmed: raw.trim() });
+      start = i + 1;
+    }
+  }
+  return result;
+}
 
 function stripCursorReasoningLeak(text: string): string {
   // Cursor's mirror can append the model's internal planning/debug summary to
   // the same text-only assistant line that otherwise represents the final user
-  // reply. The leak starts with a bold English activity heading after a blank
-  // paragraph, e.g. "**Considering user response**".
-  const marker = CURSOR_REASONING_LEAK_HEADING_RE.exec(text);
-  if (!marker || marker.index <= 0) return text;
-  return text.slice(0, marker.index).trimEnd();
+  // reply (or the standalone BOTMUX_NOTHING_TO_SEND silence sentinel). Single
+  // O(n) pass over lines tracks code-fence state and sentinel-only prefixes so
+  // adversarial long inputs, indented code blocks, or fenced Markdown examples
+  // never trigger O(n^2) backtracking or false positives.
+  const lines = splitIndexedLines(text);
+  const n = lines.length;
+  if (n < 2) return text;
+
+  // Precompute the next non-empty line index after each line in O(n).
+  const nextNonEmpty = new Int32Array(n).fill(-1);
+  let nextIdx = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    nextNonEmpty[i] = nextIdx;
+    if (lines[i].trimmed.length > 0) nextIdx = i;
+  }
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let seenContent = false;
+  let onlySentinelsSoFar = true;
+  let blankBefore = 0;
+
+  for (let i = 0; i < n; i++) {
+    const { raw, trimmed, start } = lines[i];
+
+    // Track CommonMark fenced code blocks so Markdown examples inside code
+    // fences are never truncated.
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(raw);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = len;
+      } else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(raw.slice(fenceMatch[0].length))) {
+        inFence = false;
+      }
+      seenContent = true;
+      onlySentinelsSoFar = false;
+      blankBefore = 0;
+      continue;
+    }
+
+    if (inFence) continue;
+
+    if (trimmed.length === 0) {
+      blankBefore++;
+      continue;
+    }
+
+    if (seenContent) {
+      const bodyIdx = nextNonEmpty[i];
+      if (bodyIdx > i) {
+        const blankAfter = bodyIdx - i - 1;
+        const heading = raw.trimEnd();
+        const bodyRaw = lines[bodyIdx].raw;
+        // Skip Markdown indented code blocks (4+ spaces or leading tab) as body.
+        if (/^(?: {4}|\t)/.test(bodyRaw)) {
+          seenContent = true;
+          if (!BRIDGE_SENTINEL_LINE_RE.test(trimmed)) onlySentinelsSoFar = false;
+          blankBefore = 0;
+          continue;
+        }
+        const bodyTrimmed = lines[bodyIdx].trimmed;
+
+        // 1) Sentinel-prefixed Cursor/Gemini reasoning leak (supports 1-block \n\n,
+        //    2-block \n, and 3-block [sentinel, heading, body] joins), gated on
+        //    internal-reasoning body semantics so ordinary prose/docs after a
+        //    sentinel still follow bridge-fallback-gate's non-trailing contract.
+        if (onlySentinelsSoFar && ENGLISH_BOLD_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+          return text.slice(0, start).trimEnd();
+        }
+
+        // 2) Normal reply followed by a paragraph-separated pure-English `-ing`
+        //    reasoning summary heading + internal narration body.
+        if (blankBefore >= 1 && blankAfter >= 1 && ENGLISH_GERUND_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+          return text.slice(0, start).trimEnd();
+        }
+      }
+    }
+
+    seenContent = true;
+    if (!BRIDGE_SENTINEL_LINE_RE.test(trimmed)) onlySentinelsSoFar = false;
+    blankBefore = 0;
+  }
+
+  return text;
 }
 
 const CURSOR_USER_QUERY_OPEN = '<user_query>';
