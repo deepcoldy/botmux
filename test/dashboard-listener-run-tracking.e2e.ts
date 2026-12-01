@@ -54,6 +54,8 @@ describe('message listener trial run receipts', () => {
     await page.route('http://listener.test/**', async route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/style.css"><main></main><script type="module" src="/entry.js"></script></html>' });
+      // 非文本断言：把仓库生产 CSS（design-tokens.css / style.css）作为真实样式夹具交给 Chromium 渲染，
+      // 用例只断言页面交互与状态文本，不断言 CSS 源码内容；上方 esbuild 打包的也是真实页面模块。
       if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body: ['design-tokens.css', 'style.css'].map(f => readFileSync('src/dashboard/web/' + f, 'utf8')).join('\n') });
       if (path === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: entry });
       if (path === '/api/groups') return route.fulfill({ json: { chats: chats.map(chat => ({ ...chat, memberBots: [{ larkAppId: appId, botName: '发布助手', inChat: true }] })) } });
