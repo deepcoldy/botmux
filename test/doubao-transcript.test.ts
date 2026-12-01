@@ -26,9 +26,10 @@ import {
   doubaoExportFrontier,
 } from '../src/services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
-import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, wholeInputHash } from '../src/services/codex-bridge-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = '38459999999999999';
@@ -42,24 +43,57 @@ describe('Doubao export recovery authority', () => {
     const fake = writeFakeDoubaoTui(root, { systemDir: dirname(trajectory), ctlDir, inputLog: join(root, 'inputs.jsonl') });
     const expected = [{ query: 'native input', response: 'NATIVE_STDIN_OK' }];
     writeFileSync(join(ctlDir, 'export.json'), JSON.stringify(expected));
-    await expect(exportDoubaoSession(fake, SID, { cwd: root })).resolves.toEqual(expected);
+    await expect(exportDoubaoSession(fake, SID, { cwd: root, targetIndex: 0, rowCount: 1 })).resolves.toMatchObject({
+      kind: 'doubao-export-snapshot-v1', queryCount: 1, targetResponse: 'NATIVE_STDIN_OK',
+      targetQueryHash: wholeInputHash('native input'),
+    });
   });
 
-  it('reads a snapshot larger than one pipe buffer without truncation', async () => {
+  it('streams a snapshot beyond 4 MiB without truncation or whole-history retention', async () => {
     const root = mkdtempSync(join(tmpdir(), 'doubao-export-large-'));
     const { trajectory } = makeSession(root);
     const ctlDir = join(root, 'ctl');
     const fake = writeFakeDoubaoTui(root, { systemDir: dirname(trajectory), ctlDir, inputLog: join(root, 'inputs.jsonl') });
-    // A multi-turn snapshot can exceed the 128KiB Linux pipe capacity. Capturing
-    // stdout through a pipe raced a fast-exiting CLI and could deliver only the
-    // first pipe buffer, so a valid snapshot parsed as truncated; file capture
-    // must preserve the whole response regardless of child exit timing.
+    // Keep the fast-exit pipe regression covered, but also cross the old 4 MiB
+    // aggregate limit: only the selected row is retained by the streaming parser.
     const expected = [
       { query: 'first task', response: 'FIRST' },
-      { query: 'x'.repeat(200_000), response: 'LARGE_INPUT_ANSWER' },
+      { query: 'x'.repeat(4 * 1024 * 1024 + 200_000), response: 'LARGE_INPUT_ANSWER' },
     ];
     writeFileSync(join(ctlDir, 'export.json'), JSON.stringify(expected));
-    await expect(exportDoubaoSession(fake, SID, { cwd: root })).resolves.toEqual(expected);
+    await expect(exportDoubaoSession(fake, SID, { cwd: root, targetIndex: 1, rowCount: 2 })).resolves.toMatchObject({
+      kind: 'doubao-export-snapshot-v1', queryCount: 2, targetResponse: 'LARGE_INPUT_ANSWER',
+      targetQueryHash: wholeInputHash(expected[1]!.query),
+    });
+  });
+
+  it('stream-parses escaped and nested rows across chunk boundaries, and rejects malformed input', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-json-'));
+    const path = join(root, 'export.json');
+    const rows = [
+      { query: 'first', response: 'FIRST', extra: { text: '} ] \\ "', pad: 'p'.repeat(70_000) } },
+      { response: 'ESCAPED_SECOND', query: 'second "quoted" } ] \\ \n😀', extra: [1, true, null] },
+    ];
+    writeFileSync(path, JSON.stringify(rows, null, 2));
+    const snapshot = parseDoubaoExportFile(path, 1);
+    const history = new DoubaoQueryHistory();
+    history.add(rows[0]!.query); history.add(rows[1]!.query);
+    const frontier = {
+      sessionId: SID, assignmentHash: 'unused', index: 1, queryCount: 2,
+      queryHistoryHash: history.digest(), targetQueryHash: wholeInputHash(rows[1]!.query),
+    };
+    expect(doubaoExportAnswer(frontier, snapshot)).toBe('ESCAPED_SECOND');
+    expect(doubaoExportAnswer(frontier, { ...snapshot, queryHistoryHash: '0'.repeat(64) })).toBeUndefined();
+    expect(doubaoExportAnswer(frontier, { ...snapshot, queryCount: 3 })).toBeUndefined();
+    expect(doubaoExportAnswer(frontier, { ...snapshot, targetQueryHash: wholeInputHash('other') })).toBeUndefined();
+    expect(snapshot.queryCount).toBe(2);
+    for (const malformed of [
+      '', '[', '[{"query":"q","response":"r"}', '[{"query":"q","response":"r"},]',
+      '[{"query":"q","response":null}]', '[{"query":"q","response":"r"}] trailing', '[null]',
+    ]) {
+      writeFileSync(path, malformed);
+      expect(() => parseDoubaoExportFile(path, 0)).toThrow(/doubao_export_(?:invalid|unavailable)/);
+    }
   });
 
   it.each(['export-hang', 'export-held-pipes'])('bounds export settlement despite %s', async mode => {
@@ -77,7 +111,7 @@ describe('Doubao export recovery authority', () => {
     let forcedCleanup = false;
     const watchdog = setTimeout(() => { forcedCleanup = true; stopFakeProcesses(); }, 15_000);
     try {
-      await expect(exportDoubaoSession(fake, SID, { cwd: root })).rejects.toThrow('doubao_export_unavailable');
+      await expect(exportDoubaoSession(fake, SID, { cwd: root, targetIndex: 0, rowCount: 1 })).rejects.toThrow('doubao_export_unavailable');
       expect(forcedCleanup).toBe(false);
     } finally {
       clearTimeout(watchdog); stopFakeProcesses();
@@ -94,6 +128,8 @@ describe('Doubao export recovery authority', () => {
     let state: unknown;
     let offset = 0;
     let idle = true;
+    let legacyTimeout = false;
+    let quietKey = 'quiet-0';
     let syncLocalTurns = false;
     let generation = 'generation-1';
     const exported: Array<{ query: string; response: string }> = [];
@@ -135,16 +171,19 @@ describe('Doubao export recovery authority', () => {
       if (answer === undefined) turn.terminalStatus = 'ambiguous';
       collect();
     });
-    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, syncLocalTurns, turns: q.peek() }));
+    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, quietKey, legacyTimeout, syncLocalTurns, turns: q.peek() }));
+    const expire = vi.fn(() => false);
     const recovery = new DoubaoExportRecovery({
       view,
-      readExport, commitMode, settle, now: () => now, graceMs: 10, deadlineMs: 100_000,
+      readExport, commitMode, settle, expire, now: () => now, graceMs: 10, deadlineMs: 100_000,
     });
     const eligible = async () => { await recovery.tick(); now += 20; };
     return {
-      q, request, localRequest, exported, readExport, commitMode, settle, recovery, eligible, emitted, drain, collect,
+      q, request, localRequest, exported, readExport, commitMode, settle, expire, recovery, eligible, emitted, drain, collect,
       assignment, trajectory, root, view, advance: (ms: number) => { now += ms; },
       setIdle: (value: boolean) => { idle = value; }, changeGeneration: () => { generation += '-next'; },
+      setLegacyTimeout: (value: boolean) => { legacyTimeout = value; },
+      changeQuietKey: () => { quietKey += '-output'; },
       setLocalSync: (value: boolean) => { syncLocalTurns = value; },
     };
   }
@@ -262,7 +301,7 @@ describe('Doubao export recovery authority', () => {
     const turn = r.request('om_first', input, native);
     const frontier = doubaoExportFrontier(r.trajectory, turn)!;
     expect(frontier).toBeDefined();
-    expect(frontier.queries).toEqual([native]);
+    expect(frontier.targetQueryHash).toBe(wholeInputHash(native));
     expect(doubaoExportAnswer(frontier, [{ query: native, response: 'EXAMPLE_PRESERVED' }])).toBe('EXAMPLE_PRESERVED');
   });
 
@@ -271,8 +310,8 @@ describe('Doubao export recovery authority', () => {
     const turn = r.request('om_first', 'shared prefix but exact suffix');
     const frontier = doubaoExportFrontier(r.trajectory, turn)!;
     for (const exported of [null, {}, [{ query: 'shared prefix', response: 'WRONG' }],
-      [{ query: frontier.queries[0], response: 123 }],
-      [{ query: frontier.queries[0], response: 'OLD' }, { query: 'extra', response: 'OTHER' }]]) {
+      [{ query: 'shared prefix but exact suffix', response: 123 }],
+      [{ query: 'shared prefix but exact suffix', response: 'OLD' }, { query: 'extra', response: 'OTHER' }]]) {
       expect(doubaoExportAnswer(frontier, exported)).toBeUndefined();
     }
     appendFileSync(r.assignment, '## [2026-11-24T00:01:00Z] 需求\n');
@@ -282,7 +321,7 @@ describe('Doubao export recovery authority', () => {
     expect(r.emitted).toEqual([]);
   });
 
-  it.each(['stop', 'new-generation', 'rewritten-assignment', 'native-final'] as const)(
+  it.each(['stop', 'new-generation', 'new-output', 'rewritten-assignment', 'native-final'] as const)(
     'revalidates authority after export IO: %s', async action => {
       const r = rig();
       r.request('om_first', 'read once');
@@ -296,6 +335,7 @@ describe('Doubao export recovery authority', () => {
       expect(r.readExport).toHaveBeenCalledTimes(1);
       if (action === 'stop') r.q.dropPendingTurn('om_first', undefined, true);
       if (action === 'new-generation') r.changeGeneration();
+      if (action === 'new-output') r.changeQuietKey();
       if (action === 'rewritten-assignment') appendFileSync(r.assignment,
         '\n## [2026-11-24T00:01:00Z] 需求\nexternal successor\n\n');
       if (action === 'native-final') {
@@ -355,6 +395,45 @@ describe('Doubao export recovery authority', () => {
     complete([{ query: 'read', response: 'TOO_LATE' }]); await flight;
     expect(r.emitted).toEqual([{ turnId: 'om_first', answer: '', status: 'ambiguous' }]);
     expect(r.settle).toHaveBeenCalledTimes(1);
+  });
+
+  it('restarts the recovery deadline when output/activity evidence changes', async () => {
+    const r = rig();
+    r.request('om_first', 'read');
+    r.setLegacyTimeout(true);
+    await r.eligible();
+    r.advance(99_000);
+    await r.recovery.tick();
+    r.changeQuietKey();
+    await r.recovery.tick();
+    r.advance(99_000);
+    await r.recovery.tick();
+    expect(r.expire).not.toHaveBeenCalled();
+    expect(r.q.hasPendingTurn('om_first')).toBe(true);
+    r.advance(1_000);
+    await r.recovery.tick();
+    expect(r.expire).toHaveBeenCalledOnce();
+  });
+
+  it('routes an ordinary deadline through legacy settlement and retries a transient target mismatch', async () => {
+    const r = rig();
+    r.request('om_first', 'read');
+    r.setLegacyTimeout(true);
+    r.expire.mockImplementationOnce(() => false).mockImplementationOnce(turn => {
+      turn.finalText = '';
+      turn.terminalStatus = 'ambiguous';
+      r.collect();
+      return true;
+    });
+    await r.eligible();
+    r.advance(200_000);
+    await r.recovery.tick();
+    expect(r.q.hasPendingTurn('om_first')).toBe(true);
+    expect(r.commitMode).not.toHaveBeenCalled();
+    await r.recovery.tick();
+    expect(r.expire).toHaveBeenCalledTimes(2);
+    expect(r.emitted).toEqual([{ turnId: 'om_first', answer: '', status: 'ambiguous' }]);
+    expect(r.q.peek()).toEqual([]);
   });
 
   it('keeps a failed viewport capture non-authoritative without rejecting the background tick', async () => {

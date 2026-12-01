@@ -56,6 +56,10 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     codexBridgeQueue: queue,
     codexBridgeRolloutPath: 'live-transcript',
     codexBridgeBaselineDone: true,
+    inputDeliveryObservedCliSessionId: undefined,
+    backend: {},
+    cliRestartInProgress: false,
+    lastResolvedSandboxMode: undefined,
     rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
     backendScreenEvidenceIsAuthoritativeForMutation: () => true,
     backgroundTaskTracker: { pendingTurnAgents: () => 0 },
@@ -82,6 +86,9 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     ptyOutputGeneration: new PtyOutputGeneration(),
     lastStructuredBridgeActivityAtMs: 0,
     cliSpawnGeneration: 1,
+    cliInterruptGeneration: 0,
+    webTerminalInputGeneration: 0,
+    renderer: undefined,
     rpcTurnsAwaitingActivation: new Map(),
     rpcLifecycleFailClosedOwners: new Map(),
     rpcTerminalHydrationOwners: new Map(),
@@ -110,6 +117,8 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
   scope.structuredRpcLifecycleOwnerActive = loadWorkerFunction('structuredRpcLifecycleOwnerActive', scope);
   scope.structuredMissingFinalHasLifecycleSignals = loadWorkerFunction('structuredMissingFinalHasLifecycleSignals', scope);
   scope.structuredMissingFinalBlockedByPage = loadWorkerFunction('structuredMissingFinalBlockedByPage', scope);
+  scope.doubaoExportRecoveryAvailable = loadWorkerFunction('doubaoExportRecoveryAvailable', scope);
+  scope.currentDoubaoExportRecoveryView = loadWorkerFunction('currentDoubaoExportRecoveryView', scope);
   scope.structuredMissingFinalTarget = loadWorkerFunction('structuredMissingFinalTarget', scope);
   scope.transmitMissingFinalNotice = loadWorkerFunction('transmitMissingFinalNotice', scope);
   scope.notifyMissingFinalTurn = loadWorkerFunction('notifyMissingFinalTurn', scope);
@@ -133,6 +142,46 @@ afterEach(() => {
 });
 
 describe('worker: missing structured final timeout', () => {
+  it('lets Doubao export recovery own the idle window only when its native evidence is available', () => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(60_001);
+    r.settle();
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+    expect(r.scope.emitTurnTerminal).not.toHaveBeenCalled();
+  });
+
+  it('keeps the legacy watchdog when Doubao screen evidence is not authoritative', () => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    r.scope.backendScreenEvidenceIsAuthoritativeForMutation = () => false;
+    r.scope.idleDetector.programStatusActive = () => true;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(20_002);
+    r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+  });
+
+  it.each(['empty', 'throw'] as const)('keeps the legacy watchdog when Doubao viewport capture is %s', mode => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    if (mode === 'throw') r.scope.backend.captureCurrentScreen = () => { throw new Error('capture failed'); };
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => false;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(20_002);
+    r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+  });
+
   it('keeps the Doubao owner and retries when its terminal-source barrier cannot be persisted', () => {
     const r = workerRig('doubao');
     r.scope.structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog(0);
