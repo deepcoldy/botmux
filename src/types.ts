@@ -350,6 +350,8 @@ export interface FailedTurnRecord {
   /** True when the failure settled an orphaned/recovered provider-owned remote turn. */
   recoveredRemoteTurn?: true;
   recovery?: {
+    /** Metadata-only result archive, owned by the host recovery primitive. */
+    resultId?: string;
     requestId: string;
     mode: 'retry' | 'fresh';
     turnId: string;
@@ -1294,6 +1296,11 @@ export interface Session {
   };
   /** Exact automatic recovery turn and its original, daemon-authenticated principal. */
   failedTurnRecovery?: {
+    resultId?: string;
+    /** Canonical recovery turn shared by all provider continuations. */
+    recoveryLogicalTurnId?: string;
+    /** Zero-based provider continuation; absent means the initial recovery. */
+    recoveryAttempt?: number;
     originalTurnId: string;
     turnId: string;
     caller: TrustedCaller;
@@ -3331,7 +3338,16 @@ export type WorkerToDaemonBase =
   /** Worker observed a successful explicit `botmux send` for this turn, so
    * the daemon should treat listener-preview runs as visibly replied even
    * though transcript fallback output is suppressed to avoid duplicates. */
-  | { type: 'explicit_reply_observed'; turnId: string; messageId?: string; responseKind?: TurnSendKind; terminalCarrier?: TurnTerminalCarrierKind }
+  | { type: 'explicit_reply_observed'; turnId: string; messageId?: string; responseKind?: TurnSendKind; terminalCarrier?: TurnTerminalCarrierKind;
+      attachmentsExpected?: number;
+      deliveryReceipt?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryReceipt'];
+      dispatchAttempt?: number;
+      deliveryKind?: import('./services/bridge-fallback-gate.js').BridgeSendMarker['deliveryKind'];
+      targetChatId?: string;
+      targetRootMessageId?: string;
+      targetSessionId?: string;
+      terminalIndependent?: true;
+      replyCardResponseKind?: TurnSendKind }
   | { type: 'tui_prompt_resolved'; selectedText?: string; cardMessageId?: string; turnId?: string; dispatchAttempt?: number }
   | { type: 'tui_prompt_submit_failed'; cardMessageId?: string; stuckNonce?: number; turnId?: string; dispatchAttempt?: number }
   | { type: 'stuck_warning'; elapsedMs: number; snapshot: string; matchedPattern?: string; turnId?: string; dispatchAttempt?: number; cliLifetime?: number;

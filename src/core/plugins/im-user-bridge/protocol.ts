@@ -1,0 +1,482 @@
+import type {
+  PluginImUserBridgeCapability,
+  PluginImUserBridgeContribution,
+  PluginImUserBridgeEndpoints,
+} from '../types.js';
+import { validateStrictPluginHttpPath } from '../webhooks/protocol.js';
+
+export const PLUGIN_IM_USER_BRIDGE_SCHEMA_VERSION = 1;
+export const PLUGIN_IM_USER_BRIDGE_TOKEN_ENV = 'BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN';
+export const PLUGIN_IM_USER_BRIDGE_PLATFORM_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const PLUGIN_IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as const;
+export const PLUGIN_IM_USER_BRIDGE_MAX_PLATFORMS = 16;
+export const PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS = 3_000;
+export const PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS = 15_000;
+export const PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS = 10_000;
+export const PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES = 128 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
+
+const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
+const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
+  { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, replacement: '$1 [REDACTED]' },
+  {
+    re: /\b(token|secret|password|passwd|cookie|set-cookie|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?key|credential)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+    replacement: '$1$2[REDACTED]',
+  },
+  // Lark tenant / user / app access tokens (`t-...`, `u-...`) and common opaque API keys (`sk-...`).
+  { re: /\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, replacement: '[REDACTED]' },
+  { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED]' },
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidImUserBridgePlatform(value: unknown): value is string {
+  return typeof value === 'string'
+    && value === value.trim()
+    && PLUGIN_IM_USER_BRIDGE_PLATFORM_RE.test(value);
+}
+
+/**
+ * Redact any known secret or credential-like substring and strip control chars
+ * from text returned by a plugin before forwarding it to logs or the Dashboard.
+ */
+export function sanitizeBridgeText(
+  raw: unknown,
+  maxLength: number,
+  secretsToRedact: readonly string[] = [],
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let text = raw.replace(CONTROL_CHAR_RE, ' ').trim();
+  if (!text) return undefined;
+  for (const secret of secretsToRedact) {
+    if (secret && secret.length >= 8 && text.includes(secret)) {
+      text = text.split(secret).join('[REDACTED]');
+    }
+  }
+  for (const { re, replacement } of SECRET_PATTERNS) {
+    text = text.replace(re, replacement);
+  }
+  const chars = Array.from(text);
+  if (chars.length > maxLength) {
+    return chars.slice(0, maxLength).join('');
+  }
+  return text;
+}
+
+const SENSITIVE_URL_PARAM_WORDS: ReadonlySet<string> = new Set([
+  'token',
+  'tokens',
+  'secret',
+  'secrets',
+  'passwd',
+  'password',
+  'pwd',
+  'cookie',
+  'cookies',
+  'auth',
+  'authorization',
+  'bearer',
+  'jwt',
+  'sig',
+  'sign',
+  'signature',
+  'apikey',
+  'key',
+  'session',
+  'sid',
+  'credential',
+  'credentials',
+  'cred',
+  'creds',
+  'oauth',
+  'ticket',
+]);
+
+const SENSITIVE_URL_PARAM_COMPOUNDS: ReadonlySet<string> = new Set([
+  'apikey',
+  'authtoken',
+  'idtoken',
+  'accesstoken',
+  'refreshtoken',
+  'sessiontoken',
+  'csrftoken',
+  'jwttoken',
+  'clientsecret',
+  'appsecret',
+  'accesskey',
+  'secretkey',
+  'sessionid',
+  'sessionkey',
+  'authkey',
+  'authcode',
+  'authheader',
+  'privatekey',
+  'signkey',
+]);
+
+function splitUrlParamNameTokens(rawName: string): string[] {
+  // Split acronym + word boundaries (`APIKey` -> `API_Key`, `IDToken` -> `ID_Token`),
+  // lower/digit-to-upper camelCase (`authToken` -> `auth_Token`, `oauth2Token` -> `oauth2_Token`),
+  // then split on any non-alphanumeric separator (`_`, `-`, `.`, `[`, `]`, `:`, `/`).
+  const separated = rawName
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+  return separated
+    .split(/[^A-Za-z0-9]+/)
+    .map(token => token.toLowerCase())
+    .filter(Boolean);
+}
+
+export function isSensitiveUrlParamName(paramName: string): boolean {
+  const lower = paramName.trim().toLowerCase();
+  if (!lower) return false;
+  if (SENSITIVE_URL_PARAM_WORDS.has(lower) || SENSITIVE_URL_PARAM_COMPOUNDS.has(lower)) {
+    return true;
+  }
+  const tokens = splitUrlParamNameTokens(paramName);
+  if (tokens.some(token => SENSITIVE_URL_PARAM_WORDS.has(token) || SENSITIVE_URL_PARAM_COMPOUNDS.has(token))) {
+    return true;
+  }
+  const compact = tokens.join('');
+  return SENSITIVE_URL_PARAM_WORDS.has(compact) || SENSITIVE_URL_PARAM_COMPOUNDS.has(compact);
+}
+
+function containsSecretValue(value: string, secretsToRedact: readonly string[]): boolean {
+  for (const secret of secretsToRedact) {
+    if (secret && secret.length >= 8 && value.includes(secret)) return true;
+  }
+  for (const { re } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(value)) return true;
+  }
+  return false;
+}
+
+function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  if (containsSecretValue(trimmed, secretsToRedact)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    for (const [paramName, paramValue] of parsed.searchParams.entries()) {
+      if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+        return undefined;
+      }
+    }
+    if (parsed.hash.length > 1) {
+      const rawFragment = parsed.hash.slice(1);
+      let decodedFragment = rawFragment;
+      try {
+        decodedFragment = decodeURIComponent(rawFragment);
+      } catch {
+        // Malformed percent encoding: fall back to raw fragment so checks still run safely.
+      }
+      if (containsSecretValue(decodedFragment, secretsToRedact)) {
+        return undefined;
+      }
+      const candidates = decodedFragment === rawFragment ? [rawFragment] : [rawFragment, decodedFragment];
+      for (const candidate of candidates) {
+        const hashParams = new URLSearchParams(candidate);
+        for (const [paramName, paramValue] of hashParams.entries()) {
+          if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+            return undefined;
+          }
+        }
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parse and validate `dist/im-user-bridge/index.json` (used both at install
+ * scan time and as defense-in-depth runtime re-validation in the gateway).
+ */
+export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserBridgeContribution {
+  if (!isPlainObject(raw)) throw new Error('invalid_plugin_im_user_bridge');
+  if (raw.schemaVersion !== PLUGIN_IM_USER_BRIDGE_SCHEMA_VERSION) {
+    throw new Error('invalid_plugin_im_user_bridge_schema');
+  }
+
+  if (!Array.isArray(raw.platforms) || raw.platforms.length === 0) {
+    throw new Error('invalid_plugin_im_user_bridge_platforms');
+  }
+  if (raw.platforms.length > PLUGIN_IM_USER_BRIDGE_MAX_PLATFORMS) {
+    throw new Error('plugin_im_user_bridge_platforms_too_many');
+  }
+  const platforms: string[] = [];
+  const seenPlatforms = new Set<string>();
+  for (const entry of raw.platforms) {
+    if (!isValidImUserBridgePlatform(entry)) {
+      throw new Error('invalid_plugin_im_user_bridge_platform');
+    }
+    if (!seenPlatforms.has(entry)) {
+      seenPlatforms.add(entry);
+      platforms.push(entry);
+    }
+  }
+
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0) {
+    throw new Error('invalid_plugin_im_user_bridge_capabilities');
+  }
+  const capabilities: PluginImUserBridgeCapability[] = [];
+  const seenCapabilities = new Set<PluginImUserBridgeCapability>();
+  for (const entry of raw.capabilities) {
+    if (typeof entry !== 'string' || !CAPABILITY_SET.has(entry)) {
+      throw new Error('invalid_plugin_im_user_bridge_capability');
+    }
+    const capability = entry as PluginImUserBridgeCapability;
+    if (!seenCapabilities.has(capability)) {
+      seenCapabilities.add(capability);
+      capabilities.push(capability);
+    }
+  }
+  if (!seenCapabilities.has('status') || !seenCapabilities.has('send')) {
+    throw new Error('plugin_im_user_bridge_required_capabilities_missing');
+  }
+
+  if (!isPlainObject(raw.endpoints)) {
+    throw new Error('invalid_plugin_im_user_bridge_endpoints');
+  }
+  const status = validateStrictPluginHttpPath(raw.endpoints.status, {
+    allowRoot: false,
+    allowTrailingSlash: false,
+    errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+  });
+  const send = validateStrictPluginHttpPath(raw.endpoints.send, {
+    allowRoot: false,
+    allowTrailingSlash: false,
+    errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+  });
+
+  let react: string | undefined;
+  if (seenCapabilities.has('react')) {
+    if (raw.endpoints.react === undefined) {
+      throw new Error('plugin_im_user_bridge_react_endpoint_required');
+    }
+    react = validateStrictPluginHttpPath(raw.endpoints.react, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    });
+  } else if (raw.endpoints.react !== undefined) {
+    react = validateStrictPluginHttpPath(raw.endpoints.react, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    });
+  }
+
+  const endpoints: PluginImUserBridgeEndpoints = {
+    status,
+    send,
+    ...(react !== undefined ? { react } : {}),
+  };
+
+  return {
+    schemaVersion: 1,
+    platforms,
+    capabilities,
+    endpoints,
+  };
+}
+
+export interface ImUserBridgeUserInfo {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+}
+
+export interface ImUserBridgePluginStatusResponse {
+  ok: true;
+  platform: string;
+  ready: boolean;
+  authenticated: boolean;
+  reason?: string | null;
+  user?: ImUserBridgeUserInfo;
+  capabilities?: PluginImUserBridgeCapability[];
+  detail?: string;
+}
+
+export interface ImUserBridgeMessageAnchor {
+  createTimeMs?: number;
+  senderName?: string;
+  textSnippet?: string;
+}
+
+export interface ImUserBridgeMentionBot {
+  enabled: boolean;
+  botName?: string;
+  botOpenId?: string;
+  appId?: string;
+}
+
+export interface ImUserBridgeSendRequest {
+  platform: string;
+  sessionId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  rootMessageId?: string;
+  rootMessageAnchor?: ImUserBridgeMessageAnchor;
+  replyToMessageId?: string;
+  replyToAnchor?: ImUserBridgeMessageAnchor;
+  text: string;
+  mentionBot?: ImUserBridgeMentionBot;
+  clientRequestId?: string;
+}
+
+export interface ImUserBridgeSendSuccessResponse {
+  ok: true;
+  platform: string;
+  messageId: string;
+  openMessageId?: string;
+  senderName?: string;
+  sentAt?: number;
+}
+
+export interface ImUserBridgeReactRequest {
+  platform: string;
+  chatId: string;
+  messageId: string;
+  messageAnchor?: ImUserBridgeMessageAnchor;
+  emojiType: string;
+}
+
+export interface ImUserBridgeReactSuccessResponse {
+  ok: true;
+}
+
+export interface ImUserBridgePluginErrorBody {
+  ok: false;
+  code: string;
+  message: string;
+}
+
+export function parseImUserBridgeStatusResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  declaredCapabilities: readonly PluginImUserBridgeCapability[],
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgePluginStatusResponse {
+  if (!isPlainObject(raw) || raw.ok !== true) {
+    throw new Error('invalid_plugin_im_user_bridge_status_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const platform = expectedPlatform;
+  if (typeof raw.ready !== 'boolean' || typeof raw.authenticated !== 'boolean') {
+    throw new Error('invalid_plugin_im_user_bridge_status_response');
+  }
+
+  let reason: string | null | undefined;
+  if (raw.reason === null) {
+    reason = null;
+  } else if (raw.reason !== undefined) {
+    reason = sanitizeBridgeText(raw.reason, 256, secretsToRedact) ?? null;
+  }
+
+  let user: ImUserBridgeUserInfo | undefined;
+  if (isPlainObject(raw.user)) {
+    const id = sanitizeBridgeText(raw.user.id, 128, secretsToRedact);
+    const name = sanitizeBridgeText(raw.user.name, 128, secretsToRedact);
+    const avatarUrl = sanitizeAvatarUrl(raw.user.avatarUrl, secretsToRedact);
+    if (id && name) {
+      user = { id, name, ...(avatarUrl ? { avatarUrl } : {}) };
+    }
+  }
+
+  const declaredSet = new Set(declaredCapabilities);
+  let capabilities: PluginImUserBridgeCapability[] | undefined;
+  if (Array.isArray(raw.capabilities)) {
+    const filtered: PluginImUserBridgeCapability[] = [];
+    for (const item of raw.capabilities) {
+      if (typeof item === 'string' && declaredSet.has(item as PluginImUserBridgeCapability)) {
+        const cap = item as PluginImUserBridgeCapability;
+        if (!filtered.includes(cap)) filtered.push(cap);
+      }
+    }
+    capabilities = filtered;
+  }
+
+  const detail = sanitizeBridgeText(raw.detail, 512, secretsToRedact);
+
+  return {
+    ok: true,
+    platform,
+    ready: raw.ready,
+    authenticated: raw.authenticated,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(user ? { user } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+export function parseImUserBridgeSendResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeSendSuccessResponse {
+  if (!isPlainObject(raw) || raw.ok !== true) {
+    throw new Error('invalid_plugin_im_user_bridge_send_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const platform = expectedPlatform;
+  const messageId = sanitizeBridgeText(raw.messageId, 256, secretsToRedact);
+  if (!messageId) {
+    throw new Error('invalid_plugin_im_user_bridge_send_response');
+  }
+  const openMessageId = sanitizeBridgeText(raw.openMessageId, 256, secretsToRedact);
+  const senderName = sanitizeBridgeText(raw.senderName, 128, secretsToRedact);
+  const sentAt = typeof raw.sentAt === 'number' && Number.isFinite(raw.sentAt) && raw.sentAt > 0
+    ? Math.floor(raw.sentAt)
+    : undefined;
+
+  return {
+    ok: true,
+    platform,
+    messageId,
+    ...(openMessageId ? { openMessageId } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(sentAt !== undefined ? { sentAt } : {}),
+  };
+}
+
+export function parseImUserBridgeReactResponse(raw: unknown): ImUserBridgeReactSuccessResponse {
+  if (!isPlainObject(raw) || raw.ok !== true) {
+    throw new Error('invalid_plugin_im_user_bridge_react_response');
+  }
+  return { ok: true };
+}
+
+export function parseImUserBridgeErrorBody(
+  raw: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgePluginErrorBody {
+  if (isPlainObject(raw) && raw.ok === false) {
+    const rawCode = typeof raw.code === 'string' ? raw.code.trim() : '';
+    const codeSafe = SAFE_CODE_RE.test(rawCode)
+      && !containsSecretValue(rawCode, secretsToRedact)
+      && sanitizeBridgeText(rawCode, 80, secretsToRedact) === rawCode;
+    const code = codeSafe ? rawCode : fallbackCode;
+    const message = sanitizeBridgeText(raw.message, 256, secretsToRedact) ?? fallbackMessage;
+    return { ok: false, code, message };
+  }
+  return { ok: false, code: fallbackCode, message: fallbackMessage };
+}

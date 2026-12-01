@@ -44,12 +44,12 @@ import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath } from '../utils/child-env.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
-import { capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
-import { isRunAsTurnId, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn, WEBHOOK_CREDENTIAL_TURN_PREFIX } from './workflow-event-turn.js';
 import { NOT_AUTHORIZED_REASONS, PLATFORM_NOT_AUTHORIZED_REASONS, reasonTag } from './refusal-reasons.js';
 import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 
@@ -662,6 +662,7 @@ export interface DeniedIdentity extends TurnBound {
 export interface CodebaseCliIdentity extends TurnBound {
   tool: typeof CODEBASE_COMPANION_TOOL;
   codeJwt: string;
+  home?: string;
   /** See {@link LarkCliIdentity.openId}. */
   openId?: string;
 }
@@ -671,6 +672,7 @@ export interface CodebaseCliIdentity extends TurnBound {
 export interface BitscliIdentity extends TurnBound {
   tool: typeof BITSCLI_COMPANION_TOOL;
   cloudJwt: string;
+  webhookUsername?: string;
   codeJwt?: string;
   /** The bytedcli identity's per-person HOME: bitscli reads machine config
    *  files from HOME, so it must see the same scratch directory. */
@@ -989,10 +991,12 @@ export function renderIdentityEnv(identity: CliIdentity): string {
     );
   } else if (identity.tool === CODEBASE_COMPANION_TOOL) {
     pairs.push([MODE_VAR, 'user'], ['CODEBASE_CLI_USER_JWT', identity.codeJwt]);
+    if (identity.home) pairs.push([HOME_VAR, identity.home]);
   } else if (identity.tool === BITSCLI_COMPANION_TOOL) {
     pairs.push([MODE_VAR, 'user'], ['AIME_USER_CLOUD_JWT', identity.cloudJwt], ['CLOUD_JWT', identity.cloudJwt],
       ['BYTEDCLI_USER_CLOUD_JWT', identity.cloudJwt]);
     if (identity.codeJwt) pairs.push(['CODEBASE_CLI_USER_JWT', identity.codeJwt]);
+    if (identity.webhookUsername) pairs.push(['USER', identity.webhookUsername], ['USERNAME', identity.webhookUsername]);
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
   } else {
     pairs.push([MODE_VAR, 'user']);
@@ -1071,7 +1075,7 @@ function shellSingleQuoteMultiline(value: string): string {
 export function bytedcliTurnHome(
   sessionDataDir: string,
   sessionId: string,
-  identity: Pick<BytedCliIdentity, 'openId'>,
+  identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>,
 ): string {
   return bytedcliHomeFromBase(sessionTempDir(sessionDataDir, sessionId), sessionId, identity);
 }
@@ -1090,14 +1094,15 @@ export function bytedcliTurnHome(
 function bytedcliHomeFromBase(
   base: string,
   sessionId: string,
-  identity: Pick<BytedCliIdentity, 'openId'>,
+  identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>,
 ): string {
   return canonicalPathNearest(join(base, 'identity-home', 'bytedcli', bytedcliHomeDigest(sessionId, identity)));
 }
 
-/** Directory name for one person (or the session fallback) within a scratch. */
-function bytedcliHomeDigest(sessionId: string, identity: Pick<BytedCliIdentity, 'openId'>): string {
-  const key = identity.openId ? `open_id:${identity.openId}` : `session:${sessionId}`;
+/** Stored authorizations share a per-person HOME. Webhook credentials get a fresh HOME per request. */
+function bytedcliHomeDigest(sessionId: string, identity: Pick<BytedCliIdentity, 'openId' | 'turnId'>): string {
+  const key = identity.turnId && isWebhookCredentialTurn(identity.turnId) ? `webhook:${identity.turnId}`
+    : identity.openId ? `open_id:${identity.openId}` : `session:${sessionId}`;
   return createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
 
@@ -1708,12 +1713,13 @@ export function renderIdentityWrapper(
   const requestsBytedcliGrant = tool === 'bytedcli' && model === 'proven' && governsByteCloud;
   const demandArgs = requestsBytedcliGrant ? ' ${1:+--region} ${1:+"$1"} ${2:+--codebase}' : '';
   const resolveInitial = requestsBytedcliGrant ? '__botmux_resolve "$__botmux_requested_region" "$__botmux_codebase"' : '__botmux_resolve';
+  const webhookCodebaseArg = isBytecloudFamily ? ' ${__botmux_needs_codebase:+--codebase-jwt}' : '';
   const resolveBlock = model === 'proven' ? [
     // The runner proves this process tree over the daemon loopback channel and
     // prints the identity env ASSIGNMENTS, never a path. eval consumes that
     // body straight from the pipe: nothing in the session directory can select
     // or alter the identity, and no token rests on disk to be read.
-    `__botmux_cred_body=$(${[...identityResolver!, tool].map(shellSingleQuote).join(' ')}${demandArgs}) || return ${IDENTITY_DENIED_EXIT_CODE}`,
+    `__botmux_cred_body=$(${[...identityResolver!, tool].map(shellSingleQuote).join(' ')}${webhookCodebaseArg}${demandArgs}) || return ${IDENTITY_DENIED_EXIT_CODE}`,
     // An empty body is a missing/empty response (no mode assignment below),
     // never silent permission to run: deny it like a failed proof.
     `[ -n "$__botmux_cred_body" ] || return ${IDENTITY_DENIED_EXIT_CODE}`,
@@ -1733,10 +1739,16 @@ export function renderIdentityWrapper(
     '    . "$__botmux_cred"',
     '  fi',
     '  if [ -f "$__botmux_d/turn" ]; then',
-    '    { read -r __botmux_live; read -r __botmux_live_caller; } < "$__botmux_d/turn" || true',
+    '    { read -r __botmux_live; read -r __botmux_live_caller; read -r __botmux_key; read -r __botmux_live_identity; } < "$__botmux_d/turn" || true',
     '  fi',
     '  unset __botmux_d __botmux_cred',
     'fi',
+    ...(isBytecloudFamily ? [
+      `case "$__botmux_live:$__botmux_live_identity:$${TURN_VAR}" in`,
+      `  ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      `    printf '%s\\n' 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。' >&2; return ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+      'esac',
+    ] : []),
     // Ordinary legacy snapshots retain the historical both-sides-present check.
     // If either side names runAs, however, a missing turn/marker is itself a
     // refusal: there is no safe legacy identity to fall back to for that turn.
@@ -1765,7 +1777,7 @@ export function renderIdentityWrapper(
     `    ${MODE_VAR}=$__botmux_published_mode`,
     '  fi',
     'fi',
-    'unset __botmux_live __botmux_live_caller __botmux_published_mode __botmux_turn_mismatch',
+    'unset __botmux_live __botmux_live_caller __botmux_key __botmux_live_identity __botmux_published_mode __botmux_turn_mismatch',
   ];
   return [
     '#!/bin/sh',
@@ -1800,13 +1812,19 @@ export function renderIdentityWrapper(
     // identity that does not carry one.
     `  ${HOME_VAR}=`,
     ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`] : []),
-    ...(tool === BITSCLI_COMPANION_TOOL ? [`  unset ${IDENTITY_ENV_KEYS.bitscli.join(' ')}`] : []),
+    ...(isBytecloudFamily ? [`  unset ${exportKeys}`] : []),
     '  __botmux_live=',
     '  __botmux_live_caller=',
+    '  __botmux_live_identity=',
     ...resolveBlock.map(line => `  ${line}`),
     '}',
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
+      '__botmux_needs_codebase=',
+      ...(tool === 'bytedcli'
+        ? ['if [ "$__botmux_sc_w1:$__botmux_sc_w2" = auth:get-codebase-jwt-token ]; then __botmux_needs_codebase=1; fi']
+        : tool === BITSCLI_COMPANION_TOOL
+          ? ['if [ "$__botmux_sc_w1" = codebase ]; then __botmux_needs_codebase=1; fi'] : []),
       ...(tool === 'bytedcli' ? bytedcliNativePassthrough(realBinaryPath, nativeCapabilities) : []),
       // Bare invocation or exactly one help/version flag needs no credential:
       // it runs in a private throwaway HOME with a clean environment. Any other
@@ -1917,6 +1935,13 @@ export function renderIdentityWrapper(
     ] : []),
     `${resolveInitial} || exit ${IDENTITY_DENIED_EXIT_CODE}`,
     ...(requestsBytedcliGrant ? [`__botmux_resolve_selected "$@" || exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
+    ...(tool === 'bytedcli' ? [
+      // A credential helper can run after the session has advanced to another
+      // turn. Never let it borrow the next turn's Codebase login.
+      'if [ -n "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" ]; then',
+      `  [ "$${TURN_VAR}" = "$BOTMUX_MANAGED_CODEBASE_GIT_TURN" ] && [ "$${MODE_VAR}" = user ] || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+      'fi',
+    ] : []),
     // A refusal of an unattended run (published for exactly the lapse of a
     // credential): the single place that asks botmux for the private notice.
     `if [ "$${MODE_VAR}" = denied ]; then`,
@@ -1950,8 +1975,22 @@ export function renderIdentityWrapper(
     '',
     `case "$${MODE_VAR}" in`,
     '  user|bot)',
-    ...(tool === 'bytedcli' ? bytedcliRegionalSelection().map(line => `  ${line}`) : []),
+    ...(tool === 'bytedcli' ? [
+      `  case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in`,
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-codebase-jwt-token)`,
+      '      [ "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" = "$BOTMUX_IDENTITY_TURN" ] && [ -n "$BYTEDCLI_USER_CODE_JWT" ] || exit 77',
+      '      case " $* " in',
+      '        *" -j "*|*" --json "*) printf \'{"status":"success","data":{"jwt":"%s"}}\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
+      '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
+      '      esac',
+      '      exit 0 ;;',
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '      printf \'%s\n\' "botmux: 本轮 Webhook JWT 仅由受管工具使用。" >&2; exit 77 ;;',
+      '  esac',
+      ...bytedcliRegionalSelection().map(line => `  ${line}`),
+    ] : []),
     `    export ${exportKeys}`,
+    ...(tool === BITSCLI_COMPANION_TOOL ? ['    export USER USERNAME'] : []),
     '    ;;',
     '  user-home)',
     // Device-code identity. HOME is scoped to THIS exec only: assign it inline
@@ -2009,6 +2048,11 @@ export function renderIdentityWrapper(
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
+    ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
+      `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      '  esac',
+    ] : []),
     `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
@@ -2325,6 +2369,9 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
     '# botmux trigger-user git credential helper — generated, do not edit.',
     '# Answers git\'s username/password prompts with a Codebase JWT minted for the',
     '# CURRENT acting identity, so a push is attributed to the person who asked.',
+    // Only the hostname-scoped helper may use a Webhook credential. Git may
+    // reach askpass for a different remote or after an HTTP redirect.
+    `case "\${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*) exit 1 ;; esac`,
     'case "$1" in',
     '  *Username*) printf %s x-access-token ;;',
     '  *)',
@@ -2353,78 +2400,162 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
 const GIT_COMMIT_WRAPPER_MARKER = '# botmux trigger-user git commit identity';
 const GIT_MIXED_MODE_REMOTE_MSG = 'botmux: git_remote_unavailable_in_mixed_mode: 混合模式不向会话导出 Git 远端凭据；普通 git push 使用宿主适配和本轮触发人的授权。请使用会话 PATH 中的 git wrapper；直接 SSH/askpass 认证不受支持，不要读取宿主密钥或导出 token。';
 
+/** The legacy askpass and its fallback remain in place for ordinary turns. */
+export function renderWebhookGitCredentialHelper(bytedcliPath: string, host: string): string {
+  return [
+    '#!/bin/sh',
+    '[ "$1" = get ] || exit 0',
+    '__botmux_protocol=; __botmux_host=',
+    'while IFS= read -r line && [ -n "$line" ]; do',
+    '  case "$line" in protocol=*) __botmux_protocol=${line#protocol=} ;; host=*) __botmux_host=${line#host=} ;; esac',
+    'done',
+    '__botmux_host=$(printf %s "${__botmux_host%:443}" | LC_ALL=C tr "[:upper:]" "[:lower:]")',
+    `[ "$__botmux_protocol:$__botmux_host" = ${shellSingleQuote(`https:${host.toLowerCase()}`)} ] || exit 0`,
+    'unset GIT_CONFIG_PARAMETERS',
+    'case "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" in',
+    `  ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*) token=$(GIT_CONFIG_COUNT=0 GIT_SSH_COMMAND=false ${shellSingleQuote(bytedcliPath)} auth get-codebase-jwt-token) || token= ;;`,
+    '  *) token= ;;',
+    'esac',
+    'if [ -n "$token" ]; then',
+    '  printf \'username=x-access-token\\npassword=%s\\n\\n\' "$token"',
+    'else',
+    // Git's credential protocol stops before other helpers or askpass.
+    '  printf \'quit=true\\n\\n\'',
+    'fi',
+    '',
+  ].join('\n');
+}
+
 /** Parse global options in a function so exec receives the original argv. */
-export function renderGitCommitWrapper(realGit: string, resolver?: readonly string[], refusePush = false, pushClient?: readonly string[]): string {
+export function renderGitCommitWrapper(
+  realGit: string,
+  resolver?: readonly string[],
+  webhook?: { turnPath: string; host: string; helperPath: string; resolver?: readonly string[] },
+  refusePush = false,
+  pushClient?: readonly string[],
+): string {
+  const helperKey = webhook ? `credential.https://${webhook.host}.helper` : '';
+  const webhookGitConfig = webhook ? [
+    [helperKey, ''], [helperKey, `!${shellSingleQuote(webhook.helperPath)}`],
+    ...gitSshRewritePairs(webhook.host),
+  ].map(([key, value]) => `-c ${shellSingleQuote(`${key}=${value}`)}`).join(' ') : '';
   return [
     '#!/bin/sh',
     GIT_COMMIT_WRAPPER_MARKER,
     `real_git=${shellSingleQuote(realGit)}`,
-    // Role-specific config outranks user.* even across config scopes. Capture
-    // explicit user.* options before overriding the host's four role defaults.
-    'capture_user_config() {',
-    '  case "$1" in -c) pair=$2 ;; *) pair=${1#--config-env=} ;; esac',
-    '  case "${pair%%=*}" in',
-    '    [uU][sS][eE][rR].[eE][mM][aA][iI][lL]) override_email=$("$real_git" "$@" config --get user.email) || exit 1 ;;',
-    '    [uU][sS][eE][rR].[nN][aA][mM][eE]) override_name=$("$real_git" "$@" config --get user.name) || exit 1 ;;',
-    '  esac',
+    'run_git() {',
+    ...(webhook && !resolver ? [
+      // Keep Git selection equivalent to a normal PATH search, including
+      // paths added by login profiles after the worker started.
+      '  remaining=${PATH-}',
+      '  while :; do',
+      '    directory=${remaining%%:*}',
+      '    candidate=${directory:-.}/git',
+      '    case "$candidate" in',
+      '      */cli-identity/*.bin/git) ;;',
+      '      *) if [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then',
+      '        real_git=$candidate; break',
+      '      fi ;;',
+      '    esac',
+      '    case "$remaining" in *:*) remaining=${remaining#*:} ;; *) return 127 ;; esac',
+      '  done',
+    ] : []),
+    ...(webhook ? [
+      // The marker is a hint to check the caller. A registered background
+      // process can legitimately use ordinary Git during this session turn.
+      '  unset BOTMUX_MANAGED_CODEBASE_GIT_TURN',
+      '  turn=; identity_turn=',
+      `  marker=${shellSingleQuote(webhook.turnPath)}`,
+      '  if [ -r "$marker" ]; then',
+      '    { IFS= read -r turn; IFS= read -r caller; IFS= read -r key; IFS= read -r identity_turn; } < "$marker"',
+      '  fi',
+      '  case "$turn:$identity_turn" in',
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:*|*:${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
+      ...(webhook.resolver ? [
+        `      scope=$(${webhook.resolver.map(shellSingleQuote).join(' ')} 2>/dev/null) || scope=`,
+        '      if [ "$scope" = legacy ]; then exec "$real_git" "$@"; fi',
+      ] : ['      scope=']),
+      // On proof failure remain strict for the managed host. The credential
+      // helper still needs its own proof and cannot fall back to a cached login.
+      `      export BOTMUX_MANAGED_CODEBASE_GIT_TURN="\${scope:-${WEBHOOK_CREDENTIAL_TURN_PREFIX}unverified}"`,
+      `      exec "$real_git" ${webhookGitConfig} "$@" ;;`,
+      '  esac',
+    ] : []),
+    '  exec "$real_git" "$@"',
     '}',
-    'unset override_name override_email',
-    'needs_actor() {',
-    '  while [ "$#" -gt 0 ]; do',
-    '    case "$1" in',
-    // These global forms terminate in version/path/help output (or their own
-    // usage error); Git never executes a later subcommand. Do not demand an
-    // actor for read-only informational invocations such as `git --help commit`.
-    '      -h|--help|--version|--exec-path|--html-path|--man-path|--info-path|--list-cmds|--list-cmds=*) return 1 ;;',
-    '      -c) [ "$#" -ge 2 ] || return 1; capture_user_config -c "$2"; shift 2 ;;',
-    '      --config-env=*) capture_user_config "$1"; shift ;;',
-    '      --config-env) [ "$#" -ge 2 ] || return 1; capture_user_config "--config-env=$2"; shift 2 ;;',
-    // Every value-taking global option must list its separate argv form: a
-    // missing entry lets the value hit the `*) return 1` passthrough and the
-    // commit-family subcommand below it runs unwrapped. --shallow-file is
-    // accepted by git 2.39; --replace-git-ref / --attr-source arrive with newer
-    // git and the equals forms already stop at the generic `-*)` branch.
-    '      -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source|--shallow-file|--replace-git-ref)',
-    '        [ "$#" -ge 2 ] || return 1; shift 2 ;;',
-    '      -*) shift ;;',
-    // Explain the mode restriction before an SSH remote can fail host-key
-    // verification. The credential boundary itself remains the sandbox.
-    ...(refusePush ? [pushClient ? '      push) return 2 ;;'
-      : `      push) printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2; exit 77 ;;`] : []),
-    '      commit|commit-tree|merge|cherry-pick|revert|rebase|am|pull)',
-    '        case "$#:${2-}" in 2:--abort|2:--quit|2:-h|2:--help) return 1 ;; esac',
-    '        return 0 ;;',
-    '      *) return 1 ;;',
-    '    esac',
-    '  done',
-    '  return 1',
-    '}',
-    'needs_actor "$@"',
-    'action=$?',
-    'case "$action" in',
-    '  1) exec "$real_git" "$@" ;;',
-    ...(pushClient ? [`  2) exec ${pushClient.map(shellSingleQuote).join(' ')} "$@" ;;`] : []),
-    'esac',
-    ...(resolver ? [
-    // The current-actor route attests the turn principal, not a speaker selected
-    // for one command. Until it has speaker-aware semantics, never silently
-    // attribute a requested BOTMUX_AS call to the principal. Read-only and push
-    // paths never reach this guard; the existing askpass flow keeps its own AS handling.
-    refuseBotmuxAs('exit', GIT_COMMIT_AS_UNAVAILABLE_MSG),
-    `email="$(${resolver.map(shellSingleQuote).join(' ')})" || exit ${IDENTITY_DENIED_EXIT_CODE}`,
-    // Ambient identity env vars outrank every -c config key (git gives them
-    // precedence over all config scopes). A shell profile or an export inside
-    // the session would otherwise let a PATH-wrapped commit land with the
-    // machine's identity, exactly the mis-attribution this wrapper exists to
-    // stop. The IDENT combined forms are cleared too: ignored by some git
-    // versions, but the same channel wherever they are honored. Explicit argv
-    // overrides (-c user.*, --author) still win via the capture above.
-    'unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_IDENT',
-    'unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_IDENT',
-    'name=${override_name-${email%@*}}',
-    'email=${override_email-$email}',
-    'exec "$real_git" -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
-    ] : ['exec "$real_git" "$@"']),
+    ...(resolver || refusePush ? [
+      // Role-specific config outranks user.* even across config scopes. Capture
+      // explicit user.* options before overriding the host's four role defaults.
+      'capture_user_config() {',
+      '  case "$1" in -c) pair=$2 ;; *) pair=${1#--config-env=} ;; esac',
+      '  case "${pair%%=*}" in',
+      '    [uU][sS][eE][rR].[eE][mM][aA][iI][lL]) override_email=$("$real_git" "$@" config --get user.email) || exit 1 ;;',
+      '    [uU][sS][eE][rR].[nN][aA][mM][eE]) override_name=$("$real_git" "$@" config --get user.name) || exit 1 ;;',
+      '  esac',
+      '}',
+      'unset override_name override_email',
+      'needs_actor() {',
+      '  while [ "$#" -gt 0 ]; do',
+      '    case "$1" in',
+      // These global forms terminate in version/path/help output (or their own
+      // usage error); Git never executes a later subcommand. Do not demand an
+      // actor for read-only informational invocations such as `git --help commit`.
+      '      -h|--help|--version|--exec-path|--html-path|--man-path|--info-path|--list-cmds|--list-cmds=*) return 1 ;;',
+      '      -c) [ "$#" -ge 2 ] || return 1; capture_user_config -c "$2"; shift 2 ;;',
+      '      --config-env=*) capture_user_config "$1"; shift ;;',
+      '      --config-env) [ "$#" -ge 2 ] || return 1; capture_user_config "--config-env=$2"; shift 2 ;;',
+      // Every value-taking global option must list its separate argv form: a
+      // missing entry lets the value hit the `*) return 1` passthrough and the
+      // commit-family subcommand below it runs unwrapped. --shallow-file is
+      // accepted by git 2.39; --replace-git-ref / --attr-source arrive with newer
+      // git and the equals forms already stop at the generic `-*)` branch.
+      '      -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source|--shallow-file|--replace-git-ref)',
+      '        [ "$#" -ge 2 ] || return 1; shift 2 ;;',
+      '      -*) shift ;;',
+      // Mixed-mode (#4040): explain the mode restriction before an SSH remote
+      // can fail host-key verification, or route push through the authorized
+      // push client (exit 2 from needs_actor). The credential boundary itself
+      // remains the sandbox. Webhook per-turn mode (#4055) is mutually exclusive
+      // with strictBroker, so run_git's webhook classification is inert here.
+      ...(refusePush ? [pushClient ? '      push) return 2 ;;'
+        : `      push) printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2; exit 77 ;;`] : []),
+      '      commit|commit-tree|merge|cherry-pick|revert|rebase|am|pull)',
+      '        case "$#:${2-}" in 2:--abort|2:--quit|2:-h|2:--help) return 1 ;; esac',
+      '        return 0 ;;',
+      '      *) return 1 ;;',
+      '    esac',
+      '  done',
+      '  return 1',
+      '}',
+      'needs_actor "$@"',
+      'action=$?',
+      'case "$action" in',
+      // Exit 1: read-only/non-commit invocation — pass through run_git so the
+      // webhook marker classification still applies on webhook turns.
+      '  1) run_git "$@" ;;',
+      ...(pushClient ? [`  2) exec ${pushClient.map(shellSingleQuote).join(' ')} "$@" ;;`] : []),
+      'esac',
+      ...(resolver ? [
+        // The current-actor route attests the turn principal, not a speaker selected
+        // for one command. Until it has speaker-aware semantics, never silently
+        // attribute a requested BOTMUX_AS call to the principal. Read-only and push
+        // paths never reach this guard; the existing askpass flow keeps its own AS handling.
+        refuseBotmuxAs('exit', GIT_COMMIT_AS_UNAVAILABLE_MSG),
+        `email="$(${resolver.map(shellSingleQuote).join(' ')})" || exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        // Ambient identity env vars outrank every -c config key (git gives them
+        // precedence over all config scopes). A shell profile or an export inside
+        // the session would otherwise let a PATH-wrapped commit land with the
+        // machine's identity, exactly the mis-attribution this wrapper exists to
+        // stop. The IDENT combined forms are cleared too: ignored by some git
+        // versions, but the same channel wherever they are honored. Explicit argv
+        // overrides (-c user.*, --author) still win via the capture above.
+        'unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_IDENT',
+        'unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_IDENT',
+        'name=${override_name-${email%@*}}',
+        'email=${override_email-$email}',
+        'run_git -c "user.name=$name" -c "user.email=$email" -c "author.name=$name" -c "author.email=$email" -c "committer.name=$name" -c "committer.email=$email" "$@"',
+      ] : ['run_git "$@"']),
+    ] : ['run_git "$@"']),
     '',
   ].join('\n');
 }
@@ -2483,6 +2614,12 @@ export function gitIdentityConfigPairs(
 ): Array<[string, string]> {
   return [
     [`credential.https://${host}.helper`, `!f() { "${askpassPath}" "$@"; }; f`],
+    ...gitSshRewritePairs(host),
+  ];
+}
+
+function gitSshRewritePairs(host: string): Array<[string, string]> {
+  return [
     [`url.https://${host}/.insteadOf`, `ssh://git@${host}/`],
     [`url.https://${host}/.insteadOf`, `git@${host}:`],
   ];
@@ -2669,6 +2806,7 @@ export function prepareTriggerUserCliEnv(
       + '请关闭 gitCommitIdentity，或调整沙盒网络后重启会话');
   }
   const gitCommitIdentity = policy?.enabled === true && policy.gitCommitIdentity === true;
+  const webhookGitHost = !strictBroker && capabilityOn(policy, 'bytecloud') ? policy?.gitHost : undefined;
   // Before anything else, including the early return below: a policy that is
   // off now may have been on when this session last spawned.
   if (sessionDataDir) {
@@ -2679,7 +2817,7 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not remove ungoverned wrappers: ${(e as Error).message}`);
     }
   }
-  if (sessionDataDir && !gitCommitIdentity) {
+  if (sessionDataDir && !gitCommitIdentity && !webhookGitHost) {
     const git = join(sessionIdentityBinDir(sessionDataDir, sessionId), 'git');
     try {
       const stat = lstatSync(git);
@@ -2707,6 +2845,7 @@ export function prepareTriggerUserCliEnv(
   let gitConfigPairs: Array<[string, string]> = [];
   let identityResolver: string[] | undefined;
   let gitResolver: string[] | undefined;
+  let gitWebhookResolver: string[] | undefined;
   if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
@@ -2717,8 +2856,11 @@ export function prepareTriggerUserCliEnv(
     const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
     if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
     if (model === 'proven' && process.platform === 'linux' && execution) {
-      identityResolver = [...launcher, '--data-dir', sessionDataDir, '--session-id', sessionId,
-        '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort), '--tool'];
+      const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
+      identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
+      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+        gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
+      }
     }
   }
   // Initialize the directory for THIS model before sandbox spawn so its bound
@@ -2744,7 +2886,7 @@ export function prepareTriggerUserCliEnv(
   const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
     '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
   let installedAny = false;
-  if (gitResolver || strictBroker) {
+  if (gitResolver || webhookGitHost || strictBroker) {
     if (gitResolver && process.platform !== 'linux') {
       // The resolver proves lineage through /proc and the daemon's loopback
       // peer scan, neither of which exists off Linux. The wrapper still fails
@@ -2754,14 +2896,29 @@ export function prepareTriggerUserCliEnv(
         + 'on this platform git commit-family commands will be refused until it is turned off');
     }
     const realGit = findRealToolBinary('git', childEnv.PATH, [wrapperDir]);
-    if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
-    if (realGit) {
-      mkdirSync(wrapperDir, { recursive: true });
-      const pushClient = strictBroker && brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
+    if (gitResolver && !realGit) throw new Error('gitCommitIdentity requires git on PATH');
+    mkdirSync(wrapperDir, { recursive: true });
+    const helperPath = join(wrapperDir, 'botmux-webhook-git-credential');
+    if (webhookGitHost) {
+      atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
+    }
+    // Install the git wrapper only when a real git is visible on the initial
+    // PATH, or in webhook mode where run_git re-searches PATH at invocation
+    // time (so a git added by a later login shell is still found). In strict
+    // mode without an initial git (#4040 behavior), writing a real_git=''
+    // wrapper would intercept that later PATH git and fail with 126.
+    if (realGit || webhookGitHost) {
+      // #4040 mixed-mode push authorization client (strict broker mode). The
+      // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
+      const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
         '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
         realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
-      atomicWriteFileSync(join(wrapperDir, 'git'),
-        renderGitCommitWrapper(sessionVisiblePath(realGit, canonicalPaths), gitResolver, strictBroker, pushClient), { mode: 0o755 });
+      atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
+        realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
+        webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
+          helperPath, resolver: gitWebhookResolver } : undefined,
+        strictBroker, pushClient,
+      ), { mode: 0o755 });
     }
   }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
@@ -2793,7 +2950,7 @@ export function prepareTriggerUserCliEnv(
     log('[trigger-user-auth] WARN no tool wrapper installed — this session is NOT running under '
       + 'trigger-user identity; calls will use whatever credentials the machine has');
   }
-  if (installedAny || gitResolver) {
+  if (installedAny || gitResolver || webhookGitHost) {
     childEnv.PATH = [wrapperDir, ...(childEnv.PATH ?? '').split(delimiter).filter(p => p !== wrapperDir)].join(delimiter);
     // A prepend alone loses to path_helper in the login shell the agent's
     // tool calls run through — see installLoginShellPathShim. These three
@@ -2809,7 +2966,7 @@ export function prepareTriggerUserCliEnv(
       // Without the shim a login shell resolves the REAL tool, which is the
       // silent-bypass this feature exists to prevent. Say so loudly rather
       // than letting the session look protected while it is not.
-      if (strictBroker) throw e;
+      if (strictBroker || webhookGitHost) throw e;
       log(`[trigger-user-auth] WARN login-shell PATH shim not installed (${(e as Error).message}); `
         + `tool calls made through a login shell may bypass the identity wrapper`);
     }

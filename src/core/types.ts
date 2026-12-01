@@ -851,6 +851,9 @@ export interface DaemonSession {
   currentTurnId?: string;
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
+  /** A raw command has no replay payload. Its listener receipt supersedes only
+   * the business input that was current when the worker accepted the command. */
+  messageListenerPassthrough?: { turnId: string; previousInputTurnId?: string; workerGeneration?: number };
   /** Actual input-committed turn for the managed reply card's Stop control. */
   replyCardRunningTurnId?: string;
   codexAppInterruptTarget?: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
