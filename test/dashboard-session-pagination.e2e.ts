@@ -14,9 +14,12 @@ describe('dashboard history pagination in Chromium', () => {
   const requests: string[] = [];
   const rows = Array.from({ length: 2098 }, (_, index) => ({
     sessionId: `s-${String(index).padStart(4, '0')}`,
-    larkAppId: 'cli_fixture', botName: 'Fixture bot', cliId: 'codex',
+    larkAppId: index === 2097 ? 'cli_other' : 'cli_fixture',
+    botName: index === 2097 ? 'Other fixture bot' : 'Fixture bot', cliId: 'codex',
     chatId: `oc_${index}`, chatDisplayName: `Fixture chat ${index}`,
-    title: `Fixture session ${index}`, status: index < 69 ? 'idle' : 'closed',
+    title: index === 70 ? 'Archived monthly reconciliation'
+      : index === 2097 ? 'Newer monthly reconciliation' : `Fixture session ${index}`,
+    status: index < 69 ? 'idle' : 'closed',
     lastMessageAt: 1700000000000 + index * 1000, spawnedAt: 1700000000000,
   }));
 
@@ -82,5 +85,44 @@ describe('dashboard history pagination in Chromium', () => {
     await page.waitForFunction(() => (window as unknown as { fixtureStore?: { sessions: Map<string, unknown> } }).fixtureStore?.sessions.has('s-0069'));
     expect(requests).toContain('?view=single&sessionId=s-0069');
     await page.getByText('Fixture session 69', { exact: true }).first().waitFor();
+  });
+
+  it('finds an archived session by title without paging through unrelated closed sessions', async () => {
+    requests.length = 0;
+    await page.goto('http://pagination.test/#/sessions');
+    await page.reload();
+    await page.getByRole('button', { name: '加载更早的已关闭会话' }).waitFor();
+    await page.getByRole('searchbox').fill('monthly reconciliation');
+    const match = page.getByText('Archived monthly reconciliation', { exact: true }).first();
+    await match.waitFor({ timeout: 4000 });
+    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    expect(await page.evaluate(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.size)).toBe(120);
+    if (process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT) {
+      const path = process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT;
+      mkdirSync(dirname(path), { recursive: true });
+      await page.screenshot({ path, fullPage: false });
+    }
+  });
+
+  it('starts archive search only when the current view includes closed sessions and keeps Bot filters applied', async () => {
+    requests.length = 0;
+    await page.clock.install();
+    await page.goto('http://pagination.test/#/sessions');
+    await page.reload();
+    await page.getByRole('button', { name: '加载更早的已关闭会话' }).waitFor();
+    await page.getByRole('button', { name: '表格', exact: true }).click();
+    await page.getByRole('searchbox').fill('monthly reconciliation');
+    await page.clock.runFor(350);
+    expect(requests).toEqual(['?view=board']);
+
+    await page.locator('.sect-sort-trigger[aria-label="机器人"]').click();
+    await page.getByRole('option', { name: 'Fixture bot', exact: true }).click();
+    await page.locator('.sect-sort-trigger[aria-label="状态"]').click();
+    await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
+    await page.getByText('Archived monthly reconciliation', { exact: true }).first().waitFor();
+    expect(await page.getByText('Newer monthly reconciliation', { exact: true }).count()).toBe(0);
+    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    await page.getByRole('button', { name: '加载更早的已关闭会话' }).click();
+    await expect.poll(() => requests.at(-1)).toMatch(/^\?view=closed&cursor=/);
   });
 });
