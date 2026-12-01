@@ -307,6 +307,9 @@ export interface FailedTurnRecord {
   turnId: string;
   userPrompt: string;
   cliInput: string;
+  /** Provenance of the slim follow-up, retained so a cold retry can restore
+   *  its once-per-process declarations. Absent on openings/legacy records. */
+  isFollowUp?: true;
   /** Per-turn hook envelope stripped from `cliInput` in hook mode, retained for lossless replay. */
   hookEnvelope?: string;
   codexAppInput?: CodexAppTurnInput;
@@ -1242,6 +1245,9 @@ export interface Session {
   modelFallback?: ModelFallbackState;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Per-turn hook envelope stripped from lastCliInput in hook mode, retained for lossless retry/replay. */
   lastHookEnvelope?: string;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
@@ -2356,6 +2362,11 @@ export interface CodexAppGenerationCommit {
 /** A legacy CLI prompt plus an optional backend-specific structured sidecar. */
 export interface CliTurnPayload {
   content: string;
+  /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
+   *  Persisted with queued/replay records so a later cold fork can restore the
+   *  once-per-process declarations without changing the live slim payload.
+   *  Workers never consume this marker as instruction or authority. */
+  isFollowUp?: true;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under
    *  Claude Code UserPromptSubmit hook mode; retained by daemon for lossless
    *  failed-turn retries and replays. */

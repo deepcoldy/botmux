@@ -392,7 +392,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
         hookSpecificOutput: { hookEventName: string; additionalContext: string };
       };
       expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('<botmux_reminder>');
-      expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('<botmux_formatting>');
+      expect(followUpHookJson.hookSpecificOutput.additionalContext).not.toContain('<botmux_formatting>');
       expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('message_id="om_e2e_followup_2"');
       expect(followUpHookJson.hookSpecificOutput.additionalContext).toContain('<sender ');
     } finally {
