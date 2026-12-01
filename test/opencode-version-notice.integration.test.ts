@@ -39,7 +39,7 @@ async function withOpenCodeWorker(
     send: (message: DaemonToWorker) => void;
     wait: (probe: () => boolean, description: string, timeoutMs?: number) => Promise<void>;
   }) => Promise<void>,
-  options: { sessionContract?: boolean; initDispatchAttempt?: number } = {},
+  options: { sessionContract?: boolean; initDispatchAttempt?: number; crashFirstLaunch?: boolean } = {},
 ): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'botmux-opencode-notice-'));
   const data = join(root, 'data');
@@ -50,6 +50,8 @@ async function withOpenCodeWorker(
 const fs = require('node:fs');
 fs.appendFileSync(${JSON.stringify(launched)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 process.stdout.write('OpenCode ready\\n');
+if (${JSON.stringify(options.crashFirstLaunch === true)}
+  && fs.readFileSync(${JSON.stringify(launched)}, 'utf8').trim().split('\\n').length === 1) process.exit(1);
 setInterval(() => {}, 1000);
 `, { mode: 0o755 });
   const { child, loaded } = spawnLoadedSourceWorker({
@@ -247,6 +249,58 @@ it('retains a silent launch notice for a visible turn and still dedups its resta
     expect(h.launches()[1]).not.toContain('--auto');
     expect(h.delivered).toHaveLength(1);
   });
+}, TEST_TIMEOUT_MS);
+
+it('keeps a suppressed replay pending across restart without visible input', async () => {
+  await withOpenCodeWorker('1.17.11', 'om_silent', async h => {
+    const reports = () => h.messages.filter(msg => msg.type === 'user_notify'
+      && msg.cliLaunchNotice && typeof msg.message === 'string');
+    await h.wait(() => h.launches().length >= 1 && reports().length === 1 && ready(h.messages),
+      'first suppressed replay launch');
+    expect(reports()[0]).toMatchObject({ turnId: 'om_silent', dispatchAttempt: 1 });
+    expect(h.delivered).toEqual([]);
+    expect(h.acknowledged).toEqual([]);
+
+    h.send({ type: 'restart', reason: 'operator', attemptId: 'restart-suppressed-replay' });
+    await h.wait(() => h.launches().length >= 2 && reports().length >= 2
+      && restartSettled(h.messages, 'restart-suppressed-replay'),
+    'restart without a visible input and its result barrier', 15_000);
+    expect(reports()[1]).toMatchObject({ turnId: 'om_silent', dispatchAttempt: 1 });
+    expect(h.delivered).toEqual([]);
+    expect(h.acknowledged).toEqual([]);
+
+    h.send({ type: 'message', content: 'visible after replay restart', turnId: 'om_visible' });
+    await h.wait(() => h.delivered.length === 1 && h.acknowledged.length === 1,
+      'visible receipt flushing the replay notice exactly once');
+    expect(h.delivered[0]).toMatchObject({ turnId: 'om_visible' });
+  }, { initDispatchAttempt: 1 });
+}, TEST_TIMEOUT_MS);
+
+it('preserves suppressed replay attribution across a crash respawn', async () => {
+  await withOpenCodeWorker('1.17.11', 'om_silent', async h => {
+    const reports = () => h.messages.filter(msg => msg.type === 'user_notify'
+      && msg.cliLaunchNotice && typeof msg.message === 'string');
+    await h.wait(() => h.launches().length >= 1 && reports().length === 1
+      && h.messages.some(msg => msg.type === 'claude_exit'), 'first replay CLI exit');
+    expect(reports()[0]).toMatchObject({ turnId: 'om_silent', dispatchAttempt: 1 });
+    expect(h.delivered).toEqual([]);
+    expect(h.acknowledged).toEqual([]);
+
+    // The daemon's crash recovery reaches the same restart funnel after the
+    // worker exit handler has already cleared live capture identity.
+    h.send({ type: 'restart', reason: 'cli_crash', attemptId: 'restart-after-crash' });
+    await h.wait(() => h.launches().length >= 2 && reports().length >= 2
+      && restartSettled(h.messages, 'restart-after-crash'),
+    'crash respawn and its result barrier', 15_000);
+    expect(reports()[1]).toMatchObject({ turnId: 'om_silent', dispatchAttempt: 1 });
+    expect(h.delivered).toEqual([]);
+    expect(h.acknowledged).toEqual([]);
+
+    h.send({ type: 'message', content: 'visible after crash recovery', turnId: 'om_visible' });
+    await h.wait(() => h.delivered.length === 1 && h.acknowledged.length === 1,
+      'visible receipt after crash recovery');
+    expect(h.delivered[0]).toMatchObject({ turnId: 'om_visible' });
+  }, { initDispatchAttempt: 1, crashFirstLaunch: true });
 }, TEST_TIMEOUT_MS);
 
 it('passes the opening-turn session-contract queued-execution path before delivery and ACK', async () => {

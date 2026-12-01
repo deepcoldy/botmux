@@ -41,6 +41,7 @@ import { handleResumeFallbackReport } from '../services/resume-fallback-notice.j
 import {
   flushCliLaunchNoticesForVisibleTurn,
   handleCliLaunchNoticeReport,
+  inheritCliLaunchNoticeAttribution,
   type CliLaunchNoticeDeliveryHooks,
 } from '../services/cli-launch-notice-delivery.js';
 import {
@@ -31152,15 +31153,15 @@ function setupWorkerHandlers(
           // The worker reports each not-yet-acknowledged launch adaptation.
           // Only the daemon knows whether this turn can show the notice, so a
           // silent/no-transport report stays pending without spending the key.
+          const report = inheritCliLaunchNoticeAttribution(ds, {
+            ...msg.cliLaunchNotice,
+            message: msg.message,
+            ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+          });
           await handleCliLaunchNoticeReport({
-            ds,
-            report: {
-              ...msg.cliLaunchNotice,
-              message: msg.message,
-              ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
-              ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
-            },
-            auxUiSuppressed: managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt),
+            ds, report,
+            auxUiSuppressed: managedAuxUiSuppressed(report.turnId, report.dispatchAttempt),
             hooks: cliLaunchNoticeHooks,
           });
           break;

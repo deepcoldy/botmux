@@ -5609,6 +5609,22 @@ function expireHeldInputBeforeReceivedTurn(turnId: string, dispatchAttempt?: num
  *  CLI upgrade says so. */
 // One notice per distinct launch adaptation / rejected flag per worker: a
 // crash-looping respawn must not repeat it on every attempt.
+interface CliLaunchNoticeAttribution {
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+let lastCliExitAttribution: CliLaunchNoticeAttribution | undefined;
+function captureLaunchNoticeAttribution(): CliLaunchNoticeAttribution | undefined {
+  if (currentBotmuxTurnId !== undefined || currentBotmuxDispatchAttempt !== undefined) {
+    return {
+      ...(currentBotmuxTurnId !== undefined ? { turnId: currentBotmuxTurnId } : {}),
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+    };
+  }
+  // The exit handler clears live capture identity before daemon crash recovery
+  // calls restartCliProcess. Preserve its last explicit exit attribution instead.
+  return lastCliExitAttribution;
+}
 const cliLaunchNoticesSent = new Set<string>();
 // OpenCode's notice is different: only the daemon can tell whether a turn has
 // a visible Lark surface. Keep each rendered report until the daemon confirms
@@ -5617,11 +5633,19 @@ const cliLaunchNoticesPending = new Map<string, CliLaunchNotice>();
 
 /** `reattaching` is a persistent-pane hot reattach: it starts no process, so a
  *  buildArgs() adaptation there describes no launch that happened. */
-function postCliLaunchNotice(notice: CliLaunchNotice | undefined, reattaching = false): void {
+function postCliLaunchNotice(
+  notice: CliLaunchNotice | undefined,
+  reattaching = false,
+  attribution?: CliLaunchNoticeAttribution,
+): void {
   if (!notice || reattaching) return;
   const key = `${notice.kind}\0${notice.flag}\0${notice.version}`;
   if (cliLaunchNoticesSent.has(key)) return;
   const daemonSettled = notice.kind === 'opencode_auto_needs_newer_cli';
+  const noticeAttribution = daemonSettled
+    ? attribution ?? captureLaunchNoticeAttribution()
+    // Keep the legacy TraeX path on its original live-turn attribution.
+    : { turnId: currentBotmuxTurnId };
   if (daemonSettled) {
     // A newer report for the same option supersedes an older, still-unseen one.
     for (const [pendingKey, pending] of cliLaunchNoticesPending) {
@@ -5642,9 +5666,9 @@ function postCliLaunchNotice(notice: CliLaunchNotice | undefined, reattaching = 
       // The daemon's attempt-scoped suppression (suppressedFinalOutputTurns /
       // meeting-driven replay) classifies on turnId + dispatchAttempt; without
       // the attempt a suppressed replay launch could be delivered as visible.
-      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
     } : {}),
-    turnId: currentBotmuxTurnId,
+    turnId: noticeAttribution?.turnId,
   });
 }
 
@@ -37962,6 +37986,9 @@ async function spawnCli(
     pluginGenerationPrepared?: boolean;
     exactResumeSessionId?: string;
     restartCause?: CliRestartCause;
+    /** Frozen before teardown for this specific respawn; launch notices must
+     * not read capture identity after the old CLI has cleared it. */
+    launchNoticeAttribution?: CliLaunchNoticeAttribution;
     /** First CLI start only; see SpawnOpts.retryPaneAgentStart. */
     retryPaneAgentStart?: boolean;
     /** Linux scratch only: re-prepare around the existing COW view that killCli
@@ -41467,7 +41494,7 @@ async function spawnCliBody(
   if (piInitialPromptAdditionalArgs.length > 0) {
     args.unshift(...piInitialPromptAdditionalArgs);
   }
-  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent);
+  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent, opts.launchNoticeAttribution);
 
   // Extra args from env (CLI_DISABLE_DEFAULT_ARGS is removed — adapters own their defaults)
   if (cliAdapter.allowExtraArgs === false && (process.env.CLI_EXTRA_ARGS ?? '').trim()) {
@@ -45923,6 +45950,12 @@ async function spawnCliBody(
     stopSessionMcpGatewayHost();
     const exitedTurnId = currentBotmuxTurnId;
     const exitedDispatchAttempt = currentBotmuxDispatchAttempt;
+    if (exitedTurnId !== undefined || exitedDispatchAttempt !== undefined) {
+      lastCliExitAttribution = {
+        ...(exitedTurnId !== undefined ? { turnId: exitedTurnId } : {}),
+        ...(exitedDispatchAttempt !== undefined ? { dispatchAttempt: exitedDispatchAttempt } : {}),
+      };
+    }
     // Fail closed for the ended backend generation's live-send authority. The
     // Node worker may stay alive for daemon-driven crash recovery, so its
     // generation-scoped policy authority remains valid until killCli() performs
@@ -46719,6 +46752,9 @@ async function restartCliProcess(
     onRespawnSettled?: (result: 'spawned' | 'failed' | 'superseded') => void;
   } = {},
 ): Promise<void> {
+  // Keep this attribution in the invocation closure, not in a shared mutable
+  // slot: overlapping/folded restart generations must never overwrite one another.
+  const launchNoticeAttribution = captureLaunchNoticeAttribution();
   let restartEpoch: number | undefined;
   let respawnSettled = false;
   const settleRespawn = (result: 'spawned' | 'failed' | 'superseded'): void => {
@@ -46952,6 +46988,7 @@ async function restartCliProcess(
               exactResumeSessionId: opts.exactResumeSessionId,
               restartCause: opts.restartCause,
               reuseExistingScratchTree: opts.preserveScratchTreeForRespawn,
+              launchNoticeAttribution,
             });
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             if (traexAutoModelRuntimeEligible()) publishActiveRuntime({ model: restartCfg.model, reasoningEffort: restartCfg.reasoningEffort });

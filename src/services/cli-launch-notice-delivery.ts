@@ -63,6 +63,25 @@ function safeAcknowledge(key: string, hooks: CliLaunchNoticeDeliveryHooks): void
 
 const groupOf = (report: Pick<CliLaunchNoticeReport, 'kind' | 'flag'>): string => `${report.kind}\0${report.flag}`;
 
+/** A respawn can repeat a pending fact after its live capture identity was
+ * cleared. Missing attribution inherits the pending pair; an explicitly newer
+ * turn never inherits the older turn's dispatchAttempt. */
+export function inheritCliLaunchNoticeAttribution(
+  ds: CliLaunchNoticeSessionState,
+  report: CliLaunchNoticeReport,
+): CliLaunchNoticeReport {
+  const previous = ds.cliLaunchNoticePending?.get(report.key);
+  if (!previous) return report;
+  const turnId = report.turnId ?? previous.turnId;
+  const dispatchAttempt = report.dispatchAttempt
+    ?? (turnId === previous.turnId ? previous.dispatchAttempt : undefined);
+  return {
+    ...report,
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+  };
+}
+
 /** The worker only reports versions it successfully parsed and found too old.
  * Unknown versions therefore need no ordering rule here; if one ever arrives,
  * keep it rather than accidentally superseding a known report. */
@@ -187,7 +206,8 @@ export async function handleCliLaunchNoticeReport(input: {
   auxUiSuppressed: boolean;
   hooks: CliLaunchNoticeDeliveryHooks;
 }): Promise<void> {
-  const { ds, report, auxUiSuppressed, hooks } = input;
+  const { ds, auxUiSuppressed, hooks } = input;
+  const report = inheritCliLaunchNoticeAttribution(ds, input.report);
   const { key } = report;
   const group = groupOf(report);
   hooks.log(`CLI launch notice reported: ${key}${report.turnId ? ` turn=${report.turnId}` : ''}`);

@@ -8563,6 +8563,15 @@ describe('OpenCode launch notice visible delivery', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
 
+    // A teardown may repeat the same fact with empty attribution. It must
+    // inherit the pending replay pair rather than becoming a visible report.
+    worker.emit('message', { ...replayNotice, turnId: undefined, dispatchAttempt: undefined });
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.get(key)).toMatchObject({
+      turnId: 'om_replay', dispatchAttempt: 1,
+    }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
     // A later ordinary visible input flushes the pending notice once, attributed
     // to the visible turn; the replay attempt watermark does not gate it.
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
