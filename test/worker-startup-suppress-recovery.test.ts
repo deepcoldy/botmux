@@ -74,6 +74,7 @@ vi.mock('../src/services/session-lifecycle-hooks.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),

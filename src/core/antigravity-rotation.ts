@@ -79,6 +79,7 @@ export interface AntigravityReplayPayload {
   sourceTurnId?: string;
   originalTurnId?: string;
   cliInput: string;
+  isFollowUp?: true;
   userPrompt: string;
   attachments?: LarkAttachment[];
   trustedCaller?: TrustedCaller;
