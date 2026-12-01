@@ -60,7 +60,10 @@ export type ObserveProbeStatus =
   | 'unauthorized'
   | 'unreachable'
   | 'not_found'
-  | 'daemon_offline';
+  | 'daemon_offline'
+  /** 指定的 Bot 不在本机 bots.json 里（多半在 federation 的另一台机器上）。
+   *  本机观察不到它，不代表它离线。 */
+  | 'not_hosted_here';
 
 export interface ObserveProbe {
   status: ObserveProbeStatus;

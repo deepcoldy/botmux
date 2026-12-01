@@ -1802,7 +1802,7 @@ export interface RepoSelectRecovery {
   opening?: boolean;
 }
 
-function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery): string {
+function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | undefined, rootMessageId: string | undefined, locale: Locale | undefined, multiPicker: boolean | undefined, hiddenCount: number, recovery?: RepoSelectRecovery, recent: readonly ProjectInfo[] = []): string {
   const currentMarker = t('card.repo.current_marker', undefined, locale);
   const options = projects.map((p, i) => {
     const currentTag = p.path === currentPath ? currentMarker : '';
@@ -1901,6 +1901,18 @@ function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | und
       {
         tag: 'hr',
       },
+      ...(recent.length > 0 ? [{
+        tag: 'action',
+        actions: [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: t('card.repo.recent', undefined, locale) },
+          options: recent.map(p => ({
+            text: { tag: 'plain_text', content: `${p.name} (${p.branch})` },
+            value: p.path,
+          })),
+          value: { key: 'repo_switch', root_id: rootMessageId ?? '' },
+        }],
+      }] : []),
       // A recovery card is published with whatever the scan finds, possibly
       // nothing; it then offers manual entry (below) instead of an empty select.
       ...(options.length > 0 || !recovery ? [{
@@ -2080,13 +2092,20 @@ export const REPO_SELECT_CARD_MAX_BYTES = 80_000;
  *  `/repo <N>` indexes through lastRepoScan, so a visible option means the same
  *  thing before and after a truncation. The scanner sorts repos ahead of
  *  worktrees, so in practice the tail that goes is worktrees. */
-export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery): string {
+export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean, recovery?: RepoSelectRecovery, recent?: readonly ProjectInfo[]): string {
+  let shortcuts = recent;
   const render = (visible: number): string =>
-    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery);
+    renderRepoSelectCard(projects.slice(0, visible), currentPath, rootMessageId, locale, multiPicker, projects.length - visible, recovery, shortcuts);
   const fits = (json: string): boolean => Buffer.byteLength(json, 'utf-8') <= REPO_SELECT_CARD_MAX_BYTES;
 
   const full = render(projects.length);
   if (fits(full)) return full;
+  // Optional shortcuts must leave enough room for a usable scanner result.
+  if (shortcuts?.length && !fits(render(1))) {
+    shortcuts = undefined;
+    const regular = render(projects.length);
+    if (fits(regular)) return regular;
+  }
 
   // Largest head slice that fits. Option size varies (name, branch, path), so
   // search rather than divide by an assumed per-option cost. Floor at 1: an

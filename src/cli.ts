@@ -88,7 +88,7 @@ import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
 import { isHttpVirtualSession, type TurnTerminalCarrierKind } from './core/types.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
-import { acceptedDispatchBotAppIds, activeConversationBotOpenIds, buildDispatchCompletionBrief, buildProjectDispatchSyncAction, parseDispatchBotSpec, buildDispatchMessages, buildRepoPrimeText, buildReportContent, foldableChatSessionAppIds, offTopicSubBotTopic, resolveProseBotMentions, resolveReportPlacement, resolveReportRecipientForSession, resolveSendTarget, threadRootForReachability } from './core/dispatch.js';
+import { acceptedDispatchBotAppIds, activeConversationBotOpenIds, buildDispatchKickoffDelivery, buildProjectDispatchSyncAction, parseDispatchBotSpec, buildDispatchMessages, buildRepoPrimeText, buildReportContent, dispatchDeliveryFailure, foldableChatSessionAppIds, offTopicSubBotTopic, resolveProseBotMentions, resolveReportPlacement, resolveReportRecipientForSession, resolveSendTarget, threadRootForReachability } from './core/dispatch.js';
 import {
   persistDispatchLifecycle as persistDispatchLifecycleRecord,
   type DispatchAcceptanceState,
@@ -11701,13 +11701,9 @@ import {
   managedVcSendPayloadError,
   containsLarkAtTag,
   matchUniqueChatMemberOpenId,
-  validateSecretaryAction,
-  validateSecretaryRouting,
-  parseSecretaryPatrolRoot,
-  findSecretaryDuplicate,
-  SECRETARY_TURN_PREFIX,
 } from './services/send-policy.js';
 import { normalizePositionalSendContent } from './services/send-content.js';
+import { droppedTopicMentionsNotice, resolveCoordinatorTopicMentions } from './services/coordinator-topic-mentions.js';
 import { describeScheduleState } from './services/schedule-until-done.js';
 
 /** Map until-done / notify validation codes to a one-line CLI message. */
@@ -11920,7 +11916,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into', '--secretary-action', '--secretary-reason']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -12066,7 +12062,9 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   }
   const briefFile = argValue(rest, '--brief-file');
   let brief = argValue(rest, '--brief') ?? '';
-  if (briefFile) {
+  if (briefFile === '-') {
+    brief = readFileSync(0, 'utf8');
+  } else if (briefFile) {
     if (!existsSync(briefFile)) {
       console.error(JSON.stringify({ success: false, sourceSessionId: sid, errorCode: 'BRIEF_FILE_NOT_FOUND', detail: `brief file not found: ${briefFile}` }));
       process.exit(1);
@@ -13299,6 +13297,17 @@ async function cmdSend(
     process.exit(1);
   }
   const mentionArgs = argValues(rest, '--mention');  // "open_id:Display Name"
+  const rawMentions: Array<{ identifier: string; name: string }> = [];
+  for (const mention of mentionArgs) {
+    const separatorIndex = mention.indexOf(':');
+    if (separatorIndex > 0) {
+      rawMentions.push({ identifier: mention.slice(0, separatorIndex).trim(), name: mention.slice(separatorIndex + 1) });
+    } else if (mention.trim()) {
+      rawMentions.push({ identifier: mention.trim(), name: '' });
+    }
+  }
+  const literalMentionPreflight = classifyMentionIdentifiers(rawMentions, true);
+  if (!literalMentionPreflight.ok) { console.error(literalMentionPreflight.error); process.exit(2); }
   const contentFile = sendPlan.contentFile;
   if (customCardRequested && !diff.requested && contentFile) {
     console.error('botmux send: --card-file/--card-json 不能与 --content-file 混用');
@@ -15663,26 +15672,7 @@ async function cmdSend(
     return;
   }
 
-  // Parse mentions: "identifier:Display Name" or bare "identifier".
-  // `identifier` is a literal open_id (ou_…) by default. When the bot config
-  // enables `allowArbitraryMention`, it may also be a full email / union_id
-  // (on_…) / mobile — those are resolved to this app's open_id after bot
-  // registration (see the resolve block below), then gated against the target
-  // chat's membership so an agent can only @ people who are actually in the
-  // group. With the switch off, non-open_id identifiers are rejected
-  // (default-deny: the model can't @ arbitrary people).
-  // Splitting on the FIRST ':' is safe: open_id / union_id / email / mobile
-  // never contain ':', only the optional trailing Display Name might.
   let mentions: Array<{ open_id: string; name: string }> = [];
-  const rawMentions: Array<{ identifier: string; name: string }> = [];
-  for (const m of mentionArgs) {
-    const idx = m.indexOf(':');
-    if (idx > 0) {
-      rawMentions.push({ identifier: m.slice(0, idx).trim(), name: m.slice(idx + 1) });
-    } else if (m.trim()) {
-      rawMentions.push({ identifier: m.trim(), name: '' });
-    }
-  }
   // @ hard-gate (config.send.requireMentionDecision, default on): force the
   // model to make an explicit @ decision before sending. --top-level publish
   // is exempt. The error text adapts to who is being replied to (人 / bot).
@@ -15695,51 +15685,11 @@ async function cmdSend(
     hasQuoteTargetSender: !!replyTargetSenderOpenId,
   });
   if (!mentionGate.ok) { console.error(mentionGate.error); process.exit(2); }
-  // 群秘书回合发送闸：秘书回合里每条消息都要声明动作，旁白式发送直接拒绝。
-  const secretaryGate = validateSecretaryAction({
-    turnId: currentTurnId,
-    action: argValue(rest, '--secretary-action'),
-    reason: argValue(rest, '--secretary-reason'),
-  });
-  if (!secretaryGate.ok) { console.error(secretaryGate.error); process.exit(2); }
-  if (secretaryGate.action && currentTurnId?.startsWith(SECRETARY_TURN_PREFIX) && s.chatId && s.larkAppId) {
-    // 复述拦截（deliver 例外：把别的 bot 的结果转交 leader 本来就要引用原文）：与群里最近的消息高度重复（把别人刚交付的结论再说一遍）→ 拒发。拉不到历史时放行。
-    try {
-      const { listChatMessages } = await import('./im/lark/client.js');
-      const { restMessageToEventData, larkEventToSecretaryMessage } = await import('./services/group-secretary-runtime.js');
-      const items = await listChatMessages(s.larkAppId, s.chatId, 30);
-      const recent = items
-        .map(item => larkEventToSecretaryMessage(restMessageToEventData(item, s.chatId!), undefined))
-        .filter((m): m is NonNullable<typeof m> => !!m && !!m.text && !m.text.startsWith('[卡片消息'))
-        .map(m => ({ id: m.messageId, text: m.text }));
-      const dup = secretaryGate.action === 'deliver' ? undefined : findSecretaryDuplicate(content, recent);
-      if (dup) {
-        console.error(`botmux send refused: 这条内容与群里最近的消息 ${dup} 高度重复——复述已有结论属于旁白，不要发。真有新信息就只写新增的部分。`);
-        process.exit(2);
-      }
-    } catch { /* 历史拉取失败：不拦 */ }
-    try {
-      const { appendFileSync, mkdirSync: mk } = await import('node:fs');
-      const dir = resolveDataDir();
-      mk(dir, { recursive: true });
-      const auditPath = join(dir, `group-secretary-actions-${s.larkAppId}.jsonl`);
-      // 审计日志只追加：超过 5 MiB 时滚成 .1（只留一份历史），不让它无限长大。
-      const { rotateLogIfNeeded } = await import('./utils/log-rotate.js');
-      rotateLogIfNeeded(auditPath, 5 * 1024 * 1024);
-      appendFileSync(auditPath, JSON.stringify({
-        at: new Date().toISOString(), chatId: s.chatId, turnId: currentTurnId,
-        action: secretaryGate.action, reason: argValue(rest, '--secretary-reason')?.slice(0, 300),
-        text: content.slice(0, 300),
-      }) + '\n');
-    } catch { /* 审计日志写失败不挡发送 */ }
-  }
-
   const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
 
   // ── --mention resolution + group-membership gate ──────────────────────────
   // Turn each raw --mention identifier into a { open_id, name } entry.
-  //   • Literal open_id (ou_…): kept as-is, always allowed (pre-existing
-  //     behavior — an agent that already has an app-scoped open_id is trusted).
+  //   • Literal open_id (ou_…): format-checked before route selection, kept as-is.
   //   • Anything else (email / union_id / mobile / exact display name): only
   //     when the bot config sets `allowArbitraryMention: true`. Resolve through
   //     contact APIs first, then fall back to an exact UNIQUE display-name match
@@ -15825,21 +15775,6 @@ async function cmdSend(
     }
   }
   // ───────────────────────────────────────────────────────────────────────────
-  // 群秘书落点闸：巡查回合锁在被巡查的话题；总管回合不许在主群顶层 @ bot。
-  if (currentTurnId?.startsWith(SECRETARY_TURN_PREFIX) && s.larkAppId) {
-    const { botEntries: secBotEntries, crossRef: secCrossRef } = loadBotMentionIdentityMap(resolveDataDir(), s.larkAppId);
-    const routing = validateSecretaryRouting({
-      turnId: currentTurnId,
-      mentionOpenIds: mentions.map(m => m.open_id),
-      knownBotOpenIds: knownBotOpenIdsFromCrossRef(secCrossRef, secBotEntries, s.larkAppId),
-      ...(sendInto ? { sendInto } : {}),
-      ...(explicitQuote !== undefined ? { explicitQuote } : {}),
-      sendTopLevel,
-      ...(overrideChatId ? { overrideChatId } : {}),
-      ...(s.chatId ? { sessionChatId: s.chatId } : {}),
-    });
-    if (!routing.ok) { console.error(routing.error); process.exit(2); }
-  }
   let feedbackPolicy: ReturnType<typeof resolveFeedbackPolicyForDelivery>;
   let oncallGroupPolicy: import('./services/oncall-group-policy.js').OncallGroupPolicy | undefined;
   let oncallGroupCard: Record<string, any> | undefined;
@@ -16027,7 +15962,7 @@ async function cmdSend(
   // at BOTH mention sources: explicit --mention/--mention-back (blocked here) AND
   // the prose @Name auto-injection further down (dropped there) — so a prose
   // `@OtherSubBot` can't slip past after this explicit guard already ran.
-  let dispatchReg: Record<string, { orchChatId?: string; bots?: string[] }> = {};
+  let dispatchReg: Record<string, { orchChatId?: string; orchAppId?: string; targetChatId?: string; bots?: string[] }> = {};
   try {
     const regPath = join(dataDir, 'orchestrate-dispatch.json');
     if (existsSync(regPath)) dispatchReg = JSON.parse(readFileSync(regPath, 'utf-8'));
@@ -16672,6 +16607,32 @@ async function cmdSend(
       }
     } catch { /* best-effort */ }
 
+    const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
+    const topicRoot = threadRootForReachability(reachabilityTarget);
+    const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
+    const allowedHumanOpenIds = new Set<string>();
+    if (topicRoot && coordinator && !noMention) {
+      try {
+        // 秘书规则 3 要求 delivered / waiting_you 时在派单话题 @ 主人。只放行这个 App
+        // 当前已开启绑定的主人；未绑定、已关闭或绑定不可读时都维持原真人 @ 清洗。
+        const { getBinding } = await import('./secretary-v2/bindings.js');
+        const binding = getBinding(dataDir, appId);
+        if (binding?.status === 'on') allowedHumanOpenIds.add(binding.ownerOpenId);
+      } catch { /* no readable active binding → keep the original scrub */ }
+    }
+    const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
+      knownBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
+      listChatBotOpenIds: async () => {
+        // 只认飞书实时的群 Bot 成员接口：/introduce、/grant 记下的"观察到的 Bot"可能其实是真人。
+        const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
+        return (await listCurrentChatBotMembers(appId, targetChatId)).map(bot => bot.openId).filter(Boolean);
+      } });
+    const droppedNotice = droppedTopicMentionsNotice(topicMentions.dropped, mentions);
+    if (droppedNotice) console.error(droppedNotice);
+
+    text = topicMentions.text;
+    customCard = topicMentions.card;
+    mentions.splice(0, mentions.length, ...topicMentions.mentions);
     const explicitKnownBotMention = hasKnownBotMention(text, mentions, botEntries, crossRef, appId);
     // A topic opened by `botmux dispatch` returns its result through
     // `botmux report --dispatch-root`; @-ing the dispatcher here instead starts
@@ -16714,7 +16675,6 @@ async function cmdSend(
         );
       }
     }
-    const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
     const suppressImplicitReplyTarget = shouldSuppressImplicitReplyTarget({
       explicitQuote,
       mentionOpenIds: mentions.map(m => m.open_id),
@@ -16735,7 +16695,7 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention)
+    const footerAddressing = (sendTopLevel || noMention || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17514,9 +17474,11 @@ async function cmdSend(
         + `（附件是独立消息，主消息 ${messageId} 上查不到它们）`,
       );
     }
-    const atSummary = mentions.length > 0
+    const atSummary = (mentions.length > 0
       ? `@${mentions.map(m => m.name || m.open_id).join(',')}`
-      : '未@任何人';
+      : '未@任何人')
+      // 调用方常只看输出末尾几行：被话题规则去掉的 @ 要在这一行和 JSON 里都能看到。
+      + (topicMentions.dropped.length ? ` ｜ 已去掉 ${topicMentions.dropped.length} 个真人 @（见 droppedMentions）` : '');
     console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}`);
     // Sentinel guidance is surfaced HERE — in the send-success output the model
     // reads back — rather than only in the injected system prompt. A model only
@@ -17616,6 +17578,7 @@ async function cmdSend(
       sessionId: sid,
       quotedMessageId: primaryQuotedId,
       mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
+      ...(droppedNotice ? { droppedMentions: { ids: topicMentions.dropped, reason: droppedNotice } } : {}),
       ...(deferredTopicRootMessageIdForOutput
         ? { deferredTopicRootMessageId: deferredTopicRootMessageIdForOutput, turnId: currentTurnId }
         : {}),
@@ -18142,6 +18105,8 @@ async function postCurrentSessionDaemonRoute(input: {
    *  omitted = read the current capability for this request (legacy callers). */
   originClaim?: ManagedOriginCapabilityClaim | null;
   signal?: AbortSignal;
+  /** 宿主 HMAC 通道也附上本回合 capability（只证明宿主不够、要绑定到具体活体回合的路由用）。 */
+  requireOriginClaim?: boolean;
 }): Promise<Response> {
   const relayDir = process.env.BOTMUX_SEND_RELAY;
   let hostSecret: string | undefined;
@@ -18153,10 +18118,21 @@ async function postCurrentSessionDaemonRoute(input: {
   const port = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!port) throw new Error('当前 Bot daemon 不在线');
   if (hostSecret) {
+    const hostClaim = input.requireOriginClaim
+      ? readManagedOriginCapability(resolveDataDir(), input.sessionId, relayDir, process.env.BOTMUX_ORIGIN_CHANNEL_ID)
+      : undefined;
     return fetchDaemonIpc(port, input.path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: input.sessionId, ...input.body }),
+      body: JSON.stringify({
+        sessionId: input.sessionId,
+        ...input.body,
+        ...(hostClaim ? {
+          originCapability: hostClaim.capability,
+          originTurnId: hostClaim.turnId,
+          originDispatchAttempt: hostClaim.dispatchAttempt,
+        } : {}),
+      }),
       signal: input.signal,
     }, hostSecret);
   }
@@ -18420,7 +18396,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 用法:
   新开话题派活:
     botmux dispatch --title "子项目标题" --bot-app <larkAppId[:角色]> [--bot-app ...] \\
-        [--brief "简报" | --brief-file <path>] [--repo <工作目录>] [--standby]
+        [--brief "简报" | --brief-file <path|->] [--repo <工作目录>] [--standby]
   往已有话题追加（激活待命 bot / 追加协调）:
     botmux dispatch --into <话题根消息id> --bot-app <larkAppId[:角色]> (--brief ... | --brief-file ...)
   在已有话题、指定目录里换一个全新会话（关掉该话题正在跑的会话，不派简报）:
@@ -18453,7 +18429,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         发送后等待目标 session 接单确认；不支持 --repo 管理命令
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
   --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可显式调整活跃 Codex App turn
-  --brief-file <path>   从文件读取简报
+  --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
   --result-delivery <mode>  结果投递：relay（默认）|publish|publish-and-relay|reply（原话题直回）
   --steer               在简报前注入通用 @steer 指令；普通 dispatch 默认仍进入 Queue
   --session-mode <m>    resume|fresh，仅配合 --into，见上方说明
@@ -18541,7 +18517,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const suppressScheduleCreate = dispatchArgs.noDelegates?.includes('schedule:create') === true;
 
   let brief = dispatchArgs.brief ?? '';
-  if (briefFile) {
+  if (briefFile === '-') {
+    brief = readFileSync(0, 'utf-8');
+  } else if (briefFile) {
     if (!existsSync(briefFile)) { console.error(`文件不存在: ${briefFile}`); process.exit(1); }
     brief = readFileSync(briefFile, 'utf-8');
   }
@@ -18692,12 +18670,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const dispatchTurnId = dispatchContext?.sessionId === dispatchOrigin.sessionId
     ? dispatchContext.turnId : undefined;
   const dispatchTurn = pickTurnReplyTarget(dispatchOrigin, dispatchTurnId);
-  // 话题巡查回合只能往被巡查的那个话题里派 / 追加，不能另开话题或派到别的话题。
-  const patrolRoot = parseSecretaryPatrolRoot(dispatchTurnId);
-  if (patrolRoot && dispatchArgs.into !== patrolRoot) {
-    console.error(`botmux dispatch refused: 这是话题巡查回合，只能 --into ${patrolRoot}（被巡查的话题）。别的话题或主群的事用 botmux secretary report --escalate 交给总管。`);
-    process.exit(2);
-  }
   const dispatchSourceAppId = dispatchOrigin.larkAppId!;
   const dispatchSource = resolveSendTarget({
     topLevel: false, chatScope: (dispatchOrigin.scope ?? 'thread') === 'chat', chatId: dispatchOrigin.chatId,
@@ -18784,6 +18756,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     if (!parsedBotApps.some(item => item.appId === targetAppId)) parsedBotApps.push({ appId: targetAppId, role });
   }
+
+  const dispatchRoute = (path: string, body: Record<string, unknown>) => postCurrentSessionDaemonRoute({
+    path, sessionId: sid, larkAppId: appId, originClaim: dispatchOriginClaim, body,
+  });
 
   if (resultDelivery !== 'relay' && (standby || botSpecs.length > 0 || parsedBotApps.length === 0
     || parsedBotApps.some(item => botConfigs.find(cfg => cfg.larkAppId === item.appId)?.promptInjection === 'none'))) {
@@ -18893,28 +18869,36 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   let appBots: Array<{ openId: string; name?: string; role?: string }> = [];
   if (parsedBotApps.length > 0) {
-    const appIds = parsedBotApps.map(item => item.appId);
-    const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(appId, targetChatId, appIds);
-    if (!resolved.ok) {
-      const timeoutHint = resolved.timeoutMs !== undefined
-        ? `\n群成员实时查询在 ${resolved.timeoutMs}ms 内未返回；网络较慢时可调大环境变量 BOTMUX_LARK_LIST_BOTS_API_TIMEOUT_MS（毫秒）后重试。`
-        : '';
-      console.error(`dispatch 协作身份解析失败: ${resolved.error}: ${resolved.message}${timeoutHint}`);
-      process.exit(1);
-    }
-    let botInfo: Array<{ larkAppId: string; botName: string | null }> = [];
+    const resolveLocalBots = async (appIds: string[]) => {
+      const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(appId, targetChatId, appIds);
+      if (!resolved.ok) {
+        const timeoutHint = resolved.timeoutMs !== undefined
+          ? `\n群成员实时查询在 ${resolved.timeoutMs}ms 内未返回；网络较慢时可调大环境变量 BOTMUX_LARK_LIST_BOTS_API_TIMEOUT_MS（毫秒）后重试。`
+          : '';
+        console.error(`dispatch 协作身份解析失败: ${resolved.error}: ${resolved.message}${timeoutHint}`);
+        process.exit(1);
+      }
+      let botInfo: Array<{ larkAppId: string; botName: string | null }> = [];
+      try {
+        const raw = JSON.parse(readFileSync(join(resolveDataDir(), 'bots-info.json'), 'utf-8'));
+        botInfo = normalizeBotsInfoRouteEntries(raw);
+      } catch { /* strict resolver already validated names; display can fall back to app id */ }
+      const byAppId = new Map(resolved.mappings.map(mapping => [mapping.larkAppId, mapping.subjectOpenId]));
+      return appIds.map(targetAppId => ({
+        appId: targetAppId,
+        openId: byAppId.get(targetAppId)!,
+        name: botInfo.find(info => info.larkAppId === targetAppId)?.botName ?? targetAppId,
+      }));
+    };
     try {
-      const raw = JSON.parse(readFileSync(join(resolveDataDir(), 'bots-info.json'), 'utf-8'));
-      botInfo = normalizeBotsInfoRouteEntries(raw);
-    } catch { /* strict resolver already validated names; display can fall back to app id */ }
-    const byAppId = new Map(resolved.mappings.map(mapping => [mapping.larkAppId, mapping.subjectOpenId]));
-    appBots = parsedBotApps.map(item => ({
-      openId: byAppId.get(item.appId)!,
-      name: botInfo.find(info => info.larkAppId === item.appId)?.botName ?? item.appId,
-      role: item.role,
-    }));
-    try {
+      const appIds = parsedBotApps.map(item => item.appId);
+      const resolvedBots = await resolveLocalBots(appIds);
       await ensureLocalBotCollaboration(targetChatId, [appId, ...appIds]);
+      appBots = resolvedBots.map(bot => ({
+        openId: bot.openId,
+        name: bot.name,
+        role: parsedBotApps.find(item => item.appId === bot.appId)?.role,
+      }));
     } catch (err: any) {
       console.error(`dispatch 协作授权未就绪，未发送任务: ${err?.message ?? err}`);
       process.exit(1);
@@ -18930,13 +18914,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const { readRoleDispatchCompletionEnabled } = await import('./core/role-resolver.js');
   const sameTopicSendEnabled = readRoleDispatchCompletionEnabled(appId, targetChatId);
   const exactReportRootEnabled = parsedBotApps.length > 0 && legacyBots.length === 0;
-  const briefWithCompletionProtocol = (dispatchRootId: string): string => buildDispatchCompletionBrief({
-    brief,
-    dispatchRootId,
-    exactReportRootEnabled,
-    sameTopicSendEnabled,
-    resultDelivery: resultDelivery as 'relay' | 'publish' | 'publish-and-relay' | 'reply',
-  });
   // `--into` 验签先行：命中指向本调用方的已签名绑定时保留精确回报协议；
   // 未绑定时，仅跨话题 legacy `--bot` 保留兼容协议，同话题或 `--bot-app` 不再追加无效的 `--dispatch-root`。
   // chat-scope 只信新鲜进程树 marker / protected claim 的精确 turnId；宿主 watcher
@@ -18965,7 +18942,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   try {
     built = buildDispatchMessages({
       title: title.trim() || '子项目',
-      brief: appendIntoCompletionProtocol ? briefWithCompletionProtocol(intoRoot!) : brief,
+      brief,
       bots,
     });
   } catch (err: any) {
@@ -19055,18 +19032,34 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     if (operation.state !== 'awaiting_proof') process.exitCode = 1;
     return;
   }
-  const intoBriefJson = intoRoot
-    ? JSON.stringify({ zh_cn: { title: '', content: built.threadContent } })
-    : undefined;
+  // The kickoff is rebuilt per root: an exact-root dispatch posts the brief
+  // only and asks the source daemon to bind the completion protocol to that
+  // message as hidden turn context; `content` keeps the inline footer for an
+  // older daemon (and for legacy --bot targets, which may be cross-machine).
+  const kickoffDelivery = (dispatchRootId: string) => buildDispatchKickoffDelivery({
+    title: title.trim() || '子项目',
+    brief,
+    bots,
+    dispatchRootId,
+    exactReportRootEnabled,
+    sameTopicSendEnabled,
+    resultDelivery: resultDelivery as 'relay' | 'publish' | 'publish-and-relay' | 'reply',
+  });
 
-  const deliverKickoff = async (rootId: string, content: string): Promise<string> => {
-    const response = await postCurrentSessionDaemonRoute({
-      path: DISPATCH_USER_DELIVERY_ROUTE, sessionId: sid, larkAppId: appId, originClaim: dispatchOriginClaim,
-      body: { rootId, chatId: targetChatId, content,
+  const deliverKickoff = async (rootId: string): Promise<string> => {
+    const full = kickoffDelivery(rootId);
+    // An unverified `--into` root gets the plain brief: no inline footer and no
+    // hidden protocol, so the worker is never told to report to a root that
+    // does not route back to this caller.
+    const delivery = rootId === intoRoot && !appendIntoCompletionProtocol
+      ? { ...full, content: full.visibleContent, completionProtocol: undefined }
+      : full;
+    const response = await dispatchRoute(DISPATCH_USER_DELIVERY_ROUTE,
+      { rootId, chatId: targetChatId, content: delivery.content, visibleContent: delivery.visibleContent,
+        ...(delivery.completionProtocol ? { completionProtocol: delivery.completionProtocol } : {}),
         targetAppIds: parsedBotApps.map(item => item.appId), hasLegacyBots: legacyBots.length > 0,
         ...(delegateScheduleCreate ? { delegateScheduleCreate: true } : {}),
-        ...(suppressScheduleCreate ? { suppressScheduleCreate: true } : {}) },
-    });
+        ...(suppressScheduleCreate ? { suppressScheduleCreate: true } : {}) });
     const result: any = await response.json();
     if (!response.ok || result?.ok !== true || typeof result.messageId !== 'string') {
       if (result?.error === 'task_consent_pending') {
@@ -19077,7 +19070,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         throw Object.assign(new Error('发起人已拒绝或撤销本任务授权。'),
           { code: 'TASK_CONSENT_DENIED', rootId });
       }
-      throw new Error(`dispatch delivery failed: ${result?.error ?? response.status}`);
+      throw new Error(dispatchDeliveryFailure(result, response.status));
     }
     return result.messageId;
   };
@@ -19125,7 +19118,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // --into: append into an existing thread (activate standby bots / coordinate).
     if (intoRoot) {
       const sentAtMs = Date.now();
-      const kickoffId = await deliverKickoff(intoRoot, intoBriefJson!);
+      const kickoffId = await deliverKickoff(intoRoot);
       const acceptance = parsedBotApps.length > 0
         ? await waitForExactDispatchAcceptance({
             targetAppIds: parsedBotApps.map(item => item.appId),
@@ -19202,27 +19195,21 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // Ask the owning daemon to create the seed and persist the HMAC-bound
     // report target as one trusted host-side action. The CLI never supplies a
     // pre-existing registry key that another co-tenant session could claim.
-    const registration = await postCurrentSessionDaemonRoute({
-      path: DISPATCH_REPORT_REGISTER_ROUTE,
-      sessionId: sid,
-      larkAppId: s.larkAppId,
-      originClaim: dispatchOriginClaim,
-      body: {
-        seedText: built.seedText,
-        ...(resultDelivery === 'reply' ? { resultDelivery: 'reply' } : {}),
-        targetChatId,
-        targetAppIds: parsedBotApps.map(item => item.appId),
-        acceptanceRequested: !standby && parsedBotApps.length > 0,
-        hasLegacyBots: legacyBots.length > 0,
-        title: title.trim(),
-        bots: built.mentionedOpenIds,
-        purpose: brief,
-        owners: bots.map(bot => bot.name ?? bot.openId),
-        ...(requestedLaunch && effectiveRuntime ? {
-          requestedLaunch,
-          effectiveRuntime,
-        } : {}),
-      },
+    const registration = await dispatchRoute(DISPATCH_REPORT_REGISTER_ROUTE, {
+      seedText: built.seedText,
+      ...(resultDelivery === 'reply' ? { resultDelivery: 'reply' } : {}),
+      targetChatId,
+      targetAppIds: parsedBotApps.map(item => item.appId),
+      acceptanceRequested: !standby && parsedBotApps.length > 0,
+      hasLegacyBots: legacyBots.length > 0,
+      title: title.trim(),
+      bots: built.mentionedOpenIds,
+      purpose: brief,
+      owners: bots.map(bot => bot.name ?? bot.openId),
+      ...(requestedLaunch && effectiveRuntime ? {
+        requestedLaunch,
+        effectiveRuntime,
+      } : {}),
     });
     const registrationBody: any = await registration.json().catch(() => ({}));
     if (!registration.ok || registrationBody?.ok !== true) {
@@ -19252,23 +19239,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     let kickoffId: string | undefined;
     let acceptance: Awaited<ReturnType<typeof waitForExactDispatchAcceptance>> | undefined;
     if (!standby) {
-      // The seed is now known. Rebuild this turn's kickoff with an immutable
+      // The seed is now known. Build this turn's kickoff with an immutable
       // report command bound to that exact registry key; do not rely on the
       // resident chat-scope session's mutable latest reply alias.
-      const kickoffBuilt = buildDispatchMessages({
-        title: title.trim() || '子项目',
-        brief: briefWithCompletionProtocol(seedId),
-        bots,
-      });
-      const kickoffBriefJson = JSON.stringify({ zh_cn: { title: '', content: kickoffBuilt.threadContent } });
       const sentAtMs = Date.now();
-      kickoffId = await deliverKickoff(seedId, kickoffBriefJson);
+      const deliveredKickoffId = await deliverKickoff(seedId);
+      kickoffId = deliveredKickoffId;
       if (parsedBotApps.length > 0) {
         acceptance = await waitForExactDispatchAcceptance({
           targetAppIds: parsedBotApps.map(item => item.appId),
           chatId: targetChatId,
           threadRootId: seedId,
-          turnId: kickoffId,
+          turnId: deliveredKickoffId,
           sentAtMs,
         });
       }
@@ -19903,8 +19885,9 @@ async function cmdReport(rest: string[]): Promise<void> {
           ...(reportDelivery !== 'relay' ? { delivery: reportDelivery } : {}),
           ...(publishTo ? { publishTo } : {}),
           // #2262: if the orchestrator provably never gets the relay, publish it
-          // in this dispatch thread instead of losing it. Only a named root makes
-          // a registry miss a failure; an implicit miss is an ordinary report.
+          // in this dispatch thread instead of losing it. A named root asserts a
+          // dispatch; for an implicit root the daemon decides from its own
+          // evidence (a bound dispatch kickoff in this topic).
           ...(reportDelivery === 'relay' ? {
             relayFallback: 'publish',
             ...(explicitDispatchRoot ? { explicitDispatchRoot: true } : {}),
@@ -19930,11 +19913,11 @@ async function cmdReport(rest: string[]): Promise<void> {
     const relayFallback = reportDelivery === 'relay'
       && triggerBody?.relayFallback && typeof triggerBody.relayFallback === 'object'
       ? triggerBody.relayFallback : undefined;
-    if (response.status === 404
-      && triggerBody?.error === 'dispatch_target_unavailable'
-      && !explicitDispatchRoot) {
-      // Ordinary topic/chat turn, not a registered dispatch.
-    } else if (relayFallback) {
+    // Order matters: a relayFallback object means the daemon judged this a
+    // dispatch topic (named root, or a bound dispatch kickoff in this topic) and
+    // attempted the marked card. Its outcome is final — success, or a hard
+    // failure — and must never fall through to an ordinary @ report here.
+    if (relayFallback) {
       const relayFailure = {
         reason: relayFallback.reason,
         status: relayFallback.relayStatus,
@@ -19982,6 +19965,10 @@ async function cmdReport(rest: string[]): Promise<void> {
         publicationTarget,
       }));
       return;
+    } else if (response.status === 404
+      && triggerBody?.error === 'dispatch_target_unavailable'
+      && !explicitDispatchRoot) {
+      // Ordinary topic/chat turn, not a dispatch: placed below as a normal report.
     } else if (!response.ok || triggerBody?.ok !== true) {
       console.error(JSON.stringify({ success: false, error: triggerBody?.error ?? `HTTP ${response.status}`,
         ...(triggerBody?.publishedMessageId ? { publishedMessageId: triggerBody.publishedMessageId } : {}),
@@ -20567,6 +20554,11 @@ botmux create-group — 用一组机器人新建飞书群
   }
   if (result.invalidBotIds.length > 0) {
     console.error(`⚠️  飞书拒绝邀请的 bot: ${result.invalidBotIds.join(', ')}`);
+  }
+  if (result.botCountMismatch) {
+    const { expected, actual } = result.botCountMismatch;
+    console.error(`⚠️  邀请都返回成功，但回读群里只有 ${actual} 个 bot（应为 ${expected}，含建群 bot）。`
+      + `请用 botmux bots list 在群内核对谁没进来，再在群里用 /invite 补人；不要重建群。`);
   }
   if (result.invalidUserIds.length > 0) {
     console.error(`⚠️  飞书拒绝邀请的 user: ${result.invalidUserIds.join(', ')}`);
@@ -22179,9 +22171,10 @@ async function cmdBots(sub: string, rest: string[]): Promise<void> {
 botmux bots — 机器人协作花名册 / 团队补人
 
 子命令:
-  bots list [--scope chat|team] [--team <id>] [--session-id ID]
+  bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]
              列出机器人。默认 chat scope：当前飞书群内的 bot（含 open_id、能力标签、能否可靠 @到）；
              --scope team：跨机列出同团队、已 opt-in 的 agent（按专长发现，供拉群 / 补人）。
+             --scope federation：列出 federation 成员的公开执行信息，不含凭证，也不授予派单权限。
   bots invite --chat <chatId> --team <id> --agent <appId>...
              往「已存在的团队群」补人：把同团队、已 opt-in 的 agent + 各自 owner 一起拉进。
 
@@ -22199,7 +22192,7 @@ botmux bots — 机器人协作花名册 / 团队补人
   }
 
   if (sub !== 'list' && sub !== 'ls' && sub !== '') {
-    console.error('用法: botmux bots list [--scope chat|team] [--team <id>] [--session-id ID]');
+    console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]');
     console.error('      botmux bots invite --chat <chatId> --team <id> --agent <appId>...');
     console.error('（完整说明见 botmux bots --help）');
     process.exit(1);
@@ -22213,8 +22206,13 @@ botmux bots — 机器人协作花名册 / 团队补人
     await cmdBotsListTeam(rest);
     return;
   }
+  if (scope === 'federation') {
+    const { federationBotsList } = await import('./cli/federation-bots-list.js');
+    console.log(JSON.stringify(await federationBotsList(config.session.dataDir), null, 2));
+    return;
+  }
   if (scope !== 'chat') {
-    console.error(`未知 --scope "${scope}"（仅支持 chat | team）`);
+    console.error(`未知 --scope "${scope}"（仅支持 chat | team | federation）`);
     process.exit(1);
   }
 
@@ -24189,8 +24187,29 @@ switch (command) {
   }
   case 'clone': await cmdClone(process.argv.slice(3)); break;
   case 'secretary': {
-    const { runSecretaryCommand } = await import('./cli/secretary-command.js');
-    process.exitCode = await runSecretaryCommand(process.argv.slice(3));
+    const { parseSecretaryV2Args, SECRETARY_V2_ROUTE, SECRETARY_V2_USAGE } = await import('./secretary-v2/cli.js');
+    const argv = process.argv.slice(3);
+    if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
+      console.log(SECRETARY_V2_USAGE);
+      break;
+    }
+    try {
+      const action = parseSecretaryV2Args(argv, () => readFileSync(0, 'utf8'));
+      const sessionId = process.env.BOTMUX_SESSION_ID;
+      const appId = process.env.BOTMUX_LARK_APP_ID;
+      if (!sessionId || !appId) throw new Error('botmux secretary 只能在 botmux 会话里使用（缺少 BOTMUX_SESSION_ID）');
+      const response = await postCurrentSessionDaemonRoute({ path: SECRETARY_V2_ROUTE, sessionId, larkAppId: appId, body: action, requireOriginClaim: true });
+      const result = await response.json() as { ok?: boolean; text?: string; error?: string; message?: string };
+      if (!response.ok || !result.ok) {
+        console.error(`${result.error ?? `HTTP ${response.status}`}${result.message && result.message !== result.error ? `: ${result.message}` : ''}`);
+        process.exitCode = 1;
+        break;
+      }
+      console.log(result.text ?? 'ok');
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     break;
   }
   case 'start':   await runFleetMutationCommand('start', cmdStart); break;
