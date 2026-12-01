@@ -766,6 +766,7 @@ export class HostTerminalWorkspace {
   private host: HTMLElement | null = null;
   private listeners = new Set<Listener>();
   private webglOrder: HostTerminalView[] = [];
+  private closing = new Map<HostTerminalView, Promise<void>>();
   private synced = false;
   private visibilityBound = false;
 
@@ -838,7 +839,7 @@ export class HostTerminalWorkspace {
       });
       // 创建请求在途时标签已被关掉：服务端刚起的终端也一并关掉，别留到空闲回收。
       if (!this.views.includes(view)) {
-        void this.closeRemote(terminal.id);
+        void this.closeRemote(terminal.id).catch(() => { /* Closed before the server assigned an ID. */ });
         return;
       }
       // 创建请求在途时选择器触发的同步可能已经把这个终端接回来了：留那一个，丢掉占位。
@@ -869,19 +870,37 @@ export class HostTerminalWorkspace {
     }
   }
 
+  isClosing(view: HostTerminalView): boolean {
+    return this.closing.has(view);
+  }
+
   async close(view: HostTerminalView): Promise<void> {
+    const pending = this.closing.get(view);
+    if (pending) return pending;
+    if (!this.views.includes(view)) return;
     const id = view.id;
-    this.removeView(view);
-    if (id && view.status !== 'exited') await this.closeRemote(id);
+    if (!id || view.status === 'exited') {
+      this.removeView(view);
+      return;
+    }
+    const request = this.closeRemote(id)
+      .catch(error => {
+        // A WebSocket exit frame also confirms this process is gone.
+        if (view.status !== 'exited') throw error;
+      })
+      .then(() => this.removeView(view))
+      .finally(() => { this.closing.delete(view); this.emit(); });
+    this.closing.set(view, request);
+    this.emit();
+    return request;
   }
 
   private async closeRemote(id: string): Promise<void> {
-    try {
-      await api(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
-        method: 'POST',
-        headers: controlCsrfHeaders(),
-      });
-    } catch { /* 服务端会按空闲回收 */ }
+    const result = await api<{ ok?: boolean }>(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
+      method: 'POST',
+      headers: controlCsrfHeaders(),
+    });
+    if (result.ok !== true) throw new Error('unconfirmed_terminal_close');
   }
 
   activate(uid: string): void {
