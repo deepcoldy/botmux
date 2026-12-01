@@ -1314,6 +1314,21 @@
   background: var(--fh-canvas);
 }
 
+.fh-drawer-back,
+.fh-drawer-retry {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fh-drawer-retry {
+  display: block;
+  margin: 8px auto 0;
+}
+
 .fh-drawer-status {
   padding: 24px 0;
   text-align: center;

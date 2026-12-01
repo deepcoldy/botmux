@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { botAvatarHtml, t, ui } from '../ui.js';
 import { historySenderKey } from '../sessions.js';
 import { FeishuCardRenderer } from './FeishuCardRenderer.js';
@@ -22,6 +22,7 @@ interface MergeForwardOverlayState {
   loading: boolean;
   messages: HistoryMessageItem[];
   error?: string;
+  unavailable?: boolean;
 }
 
 function resolveSenderDisplay(
@@ -311,19 +312,25 @@ export interface FeishuHistoryViewProps {
 }
 
 export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Element {
+  return <SessionHistoryContent key={props.sessionId} {...props} />;
+}
+
+function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element {
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [mergeForward, setMergeForward] = useState<MergeForwardOverlayState | null>(null);
+  const [parents, setParents] = useState<Array<{ view: MergeForwardOverlayState; scrollTop: number }>>([]);
+  const drawerBody = useRef<HTMLDivElement>(null);
+  const restoreScroll = useRef(0);
   const mergeCacheRef = useRef<Map<string, HistoryMessageItem[]>>(new Map());
+  const latestReads = useRef(new Map<string, MergeForwardOverlayState>());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    mergeCacheRef.current.clear();
-    setMergeForward(null);
-    setLightbox(null);
-    setHighlightedId(null);
-  }, [props.sessionId]);
+  useLayoutEffect(() => {
+    if (drawerBody.current) drawerBody.current.scrollTop = restoreScroll.current;
+    restoreScroll.current = 0;
+  }, [mergeForward?.messageId]);
 
   useEffect(() => () => {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
@@ -371,7 +378,9 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
       setMergeForward({ messageId, title: label, loading: false, messages: cached });
       return;
     }
-    setMergeForward({ messageId, title: label, loading: true, messages: [] });
+    const pending = { messageId, title: label, loading: true, messages: [] };
+    latestReads.current.set(messageId, pending);
+    setMergeForward(pending);
     void (async () => {
       try {
         const res = await fetch(
@@ -379,20 +388,22 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
         );
         const body = await res.json().catch(() => ({}));
         if (!res.ok || body?.ok === false) {
-          setMergeForward(prev => prev?.messageId === messageId
-            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status) }
+          setMergeForward(prev => prev === pending
+            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status), unavailable: res.status === 404 }
             : prev);
           return;
         }
         const items = Array.isArray(body?.messages) ? body.messages as HistoryMessageItem[] : [];
-        mergeCacheRef.current.set(messageId, items);
-        setMergeForward(prev => prev?.messageId === messageId
+        if (latestReads.current.get(messageId) === pending) mergeCacheRef.current.set(messageId, items);
+        setMergeForward(prev => prev === pending
           ? { messageId, title: label, loading: false, messages: items }
           : prev);
       } catch (err) {
-        setMergeForward(prev => prev?.messageId === messageId
+        setMergeForward(prev => prev === pending
           ? { messageId, title: label, loading: false, messages: [], error: String(err) }
           : prev);
+      } finally {
+        if (latestReads.current.get(messageId) === pending) latestReads.current.delete(messageId);
       }
     })();
   }, [props.sessionId]);
@@ -443,7 +454,7 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                 messageById={messageById}
                 onJumpToMessage={handleJumpToMessage}
                 onOpenLightbox={setLightbox}
-                onOpenMergeForward={handleOpenMergeForward}
+                onOpenMergeForward={(id, title) => { setParents([]); handleOpenMergeForward(id, title); }}
               />
             </div>
           );
@@ -460,6 +471,14 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
         >
           <div className="fh-drawer-panel">
             <div className="fh-drawer-head">
+              {parents.length > 0 && (
+                <button type="button" className="fh-drawer-back" onClick={() => {
+                  const parent = parents[parents.length - 1]!;
+                  restoreScroll.current = parent.scrollTop;
+                  setParents(parents.slice(0, -1));
+                  setMergeForward(parent.view);
+                }}>{t('sessions.history.mergeForwardBack')}</button>
+              )}
               <strong className="fh-drawer-title">{mergeForward.title}</strong>
               <button
                 type="button"
@@ -470,12 +489,18 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                 ×
               </button>
             </div>
-            <div className="fh-drawer-body">
+            <div className="fh-drawer-body" ref={drawerBody}>
               {mergeForward.loading ? (
                 <div className="fh-drawer-status">{t('sessions.history.mergeForwardLoading')}</div>
               ) : mergeForward.error ? (
                 <div className="fh-drawer-status is-error">
-                  {t('sessions.history.mergeForwardFail')}: {mergeForward.error}
+                  {parents.length > 0 && mergeForward.unavailable
+                    ? t('sessions.history.mergeForwardNestedUnavailable')
+                    : `${t('sessions.history.mergeForwardFail')}: ${mergeForward.error}`}
+                  <button type="button" className="fh-drawer-retry"
+                    onClick={() => handleOpenMergeForward(mergeForward.messageId, mergeForward.title)}>
+                    {t('sessions.history.mergeForwardRetry')}
+                  </button>
                 </div>
               ) : mergeForward.messages.length === 0 ? (
                 <div className="fh-drawer-status">{t('sessions.history.mergeForwardEmpty')}</div>
@@ -484,7 +509,13 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                   sessionId={props.sessionId}
                   messages={mergeForward.messages}
                   onOpenLightbox={setLightbox}
-                  onOpenMergeForward={handleOpenMergeForward}
+                  onOpenMergeForward={(id, title) => {
+                    if (id === mergeForward.messageId) return;
+                    const prior = parents.findIndex(parent => parent.view.messageId === id);
+                    const scrollTop = drawerBody.current?.scrollTop ?? 0;
+                    setParents(prior < 0 ? [...parents, { view: mergeForward, scrollTop }] : parents.slice(0, prior));
+                    handleOpenMergeForward(id, title);
+                  }}
                 />
               )}
             </div>
