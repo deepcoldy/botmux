@@ -256,7 +256,7 @@ import {
 import {
   PROTECTED_HTTP_EGRESS_SOCKET_ENV,
 } from './protected-http-egress-host.js';
-import { resolveSessionEnv, type ResolvedSessionEnv } from './session-env-resolve.js';
+import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
@@ -10694,7 +10694,7 @@ export function resolveSessionEnvForSession(
   const resolved = resolveSessionEnv({
     bot: botCfg,
     backendType,
-    skipBotSet: !!(ds.session?.cliLaunchSnapshot || ds.session?.cliInstanceBinding),
+    skipBotSet: sessionSkipsBotEnvSet(ds.session),
     // Same session facts the worker's usesLarkToolBinding sees.
     facts: {
       larkBindingOff: !larkToolBindingEffective({
