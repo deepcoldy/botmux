@@ -16,6 +16,7 @@ import {
   fetchDaemonIpc,
   loadDaemonIpcSecret,
 } from '../core/daemon-ipc-auth.js';
+import { loadBotConfigsCached } from '../bot-registry.js';
 import {
   listOnlineDaemons,
   type OnlineDaemonInfo,
@@ -60,6 +61,8 @@ export interface ObserveFetchDependencies {
   dataDir?: string;
   fetch?: DaemonIpcFetch;
   discover?: (dataDir?: string) => OnlineDaemonInfo[];
+  /** 本机 bots.json 是否配置了这个 Bot；读不到配置时返回 undefined（不下结论）。 */
+  hostedLocally?: (larkAppId: string) => boolean | undefined;
   timeoutMs?: number;
 }
 
@@ -71,6 +74,20 @@ interface DaemonProbeContext {
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+const NOT_HOSTED_HERE_ERROR = '这个 Bot 不在本机运行（多半在别的机器上），本机无法观察它的会话；不代表它离线。要判断它是否在工作，请看它在群里的回复。';
+
+function defaultHostedLocally(larkAppId: string): boolean | undefined {
+  try { return loadBotConfigsCached().some(bot => bot.larkAppId === larkAppId); } catch { return undefined; }
+}
+
+/** 指定 Bot 在本机没有在线 daemon 时的探针：本机根本没配置它就说「不在本机」，否则才是离线。 */
+export function missingDaemonProbe(larkAppId: string, dependencies: Pick<ObserveFetchDependencies, 'hostedLocally'> = {}): ObserveProbe {
+  const hosted = (dependencies.hostedLocally ?? defaultHostedLocally)(larkAppId);
+  return hosted === false
+    ? { status: 'not_hosted_here', source: 'daemon-ipc', larkAppId, error: NOT_HOSTED_HERE_ERROR }
+    : { status: 'daemon_offline', source: 'daemon-ipc', larkAppId };
+}
 
 function nowFn(dependencies: ObserveFetchDependencies): () => number {
   return dependencies.now ?? Date.now;
@@ -150,11 +167,7 @@ export async function fetchObserveSnapshotImplementation(
       observedAt,
       daemons: [{
         larkAppId: options.larkAppId,
-        probe: {
-          status: 'daemon_offline',
-          source: 'daemon-ipc',
-          larkAppId: options.larkAppId,
-        },
+        probe: missingDaemonProbe(options.larkAppId, dependencies),
         sessions: [],
       }],
     };
@@ -253,11 +266,7 @@ export async function fetchObserveSessionImplementation(
     : online;
 
   if (options.larkAppId && targets.length === 0) {
-    return synthesizeMissingSession(sessionId, observedAt, {
-      status: 'daemon_offline',
-      source: 'daemon-ipc',
-      larkAppId: options.larkAppId,
-    });
+    return synthesizeMissingSession(sessionId, observedAt, missingDaemonProbe(options.larkAppId, dependencies));
   }
   if (targets.length === 0) {
     return synthesizeMissingSession(sessionId, observedAt, {
