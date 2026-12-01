@@ -1285,11 +1285,16 @@
 }
 
 .fh-drawer-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 14px;
   font-weight: 600;
 }
 
 .fh-drawer-close {
+  flex: none;
   width: 28px;
   height: 28px;
   border: 0;

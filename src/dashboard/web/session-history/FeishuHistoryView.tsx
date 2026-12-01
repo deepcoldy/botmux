@@ -25,6 +25,37 @@ interface MergeForwardOverlayState {
   unavailable?: boolean;
 }
 
+interface ForwardScrollPosition {
+  top: number;
+  anchor?: { key: string; offset: number };
+}
+
+function captureForwardScrollPosition(body: HTMLDivElement | null): ForwardScrollPosition {
+  const top = body?.scrollTop ?? 0;
+  if (!body) return { top };
+  const bodyTop = body.getBoundingClientRect().top;
+  const items = Array.from(body.querySelectorAll<HTMLElement>('[data-forward-anchor]'));
+  const anchor = items.find(item => item.getBoundingClientRect().bottom > bodyTop + 1) ?? items.at(-1);
+  const key = anchor?.dataset.forwardAnchor;
+  return anchor && key
+    ? { top, anchor: { key, offset: anchor.getBoundingClientRect().top - bodyTop } }
+    : { top };
+}
+
+function applyForwardScrollPosition(body: HTMLDivElement, position: ForwardScrollPosition): void {
+  const anchorKey = position.anchor?.key;
+  const anchor = anchorKey
+    ? Array.from(body.querySelectorAll<HTMLElement>('[data-forward-anchor]'))
+      .find(item => item.dataset.forwardAnchor === anchorKey)
+    : undefined;
+  if (anchor && position.anchor) {
+    const offset = anchor.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    body.scrollTop += offset - position.anchor.offset;
+  } else {
+    body.scrollTop = position.top;
+  }
+}
+
 function resolveSenderDisplay(
   message: HistoryMessageItem,
   ownerOpenId?: string,
@@ -236,17 +267,20 @@ function ForwardedMessageTree(props: {
   onOpenLightbox: (img: LightboxImage) => void;
   onOpenMergeForward: (messageId: string, title?: string) => void;
   depth?: number;
+  path?: string;
 }): React.JSX.Element {
   const depth = props.depth ?? 0;
+  const path = props.path ?? 'root';
   return (
     <div className={`fh-forward-list${depth > 0 ? ' is-nested' : ''}`}>
       {props.messages.map((msg, idx) => {
         const sender = resolveSenderDisplay(msg);
         const msgId = msg.messageId ?? `fwd-${depth}-${idx}`;
+        const itemPath = `${path}.${idx}`;
         const isCard = msg.msgType === 'interactive' || Boolean(msg.card);
         const fallback = String(msg.content ?? '').trim() || `[${msg.msgType ?? 'message'}]`;
         return (
-          <div key={msgId} className="fh-forward-item">
+          <div key={msgId} className="fh-forward-item" data-forward-anchor={itemPath}>
             <MessageAvatar
               name={sender.name}
               isHuman={sender.isHuman}
@@ -268,6 +302,7 @@ function ForwardedMessageTree(props: {
                     onOpenLightbox={props.onOpenLightbox}
                     onOpenMergeForward={props.onOpenMergeForward}
                     depth={depth + 1}
+                    path={itemPath}
                   />
                 </div>
               ) : isCard ? (
@@ -319,17 +354,69 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [mergeForward, setMergeForward] = useState<MergeForwardOverlayState | null>(null);
-  const [parents, setParents] = useState<Array<{ view: MergeForwardOverlayState; scrollTop: number }>>([]);
+  const [parents, setParents] = useState<Array<{ view: MergeForwardOverlayState; scroll: ForwardScrollPosition }>>([]);
   const drawerBody = useRef<HTMLDivElement>(null);
-  const restoreScroll = useRef(0);
+  const restoreScroll = useRef<ForwardScrollPosition | null>(null);
   const mergeCacheRef = useRef<Map<string, HistoryMessageItem[]>>(new Map());
   const latestReads = useRef(new Map<string, MergeForwardOverlayState>());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
-    if (drawerBody.current) drawerBody.current.scrollTop = restoreScroll.current;
-    restoreScroll.current = 0;
+    const position = restoreScroll.current;
+    restoreScroll.current = null;
+    const body = drawerBody.current;
+    if (!position || !body) return;
+
+    let disposed = false;
+    let frame: number | null = null;
+    let observer: ResizeObserver | null = null;
+    const previousOverflowAnchor = body.style.overflowAnchor;
+    body.style.overflowAnchor = 'none';
+    const restore = () => {
+      if (!disposed) applyForwardScrollPosition(body, position);
+    };
+    const scheduleRestore = () => {
+      if (disposed || frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        restore();
+      });
+    };
+    const onContentLayout = () => {
+      restore();
+      scheduleRestore();
+    };
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      body.style.overflowAnchor = previousOverflowAnchor;
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      body.removeEventListener('load', onContentLayout, true);
+      body.removeEventListener('error', onContentLayout, true);
+      body.removeEventListener('wheel', cleanup);
+      body.removeEventListener('touchmove', cleanup);
+      body.removeEventListener('pointerdown', cleanup);
+      body.removeEventListener('keydown', cleanup);
+    };
+
+    restore();
+    scheduleRestore();
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(onContentLayout);
+      const content = body.querySelector('.fh-forward-list') ?? body.firstElementChild;
+      if (content) observer.observe(content);
+    }
+    // Media can settle after the first layout. Keep restoring the stable item
+    // anchor until the reader intentionally interacts or navigation cleans up.
+    body.addEventListener('load', onContentLayout, true);
+    body.addEventListener('error', onContentLayout, true);
+    body.addEventListener('wheel', cleanup, { passive: true });
+    body.addEventListener('touchmove', cleanup, { passive: true });
+    body.addEventListener('pointerdown', cleanup, { passive: true });
+    body.addEventListener('keydown', cleanup);
+    return cleanup;
   }, [mergeForward?.messageId]);
 
   useEffect(() => () => {
@@ -389,7 +476,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
         const body = await res.json().catch(() => ({}));
         if (!res.ok || body?.ok === false) {
           setMergeForward(prev => prev === pending
-            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status), unavailable: res.status === 404 }
+            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status), unavailable: res.status === 404 && body?.error === 'message_not_found' }
             : prev);
           return;
         }
@@ -474,7 +561,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
               {parents.length > 0 && (
                 <button type="button" className="fh-drawer-back" onClick={() => {
                   const parent = parents[parents.length - 1]!;
-                  restoreScroll.current = parent.scrollTop;
+                  restoreScroll.current = parent.scroll;
                   setParents(parents.slice(0, -1));
                   setMergeForward(parent.view);
                 }}>{t('sessions.history.mergeForwardBack')}</button>
@@ -512,8 +599,8 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                   onOpenMergeForward={(id, title) => {
                     if (id === mergeForward.messageId) return;
                     const prior = parents.findIndex(parent => parent.view.messageId === id);
-                    const scrollTop = drawerBody.current?.scrollTop ?? 0;
-                    setParents(prior < 0 ? [...parents, { view: mergeForward, scrollTop }] : parents.slice(0, prior));
+                    const scroll = captureForwardScrollPosition(drawerBody.current);
+                    setParents(prior < 0 ? [...parents, { view: mergeForward, scroll }] : parents.slice(0, prior));
                     handleOpenMergeForward(id, title);
                   }}
                 />

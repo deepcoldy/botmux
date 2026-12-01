@@ -302,7 +302,7 @@ describe('FeishuHistoryView & message renderers', () => {
         { messageId: 'sibling', content: 'visible parent context' }, forward('inner', 'Inner forward'),
       ] });
       return available ? Response.json({ ok: true, messages: [{ content: 'recovered content' }] })
-        : Response.json({ ok: false, error: 'not_found' }, { status: 404 });
+        : Response.json({ ok: false, error: 'message_not_found' }, { status: 404 });
     });
     vi.stubGlobal('fetch', fetchMock);
     await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
@@ -315,6 +315,7 @@ describe('FeishuHistoryView & message renderers', () => {
     };
     await click('fh-merge-forward-card');
     await click('fh-merge-forward-card');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('message_not_found');
     await click('fh-drawer-back');
     expect(JSON.stringify(renderer!.toJSON())).toContain('visible parent context');
     await click('fh-merge-forward-card');
@@ -325,6 +326,25 @@ describe('FeishuHistoryView & message renderers', () => {
       '/api/sessions/allowed/history/outer/merge-forward',
       ...Array(3).fill('/api/sessions/allowed/history/inner/merge-forward'),
     ]);
+  });
+
+  it('keeps session-level nested 404 details visible', async () => {
+    stubBrowserWindow();
+    const forward = (messageId: string): HistoryMessageItem => ({
+      messageId, msgType: 'merge_forward', parts: [{ type: 'merge_forward', messageId }],
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/outer/merge-forward')
+      ? Response.json({ ok: true, messages: [forward('inner')] })
+      : Response.json({ ok: false, error: 'unknown_session' }, { status: 404 })));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(FeishuHistoryView, {
+      sessionId: 'removed-session', messages: [forward('outer')],
+    })); });
+    for (let index = 0; index < 2; index++) {
+      await act(async () => { renderer!.root.findAllByProps({ className: 'fh-merge-forward-card' }).at(-1)!.props.onClick(); });
+    }
+    expect(JSON.stringify(renderer!.toJSON())).toContain('unknown_session');
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-back' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'fh-drawer-retry' })).toHaveLength(1);
   });
 
   it.each([true, false])('ignores the older expansion in the cache and drawer (switch session=%s)', async switchSession => {
