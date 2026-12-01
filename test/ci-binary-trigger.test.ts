@@ -1338,6 +1338,55 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.vitestTargetFiles).not.toContain('test/entry-source-text.test.ts');
   });
 
+  it('keeps `as typeof import` casts in tests as runtime hints for computed dist entries', () => {
+    // R3 回归（PR #4266 review 6137676665）：test/companion-cli-dist.test.ts
+    // 用 pathToFileURL(join(DIST, 'cli', '<x>.js')) 加载编译产物——分段计算
+    // 路径没有完整 src/dist 字面量边——再用 `as typeof import('../src/<x>.js')`
+    // 取源码类型。旧实现把 typeof import 一律当纯类型丢弃，改源码时漏掉编译态
+    // 测试（变异后 companion-cli-dist 3 failed）。纯类型声明仍须排除。
+    const root = makeTempDir('vitest-dist-cast-edge-');
+    writeRel(root, 'src/cli/companion-startup-options.ts', 'export function applyCompanionStartupOptions() { return 1; }\n');
+    writeRel(root, 'test/companion-cli-dist.test.ts', [
+      "import { pathToFileURL } from 'node:url';",
+      "import { join } from 'node:path';",
+      "const DIST = join(process.cwd(), 'dist');",
+      'async function compiledOptions() {',
+      "  return await import(pathToFileURL(join(DIST, 'cli', 'companion-startup-options.js')).href)",
+      "    as typeof import('../src/cli/companion-startup-options.js');",
+      '}',
+      '',
+    ].join('\n'));
+    writeRel(root, 'test/companion-types-only.test.ts', [
+      "type Options = typeof import('../src/cli/companion-startup-options.js');",
+      'export type { Options };',
+      '',
+    ].join('\n'));
+
+    const castDeps = extractModuleDependencies(
+      readFileSync(join(root, 'test/companion-cli-dist.test.ts'), 'utf8'),
+      { isTest: true },
+    );
+    expect(castDeps.runtimeRelativeSpecs).toContain('../src/cli/companion-startup-options.js');
+    const typeOnlyDeps = extractModuleDependencies(
+      readFileSync(join(root, 'test/companion-types-only.test.ts'), 'utf8'),
+      { isTest: true },
+    );
+    expect(typeOnlyDeps.runtimeRelativeSpecs).not.toContain('../src/cli/companion-startup-options.js');
+
+    const graph = buildReverseDependencyGraph(root);
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-cli-dist.test.ts')).toBe(true);
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-types-only.test.ts')).toBeFalsy();
+
+    const result = classifyVitestTestMode(['src/cli/companion-startup-options.ts'], {
+      cwd: root,
+      canaries: [],
+      graph,
+    });
+    expect(result.vitestMode).toBe('targeted');
+    expect(result.vitestTargetFiles).toContain('test/companion-cli-dist.test.ts');
+    expect(result.vitestTargetFiles).not.toContain('test/companion-types-only.test.ts');
+  });
+
   it('auto-falls back to vitest_mode=full on high fan-out (>120 tests), deleted src, or untraceable src', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
@@ -1395,6 +1444,15 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(
       argCliRes.vitestMode === 'full'
       || argCliRes.vitestTargetFiles.includes('test/local-bot-create.test.ts'),
+    ).toBe(true);
+
+    // R3 回归（review 6137676665）：computed dist 入口 + `as typeof import`
+    // 类型提示的编译态测试必须与源码改动建边；场景要么包含该测试要么回退 full。
+    expect(graph.revRuntime.get('src/cli/companion-startup-options.ts')?.has('test/companion-cli-dist.test.ts')).toBe(true);
+    const companionDistRes = classifyVitestTestMode(['src/cli/companion-startup-options.ts'], { cwd: ROOT, graph });
+    expect(
+      companionDistRes.vitestMode === 'full'
+      || companionDistRes.vitestTargetFiles.includes('test/companion-cli-dist.test.ts'),
     ).toBe(true);
   });
 });

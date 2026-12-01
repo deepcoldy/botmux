@@ -836,8 +836,19 @@ export function extractModuleDependencies(source, { isTest = false } = {}) {
   CALL_DEP_RE.lastIndex = 0;
   while ((m = CALL_DEP_RE.exec(clean)) !== null) {
     if (m[1] === 'import') {
-      const before = clean.slice(Math.max(0, m.index - 16), m.index);
-      if (/\btypeof\s+$/.test(before)) continue;
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const isTypeofQuery = /\btypeof\s+$/.test(before);
+      // `as typeof import('../src/...')` is a type-assertion cast. In TEST
+      // files it usually names the source module behind a computed runtime
+      // import of a compiled artifact (e.g. test/companion-cli-dist.test.ts
+      // loads dist/cli/<x>.js via pathToFileURL(join(DIST, ...)) and casts
+      // to the src type; the computed join path itself is not a literal edge).
+      // Keep it as a conservative runtime hint so an upstream src change
+      // reaches the compiled-artifact test (R3 review #4266). Pure
+      // type-position typeof queries (`type T = typeof import(...)`, type
+      // annotations) stay excluded for every file.
+      const isAsTypeCast = /\bas\s+typeof\s+$/.test(before);
+      if (isTypeofQuery && !(isTest && isAsTypeCast)) continue;
       // TypeScript inline import type: `import('./foo.js').Bar`
       let after = CALL_DEP_RE.lastIndex;
       while (after < clean.length && (clean[after] === ' ' || clean[after] === '\t')) after += 1;
