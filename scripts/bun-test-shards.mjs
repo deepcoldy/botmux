@@ -119,9 +119,15 @@ function accessPath(node) {
     const parent = accessPath(expression.expression);
     return parent ? `${parent}.${expression.name.text}` : undefined;
   }
-  if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+  if (ts.isElementAccessExpression(expression)) {
     const parent = accessPath(expression.expression);
-    return parent ? `${parent}.${expression.argumentExpression.text}` : undefined;
+    if (!parent) return undefined;
+    // Computed keys still mutate the same root (notably process.env[KEY]).
+    // Preserve literal keys for call matching; use a wildcard otherwise so root
+    // extraction remains available to assignment/delete classification.
+    return ts.isStringLiteralLike(expression.argumentExpression)
+      ? `${parent}.${expression.argumentExpression.text}`
+      : `${parent}.*`;
   }
   return undefined;
 }

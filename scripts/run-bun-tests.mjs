@@ -17,8 +17,9 @@
 // every file in that batch to be retried in its own fenced process. A real
 // failure is attributed to its file; if every isolated retry passes, the whole
 // batch is still FAILED as a possible cross-file pollution interaction and must
-// be diagnosed for BUN_ISOLATED_FILES. Batched JUnit suites also prove that
-// every file executed at least one test, which the aggregate exit code cannot.
+// be diagnosed for BUN_ISOLATED_FILES. Batched JUnit suites prove that every
+// file collected at least one test; legitimate conditional skips stay green,
+// while an empty file cannot hide behind the aggregate exit code.
 //
 // Startup per file is expensive. CI distributes duration-balanced shards;
 // --timings-output records per-file JUnit time plus its share of batch startup,
@@ -43,8 +44,8 @@ import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs'
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, chunkBunTestFiles,
-  parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  containsBunResultMarker, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from './bun-test-batch.mjs';
 
 let options;
@@ -584,8 +585,8 @@ function runFiles(files) {
     // Per-child scratch root, used for BOTH tmp and home. See mintFencedEnv:
     // Bun touches its user-level caches before preload, so the fence must exist
     // in the spawn environment rather than being installed only by test code.
-    // A batch gets a linear wall allowance; timeout still triggers isolated
-    // retries, and can never by itself become a green result.
+    // A batch wall is capped at two legacy file walls; timeout still triggers
+    // isolated retries, and can never by itself become a green result.
     const child = spawn('bun', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv,
@@ -597,6 +598,7 @@ function runFiles(files) {
     let outputLength = 0;
     let lastOutputAt = Date.now();
     let sawResult = false;
+    let resultMarkerWindow = '';
     const cap = chunk => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString();
       outputLength += text.length;
@@ -608,7 +610,8 @@ function runFiles(files) {
       }
       if (remaining) tail = (tail + remaining).slice(-100_000);
       lastOutputAt = Date.now();
-      if (!sawResult && /^\s*\((?:pass|fail)\)/m.test(text)) sawResult = true;
+      resultMarkerWindow = (resultMarkerWindow + text).slice(-200);
+      if (!sawResult && containsBunResultMarker(resultMarkerWindow)) sawResult = true;
     };
     child.stdout.on('data', cap);
     child.stderr.on('data', cap);
@@ -618,7 +621,7 @@ function runFiles(files) {
     };
     let wallKilled = false;
     let idleKilled = false;
-    const wallLimit = FILE_WALL_MS * files.length;
+    const wallLimit = bunBatchWallLimit(files.length, FILE_WALL_MS);
     const wall = setTimeout(() => { wallKilled = true; killTree(child, 'SIGKILL'); }, wallLimit);
     const idle = setInterval(() => {
       if (sawResult && Date.now() - lastOutputAt >= POST_RESULT_IDLE_MS) {
@@ -670,7 +673,7 @@ function runFiles(files) {
         const truncated = wallKilled
           ? `\n[runner] OUTPUT TRUNCATED: killed by the ${idleKilled
             ? `${POST_RESULT_IDLE_MS}ms post-result idle`
-            : `${wallLimit}ms ${single ? 'per-file' : 'scaled per-batch'} wall`}. `
+            : `${wallLimit}ms ${single ? 'per-file' : 'capped per-batch'} wall`}. `
             + 'Any failure count from this output is a LOWER BOUND — the run did not finish. '
             + `Re-run ${single ? 'this file' : 'these files'} alone (optionally with a smaller --timeout than ${TEST_TIMEOUT_MS}ms) `
             + 'to see the complete set.\n'
@@ -690,21 +693,14 @@ function runFiles(files) {
         // `bun test` exits 0 for a file that collected ZERO tests. Parse its own
         // summary and fail closed rather than confusing that with a pass.
         const out = output();
-        const ran = /^Ran (\d+) tests?/m.exec(out);
+        const ran = [...out.matchAll(/^Ran (\d+) tests?(?: across (\d+) files?)?\./gm)]
+          .filter(match => match[2] === undefined || Number(match[2]) === 1).at(-1);
         if (!ran) {
           settle({ ok: false, out: `${out}\n[runner] no "Ran N tests" summary — cannot confirm this file executed` }, seconds);
           return;
         }
         if (Number(ran[1]) === 0) {
           settle({ ok: false, out: `${out}\n[runner] collected 0 tests — a file that runs nothing must not report success` }, seconds);
-          return;
-        }
-        // Bun 1.4 includes skipped tests in "Ran N tests". A skip-only file
-        // therefore needs the pass summary too: collecting a declaration is not
-        // evidence that any test body executed.
-        const passed = /^[ \t]*(\d+) pass[ \t]*$/m.exec(out);
-        if (!passed || Number(passed[1]) === 0) {
-          settle({ ok: false, out: `${out}\n[runner] collected 0 executed tests — skipped or unexecuted tests must not report success` }, seconds);
           return;
         }
         settle({ ok: true, out }, seconds);

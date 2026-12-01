@@ -43,10 +43,6 @@ describe('bun leg selectors — files that must be deferred', () => {
     ['inject imported under an alias', "import { inject as get } from 'vitest';"],
     // A mixed clause: the type specifier is erased, the value one is not.
     ['a value inject beside a type specifier', "import { type Mock, inject } from 'vitest';"],
-    // Node/dist-only guards intentionally skip every test under Bun and stay on Vitest.
-    ['an OR gate that is definitely true under Bun', "it.skipIf(!!process.versions.bun || !existsSync('dist'))('node only', () => {});"],
-    ['multiple registrations all gated off under Bun', "it.skipIf(process.versions.bun)('node only', () => {}); test.if(!process.versions.bun)('also node only', () => {});"],
-    ['a Boolean-wrapped Bun runtime gate', "test.skipIf(Boolean(process.versions.bun))('node only', () => {});"],
   ])('defers: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(true);
   });
@@ -83,13 +79,9 @@ describe('bun leg selectors — files that must stay runnable', () => {
     ['a type-only import clause', "import type { inject } from 'vitest';"],
     ['an inline type specifier', "import { type inject } from 'vitest';"],
     ['type-only inject beside a value import', "import { type inject, describe } from 'vitest';"],
-    // Runtime gates must not hide tests that still execute under Bun.
-    ['a Bun-gated test beside an ordinary test', "it.skipIf(process.versions.bun)('node only', () => {}); it('runs on Bun', () => {});"],
-    ['a Bun conjunction that is not definitely true', "it.skipIf(process.versions.bun && existsSync('dist'))('sometimes runs', () => {});"],
-    ['a gate that enables rather than disables Bun', "it.skipIf(!process.versions.bun)('runs on Bun', () => {});"],
-    ['an unconditional skip is not a Node-only runtime guard', "it.skip('not a runtime gate', () => {});"],
-    ['an unrelated runtime version check', "it.skipIf(!!process.versions.node)('not Bun gated', () => {});"],
-    ['no test registrations', "describe('empty', () => {});"],
+    // Conditional skips stay in the Bun leg; runner evidence accepts their collected tests.
+    ['an intentional Bun runtime skip', "it.skipIf(process.versions.bun)('node only', () => {});"],
+    ['a Bun-skipped test beside a conditional each chain', "it.skipIf(process.versions.bun)('node only', () => {}); it.skipIf(!hasTmux).each(['a', 'b'])('runs on Bun with tmux', () => {});"],
   ])('keeps runnable: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(false);
   });
@@ -125,14 +117,12 @@ describe('bun leg selectors — files that must stay runnable', () => {
   });
 });
 
-describe('bun leg selectors — intentional Node-only runtime skips', () => {
-  it('defers the real optional-pg dist guard while retaining its Vitest coverage', async () => {
-    const { readFileSync } = await import('node:fs');
-    expect(isDeferredFromBunLeg(readFileSync('test/feedback-pg-optional-load.test.ts', 'utf8'))).toBe(true);
-  });
-});
-
 describe('bun leg selectors — this guard runs inside the leg it guards', () => {
+  it('keeps the real optional-pg conditional-skip guard in the Bun leg', async () => {
+    const { readFileSync } = await import('node:fs');
+    expect(isDeferredFromBunLeg(readFileSync('test/feedback-pg-optional-load.test.ts', 'utf8'))).toBe(false);
+  });
+
   it('is not deferred by its own rules', async () => {
     const { readFileSync } = await import('node:fs');
     // The earlier copy-the-patterns version excluded itself, so it never ran in CI.

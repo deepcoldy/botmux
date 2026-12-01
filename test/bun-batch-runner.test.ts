@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, chunkBunTestFiles,
-  parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  containsBunResultMarker, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from '../scripts/bun-test-batch.mjs';
 import {
   bunSuiteHash, classifyBunTestFile, partitionBunTestFiles,
@@ -38,7 +38,10 @@ describe('conservative Bun batch classification', () => {
     'vi.spyOn(service, "run");',
     'process.chdir("/tmp");',
     'process.env.FEATURE = "on";',
+    'process.env[FEATURE] = "on";',
     'delete process.env.FEATURE;',
+    'delete process.env[FEATURE];',
+    'globalThis[GLOBAL_KEY] = "polluted";',
     'globalThis.fetch = async () => new Response();',
     'fetch = async () => new Response();',
     'setTimeout = (() => 0) as typeof setTimeout;',
@@ -89,13 +92,25 @@ describe('Bun batch execution evidence and timings', () => {
     expect(chunkBunTestFiles(['a', 'b', 'c', 'd', 'e'], 2)).toEqual([['a', 'b'], ['c', 'd'], ['e']]);
   });
 
-  it('requires every file to have a non-empty top-level JUnit suite', () => {
+  it('requires collected tests per file while accepting legitimate conditional skips', () => {
     const xml = junit([{ file: files[0]!, time: 0.2, nested: true }, { file: files[1]!, time: 0.1 }]);
     expect(parseBunBatchJunit(xml, files)).toEqual({ [files[0]!]: 0.2, [files[1]!]: 0.1 });
+    expect(parseBunBatchJunit(junit(files.map(file => ({ file, tests: 1, skipped: 1 }))), files)).toEqual({
+      [files[0]!]: 0.1, [files[1]!]: 0.1,
+    });
     expect(() => parseBunBatchJunit(junit([{ file: files[0]! }]), files)).toThrow(/omitted/);
-    expect(() => parseBunBatchJunit(junit(files.map(file => ({ file, tests: 0 }))), files)).toThrow(/no executed test/);
-    expect(() => parseBunBatchJunit(junit(files.map(file => ({ file, tests: 1, skipped: 1 }))), files)).toThrow(/no executed test/);
+    expect(() => parseBunBatchJunit(junit(files.map(file => ({ file, tests: 0 }))), files)).toThrow(/test\/skip counts/);
+    expect(() => parseBunBatchJunit(junit(files.map(file => ({ file, tests: 1, skipped: 2 }))), files)).toThrow(/test\/skip counts/);
     expect(() => parseBunBatchJunit(junit([...files.map(file => ({ file })), { file: 'test/extra.test.ts' }]), files)).toThrow(/unexpected/);
+  });
+
+  it('bounds batch walls and recognizes piped final summaries as post-result output', () => {
+    expect(bunBatchWallLimit(1, 100)).toBe(100);
+    expect(bunBatchWallLimit(2, 100)).toBe(200);
+    expect(bunBatchWallLimit(50, 100)).toBe(200);
+    expect(containsBunResultMarker('(pass) works')).toBe(true);
+    expect(containsBunResultMarker(' 2 pass\n 0 fail\nRan 2 tests across 2 files.')).toBe(true);
+    expect(containsBunResultMarker(' 2 pass\n 0 fail')).toBe(false);
   });
 
   it('checks the aggregate summary and preserves total wall time in per-file durations', () => {

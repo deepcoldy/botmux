@@ -116,21 +116,29 @@ describe('real Bun runner shard execution', () => {
     expect(() => mergeBunShardReports([report], 1)).toThrow(/failing/);
   });
 
-  it('rejects skip-only files in both batched and legacy isolated modes', async () => {
+  it('accepts legitimate conditionally skipped files in batched and isolated modes', async () => {
     const dir = fixture({
       'test/pass.test.ts': passing,
-      'test/skip-only.test.ts': `import { test } from 'bun:test'; test.skip('not executed', () => { throw new Error('must not execute'); });`,
+      'test/conditional-skip.test.ts': `import { test, expect } from 'bun:test'; test.skipIf(process.platform !== 'linux')('Linux-only coverage', () => { expect(1).toBe(1); });`,
     });
     for (const batchSize of ['50', '1']) {
       const output = join(dir, `bun-shard-${batchSize}.json`);
       const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { BOTMUX_BUN_TEST_BATCH_SIZE: batchSize }).completed;
-      expect(result.code, result.output).toBe(1);
-      expect(result.output).toContain('0 executed tests');
+      expect(result.code, result.output).toBe(0);
       const report = JSON.parse(readFileSync(output, 'utf8'));
-      expect(report.files.find((file: { file: string }) => file.file === 'test/pass.test.ts').ok).toBe(true);
-      expect(report.files.find((file: { file: string }) => file.file === 'test/skip-only.test.ts').ok).toBe(false);
-      expect(() => mergeBunShardReports([report], 1)).toThrow(/failing/);
+      expect(report.complete).toBe(true);
+      expect(report.files.every((file: { ok: boolean }) => file.ok)).toBe(true);
+      expect(() => mergeBunShardReports([report], 1)).not.toThrow();
     }
+  });
+
+  it('uses the final Bun summary when test output contains a summary-like line', async () => {
+    const dir = fixture({
+      'test/pass.test.ts': `${passing}\nconsole.log('Ran 0 tests across 99 files.');`,
+    });
+    const result = await launch(dir, []).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('1/1 files green');
   });
 
   it('marks a batch-only failure red even when every isolated retry passes', async () => {

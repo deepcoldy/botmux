@@ -67,9 +67,9 @@ export function parseBunBatchJunit(xml, expectedFiles) {
     const skipped = Number(attributes.skipped);
     const seconds = Number(attributes.time);
     const failures = Number(attributes.failures);
-    if (!Number.isSafeInteger(tests) || !Number.isSafeInteger(skipped)
-      || skipped < 0 || skipped > tests || tests - skipped < 1) {
-      throw new Error(`Bun JUnit confirms no executed test for ${file}`);
+    if (!Number.isSafeInteger(tests) || tests < 1
+      || !Number.isSafeInteger(skipped) || skipped < 0 || skipped > tests) {
+      throw new Error(`invalid Bun JUnit test/skip counts for ${file}`);
     }
     if (!Number.isFinite(seconds) || seconds < 0 || !Number.isFinite(failures) || failures !== 0) {
       throw new Error(`invalid Bun JUnit timing/failure count for ${file}`);
@@ -78,7 +78,7 @@ export function parseBunBatchJunit(xml, expectedFiles) {
   }
   if (suiteDepth !== 0) throw new Error('unterminated Bun JUnit testsuite');
   for (const file of expectedFiles) {
-    if (!Object.hasOwn(times, file)) throw new Error(`Bun JUnit omitted ${file}; refusing to count it as executed`);
+    if (!Object.hasOwn(times, file)) throw new Error(`Bun JUnit omitted ${file}; refusing to count it as collected`);
   }
   return times;
 }
@@ -102,6 +102,19 @@ export function allocateBunBatchDurations(files, wallSeconds, fileTimes) {
   return Object.fromEntries(files.map((file, index) => [
     file, Math.max(0.001, measured[index] * scale + overhead),
   ]));
+}
+
+export function containsBunResultMarker(text) {
+  // Piped Bun output omits per-test pass lines. The final Ran line is the
+  // reliable post-result marker for a green process that later wedges on a handle.
+  return /^\s*(?:\((?:pass|fail)\)|Ran \d+ tests?\b)/m.test(text);
+}
+
+/** Bound a wedged batch to two legacy file walls instead of 50 × 12 minutes. */
+export function bunBatchWallLimit(fileCount, fileWallMs) {
+  if (!Number.isSafeInteger(fileCount) || fileCount < 1
+    || !Number.isFinite(fileWallMs) || fileWallMs <= 0) throw new Error('invalid Bun batch wall inputs');
+  return Math.min(fileWallMs * fileCount, fileWallMs * 2);
 }
 
 export function parseBunBatchSummary(output, fileCount) {
