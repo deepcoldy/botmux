@@ -192,4 +192,28 @@ describe('Antigravity replies while background work is still running', () => {
       ]);
     } finally { h.close(); }
   });
+
+  it('arms idle recovery when the quiet tick observes a silent subagent exit before the screen sampler', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_silent_exit', 'Status?', Date.now());
+      h.append(user('Status?'), answer('Subagent completed.'));
+      h.scope.antigravityFooterSubagents = 1;
+      h.scope.antigravityHeldForFooterSubagents = true;
+      h.scope.screen = '>\n────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh';
+      h.scope.newTask = false;
+      h.scope.isPromptReady = false;
+      h.scope.isFlushing = false;
+      h.scope.cliName = () => 'Antigravity';
+      h.scope.scheduleBusyPatternIdleProbe = vi.fn();
+      h.scope.observeAntigravityFooterBackgroundTasks = loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h.scope);
+      h.tick(); h.tick();
+      expect(h.scope.scheduleBusyPatternIdleProbe).toHaveBeenCalledWith('Antigravity subagent-idle');
+      expect(h.scope.antigravityFooterSubagents).toBe(0);
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_silent_exit', finalText: 'Subagent completed.' },
+      ]);
+    } finally { h.close(); }
+  });
 });

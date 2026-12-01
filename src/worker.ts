@@ -23027,6 +23027,12 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
   const visibleSubagents = parsedSubagents ?? inconclusiveVisibleCounts?.subagents ?? 0;
   if (parsedSubagents !== undefined) {
+    // quiet tick 可能先于屏幕采样观察到静默退出。先让共用观察器驱动 idle
+    // 探针，再覆盖旧计数；否则采样丢失 1→0 边沿，ready 会永久保持撤销态。
+    if (parsedSubagents === 0 && (prevSubagents > 0 || antigravityHeldForFooterSubagents)
+      && typeof observeAntigravityFooterBackgroundTasks === 'function') {
+      observeAntigravityFooterBackgroundTasks(screen);
+    }
     // A fresh authoritative zero settles this episode; leaving the latch set
     // would incorrectly block a successor turn's bare-ready provisional final.
     antigravityFooterSubagents = parsedSubagents;
