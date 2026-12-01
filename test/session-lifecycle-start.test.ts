@@ -302,6 +302,8 @@ import {
   sendWorkerInput,
   admitQueuedActivationTail,
   setActiveSessionsRegistry,
+  setCurrentCliVersion,
+  getCurrentCliVersion,
   suspendWorker,
   currentGatewayCallerOpenId,
   __testOnly_setSuspendBackingVerifier,
@@ -356,6 +358,7 @@ import { retireCodexAppDispatchAfterBackingMissing } from '../src/utils/codex-ap
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
+import { runtimeInstallationKey } from '../src/adapters/cli/runtime.js';
 import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
 
 // 上面那些钩子和配置都按 homedir() 落盘：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
@@ -8470,6 +8473,35 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
       trustedCaller: replyBot,
       queueAfterActiveTurn: true,
     }));
+  });
+});
+
+describe('OpenCode version in worker init', () => {
+  it.each(['managed', 'adopted'])('sends the probed installation version to the %s worker', mode => {
+    const bin = join(REPO, 'fixture-opencode');
+    const runtimeKey = runtimeInstallationKey({ cliId: 'opencode', cliPathOverride: bin });
+    const previous = getCurrentCliVersion(runtimeKey);
+    const previousFallback = getCurrentCliVersion();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', cliPathOverride: bin, wrapperCli: undefined }));
+    try {
+      setCurrentCliVersion('1.17.11', runtimeKey);
+      setCurrentCliVersion('1.19.1'); // Another installation probed more recently.
+      const ds = makeDs();
+      if (mode === 'managed') {
+        expect(forkWorker(ds, 'hello', false)).toBe(true);
+      } else {
+        ds.adoptedFrom = { source: 'tmux', tmuxTarget: 'work:0.0', originalCliPid: 4242, sessionId: 'adopted-opencode', cliId: 'opencode', cwd: REPO };
+        expect(forkAdoptWorker(ds)).toBe('accepted');
+      }
+      const child = forkMock.mock.results.at(-1)!.value;
+      if (mode === 'managed') child.emit('message', { type: 'ready', port: 3456, token: 'test' });
+      expect(child.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'init', cliId: 'opencode', cliVersion: '1.17.11',
+      }));
+    } finally {
+      setCurrentCliVersion(previous, runtimeKey);
+      setCurrentCliVersion(previousFallback);
+    }
   });
 });
 

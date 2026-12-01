@@ -200,7 +200,7 @@ export interface WorkspaceTrustOutcome {
 /** How the most recent buildArgs() adapted to the installed CLI, worth telling
  *  the user once (they can fix it by upgrading). */
 export interface CliLaunchNotice {
-  kind: 'flag_needs_newer_cli';
+  kind: 'flag_needs_newer_cli' | 'opencode_auto_needs_newer_cli';
   /** The option left out of the launch. */
   flag: string;
   /** Installed version. */

@@ -2870,6 +2870,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_undelivered_archived': '回复原文已保存在 bot 所在机器的 {dir} 下，文件名以拦下的时间 {stamp} 开头（`find {dir} -name "{stamp}*"` 可找到）；也可以在网页终端查看完整输出，需要时请重新发送消息。',
   'worker.final_output_undelivered_unarchived': '请在网页终端查看完整输出，需要时请重新发送消息。',
   'worker.coco_session_dir_gone': '⚠️ 当前 CoCo 进程的会话目录已被删除（可能是 e2e 测试清理或手动 rm），写到 events.jsonl 的内容会落到一个失效 inode 上，桥接读不到。请重启 CoCo 后重新 /adopt。',
+  'worker.opencode_auto_needs_upgrade': '本次使用 {cliName} {version}，该版本不支持 {flag}。如果工具操作等待确认，请在此会话的可写终端中处理，或请有操作权限的同事协助。升级到 {minVersion} 或更高版本即可使用这个启动选项。',
   'worker.cli_flag_needs_upgrade': '⚠️ 本机 {cliName} 是 {version}，低于 {minVersion}，不支持启动参数 {flag}，这次启动已经去掉了它（旧版本没有 hooks 信任确认这一步，启动不受影响）。建议升级到 {minVersion} 或更新的版本；PATH 上装了多份时，请确认 bot 实际用的是哪一份（`which -a traex traecli`）。',
   'worker.cli_rejected_argument': '⚠️ {cliName} 启动失败：它不认识启动参数 {flag}（unexpected argument），一般是 CLI 版本太旧。请把 {cliName} 升级到最新版；PATH 上装了多份时，请确认 bot 用的是新版（`which -a traex traecli`）。',
   'worker.traex_resume_target_in_default_home': '⚠️ 这个话题上次的 TRAE 会话（{sessionId}）记在默认目录 {defaultHome} 里，但这个 bot 现在的 TRAE_HOME 是 {traeHome}，TRAE 在新目录里找不到这个会话，这次可能接不上之前的上下文。botmux 不会去读旧目录（在那里找到的会话，TRAE 也恢复不了）。要继续旧会话，可以把那条会话的记录迁到新目录，或者去掉这个 bot 的 TRAE_HOME；不需要的话直接继续用即可。',
