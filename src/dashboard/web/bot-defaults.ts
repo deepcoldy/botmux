@@ -636,6 +636,7 @@ export type BotDefaultsRow = {
   defaultBackendType?: string | null;
   usageDisplay?: 'streaming' | 'footer' | 'off';
   showUsageQuota?: boolean;
+  usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;

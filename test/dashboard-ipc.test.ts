@@ -4438,6 +4438,39 @@ describe('PUT /api/bot-card-prefs — reply-card usage display mode', () => {
 
       const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
       expect(initial.usageDisplay).toBe('streaming');
+      expect(initial).toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+      const priorRegistry = workerPool.getActiveSessionsRegistry();
+      const row = (id: string, larkAppId: string, backendType: string, status: string, cliId?: string) => ({
+        larkAppId, session: { sessionId: id, status, cliId, backendType },
+      });
+      const disallowed = new Map<string, any>([
+        ['other-app', row('other-app', 'cli_other', 'pty', 'active', 'claude-code')],
+        ['remote', row('remote', appId, 'remote-runner', 'active', 'claude-code')],
+        ['closed', row('closed', appId, 'pty', 'closed', 'claude-code')],
+      ]);
+      try {
+        workerPool.setActiveSessionsRegistry(disallowed);
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageQuotaSupported: false });
+        workerPool.setActiveSessionsRegistry(new Map([...disallowed, ['local', row('local', appId, 'pty', 'active', 'claude-code')]]));
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+
+        const bot = getBot(appId);
+        const priorConfig = bot.config;
+        try {
+          workerPool.setActiveSessionsRegistry(new Map());
+          for (const cliId of ['claude-code', 'antigravity'] as const) {
+            bot.config = { ...priorConfig, cliId };
+            expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+              .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+          }
+        } finally {
+          bot.config = priorConfig;
+        }
+      } finally {
+        workerPool.setActiveSessionsRegistry(priorRegistry);
+      }
 
       const footer = await fetch(`${base}/api/bot-card-prefs`, {
         method: 'PUT',

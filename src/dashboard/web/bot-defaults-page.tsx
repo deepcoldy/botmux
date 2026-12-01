@@ -7838,7 +7838,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
             </div>
           )}
           <div className="bd-card-control-list">
-            {bot.usageSupported === true && (
+            {(bot.usageQuotaSupported ?? (bot.usageSupported === true)) && (
               <ToggleRow
                 checked={showUsageQuota}
                 disabled={busy !== null}
