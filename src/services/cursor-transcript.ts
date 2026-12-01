@@ -201,8 +201,14 @@ const ENGLISH_GERUND_HEADING_RE =
 const REASONING_AGENT_VERB_ING =
   '(?:reviewing|checking|reflecting|investigating|processing|digging|analyzing|analysing|looking|confirming|verifying|wrapping|updating|sending|delivering|monitoring|waiting|noting|preparing|fixing|working|reading|scanning|examining|tracking|drafting|running|testing|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|completing|resolving|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|moving|switching|rechecking|retaining|keeping|skipping|acknowledging|handling|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|building|generating|creating|composing)';
 
+// Perfect-tense first-person narration is the weakest body signal: normal
+// user-facing delivery reports routinely say "I've updated/reviewed/verified
+// ...". Keep this alternative to the discovery/inspection/receiving verbs that
+// characterize the Cursor/Gemini reasoning mirror ("I've unearthed/found/
+// discovered ..."); ongoing-process narration is covered by the -ing and
+// modal / Let-me alternatives below.
 const REASONING_AGENT_VERB_PAST =
-  '(?:identified|unearthed|spotted|found|confirmed|verified|delivered|sent|completed|finished|received|updated|fixed|resolved|checked|noticed|discovered|captured|gathered|reviewed|examined|analyzed|analysed|located|isolated|reproduced|narrowed|pinned|wrapped|processed|determined|concluded|decided|prepared|handled)';
+  '(?:identified|unearthed|spotted|found|noticed|discovered|captured|gathered|received|located|isolated|reproduced|narrowed|pinned|determined|concluded|decided|confirmed|checked|examined|analyzed|analysed)';
 
 const REASONING_AGENT_VERB_BASE =
   '(?:check|verify|look|inspect|review|dig|read|confirm|update|send|fix|run|test|examine|investigate|analyze|analyse|recheck|trace|locate|find|search|grep|ensure|make sure|double-check|handle|resolve|wrap|deliver|proceed|continue|wait|keep|skip|note|report|reply|respond|acknowledge|summarize|summarise)';

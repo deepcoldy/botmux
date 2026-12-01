@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { isBridgeNothingToSendFinal } from '../src/services/bridge-fallback-gate.js';
+import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -248,6 +248,20 @@ describe('drainCursorTranscript', () => {
     }
   });
 
+  it('keeps a sentinel-prefixed real delivery answer visible in non-adopt and adopt post text', () => {
+    // R2 finding (review 6136214081): a genuine delivery report that happens
+    // to use a Title Case bold heading plus perfect-tense outcome prose must not
+    // be classified as the Cursor/Gemini reasoning mirror and silenced.
+    const text = 'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.';
+    writeFileSync(path, line(assistantFinal(text)));
+    const r = drainCursorTranscript(path, 0);
+    expect(r.events).toHaveLength(1);
+    expect(r.events[0].text).toBe(text);
+    expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+    expect(bridgePostText(r.events[0].text, false)).toContain('I\'ve updated the service and verified the release.');
+    expect(bridgePostText(r.events[0].text, true)).toContain('I\'ve updated the service and verified the release.');
+  });
+
   it('strips open-ended Gemini -ing reasoning headings with internal narration (including comma-prefixed interjections and curly apostrophes)', () => {
     const cases = [
       [
@@ -302,6 +316,11 @@ describe('drainCursorTranscript', () => {
       // 宽标题路径；非 -ing 的纯英文 Title Case 粗体标题即使配内部叙述体也原样保留。
       'Done.\n\n**Discovered Key Insight**\n\nI\'ve unearthed a detail in the transcript.',
       '报告已完成：\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+      // R2 复审反例（review 6136214081）：sentinel 后接真实交付答复、普通回复中的
+      // 开放式 -ing 交付章节，都必须原样保留，不得从标题起截断或把整轮判静默。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'Here is the documentation update:\n\n**Writing Documentation**\n\nI\'ve reviewed the draft and updated the installation steps.',
+      'The fix is ready.\n\n**Verifying the Fix**\n\nI\'ve verified the behavior with unit tests and a live session.',
     ];
     for (const text of cases) {
       writeFileSync(path, line(assistantFinal(text)));
