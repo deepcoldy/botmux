@@ -228,7 +228,7 @@ export function useSessionHistoryState() {
           return;
         }
         if (!isHistoryPage(body)) {
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? {
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
             ...prev, loading: false, error: t('sessions.history.invalidPage'),
           } : prev);
           return;
