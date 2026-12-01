@@ -244,3 +244,25 @@ describe('Dashboard project group mode section', () => {
     });
   });
 });
+
+it('updates confirmed project progress from the groups snapshot while keeping the open configuration draft', async () => {
+  const runtime = { status: 'active' as const, phase: 'Review', focus: '', progress: 0, remaining: '', cardPinned: false, workstreamCount: 4, completedWorkstreamCount: 0,
+    blockerCount: 2, updatedAt: '2026-12-01T08:00:00Z' };
+  const group = { ...chat, collaborationMode: 'project' as const, projectRuntime: runtime };
+  const tr = (key: string, values?: Record<string, unknown>) =>
+    key === 'groups.projectRuntimeSummary' ? values?.completed + '/' + values?.total : key;
+  const onSaved = vi.fn(async () => ({ chats: [], bots: [] }));
+  const render = (row: GroupChat) => React.createElement(ProjectGroupModeSection, { chat: row, members, tr, onSaved });
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(render(group)); });
+  try {
+    act(() => renderer.root.findByProps({ value: 'compact-list' }).props.onChange());
+    const next = { ...group, projectRuntime: { ...runtime, phase: 'Released', completedWorkstreamCount: 4, blockerCount: 0, updatedAt: '2026-12-01T09:00:00Z' } };
+    await act(async () => renderer.update(render(next)));
+    const panel = renderer.root.findByProps({ 'data-project-runtime': 'active' });
+    expect(panel.findByType('small').children.join('')).toBe('4/4');
+    expect(panel.findByType('span').children.join('')).toBe('Released');
+    expect(renderer.root.findByProps({ value: 'compact-list' }).props.checked).toBe(true);
+    expect(onSaved).not.toHaveBeenCalled();
+  } finally { await act(async () => renderer.unmount()); }
+});

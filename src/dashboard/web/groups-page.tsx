@@ -1104,6 +1104,24 @@ export function ProjectGroupModeSection(props: {
     () => chat.projectProgressCard ?? defaultProjectProgressCardConfig(),
   );
   const [runtime, setRuntime] = useState<ProjectGroupRuntimeSummary | null>(chat.projectRuntime ?? null);
+  const [refreshingRuntime, setRefreshingRuntime] = useState(false);
+  const [runtimeReadFailed, setRuntimeReadFailed] = useState(false);
+  useEffect(() => {
+    setRuntime(chat.projectRuntime ?? null);
+  }, [chat.chatId, chat.projectRuntime]);
+
+  async function refreshRuntime(): Promise<void> {
+    setRefreshingRuntime(true);
+    setRuntimeReadFailed(false);
+    try {
+      const snapshot = await props.onSaved();
+      if (!snapshot.chats.some(row => row.chatId === chat.chatId)) setRuntimeReadFailed(true);
+    } catch {
+      setRuntimeReadFailed(true);
+    } finally {
+      setRefreshingRuntime(false);
+    }
+  }
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const savedSignatureRef = useRef(collaborationModeSignature(
@@ -1414,14 +1432,20 @@ export function ProjectGroupModeSection(props: {
           ) : <small>{tr('groups.projectRuntimeEmpty')}</small>}
         </div>
         {runtime ? <span className={runtime.blockerCount > 0 ? 'warn' : ''}>{runtime.phase}</span> : null}
+        {chat.collaborationMode === 'project' || runtime ? (
+          <button type="button" disabled={props.disabled || saving || refreshingRuntime} onClick={() => void refreshRuntime()}>
+            {tr('groups.refreshProjectProgress')}
+          </button>
+        ) : null}
       </div>
+      {runtimeReadFailed ? <p role="alert" className="hint-warn">{tr('groups.projectProgressReadFailed')}</p> : null}
 
       <div className="g-project-mode-actions">
         <span className={status?.tone === 'ok' ? 'hint-ok' : status ? 'hint-warn-inline' : ''}>{status?.text ?? ''}</span>
         <button
           type="button"
           className="primary"
-          disabled={props.disabled || saving || !dirty}
+          disabled={props.disabled || saving || refreshingRuntime || !dirty}
           onClick={() => void save()}
         >{saving ? tr('groups.projectModeSaving') : tr('groups.projectModeSave')}</button>
       </div>
