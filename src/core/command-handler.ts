@@ -6072,9 +6072,29 @@ export async function handleCommand(
           }
           // Fall back to a resumable session matched by its CLI-native id (or bare
           // native AtomCode id, which `atomcode resume` prints without the `acp-` prefix).
-          const resumeTarget = resumable.find(r =>
+          let resumeTarget = resumable.find(r =>
             r.cliSessionId === directTarget
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
+          // The listing above is capped at ADOPT_RESUME_LIMIT for the picker/card
+          // budget, but an explicit `/adopt <id>` is a precise lookup: a target
+          // older than the first page must still be importable. Re-query the
+          // AtomCode adapter with the exact id; it narrows its scan to that id
+          // (same managed-id exclusion and origin/cwd validation) instead of a
+          // full unbounded scan.
+          if (!resumeTarget && botCliId === 'atomcode') {
+            const precise = await discoverResumableSessionsForBot(
+              botCliId,
+              botCfgForAdopt?.cliPathOverride,
+              activeSessions,
+              ADOPT_RESUME_LIMIT,
+              undefined,
+              adoptBotEnv,
+              directTarget,
+            );
+            resumeTarget = precise.find(r =>
+              r.cliSessionId === directTarget
+              || r.cliSessionId === `acp-${directTarget}`);
+          }
           if (resumeTarget) {
             if (ds) await startResumeImportSession(resumeTarget, ds, deps, larkAppId);
             break;
@@ -8454,6 +8474,9 @@ export async function discoverResumableSessionsForBot(
   limit = ADOPT_RESUME_LIMIT,
   extraExclude?: ReadonlySet<string>,
   botEnv?: NodeJS.ProcessEnv,
+  /** Exact id for a direct `/adopt <id>` lookup; adapters that support it narrow
+   *  the scan so the display `limit` cannot hide the target. */
+  targetId?: string,
 ): Promise<ResumableSession[]> {
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try { adapter = createCliAdapterSync(cliId, cliPathOverride); } catch { return []; }
@@ -8479,7 +8502,15 @@ export async function discoverResumableSessionsForBot(
   }
   for (const id of extraExclude ?? []) exclude.add(id);
   try {
-    return await adapter.listResumableSessions(botEnv ? { limit, exclude, env: botEnv } : { limit, exclude });
+    const options: {
+      limit: number;
+      exclude: Set<string>;
+      env?: NodeJS.ProcessEnv;
+      targetId?: string;
+    } = { limit, exclude };
+    if (botEnv) options.env = botEnv;
+    if (targetId) options.targetId = targetId;
+    return await adapter.listResumableSessions(options);
   } catch {
     return [];
   }

@@ -41,7 +41,21 @@ function normalizePath(value: string): string {
 function truncateTitle(text: string): string {
   const norm = text.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
   if (!norm) return '';
-  return norm.length > TITLE_MAX ? `${norm.slice(0, TITLE_MAX - 1)}…` : norm;
+  // Slice by Unicode code point: a UTF-16 unit slice can split a surrogate pair
+  // (e.g. an emoji at the boundary) and leave a lone surrogate in the card title.
+  const chars = Array.from(norm);
+  return chars.length > TITLE_MAX ? `${chars.slice(0, TITLE_MAX - 1).join('')}…` : norm;
+}
+
+/** Normalize a direct `/adopt <id>` target — the strict `acp-<nativeId>` wire
+ *  id or the bare native id printed by `atomcode resume` — to the on-disk native
+ *  id. Returns null for anything that is not a valid session id (the caller then
+ *  falls back to the capped list / not-found path). */
+function normalizeAdoptTargetId(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return parseAtomcodeWireSessionId(trimmed) ?? (NATIVE_SESSION_ID_RE.test(trimmed) ? trimmed : null);
 }
 
 function isValidBucketName(name: string): boolean {
@@ -361,7 +375,13 @@ export function atomcodeResumeTargetExists(opts: {
   }
 
   const eventsStatus = checkAtomcodeEventsHeaderSync(join(target.bucketDir, eventsFilename));
-  if (eventsStatus === 'valid') return true;
+  if (eventsStatus === 'valid') {
+    // A same-id index copy in another bucket was unreadable / IO-inconclusive, so
+    // the ambiguity picture is incomplete. Defer to the worker's Tier-2 real
+    // resume attempt (which either resumes the good copy or hits AtomCode's own
+    // error and falls back) instead of returning a definitive `true`.
+    return sawInconclusive ? undefined : true;
+  }
   if (eventsStatus === 'inconclusive') return undefined;
   return false;
 }
@@ -552,8 +572,16 @@ export async function discoverAtomcodeSessions(opts: {
   exclude?: ReadonlySet<string>;
   env?: NodeJS.ProcessEnv;
   dataDir?: string;
+  /** Exact direct `/adopt <id>` target (`acp-<nativeId>` wire id or bare native
+   *  id). When set, the Phase-1 sweep only collects that id's `.index` across
+   *  buckets, so the display `limit` cap cannot hide an older target; the usual
+   *  ambiguity/origin/cwd/event validation still applies. An unparseable id
+   *  yields `[]` instead of falling back to a full scan. */
+  targetId?: string;
 }): Promise<ResumableSession[]> {
   if (!Number.isFinite(opts.limit) || opts.limit <= 0) return [];
+  const targetNativeId = opts.targetId !== undefined ? normalizeAdoptTargetId(opts.targetId) : null;
+  if (opts.targetId !== undefined && !targetNativeId) return [];
 
   const effectiveEnv = opts.env ?? process.env;
   const effectiveDataDir = opts.dataDir?.trim()
@@ -588,6 +616,8 @@ export async function discoverAtomcodeSessions(opts: {
       if (!file.isFile() || !file.name.endsWith('.index')) return;
       const nativeId = file.name.slice(0, -'.index'.length);
       if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
+      // Precise direct-ID lookup: ignore every other session's index.
+      if (targetNativeId && nativeId !== targetNativeId) return;
       const wireId = `acp-${nativeId}`;
       if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
 

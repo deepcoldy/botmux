@@ -401,6 +401,22 @@ describe('AtomCode checkResumeTargetExists (Tier-1 preflight)', () => {
       }
     }
   });
+
+  it('returns undefined when an unreadable same-id copy sits beside one valid copy (mixed inconclusive contract)', () => {
+    // root bypasses mode bits; the non-root CI runner exercises the EACCES path.
+    if (!process.getuid || process.getuid() === 0) return;
+    const home = process.env.ATOMCODE_HOME!;
+    writeAtomcodeSession({ home, bucket: 'good-bucket', nativeId: 'mixed-perm', workingDir: workDir });
+    const { indexPath: badIndex } = writeAtomcodeSession({
+      home, bucket: 'bad-bucket', nativeId: 'mixed-perm', workingDir: workDir, omitEvents: true,
+    });
+    chmodSync(badIndex, 0o000);
+    try {
+      expect(atomcodeResumeTargetExists({ cliSessionId: 'acp-mixed-perm', workingDir: workDir, dataDir: home })).toBeUndefined();
+    } finally {
+      chmodSync(badIndex, 0o600);
+    }
+  });
 });
 
 describe('AtomCode listResumableSessions (/adopt discovery)', () => {
@@ -720,5 +736,55 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
 
     const rows = await discoverAtomcodeSessions({ limit: 5, dataDir: home });
     expect(rows.map(r => r.cliSessionId)).toEqual(['acp-older-valid-ext']);
+  });
+
+  it('targetId narrows discovery to one exact id and reaches a session beyond the limit cap (direct /adopt path)', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // 20 newer sessions fill the default page; the explicit target is the oldest (21st).
+    for (let i = 0; i < 20; i++) {
+      writeAtomcodeSession({
+        home,
+        nativeId: `cap-new-${String(i).padStart(2, '0')}`,
+        indexOverrides: { updated_at: 20_000 + i },
+        userMessages: [`new session ${i}`],
+      });
+    }
+    const { indexPath: oldIdx } = writeAtomcodeSession({
+      home,
+      nativeId: 'old-target',
+      indexOverrides: { updated_at: 1_000 },
+      userMessages: ['The oldest explicit target'],
+    });
+    utimesSync(oldIdx, new Date(1_000), new Date(1_000));
+
+    const capped = await discoverAtomcodeSessions({ limit: 20, dataDir: home });
+    expect(capped).toHaveLength(20);
+    expect(capped.some(r => r.cliSessionId === 'acp-old-target')).toBe(false);
+
+    const byBare = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'old-target' });
+    expect(byBare.map(r => r.cliSessionId)).toEqual(['acp-old-target']);
+    expect(byBare[0]?.title).toBe('The oldest explicit target');
+
+    const byWire = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-old-target' });
+    expect(byWire.map(r => r.cliSessionId)).toEqual(['acp-old-target']);
+
+    // Invalid / empty target ids narrow to nothing rather than scanning everything.
+    expect(await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'bad/id' })).toEqual([]);
+    expect(await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-' })).toEqual([]);
+    expect(await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: '   ' })).toEqual([]);
+  });
+
+  it('truncates titles by code point so an emoji at the cut boundary is kept whole', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const prefix = 'a'.repeat(78);
+    writeAtomcodeSession({
+      home,
+      nativeId: 'emoji-cut',
+      indexOverrides: { updated_at: 5_000, name: `${prefix}😀tail`, user_renamed: true },
+    });
+
+    const rows = await discoverAtomcodeSessions({ limit: 5, dataDir: home });
+    const title = rows.find(r => r.cliSessionId === 'acp-emoji-cut')?.title;
+    expect(title).toBe(`${prefix}😀…`);
   });
 });

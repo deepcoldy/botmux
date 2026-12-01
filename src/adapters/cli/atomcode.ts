@@ -80,8 +80,8 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env }) {
       return atomcodeResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env });
     },
-    listResumableSessions({ limit, exclude, env }) {
-      return discoverAtomcodeSessions({ limit, exclude, env });
+    listResumableSessions({ limit, exclude, env, targetId }) {
+      return discoverAtomcodeSessions({ limit, exclude, env, targetId });
     },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;

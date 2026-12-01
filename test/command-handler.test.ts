@@ -10130,6 +10130,57 @@ describe('handleCommand', () => {
           else vi.mocked(getBot).mockReset();
         }
       });
+
+      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via an ID-precise re-query', async () => {
+        const prevGetBot = vi.mocked(getBot).getMockImplementation();
+        vi.mocked(getBot).mockReturnValue({
+          config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
+          resolvedAllowedUsers: [],
+          resolvedBlockedUsers: [],
+          botOpenId: 'ou_bot',
+        } as any);
+        try {
+          // The display page holds 20 newer sessions; the explicit target is the 21st (cut by the cap).
+          const rows = [
+            ...Array.from({ length: 20 }, (_, i) => history(`acp-new-${String(i).padStart(2, '0')}`, 100 - i)),
+            history('acp-old-native', 1),
+          ];
+          // Mirrors the real atomcode adapter: default calls exclude-then-slice(limit);
+          // an explicit targetId narrows to that one id and is not bounded by the display cap.
+          const list = vi.fn(async (opts: {
+            limit: number;
+            exclude?: ReadonlySet<string>;
+            env?: NodeJS.ProcessEnv;
+            targetId?: string;
+          }) => {
+            const visible = rows.filter(r => !opts.exclude?.has(r.cliSessionId));
+            if (opts.targetId) {
+              const want = opts.targetId.startsWith('acp-') ? opts.targetId : `acp-${opts.targetId}`;
+              return visible.filter(r => r.cliSessionId === want);
+            }
+            return visible.slice(0, opts.limit);
+          });
+          resumeStore.list = list as any;
+
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'atomcode' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt old-native'), deps, LARK_APP_ID);
+
+          expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+          expect(ds.session.cliSessionId).toBe('acp-old-native');
+          // The capped collection stays the first call without targetId...
+          expect(list.mock.calls[0]![0].limit).toBe(20);
+          expect(list.mock.calls[0]![0].targetId).toBeUndefined();
+          // ...and the direct miss triggers one ID-precise re-query carrying the bare id.
+          const precise = list.mock.calls.find(call => call[0].targetId === 'old-native');
+          expect(precise).toBeTruthy();
+          expect(precise?.[0].limit).toBe(20);
+        } finally {
+          resumeStore.list = undefined;
+          if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
+          else vi.mocked(getBot).mockReset();
+        }
+      });
     });
   });
 

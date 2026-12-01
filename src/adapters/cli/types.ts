@@ -1341,6 +1341,11 @@ export interface CliAdapter {
     /** Effective bot env (when the adapter's session store relocates with per-bot
      *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
     env?: NodeJS.ProcessEnv;
+    /** Exact id from a direct `/adopt <id>` invocation (`acp-<native>` wire id
+     *  or the CLI's bare native id). When set, adapters that can narrow their
+     *  store scan return only that session and are not bounded by the display
+     *  `limit`; the display-cap listing calls omit it. */
+    targetId?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
