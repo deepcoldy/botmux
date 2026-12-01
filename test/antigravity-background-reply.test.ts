@@ -376,7 +376,6 @@ describe('Antigravity replies while background work is still running', () => {
       expect(h.queue.drainEmittable()).toMatchObject([{ finalText: 'REAL_FINAL' }]);
     } finally { h.close(); }
   });
-
   it.each([
     {
       label: 'manage_task kill',
@@ -389,7 +388,7 @@ describe('Antigravity replies while background work is still running', () => {
       kill: { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }] },
     },
   ])('records settlement for explicit kill: $label and releases the post-kill final across an unknown footer frame', ({ start, kill }) => {
-    // Kimi R3 blocker #1: backgroundWorkSettledUuid only tracked SYSTEM_MESSAGE
+    // backgroundWorkSettledUuid originally only tracked SYSTEM_MESSAGE
     // completions. Explicit manage_task/manage_subagents kills also clear the
     // pending waits (abandonCommandWaits/abandonSubagentWaits); without a
     // settlement identity the per-owner screen task hold survives an
@@ -415,10 +414,53 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
+  it.each([
+    ['task', { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }],
+    ['task', { function: { name: 'manage_task', arguments: JSON.stringify({ Action: '"kill"', TaskId: '"native/task-watcher"' }) } }],
+    ['subagent', { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['agent-one'] } }],
+    ['subagent', { name: 'manage_subagents', args: { Action: '"kill_all"' } }],
+    ['subagent', { function: { name: 'manage_subagents', arguments: JSON.stringify({ Action: '"kill"', ConversationIds: '["agent-one"]' }) } }],
+  ] as const)('settles an explicit %s kill in one drain and releases the real final', (kind, kill) => {
+    const h = rig();
+    try {
+      h.queue.mark('om_kill', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      const launch = kind === 'task' ? running : {
+        type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\n{"conversationId":"agent-one"}',
+      };
+      h.append(launch, { type: 'PLANNER_RESPONSE', tool_calls: [kill] }, answer('REAL_FINAL_AFTER_KILL'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeDefined();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([{ turnId: 'om_kill', finalText: 'REAL_FINAL_AFTER_KILL' }]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-other' } },
+    { name: 'manage_task', args: { Action: 'kill' } },
+    { name: 'manage_task', args: { Action: 'poll', TaskId: 'native/task-watcher' } },
+  ])('does not treat an unrelated or invalid task action as settlement: %j', call => {
+    const h = rig();
+    try {
+      h.queue.mark('om_unrelated_kill', 'Status?', Date.now());
+      h.append(user('Status?'), answer('INTERIM'));
+      h.tick(); h.tick();
+      h.append(running, { type: 'PLANNER_RESPONSE', tool_calls: [call] }, answer('STILL_WAITING'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      h.scope.screen = '? for shortcuts';
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
   it.each(['task', 'subagent'] as const)(
     're-arms the quiet latch after %s footer evidence clears so the interim is not released early',
     (kind) => {
-      // Kimi R1 blocker #1: the latch only proves candidate uuid/offset stability,
+      // The latch only proves candidate uuid/offset stability,
       // not that the viewport footer evidence stayed clear. On the first tick
       // after a non-zero footer becomes authoritative zero the old interim must
       // not flush; a later transcript callback final wins after re-stabilisation.
@@ -453,8 +495,51 @@ describe('Antigravity replies while background work is still running', () => {
     },
   );
 
+  it.each(['task', 'subagent'] as const)('does not settle a partial %s kill while another wait remains', kind => {
+    const h = rig();
+    try {
+      h.queue.mark('om_partial_kill', 'Status?', Date.now());
+      h.append(user('Status?'));
+      const created = (id: string) => ({ type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{"conversationId":"${id}"}` });
+      const launches = kind === 'task'
+        ? [running, { ...running, content: 'Tool is running as a background task with task id: native/task-other' }]
+        : [created('agent-one'), created('agent-two')];
+      const kill = kind === 'task'
+        ? { name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }
+        : { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['agent-one'] } };
+      h.append(...launches, { type: 'PLANNER_RESPONSE', tool_calls: [kill] }, answer('STILL_WAITING'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(true);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each(['ERROR', 'FAILED'])('does not use a %s planner kill as settlement evidence', status => {
+    const h = rig();
+    try {
+      h.queue.mark('om_failed_kill', 'Status?', Date.now());
+      h.append(user('Status?'), running, { type: 'PLANNER_RESPONSE', status,
+        tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: 'native/task-watcher' } }] });
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each([false, true])('does not promote heuristic foreground recovery to explicit settlement (unrelated kill: %s)', includeKill => {
+    const h = rig();
+    try {
+      h.queue.mark('om_heuristic', 'Status?', Date.now());
+      const calls: object[] = [{ name: 'read_file', args: {} }];
+      if (includeKill) calls.unshift({ name: 'manage_task', args: { Action: 'kill', TaskId: 'unrelated-task' } });
+      h.append(user('Status?'), { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },
+        { type: 'PLANNER_RESPONSE', tool_calls: calls });
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.backgroundWorkSettledUuid).toBeUndefined();
+    } finally { h.close(); }
+  });
+
   it('suppresses the quiet-tick preview when the exact turn already sent a final marker', () => {
-    // Kimi R1 blocker #2 (default botmux send mode): an explicit final send for
+    // In default send mode, an explicit final send for
     // the same turn/thread deduplicates the automatic preview via the shared gate.
     vi.useFakeTimers();
     const h = rig();
@@ -486,7 +571,7 @@ describe('Antigravity replies while background work is still running', () => {
   });
 
   it('normalizes trailing, repeated and legacy sentinels before emitting preview text', () => {
-    // Kimi R1 blocker #3: internal protocol tokens must not reach the user via
+    // Internal protocol tokens must not reach the user via
     // the preview card; reuse the normal final visible-text rules.
     const previews = new AntigravityBackgroundReplyPreview();
     const owner = { turnId: 'om_sentinel', dispatchAttempt: 0 };
@@ -533,4 +618,6 @@ describe('Antigravity replies while background work is still running', () => {
     vi.advanceTimersByTime(6000);
     expect(previews.take(owner, candidate)).toBeUndefined();
   });
+
+
 });

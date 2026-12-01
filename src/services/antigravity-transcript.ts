@@ -383,7 +383,7 @@ export function unwrapAntigravityUserInput(content: string): string {
  *  later record proves continuation (it gets dropped) or the quiet-tick/next
  *  user turn confirms it (it gets emitted). */
 export interface AntigravityTranscriptState {
-  /** 最近一次已确认的后台完成记录。保留原生记录身份，使屏幕等待不依赖 ticker
+  /** 最近一次已确认的后台完成/显式放弃记录。保留原生记录身份，使屏幕等待不依赖 ticker
    *  恰好采样到 RUNNING；同一次 drain 内启动并完成的任务也能解除旧屏幕证据。 */
   backgroundWorkSettledUuid?: string;
   provisionalFinal?: CodexBridgeEvent;
@@ -1026,6 +1026,11 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
   return state;
 }
 
+/** 与原生等待折叠使用同一判定：只有针对实际待处理任务的显式 kill 才能放弃等待。 */
+function abandonBackgroundWaits(state: AntigravityTranscriptState, toolCalls: any[]): AntigravityTranscriptState {
+  return abandonCommandWaits(abandonSubagentWaits(state, toolCalls), toolCalls);
+}
+
 /** Tool calls that are part of the background-task mechanism itself —
  *  launching a task (`manage_task`) or polling/scheduling (`schedule`).
  *  Observed logs call BOTH of these synchronously too (their GENERIC result is
@@ -1051,33 +1056,11 @@ function isSubagentLaunchToolCall(toolCall: any): boolean {
   return (toolCall?.name ?? toolCall?.function?.name) === 'invoke_subagent';
 }
 
-/** Explicit termination of a background command or subagent. These tool calls
- *  clear the pending waits inside abandonCommandWaits / abandonSubagentWaits;
- *  the drain's settlement identity must cover them just like a completion
- *  SYSTEM_MESSAGE, otherwise the per-owner screen footer hold survives an
- *  unparseable frame and blocks the post-kill final. Only concrete kill
- *  actions count — ordinary PLANNER_RESPONSE content, task-poll calls and
- *  subagent launches are never completion evidence. The caller still requires
- *  the pending state to actually transition to clear. */
-function isExplicitBackgroundKillRecord(obj: any): boolean {
-  if (obj?.type !== 'PLANNER_RESPONSE' || !Array.isArray(obj.tool_calls)) return false;
-  return obj.tool_calls.some((call: any) => {
-    const name = call?.name ?? call?.function?.name;
-    const args = toolCallArguments(call);
-    const action = decodeArgumentValue(args?.Action);
-    if (name === 'manage_task') {
-      const taskId = decodeArgumentValue(args?.TaskId);
-      return action === 'kill' && typeof taskId === 'string' && taskId.trim().length > 0;
-    }
-    if (name === 'manage_subagents') {
-      if (action === 'kill_all') return true;
-      if (action === 'kill') {
-        const conversationIds = decodeArgumentValue(args?.ConversationIds);
-        return Array.isArray(conversationIds) && conversationIds.length > 0;
-      }
-    }
-    return false;
-  });
+/** 复用原生显式放弃判定，避免把错 ID 的 kill 与前台启发式恢复组合误当结算。 */
+function isExplicitBackgroundKillRecord(state: AntigravityTranscriptState, obj: any): boolean {
+  return hasAntigravityPendingTasks(state) && obj?.type === 'PLANNER_RESPONSE'
+    && obj.status !== 'ERROR' && obj.status !== 'FAILED' && Array.isArray(obj.tool_calls)
+    && !hasAntigravityPendingTasks(abandonBackgroundWaits(state, obj.tool_calls));
 }
 
 /** Fold one parsed record into the drain: push confirmed events, hold/cancel
@@ -1161,8 +1144,7 @@ function foldRecord(
       //    that wrapped up on its own (NO completion SYSTEM_MESSAGE, e.g.
       //    session 098f4ab3's 491-char release summary) still emit its real
       //    final instead of latching forever.
-      state = abandonSubagentWaits(state, obj.tool_calls);
-      state = abandonCommandWaits(state, obj.tool_calls);
+      state = abandonBackgroundWaits(state, obj.tool_calls);
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
       const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
         ? { startStep: obj.step_index + 1, endStep: obj.step_index + obj.tool_calls.length }
@@ -1526,11 +1508,11 @@ export function drainAntigravityTranscript(
   const fold = (obj: any, lineStart: number) => {
     const wasPending = hasAntigravityPendingTasks(state);
     const previousSettlement = state.backgroundWorkSettledUuid;
+    const explicitlyAbandoned = isExplicitBackgroundKillRecord(state, obj);
     const next = foldRecord(path, lineStart, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
-    const settlementRecord = !explicitUser
-      && (obj?.type === 'SYSTEM_MESSAGE' || isExplicitBackgroundKillRecord(obj));
-    const settled = settlementRecord && wasPending && !hasAntigravityPendingTasks(next);
+    const settled = !explicitUser && (obj?.type === 'SYSTEM_MESSAGE' || explicitlyAbandoned)
+      && wasPending && !hasAntigravityPendingTasks(next);
     const settlement = explicitUser ? undefined : settled ? `${path}:${lineStart}` : previousSettlement;
     state = settlement ? { ...next, backgroundWorkSettledUuid: settlement } : next;
   };
