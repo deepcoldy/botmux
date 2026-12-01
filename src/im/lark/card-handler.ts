@@ -1,3 +1,4 @@
+import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
 import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -4557,6 +4558,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = {
         content: replayed.content,
+        ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
         ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
       };
@@ -4774,6 +4776,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = editedInput ?? {
         content: replayed?.content ?? submittedContent,
+        ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
         ...(replayed?.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(!continueMode && failedTurn.attachments ? { attachments: structuredClone(failedTurn.attachments) } : {}),
         ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),
@@ -6207,7 +6210,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const projects = lastRepoScan.get(ds.chatId) ?? [];
       const recovery = ds.workingDirRecovery?.cardMessageId === cardMessageId ? ds.workingDirRecovery : undefined;
       const newCard = buildRepoSelectCard(projects, getSessionWorkingDir(ds), rootId, locDs, next,
-        recovery ? recoveryCardForm(ds, recovery) : undefined);
+        recovery ? recoveryCardForm(ds, recovery) : undefined, recentRepoChoices(ds, projects, operatorOpenId));
       const oldCardMessageId = ds.repoCardMessageId;
       let newCardMessageId: string;
       try {
