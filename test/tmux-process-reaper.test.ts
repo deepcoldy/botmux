@@ -10,6 +10,7 @@ import {
   reapRegisteredTestProcesses,
   registerSandboxScriptForCleanup,
   registerTmuxServer,
+  socketProbeState,
   testProcessIdentity,
 } from '../scripts/test-process-reaper.mjs';
 import {
@@ -219,6 +220,45 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.ok).toBe(true);
     expect(alive(pid)).toBe(false);
   });
+
+  it('classifies socket probe responses into responding / not-running / unknown', () => {
+    const dir = root('/tmp/bmx-probe-state-');
+    const socket = join(dir, 'sock');
+    const env = { ...process.env, TMUX: undefined, TMUX_PANE: undefined };
+
+    // Explicit missing-socket diagnostic from the real tmux binary -> not-running.
+    expect(socketProbeState('tmux', socket, env)).toBe('not-running');
+
+    // Wrapper: exit 0 with a positive pid -> responding; garbage pid -> unknown.
+    const responding = join(dir, 'tmux-responding');
+    writeFileSync(responding, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo 12345; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+    expect(socketProbeState(responding, socket, env)).toBe('responding');
+
+    const garbage = join(dir, 'tmux-garbage');
+    writeFileSync(garbage, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo not-a-pid; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+    expect(socketProbeState(garbage, socket, env)).toBe('unknown');
+
+    // Wrapper: non-zero with an unrecognized error -> unknown (not death proof).
+    const weird = join(dir, 'tmux-weird');
+    writeFileSync(weird, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo "weird load error" >&2; exit 2; fi\nexit 0\n`, { mode: 0o755 });
+    expect(socketProbeState(weird, socket, env)).toBe('unknown');
+
+    // Wrapper: explicit no-server diagnostic -> not-running.
+    const noserver = join(dir, 'tmux-noserver');
+    writeFileSync(noserver, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo "no server running on ${socket}" >&2; exit 1; fi\nexit 0\n`, { mode: 0o755 });
+    expect(socketProbeState(noserver, socket, env)).toBe('not-running');
+  }, 30_000);
+
+  it('treats a probe timeout as unknown rather than death (Kimi R7 P2)', () => {
+    const dir = root('/tmp/bmx-probe-timeout-');
+    const socket = join(dir, 'sock');
+    const slow = join(dir, 'tmux-slow');
+    // exec so spawnSync's timeout kills the sleep directly; exceeds the 2s probe timeout.
+    writeFileSync(slow, `#!/bin/sh\nif [ "$3" = "display-message" ]; then exec sleep 5; fi\nexit 0\n`, { mode: 0o755 });
+    const t0 = Date.now();
+    expect(socketProbeState(slow, socket, { ...process.env })).toBe('unknown');
+    expect(Date.now() - t0).toBeLessThan(4_000); // timed out at ~2s, did not wait 5s
+  }, 30_000);
 
   it('reaps through the fence registry after the custom socket directory is deleted', () => {
     const scratch = root('/tmp/bmx-reaper-scratch-');

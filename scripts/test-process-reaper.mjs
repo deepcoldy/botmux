@@ -75,18 +75,31 @@ function queryTmuxServer(tmux, socket, env) {
 }
 
 /**
- * Raw socket-level liveness for the target tmux socket: a successful
- * `display-message -p '#{pid}'` with a positive pid means a server is serving
- * the socket. Unlike queryTmuxServer this does not gate on the ps identity
- * probe, which can time out under a loaded CI shard.
+ * Three-state liveness probe for the target tmux socket via the tmux protocol.
+ * Returns:
+ *  - 'responding': `display-message` exited 0 with a positive pid (a server is
+ *    serving the socket; identity is not gated on the flaky ps probe);
+ *  - 'not-running': tmux exited non-zero with an explicit no-server / missing
+ *    socket / connection-refused diagnostic (authoritative death evidence);
+ *  - 'unknown': spawn error, ETIMEDOUT/signal, or an unrecognized non-zero exit
+ *    / invalid output. A timeout only means "no answer in time" and must NOT be
+ *    treated as death (Kimi R7 P2: a replacement server under load can time out
+ *    the probe while alive).
  */
-function socketServerResponding(tmux, socket, env) {
+export function socketProbeState(tmux, socket, env) {
   const r = spawnSync(tmux, ['-S', socket, 'display-message', '-p', '#{pid}'], {
     encoding: 'utf8', env, timeout: 2_000,
   });
-  if (r.error || r.status !== 0) return false;
-  const pid = Number(String(r.stdout ?? '').trim());
-  return Number.isSafeInteger(pid) && pid > 1;
+  if (r.error || r.signal) return 'unknown';
+  if (r.status === 0) {
+    const pid = Number(String(r.stdout ?? '').trim());
+    return Number.isSafeInteger(pid) && pid > 1 ? 'responding' : 'unknown';
+  }
+  const text = `${r.stderr ?? ''}\n${r.stdout ?? ''}`;
+  if (/no server running|can't find socket|cannot find socket|no such file or directory|connection refused|error connecting to/i.test(text)) {
+    return 'not-running';
+  }
+  return 'unknown';
 }
 
 /**
@@ -94,30 +107,30 @@ function socketServerResponding(tmux, socket, env) {
  * `inspection_unknown` transiently on a loaded Ubuntu CI runner (concurrent
  * test-file teardowns, ps spawn timeout). When `tmux kill-server` succeeded
  * (status 0) for the target socket, corroborate death through the tmux socket
- * protocol itself: two consecutive non-responding probes within the deadline
- * prove the target server is gone, so the false inspection_unknown entry is
- * dropped. Persistent uncertainty (socket still serving, or kill failed) is
- * kept and stays fail-closed: callers retain the root and fail loudly.
- * (申晗 12-01 CI 红：5 个 bun/vitest 分片的 PR 集成用例 afterEach 同报
- * inspection_unknown，test body 均通过。)
+ * protocol itself: two consecutive EXPLICIT not-running probes within the
+ * deadline prove the target server is gone, so the false inspection_unknown
+ * entry is dropped. Probe timeouts / unknown states do not count and the
+ * failure is kept (fail-closed): callers retain the root and fail loudly.
+ * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
  */
 function reconcileSocketInspection(result, tmux, socket, env) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
   if (!hasUnknown || result.killServerStatus !== 0) return result;
-  let deadStreak = 0;
+  let notRunningStreak = 0;
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
-    if (!socketServerResponding(tmux, socket, env)) {
-      deadStreak++;
-      if (deadStreak >= 2) break;
+    const state = socketProbeState(tmux, socket, env);
+    if (state === 'not-running') {
+      notRunningStreak++;
+      if (notRunningStreak >= 2) break;
     } else {
-      deadStreak = 0;
+      notRunningStreak = 0;
     }
     sleep(150);
   }
-  if (deadStreak < 2) return result;
+  if (notRunningStreak < 2) return result;
   const tmuxFailed = result.tmuxFailed.filter(
     f => !(f.identity === 'inspection_unknown' && f.socket === socket),
   );

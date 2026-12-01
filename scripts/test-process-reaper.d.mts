@@ -52,4 +52,9 @@ export declare function killPrivateTmuxServerSettled(
   killServerError?: Error;
   tmuxFailed: RegisteredTmuxServer[];
 };
+export declare function socketProbeState(
+  tmux: string,
+  socket: string,
+  env?: NodeJS.ProcessEnv,
+): 'responding' | 'not-running' | 'unknown';
 export declare function reapRegisteredTestProcesses(root: string): ReapTestProcessesResult;
