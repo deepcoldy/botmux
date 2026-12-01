@@ -20,6 +20,8 @@ import type {
   ScheduleNotifyEvent,
   ScheduleRunAsClaim,
   ScheduledTaskDeferredContext,
+  ScheduleMessageTrigger,
+  ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import {
@@ -42,11 +44,28 @@ import type { ScheduleAuthorityStore } from '../services/schedule-authority-stor
 import type { CommitDelegatedScheduleResult, DelegatedScheduleControl } from '../services/schedule-authority-store.js';
 import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js';
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import {
+  decideMessageTrigger,
+  normalizeMessageTriggerPayload,
+  type MessageTriggerFireResult,
+  type MessageTriggerPayload,
+} from './schedule-message-trigger.js';
 
 export interface ScheduleExecutionContext {
   runId: string;
-  trigger: 'scheduler' | 'dashboard';
+  /** `message`: fired by a bot message matching the task's messageTrigger
+   *  (see fireTaskByMessage). Admitted like `dashboard` (a one-off run that
+   *  may run a paused task once and bypasses the work calendar). */
+  trigger: 'scheduler' | 'dashboard' | 'message';
   startedAt: string;
+  /** `trigger: 'message'` only: the message that fired this run. */
+  triggerMessageId?: string;
+  /** `trigger: 'message'` only: the matched bot sender id. */
+  triggerSenderId?: string;
+  /** `trigger: 'message'` only: bounded message text / attachment list,
+   *  handed to the run as untrusted data. */
+  triggerMessageContent?: string;
+  triggerMessageAttachments?: ScheduleMessageTriggerAttachment[];
 }
 
 // Callback set by daemon to execute a scheduled task
@@ -123,6 +142,12 @@ function runtimeTasks(): ScheduledTask[] {
   const appId = authorityAppId();
   if (!appId || !authorityStore.isInitialized(appId)) return scheduleStore.listTasks();
   return authorityStore.listTasks(appId);
+}
+
+/** Every task of this daemon's bot as the daemon executes it (authority rows
+ *  once enrolled; empty while authority is unavailable). */
+export function getRuntimeTasks(): ScheduledTask[] {
+  return runtimeTasks();
 }
 
 /** The task as the daemon executes it: the host authority row once the app is
@@ -1786,6 +1811,16 @@ async function tick(): Promise<void> {
 
   for (const task of tasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
+    // A message that arrived while a run was in flight fires once that run's
+    // dispatch has settled (see fireTaskByMessage). The timed occurrence below
+    // then waits for this run, exactly as it waits for any running run.
+    const queuedMessage = task.messageTriggerState?.pending;
+    if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
+      fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
+        content: queuedMessage.content, attachments: queuedMessage.attachments,
+        drainPending: true }, task.larkAppId);
+      continue;
+    }
     // A parked run is retried on its own clock, independently of enabled /
     // nextRunAt: the occurrence was already consumed and must settle exactly
     // once. It reuses the stored runId so a retry cannot mint a second run.
@@ -2655,6 +2690,109 @@ export function getNextRun(id: string): Date | null {
 // Thin {ok, error?}-shaped wrappers used by the web dashboard.  They invoke
 // the real scheduler primitives above and additionally publish dashboard
 // events so subscribed SSE clients see the state change immediately.
+
+/**
+ * Set (`trigger`) or clear (`null`) a task's message trigger. Clearing also
+ * drops its bookkeeping, including a queued message. Validation and the
+ * creator-identity requirement are the caller's (resolveMessageTriggerForTask).
+ */
+export function setMessageTrigger(
+  id: string,
+  trigger: ScheduleMessageTrigger | null,
+  appId?: string,
+): ScheduledTask | undefined {
+  assertScheduleAuthorityAvailable();
+  const updated = mutateRuntimeTask(id, current => trigger
+    ? { ...current, messageTrigger: trigger,
+      // Keep the hourly window across edits so re-saving cannot reset a limit.
+      messageTriggerState: current.messageTriggerState }
+    : { ...current, messageTrigger: undefined, messageTriggerState: undefined }, appId);
+  if (updated) {
+    dashboardEventBus.publish({
+      type: 'schedule.updated',
+      body: { id, patch: { messageTrigger: updated.messageTrigger ?? null } },
+    });
+  }
+  return updated;
+}
+
+/**
+ * Fire a task because a matching bot message arrived (see
+ * core/schedule-message-trigger.ts). Same claim as runNow — a paused task runs
+ * once under a host-issued manual authorization and stays paused — with three
+ * differences: the hourly limit / dedupe / one-slot queue are decided in the
+ * same authority write as the claim; a run already in flight queues the
+ * message instead of failing; and `nextRunAt` is left alone, so a message never
+ * moves (or, for a one-shot, cancels) the task's timed occurrence.
+ *
+ * `drainPending` is the tick's re-entry for a queued message.
+ */
+export function fireTaskByMessage(
+  id: string,
+  input: { messageId: string; senderId?: string; drainPending?: boolean } & MessageTriggerPayload,
+  appId?: string,
+): MessageTriggerFireResult {
+  assertScheduleAuthorityAvailable();
+  const task = runtimeTask(id, appId);
+  if (!task) return { ok: false, error: 'not_found' };
+  if (!executeCallback) return { ok: false, error: 'not_initialised' };
+  if (!task.messageTrigger) return { ok: false, error: 'no_trigger' };
+  const executionContext = createExecutionContext('message');
+  executionContext.triggerMessageId = input.messageId;
+  if (input.senderId) executionContext.triggerSenderId = input.senderId;
+  const payload = normalizeMessageTriggerPayload(input);
+  if (payload.content) executionContext.triggerMessageContent = payload.content;
+  if (payload.attachments) executionContext.triggerMessageAttachments = payload.attachments;
+  let decision: ReturnType<typeof decideMessageTrigger> | undefined;
+  const claimed = mutateRuntimeTask(id, current => {
+    if (!current.messageTrigger) return undefined;
+    let state = current.messageTriggerState;
+    if (input.drainPending) {
+      // Already drained (or replaced) by another writer: nothing to do.
+      if (state?.pending?.messageId !== input.messageId) return undefined;
+      state = { ...state, pending: undefined };
+    }
+    const closingRetryAt = current.untilDone?.status === 'open' ? current.untilDone.finalRetryAt : undefined;
+    const running = current.lastStatus === 'running' || !!current.deferredRun
+      || (!!closingRetryAt && Date.now() < Date.parse(closingRetryAt));
+    // A queued message stays queued while the task is still busy.
+    if (input.drainPending && running) return undefined;
+    decision = decideMessageTrigger({
+      trigger: current.messageTrigger, state, messageId: input.messageId, senderId: input.senderId,
+      running, nowMs: Date.now(), payload,
+    });
+    if (decision.kind === 'queue') return { ...current, messageTriggerState: decision.state };
+    if (decision.kind !== 'fire') {
+      // A drained message that can no longer fire (limit reached meanwhile)
+      // still leaves the queue; it is logged below.
+      return input.drainPending ? { ...current, messageTriggerState: state } : undefined;
+    }
+    return { ...current, messageTriggerState: decision.state,
+      lastRunAt: executionContext.startedAt, lastRunId: executionContext.runId,
+      lastStatus: 'running', lastError: undefined, lastDeliveryError: undefined,
+      manualRunAuthorization: !current.enabled
+        ? { runId: executionContext.runId, turnIds: [] } : undefined,
+      manualRunRequested: undefined };
+  }, appId);
+  if (!decision) return { ok: false, error: 'no_trigger' };
+  const settled = decision as NonNullable<typeof decision>;
+  if (settled.kind === 'duplicate') return { ok: true, outcome: 'duplicate' };
+  if (settled.kind === 'queue') {
+    logger.info(`[scheduler] Task "${task.name}" (${task.id}) busy; queued message ${input.messageId}`);
+    return { ok: true, outcome: 'queued' };
+  }
+  if (settled.kind === 'rate_limited') {
+    if (input.drainPending) logger.warn(`[scheduler] Task ${task.id} dropped queued message ${input.messageId}: ${settled.window} limit reached`);
+    return { ok: false, error: 'rate_limited', window: settled.window, max: settled.max };
+  }
+  if (settled.kind === 'queue_full') return { ok: false, error: 'queue_full' };
+  if (!claimed || claimed.lastRunId !== executionContext.runId) return { ok: false, error: 'queue_full' };
+  claimed.lastCalendarCheck = manualCalendarCheck(claimed);
+  if (claimed.lastCalendarCheck) recordRuntimeCalendarCheck(id, claimed.lastCalendarCheck);
+  logger.info(`[scheduler] Task "${claimed.name}" (${claimed.id}) fired by message ${input.messageId}`);
+  dispatchClaimedRun(claimed, executionContext);
+  return { ok: true, outcome: 'fired', runId: executionContext.runId };
+}
 
 /**
  * Fire a scheduled task immediately. Returns ok=false if id not found or the

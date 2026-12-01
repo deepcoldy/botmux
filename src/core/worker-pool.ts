@@ -19658,7 +19658,7 @@ function noteAdmittedTurnSilentScheduleState(
   }
 }
 
-function scheduledRunTriggerForWorker(ds: DaemonSession, taskId: string, runId: string): 'scheduler' | 'dashboard' | undefined {
+function scheduledRunTriggerForWorker(ds: DaemonSession, taskId: string, runId: string): 'scheduler' | 'dashboard' | 'message' | undefined {
   return findScheduleRunTrigger(taskId, runId, ds.larkAppId, config.session.dataDir);
 }
 

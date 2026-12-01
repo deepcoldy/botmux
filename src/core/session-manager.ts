@@ -5229,7 +5229,7 @@ export async function executeScheduledTask(
     /** Persisted turn id for a deferred retry. Must be reused verbatim so the
      *  retry is the same logical turn and cannot double-deliver a target. */
     turnId?: string;
-    trigger?: 'scheduler' | 'dashboard';
+    trigger?: 'scheduler' | 'dashboard' | 'message';
     /** Called immediately before the input is handed to a worker, after the
      *  caller persisted the target's `dispatching` state. Returning `false`
      *  means that durable admission did not land; the fire must stop before any
