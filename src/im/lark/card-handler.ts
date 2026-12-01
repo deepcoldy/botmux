@@ -181,6 +181,7 @@ import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal
 import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
+import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -5688,6 +5689,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           },
         };
       }
+      const compactStopTurnId = replyKey?.turnId ?? ds.currentTurnId;
+      if (ds.currentTurnTitle === '/compact' && compactStopTurnId && compactStopTurnId === ds.currentTurnId) {
+        // A wake can still hold /compact before its first PTY write. Ctrl+C
+        // alone does not cancel that queue: retire this exact turn first.
+        const stopWorker = ds.worker;
+        const cancelled = await cancelQueuedWorkerTurn(ds, compactStopTurnId, 1_000);
+        if (ds.worker !== stopWorker || ds.currentTurnId !== compactStopTurnId
+          || ds.session.status === 'closed' || isSessionTransferring(ds)) return staleTurn();
+        if (cancelled === 'timeout' || cancelled === 'delivery_failed' || cancelled === 'no_worker') {
+          return { toast: { type: 'warning', content: t('cmd.stop.app_delivery_failed', undefined, locDs) } };
+        }
+      }
       if (replyKey) {
         const key = replyKey;
         if (ds.replyCardRunningTurnId !== key.turnId) return staleTurn();
@@ -5755,7 +5768,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (isSessionTransferring(ds)) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, locDs) } };
       }
-      if (!ds.worker || ds.worker.killed) {
+      const needsCompactWake = !ds.worker || ds.worker.killed;
+      if (needsCompactWake && (!ds.session.suspendedColdResume || !ds.hasHistory
+        || !ds.session.cliSessionId || ds.adoptedFrom || ds.session.adoptedFrom
+        || ds.initConfig?.adoptMode || isRemoteBackendSession(ds))) {
         return { toast: { type: 'warning', content: t('card.action.compact_no_worker', undefined, locDs) } };
       }
       // Defense-in-depth: the router already refuses raw passthrough for CLIs with
@@ -5777,6 +5793,38 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
+      }
+      if (needsCompactWake) {
+        // A deliberately parked local CLI retains its native history. Wake it
+        // without a model prompt; raw_input waits for native startup readiness.
+        // ACP runtimes need their own ready-turn contract and cannot use this path.
+        if (isAcpCompact || isSessionRestartInFlight(ds) || hasProtectedSessionMutationOwnership(ds)) {
+          return { toast: { type: 'warning', content: t('card.action.compact_busy', undefined, locDs) } };
+        }
+        const parkedSession = ds.session;
+        const parkedHistoryId = parkedSession.cliSessionId;
+        const restoreParkedAfterFailedWake = () => {
+          // forkWorker clears the parked marker before spawning. A synchronous
+          // failure must leave this same idle history eligible for another click.
+          // Never resurrect a closed/replaced session or undo accepted work.
+          if (ds.session !== parkedSession || parkedSession.status !== 'active'
+            || parkedSession.cliSessionId !== parkedHistoryId || (ds.worker && !ds.worker.killed)
+            || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)
+            || parkedSession.suspendedColdResume === true) return;
+          parkedSession.suspendedColdResume = true;
+          try { sessionStore.updateSession(parkedSession); }
+          catch (err) { logger.warn(`[${tag(ds)}] compact wake rollback persistence failed: ${String(err)}`); }
+        };
+        try {
+          if (!forkWorker(ds, '', true)) {
+            restoreParkedAfterFailedWake();
+            return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+          }
+        } catch (err) {
+          restoreParkedAfterFailedWake();
+          logger.warn(`[${tag(ds)}] compact wake failed: ${String(err)}`);
+          return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+        }
       }
       let delivered = false;
       const onDelivered = () => {
