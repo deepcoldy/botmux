@@ -40,7 +40,7 @@ function request(expiresAt = '2026-09-03T11:00:00.000Z'): DispatchLaunchPrepareR
   };
 }
 
-function setup() {
+function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart']) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-target-'));
   const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
   const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
@@ -55,7 +55,7 @@ function setup() {
   const isLaunchSessionActive = vi.fn(() => true);
   const coordinator = createDispatchLaunchTargetCoordinator({
     target: { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
-    operationStore, admissionStore, now, resolveIdentity: () => identity,
+    resolveTopicStart, operationStore, admissionStore, now, resolveIdentity: () => identity,
     resolveWorkingDir: () => '/repo', resolveChatType: async () => 'group', capacityAvailable: () => true,
     resolveSourceOpenId: async () => 'ou_source',
     authorizeTalk: effects.authorizeTalk,
@@ -90,6 +90,56 @@ describe('dispatch launch target coordinator', () => {
     expect(effects.quota).toHaveBeenCalledTimes(1);
     expect(effects.root).toHaveBeenCalledTimes(1);
     expect(effects.session).toHaveBeenCalledTimes(1);
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  function topicRequest() {
+    const req = request();
+    req.kickoff = canonicalizeDispatchLaunchKickoff({
+      ...req.kickoff.payload, topicStart: { rootMessageId: 'om_existing', workingDir: '/workspace/project b' },
+    });
+    const start = {
+      schemaVersion: 1 as const, protocol: 'v1' as const, dispatchId: req.dispatchId,
+      kickoffDigest: req.kickoff.digest, policyDigest: identity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    };
+    return { req, start };
+  }
+
+  it('pins an existing topic and the verified directory through duplicate deliveries', async () => {
+    const { req, start } = topicRequest();
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, admissionStore, effects } = setup(check);
+    expect((await coordinator.prepare(req)).ok).toBe(true);
+    expect(admissionStore.get(DISPATCH_ID)?.workingDir).toBe('/canonical/b');
+    const started = await coordinator.start(start);
+    expect(started).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_existing' } });
+    expect(await coordinator.start(start)).toEqual(started);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(effects.root).not.toHaveBeenCalled();
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['POLICY_DENIED', 'WORKDIR_REQUIRED', 'ROOT_CONFLICT'] as const)(
+    'refuses a topic start when the target returns %s after preparation', async errorCode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn().mockResolvedValueOnce({ ok: true, workingDir: '/canonical/b' })
+        .mockResolvedValueOnce({ ok: false, errorCode, message: 'refused' });
+      const { coordinator, effects } = setup(check);
+      expect((await coordinator.prepare(req)).ok).toBe(true);
+      expect(await coordinator.start(start)).toMatchObject({ ok: false, errorCode });
+      expect(effects.root).not.toHaveBeenCalled();
+      expect(effects.session).not.toHaveBeenCalled();
+      expect(effects.worker).not.toHaveBeenCalled();
+    });
+
+  it('does not replay a topic kickoff whose worker acknowledgement was lost', async () => {
+    const { req, start } = topicRequest();
+    const { coordinator, effects } = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    await coordinator.prepare(req);
+    await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
+    expect(await coordinator.start(start)).toMatchObject({ ok: false, errorCode: 'DELIVERY_UNKNOWN' });
     expect(effects.worker).toHaveBeenCalledTimes(1);
   });
 

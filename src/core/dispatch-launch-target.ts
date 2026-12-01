@@ -32,6 +32,8 @@ export interface DispatchLaunchTargetDependencies {
   now(): Date;
   resolveIdentity(): DispatchLaunchIdentityV1;
   resolveWorkingDir(chatId: string): Promise<string | undefined> | string | undefined;
+  resolveTopicStart?(operation: DispatchLaunchOperationV1, sourceOpenId: string):
+    Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
   resolveChatType(chatId: string): Promise<'group' | 'p2p' | undefined>;
   capacityAvailable(): boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
@@ -201,8 +203,6 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       failOperation(created, 'CAPACITY_UNAVAILABLE');
       return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
     }
-    const workingDir = await deps.resolveWorkingDir(request.chatId);
-    if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
     const chatType = await deps.resolveChatType(request.chatId);
     if (!chatType) { failOperation(created, 'TARGET_CHAT_UNSUPPORTED'); return fail('TARGET_CHAT_UNSUPPORTED', 'target chat type cannot be confirmed'); }
 
@@ -211,6 +211,13 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     catch { failOperation(created, 'TARGET_NOT_IN_CHAT'); return fail('TARGET_NOT_IN_CHAT', 'source identity cannot be bound in target chat'); }
     const talk = deps.authorizeTalk(request.chatId, sourceOpenId);
     if (!talk.allowed) { failOperation(created, 'UNAUTHORIZED_SOURCE'); return fail('UNAUTHORIZED_SOURCE', 'source bot is not allowed to talk to target'); }
+
+    const topic = request.kickoff.payload.topicStart
+      ? await deps.resolveTopicStart?.(created, sourceOpenId) ?? fail('PROTOCOL_UNSUPPORTED', 'target does not support topic starts')
+      : undefined;
+    if (topic && !topic.ok) { failOperation(created, topic.errorCode); return topic; }
+    const workingDir = topic ? topic.workingDir : await deps.resolveWorkingDir(request.chatId);
+    if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
 
     deps.admissionStore.authorize({
       schemaVersion: DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION, dispatchId: request.dispatchId, state: 'authorized',
@@ -264,6 +271,14 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
+    if (starting.kickoff.payload.topicStart) {
+      const checked = await deps.resolveTopicStart?.(starting, admission.sourceOpenId);
+      if (!checked?.ok || checked.workingDir !== admission.workingDir) {
+        const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
+        failOperation(starting, refusal.errorCode);
+        return refusal;
+      }
+    }
     if (admission.state === 'authorized') {
       if (admission.quotaKey) {
         const quota = await deps.consumeQuotaOnce({
@@ -284,7 +299,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         operation = failOperation(starting, 'DELIVERY_UNKNOWN');
         return { ok: true, operation };
       }
-      const rootMessageId = await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
+      const rootMessageId = starting.kickoff.payload.topicStart?.rootMessageId ?? await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
       starting = deps.operationStore.transition({
         dispatchId: starting.dispatchId, expectedState: 'starting',
         next: { ...starting, rootMessageId, updatedAt: deps.now().toISOString() },
@@ -299,6 +314,18 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       }) as StartingOperation;
     }
     if (!starting.kickoffTurnId || !starting.workerGeneration) {
+      // The provider may have accepted the first turn just before the daemon
+      // stopped. Once attempted, a topic kickoff must never be injected again.
+      if (starting.kickoff.payload.topicStart) {
+        if (starting.kickoffTurnId) {
+          failOperation(starting, 'DELIVERY_UNKNOWN');
+          return fail('DELIVERY_UNKNOWN', 'topic kickoff was already attempted');
+        }
+        starting = deps.operationStore.transition({
+          dispatchId: starting.dispatchId, expectedState: 'starting',
+          next: { ...starting, kickoffTurnId: starting.sourceTurnId, updatedAt: deps.now().toISOString() },
+        }) as StartingOperation;
+      }
       const worker = await deps.ensureWorker({
         operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
       });

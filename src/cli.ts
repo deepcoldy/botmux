@@ -60,7 +60,7 @@ import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, H
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { readQuotedMessages } from './cli/quoted-read.js';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -18382,6 +18382,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         [--brief "简报" | --brief-file <path|->] [--repo <工作目录>] [--standby]
   往已有话题追加（激活待命 bot / 追加协调）:
     botmux dispatch --into <话题根消息id> --bot-app <larkAppId[:角色]> (--brief ... | --brief-file ...)
+  同机目标 Bot 首次在已有话题接任务（需要目标启用 dispatchLaunchPolicy 和 /repo 权限）:
+    botmux dispatch --into <话题根消息id> --bot-app <app_id> --start-in <绝对目录> --brief "任务"
   在已有话题、指定目录里换一个全新会话（关掉该话题正在跑的会话，不派简报）:
     botmux dispatch --into <话题根消息id> --bot <open_id> --repo <工作目录> --standby
 
@@ -18507,6 +18509,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     brief = readFileSync(briefFile, 'utf-8');
   }
 
+  const topicStart = dispatchArgs.startIn === undefined ? undefined
+    : { workingDir: dispatchArgs.startIn, rootMessageId: intoRoot ?? '' };
+  if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
+      || !isAbsolute(topicStart.workingDir) || botAppSpecs.length !== 1 || botSpecs.length
+      || repo || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
+      || delegateScheduleCreate || suppressScheduleCreate || dispatchArgs.taskId || dispatchArgs.taskUrl || dispatchArgs.kind)) {
+    console.error('--start-in 需要绝对路径、--into 话题根消息和唯一 --bot-app，仅支持启动首轮任务。');
+    process.exit(2);
+  }
+
   // ── Flag validation ──
   if (botSpecs.length === 0 && botAppSpecs.length === 0) {
     console.error('至少要用 --bot-app（推荐）或 --bot 指派一个 bot。用法见 botmux dispatch --help');
@@ -18524,7 +18536,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--standby 与 --steer 不能同用（待命模式没有简报可调整当前 turn）。');
     process.exit(1);
   }
-  if (hasLaunchOverride && intoRoot) {
+  if (hasLaunchOverride && intoRoot && !topicStart) {
     console.error('--model/--reasoning-effort 只允许新话题，不能与 --into 同用。');
     process.exit(1);
   }
@@ -18932,7 +18944,15 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (requestedLaunch && effectiveRuntime && !repo) {
+  if (topicStart && !requestedLaunch) {
+    const targetModel = botConfigs.find(cfg => cfg.larkAppId === parsedBotApps[0]!.appId)?.model;
+    if (!targetModel) {
+      console.error('--start-in 需要目标配置默认模型或显式 --model。');
+      process.exit(2);
+    }
+    requestedLaunch = { model: targetModel };
+  }
+  if (requestedLaunch && (topicStart || (effectiveRuntime && !repo))) {
     const target = parsedBotApps[0]!;
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
@@ -18941,10 +18961,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId) {
+    if (!sourceTurnId || (topicStart && origin?.sessionId !== sid)) {
       console.error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
       process.exit(1);
     }
+    if (topicStart) await assertDispatchOriginLive();
     const dispatchId = createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
@@ -18954,7 +18975,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       targetLarkAppId: target.appId,
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
-        title: title.trim(), brief,
+        ...(topicStart ? { topicStart } : {}),
+        title: title.trim() || '话题任务', brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
       }),
@@ -18985,6 +19007,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     let started: Awaited<ReturnType<typeof coordinator.start>>;
     try {
+      if (topicStart) await assertDispatchOriginLive();
       started = await coordinator.start(dispatchId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -19001,15 +19024,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // do not compute `!standby` / `standby ? ...` here.
     console.log(JSON.stringify({
       success: operation.state === 'awaiting_proof',
-      taskSent: true,
-      mode: 'dispatch',
+      taskSent: operation.state === 'awaiting_proof',
+      mode: topicStart ? 'topic-start' : 'dispatch',
       sourceSessionId: sid,
       targetAppIds: [target.appId],
       threadRootId: 'rootMessageId' in operation ? operation.rootMessageId : null,
-      seedMessageId: 'rootMessageId' in operation ? operation.rootMessageId : null,
+      seedMessageId: !topicStart && 'rootMessageId' in operation ? operation.rootMessageId : null,
       threadId: null,
       chatId: targetChatId,
-      repo: repo ?? null,
+      repo: topicStart?.workingDir ?? repo ?? null,
+      ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     }));
     if (operation.state !== 'awaiting_proof') process.exitCode = 1;
