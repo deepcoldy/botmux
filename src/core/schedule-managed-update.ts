@@ -3,9 +3,8 @@ import { previewTaskCalendar } from '../services/work-calendar.js';
 import { logger } from '../utils/logger.js';
 import type { CalendarDayType } from '../services/work-calendar.js';
 import type { ScheduledTask, ScheduleMessageTrigger } from '../types.js';
-import { getRuntimeTask, parseSchedule, setMessageTrigger } from './scheduler.js';
+import { getRuntimeTask, setMessageTrigger } from './scheduler.js';
 import {
-  messageTriggerLifecycleConflict,
   readMessageTriggerInput,
   resolveMessageTriggerForTask,
   type MessageTriggerInput,
@@ -132,23 +131,12 @@ export function applyManagedScheduleUpdate(
   } else if (messageTrigger === null) {
     trigger = null;
   }
-  // A frequency change must not turn a task that keeps (or is getting) a
-  // message trigger into a one-shot: message runs would then consume it.
-  if (definitionUpdates.schedule !== undefined && trigger !== null) {
-    const current = getRuntimeTask(id, appId);
-    const keepsTrigger = trigger !== undefined || !!current?.messageTrigger;
-    let parsedKind: string | undefined;
-    try { parsedKind = parseSchedule(definitionUpdates.schedule).kind; } catch { parsedKind = undefined; }
-    if (current && keepsTrigger && parsedKind
-      && messageTriggerLifecycleConflict({ ...current, parsed: { ...current.parsed, kind: parsedKind } as ScheduledTask['parsed'] })) {
-      return { ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' };
-    }
-  }
   let task: ScheduledTask | undefined;
   if (Object.keys(definitionUpdates).length > 0) {
     let result;
     try {
-      result = updateTaskWithOptionalPrecondition(id, definitionUpdates, appId);
+      result = updateTaskWithOptionalPrecondition(id, definitionUpdates, appId, undefined,
+        { messageTriggerCleared: trigger === null, messageTriggerSet: trigger !== null && trigger !== undefined });
     } catch {
       // Rolled back by the compound operation; never report a half-applied edit.
       logger.error(`[schedule-precondition] managed update failed for task ${id}`);

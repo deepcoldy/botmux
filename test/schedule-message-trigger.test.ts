@@ -9,6 +9,7 @@ import * as scheduleStore from '../src/services/schedule-store.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { queryScheduleRunLogs, appendScheduleRunLog } from '../src/services/schedule-run-log-store.js';
 import { applyManagedScheduleUpdate, readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
+import { updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { admitScheduledInput } from '../src/core/scheduled-input-admission.js';
 import { trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
 import {
@@ -521,6 +522,33 @@ describe('timed lifecycle is never consumed by a message run', () => {
     expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { schedule: '0 10 * * *' })).toMatchObject({ ok: true });
     // Clearing the trigger and becoming a one-shot in one edit is allowed.
     expect(applyManagedScheduleUpdate('a1b2c3d4', APP, { schedule: '30m', messageTrigger: null })).toMatchObject({ ok: true });
+  });
+
+  it('refuses a one-shot conversion that newly installs a trigger in the same update', () => {
+    addTask();
+    const before = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(before.messageTrigger).toBeUndefined();
+    expect(applyManagedScheduleUpdate('a1b2c3d4', APP, {
+      schedule: '30m', messageTrigger: { senderIds: [MAIL_BOT] },
+    })).toEqual({ ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' });
+    const after = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(after.schedule).toBe(before.schedule);
+    expect(after.parsed).toEqual(before.parsed);
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+    expect(after.messageTrigger).toBeUndefined();
+  });
+
+  it('the shared Dashboard update seam also refuses a one-shot conversion without changing the task', () => {
+    addTask();
+    setTrigger();
+    const before = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(updateTaskWithOptionalPrecondition('a1b2c3d4', { schedule: '30m' }, APP))
+      .toMatchObject({ ok: false, error: 'schedule_message_trigger_lifecycle_unsupported' });
+    const after = store.getRecord(APP, 'a1b2c3d4')!.task;
+    expect(after.schedule).toBe(before.schedule);
+    expect(after.parsed).toEqual(before.parsed);
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+    expect(after.messageTrigger).toEqual(before.messageTrigger);
   });
 
   it.each([
