@@ -178,4 +178,50 @@ describe('Dashboard customization importpreview', () => {
     expect(writes).toHaveLength(1);
   });
 
+  it('blocks preview and apply while a selected file is still being read', async () => {
+    await page.getByRole('button', { name: '导入 bundle' }).click();
+    await input().fill(source('Alpha'));
+    await page.getByRole('button', { name: '预览差异' }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    await writes[0].fulfill({ json: preview('Alpha') });
+    await page.locator('.cz-diff-after', { hasText: 'Alpha' }).waitFor();
+    // 可控延迟 FileReader：选中 Beta 文件后读取保持未完成，由测试放行 onload。
+    await page.evaluate(() => {
+      const proto = FileReader.prototype as any;
+      proto.readAsText = function (this: any) {
+        const reader = this;
+        (window as any).__m4274ReleaseFile = (content: string) => {
+          Object.defineProperty(reader, 'result', { configurable: true, value: content });
+          reader.onload?.();
+        };
+      };
+    });
+    await page.locator('.cz-drop input[type=file]').setInputFiles({
+      name: 'Beta.json', mimeType: 'application/json', buffer: Buffer.from(source('Beta')),
+    });
+    // 读取在途：旧 Alpha 文本保留，但旧差异已撤，预览/确认入口被 file-read pending 锁住，
+    // 因此无法在文件读取完成前对保留的 Alpha 发起第二个写请求。
+    await expect.poll(() => input().inputValue()).toBe(source('Alpha'));
+    await expect.poll(() => page.getByRole('button', { name: '预览差异' }).isDisabled()).toBe(true);
+    expect(await confirmImport().count()).toBe(0);
+    expect(writes).toHaveLength(1);
+    // 放行读取：Beta 替换输入并解除锁定，之后正常预览并确认 Beta，请求序列单一。
+    await page.evaluate((content: string) => (window as any).__m4274ReleaseFile(content), source('Beta'));
+    await expect.poll(() => input().inputValue()).toBe(source('Beta'));
+    await page.getByRole('button', { name: '预览差异' }).click();
+    await expect.poll(() => writes.length).toBe(2);
+    expect(writes[1].request().postDataJSON()).toEqual({ json: source('Beta'), apply: false });
+    await writes[1].fulfill({ json: preview('Beta') });
+    await page.locator('.cz-diff-after', { hasText: 'Beta' }).waitFor();
+    await confirmImport().click();
+    await expect.poll(() => writes.length).toBe(3);
+    expect(writes.map(route => route.request().postDataJSON())).toEqual([
+      { json: source('Alpha'), apply: false },
+      { json: source('Beta'), apply: false },
+      { json: source('Beta'), apply: true },
+    ]);
+    await writes[2].fulfill({ json: { ok: true, applied: true, snapshot, preview: preview('Beta').preview } });
+    await page.locator('.cz-modal').waitFor({ state: 'detached' });
+  });
+
 });

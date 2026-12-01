@@ -338,7 +338,7 @@ function SkillRowView(props: {
 function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
   const [json, setJson] = useState('');
   const [preview, setPreview] = useState<any>(null);
-  const [pending, setPending] = useState<'preview' | 'apply' | null>(null);
+  const [pending, setPending] = useState<'preview' | 'apply' | 'file' | null>(null);
   const revision = useRef(0);
   const fileReadSeq = useRef(0);
   useEffect(() => () => { revision.current += 1; }, []);
@@ -382,8 +382,11 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
     // 读取失败时恢复已审差异并提示，不清空用户已粘贴的内容。
     revision.current = baseRevision;
     const previousPreview = preview;
+    // file-read pending 是写请求 single-flight 的一部分：读取结束前预览/确认按钮
+    // 与 doPreview 入口都被 pending 锁住；读取成功经 edit()、失败经 onerror 结束本状态。
+    // 选择文件时若 apply 在途已在函数开头早退，因此迟到的 onload 不会清掉在途 apply。
     setPreview(null);
-    setPending(null);
+    setPending('file');
     const reader = new FileReader();
     reader.onload = () => {
       if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
@@ -392,6 +395,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
     reader.onerror = () => {
       if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
       setPreview(previousPreview);
+      setPending(null);
       props.onError('文件读取失败，请重新选择文件或直接粘贴 bundle JSON');
     };
     reader.readAsText(f);
