@@ -30,15 +30,20 @@ it.skipIf(process.platform === 'win32').each(['fleet', 'single bot'] as const)(
       let output = '', stderr = '';
       child.stdout.on('data', chunk => { output += String(chunk); });
       child.stderr.on('data', chunk => { stderr += String(chunk); });
-      const read = () => {
-        if (child?.exitCode != null) throw new Error('botmux logs exited ' + child.exitCode + ': ' + stderr);
-        return output;
+      const waitForOutput = async (marker: string, timeoutMs: number) => {
+        const until = Date.now() + timeoutMs;
+        while (!output.includes(marker)) {
+          if (child?.exitCode != null || child?.signalCode || Date.now() >= until) {
+            throw new Error(`Missing ${marker}; stdout: ${output}; stderr: ${stderr}`);
+          }
+          await new Promise(done => setTimeout(done, 100));
+        }
       };
-      await expect.poll(read, { timeout: 45_000 }).toContain(scope === 'fleet' ? 'first member ready' : 'second member ready');
+      await waitForOutput(scope === 'fleet' ? 'first member ready' : 'second member ready', 45_000);
       // FleetSupervisor opens these files when the member starts.
       if (scope === 'fleet') log('1-out', 'second member ready');
       log('1-err', 'second member startup diagnostic');
-      await expect.poll(read, { timeout: 12_000 }).toContain('second member startup diagnostic');
+      await waitForOutput('second member startup diagnostic', 12_000);
       expect(output).toContain('second member ready');
       if (scope === 'single bot') expect(output).not.toContain('first member ready');
     } finally {
