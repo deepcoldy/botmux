@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
-import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
+import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
@@ -3503,6 +3503,7 @@ function refreshCliPluginGeneration(
     replacesPriorGeneration: cfg.resume === true,
     hostMcpEnabled: !cfg.bytedcliContainment,
     hostReadOnlyMcpTools: cfg.bytedcliContainment?.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     promptInjection: cfg.promptInjection,
     compactCatalog: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
@@ -3594,7 +3595,7 @@ async function prepareCliPluginGenerationAndGateway(
     if ((cfg.backendType ?? config.daemon.backendType) === 'tmux') {
       assertManagedTmuxInstanceIdentity(cfg);
     }
-    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
       const gateway = adapter.mcpGateway;
       const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
       const report = withFileLockSync(instanceConfig, () => ensureGatewayEntry({
@@ -3605,7 +3606,7 @@ async function prepareCliPluginGenerationAndGateway(
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
-  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostReadOnlyMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools);
+  if (cfg.bytedcliContainment && manifest?.entries.length) assertHostRestrictedMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools, cfg.protectedMcpPolicy);
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
     try {
@@ -3674,7 +3675,7 @@ async function prepareCliPluginGenerationAndGateway(
  *  inject the per-turn host-signed caller — the reattach path must not lose it. */
 async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<void> {
   const strictConfig = lastInitConfig?.bytedcliContainment;
-  if (strictConfig) assertHostReadOnlyMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools);
+  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, lastInitConfig?.protectedMcpPolicy);
   sessionMcpGatewayHost = await startSessionMcpGatewayHost({
     sessionId,
     dataDir: config.session.dataDir,
@@ -3689,6 +3690,20 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
           const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
           return !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId)
             && approvedReadOnlyTools(global.bytedcliBroker?.hostReadOnlyMcpTools, pluginId).includes(toolName);
+        } catch { return false; }
+      },
+      authorizeProtected: (pluginId: string, capabilityId: string, identity: GatewayTrustedTurnIdentity): boolean => {
+        try {
+          const cfg = lastInitConfig;
+          if (!cfg || !isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope)) return false;
+          const frozen = cfg.protectedMcpPolicy?.capabilities.find(capability => capability.id === capabilityId
+            && capability.allowedPluginIds.includes(pluginId));
+          const global = readGlobalConfig({ fresh: true });
+          const live = global.protectedMcpCapabilities?.[capabilityId];
+          const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+          return !!frozen && live?.enabled === true && live.allowedPluginIds.includes(pluginId)
+            && live.containmentProfile === frozen.containmentProfile && live.principal === frozen.principal
+            && !!bot && resolveEffectivePluginIds(bot, global).includes(pluginId);
         } catch { return false; }
       },
     } } : {}),
@@ -10101,10 +10116,12 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   const sessionOrigin = workerSessionEventScope?.origin(identity.turnId, identity.dispatchAttempt)
     ?? (binding && identity.turnId && identity.turnId === currentBotmuxTurnId
       ? { bindingId: binding.bindingId, runtime: binding.runtime, execution: workerSessionEventScope?.executionForTurn(identity.turnId, identity.dispatchAttempt) } : undefined);
+  const protectedExecutionActive = !lastInitConfig?.bytedcliContainment
+    || isCurrentReadOnlyMcpExecution({ ...identity, sessionOrigin }, workerSessionEventScope);
   return {
     ...identity,
     protectedMcpContainmentActiveCapabilityIds: [
-      ...localProtectedMcpContainmentActiveCapabilityIds,
+      ...(protectedExecutionActive ? localProtectedMcpContainmentActiveCapabilityIds : []),
     ],
     ...(sessionOrigin ? { sessionOrigin } : {}),
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
@@ -40195,7 +40212,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length)) {
+      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : join(botHome, 'codex', 'config.toml');
@@ -42087,6 +42104,7 @@ async function spawnCliBody(
     backendType: effectiveBackendType, cliId: cfg.cliId, sandbox: sandboxMode,
     hostMcpRuntime: mcpRuntimeManifest, hostMcpEntries: mcpRuntimeManifest?.entries.length,
     hostReadOnlyMcpTools: cfg.bytedcliContainment.hostReadOnlyMcpTools,
+    protectedMcpPolicy: cfg.protectedMcpPolicy,
     identityModel: childIdentityModel, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback });
   if (process.env.SESSION_DATA_DIR) {
     send({
