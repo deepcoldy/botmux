@@ -500,7 +500,10 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       suppressFinalOutput: form.suppressFinalOutput,
       ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
       verify: { type: form.verify },
-      loggingPolicy: { storePayload: form.storePayload, storeHeaders: true, retentionDays: 14 },
+      // The form owns only body recording. Let the server preserve other
+      // policy fields, and an unchanged checkbox, on an existing connector.
+      ...(!editingConnector || form.storePayload !== (editingConnector.loggingPolicy?.storePayload !== false)
+        ? { loggingPolicy: { storePayload: form.storePayload } } : {}),
     };
     if (form.mode === 'new-group') {
       const dedup = form.dedup.trim();
@@ -635,11 +638,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const current = connector.loggingPolicy?.storePayload !== false;
     setEditMsg({ id: connector.id, text: tr('connectors.saving') });
     const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
-      loggingPolicy: {
-        storePayload: !current,
-        storeHeaders: connector.loggingPolicy?.storeHeaders !== false,
-        retentionDays: connector.loggingPolicy?.retentionDays ?? 14,
-      },
+      loggingPolicy: { storePayload: !current },
     });
     if (!mountedRef.current) return;
     if (r.status === 200 && r.body?.ok) {
