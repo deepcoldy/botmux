@@ -6271,6 +6271,12 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
   const quietForMs = now - lastPtyOutputAtMs;
   if (quietForMs >= READY_FLUSH_SETTLE_MS || now - startedAtMs >= READY_FLUSH_SETTLE_CAP_MS) {
     isSettlingFirstFlush = false;
+    // Real screen-prompt evidence was observed while the gate/settle was open
+    // (an idle edge during settle, or a readyPattern while the gate held).
+    // Signal that the settle-completion ready is evidence-confirmed so the
+    // started-carry retirement may run; a bare promptReadyAfterSettle (signal
+    // only, no observed prompt) stays unconfirmed for the carry queue.
+    const settleSawPromptEvidence = promptReadyDetectedDuringSettle || readyPatternSeenDuringHold;
     const shouldMarkPromptReady = decideSettleMarkReady({
       promptReadyAfterSettle,
       promptReadyDetectedDuringSettle,
@@ -6280,7 +6286,7 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
     readyPatternSeenDuringHold = false;
     log(`Ready-gate settle done (quiet ${quietForMs}ms); ${shouldMarkPromptReady ? 'marking prompt ready' : 'delivering held first prompt'}`);
     if (shouldMarkPromptReady) {
-      markPromptReady();
+      markPromptReady(undefined, { promptEvidenceConfirmed: settleSawPromptEvidence });
       return;
     }
     settleTimeoutRestartBeforeFlush();
@@ -14157,12 +14163,13 @@ function settleRestartAtFirstPrompt(promptConfirmed = true): void {
 /**
  * Retire the predecessor's started carry-over once THIS resume generation's
  * real prompt is confirmed. The tracker drain is idempotent and the generation
- * gate makes the action one-shot. Called from the accepted first-ready branch
- * and from the isPromptReady dedup re-entry on evidence-bearing edges, so a
- * ready-gate settle / hard-cap release that published ready early cannot
- * strand the queue past the genuine screen-prompt edge.
+ * gate makes the action one-shot. `confirmed` must reflect real prompt evidence
+ * (an evidence-bearing idle/PTY edge or settle-observed prompt); a hard-cap /
+ * evidence-less gate forced ready passes false and preserves the queue for a
+ * possible later fresh-spawn requeue.
  */
-function retireStartedCarryForConfirmedPrompt(): void {
+function retireStartedCarryForConfirmedPrompt(confirmed: boolean): void {
+  if (!confirmed) return;
   if (restartCarryRetireGeneration !== cliSpawnGeneration) return;
   restartCarryRetireGeneration = undefined;
   const resumedStarted = inflightInputs.takeStartedCarryOver().length;
@@ -31674,7 +31681,7 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
-function markPromptReady(source?: IdleEvidenceSource): void {
+function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceConfirmed?: boolean }): void {
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
@@ -31741,6 +31748,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       && typeof tryReconcilePendingAntigravityFoldedTurns === 'function') {
       tryReconcilePendingAntigravityFoldedTurns('prompt_ready_reentry');
     }
+    // A later evidence-bearing re-entry after an earlier source-less forced
+    // ready latched is the first real prompt confirmation for this generation;
+    // retire the carry then (the generation gate makes it one-shot).
+    if (source !== undefined) retireStartedCarryForConfirmedPrompt(true);
     return;  // guard against duplicate calls
   }
   stopStructuredStartGraceRecheck();
@@ -32010,12 +32021,14 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
-  // Single accepted-ready commit: every lifecycle/admission guard (structured
-  // unfinished-turn block, startup/selector/fence holds, authority hold) has
-  // passed. Retire this generation's started carry only here, so a deferred or
-  // rejected heuristic edge can never consume the queue needed for a later
-  // fresh-spawn requeue. The generation gate makes this one-shot.
-  retireStartedCarryForConfirmedPrompt();
+  // Reaching the accepted commit means lifecycle/admission guards passed, but
+  // not that a real prompt was seen: a hard-cap / evidence-less gate forced
+  // ready also lands here with a source-less call. Gate the carry retirement on
+  // actual prompt evidence — an evidence-bearing idle/PTY edge (source set) or
+  // settle-observed evidence passed via opts — so an unconfirmed forced ready
+  // preserves the queue for a later fresh-spawn requeue. The generation gate
+  // makes the retirement one-shot.
+  retireStartedCarryForConfirmedPrompt(source !== undefined || opts?.promptEvidenceConfirmed === true);
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
