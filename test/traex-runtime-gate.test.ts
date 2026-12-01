@@ -49,6 +49,7 @@ import {
 import { readProcessStartIdentity, findProcessesRunningUnder } from '../src/utils/process-identity.js';
 import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
+import { withExclusiveFileLock, withExclusiveFileLockAsync } from '../src/utils/file-flock.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
 import {
@@ -451,7 +452,7 @@ describe('traex runtime registry', () => {
       .toEqual(['a', 'b']);
   });
 
-  it('seeds the relocated registry from the legacy in-skills file and cleans it up', async () => {
+  it('seeds the relocated registry and keeps a legacy live CLI visible in both generations', async () => {
     const domain = domainFor(traeHome());
     writeFileSync(domain.legacyRegistryPath, JSON.stringify({
       version: 1,
@@ -480,41 +481,50 @@ describe('traex runtime registry', () => {
     }
     expect(existsSync(domain.registryPath)).toBe(true);
     expect(readTraexRuntimeOccupants(domain)?.map((occupant) => occupant.occupantId)).toEqual(['legacy-a']);
-    // Both legacy files leave the watched skills tree.
-    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
-    expect(existsSync(domain.legacyLockPath)).toBe(false);
-  });
-
-  it('keeps the legacy registry while an old worker is still alive', async () => {
-    const domain = domainFor(traeHome());
-    // Create the relocated registry first: this exercises the cleanup path,
-    // not the seed path.
-    await acquireTraexRuntimeStart(domain, {
-      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
-    });
-    writeFileSync(domain.legacyRegistryPath, JSON.stringify({
-      version: 1,
-      occupants: [{
-        occupantId: 'legacy-live',
-        comboKey: 'content-b',
-        phase: 'running',
-        workerPid: process.pid,
-        daemonPid: process.pid,
-        createdAt: Date.now(),
-        heartbeatAt: Date.now(),
-        leaseUntil: Date.now() + 60_000,
-      }],
-    }));
-    writeFileSync(domain.legacyLockPath, '');
-
-    await acquireTraexRuntimeStart(domain, {
-      occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
-    });
+    // The live CLI remains visible to both protocol generations.
     expect(existsSync(domain.legacyRegistryPath)).toBe(true);
     expect(existsSync(domain.legacyLockPath)).toBe(true);
   });
 
-  it('cleans the legacy registry once every old worker is provably dead', async () => {
+  it('keeps and enforces a live legacy occupant written in an old critical section', async () => {
+    const domain = domainFor(traeHome());
+    // Create the relocated registry first: this exercises the merge path,
+    // not only the initial raw-seed path.
+    await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    const oldWrite = await withExclusiveFileLock(domain.legacyLockPath, 1_000, () => {
+      writeFileSync(domain.legacyRegistryPath, JSON.stringify({
+        version: 1,
+        occupants: [{
+          occupantId: 'legacy-live',
+          comboKey: 'content-b',
+          phase: 'running',
+          workerPid: process.pid,
+          daemonPid: process.pid,
+          // The old worker still coordinates even after its CLI is gone.
+          cliPid: 2_000_000_000,
+          createdAt: Date.now(),
+          heartbeatAt: Date.now(),
+          leaseUntil: Date.now() + 60_000,
+        }],
+      }));
+    });
+    expect(oldWrite.acquired).toBe(true);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(decision.decision).toBe('blocked');
+    if (decision.decision === 'blocked') {
+      expect(decision.blockers.map(blocker => blocker.occupantId)).toContain('legacy-live');
+    }
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId)).toContain('legacy-live');
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
+  });
+
+  it('keeps a live CLI blocker after its legacy worker is provably dead', async () => {
     const domain = domainFor(traeHome());
     await acquireTraexRuntimeStart(domain, {
       occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
@@ -527,6 +537,8 @@ describe('traex runtime registry', () => {
         phase: 'running',
         workerPid: 2_000_000_000,
         daemonPid: 2_000_000_000,
+        // Worker death retires old coordination; the live CLI must remain a blocker.
+        cliPid: process.pid,
         createdAt: Date.now(),
         heartbeatAt: Date.now(),
         leaseUntil: Date.now() + 60_000,
@@ -534,14 +546,204 @@ describe('traex runtime registry', () => {
     }));
     writeFileSync(domain.legacyLockPath, '');
 
-    await acquireTraexRuntimeStart(domain, {
+    const decision = await acquireTraexRuntimeStart(domain, {
       occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
     });
-    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
-    expect(existsSync(domain.legacyLockPath)).toBe(false);
+    expect(decision.decision).toBe('blocked');
+    if (decision.decision === 'blocked') {
+      expect(decision.blockers.map(blocker => blocker.occupantId)).toContain('legacy-dead');
+    }
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId)).toContain('legacy-dead');
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
   });
 
-  it('keeps a corrupt legacy registry instead of guessing it is empty', async () => {
+  it('does not bypass or unlink a legacy lock held before old-worker registration', async () => {
+    const domain = domainFor(traeHome());
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({ version: 1, occupants: [] }));
+    let markOldEntered!: () => void;
+    const oldEntered = new Promise<void>(resolve => { markOldEntered = resolve; });
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const oldHolder = withExclusiveFileLockAsync(domain.legacyLockPath, 1_000, async () => {
+      markOldEntered();
+      await oldGate;
+    });
+    await oldEntered;
+    try {
+      const decision = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'new-worker', comboKey: 'new-content', workerPid: process.pid, daemonPid: process.pid,
+      });
+      expect(decision).toMatchObject({ decision: 'error', reason: 'lock-timeout' });
+      expect(existsSync(domain.legacyLockPath)).toBe(true);
+      expect(JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8'))).toEqual({ version: 1, occupants: [] });
+      const secondOldHolder = await withExclusiveFileLock(domain.legacyLockPath, 100, () => 'entered');
+      expect(secondOldHolder.acquired).toBe(false);
+      if (!secondOldHolder.acquired) expect(secondOldHolder.reason).toBe('timeout');
+    } finally {
+      releaseOld();
+      await oldHolder;
+    }
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
+  }, 15_000);
+
+  it('publishes a legacy-v1 blocker for a new occupant and removes it on release', async () => {
+    const domain = domainFor(traeHome());
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new-worker', comboKey: 'content-new', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(decision.decision).toBe('start');
+
+    // The legacy JSON is a cross-version wire contract, not a snapshot of the
+    // relocated registry: old workers must see a valid unknown-content blocker.
+    const oldRead = await withExclusiveFileLock(domain.legacyLockPath, 1_000, () => {
+      const legacy = JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8')) as {
+        version: number;
+        occupants: Array<{
+          occupantId: string; comboKey: string; phase: string;
+          workerPid: number; occupancyOnly?: boolean; cliPid?: number;
+        }>;
+      };
+      expect(legacy.version).toBe(1);
+      const mirror = legacy.occupants.find(occupant => occupant.occupantId !== 'new-worker');
+      expect(mirror).toMatchObject({
+        comboKey: '', phase: 'running', workerPid: process.pid, occupancyOnly: true,
+      });
+      expect(mirror?.cliPid).toBeUndefined();
+      expect(legacy.occupants.every(occupant => contentCompatible(occupant.comboKey, 'content-old'))).toBe(false);
+      expect(legacy.occupants.every(occupant => contentCompatible(occupant.comboKey, 'content-new'))).toBe(false);
+    });
+    expect(oldRead.acquired).toBe(true);
+
+    expect(await abandonTraexRuntime(domain, 'new-worker')).toBe(true);
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(existsSync(domain.legacyLockPath)).toBe(true);
+  });
+
+  it('does not grant a start when the legacy mirror write fails', async () => {
+    const domain = domainFor(traeHome());
+    const actualWrite = atomicWrite.atomicWriteFileSync;
+    const mirrorFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      if (path === domain.legacyRegistryPath) throw new Error('injected legacy mirror failure');
+      return actualWrite(path, data, options);
+    });
+    let decision: Awaited<ReturnType<typeof acquireTraexRuntimeStart>>;
+    try {
+      decision = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'new-worker', comboKey: 'content-new', workerPid: process.pid, daemonPid: process.pid,
+      });
+    } finally {
+      mirrorFailure.mockRestore();
+    }
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(readTraexRuntimeOccupants(domain)).toEqual([]);
+    expect(await abandonTraexRuntime(domain, 'new-worker')).toBe(true);
+  });
+
+  it('holds the legacy flock until an already-live adoption has a legacy blocker', async () => {
+    const domain = domainFor(traeHome());
+    const actualWrite = atomicWrite.atomicWriteFileSync;
+    let markMirrorAttempt!: () => void;
+    const mirrorAttempt = new Promise<void>(resolve => { markMirrorAttempt = resolve; });
+    const mirrorFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      if (path === domain.legacyRegistryPath) {
+        markMirrorAttempt();
+        throw new Error('injected legacy mirror failure');
+      }
+      return actualWrite(path, data, options);
+    });
+    const cliStart = readProcessStartIdentity(process.pid);
+    const request = {
+      occupantId: 'adopted-live', comboKey: '', force: true, occupancyOnly: true,
+      workerPid: process.pid, daemonPid: process.pid, cliPid: process.pid,
+      ...(cliStart ? { cliStart } : {}),
+    } as const;
+    const pending = acquireTraexRuntimeStart(domain, request);
+    let decision: Awaited<ReturnType<typeof acquireTraexRuntimeStart>>;
+    let oldLock: Awaited<ReturnType<typeof withExclusiveFileLock>> | undefined;
+    try {
+      const first = await Promise.race([
+        mirrorAttempt.then(() => ({ kind: 'attempted' } as const)),
+        pending.then(result => ({ kind: 'completed' as const, result })),
+      ]);
+      expect(first.kind).toBe('attempted');
+      expect(readTraexRuntimeOccupants(domain)).toEqual([]);
+      expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+      oldLock = await withExclusiveFileLock(domain.legacyLockPath, 100, () => 'entered');
+    } finally {
+      mirrorFailure.mockRestore();
+      decision = await pending;
+    }
+    expect(oldLock?.acquired).toBe(false);
+    if (oldLock && !oldLock.acquired) expect(oldLock.reason).toBe('timeout');
+    expect(decision.decision).toBe('start');
+    const legacy = JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8')) as {
+      occupants: Array<{ occupantId: string; comboKey: string }>;
+    };
+    expect(legacy.occupants.some(occupant => occupant.comboKey === '')).toBe(true);
+    expect(await abandonTraexRuntime(domain, 'adopted-live')).toBe(true);
+  });
+
+  it.skipIf(!sleepBin.path)('releases an adoption mirror wait after the CLI is provably gone', async () => {
+    const domain = domainFor(traeHome());
+    const cli = spawn(sleepBin.path!, ['30'], { stdio: 'ignore' });
+    children.push(cli);
+    if (!cli.pid) throw new Error('sleep did not start');
+    const cliStart = readProcessStartIdentity(cli.pid);
+    const actualWrite = atomicWrite.atomicWriteFileSync;
+    let markMirrorAttempt!: () => void;
+    const mirrorAttempt = new Promise<void>(resolve => { markMirrorAttempt = resolve; });
+    const mirrorFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      if (path === domain.legacyRegistryPath) {
+        markMirrorAttempt();
+        throw new Error('injected persistent legacy mirror failure');
+      }
+      return actualWrite(path, data, options);
+    });
+    const pending = acquireTraexRuntimeStart(domain, {
+      occupantId: 'adopted-live', comboKey: '', force: true, occupancyOnly: true,
+      workerPid: process.pid, daemonPid: process.pid, cliPid: cli.pid,
+      ...(cliStart ? { cliStart } : {}),
+    });
+    let decision: Awaited<ReturnType<typeof acquireTraexRuntimeStart>>;
+    try {
+      await mirrorAttempt;
+      cli.kill('SIGKILL');
+      await once(cli, 'exit');
+      decision = await pending;
+    } finally {
+      mirrorFailure.mockRestore();
+      if (cli.exitCode === null && cli.signalCode === null) cli.kill('SIGKILL');
+    }
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+    expect(readTraexRuntimeOccupants(domain)).toEqual([]);
+    const oldLock = await withExclusiveFileLock(domain.legacyLockPath, 1_000, () => 'entered');
+    expect(oldLock.acquired).toBe(true);
+  });
+
+  it('recovers a surviving legacy mirror as UNKNOWN when the relocated registry is missing', async () => {
+    const domain = domainFor(traeHome());
+    expect((await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new-worker', comboKey: 'content-new', workerPid: process.pid, daemonPid: process.pid,
+    })).decision).toBe('start');
+    rmSync(domain.registryPath);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'next-worker', comboKey: 'content-other', workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(decision.decision).toBe('blocked');
+    if (decision.decision === 'blocked') {
+      expect(decision.blockers.map(blocker => blocker.occupantId)).toContain('new-worker');
+    }
+    expect(readTraexRuntimeOccupants(domain)?.find(occupant => occupant.occupantId === 'new-worker'))
+      .toMatchObject({ comboKey: '', occupancyOnly: true });
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+    expect(await abandonTraexRuntime(domain, 'new-worker')).toBe(true);
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+  });
+
+  it('fails closed on a corrupt legacy registry even after relocation', async () => {
     const domain = domainFor(traeHome());
     await acquireTraexRuntimeStart(domain, {
       occupantId: 'relocated', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
@@ -549,9 +751,10 @@ describe('traex runtime registry', () => {
     writeFileSync(domain.legacyRegistryPath, '{broken');
     writeFileSync(domain.legacyLockPath, '');
 
-    await acquireTraexRuntimeStart(domain, {
+    const decision = await acquireTraexRuntimeStart(domain, {
       occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
     });
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-corrupt' });
     expect(existsSync(domain.legacyRegistryPath)).toBe(true);
     expect(existsSync(domain.legacyLockPath)).toBe(true);
   });
@@ -565,9 +768,10 @@ describe('traex runtime registry', () => {
     chmodSync(domain.legacyRegistryPath, 0o000);
     writeFileSync(domain.legacyLockPath, '');
     try {
-      await acquireTraexRuntimeStart(domain, {
+      const decision = await acquireTraexRuntimeStart(domain, {
         occupantId: 'relocated-2', comboKey: 'content-a', workerPid: process.pid, daemonPid: process.pid,
       });
+      expect(decision).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
       expect(existsSync(domain.legacyRegistryPath)).toBe(true);
       expect(existsSync(domain.legacyLockPath)).toBe(true);
     } finally {
@@ -646,7 +850,7 @@ describe('traex runtime registry', () => {
     if (blocked.decision === 'blocked') {
       expect(blocked.blockers.map(blocker => blocker.occupantId)).toEqual(['legacy-a']);
     }
-    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(existsSync(domain.legacyRegistryPath)).toBe(true);
     expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId)).toEqual(['legacy-a']);
 
     // Compatible content may then start, without replacing the migrated row.
@@ -694,8 +898,8 @@ describe('traex runtime registry', () => {
       expect(ids).toEqual([
         'child-0', 'child-1', 'child-2', 'child-3', 'child-4', 'child-5', 'legacy-seed',
       ]);
-      expect(existsSync(domain.legacyRegistryPath)).toBe(false);
-      expect(existsSync(domain.legacyLockPath)).toBe(false);
+      expect(existsSync(domain.legacyRegistryPath)).toBe(true);
+      expect(existsSync(domain.legacyLockPath)).toBe(true);
     },
     60_000,
   );
