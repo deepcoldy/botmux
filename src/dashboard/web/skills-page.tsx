@@ -1531,7 +1531,10 @@ export function SkillsPage() {
     [skillGraph],
   );
 
-  const inventoryReady = !loading && !loadError;
+  // Success is the hook's null-error contract; the hook never stores an empty
+  // string (see useSkillsData catch normalization), but compare against null
+  // explicitly so a falsy message can never re-enable the healthy inventory.
+  const inventoryReady = !loading && loadError === null;
   const headingActions = (
     <div className="page-heading-actions skills-heading-actions">
       <div className="skills-metric-strip">

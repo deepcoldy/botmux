@@ -44,9 +44,15 @@ function isNativeGroup(group: NativeSkillGroup | null): boolean {
 }
 
 function isBotRow(row: BotRow | null): boolean {
+  const policy = row?.skills;
   return typeof row?.larkAppId === 'string' && !!row.larkAppId.trim()
     && (row.botName == null || typeof row.botName === 'string')
-    && (row.skills?.include == null || isStringList(row.skills.include));
+    // `skills` must be absent/null or a plain policy object; a primitive or
+    // array (e.g. a mangled proxy body `skills: "corrupt"` / `skills: [...]`)
+    // would otherwise read as an empty policy and zero the bot counts.
+    && (policy == null
+      || (typeof policy === 'object' && !Array.isArray(policy)
+        && (policy.include == null || isStringList(policy.include))));
 }
 
 /** Single fetch + refresh cycle for the whole skills page. All four tabs read
@@ -83,13 +89,19 @@ export function useSkillsData(options: { apiUnavailableText: string }): SkillsDa
       const botsBody = await botsRes.json().catch(() => ({}));
       const packsBody = packsRes ? await packsRes.json().catch(() => ({})) : {};
       if (!skillsRes.ok) {
-        const error = skillsBody?.error ?? `skills HTTP ${skillsRes.status}`;
+        // `||` (not `??`): an explicit empty-string error body (`{"error":""}`
+        // from a gateway/proxy) must still produce a non-empty loadError.
+        const error = skillsBody?.error || `skills HTTP ${skillsRes.status}`;
         throw new Error(error === 'not_found_yet' || error === 'not_found' ? apiUnavailableTextRef.current : error);
       }
-      if (!botsRes.ok) throw new Error(botsBody?.error ?? `bots HTTP ${botsRes.status}`);
+      if (!botsRes.ok) throw new Error(botsBody?.error || `bots HTTP ${botsRes.status}`);
+      // `nativeSkillGroups` may be absent (older payloads default to []), but
+      // an explicit null is a malformed list and must fail the read instead of
+      // being coerced to [] and clearing the last known groups.
+      const rawNativeSkillGroups = skillsBody?.nativeSkillGroups;
       if (!Array.isArray(skillsBody?.skills) || !skillsBody.skills.every(isSkillRow)
-        || (skillsBody.nativeSkillGroups != null
-          && (!Array.isArray(skillsBody.nativeSkillGroups) || !skillsBody.nativeSkillGroups.every(isNativeGroup)))) {
+        || (rawNativeSkillGroups !== undefined
+          && (!Array.isArray(rawNativeSkillGroups) || !rawNativeSkillGroups.every(isNativeGroup)))) {
         throw new Error(t('skills.invalidSkillList'));
       }
       if (!Array.isArray(botsBody?.bots) || !botsBody.bots.every(isBotRow)) {
@@ -121,7 +133,13 @@ export function useSkillsData(options: { apiUnavailableText: string }): SkillsDa
       setDelivery(skillsBody.delivery === 'prompt' || skillsBody.delivery === 'native' ? skillsBody.delivery : 'auto');
       setLoadError(null);
     } catch (err: any) {
-      if (read === latestRead.current) setLoadError(err?.message ?? String(err));
+      if (read === latestRead.current) {
+        // The state contract is `loadError: string | null` with success
+        // represented by null; never persist an empty message (the page gates
+        // inventory readiness on it), fall back to a localized generic text.
+        const message = err?.message ?? String(err);
+        setLoadError(typeof message === 'string' && message.trim() ? message : t('skills.loadFailed'));
+      }
     } finally {
       if (read === latestRead.current) setLoading(false);
     }

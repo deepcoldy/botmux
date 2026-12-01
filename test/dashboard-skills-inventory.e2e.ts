@@ -23,7 +23,7 @@ describe('skills inventory when a source cannot be read', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
-  it.each(['skills', 'bots', 'unreadable skill', 'unreadable native group', 'unreadable assignment'] as const)('keeps missing %s distinct from a valid empty inventory and recovers on refresh', async missing => {
+  it.each(['skills', 'bots', 'unreadable skill', 'unreadable native group', 'unreadable assignment', 'native null group', 'corrupt bot skills string', 'corrupt bot skills array', 'empty error 500'] as const)('keeps missing %s distinct from a valid empty inventory and recovers on refresh', async missing => {
     const page = await browser.newPage();
     page.setDefaultTimeout(2800);
     const writes: string[] = [];
@@ -46,6 +46,22 @@ describe('skills inventory when a source cannot be read', () => {
           }
           if (path === '/api/bots' && missing === 'unreadable assignment') {
             return route.fulfill({ json: { bots: [{ larkAppId: 'cli_demo', skills: { include: {} } }] } });
+          }
+          if (path === '/api/skills' && missing === 'native null group') {
+            return route.fulfill({ json: { skills: [{ name: 'status-review' }], nativeSkillGroups: null } });
+          }
+          if (path === '/api/bots' && missing === 'corrupt bot skills string') {
+            return route.fulfill({ json: { bots: [{ larkAppId: 'cli_demo', skills: 'corrupt' }] } });
+          }
+          if (path === '/api/bots' && missing === 'corrupt bot skills array') {
+            return route.fulfill({ json: { bots: [{ larkAppId: 'cli_demo', skills: ['skill:status-review'] }] } });
+          }
+          if (path === '/api/skills' && missing === 'empty error 500') {
+            return route.fulfill({
+              status: 500,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: '' }),
+            });
           }
         }
         if (path === '/api/skills') return route.fulfill({ json: {
