@@ -1454,10 +1454,25 @@ export function buildStreamingCard(
     const canPin = moreActionsPinned !== undefined && !!cardNonce && !primaryMode;
     foldedMorePanelElements = [...panelRows];
     if (canPin) {
-      foldedMorePanelElements.unshift(callbackButton(
+      // Same weighted single-column row as the other panel actions: a bare
+      // button is not guaranteed the fill width / spacing on the native client.
+      const pinButton = callbackButton(
         t(moreActionsPinned ? 'card.btn.unpin_more_actions' : 'card.btn.pin_more_actions', undefined, locale),
         'default', { action: 'pin_more_actions', desired: moreActionsPinned ? 'closed' : 'open', ...actionBase },
-      ));
+      );
+      foldedMorePanelElements.unshift({
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: 'small',
+        margin: '0px 0px 6px 0px',
+        columns: [{
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'top',
+          elements: [{ ...pinButton, width: 'fill' }],
+        }],
+      });
     }
     elements.push({
       tag: 'collapsible_panel',

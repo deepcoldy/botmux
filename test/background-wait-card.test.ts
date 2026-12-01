@@ -120,7 +120,19 @@ describe('More Actions on a live streaming card', () => {
     return JSON.parse(card).elements.find((entry: any) => entry.tag === 'collapsible_panel');
   }
   function pinValue(panel: any) {
-    return panel.elements.find((entry: any) => entry.value?.action === 'pin_more_actions')?.value;
+    // The pin button lives in its own full-width column_set row.
+    const findPinValue = (node: any): Record<string, string> | undefined => {
+      if (!node || typeof node !== 'object') return undefined;
+      if (node.value?.action === 'pin_more_actions') return node.value;
+      for (const child of Object.values(node)) {
+        const found = Array.isArray(child)
+          ? child.map(findPinValue).find(Boolean)
+          : findPinValue(child);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    return findPinValue(panel);
   }
   function click(value: Record<string, string>, user = owner, cardId = 'om_card') {
     return handleCardAction({ action: { value }, operator: { open_id: user },

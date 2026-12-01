@@ -115,6 +115,7 @@ export const messages: Record<string, string> = {
   'card.action.more_panel_unavailable': 'Use the latest live card for this session.',
   'card.action.more_panel_saved': 'Saved for the next card refresh.',
   'card.action.more_panel_denied': 'Only an operator can pin the panel for everyone.',
+  'card.action.more_panel_save_failed': 'Could not save the pin setting. Please try again.',
   'card.btn.send_custom': '📝 Send Custom Reply',
   'card.btn.retry_last_task': '🔁 Retry Last Task',
   'card.btn.retry_turn': '🔁 Retry This Turn',

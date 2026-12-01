@@ -5572,7 +5572,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         catch {
           if (previous === undefined) delete ds.session.streamMoreActionsPinned;
           else ds.session.streamMoreActionsPinned = previous;
-          return { toast: { type: 'warning', content: t('card.session_settings.save_failed', undefined, loc) } };
+          return { toast: { type: 'warning', content: t('card.action.more_panel_save_failed', undefined, loc) } };
         }
       }
       const card = buildStreamingCardJson(ds);

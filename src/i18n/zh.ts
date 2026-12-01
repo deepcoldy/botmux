@@ -118,6 +118,7 @@ export const messages: Record<string, string> = {
   'card.action.more_panel_unavailable': '请在会话最新的实时卡片上操作。',
   'card.action.more_panel_saved': '已保存，下次刷新卡片时生效。',
   'card.action.more_panel_denied': '只有具备操作权限的成员可以为所有人固定面板。',
+  'card.action.more_panel_save_failed': '固定状态保存失败，请稍后再点一次。',
   'card.btn.send_custom': '📝 发送自定义回复',
   'card.btn.retry_last_task': '🔁 重发上一条任务',
   'card.btn.retry_turn': '🔁 重试这一轮',
