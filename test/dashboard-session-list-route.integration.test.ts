@@ -1,6 +1,6 @@
 // Real Dashboard process and HTTP routing for the browser session list (`GET /api/sessions`);
 // daemon replies are isolated fixtures. No real worker, session or external service is touched.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
@@ -193,10 +193,11 @@ describe('Dashboard session list route', () => {
       const descriptorPath = join(registryDir, 'cli-list-plain.json');
       const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8'));
       writeFileSync(descriptorPath, JSON.stringify({ ...descriptor, lastHeartbeat: Date.now() - 120_000 }));
-      await expect.poll(async () => {
+      await vi.waitFor(async () => {
         const snapshot = await list('?view=board');
-        return snapshot.body.sessions?.find((row: Row) => row.sessionId === 'live-1');
-      }, { timeout: 5_000 }).toMatchObject({ title: 'Recovered', snapshotStale: true });
+        const row = snapshot.body.sessions?.find((row: Row) => row.sessionId === 'live-1');
+        expect(row).toMatchObject({ title: 'Recovered', snapshotStale: true });
+      }, { timeout: 5_000 });
 
     }
   }, 60_000);
