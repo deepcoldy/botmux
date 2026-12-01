@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -276,6 +276,41 @@ describe('dsh-runner', () => {
       const entries = readLog(h);
       expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
     }
+  });
+
+  it('syncs the selected workspace when the native stored cwd was deleted', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-deleted-'));
+    const oldCwd = join(home, 'removed-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    // The previous workspace (e.g. a removed worktree) is gone before restart.
+    rmSync(oldCwd, { recursive: true, force: true });
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store }, home);
+    h.child.stdin.write(makeFrame('recall history'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(JSON.parse(readFileSync(native, 'utf8'))).toEqual({ memory: 'keep history', cwd: home });
+    const entries = readLog(h);
+    expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('keep history');
+  });
+
+  it('fails closed when the post-set working directory still cannot be verified', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-bad-result-'));
+    const oldCwd = join(home, 'previous-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store, FAKE_DSH_CWD_BAD_RESULT: '1' }, home);
+    h.child.stdin.write(makeFrame('must never reach the model'));
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(h.child.exitCode).toBe(1);
+    expect(readPrompts(h)).toEqual([]);
+    expect(h.stdout).not.toContain('›');
   });
 
   it('uses an official bundled SDK profile without installing legacy plugins or rewriting files', async () => {

@@ -387,6 +387,10 @@ function handleLine(line) {
     if (logPath) appendFileSync(logPath, JSON.stringify({ setCwd: msg.params }) + '\n');
     if (process.env.FAKE_DSH_CWD_ERROR) {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: process.env.FAKE_DSH_CWD_ERROR } });
+    } else if (process.env.FAKE_DSH_CWD_BAD_RESULT) {
+      // The SDK reports a cwd that does not exist on disk: post-set
+      // canonicalization must fail closed instead of accepting the sync.
+      send({ jsonrpc: '2.0', id: msg.id, result: { cwd: `/tmp/dsh-cwd-bad-result-${process.pid}-${Date.now()}` } });
     } else {
       activeCwd = msg.params.path;
       const file = nativeFile(msg.params.sessionId);

@@ -939,9 +939,24 @@ async function main(): Promise<void> {
       if (!isRecord(result)) throw new Error('invalid session/resume result');
       // Native resume preserves its stored directory; initialize.cwd does not
       // override it. Botmux's selected workspace remains the execution target.
-      const matchesCwd = (value: unknown): boolean => isRecord(value)
-        && typeof value.cwd === 'string' && isAbsolute(value.cwd)
-        && realpathSync(value.cwd) === realpathSync(cwd);
+      // A stored cwd that no longer exists (e.g. a removed worktree) cannot be
+      // canonicalized: treat it as a mismatch and run working-directory/set
+      // against the current valid workspace instead of throwing before the
+      // sync. Post-set verification still fails closed when the returned cwd
+      // cannot be canonicalized to the current one.
+      const canonicalOrUndefined = (value: string): string | undefined => {
+        try {
+          return realpathSync(value);
+        } catch {
+          return undefined;
+        }
+      };
+      const matchesCwd = (value: unknown): boolean => {
+        if (!isRecord(value) || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)) return false;
+        const nativeReal = canonicalOrUndefined(value.cwd);
+        const currentReal = canonicalOrUndefined(cwd);
+        return nativeReal !== undefined && currentReal !== undefined && nativeReal === currentReal;
+      };
       const directory = await client.request<unknown>('session/working-directory/get', { sessionId: dshSessionId }, HANDSHAKE_TIMEOUT_MS);
       if (shuttingDown) return;
       if (!isRecord(directory) || typeof directory.cwd !== 'string' || !isAbsolute(directory.cwd)) {
