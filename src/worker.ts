@@ -31741,11 +31741,6 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       && typeof tryReconcilePendingAntigravityFoldedTurns === 'function') {
       tryReconcilePendingAntigravityFoldedTurns('prompt_ready_reentry');
     }
-    // A ready-gate settle / hard-cap release may have published readiness
-    // earlier (latching isPromptReady) before the genuine evidence-bearing
-    // prompt edge arrives (idle/PTY passes source). Retire this generation's
-    // started carry on that real edge even though the ready latch is set.
-    if (source !== undefined) retireStartedCarryForConfirmedPrompt();
     return;  // guard against duplicate calls
   }
   stopStructuredStartGraceRecheck();
@@ -31828,8 +31823,11 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     // (the earlier readyGate / post-hook guards passed). Retire the generation's
     // started carry now: the settle completion later calls a source-less
     // markPromptReady() through the marker branch, and no second idle report
-    // may follow, so the dedup-block seam cannot be relied on here.
-    retireStartedCarryForConfirmedPrompt();
+    // may follow, so the dedup-block seam cannot be relied on here. The carry
+    // is NOT retired at this deferral edge: the edge is deferred and the
+    // settle-completion markReady may still be rejected by lifecycle/admission
+    // guards. Retirement happens at the single accepted-ready commit after
+    // those guards pass.
     return;
   }
   // Authenticated runners advance their explicit control queue on signed
@@ -32012,6 +32010,12 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  // Single accepted-ready commit: every lifecycle/admission guard (structured
+  // unfinished-turn block, startup/selector/fence holds, authority hold) has
+  // passed. Retire this generation's started carry only here, so a deferred or
+  // rejected heuristic edge can never consume the queue needed for a later
+  // fresh-spawn requeue. The generation gate makes this one-shot.
+  retireStartedCarryForConfirmedPrompt();
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
@@ -32074,7 +32078,6 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     clearPostHookEvidenceFallback();
     renderer?.markNewTurn();  // exclude history replay from streaming card
     settleRestartAtFirstPrompt();
-    retireStartedCarryForConfirmedPrompt();
     if (requeuedInflightAtSpawn > 0) {
       // Informational: the daemon shows it only on a backend-outage card (the
       // outcome of the turn the outage cut); ordinary restarts stay silent.
@@ -32091,12 +32094,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   } else {
     // The first-prompt timeout released the type-ahead flush without publishing
     // prompt-ready (the branch above only covers the timeout's own forced
-    // markReady fallback). This is the generation's first ACCEPTED prompt-ready
-    // edge after that release (all startup/selector/fence guards passed), so
-    // retire the started carry at the real confirmation. If this edge never
-    // arrives because the CLI crashes first, the queue is not consumed and the
-    // fresh-spawn path re-queues it.
-    retireStartedCarryForConfirmedPrompt();
+    // markReady fallback). This edge is accepted by the central ready commit
+    // above, which retires the started carry; if this edge never arrives because
+    // the CLI crashes first, the queue is not consumed and the fresh-spawn path
+    // re-queues it.
   }
   sandboxWrapperAwaitingFirstPrompt = undefined;
   // Kimi: publish the finished turn's last activity before its idle edge.

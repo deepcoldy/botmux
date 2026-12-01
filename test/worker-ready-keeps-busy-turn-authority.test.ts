@@ -107,11 +107,11 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
   });
 
-  it('retires the started carry when real prompt evidence arrives during the ready-gate settle', () => {
-    // R4 variant: the idle edge is deferred inside settleThenFlush
-    // (isSettlingFirstFlush) and the settle completion later calls a
-    // source-less markPromptReady() through the marker branch with no second
-    // idle report; the carry retirement must happen at this evidence edge.
+  it('does not retire the started carry at the deferred settle evidence edge', () => {
+    // R5 regression: the idle edge inside settleThenFlush is deferred
+    // (isSettlingFirstFlush) and the later settle-completion markReady may still
+    // be rejected by lifecycle/admission guards. Retirement must NOT happen at
+    // this pre-commit edge; it is centralized at the accepted-ready commit.
     const h = harness();
     h.isSettlingFirstFlush = true;
     h.cliSpawnGeneration = 7;
@@ -119,6 +119,22 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
     h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
     loadWorkerFunction('markPromptReady', h)('screen');
+    expect(takeStartedCarryOver).not.toHaveBeenCalled();
+    expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retires the armed generation started carry at the accepted ready commit', () => {
+    // C6: every admission/lifecycle guard has passed on this edge (the default
+    // harness reaches isPromptReady=true), so the generation-scoped carry is
+    // retired exactly once at the central commit, independent of the branch
+    // (first prompt / timeout marker / third else) or the evidence source.
+    const h = harness();
+    h.cliSpawnGeneration = 7;
+    h.restartCarryRetireGeneration = 7;
+    const takeStartedCarryOver = vi.fn(() => [{ turnId: 'om_consumed' }]);
+    h.inflightInputs.takeStartedCarryOver = takeStartedCarryOver;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
     expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
     expect(h.restartCarryRetireGeneration).toBeUndefined();
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining('Resumed conversation already holds 1 started input(s)'));
