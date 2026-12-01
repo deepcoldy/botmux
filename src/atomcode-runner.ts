@@ -144,6 +144,7 @@ async function drain(): Promise<void> {
           });
         }
       };
+      output.programStatus('working', 'atomcode');
       output.line('[AtomCode] running…');
       try {
         const result = await session.runTurn({
@@ -225,6 +226,12 @@ async function drain(): Promise<void> {
         finishDisplay();
         prompt();
       }
+    }
+    // Emit OSC 7501 idle strictly after `final` + `prompt()` and only once the
+    // runner's internal queue has drained, so IdleDetector transitions immediately
+    // without waiting 2-3s for screen quiescence.
+    if (!closing && queue.length === 0) {
+      output.programStatus('idle', 'atomcode');
     }
   } finally {
     processing = false;
@@ -310,3 +317,4 @@ process.stdin.resume();
 if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
 output.line('AtomCode runner ready (atomcode ACP).');
 prompt();
+output.programStatus('idle', 'atomcode');
