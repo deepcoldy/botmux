@@ -184,31 +184,50 @@ const BRIDGE_SENTINEL_LINE_RE = new RegExp(
   `^(?:${BRIDGE_NOTHING_TO_SEND_SENTINEL}|${BRIDGE_NO_REPLY_SENTINEL_LEGACY})$`,
 );
 
-/** Pure-English bold summary title emitted by Cursor / Gemini reasoning mirrors
- *  (e.g. "**Delivering Final Adaptation**", "**Discovered Key Insight**",
- *  "**Final Check**"). Matched against `raw.trimEnd()` (no leading spaces/tabs)
- *  so Markdown indented code blocks and mixed-language headings like
- *  "**Reviewing 配置**" never match. */
-const ENGLISH_BOLD_HEADING_RE =
-  /^\*\*[A-Z][A-Za-z0-9'’/-]*(?:[ \t]+[A-Za-z0-9'’/:-]+){0,12}\*\*$/;
+/**
+ * Fixed heading vocabulary for reasoning-summary blocks. The first 16 words
+ * are the original stripper's observed Cursor activity headings; the extra
+ * six are the open-ended Gemini labels captured in the 2026-12 incident
+ * (Delivering / Examining / Processing / Discovered / Acquiring / Final).
+ *
+ * Heading matching is intentionally a finite observed set rather than an
+ * open-ended English-title regex: generic answer sections ("**Task
+ * Summary**", "**Next Steps**", "**Key Findings**", "**Deployment
+ * Complete**") are textually isomorphic to mirror headings, and the bridge's
+ * fail-open delivery contract must not swallow a real reply. The body gate
+ * below still has to match, so a known heading with generic prose stays
+ * fail-open.
+ */
+const REASONING_KNOWN_HEADING_WORDS = [
+  'Considering', 'Thinking', 'Planning', 'Inspecting', 'Exploring',
+  'Reviewing', 'Troubleshooting', 'Diagnosing', 'Evaluating', 'Running',
+  'Checking', 'Reading', 'Understanding', 'Analyzing', 'Debugging',
+  'Responding',
+];
+
+/** Rule 1 (sentinel-prefixed block): the 16 classic words plus the observed
+ *  Gemini incident labels. Matched against `raw.trimEnd()` so leading
+ *  indentation never matches; the trailing `[^*\n]{0,80}` mirrors the
+ *  original heading shape (e.g. "**Delivering Final Adaptation**"). */
+const REASONING_SENTINEL_HEADING_RE = new RegExp(
+  `^\\*\\*(?:${[
+    ...REASONING_KNOWN_HEADING_WORDS,
+    'Delivering', 'Examining', 'Processing', 'Discovered', 'Acquiring', 'Final',
+  ].join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+);
 
 /**
  * Rule 2 (a reasoning summary appended after a real reply) only accepts the
- * fixed activity-heading vocabulary from the original stripper. Open-ended
- * English gerund headings are common as ordinary answer sections
- * ("**Writing Documentation**", "**Updating the Configuration**"), so the
- * broad open-ended heading regex (`ENGLISH_BOLD_HEADING_RE`) is reserved for
- * the sentinel-prefixed path (rule 1), where the leading silence token makes
- * the trailing block anomalous. Case-sensitive, matching the released regex;
- * matched against `raw.trimEnd()` so leading indentation never matches.
+ * original 16-word activity-heading vocabulary. Open-ended English gerund
+ * headings are common as ordinary answer sections ("**Writing
+ * Documentation**", "**Updating the Configuration**"), so the sentinel-prefixed
+ * path (rule 1) uses the slightly larger observed set
+ * (`REASONING_SENTINEL_HEADING_RE`) but never an open-ended title regex.
+ * Case-sensitive, matching the released regex; matched against
+ * `raw.trimEnd()` so leading indentation never matches.
  */
 const REASONING_REPLY_HEADING_RE = new RegExp(
-  `^\\*\\*(?:${[
-    'Considering', 'Thinking', 'Planning', 'Inspecting', 'Exploring',
-    'Reviewing', 'Troubleshooting', 'Diagnosing', 'Evaluating', 'Running',
-    'Checking', 'Reading', 'Understanding', 'Analyzing', 'Debugging',
-    'Responding',
-  ].join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+  `^\\*\\*(?:${REASONING_KNOWN_HEADING_WORDS.join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
 );
 
 /**
@@ -339,10 +358,12 @@ function stripCursorReasoningLeak(text: string): string {
         const bodyTrimmed = lines[bodyIdx].trimmed;
 
         // 1) Sentinel-prefixed Cursor/Gemini reasoning leak (supports 1-block \n\n,
-        //    2-block \n, and 3-block [sentinel, heading, body] joins), gated on
-        //    internal-reasoning body semantics so ordinary prose/docs after a
-        //    sentinel still follow bridge-fallback-gate's non-trailing contract.
-        if (onlySentinelsSoFar && ENGLISH_BOLD_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        //    2-block \n, and 3-block [sentinel, heading, body] joins). The heading
+        //    must be one of the observed mirror labels (finite set, not an
+        //    open-ended title regex) and the body must match the tightened
+        //    internal-narration gate; anything unproven stays fail-open so a
+        //    real status/plan/conclusion reply after a sentinel is not silenced.
+        if (onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
           return text.slice(0, start).trimEnd();
         }
 

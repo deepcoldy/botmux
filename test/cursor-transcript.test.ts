@@ -258,6 +258,11 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      // R4 review (6137329690): generic task-status / next-step / key-finding
+      // headings are ordinary replies and must stay fail-open on rule 1.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
     ];
     for (const text of texts) {
       writeFileSync(path, line(assistantFinal(text)));
@@ -341,6 +346,11 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
       'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
+      // R4 复审反例（review 6137329690）：规则 1 也不得吞掉常见任务状态/计划/
+      // 根因结论答复；标题不在已观察镜像集合时一律 fail-open。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
     ];
     for (const text of cases) {
       writeFileSync(path, line(assistantFinal(text)));
