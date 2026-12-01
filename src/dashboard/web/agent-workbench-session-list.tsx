@@ -240,6 +240,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const viewportHeight = useViewportHeight(scrollerRef);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
   // 状态放按钮里会被一次滚动清空，用户就能连点绕过 30s 限流。
+  const locatePending = useRef(new Set<string>());
   const [locateAt, setLocateAt] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [locateError, setLocateError] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [, setLocateTick] = useState(0);
@@ -313,7 +314,8 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onLocate = props.onLocate;
   const startLocate = (sessionId: string) => {
-    if (!onLocate) return;
+    if (!onLocate || locatePending.current.has(sessionId)) return;
+    locatePending.current.add(sessionId);
     setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
     setLocateError(previous => {
       if (!previous.has(sessionId)) return previous;
@@ -323,9 +325,11 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     });
     void onLocate(sessionId).then(
       () => {
+        locatePending.current.delete(sessionId);
         setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
       },
       (error: unknown) => {
+        locatePending.current.delete(sessionId);
         setLocateError(previous => new Map(previous).set(sessionId, locateErrorText(error)));
         const retryAfterMs = locateRetryAfterMs(error);
         setLocateAt(previous => {
@@ -586,25 +590,25 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                         const elapsed = Date.now() - at;
                         const cooling = at > 0 && elapsed < LOCATE_COOLDOWN_MS;
                         const failure = locateError.get(session.sessionId);
-                        const located = cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
-                        const label = cooling
-                          ? '定位已发送，30 秒后可再次使用'
-                          : failure
-                            ? `定位失败：${failure}`
-                            : '在话题里 @ 我定位';
+                        const pending = locatePending.current.has(session.sessionId);
+                        const located = !pending && cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
+                        const seconds = Math.ceil((LOCATE_COOLDOWN_MS - elapsed) / 1000);
+                        const label = pending ? '正在发送话题定位'
+                          : failure ? `定位失败：${failure}${cooling ? `，${seconds} 秒后可重试` : ''}`
+                          : cooling ? `定位已发送，${seconds} 秒后可再次使用` : '在话题里 @ 我定位';
                         return (
                           <button
                             type="button"
                             className={`wb-session-row-action is-locate${located ? ' is-located' : ''}`}
                             title={label}
                             aria-label={`${label} — ${title}`}
-                            disabled={cooling}
+                            disabled={pending || cooling}
                             onClick={event => {
                               event.stopPropagation();
                               props.onSeen?.(session.sessionId);
                               startLocate(session.sessionId);
                             }}
-                          >{located ? '已发送' : '定位'}</button>
+                          >{pending ? '发送中' : located ? '已发送' : cooling && failure ? '稍后重试' : '定位'}</button>
                         );
                       })() : null}
                       {/* 「跳转」是新增的只读入口，仅在服务端已经拿到原生 `omt_`
