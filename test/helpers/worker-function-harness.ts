@@ -42,6 +42,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -272,6 +273,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // function fixtures have no backend lifecycle and must not start one.
   if (key === 'requestMissingBackendRecovery') return (scope.requestMissingBackendRecovery ??= () => {});
   if (key === 'missingBackendRecovery') return (scope.missingBackendRecovery ??= { dispose() {} });
+  if (key === 'shouldSkipAtomcodeScratchResumeProbe') return shouldSkipAtomcodeScratchResumeProbe;
   if (key === 'automaticScheduledInputTask') return automaticScheduledInputTask;
   if (key === 'scheduledRecoveryInputTask') return scheduledRecoveryInputTask;
   if (key === 'promoteInteractiveInputPastQuotaSchedules') return promoteInteractiveInputPastQuotaSchedules;

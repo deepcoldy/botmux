@@ -51,6 +51,7 @@ vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({})),
   composeRowFromClosed: vi.fn(() => ({})),
   composeRowFromPersistedActive: vi.fn(() => ({})),
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/session-message-preview.js', () => ({ buildSessionMessagePreview: vi.fn(() => undefined) }));
 
