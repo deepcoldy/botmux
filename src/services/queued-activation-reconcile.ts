@@ -2,6 +2,7 @@ import type { ExecutionPhase } from './session-contract.js';
 import type { Session } from '../types.js';
 
 export type SubmissionGateBlockReason =
+  | 'runtime_authorization_pending'
   | 'admitted_mismatch'
   | 'ambiguous_execution'
   | 'local_submission'

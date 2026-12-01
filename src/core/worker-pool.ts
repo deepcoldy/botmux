@@ -18283,8 +18283,13 @@ export function interruptExactWorkerTurn(
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ ok: false, reason: 'no_worker' });
   const controller = controllerForSession(ds);
-  const execution = controller?.store.executions(controller.ref).filter(value => value.ref.turnId === turnId
-    && value.runtime?.runtimeId === controller.currentRuntime()?.runtimeId && !value.terminal)
+  const currentRuntime = controller?.currentRuntime();
+  const execution = controller?.store.executions(controller.ref).filter(value => {
+    if (value.ref.turnId !== turnId || !value.runtime || !currentRuntime || value.terminal) return false;
+    const source = controller.store.runtime(controller.ref, value.runtime.runtimeId);
+    return sameRuntime(value.runtime, currentRuntime)
+      || (!!source && controller.store.runtimeContinues(controller.ref, source.ref, currentRuntime, source.worker));
+  })
     .sort((left, right) => (right.ref.dispatchAttempt ?? -1) - (left.ref.dispatchAttempt ?? -1))[0];
   if (controller && (!execution || !execution.runtime)) return Promise.resolve({ ok: false, reason: 'stale_turn' });
   if (execution?.terminal) return Promise.resolve({ ok: false, reason: 'stale_turn' });
@@ -18328,7 +18333,7 @@ export function interruptExactWorkerTurn(
     worker.on('message', onMessage);
     worker.once('exit', onExit);
     const queued = afterWorkerIpcBootstrap(worker, () => worker.send({ type: 'interrupt_turn', requestId, turnId,
-      ...(controller && execution ? { sessionCommand: { version: 2 as const, runtime: execution.runtime, execution: execution.ref, operationId } } : {}) } satisfies DaemonToWorker));
+      ...(controller && execution ? { sessionCommand: { version: 2 as const, runtime: currentRuntime, execution: execution.ref, operationId } } : {}) } satisfies DaemonToWorker));
     if (!queued) finish({ ok: false, reason: 'no_worker' });
   });
 }
@@ -27385,6 +27390,13 @@ function setupWorkerHandlers(
           );
           break;
         }
+        const ipcSequence = msg.sessionContract?.sequence;
+        const previous = ds.localProcessAttestation;
+        if (ipcSequence !== undefined && previous?.workerGeneration === workerGeneration
+          && previous.ipcSequence !== undefined && ipcSequence <= previous.ipcSequence) {
+          logger.warn(`[${t}] Ignored stale local_process_attestation sequence=${ipcSequence} (current ${previous.ipcSequence})`);
+          break;
+        }
         ds.localProcessAttestation = {
           backendType: msg.backendType,
           credentialIsolated: msg.credentialIsolated,
@@ -27407,6 +27419,7 @@ function setupWorkerHandlers(
           ...(ds.workerGeneration !== undefined
             ? { workerGeneration: ds.workerGeneration }
             : {}),
+          ...(ipcSequence !== undefined ? { ipcSequence } : {}),
         };
         const restoreLaunchFence = (): void => {
           const previous = ds.statuslineLaunchFenceRollback;
@@ -34015,6 +34028,7 @@ function setupWorkerHandlers(
         }
         else {
           const runtime = sessionController.bindRuntime(msg.bindingId, contractWorker, msg.identity, msg.operationId, msg.continuesBindingId);
+          sessionController.recoverConfiguredCodexLauncher(contractWorker);
           const observedExecutions: NonNullable<Extract<DaemonToWorker, { type: 'runtime_contract_assigned' }>['observedExecutions']> = [];
           // A native-identified binding is the host's one observer decision for
           // it; the worker releases restored turns this decision did not grant.
@@ -34041,13 +34055,45 @@ function setupWorkerHandlers(
           }
           sessionController.refresh();
           await sessionController.flushPrimary();
-          if (ds.worker !== worker || !sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) return;
+          const state = sessionController.store.read(sessionController.ref)!;
+          if (ds.worker !== worker || !sameWorker(state.worker, contractWorker)) return;
+          const liveRuntime = sessionController.store.binding(sessionController.ref, msg.bindingId);
+          if (!liveRuntime || !sameWorker(liveRuntime.worker, contractWorker)) return;
+          const isCurrent = sameRuntime(state.activeRuntime, liveRuntime.ref);
+          const controlBlocked = !!state.activeOperationId && state.activeOperationId !== msg.operationId;
+          const closeOperation = sessionController.operation(msg.operationId);
+          const closeControl = state.lifecycle === 'closing' && !!msg.operationId && state.activeOperationId === msg.operationId
+            && liveRuntime.identity?.backend === 'remote-runner'
+            && ds.initConfig?.backendType === 'remote-runner' && !ds.initConfig.prompt && !ds.initConfig.turnId
+            && !!normalizeRemoteRunnerBackendState(ds.initConfig.remoteBackendState)
+            && ds.initConfig.sessionCommand?.operationId === msg.operationId
+            && closeOperation?.kind === 'close' && ['applying', 'uncertain'].includes(closeOperation.phase);
+          if (isCurrent && (closeControl || (state.lifecycle !== 'suspended'
+            && (controlBlocked || state.lifecycle === 'suspending')))) {
+            // Bind the physical observer so it can receive control commands,
+            // but leave execution grants undecided until the control settles.
+            worker.send({ type: 'runtime_contract_physical_assigned',
+              bindingId: msg.bindingId, runtime: liveRuntime.ref });
+            if (!closeControl) sessionController.deferRuntimeAssignment(msg.bindingId, () => {
+              void handleWorkerMessage(msg).catch(error => logger.warn(`[${t}] Deferred runtime assignment failed: ${String(error)}`));
+            });
+            return;
+          }
+          const mayExecute = isCurrent && ['starting', 'ready'].includes(liveRuntime.phase)
+            && !['closed', 'closing', 'suspending', 'suspended'].includes(state.lifecycle);
+          const currentObservedExecutions = mayExecute ? observedExecutions.filter(({ runtime, execution }) => {
+            const attempt = sessionController.store.execution(sessionController.ref, execution.executionId);
+            const cancel = sessionController.store.latestCancel(sessionController.ref, execution.executionId);
+            return sameExecution(attempt?.ref, execution) && !attempt?.terminal && cancel?.phase !== 'confirmed'
+              && ['submitting', 'accepted', 'reconciling'].includes(attempt!.phase)
+              && sessionController.store.authorizedExecutionObserver(sessionController.ref, runtime, contractWorker, execution);
+          }) : [];
           const continuation = sessionController.store.executionContinuation(sessionController.ref, msg.bindingId);
-          worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: runtime.ref, mayExecute: runtime.phase !== 'retiring',
+          worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute,
             ...(continuation ? { continuation } : {}),
-            ...(observedExecutions.length ? { observedExecutions } : {}),
+            ...(currentObservedExecutions.length ? { observedExecutions: currentObservedExecutions } : {}),
             ...(observerDecision ? { observerDecision: true } : {}),
-            executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === runtime.ref.runtimeId).map(execution => execution.ref),
+            executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === liveRuntime.ref.runtimeId).map(execution => execution.ref),
             admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
           const replayedExits = new Set<string>();
           for (const pending of sessionController.store.deferredEvents<WorkerToDaemon>(sessionController.ref, msg.bindingId)) {
