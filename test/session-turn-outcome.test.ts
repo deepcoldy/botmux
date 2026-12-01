@@ -33,6 +33,8 @@ import {
   holdLastTurnThrough,
   isMaintenanceTurnId,
   isTurnOutcomeExcluded,
+  nextTurnInputOrder,
+  noteTurnInputActivity,
   noteDiagnosticFinal,
   noteFinalOutputReceipt,
   noteFinalReplyText,
@@ -367,6 +369,33 @@ describe('recordUnstartedTurnExpiry', () => {
     ds.currentTurnId = 'om_some_other_turn';
     expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
     expect(h.writes).toEqual([]);
+  });
+
+  it('allows expiry while newer input is only preparing, but not after admission before turn rotation', () => {
+    const preparing = expiryDs();
+    const accepted = expiryDs();
+    const newOrder = nextTurnInputOrder();
+    // Reserving an input order (e.g. before attachment preparation) is not admission.
+    expect(recordUnstartedTurnExpiry(preparing, claim())).toMatchObject({ turnId: TURN });
+    accepted.lastMessageAt = clock;
+    noteTurnInputActivity(accepted, 'om_newer', newOrder);
+    // Same clock tick and old turn still selected: only exact admission can distinguish these states.
+    expect(accepted.currentTurnId).toBe(TURN);
+    expect(recordUnstartedTurnExpiry(accepted, claim())).toBeUndefined();
+    expect(accepted.session.lastTurn).toBeUndefined();
+  });
+
+  it('does not let slow older input preparation overwrite the newer admission', () => {
+    const ds = expiryDs();
+    const oldOrder = nextTurnInputOrder();
+    const newOrder = nextTurnInputOrder();
+    ds.lastMessageAt = clock;
+    noteTurnInputActivity(ds, 'om_newer', newOrder);
+    // A deferred path can finish preparation for the same old input later.
+    noteTurnInputActivity(ds, TURN, oldOrder);
+    expect(recordUnstartedTurnExpiry(ds, claim())).toBeUndefined();
+    ds.currentTurnId = 'om_newer';
+    expect(recordUnstartedTurnExpiry(ds, claim({ turnId: 'om_newer' }))).toMatchObject({ turnId: 'om_newer' });
   });
 
   it('requires the exact dispatch high-water attempt; a matching attempt still settles', () => {

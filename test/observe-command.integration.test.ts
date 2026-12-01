@@ -220,10 +220,18 @@ describe('botmux observe task block and active filter over real daemon IPC', () 
       larkAppId: 'cli_observe_task', chatId: 'oc_observe', rootMessageId: 'om_observe', scope: 'thread',
       botName: 'observe-task', cliId: 'claude-code', backendType: 'pty', adopt: false, queued: false,
     };
+    const interrupted = {
+      ...base, sessionId: 'unstarted', status: 'idle', lastMessageAt: now - 2 * 60_000,
+      lastTurn: {
+        turnId: 'unstarted-turn', outcome: 'interrupted', at: now - 60_000,
+        errorCode: 'no_transcript_start', detail: 'Provider API authentication failed (HTTP 401)',
+      },
+    };
     const rows = [
       { ...base, sessionId: 'running', status: 'working', workerPid: 11, busySinceAt: now - 5 * 60_000, lastMessageAt: now - 5 * 60_000 },
       { ...base, sessionId: 'delivered', status: 'dormant', lastMessageAt: now - 3 * HOUR,
         lastTurn: { turnId: 't1', outcome: 'delivered', at: now - 2 * HOUR, summary: '已合入 master' } },
+      interrupted,
       { ...base, sessionId: 'stale', status: 'dormant', lastMessageAt: now - 72 * HOUR },
       { ...base, sessionId: 'closed', status: 'closed', closedAt: now - 60_000, lastMessageAt: now - 60_000 },
     ];
@@ -274,17 +282,23 @@ describe('botmux observe task block and active filter over real daemon IPC', () 
     };
 
     const plain = await run(['--lark-app', 'cli_observe_task']);
-    expect(plain.map(s => s.identity.sessionId)).toEqual(['running', 'delivered', 'stale', 'closed']);
+    expect(plain.map(s => s.identity.sessionId)).toEqual(['running', 'delivered', 'unstarted', 'stale', 'closed']);
     for (const s of plain) expect(s).not.toHaveProperty('task');
 
     const active = await run(['--lark-app', 'cli_observe_task', '--active', '--include-task']);
     expect(active.map(s => [s.identity.sessionId, s.task])).toEqual([
       ['running', { kind: 'working', busySinceAt: now - 5 * 60_000 }],
       ['delivered', { kind: 'delivered', at: now - 2 * HOUR, summary: '已合入 master' }],
+      ['unstarted', { kind: 'needs_you', reason: 'interrupted', at: now - 60_000, detail: interrupted.lastTurn.detail }],
     ]);
 
-    const narrow = await run(['--lark-app', 'cli_observe_task', '--since', '1h']);
-    expect(narrow.map(s => s.identity.sessionId)).toEqual(['running']);
+    // Keep the persisted outcome; only advance the input/activity clock.
+    interrupted.lastMessageAt = now;
+    const narrow = await run(['--lark-app', 'cli_observe_task', '--since', '1h', '--include-task']);
+    expect(narrow.map(s => [s.identity.sessionId, s.task])).toEqual([
+      ['running', { kind: 'working', busySinceAt: now - 5 * 60_000 }],
+      ['unstarted', { kind: 'idle' }],
+    ]);
   });
 });
 
