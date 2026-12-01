@@ -15,7 +15,10 @@
  * would mix an unrelated behavior change into the feature.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
-  return text.replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ');
+  return text
+    .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
+    .replace(/<message_location\b[^>]*\/>/g, ' ')
+    .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
 }
 
 /**
@@ -47,6 +50,7 @@ export const BOTMUX_ENVELOPE_TAGS: ReadonlySet<string> = new Set([
   'chat_context',
   'shared_group_context',
   'message_location',
+  'cross_chat_reply_hint',
   'sender',
   'substitute_trigger',
   'substitute_target',

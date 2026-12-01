@@ -175,7 +175,7 @@ describe('Codex App clean prompt sidecar', () => {
     expect(built.content).not.toContain('<chat_mode>');
   });
 
-  it('builds the same split for a follow-up and excludes the legacy reminder from hidden context', () => {
+  it('builds the same split for a follow-up and excludes the legacy reminder and static formatting from hidden context', () => {
     const built = buildFollowUpCliInput('继续看一下', 'sid-2', {
       cliId: 'codex-app',
       attachments: [{ type: 'file', path: '/tmp/readme.md', name: 'readme.md' }],
@@ -184,16 +184,33 @@ describe('Codex App clean prompt sidecar', () => {
       locale: 'zh',
     });
     expect(built.content).toContain('<botmux_reminder>');
+    expect(built.content).not.toContain('<botmux_formatting>');
     expect(built.codexAppInput?.text).toBe('继续看一下');
     expect(JSON.stringify(built.codexAppInput?.additionalContext)).not.toContain('botmux_reminder');
+    expect(built.codexAppInput?.additionalContext?.botmux_formatting).toBeUndefined();
+    expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/readme.md');
+  });
+
+  it('keeps only the local-address reminder in codex-app additionalContext when hideLocalAddresses is enabled', () => {
+    registerBot({
+      larkAppId: 'hide-local-codex-app',
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      hideLocalAddresses: true,
+    });
+    const built = buildFollowUpCliInput('继续看一下', 'sid-hide-local', {
+      cliId: 'codex-app',
+      larkAppId: 'hide-local-codex-app',
+      chatId: 'oc_chat',
+      locale: 'zh',
+    });
     expect(built.codexAppInput?.additionalContext?.botmux_formatting).toEqual({
       kind: 'application',
-      value: expect.stringContaining('<botmux_formatting>'),
+      value: `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, 'zh')}</botmux_formatting>`,
     });
-    expect(built.codexAppInput?.additionalContext?.botmux_formatting.value).toContain(
+    expect(built.codexAppInput?.additionalContext?.botmux_formatting.value).not.toContain(
       t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
     );
-    expect(built.codexAppInput?.additionalContext?.botmux_attachments.value).toContain('/tmp/readme.md');
   });
 
   it('omits the reply reminder for silent turns (group secretary) but keeps the rest', () => {

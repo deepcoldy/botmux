@@ -19,7 +19,7 @@ import { groupContextRecallGap } from './group-context-health.js';
 import { isGroupContextNoise, isUnavailableGroupContextCard, sanitizeGroupContextText, groupContextRepresentationsMatch, sameGroupContextPlatformVersion, sameGroupContextMentions } from './group-context-content.js';
 import { groupContextCardObservationTime } from './group-context-card-observation.js';
 import { normalizeGroupContextEvent } from './group-context-ingest.js';
-import { isTraeLoginCallbackEvent } from './trae-login-message.js';
+import { containsTraeLoginSecret } from './trae-login-message.js';
 
 const syncBoundaries = new Map<string, { startedAt: number; olderGap: boolean }>();
 const scopeKey = (appId: string, chatId: string) => JSON.stringify([config.session.dataDir, appId, chatId]);
@@ -57,7 +57,7 @@ function normalizeHistoryMessage(appId: string, chatId: string, message: any, hi
   if (!message?.message_id || (message.chat_id && message.chat_id !== chatId)) return undefined;
   // Chat history, thread fallback and publication all pass through here. Apply
   // the same credential boundary as live ingest before any REST body is stored.
-  if (isTraeLoginCallbackEvent({ message: {
+  if (containsTraeLoginSecret({ message: {
     ...message,
     message_type: message.msg_type ?? message.message_type,
     content: message.body?.content ?? message.content,
