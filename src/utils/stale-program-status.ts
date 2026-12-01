@@ -101,10 +101,11 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
   let state: 'open' | 'closed' | undefined;
   let terminalResponseId: string | undefined;
   let scanStoppedByBoundary = false;
+  const scanFloor = Math.max(0, completeEnd - LATEST_TURN_STATE_PROBE_MAX_BYTES);
   try {
     scanStoppedByBoundary = scanJsonlBackward(path, {
       endOffset: completeEnd,
-      floor: Math.max(0, completeEnd - LATEST_TURN_STATE_PROBE_MAX_BYTES),
+      floor: scanFloor,
       dropPartialAtFloor: true,
       onLine: (line) => {
         let ev: TranscriptEvent;
@@ -136,10 +137,11 @@ export function claudeTranscriptLatestTurnState(path: string): 'open' | 'closed'
   // The terminal suffix armed a same-response tool-block search. If the scan
   // exhausted its byte range without a deciding callback stop, the sibling
   // tool block may lie beyond the 4 MiB tail budget (a very large record).
-  // Per the bounded-probe contract that is unknown, not the provisional
-  // closed state; a callback stop (definitive close, a different-id boundary,
-  // or the tool block itself) is a decided answer and keeps `state`.
-  if (!scanStoppedByBoundary && state === 'closed' && terminalResponseId !== undefined) {
+  // The unknown fallback applies only when the budget actually clipped the
+  // scan (floor > 0); a whole-file scan (floor === 0) keeps the historical
+  // closed verdict. A callback stop (definitive close, a different-id
+  // boundary, or the tool block itself) is a decided answer and keeps state.
+  if (scanFloor > 0 && !scanStoppedByBoundary && state === 'closed' && terminalResponseId !== undefined) {
     state = undefined;
   }
   return state;

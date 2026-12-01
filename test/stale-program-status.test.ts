@@ -366,6 +366,17 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
     expect(claudeTranscriptLatestTurnState(smallPath)).toBe('open');
   });
 
+  it('keeps the closed verdict for a whole-file scan that exhausts without resolving a sibling', () => {
+    // The unknown fallback for an unresolved correlation only applies when the
+    // 4 MiB tail budget clipped the scan (floor > 0). A small file scanned in
+    // full (floor === 0) preserves the historical closed API semantics.
+    const path = write('whole-file-unresolved.jsonl', [
+      { type: 'file-history-snapshot', uuid: 's1' } as TranscriptEvent,
+      proxyToolResponse(finalAnswer('only'), 'msg_only'),
+    ]);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+  });
+
   it('looks past metadata and sidechain records to the latest main-thread one', () => {
     const path = write('t.jsonl', [
       userLine('u1'), finalAnswer('a1'),
