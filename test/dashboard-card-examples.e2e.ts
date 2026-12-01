@@ -126,4 +126,26 @@ describe('message card examples in Bot Defaults', () => {
       expect(await page.evaluate(() => (window as any).writes)).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('maps the current card-off reaction setting to the preview markers', async () => {
+    const page = await open();
+    try {
+      const example = page.locator('[data-card-example]');
+      await example.locator('summary').click({ timeout: 2000 });
+      // Separate status card on: the turn reaction markers belong to the card-off path.
+      await page.evaluate(() => (window as any).render({ disableStreamingCard: false, silentTurnReactions: false }));
+      await example.locator('[data-example-status]').waitFor();
+      expect(await example.locator('[data-example-reaction]').count()).toBe(0);
+      // Card off and markers enabled (silentTurnReactions !== true is the default):
+      // one "received" marker while working and one "completed" marker at finish.
+      await page.evaluate(() => (window as any).render({ disableStreamingCard: true, silentTurnReactions: false }));
+      await example.locator('[data-example-reaction]').first().waitFor({ timeout: 2000 });
+      expect(await example.locator('[data-example-status]').count()).toBe(0);
+      expect(await example.locator('[data-example-reaction]').count()).toBe(2);
+      // Card off but silentTurnReactions suppresses the lightweight reactions.
+      await page.evaluate(() => (window as any).render({ disableStreamingCard: true, silentTurnReactions: true }));
+      await expect.poll(async () => example.locator('[data-example-reaction]').count(), { timeout: 2000 }).toBe(0);
+      expect(await page.evaluate(() => (window as any).writes)).toEqual([]);
+    } finally { await page.close(); }
+  });
 });
