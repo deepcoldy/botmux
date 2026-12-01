@@ -96,7 +96,7 @@ Result states (`state`):
 | `interrupted` | Interrupted |
 | `not_found` | No such session or turn |
 
-Exit codes: non-zero when the state is `failed` or `not_found`; 2 for invalid arguments.
+An interrupted, failed or missing turn and a failed result lookup exit with code 1. Invalid arguments exit with code 2. When the deadline expires and the most recent query result was `running`, the result includes `timedOut: true` and exits with code 0. To check an accepted run again, use `headless result` with its trigger ID.
 
 > When `session start` fails (non-zero exit), it prints the raw JSON from the underlying `headless run`, not the compact format above; the session ID is in `created.headlessId`.
 

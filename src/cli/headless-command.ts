@@ -366,11 +366,6 @@ async function postJson(daemon: OnlineDaemonInfo, path: string, body: unknown): 
   return { status: response.status, body: await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` })) };
 }
 
-async function getJson(daemon: OnlineDaemonInfo, path: string): Promise<{ status: number; body: any }> {
-  const response = await fetchDaemonIpc(daemon.ipcPort, path, { method: 'GET' });
-  return { status: response.status, body: await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` })) };
-}
-
 async function createHeadless(
   daemon: OnlineDaemonInfo,
   input: { title?: string; workingDir?: string; model?: string; reasoningEffort?: ReasoningEffort },
@@ -449,26 +444,47 @@ async function dispatchHeadlessRun(input: {
 async function lookupResult(
   daemon: OnlineDaemonInfo,
   sessionId: string,
-  triggerId?: string,
-): Promise<TriggerResponse> {
-  const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
-  const response = await getJson(daemon, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`);
-  return response.body as TriggerResponse;
-}
-
-async function waitResult(
-  daemon: OnlineDaemonInfo,
-  sessionId: string,
-  triggerId: string | undefined,
-  timeoutMs: number,
+  triggerId: string,
+  timeoutMs?: number,
 ): Promise<TriggerResponse & { timedOut?: boolean }> {
-  const deadline = Date.now() + timeoutMs;
+  const path = `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result?triggerId=${encodeURIComponent(triggerId)}`;
+  const deadline = Date.now() + (timeoutMs ?? 0);
+  const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  let last: TriggerResponse | undefined;
   for (;;) {
-    const result = await lookupResult(daemon, sessionId, triggerId);
-    if (result.state && result.state !== 'running') return result;
-    if (timeoutMs <= 0 || Date.now() >= deadline) return { ...result, timedOut: true };
+    if (last && Date.now() >= deadline) return { ...last, timedOut: true };
+    let response: Response;
+    let body: TriggerResponse | null;
+    try {
+      response = await fetchDaemonIpc(daemon.ipcPort, path, { method: 'GET', signal });
+      body = await response.json().catch(() => null) as TriggerResponse | null;
+      if (signal?.aborted) throw signal.reason;
+    } catch (error) {
+      const failed = { ok: false, error: error instanceof Error ? error.message : String(error) };
+      return signal?.aborted ? { ...(last ?? failed), timedOut: true } : failed;
+    }
+    const status = response.status;
+    const valid = response.ok && body?.ok === true
+      && (body.triggerId === undefined || body.triggerId === triggerId)
+      && typeof body.state === 'string' && ['running', 'completed', 'failed', 'interrupted', 'not_found'].includes(body.state);
+    const diagnostic = body?.ok === false && (body.triggerId === undefined || body.triggerId === triggerId) ? body : null;
+    const result: TriggerResponse = valid && body ? body : {
+      ok: false,
+      error: typeof diagnostic?.error === 'string' ? diagnostic.error : `Invalid trigger-result response (HTTP ${status})`,
+      ...(typeof diagnostic?.errorCode === 'string' ? { errorCode: diagnostic.errorCode } : {}),
+      ...(typeof diagnostic?.message === 'string' ? { message: diagnostic.message } : {}),
+      ...(diagnostic?.triggerId === triggerId ? { triggerId } : {}),
+    };
+    last = result;
+    const transient = status === 408 || status === 429 || status >= 500;
+    if (timeoutMs === undefined || (!transient && result.state !== 'running')) return result;
+    if (Date.now() >= deadline) return { ...result, timedOut: true };
     await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(50, deadline - Date.now()))));
   }
+}
+
+function resultExitCode(result: TriggerResponse): number {
+  return result.ok && (result.state === 'completed' || result.state === 'running') ? 0 : 1;
 }
 
 function compactSession(record: HeadlessSessionRecord): Record<string, unknown> {
@@ -580,10 +596,12 @@ export async function cmdHeadless(args: readonly string[]): Promise<number> {
         return 1;
       }
       if (parsed.wait) {
-        const result = await waitResult(daemon, record.sessionId, queued.triggerId, parsed.timeoutMs);
+        const result = queued.triggerId
+          ? await lookupResult(daemon, record.sessionId, queued.triggerId, parsed.timeoutMs)
+          : { ok: false, error: 'trigger accepted without a trigger id; result cannot be verified' };
         if (parsed.json) printJson({ ok: true, created, trigger: queued, result });
         else printResult(result, false);
-        return result.state === 'failed' || result.state === 'not_found' ? 1 : 0;
+        return resultExitCode(result);
       }
       if (parsed.json) printJson({ ok: true, created, trigger: queued });
       else process.stdout.write(`${record.id} ${record.sessionId} ${queued.triggerId ?? ''}\n`);
@@ -597,11 +615,9 @@ export async function cmdHeadless(args: readonly string[]): Promise<number> {
       if (!triggerId) return fail('headless session has no completed or running trigger yet', parsed.json);
       const daemon = daemonForRecord(record);
       if ('error' in daemon) return fail(daemon.error, parsed.json);
-      const result = parsed.wait
-        ? await waitResult(daemon, record.sessionId, triggerId, parsed.timeoutMs)
-        : await lookupResult(daemon, record.sessionId, triggerId);
+      const result = await lookupResult(daemon, record.sessionId, triggerId, parsed.wait ? parsed.timeoutMs : undefined);
       printResult(result, parsed.json);
-      return result.state === 'failed' || result.state === 'not_found' ? 1 : 0;
+      return resultExitCode(result);
     }
 
     if (parsed.kind === 'publish') {
