@@ -14,13 +14,14 @@ const mocks = vi.hoisted(() => {
   return {
     dataDir, reply: vi.fn(async (..._args: unknown[]) => 'om_reply'),
     send: vi.fn(async (..._args: unknown[]) => 'om_top'),
+    dm: vi.fn(async (..._args: unknown[]) => 'om_private'),
     online: vi.fn(), fetch: vi.fn(),
   };
 });
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 vi.mock('../src/im/lark/client.js', async () => ({
   ...await vi.importActual<any>('../src/im/lark/client.js'),
-  replyMessage: mocks.reply, sendMessage: mocks.send,
+  replyMessage: mocks.reply, sendMessage: mocks.send, sendUserMessage: mocks.dm,
 }));
 vi.mock('../src/utils/daemon-discovery.js', async () => ({
   ...await vi.importActual<any>('../src/utils/daemon-discovery.js'), findOnlineDaemon: mocks.online,
@@ -63,6 +64,7 @@ beforeEach(async () => {
   config.session.dataDir = root;
   mocks.reply.mockReset().mockResolvedValue('om_reply');
   mocks.send.mockReset().mockResolvedValue('om_top');
+  mocks.dm.mockReset().mockResolvedValue('om_private');
   mocks.online.mockReset().mockReturnValue({ ipcPort: 19999 });
   mocks.fetch.mockReset().mockImplementation(async (_port: number, path: string) => new Response(JSON.stringify(
     path === '/api/trigger' ? { ok: true, triggerId: 'trigger-report' } : { ok: true },
@@ -174,6 +176,39 @@ describe('dispatch report continuity IPC', () => {
     expect((await report({ dispatchKickoffId: 'om_replacement' })).status).toBe(200);
     expect(mocks.reply).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['missing', 'human', 'bot', 'dm-rejected'] as const)(
+    'routes historical publication under a private reply policy: %s', async kind => {
+      await kickoff('om_kickoff');
+      acceptKickoff('om_kickoff');
+      const roles = join(root, 'roles', APP);
+      mkdirSync(roles, { recursive: true });
+      writeFileSync(join(roles, `${CHAT}.meta.json`), JSON.stringify({ replyPrivately: true }));
+      ds.session.chatType = 'group';
+      ds.session.turnReplyContexts = {
+        'turn-report': { target: { mode: 'thread', rootMessageId: 'om_dispatch' }, requesterOpenId: 'ou_wake' },
+        ...(kind === 'missing' ? {} : {
+          om_kickoff: { target: { mode: 'thread' as const, rootMessageId: 'om_dispatch' },
+            ...(kind === 'bot' ? { requesterIsBot: true } : { requesterOpenId: 'ou_original' }) },
+        }),
+      };
+      if (kind === 'dm-rejected') mocks.dm.mockRejectedValueOnce({ response: { status: 403 } });
+      const delivered = await report({ dispatchKickoffId: 'om_kickoff' });
+      if (kind === 'missing') {
+        expect(delivered).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+        expect(journals()).toEqual([]);
+      } else if (kind === 'dm-rejected') {
+        expect(delivered).toMatchObject({ status: 422, body: { error: 'report_publication_rejected' } });
+      } else {
+        expect(delivered).toMatchObject({ status: 200, body: { publishedMessageId: kind === 'bot' ? 'om_reply' : 'om_private' } });
+      }
+      expect(mocks.reply.mock.calls.map(([, target]) => target)).toEqual(kind === 'bot' ? ['om_dispatch'] : []);
+      expect(mocks.dm.mock.calls.map(([, target]) => target)).toEqual(
+        kind === 'human' || kind === 'dm-rejected' ? ['ou_original'] : [],
+      );
+      expect(mocks.send).not.toHaveBeenCalled();
+    },
+  );
 
   it('blocks a write when a pending redispatch now targets another bot', async () => {
     await kickoff('om_kickoff');
