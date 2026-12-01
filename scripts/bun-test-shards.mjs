@@ -8,14 +8,14 @@ export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url
 
 /** Runner flags must never reach `bun test`, whose sharding semantics differ. */
 export function parseBunRunnerArgs(argv) {
-  const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, extraArgs: [] };
+  const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: undefined, extraArgs: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-check') {
       options.selfCheck = true;
       continue;
     }
-    const flag = ['--shard', '--timings-output'].find(name => arg === name || arg.startsWith(`${name}=`));
+    const flag = ['--shard', '--timings-output', '--files-from'].find(name => arg === name || arg.startsWith(`${name}=`));
     if (!flag) {
       options.extraArgs.push(arg);
       continue;
@@ -25,6 +25,9 @@ export function parseBunRunnerArgs(argv) {
     if (flag === '--timings-output') {
       if (options.timingsOutput) throw new Error('duplicate --timings-output');
       options.timingsOutput = value;
+    } else if (flag === '--files-from') {
+      if (options.filesFrom) throw new Error('duplicate --files-from');
+      options.filesFrom = value;
     } else {
       if (options.shard) throw new Error('duplicate --shard');
       const match = /^(\d+)\/(\d+)$/.exec(value);
@@ -36,10 +39,37 @@ export function parseBunRunnerArgs(argv) {
       options.shard = { index, count };
     }
   }
-  if (options.selfCheck && (options.shard || options.timingsOutput)) {
-    throw new Error('--self-check cannot produce suite timings or select a shard');
+  if (options.selfCheck && (options.shard || options.timingsOutput || options.filesFrom)) {
+    throw new Error('--self-check cannot produce suite timings, select a shard, or use --files-from');
+  }
+  if (options.filesFrom && (options.shard || options.timingsOutput)) {
+    throw new Error('--files-from cannot be combined with --shard or --timings-output');
   }
   return options;
+}
+
+/**
+ * Filter a requested list of repo-relative test paths against the current
+ * runnable set (preserving deterministic sorted order and reporting skipped entries).
+ */
+export function selectBunTargetFiles(allRunnable, requestedFiles) {
+  const runnableSet = new Set(allRunnable);
+  const selected = [];
+  const skipped = [];
+  const seen = new Set();
+  for (const raw of requestedFiles) {
+    const normalized = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!normalized || normalized.startsWith('#') || seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (runnableSet.has(normalized)) {
+      selected.push(normalized);
+    } else {
+      skipped.push(normalized);
+    }
+  }
+  selected.sort();
+  skipped.sort();
+  return { selected, skipped };
 }
 
 /** Bootstrap with Node estimates until a complete Bun run supplies its own table. */

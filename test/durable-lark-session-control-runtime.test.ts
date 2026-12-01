@@ -18,7 +18,10 @@ import {
   parseDurableSessionControlClaim,
 } from '../src/services/durable-lark-session-control.js';
 import { createDurableLarkSessionControlRuntime } from '../src/services/durable-lark-session-control-runtime.js';
-import { DurableSessionControlOwnerHandoffError } from '../src/services/durable-session-control-errors.js';
+import {
+  DurableActiveTakeoverUnsupportedError,
+  DurableSessionControlOwnerHandoffError,
+} from '../src/services/durable-session-control-errors.js';
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import {
   admitDurableLarkSession,
@@ -174,6 +177,7 @@ describe('durable Lark session control runtime', () => {
       closeResidualText: () => 'residual',
       closeRefusedText: () => 'refused',
       resumeRefusedText: error => error,
+      now: () => 20,
     });
     const close = control('close');
     await expect(runtime.authorizeBeforeAck(close.data)).resolves.toBe(false);
@@ -367,6 +371,7 @@ describe('durable Lark session control runtime', () => {
     });
     operatorAllowed = true;
     expect(runtime.ownedPartitionKeys()).toEqual([
+      'lark-session-control:cli_test:interactive:session-1',
       'lark-session-control:cli_test:session-1',
     ]);
     const dispatch = createDurableSessionControlDispatch({
@@ -395,7 +400,7 @@ describe('durable Lark session control runtime', () => {
     });
     now = 11;
     expect(runtime.ownedPartitionKeys()).toEqual([
-      'lark-session-control:cli_test:session-1',
+      'lark-session-control:cli_test:interactive:session-1',
     ]);
     await facade.stop();
     await store.close();
@@ -623,7 +628,7 @@ describe('durable Lark session control runtime', () => {
     expect(materializeClosedSession).toHaveBeenCalledOnce();
     expect(resumeSession).toHaveBeenCalledWith('session-1');
     expect(runtime.ownedPartitionKeys()).toEqual([
-      'lark-session-control:cli_test:session-1',
+      'lark-session-control:cli_test:interactive:session-1',
     ]);
     const canonical = await store.readSession('om_root::cli_test');
     expect(parseDurablePrimarySessionRecord(canonical!)).toMatchObject({
@@ -1308,6 +1313,117 @@ describe('durable Lark session control runtime', () => {
       signal: new AbortController().signal,
     })).rejects.toBeInstanceOf(DurableSessionControlOwnerHandoffError);
     await setupFacade.stop();
+    await store.close();
+  });
+
+  it('terminally ignores a control whose canonical Session is still missing past the admission horizon', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-missing-horizon-'));
+    tempDirs.push(dir);
+    let clock = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => clock });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => [],
+      getPersistedSession: () => undefined,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: vi.fn(),
+      resumeSession: vi.fn(),
+      buildClosedCard: () => 'closed',
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => clock,
+    });
+    const input = control('close');
+    // Pre-create a pending control operation to confirm terminal ignore settles it.
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: 'earlier-owner',
+      leaseDurationMs: 5,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: { action: 'close' },
+        createdAt: 10,
+      },
+    });
+    // Advance past the 5-minute horizon and past the earlier lease.
+    clock = 10 + 5 * 60_000 + 1;
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'ignored', reason: 'canonical Session does not exist' });
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'completed',
+      result: { status: 'missing', ignored: true },
+    });
+    // Terminal ignore must release its temporary lease instead of holding it for 60s.
+    expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
+    await facade.stop();
+    await store.close();
+  });
+
+  it('settles close when takeOverActiveSession throws DurableActiveTakeoverUnsupportedError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-unsupported-takeover-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    await admitDurableLarkSession({ facade, message: message(), session: session() });
+    await facade.releaseLease('om_root::cli_test');
+    let persisted: Session | undefined;
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => [],
+      findActiveSession: () => undefined,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = value; return value; },
+      takeOverActiveSession: async () => {
+        throw new DurableActiveTakeoverUnsupportedError('no resumable remote session');
+      },
+      canOperate: () => true,
+      closeSession: async () => ({ ok: true, outcome: 'closed' }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed',
+      buildActiveCard: () => 'active',
+      closeResidualText: () => 'residual',
+      closeRefusedText: () => 'refused',
+      resumeRefusedText: error => error,
+      now: () => 10,
+    });
+    const input = control('close');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    const canonical = await store.readSession('om_root::cli_test');
+    expect(parseDurablePrimarySessionRecord(canonical!).session.status).toBe('closed');
+    await facade.stop();
     await store.close();
   });
 });

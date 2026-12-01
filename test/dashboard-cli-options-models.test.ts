@@ -133,7 +133,7 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
       .toBeUndefined();
   });
 
-  it('未知 wrapper 请求原生 key 时不注入 Bot env、runtimeContext 或 override', () => {
+  it('自定义 Codex 启动器使用同一命令和环境，且禁止原生目录回退', () => {
     const bot = {
       larkAppId: 'cli_unknown_wrapper',
       cliId: 'codex',
@@ -141,14 +141,14 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
       cliPathOverride: '/bot/codex',
       env: { BOT_ONLY_SECRET: 'must-not-leak' },
     } as BotConfig;
-    expect(modelCatalogProbeContext('codex', bot, { PATH: '/system/bin' })).toEqual({
+    expect(modelCatalogProbeContext('codex', bot, { PATH: '/system/bin' })).toMatchObject({
       cliId: 'codex',
-      runtimeExecutable: undefined,
-      runtimeContext: undefined,
-      probeEnv: undefined,
-      probeSettingsEnv: undefined,
+      runtimeExecutable: 'ccr',
+      wrapperCli: 'ccr claude',
+      probeEnv: { BOT_ONLY_SECRET: 'must-not-leak', PATH: '/system/bin' },
       configDir: undefined,
-      canProbe: false,
+      canProbe: true,
+      requireRuntimeCatalog: true,
     });
   });
 

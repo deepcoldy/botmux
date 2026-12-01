@@ -152,6 +152,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   setActiveSessionsRegistry(new Map());
   config.session.dataDir = previousDataDir;
   sessionStore.init('test-app');
@@ -177,10 +178,28 @@ describe('Riff explicit close', () => {
     expect(fixture.registry.size).toBe(0);
   });
 
-  it('preserves the active row, route and retry lineage when cancellation fails', async () => {
+  it('keeps a fresh rejected-cancel close retryable through the quiet window and while the task is running', async () => {
     cancelRiffTaskMock.mockResolvedValue(false);
+    queryRiffThreadTasksMock.mockResolvedValue({
+      ok: true,
+      tasks: [{ id: 'task-riff-123', status: 'running', terminal: false }],
+    });
     const fixture = createFixture();
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
 
+    expect(await closeSession(fixture.session.sessionId)).toMatchObject({
+      ok: false,
+      error: 'riff_close_reconcile_wait',
+      retryable: true,
+      taskId: 'task-riff-123',
+    });
+    expect(queryRiffThreadTasksMock).not.toHaveBeenCalled();
+    expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({
+      status: 'active', riffParentTaskId: 'task-riff-123',
+    });
+
+    dateNow.mockReturnValue(now + 80_000);
     expect(await closeSession(fixture.session.sessionId)).toEqual({
       ok: false,
       alreadyClosed: false,
@@ -188,11 +207,42 @@ describe('Riff explicit close', () => {
       retryable: true,
       taskId: 'task-riff-123',
     });
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledTimes(1);
     expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({
       status: 'active',
       riffParentTaskId: 'task-riff-123',
     });
     expect(fixture.registry.get(activeSessionKey(fixture.ds))).toBe(fixture.ds);
+  });
+
+  it('closes a fresh worker-less row only after its quiet window and terminal thread proof', async () => {
+    cancelRiffTaskMock.mockResolvedValue(false);
+    const fixture = createFixture();
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+    expect(await closeSession(fixture.session.sessionId)).toMatchObject({
+      ok: false,
+      error: 'riff_close_reconcile_wait',
+      retryable: true,
+    });
+    expect(queryRiffThreadTasksMock).not.toHaveBeenCalled();
+    expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({
+      status: 'active', riffParentTaskId: 'task-riff-123',
+    });
+
+    // The retry reuses the original quiet-window start rather than postponing
+    // the proof again, then commits only after a listing contains the terminal
+    // known lineage.
+    dateNow.mockReturnValue(now + 80_000);
+    expect(await closeSession(fixture.session.sessionId)).toMatchObject({ ok: true, outcome: 'closed' });
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledWith(
+      expect.objectContaining({ baseUrl: 'https://riff.invalid' }),
+      fixture.session.sessionId,
+    );
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledTimes(1);
+    expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({ status: 'closed' });
+    expect(sessionStore.getSession(fixture.session.sessionId)?.riffParentTaskId).toBeUndefined();
   });
 
   it('commits a live worker close only after its matching prepare result', async () => {
@@ -601,7 +651,7 @@ describe('Riff close after an uncertain (timed-out) close result', () => {
     expect(fixture.ds.remoteCloseState).toMatchObject({ phase: 'uncertain', requestId: reconcileRequestId });
   });
 
-  it('without a worker, reconciles through the direct idempotent cancel and survives a failed commit', async () => {
+  it('without a worker, arbitrates a rejected duplicate cancel and survives a failed commit', async () => {
     const fixture = createFixture({ liveWorker: true });
     const sent = scriptWorker(fixture, ['silent']);
     await timeOutFirstClose(fixture, sent);
@@ -612,8 +662,13 @@ describe('Riff close after an uncertain (timed-out) close result', () => {
     expect(fixture.ds.remoteCloseState?.phase).toBe('uncertain');
     await outlastOrphanRequests();
 
-    // 1) Cancel not proven: nothing is published and the fence stays.
-    cancelRiffTaskMock.mockResolvedValueOnce(false);
+    // 1) Cancel rejected and the known task still running: no close is
+    //    published, the durable lineage stays, and the fence stays uncertain.
+    cancelRiffTaskMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    queryRiffThreadTasksMock.mockResolvedValueOnce({
+      ok: true,
+      tasks: [{ id: 'task-riff-123', status: 'running', terminal: false }],
+    });
     expect(await closeSession(fixture.session.sessionId)).toMatchObject({
       ok: false,
       error: 'riff_cancel_failed',
@@ -643,9 +698,14 @@ describe('Riff close after an uncertain (timed-out) close result', () => {
       riffParentTaskId: 'task-riff-123',
     });
 
-    // 3) The next close converges.
+    // 3) The next duplicate cancel is rejected, but the terminal thread listing
+    //    proves the earlier cancel landed. Reconciliation must reach that proof
+    //    and commit rather than returning early at the lineage cancel gate.
+    cancelRiffTaskMock.mockResolvedValue(false);
+    const queriesBeforeRetry = queryRiffThreadTasksMock.mock.calls.length;
     expect(await closeSession(fixture.session.sessionId)).toMatchObject({ ok: true, outcome: 'closed' });
-    expect(cancelRiffTaskMock).toHaveBeenCalledTimes(3);
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledTimes(queriesBeforeRetry + 1);
+    expect(cancelRiffTaskMock).toHaveBeenCalledTimes(4);
     expect(cancelRiffTaskMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ baseUrl: 'https://riff.invalid' }),
       'task-riff-123',
@@ -655,6 +715,73 @@ describe('Riff close after an uncertain (timed-out) close result', () => {
     expect(fixture.registry.size).toBe(0);
     // Never through the dead worker.
     expect(sentTypes(sent)).toEqual(['close']);
+  });
+
+  it('without a worker, a real rejected duplicate-cancel envelope still converges after a failed durable commit', async () => {
+    const fixture = createFixture({ liveWorker: true });
+    const sent = scriptWorker(fixture, ['silent']);
+    await timeOutFirstClose(fixture, sent);
+    fixture.worker.exitCode = 1;
+    fixture.worker.emit('exit', 1, null);
+    await settleIpc();
+    await outlastOrphanRequests();
+
+    const actual = await vi.importActual<typeof import('../src/adapters/backend/riff-backend.js')>(
+      '../src/adapters/backend/riff-backend.js',
+    );
+    cancelRiffTaskMock.mockImplementation(actual.cancelRiffTaskById);
+    queryRiffThreadTasksMock.mockImplementation(actual.queryRiffThreadTasks);
+    let cancelAccepted = true;
+    let status = 'running';
+    let cancelHttpCalls = 0;
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/api/task-cancel')) {
+        cancelHttpCalls += 1;
+        if (cancelAccepted) {
+          status = 'cancelled';
+          return Response.json({ success: true, data: {} });
+        }
+        return Response.json({ success: false, error: 'Task not found' });
+      }
+      if (url.includes('/api/tasks?')) {
+        return Response.json({
+          success: true,
+          data: [{ id: 'task-riff-123', threadId: fixture.session.sessionId, status }],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // The first cancel really returns success:true and the strict thread query
+    // really parses its terminal listing, but only the local commit fails.
+    const closeSpy = vi.spyOn(sessionStore, 'closeSession').mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    expect(await closeSession(fixture.session.sessionId)).toMatchObject({
+      ok: false,
+      error: 'riff_durable_close_failed',
+      retryable: true,
+    });
+    closeSpy.mockRestore();
+    expect(fixture.ds.remoteCloseState?.phase).toBe('uncertain');
+    expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({
+      status: 'active', riffParentTaskId: 'task-riff-123',
+    });
+    expect(cancelHttpCalls).toBe(1);
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledTimes(1);
+
+    // The duplicate helper performs its bounded two HTTP attempts, both with a
+    // real 200+success:false envelope. Terminal arbitration must nevertheless
+    // query the thread again and commit the close.
+    cancelAccepted = false;
+    expect(await closeSession(fixture.session.sessionId)).toMatchObject({ ok: true, outcome: 'closed' });
+    expect(cancelHttpCalls).toBe(3);
+    expect(queryRiffThreadTasksMock).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getSession(fixture.session.sessionId)).toMatchObject({ status: 'closed' });
+    expect(sessionStore.getSession(fixture.session.sessionId)?.riffParentTaskId).toBeUndefined();
+    expect(fixture.registry.size).toBe(0);
   });
 
   it.each([
