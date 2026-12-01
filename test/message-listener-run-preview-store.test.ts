@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CAPACITY_TERMINAL_GRACE_MS,
   clearMessageListenerRunPreviewStore,
   createMessageListenerRunPreview,
   getMessageListenerRunPreview,
@@ -63,6 +64,10 @@ describe('message-listener run preview store retention', () => {
       terminalRunIds.push(run.runId);
     }
 
+    // The finished runs are older than the terminal-visibility grace, so the
+    // capacity loop is allowed to reclaim them; the active run stays protected.
+    vi.advanceTimersByTime(CAPACITY_TERMINAL_GRACE_MS + 1);
+
     // A status read runs prune() under capacity pressure (201 records > MAX_RUNS).
     const polledActive = getMessageListenerRunPreview(activeOld.runId);
     expect(polledActive?.results[0]?.state).toBe('triggered');
@@ -89,6 +94,36 @@ describe('message-listener run preview store retention', () => {
     for (const runId of activeRunIds) {
       expect(getMessageListenerRunPreview(runId)).not.toBeNull();
     }
+
+    // R3 overlap: the oldest active batch turns terminal while the store is
+    // over cap. Its final snapshot must survive the next global prune, even
+    // when that prune is triggered by ANOTHER run's status read or by a new
+    // batch creation (prune() is global, not scoped to the GET's runId).
     expect(markMessageListenerRunPreviewCompleted('turn_active_0')?.state).toBe('completed');
+    expect(getMessageListenerRunPreview(extra.runId)?.runId).toBe(extra.runId);
+    const pruneTrigger = createMessageListenerRunPreview('cli_app', 'oc_chat', ['om_prune_trigger']);
+    markMessageListenerRunPreviewTriggered(pruneTrigger.runId, 'om_prune_trigger', { triggerId: 'turn_prune_trigger' });
+    expect(getMessageListenerRunPreview(activeRunIds[0])?.results[0]?.state).toBe('completed');
+  });
+
+  it('reclaims a just-finished over-cap run only after the terminal visibility grace', () => {
+    const activeRunIds: string[] = [];
+    for (let i = 0; i < 201; i += 1) {
+      const run = createMessageListenerRunPreview('cli_app', 'oc_chat', [`om_grace_${i}`]);
+      markMessageListenerRunPreviewTriggered(run.runId, `om_grace_${i}`, { triggerId: `turn_grace_${i}` });
+      activeRunIds.push(run.runId);
+    }
+    expect(markMessageListenerRunPreviewCompleted('turn_grace_0')?.state).toBe('completed');
+
+    // Immediately after the terminal transition, a global prune from another
+    // run's read must keep the fresh final snapshot.
+    expect(getMessageListenerRunPreview(activeRunIds[1])).not.toBeNull();
+    expect(getMessageListenerRunPreview(activeRunIds[0])?.results[0]?.state).toBe('completed');
+
+    // Once the grace window elapses, capacity reclamation removes the aged
+    // terminal run on the next prune.
+    vi.advanceTimersByTime(CAPACITY_TERMINAL_GRACE_MS + 1);
+    expect(getMessageListenerRunPreview(activeRunIds[1])).not.toBeNull();
+    expect(getMessageListenerRunPreview(activeRunIds[0])).toBeNull();
   });
 });
