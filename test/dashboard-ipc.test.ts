@@ -8,7 +8,8 @@ import { larkUserNative } from '../src/services/trigger-user-auth.js';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 
-vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
+vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/codex-service-tier-catalog.js')>(),
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
   // No live model catalogue: reasoning levels fall back to the static table.
   loadCodexServiceTierCatalog: vi.fn(async () => null),
@@ -5600,6 +5601,123 @@ describe('GET /api/sessions', () => {
     }
   });
 
+  it('returns the same startup failure in the session list, detail and SSE replay without quarantining the row', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-'));
+    const previousDir = config.session.dataDir;
+    const registry = new Map<string, any>();
+    try {
+      config.session.dataDir = dir;
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore', 'om_restore', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const url = `http://127.0.0.1:${handle.port}/api`;
+      const list = await (await fetch(`${url}/sessions`)).json();
+      const detail = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      const replay = await readSseEvent(`${url}/events`, event =>
+        event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId);
+      for (const candidate of [list.sessions.find((s: any) => s.sessionId === row.sessionId), detail.session, replay?.body.session]) {
+        expect(candidate).toMatchObject({ status: 'idle', restoreFailed: true, quarantined: false });
+      }
+      expect(sessionStore.getSessionFresh(row.sessionId)).not.toHaveProperty('restoreQuarantinedAt');
+
+      delete row.codexAppDispatchLedger;
+      sessionStore.updateSession(row);
+      await restoreActiveSessions(registry);
+      const recovered = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      expect(recovered.session).not.toHaveProperty('restoreFailed');
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears the startup restore-failure marker on close then resume so the stale label cannot return', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-lifecycle-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const events: any[] = [];
+    const offEvents = dashboardEventBus.subscribe(event => events.push(event));
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    let handle: IpcServerHandle | undefined;
+    try {
+      config.session.dataDir = dir;
+      registerBot({
+        larkAppId: 'cli_restore_failure',
+        larkAppSecret: 'secret',
+        cliId: 'codex',
+        defaultWorkingDir: process.cwd(),
+        workingDir: process.cwd(),
+        workingDirs: [process.cwd()],
+      } as any);
+      setLarkAppId('cli_restore_failure');
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore_lifecycle', 'om_restore_lifecycle', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}/api`;
+
+      // The close route's auth layer is covered by the close describe; here we
+      // drive the same production close core the route calls after auth so the
+      // lifecycle event/patch behaviour is what is under test.
+      await workerPool.closeSession(row.sessionId);
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('closed');
+      const closePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch);
+      expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+
+      const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(resumeRes.status).toBe(200);
+      expect(await resumeRes.json()).toMatchObject({ ok: true });
+
+      // The resume patches must explicitly drop the client-side marker: the
+      // browser store shallow-merges session.update patches, so omitting the
+      // key would leave restoreFailed:true and the label would reappear once
+      // status flips back to active.
+      const resumePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch)
+        .filter(patch => patch?.status === 'active');
+      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+
+      // After resume the session is registered as a live runtime row and the
+      // detail projection carries no failure marker.
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      const detail = await (await fetch(`${base}/sessions/${row.sessionId}`)).json();
+      expect(detail.session).not.toHaveProperty('restoreFailed');
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('active');
+    } finally {
+      offEvents();
+      replySpy.mockRestore();
+      await handle?.close();
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('shows an unregistered quarantined active row as dormant in list and detail', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-quarantined-'));
     const prevConfigDataDir = config.session.dataDir;
@@ -9696,9 +9814,9 @@ esac
       ['codex', 'codex', 'codex --profile withhooks'],
       ['claude-code', 'claude-code', 'custom-launcher claude'],
       ['codex', 'aiden-x-codex', 'aiden x codex'],
-    ])('preserves %s wrapper on unchanged, model and effort saves', async (cliId, key, wrapperCli) => {
+    ])('preserves %s wrapper on unchanged and model saves', async (cliId, key, wrapperCli) => {
       await setup({ cliId, wrapperCli });
-      for (const fields of [{}, { model: 'custom-model' }, { reasoningEffort: 'high' }]) {
+      for (const fields of [{}, { model: 'custom-model' }]) {
         const response = await save({ cliId: key, ...fields });
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ cliId, wrapperCli, selectionKey: key, closedMismatchedSessions: 0 });
@@ -9725,12 +9843,36 @@ esac
       expect(getBot(appId).config.wrapperCli).toBe(wrapperCli);
     });
 
-    it('uses the locked disk wrapper instead of stale memory or client text', async () => {
+    it('keeps an authoritative launcher clear when an old client omits the field', async () => {
       await setup({ cliId: 'codex', wrapperCli: 'codex --profile stale' });
       await rmwBotEntry(appId, entry => { delete entry.wrapperCli; return { write: true, result: null }; });
-      const response = await save({ cliId: 'codex', wrapperCli: 'codex --profile stale', model: 'new' });
+      const response = await save({ cliId: 'codex', model: 'new' });
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ wrapperCli: null });
+      expect(disk()).not.toHaveProperty('wrapperCli');
+      expect(getBot(appId).config.wrapperCli).toBeUndefined();
+    });
+
+    it('persists, reloads and clears an explicitly configured local launcher', async () => {
+      await setup({ cliId: 'codex', model: 'configured-model' });
+      const tool = join(dir, 'custom launcher');
+      writeFileSync(tool, '#!/bin/sh\nexit 72\n'); chmodSync(tool, 0o755);
+      const wrapperCli = `"${tool}" --account "work profile"`;
+      const response = await save({ cliId: 'codex', model: 'configured-model', wrapperCli });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ wrapperCli, model: 'configured-model' });
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      expect(loadBotConfigs()[0]?.wrapperCli).toBe(wrapperCli);
+      expect(getBot(appId).config.wrapperCli).toBe(wrapperCli);
+      const readback = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(await readback.json()).toMatchObject({ wrapperCli, localLauncherConfigSupported: true });
+      await save({ cliId: 'codex', model: 'changed-model' });
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      const invalid = await save({ cliId: 'codex', wrapperCli: '"unclosed' });
+      expect(invalid.status).toBe(400);
+      expect(disk().wrapperCli).toBe(wrapperCli);
+      const clear = await save({ cliId: 'codex', model: 'changed-model', wrapperCli: null });
+      expect(clear.status).toBe(200);
       expect(disk()).not.toHaveProperty('wrapperCli');
       expect(getBot(appId).config.wrapperCli).toBeUndefined();
     });
@@ -9888,6 +10030,7 @@ esac
       [{ serviceTier: 'priority' }, 'service_tier_catalog_unavailable'],
     ])('rejects incompatible final wrapper configuration %j atomically', async (extra, error) => {
       await setup({ cliId: 'codex', wrapperCli: 'codex --profile withhooks', ...extra });
+      if ('serviceTier' in extra) vi.mocked(validateCodexServiceTier).mockResolvedValueOnce({ ok: false, error: 'catalog_unavailable' });
       const before = readFileSync(configPath, 'utf8');
       const memory = structuredClone(getBot(appId).config);
       const response = await save({ cliId: 'codex', model: 'changed' });

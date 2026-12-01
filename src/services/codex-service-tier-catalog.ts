@@ -1,10 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CodexServiceTier } from './codex-service-tier.js';
+import { locateExecutable } from '../utils/executable.js';
 
 export type CodexServiceTierCheck =
   | { ok: true }
@@ -27,7 +28,7 @@ const CACHE_IRRELEVANT_ENV = new Set([
   'SESSION_DATA_DIR',
 ]);
 
-function executableIdentity(cliBin: string): string {
+export function catalogExecutableIdentity(cliBin: string): string {
   try {
     const canonicalPath = realpathSync(cliBin);
     const stat = statSync(canonicalPath);
@@ -60,30 +61,80 @@ function cacheKey(cliBin: string, env: NodeJS.ProcessEnv): string {
     .sort()
     .map(key => `${key}=${env[key] ?? ''}`)
     .join('\n');
-  return `${executableIdentity(cliBin)}\0${codexConfigIdentity(env)}\0${stableEnv}`;
+  return `${catalogExecutableIdentity(cliBin)}\0${codexConfigIdentity(env)}\0${stableEnv}`;
 }
 
 export function clearCodexServiceTierCatalogCache(): void {
   catalogCache.clear();
 }
 
-export async function loadCodexServiceTierCatalog(
-  input: { cliBin: string; env?: NodeJS.ProcessEnv },
-): Promise<readonly DebugModelCapabilities[] | null> {
-  const env = input.env ?? process.env;
-  const key = cacheKey(input.cliBin, env);
-  const cached = catalogCache.get(key);
-  if (cached && Date.now() - cached.at < CODEX_SERVICE_TIER_CATALOG_TTL_MS) return cached.catalog;
-  catalogCache.delete(key);
-  try {
-    const execFileAsync = promisify(execFile);
-    const { stdout } = await execFileAsync(input.cliBin, ['debug', 'models'], {
-      env,
-      timeout: 8_000,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
+/** A launcher can fork or ignore TERM; settle at the deadline without waiting for its pipes. */
+function runLauncherCatalog(bin: string, args: string[], env: NodeJS.ProcessEnv): Promise<string | null> {
+  return new Promise(resolve => {
+    const child = spawn(bin, args, { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let output = '', settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        if (child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* already exited */ }
+      child.stdout?.destroy(); child.stderr?.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), 8_000);
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', data => {
+      output += data;
+      if (Buffer.byteLength(output) > 16 * 1024 * 1024) finish(null);
     });
-    const catalog = parseDebugModelCapabilitiesJson(stdout);
+    child.stderr?.resume();
+    child.on('error', () => finish(null));
+    child.on('close', code => finish(code === 0 ? output : null));
+  });
+}
+
+export async function loadCodexServiceTierCatalog(
+  input: { cliBin: string; env?: NodeJS.ProcessEnv; wrapperCli?: string; model?: string },
+): Promise<readonly DebugModelCapabilities[] | null> {
+  const env = input.wrapperCli ? { ...(input.env ?? process.env) } : input.env ?? process.env;
+  try {
+    let bin = input.cliBin, args = ['debug', 'models'];
+    if (input.wrapperCli) {
+      const { parseWrapperCli, buildWrappedLaunch, wrapperLaunchEnv, isTtadkWrapper } = await import('../setup/cli-selection.js');
+      const command = parseWrapperCli(input.wrapperCli)[0];
+      if (!command) return null;
+      let resolved = locateExecutable(command, env);
+      if (!resolved) {
+        const { resolveCommandAsync } = await import('../adapters/cli/registry.js');
+        const result = await resolveCommandAsync(command, { env, timeoutMs: 250 });
+        resolved = result.inconclusive ? null : locateExecutable(result.resolved, env);
+      }
+      if (!resolved) return null;
+      const launch = buildWrappedLaunch(input.wrapperCli,
+        [...(input.model && !isTtadkWrapper(input.wrapperCli) ? ['--model', input.model] : []), 'debug', 'models'],
+        () => resolved!, { ttadkModel: input.model });
+      bin = launch.bin; args = launch.args;
+      Object.assign(env, wrapperLaunchEnv(input.wrapperCli));
+    }
+    const key = `${cacheKey(bin, env)}\0${JSON.stringify(args)}`;
+    const cached = catalogCache.get(key);
+    if (cached && Date.now() - cached.at < CODEX_SERVICE_TIER_CATALOG_TTL_MS) return cached.catalog;
+    catalogCache.delete(key);
+    const stdout = input.wrapperCli
+      ? await runLauncherCatalog(bin, args, env)
+      : (await promisify(execFile)(bin, args, { env, timeout: 8_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true })).stdout;
+    if (stdout === null) return null;
+    let catalog = parseDebugModelCapabilitiesJson(stdout);
+    // Launchers may print a status banner before the CLI's complete JSON body.
+    if (!catalog.length && input.wrapperCli) {
+      for (const match of String(stdout).matchAll(/^\s*\{/gm)) {
+        catalog = parseDebugModelCapabilitiesJson(String(stdout).slice(match.index));
+        if (catalog.length) break;
+      }
+    }
     if (catalog.length === 0) return null;
     catalogCache.set(key, { at: Date.now(), catalog });
     return catalog;
@@ -111,6 +162,7 @@ export async function validateCodexServiceTier(input: {
   env?: NodeJS.ProcessEnv;
   model?: string;
   serviceTier?: CodexServiceTier;
+  wrapperCli?: string;
 }): Promise<CodexServiceTierCheck> {
   if (!input.serviceTier || input.serviceTier === 'default') return { ok: true };
   const catalog = await loadCodexServiceTierCatalog(input);

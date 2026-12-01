@@ -307,6 +307,9 @@ export interface FailedTurnRecord {
   turnId: string;
   userPrompt: string;
   cliInput: string;
+  /** Provenance of the slim follow-up, retained so a cold retry can restore
+   *  its once-per-process declarations. Absent on openings/legacy records. */
+  isFollowUp?: true;
   /** Per-turn hook envelope stripped from `cliInput` in hook mode, retained for lossless replay. */
   hookEnvelope?: string;
   codexAppInput?: CodexAppTurnInput;
@@ -717,7 +720,7 @@ export interface Session {
     requesterSubjectId?: string;
     silent?: boolean;
     /** Missing on pre-trigger-ledger rows; dispatch backfills it from the host execution log. */
-    trigger?: 'scheduler' | 'dashboard';
+    trigger?: 'scheduler' | 'dashboard' | 'message';
     /** Host proof that this is an ordinary-recovery continuation, not another automatic tick. */
     recoveryOfTurnId?: string;
   };
@@ -1242,6 +1245,9 @@ export interface Session {
   modelFallback?: ModelFallbackState;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Per-turn hook envelope stripped from lastCliInput in hook mode, retained for lossless retry/replay. */
   lastHookEnvelope?: string;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
@@ -2009,8 +2015,63 @@ export interface ScheduledTaskDeferredRun {
   context?: ScheduledTaskDeferredContext;
 }
 
+/** `schedule update --on-message-from`: fire the task when one of the listed
+ *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
+ *  for that bot message. The fire runs as the task's run-as identity (its
+ *  creator or claimant, see `trustedCallerForScheduledTask`), never as the
+ *  sending bot; a task without that identity cannot carry a trigger. See
+ *  core/schedule-message-trigger.ts. */
+export interface ScheduleMessageTrigger {
+  /** Group whose messages are watched; always one of the task's own chats. */
+  chatId: string;
+  /** Bot sender ids as Lark stamps them on the inbound event: open_id (`ou_`,
+   *  as seen by this bot's app), union_id (`on_`) or app_id (`cli_`). */
+  senderIds: string[];
+  /** Fires admitted per trailing hour; absent = the module default. */
+  maxPerHour?: number;
+  /** Fires admitted per trailing 24 hours; absent = only the hourly limit. */
+  maxPerDay?: number;
+  /** Message text must contain at least one of these (case-insensitive
+   *  substring); absent = any text. Non-matching messages keep their ordinary
+   *  route. */
+  includeKeywords?: string[];
+  /** Message text containing any of these never fires the task. */
+  excludeKeywords?: string[];
+}
+
+/** An attachment of the triggering message, as the run receives it. */
+export interface ScheduleMessageTriggerAttachment {
+  type: 'image' | 'file' | 'video';
+  key: string;
+  name: string;
+}
+
+/** Daemon-written bookkeeping for `messageTrigger`. Not part of the task
+ *  definition: it never enters the canonical input hash or the background
+ *  authority key, and clearing the trigger clears it. */
+export interface ScheduleMessageTriggerState {
+  /** Fires admitted within the trailing day, oldest first. Doubles as the
+   *  per-message dedupe set (a replayed event cannot fire twice). */
+  fires?: Array<{ at: string; messageId: string }>;
+  /** One message that arrived while a run was in flight; the scheduler tick
+   *  fires it once that run's dispatch settles. */
+  pending?: {
+    messageId: string;
+    at: string;
+    senderId?: string;
+    /** Group the message arrived in (checked again when the slot drains). */
+    chatId?: string;
+    /** Bounded copy of the message (untrusted data) for the drained run. */
+    content?: string;
+    attachments?: ScheduleMessageTriggerAttachment[];
+  };
+}
+
 export interface ScheduledTask {
   id: string;
+  /** See ScheduleMessageTrigger. */
+  messageTrigger?: ScheduleMessageTrigger;
+  messageTriggerState?: ScheduleMessageTriggerState;
   /** Optional per-bot work-calendar name; filters automatic recurring dispatch only. */
   calendar?: string;
   calendarDayType?: import('./services/work-calendar.js').CalendarDayType;
@@ -2356,6 +2417,11 @@ export interface CodexAppGenerationCommit {
 /** A legacy CLI prompt plus an optional backend-specific structured sidecar. */
 export interface CliTurnPayload {
   content: string;
+  /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
+   *  Persisted with queued/replay records so a later cold fork can restore the
+   *  once-per-process declarations without changing the live slim payload.
+   *  Workers never consume this marker as instruction or authority. */
+  isFollowUp?: true;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under
    *  Claude Code UserPromptSubmit hook mode; retained by daemon for lossless
    *  failed-turn retries and replays. */
@@ -2430,7 +2496,7 @@ export interface PendingRepoSetup {
 export interface CodexAppEffortResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
   choices?: string[];
-  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable';
+  reason?: 'step_model_switching_disabled' | 'target_unavailable' | 'cli_next_turn' | 'cli_menu_unavailable' | 'shared_adopt';
 }
 
 /** Messages sent from Daemon to Worker */
@@ -2869,6 +2935,9 @@ export type WorkerToDaemonBase =
       /** Session-lifecycle read capability embedded in Lark cards. It survives
        * worker replacement but rotates when a closed session is resumed. */
       cardViewToken?: string;
+      /** The worker reattached an already-running persistent CLI. Ready carries
+       *  the same evidence as screen frames so maintenance cannot start first. */
+      persistentReattach?: true;
       spawnCommand?: string;
       replyAlreadySent?: boolean;
       turnId?: string;
@@ -2943,6 +3012,24 @@ export type WorkerToDaemonBase =
   /** The worker received an ordinary turn but could not place it into its CLI
    * input queue. This is safe to retry within the same worker generation. */
   | { type: 'turn_input_rejected'; turnId: string; dispatchAttempt?: number; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }
+  /** Internal settlement for a previously committed/submitted turn whose
+   * bridge attribution was dropped or retired without emitting `turn_terminal`
+   * (e.g. Claude head-of-line dropped turn, expired unstarted bridge mark,
+   * rate-limited skip, or failed non-durable mark). Clears only the exact
+   * `(turnId, dispatchAttempt)` obligation from daemon `acceptedInputTurns`
+   * without triggering failure notices, card writes, or retry side effects. */
+  | {
+    type: 'turn_input_superseded';
+    turnId: string;
+    dispatchAttempt?: number;
+    reason:
+      | 'bridge_head_of_line_dropped'
+      | 'bridge_mark_expired'
+      | 'bridge_rate_limited'
+      | 'submit_failed_bridge_mark_dropped'
+      | 'structured_pre_start_expired';
+    rememberTerminal?: boolean;
+  }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -3064,7 +3151,17 @@ export type WorkerToDaemonBase =
       rpcGeneration: string;
       eligible: boolean;
     }
-  | { type: 'prompt_ready' }
+  | {
+      type: 'prompt_ready';
+      /** Set ONLY by PTY adapters without an explicit turn_terminal producer
+       *  (e.g. Antigravity in default mode) when a started turn finishes at
+       *  an idle prompt and releases active turn authority. */
+      settledTurn?: { turnId: string; dispatchAttempt?: number };
+      /** Earlier started turns explicitly displaced in this worker before
+       *  `settledTurn` finished (e.g. cross-principal isolation disabled
+       *  envelope takeover). Never inferred from daemon ACK ordering. */
+      displacedTurns?: Array<{ turnId: string; dispatchAttempt?: number }>;
+    }
   /** Ack for prompt_cache_keepalive: queued into the CLI, or refused because
    *  the session is no longer quietly idle (pending input, prompt not ready…). */
   | { type: 'prompt_cache_keepalive_result'; injected: boolean; reason?: string }
@@ -3128,8 +3225,14 @@ export type WorkerToDaemonBase =
    *  person's turn from a local command's own repaint. */
   | { type: 'terminal_input'; submitted: true; at: number }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
+      /** Authoritative Claude viewport observation, never inferred from cropped card text. */
+      claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */
       usageLimitRecovery?: 'antigravity-ready-composer';
+      /** The worker reattached an already-running persistent CLI rather than
+       *  spawning a new one. Lets the daemon preserve that CLI's in-flight
+       *  prompt-cache keep-alive attribution across worker replacement. */
+      persistentReattach?: true;
       /** Set ONLY on the working frame a Web Terminal / sandbox hook
        *  direct-submit publishes via the worker's clearTurnId path: real new
        *  work that belongs to no managed turn. It explicitly reopens the card
@@ -3228,6 +3331,8 @@ export type WorkerToDaemonBase =
 
   | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number;
       usageLimitRecovery?: 'antigravity-ready-composer';
+      /** Same live-CLI reattach evidence as screen_update. */
+      persistentReattach?: true;
       /** capture_identity revision this frame was captured under (bound before
        *  the first await). Absent only from pre-capture-identity workers. */
       captureRevision?: number }
