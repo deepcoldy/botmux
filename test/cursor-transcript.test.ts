@@ -298,6 +298,10 @@ describe('drainCursorTranscript', () => {
       'Example:\n\n```md\nHi\n\n**Considering options**\n\nThis paragraph is internal reasoning.\n```\n\nDone.',
       'Example:\n\n    **Reading input**\n\n    I\'m reviewing this code sample.\n\nDone.',
       'Transcript example:\n\n**Building a reply**\n\n    I\'m reviewing this code sample.\n\nThis is a literal example, not internal reasoning.',
+      // 作用域边界（变异 M5 钉住）：非 sentinel 前缀的普通回复不得走规则 1 的
+      // 宽标题路径；非 -ing 的纯英文 Title Case 粗体标题即使配内部叙述体也原样保留。
+      'Done.\n\n**Discovered Key Insight**\n\nI\'ve unearthed a detail in the transcript.',
+      '报告已完成：\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
     ];
     for (const text of cases) {
       writeFileSync(path, line(assistantFinal(text)));
