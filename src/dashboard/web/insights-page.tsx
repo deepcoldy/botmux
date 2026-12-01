@@ -12,6 +12,7 @@ import type {
   TurnTimelineTurn,
 } from '../../services/insight/types.js';
 import { useT } from './react-hooks.js';
+import { DashboardRequestError } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { botDisplayName, loadNameMaps, relTime, t } from './ui.js';
 import { DropdownMenu, LoadingState, RefreshIconButton } from './dashboard-components.js';
@@ -1597,6 +1598,8 @@ function InsightsPage() {
   const [overviewData, setOverviewData] = useState<SafeInsightOverview | null>(null);
   const [records, setRecords] = useState<InsightRecord[]>([]);
   const [statusText, setStatusText] = useState('');
+  const [summaryReadFailed, setSummaryReadFailed] = useState(false);
+  const summaryRead = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<InsightTab>(initial.tab);
   const [filter, setFilter] = useState<InsightFilter>(initial.filter);
@@ -1788,21 +1791,32 @@ function InsightsPage() {
   }, [detailView.convo]);
 
   const refresh = useCallback(async () => {
+    const read = ++summaryRead.current;
     setRefreshing(true);
+    setSummaryReadFailed(false);
     setStatusText(tr('insights.loading'));
     try {
       const overviewNext = await fetchInsightsSummary();
+      if (read !== summaryRead.current) return;
+      const nextRecords = overviewNext.sessions.map(toRecord);
       setOverviewData(overviewNext);
-      setRecords(overviewNext.sessions.map(toRecord));
+      setRecords(nextRecords);
       setStatusText(tr('insights.loaded', { count: overviewNext.meta.analyzedSessions }));
     } catch (e) {
-      setOverviewData(null);
-      setRecords([]);
+      if (read !== summaryRead.current) return;
+      if (e instanceof DashboardRequestError && (e.status === 401 || e.status === 403)) {
+        setOverviewData(null);
+        setRecords([]);
+        selectedIdRef.current = null;
+        setSelectedId(null);
+        resetDetailState();
+      }
+      setSummaryReadFailed(true);
       setStatusText(`${tr('insights.unavailable')}: ${String(e)}`);
     } finally {
-      setRefreshing(false);
+      if (read === summaryRead.current) setRefreshing(false);
     }
-  }, [tr]);
+  }, [resetDetailState, tr]);
 
   const openPromptModal = useCallback((turnIndex: number) => {
     const sid = selectedIdRef.current;
@@ -1858,6 +1872,7 @@ function InsightsPage() {
 
   useEffect(() => {
     void refresh();
+    return () => { summaryRead.current += 1; };
   }, [refresh]);
 
   useEffect(() => {
@@ -1967,7 +1982,9 @@ function InsightsPage() {
           <div className="insight-title-line">
             <h1>{tr('insights.title')}</h1>
             <InsightTabs active={tab} onChange={next => setTab(next)} />
-            <div id="insight-status" className="insight-page-status">{statusText}</div>
+            <div id="insight-status" className="insight-page-status" role={summaryReadFailed ? 'alert' : 'status'}>
+              {statusText}{summaryReadFailed && overviewData ? ` · ${tr('insights.showingPrevious')}` : ''}
+            </div>
           </div>
         </div>
         <div className="page-heading-actions insight-heading-actions">
