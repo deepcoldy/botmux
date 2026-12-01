@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
@@ -15,8 +20,11 @@ let ds: any;
 let registry: Map<string, DaemonSession>;
 let rows: Map<string, any>;
 let order: string[];
+let outcomeRoot: string;
 
 beforeEach(() => {
+  outcomeRoot = mkdtempSync(join(tmpdir(), 'recovery-outcome-case-'));
+  __testOnly_setRecoveryOutcomeStore(new RecoveryOutcomeStore(outcomeRoot));
   order = [];
   ds = { session: { sessionId: 'old', larkAppId: 'cli_app', status: 'active', cliId: 'codex', chatId: 'oc_chat',
     rootMessageId: 'om_root', scope: 'thread', title: 'task', ownerOpenId: 'ou_owner_b',
@@ -60,6 +68,8 @@ beforeEach(() => {
   });
   vi.spyOn(manager, 'buildFollowUpCliInput').mockImplementation((prompt, id) => ({ content: `${id}:${prompt}` }));
 });
+afterEach(() => { __testOnly_setRecoveryOutcomeStore(); rmSync(outcomeRoot, { recursive: true, force: true }); });
+
 afterEach(() => vi.restoreAllMocks());
 
 describe('controlled failed-turn recovery', () => {
@@ -175,9 +185,26 @@ describe('controlled failed-turn recovery', () => {
       expect(target.session.lastFailedTurn?.turnId).toBe('om_next_human');
       expect(target.currentReplyTarget).toMatchObject({ rootMessageId: 'om_topic_b', turnId: 'om_next_human' });
     });
+  it('preserves follow-up provenance into a cold recovery retry', async () => {
+    ds.worker = null;
+    ds.session.lastFailedTurn.isFollowUp = true;
+
+    await recoverFailedTurn('old', request);
+
+    expect(pool.forkWorker).toHaveBeenCalledWith(ds,
+      expect.objectContaining({ content: 'original wrapped input', isFollowUp: true }),
+      expect.objectContaining({ resume: true }), expect.anything());
+  });
+
   it('replays exact input once with original user A, never the owner B', async () => {
     const first = await recoverFailedTurn('old', request);
     expect(first).toMatchObject({ ok: true, state: 'accepted', sessionId: 'old', originalTurnId: 'om_failed' });
+    if (!first.ok) throw new Error('recovery rejected');
+    expect(first.resultId).toMatch(/^[a-f0-9]{64}$/);
+    expect(ds.session.lastFailedTurn.recovery.resultId).toBe(first.resultId);
+    expect(ds.session.failedTurnRecovery.resultId).toBe(first.resultId);
+    expect(ds.session.failedTurnRecovery.recoveryLogicalTurnId).toBe(first.turnId);
+    expect(ds.session.failedTurnRecovery.recoveryAttempt).toBe(0);
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, { content: 'original wrapped input' }, expect.stringMatching(/^bmx-recovery-/),
       { trustedCaller: { ...caller, source: 'failed_turn_recovery' }, atMostOnce: true });
     expect(order.indexOf('persist')).toBeLessThan(order.indexOf('send'));
@@ -443,6 +470,14 @@ describe('controlled failed-turn recovery', () => {
     vi.mocked(permissions.canTalk).mockReturnValue(false);
     expect(await recoverFailedTurn('old', request)).toEqual({ ok: false, error: 'original_actor_no_longer_allowed' });
     expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+  });
+  it('cancels without dispatch when access is revoked at the final linearization edge', async () => {
+    vi.mocked(permissions.canTalk).mockReturnValueOnce(true).mockReturnValueOnce(false);
+    expect(await recoverFailedTurn('old', request)).toMatchObject({ ok: true, state: 'cancelled', resultId: expect.any(String) });
+    expect(permissions.canTalk).toHaveBeenCalledTimes(2);
+    expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    expect(pool.forkWorker).not.toHaveBeenCalled();
+    expect(ds.session.failedTurnRecovery).toBeUndefined();
   });
   it('never substitutes an owner for a failure without a principal snapshot', async () => {
     delete ds.session.lastFailedTurn.trustedCaller;

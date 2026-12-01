@@ -798,6 +798,9 @@ export interface DaemonSession {
   currentTurnId?: string;
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
+  /** A raw command has no replay payload. Its listener receipt supersedes only
+   * the business input that was current when the worker accepted the command. */
+  messageListenerPassthrough?: { turnId: string; previousInputTurnId?: string; workerGeneration?: number };
   /** Actual input-committed turn for the managed reply card's Stop control. */
   replyCardRunningTurnId?: string;
   codexAppInterruptTarget?: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
@@ -1084,6 +1087,9 @@ export interface DaemonSession {
   usageRefreshTimer?: NodeJS.Timeout;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Inputs sent with a failed-turn rewind directive, until the worker says

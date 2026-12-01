@@ -14,6 +14,7 @@ import {
   drainTraexRollout,
   findTraexRolloutSetByPid,
   findTraexRolloutBySessionId,
+  findTraexSessionIdByBotmuxSessionId,
   findTraexThreadByPid,
   readLatestTraexRuntime,
   traexHistoryMatchDelta,
@@ -3044,7 +3045,7 @@ describe('TraeX native thread metadata', () => {
    *  TraeX auto-naming), `title` only mirrors the first prompt (0.209) or stays
    *  empty (0.210, which fills `preview` instead of `first_user_message`). */
   function writeModernThreads(dbPath: string, rows: Array<{
-    id: string; name: string | null; title: string; firstUserMessage: string; preview: string;
+    id: string; name: string | null; title: string; firstUserMessage: string; preview: string; createdAt?: number;
   }>): void {
     const db = openDatabaseSyncNow(dbPath)!;
     db.exec([
@@ -3056,10 +3057,10 @@ describe('TraeX native thread metadata', () => {
     ].join('\n'));
     const insert = db.prepare(
       'INSERT INTO threads (id, rollout_path, created_at, updated_at, cwd, title, first_user_message, preview, name) '
-      + 'VALUES (?, ?, 1792249700, 1792249771, ?, ?, ?, ?, ?)',
+      + 'VALUES (?, ?, ?, 1792249771, ?, ?, ?, ?, ?)',
     );
     for (const row of rows) {
-      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
+      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, row.createdAt ?? 1792249700, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
     }
     db.close();
   }
@@ -3156,6 +3157,31 @@ describe('TraeX native thread metadata', () => {
     expect(readTraexThreadTitle('external-renamed', dbPath)).toBe('Release checklist');
     expect(readTraexThreadDetails(['botmux-laundered'], dbPath).get('botmux-laundered')?.botmuxOrigin).toBe(true);
     expect(readTraexThreadTitle('botmux-laundered', dbPath)).toBeUndefined();
+  });
+
+  it('falls back to immutable preview when TraeX 0.210 rewrites first_user_message without a session id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      { id: 'botmux-laundered', name: 'Totally normal name', title: 'plain follow-up', firstUserMessage: 'plain follow-up', preview: BOTMUX_ENVELOPE },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('botmux-laundered');
+  });
+
+  it('keeps newest-first when an older preview and a newer first message share the same botmux id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      {
+        id: 'older-preview', createdAt: 100, name: null, title: '', firstUserMessage: '', preview: BOTMUX_ENVELOPE,
+      },
+      {
+        id: 'newer-first-message', createdAt: 200, name: null, title: '', firstUserMessage: BOTMUX_ENVELOPE, preview: 'external opening',
+      },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('newer-first-message');
   });
 
   it('marks a botmux v3 goal worker as botmux-origin but keeps a user-run goal session', () => {
