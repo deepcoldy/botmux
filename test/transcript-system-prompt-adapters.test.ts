@@ -38,9 +38,12 @@ describe('system-prompt adapters follow replyDelivery', () => {
       if (transcript === undefined) continue;
       expect(transcript, cliId).toContain(transcriptIntro);
       expect(transcript, cliId).not.toContain(sendIntro);
+      expect(transcript, cliId).toMatch(/botmux-send`?.*--attention/);
+      expect(transcript, cliId).not.toContain('botmux send --attention');
       const send = systemPrompt(cliId, 'send')!;
       expect(send, cliId).toContain(sendIntro);
       expect(send, cliId).not.toContain(transcriptIntro);
+      expect(send, cliId).toContain('botmux send --attention');
       checked.push(cliId);
     }
     expect(checked).toEqual(expect.arrayContaining(['claude-code', 'pi', 'oh-my-pi', 'grok']));

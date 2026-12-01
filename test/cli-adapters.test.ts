@@ -442,6 +442,29 @@ describe('claude-code buildArgs', () => {
     }
   });
 
+  it.each(['zh', 'en'] as const)('explains how to flag hard human blockers in %s Feishu prompts', locale => {
+    const send = [buildBotmuxSystemPromptText({ locale, cliId: 'codex' }), ...buildBotmuxShellHints(locale, false, 'send', 'codex')];
+    const command = send.filter(prompt => prompt.includes('botmux send --attention'));
+    expect(command).toHaveLength(2);
+    for (const line of command) {
+      expect(line).toMatch(locale === 'zh' ? /只有.*用户|必须.*用户/ : /only .*human|requires .*human/i);
+      expect(line).toMatch(locale === 'zh' ? /进度/ : /progress/i);
+    }
+    const nativeSkillTranscript = [
+      buildBotmuxSystemPromptText({ locale, cliId: 'codex', replyDelivery: 'transcript', solo: true }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'codex'),
+    ];
+    expect(nativeSkillTranscript.filter(prompt => /botmux-send`?.*--attention/.test(prompt))).toHaveLength(2);
+    expect(buildBotmuxShellHints(locale, false, 'transcript', 'codex', { hasNativeSkillChannel: false }).join('\n'))
+      .toContain('botmux send --attention');
+    for (const prompt of [
+      buildBotmuxSystemPromptText({ locale, noTransport: true, cliId: 'codex' }),
+      ...buildBotmuxShellHints(locale, true, 'send', 'codex'),
+      buildBotmuxSystemPromptText({ locale, cliId: 'doubao', replyDelivery: 'transcript' }),
+      ...buildBotmuxShellHints(locale, false, 'transcript', 'doubao', { hasNativeSkillChannel: false }),
+    ]) expect(prompt).not.toContain('--attention');
+  });
+
   it('keeps the final-answer feedback hint aligned across both injection paths', () => {
     // 回归守卫：feedbackResponseKindHint 必须同时出现在 system-prompt 路径
     // （injectsSessionContext CLI）与 shell-hints 路径，否则启用最终回答反馈时
