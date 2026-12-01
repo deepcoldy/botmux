@@ -116,6 +116,7 @@ type BotmuxUpdateStatus = {
   /** Whether /api/update/rollback can actually drive this install. Absent on
    *  older backends; see the fallback where it is consumed. */
   rollbackSupported?: boolean;
+  sourceReleasePending?: boolean;
   updateCommand: string | null;
   node: { version: string; required: number; ok: boolean };
   installs: { entries: Array<{ binPath: string }>; multiple: boolean };
@@ -882,9 +883,10 @@ function TopbarVersionControl(props: {
   const behind = status.behind && !!status.latest;
   const unknown = !status.latest;
   const mirrorFallback = status.latestSource === 'configured-fallback';
-  const automatic = behind && status.updateSupported && !status.localDevInstall && status.node.ok;
+  const restartPending = status.sourceReleasePending === true;
+  const automatic = behind && !restartPending && status.updateSupported && !status.localDevInstall && status.node.ok;
   // Older backends omit rollbackSupported; retain their update capability fallback.
-  const rollbackSupported = (status.rollbackSupported ?? status.updateSupported)
+  const rollbackSupported = !restartPending && (status.rollbackSupported ?? status.updateSupported)
     && !status.localDevInstall && status.node.ok;
   const busy = phase === 'updating' || phase === 'restarting';
   // Progress-ring geometry. R=20 → circumference C; the arc fills clockwise
@@ -993,7 +995,7 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
-    if (!behind) return;
+    if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
       location.hash = '#/settings';
@@ -1154,7 +1156,9 @@ function TopbarVersionControl(props: {
         ? activeRollback
           ? t('update.rollbackFailed', { detail: errorDetail })
           : t('update.updateFailed', { detail: errorDetail })
-        : refreshFailed
+        : restartPending
+          ? t('update.source_release_restart_required')
+          : refreshFailed
           ? t('update.topbarRefreshFailed')
           : behind
           ? automatic
@@ -1167,15 +1171,20 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = !automatic
+  const action = restartPending
+    ? t('update.topbarRestartSettings')
+    : !automatic
     ? t('update.topbarReview')
     : phase === 'error'
       ? t('update.topbarRetry')
       : phase === 'idle'
         ? t('update.topbarAction')
         : t('update.topbarWorking');
-  const versionSignal = phase === 'error' || (refreshFailed && unknown)
+  const messageIsError = phase === 'error' || (refreshFailed && !restartPending);
+  const versionSignal = phase === 'error' || (refreshFailed && unknown && !restartPending)
     ? { className: 'is-error', symbol: '!' }
+    : restartPending
+      ? { className: 'has-update', symbol: '↻' }
     : behind
       ? { className: 'has-update', symbol: '↑' }
       : unknown
@@ -1187,7 +1196,7 @@ function TopbarVersionControl(props: {
       <button
         ref={triggerRef}
         type="button"
-        className={`dashboard-version-chip${behind ? ' has-update' : ''}${unknown ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
+        className={`dashboard-version-chip${behind || restartPending ? ' has-update' : ''}${unknown && !restartPending ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`${currentVersion}. ${message}`}
@@ -1267,10 +1276,13 @@ function TopbarVersionControl(props: {
               )}
             </div>
             <p
-              className={`dashboard-version-message${phase === 'error' || refreshFailed ? ' is-error' : ''}`}
-              role={phase === 'error' || refreshFailed ? 'alert' : 'status'}
+              className={`dashboard-version-message${messageIsError ? ' is-error' : ''}`}
+              role={messageIsError ? 'alert' : 'status'}
               aria-live="polite"
             >{message}</p>
+            {restartPending && refreshFailed && phase === 'idle' ? (
+              <p className="dashboard-version-message is-error" role="alert">{t('update.topbarRefreshFailed')}</p>
+            ) : null}
             {status.runningDaemonRestartHint ? (
               <p className="dashboard-version-message" role="status">{status.runningDaemonRestartHint}</p>
             ) : null}
@@ -1390,7 +1402,7 @@ function TopbarVersionControl(props: {
               </details>
             ) : null}
           </div>
-          {behind && !rollbackOpen && !activeRollback ? (
+          {restartPending || (behind && !rollbackOpen && !activeRollback) ? (
             <footer className="dashboard-version-popover-actions">
               <button type="button" className="dashboard-version-secondary" onClick={() => setOpen(false)}>
                 {busy ? t('update.topbarClose') : t('update.topbarLater')}

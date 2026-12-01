@@ -5510,7 +5510,10 @@ const server = createServer(async (req, res) => {
         ...(entry.installTarget ? { installTarget: entry.installTarget } : {}),
         lastCheckedAt: entry.lastCheckedAt,
       }));
-      const localDev = isLocalDevInstall() && !pendingBinaryRestart;
+      const sourceInstall = isLocalDevInstall();
+      const sourceReleasePending = sourceInstall && !!pendingBinaryRestart;
+      const localDev = sourceInstall && !pendingBinaryRestart;
+      const canChangeVersion = !sourceReleasePending && (installPlan !== null || selfReplace);
       const runningDaemons = registry.list().map(d => ({
         larkAppId: d.larkAppId,
         version: d.botmuxVersion,
@@ -5538,15 +5541,15 @@ const server = createServer(async (req, res) => {
         cliUpdates,
         localDevInstall: localDev,
         sourceReleaseAvailable: localDev && releaseAssetName() !== null,
-        sourceReleasePending: isLocalDevInstall() && !!pendingBinaryRestart,
+        sourceReleasePending,
         ...(sourceReleaseBackup ? { sourceReleaseBackup } : {}),
         // Local-dev can self-update via git pull + build only when the checkout
         // the wrapper points at is a real git worktree; otherwise the button
         // stays disabled (there is nothing to pull).
         localDevUpdatable: localDev && isGitWorktree(resolveLocalDevCheckoutDir()),
-        updateSupported: installPlan !== null || selfReplace,
+        updateSupported: canChangeVersion,
         releaseInstallRequired: releaseInstallAvailable,
-        rollbackSupported: installPlan !== null || selfReplace,
+        rollbackSupported: canChangeVersion,
         // The standalone binary is not owned by a package manager; report it as
         // its own kind rather than letting the UI claim "npm/pnpm/Bun only".
         updateManager: selfReplace ? 'binary' : (installPlan?.manager ?? installManager),

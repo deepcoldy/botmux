@@ -40,7 +40,10 @@ describe('source release recovery control', () => {
     }
   });
   it('surfaces an installed release awaiting restart after a page reload', () => {
-    const { renderer } = render({ sourceReleaseAvailable: false, sourceReleasePending: true });
+    const { renderer } = render({ sourceReleaseAvailable: false, sourceReleasePending: true, localDevInstall: false, updateSupported: true });
+    expect(renderer.root.findByProps({ 'data-up': 'update' }).props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-up': 'check' }).props.disabled).toBe(false);
+    expect(renderer.root.findByProps({ 'data-up': 'changelog' }).props.disabled).toBe(false);
     expect(renderer.root.findAllByProps({ 'data-source-release-pending': true })).toHaveLength(1);
     expect(renderer.root.findByProps({ 'data-up': 'restart' }).props.disabled).toBe(false);
   });
