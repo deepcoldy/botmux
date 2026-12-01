@@ -20,7 +20,7 @@ It's a good fit when:
 
 Both sides read and write **the same `~/.botmux`**: bot config (`bots.json`), sessions, logs, and the background process records are shared. Moving from the CLI to the desktop app doesn't require reconfiguring your bots.
 
-But **only one side can manage the bots at a time**. When the app opens it takes them over automatically; see [What happens when the app opens](#what-happens-when-the-app-opens).
+But **only one side can manage the bots at a time**. When the app opens it first identifies which install is running the fleet: it follows a locatable CLI install, and only takes over with its bundled runtime when the owner cannot be located; see [What happens when the app opens](#what-happens-when-the-app-opens).
 
 ## Install
 
@@ -82,21 +82,22 @@ Quit App            Quit the app
 
 ## What happens when the app opens
 
-On launch, the app checks who is currently running the bots:
+On launch, the app checks who is currently running the bots and keeps using whichever launcher it can locate:
 
 | Current state | What the app does |
 |---|---|
 | Nothing running | Starts them with the bundled runtime |
 | Already run by the app | Nothing; it just shows the status |
-| Started by the CLI `botmux start` (or a version different from the app's) | **Gracefully stops** those processes first, then brings them back up with the bundled runtime |
+| The bots are managed by the CLI `botmux` and its launcher can be located (the standalone binary the curl installer puts at `~/.botmux/bin/botmux`, an npm/pnpm global install, or a source checkout) | The app **follows** that CLI install: the footer indicates that it is following the installed botmux CLI and has not taken over, and start/stop/restart run through the CLI's own program without replacing its core processes |
+| A botmux fleet is running but its launcher cannot be located (for example the launcher file was deleted) | The footer reports that a runtime started by another botmux installation was detected but its launch method could not be located, and the app tries to take over with its bundled runtime |
 
-In the last case the bottom-left corner briefly shows a message saying it detected an external botmux runtime and is switching to the bundled one. This is a **normal handover**; your CLI install isn't being broken:
+A takeover (the last case above, or an explicit switch to the app runtime) is a **normal handover**; your CLI install isn't being broken:
 
 - Nothing in `~/.botmux` is deleted or changed.
 - Like a regular `botmux restart`, sessions in progress are restored after the restart.
 - Only botmux's own core processes are replaced; plugin services are left alone.
 
-Also, **while the app is open**, if you run `botmux restart` / `botmux start` in a terminal, the app notices within a few seconds and takes the bots back. This keeps two versions from connecting to the same bots at once.
+Also, **while the app is open**, if you run `botmux restart` / `botmux start` in a terminal: as long as that CLI install can be located, the app notices within a few seconds and keeps following it; if the runtime becomes unlocatable, the app runs the takeover flow above. This keeps two versions from connecting to the same bots at once.
 
 ## Switching back to the CLI
 
@@ -107,9 +108,9 @@ To manage the bots with the `botmux` command in your terminal again:
 3. Choose "Quit App" from the menu bar icon (or press ⌘Q).
 4. In a terminal, run `botmux start` (if you stopped first) or `botmux restart` (if you didn't).
 
-As long as the app isn't open, the CLI keeps managing the bots. If you open the app again later, it takes over using the rules above.
+As long as the app isn't open, the CLI keeps managing the bots. If you open the app again later, it identifies the install and follows or takes over using the rules above.
 
-> If both autostarts are on (the app's "Launch app at login" and the CLI's `botmux autostart enable`), the CLI brings the bots up at login and then the app takes them over. It works, but costs an extra restart. Keep just one: if you use the app, run `botmux autostart disable`; if you use the CLI, turn off the app's switch.
+> If both autostarts are on (the app's "Launch app at login" and the CLI's `botmux autostart enable`), the CLI brings the bots up at login first; the current app recognizes and follows that CLI install, usually without an extra restart. Keep just one autostart to avoid both shells staying resident: if you use the app, run `botmux autostart disable`; if you use the CLI, turn off the app's switch.
 
 ## Upgrading
 
