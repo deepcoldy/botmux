@@ -22,6 +22,7 @@ import { addMembership } from '../src/services/federation-membership-store.js';
 import { listAllFederatedDeployments, registerDeployment, syncDeployment } from '../src/services/federation-store.js';
 import { cachedFederationHubRosters, refreshFederationHubRosters } from '../src/services/federation-hub-roster.js';
 import { trustsFederatedSameOwnerBot } from '../src/services/federated-bot-trust.js';
+import { logger } from '../src/utils/logger.js';
 import { sanitizeBots485fb0f2d } from './federated-bot-admins-485fb0f2d.fixture.js';
 
 const sender = { larkAppId: 'cli_remote', larkAppSecret: 'fixture', cliId: 'codex',
@@ -129,6 +130,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   rmSync(root, { recursive: true, force: true });
 });
@@ -218,5 +220,109 @@ describe('independent positive-admin dispatch protocol', () => {
     expect(expired).toHaveLength(1);
     expect(expired[0]!.bots.length).toBeGreaterThan(0);
     expect(expired[0]!.bots.every(bot => bot.stale === true)).toBe(true);
+  });
+
+  it('does not let a late old rejection delete a newer successful roster or log failure again', async () => {
+    await updateBot({ dispatchAdminUnionIds: ['on_owner'] });
+    await refreshFederationHubRosters(viewer, wire);
+    const warn = vi.spyOn(logger, 'warn');
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const oldRequest = refreshFederationHubRosters(viewer, (async () => {
+      entered();
+      await gate;
+      return new Response('{}', { status: 403 });
+    }) as unknown as typeof fetch);
+    await started;
+    await refreshFederationHubRosters(viewer, wire);
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(1);
+    release();
+    await oldRequest;
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(1);
+    expect(warn.mock.calls.filter(call => String(call[0]).includes('hub roster refresh failed'))).toEqual([]);
+    warn.mockRestore();
+  });
+
+  it('does not let an older success republish or report recovery after a newer rejection', async () => {
+    await updateBot({ dispatchAdminUnionIds: ['on_owner'] });
+    await refreshFederationHubRosters(viewer, wire);
+    const info = vi.spyOn(logger, 'info');
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const oldRequest = refreshFederationHubRosters(viewer, (async (input, init) => {
+      const response = await wire(input, init);
+      entered();
+      await gate;
+      return response;
+    }) as typeof fetch);
+    await started;
+    await refreshFederationHubRosters(viewer, (async () => new Response('{}', { status: 403 })) as typeof fetch);
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(0);
+    info.mockClear();
+    release();
+    expect(await oldRequest).toEqual([]);
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(0);
+    expect(await refreshFederationHubRosters(viewer, wire, { offline: true, keepLastKnown: true })).toEqual([]);
+    const staleEvidence = cachedFederationHubRosters(viewer, { maxAgeMs: 0, staleIfExpired: true });
+    expect(staleEvidence).toHaveLength(1);
+    expect(staleEvidence[0]!.bots.every(bot => bot.stale === true)).toBe(true);
+    expect(info.mock.calls.filter(call => String(call[0]).includes('hub roster refresh recovered'))).toEqual([]);
+    info.mockRestore();
+  });
+
+  it('does not report a late transient failure after a newer success recovered the hub', async () => {
+    await updateBot({ dispatchAdminUnionIds: ['on_owner'] });
+    await refreshFederationHubRosters(viewer, wire);
+    const warn = vi.spyOn(logger, 'warn');
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const oldRequest = refreshFederationHubRosters(viewer, (async () => {
+      entered();
+      await gate;
+      throw new TypeError('late network failure');
+    }) as unknown as typeof fetch);
+    await started;
+    await refreshFederationHubRosters(viewer, wire);
+    release();
+    await oldRequest;
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(1);
+    expect(warn.mock.calls.filter(call => String(call[0]).includes('hub roster refresh failed'))).toEqual([]);
+    warn.mockRestore();
+  });
+
+  it('does not return an earlier match when its hub is rejected while another hub is still pending', async () => {
+    await updateBot({ dispatchAdminUnionIds: ['on_owner'] });
+    addMembership(viewer, {
+      hubUrl: 'http://slow', teamId: 'slow', teamName: 'slow', syncToken: 'slow-token',
+      deploymentId: viewerId, delegationToken: 'slow-delegation',
+    });
+    let slowStarted!: () => void;
+    let releaseSlow!: () => void;
+    const started = new Promise<void>(resolve => { slowStarted = resolve; });
+    const gate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const initial = refreshFederationHubRosters(viewer, (async (input, init) => {
+      if (String(input).startsWith('http://slow')) {
+        slowStarted();
+        await gate;
+        return new Response('busy', { status: 503 });
+      }
+      return wire(input, init);
+    }) as typeof fetch);
+    await started;
+    for (let i = 0; i < 20 && cachedFederationHubRosters(viewer).length === 0; i++) await Promise.resolve();
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(1);
+    await refreshFederationHubRosters(viewer, (async input =>
+      String(input).startsWith('http://slow')
+        ? new Response('busy', { status: 503 })
+        : new Response('{}', { status: 403 })) as typeof fetch);
+    releaseSlow();
+    expect(await initial).toEqual([]);
+    expect(cachedFederationHubRosters(viewer)).toHaveLength(0);
   });
 });

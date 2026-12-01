@@ -57,7 +57,12 @@ const lastVerifiedRosters = new Map<string, FederationHubRoster>();
  * 晚到的旧响应既不发布，也不拿给本次调用选路（改用已发布的那份）。
  */
 const rosterRequestSeq = new Map<string, number>();
-const rosterPublishedSeq = new Map<string, number>();
+/**
+ * 成功与明确拒绝共用的终态水位；拒绝 tombstone 防止旧成功或 last-known 回退复活已作废身份。
+ * 临时网络错误/5xx 不推进这个水位，仍由调用方的宽限窗口决定旧名册能否放行。
+ */
+const rosterTerminalSeq = new Map<string, number>();
+const rosterTerminalRejections = new Set<string>();
 /**
  * timeoutMs：单个 hub 的取名单时限（默认 4 秒）。keepLastKnown：某个 hub 在时限内没给出有效名单时，
  * 用它最后一次验证过的名单顶上，而不是当它不存在——这样一个慢 hub 既不会拖住健康 hub 的结果，
@@ -76,17 +81,20 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
     if (options.offline) {
       if (!eligible) return;
       if (cached && cached.expires > Date.now() && membershipCredentialsMatch(cached.roster.membership, membership)) return cached.roster;
-      return options.keepLastKnown ? lastVerifiedRosters.get(cacheKey) : undefined;
+      return options.keepLastKnown && !rosterTerminalRejections.has(cacheKey) ? lastVerifiedRosters.get(cacheKey) : undefined;
     }
     const fresh = await fetchHubRoster(membership, cacheKey, cached);
     if (fresh) return fresh;
-    return options.keepLastKnown && eligible ? lastVerifiedRosters.get(cacheKey) : undefined;
+    return options.keepLastKnown && eligible && !rosterTerminalRejections.has(cacheKey) ? lastVerifiedRosters.get(cacheKey) : undefined;
   }));
   // 汇总时别的调用可能已发布了某个 hub 更新的已验证名单（本次还在等别的 hub）：选路前按当前凭据换成最新发布的那份。
   // 只替换本次已纳入的 hub；本次没拿到的仍按原规则处理，不因此放宽失败。
   const latest = memberships.map((membership, index) => {
     const match = matches[index];
-    const published = lastVerifiedRosters.get(JSON.stringify([dataDir, membership.hubUrl, membership.teamId]));
+    const key = JSON.stringify([dataDir, membership.hubUrl, membership.teamId]);
+    // 等待其它 hub 期间，本 hub 可能已被另一请求明确拒绝；当前 tombstone 优先于先前取得的 match。
+    if (rosterTerminalRejections.has(key)) return undefined;
+    const published = lastVerifiedRosters.get(key);
     const usable = published && membership.deploymentId === selfId && !membership.hubIdentityConflict
       && membershipCredentialsMatch(published.membership, membership);
     // 本次没拿到：只有 keepLastKnown 才用等待期间别的调用发布的名单（默认失败处理不变）。
@@ -111,9 +119,9 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
         headers: { authorization: `Bearer ${membership.syncToken}` }, signal: controller.signal, redirect: 'error',
       });
       if (!response.ok) {
-        // 5xx 当作 hub 暂时故障，保留旧名单；4xx 是 hub 明确拒绝（凭据失效、被移出团队），立即作废。
-        if (response.status < 500) rosterCache.delete(cacheKey);
-        reportFailure(membership, cacheKey, `http_${response.status}`);
+        // 5xx 当作 hub 暂时故障，保留旧名单；4xx 是 hub 明确拒绝（凭据失效、被移出团队），进入终态排序。
+        if (response.status < 500) return reject(`http_${response.status}`);
+        reportFailure(membership, cacheKey, `http_${response.status}`, seq);
         return;
       }
       const roster = await response.json() as { ok?: boolean; deployments?: Array<{ id?: string; local?: boolean }>;
@@ -147,26 +155,35 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
           ...(typeof bot.botUnionId === 'string' ? { unionId: bot.botUnionId } : {}) }];
       }) : [];
       const result = { membership: pinned, deploymentIds, bots };
-      if ((rosterPublishedSeq.get(cacheKey) ?? 0) > seq) {
-        // 更晚发起的请求已经发布过：这份是过时的。
-        const current = rosterCache.get(cacheKey)?.roster ?? lastVerifiedRosters.get(cacheKey);
-        return current && membershipCredentialsMatch(current.membership, membership) ? current : undefined;
+      if ((rosterTerminalSeq.get(cacheKey) ?? 0) > seq) {
+        // 较新的成功或拒绝已经生效：旧成功只能看到那个终态，不能再发布，也不能借 last-known 复活拒绝。
+        return latestTerminalResult();
       }
-      rosterPublishedSeq.set(cacheKey, seq);
+      rosterTerminalSeq.set(cacheKey, seq);
+      rosterTerminalRejections.delete(cacheKey);
       rosterCache.set(cacheKey, { roster: result, receivedAt: Date.now(), expires: Date.now() + 30_000, fetcher });
       lastVerifiedRosters.set(cacheKey, result);
       if (failingHubs.delete(cacheKey)) logger.info(`[federation] hub roster refresh recovered: team=${membership.teamId}`);
       return result;
     } catch (error) {
       // 网络错误、超时、响应体读不出来：当作暂时故障，保留旧名单。
-      reportFailure(membership, cacheKey, controller.signal.aborted ? 'timeout' : (error instanceof Error ? error.message : String(error)));
+      reportFailure(membership, cacheKey, controller.signal.aborted ? 'timeout' : (error instanceof Error ? error.message : String(error)), seq);
       return;
     }
     finally { clearTimeout(timer); }
 
-    function reject(reason: string): undefined {
+    function latestTerminalResult(): FederationHubRoster | undefined {
+      if (rosterTerminalRejections.has(cacheKey)) return undefined;
+      const current = rosterCache.get(cacheKey)?.roster;
+      return current && membershipCredentialsMatch(current.membership, membership) ? current : undefined;
+    }
+
+    function reject(reason: string): FederationHubRoster | undefined {
+      if ((rosterTerminalSeq.get(cacheKey) ?? 0) > seq) return latestTerminalResult();
+      rosterTerminalSeq.set(cacheKey, seq);
+      rosterTerminalRejections.add(cacheKey);
       rosterCache.delete(cacheKey);
-      reportFailure(membership, cacheKey, reason);
+      reportFailure(membership, cacheKey, reason, seq);
       return undefined;
     }
   }
@@ -174,8 +191,8 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
 
 /** 正在失败的 hub：只在"成功→失败"和"失败→恢复"时各记一行，hub 长时间不可达也不会每分钟刷屏。 */
 const failingHubs = new Set<string>();
-function reportFailure(membership: RemoteMembership, cacheKey: string, reason: string): void {
-  if (failingHubs.has(cacheKey)) return;
+function reportFailure(membership: RemoteMembership, cacheKey: string, reason: string, seq: number): void {
+  if ((rosterTerminalSeq.get(cacheKey) ?? 0) > seq || failingHubs.has(cacheKey)) return;
   failingHubs.add(cacheKey);
   logger.warn(`[federation] hub roster refresh failed: team=${membership.teamId} reason=${reason}`);
 }
