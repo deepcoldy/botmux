@@ -76,6 +76,8 @@ interface CardRuntimeStatusBindingRecord extends CardRuntimeStatusBindingInput {
   labels: Record<ScreenStatus, string>;
   lastStatus?: ScreenStatus;
   lastImageKey?: string;
+  /** Last label actually published, in its current policy-processed form. */
+  lastLabel?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -137,6 +139,7 @@ function parseRecord(raw: string): CardRuntimeStatusBindingRecord {
     || typeof record.createdAt !== 'string'
     || typeof record.updatedAt !== 'string'
     || (record.lastStatus !== undefined && !isScreenStatus(record.lastStatus))
+    || (record.lastLabel !== undefined && typeof record.lastLabel !== 'string')
   ) {
     throw new CardRuntimeStatusBridgeError('runtime status binding 字段无效');
   }
@@ -150,6 +153,8 @@ function parseRecord(raw: string): CardRuntimeStatusBindingRecord {
   };
 }
 
+export type CardRuntimeLabelSanitizer = (label: string, authority: CardStreamAuthority) => string;
+
 export class CardRuntimeStatusBridge {
   private readonly dir: string;
   private readonly pendingStatuses = new Map<string, ScreenStatus>();
@@ -159,6 +164,7 @@ export class CardRuntimeStatusBridge {
     dataDir: string,
     private readonly streams: CardStreamStore,
     private readonly lark: CardRuntimeStatusLarkAdapter,
+    private readonly sanitizeLabel: CardRuntimeLabelSanitizer,
   ) {
     this.dir = join(dataDir, 'card-runtime-status');
   }
@@ -208,6 +214,7 @@ export class CardRuntimeStatusBridge {
         streamId: currentStreamId,
         lastStatus: undefined,
         lastImageKey: undefined,
+        lastLabel: undefined,
         updatedAt: new Date().toISOString(),
       });
       return true;
@@ -278,9 +285,17 @@ export class CardRuntimeStatusBridge {
         return false;
       }
       const desiredImageKey = activeStatus(input.status) ? record.activeImageKey : record.inactiveImageKey;
-      if (record.lastStatus === input.status && record.lastImageKey === desiredImageKey) return false;
+      // Labels are model-authored, but status publishing is a daemon path. Keep
+      // the expanded original in the binding and apply the current bot policy
+      // at each publish. lastLabel both heals legacy raw records and lets a
+      // config toggle repaint an unchanged status without defeating dedup.
+      const rawLabel = record.labels[input.status];
+      const label = this.sanitizeLabel(rawLabel, record.authority);
+      const legacyLabelAlreadySafe = record.lastLabel === undefined && label === rawLabel;
+      if (record.lastStatus === input.status && record.lastImageKey === desiredImageKey
+        && (record.lastLabel === label || legacyLabelAlreadySafe)) return false;
 
-      const content = `<text_tag color='${STATUS_COLOR[input.status]}'>${escapeCardText(record.labels[input.status])}</text_tag>`;
+      const content = `<text_tag color='${STATUS_COLOR[input.status]}'>${escapeCardText(label)}</text_tag>`;
       await this.streams.write(record.streamId, record.authority, lease => this.lark.updateContent({
         ...lease,
         larkAppId: record.authority.larkAppId,
@@ -300,6 +315,7 @@ export class CardRuntimeStatusBridge {
         ...record,
         lastStatus: input.status,
         lastImageKey: desiredImageKey,
+        lastLabel: label,
         updatedAt: new Date().toISOString(),
       });
       return true;
