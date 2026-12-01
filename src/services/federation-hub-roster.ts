@@ -4,6 +4,7 @@
  */
 import { getDeploymentIdentity } from './deployment-identity.js';
 import { listMemberships, membershipCredentialsMatch, pinMembershipHub, type RemoteMembership } from './federation-membership-store.js';
+import { logger } from '../utils/logger.js';
 
 export interface FederationHubRoster {
   membership: RemoteMembership;
@@ -100,7 +101,7 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
     if (options.cache && cached && cached.fetcher === fetcher && cached.expires > Date.now()
       && membershipCredentialsMatch(cached.roster.membership, membership)
       && cached.roster.membership.hubDeploymentId === membership.hubDeploymentId) return cached.roster;
-    rosterCache.delete(cacheKey);
+    // 请求前不清缓存：请求进行中或 hub 暂时不可达时，旧名单按 receivedAt 计龄，能不能用由调用方的 maxAgeMs 决定。
     const seq = (rosterRequestSeq.get(cacheKey) ?? 0) + 1;
     rosterRequestSeq.set(cacheKey, seq);
     const controller = new AbortController();
@@ -109,15 +110,20 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
       const response = await fetcher(`${membership.hubUrl}/api/federation/roster`, {
         headers: { authorization: `Bearer ${membership.syncToken}` }, signal: controller.signal, redirect: 'error',
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        // 5xx 当作 hub 暂时故障，保留旧名单；4xx 是 hub 明确拒绝（凭据失效、被移出团队），立即作废。
+        if (response.status < 500) rosterCache.delete(cacheKey);
+        reportFailure(membership, cacheKey, `http_${response.status}`);
+        return;
+      }
       const roster = await response.json() as { ok?: boolean; deployments?: Array<{ id?: string; local?: boolean }>;
         bots?: Array<{ larkAppId?: string; name?: string; capability?: string | null; botUnionId?: string; adminUnionIds?: unknown; dispatchAdminUnionIds?: unknown; larkTransportEnabled?: boolean;
           deployment?: { id?: string; name?: string; local?: boolean; stale?: boolean } }> };
-      if (roster.ok !== true || !Array.isArray(roster.deployments)) return;
+      if (roster.ok !== true || !Array.isArray(roster.deployments)) return reject('invalid_roster');
       const hubs = roster.deployments.filter(deployment => deployment?.local === true);
-      if (hubs.length !== 1 || typeof hubs[0].id !== 'string' || hubs[0].id === selfId) return;
+      if (hubs.length !== 1 || typeof hubs[0].id !== 'string' || hubs[0].id === selfId) return reject('invalid_hub_identity');
       const pinned = pinMembershipHub(dataDir, membership, hubs[0].id);
-      if (!pinned) return;
+      if (!pinned) return reject('hub_identity_mismatch');
       const deployments = roster.deployments.filter(deployment => typeof deployment?.id === 'string'
         && typeof deployment.local === 'boolean');
       const deploymentIds = [...new Set(deployments.map(deployment => deployment.id!))];
@@ -149,8 +155,27 @@ export async function refreshFederationHubRosters(dataDir: string, fetcher: type
       rosterPublishedSeq.set(cacheKey, seq);
       rosterCache.set(cacheKey, { roster: result, receivedAt: Date.now(), expires: Date.now() + 30_000, fetcher });
       lastVerifiedRosters.set(cacheKey, result);
+      if (failingHubs.delete(cacheKey)) logger.info(`[federation] hub roster refresh recovered: team=${membership.teamId}`);
       return result;
-    } catch { return; }
+    } catch (error) {
+      // 网络错误、超时、响应体读不出来：当作暂时故障，保留旧名单。
+      reportFailure(membership, cacheKey, controller.signal.aborted ? 'timeout' : (error instanceof Error ? error.message : String(error)));
+      return;
+    }
     finally { clearTimeout(timer); }
+
+    function reject(reason: string): undefined {
+      rosterCache.delete(cacheKey);
+      reportFailure(membership, cacheKey, reason);
+      return undefined;
+    }
   }
+}
+
+/** 正在失败的 hub：只在"成功→失败"和"失败→恢复"时各记一行，hub 长时间不可达也不会每分钟刷屏。 */
+const failingHubs = new Set<string>();
+function reportFailure(membership: RemoteMembership, cacheKey: string, reason: string): void {
+  if (failingHubs.has(cacheKey)) return;
+  failingHubs.add(cacheKey);
+  logger.warn(`[federation] hub roster refresh failed: team=${membership.teamId} reason=${reason}`);
 }
