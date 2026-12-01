@@ -5,7 +5,7 @@ import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { credentialSourceOf, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeActorEmail } from '../cli/current-actor.js';
 import { registryEntryProvesHumanSender, registryTurnMayAuthenticateHuman } from './reply-target.js';
-import { isOwnerActorTurnId } from './workflow-event-turn.js';
+import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
@@ -70,6 +70,9 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   if(context?.freezeGeneration && !context.freezeGeneration(execution.workerGeneration))return fail('execution_stale');
   const ds = proof.ds, worker = ds.worker;
   const identityTurn = execution.identityTurnId ?? execution.turnId;
+  // This broker uses machine or stored actor grants. Neither is the credential
+  // that a managed webhook supplied for its own execution.
+  if (isWebhookCredentialTurn(execution.turnId) || isWebhookCredentialTurn(identityTurn)) return fail('permission_denied');
   const policy = deps.policy(ds), policyKey = stable(policy);
   if (!bytecloudBrokerEnabled(policy)) return fail('broker_disabled');
   if (operation.execution === 'host-git' && !validGitPushHost(policy?.gitHost ?? '')) return fail('git_host_required');

@@ -672,7 +672,8 @@ import {
   snapshotAllFinalOutputDeliveries,
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
-import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
+import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
+import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDeliveryTarget } from './core/self-continue-budget.js';
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -13228,6 +13229,62 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
 ipcRoute('POST', '/api/asks', handleAskRequest);
 ipcRoute('POST', '/api/asks/form-v1', handleAskRequest);
 ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
+
+// 受管自续跑（self-continue）：会话里的 agent 在**自己的活动轮次**里，为同一个
+// 会话排入下一条指令，例如已获授权后补一句「继续发布」。它不走 Lark 自消息（那条
+// 会被 event-dispatcher 当 isSelfMessage 丢掉），也不假装是主人的新消息：
+// 校验同轮次能力、只投自己这张会话、按会话计预算，超预算拒绝而不是自我循环。
+const selfContinueAdmissions = new SelfContinueAdmissionController({
+  isSessionActive: sessionId => !!findActiveBySessionId(sessionId),
+});
+ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!prompt || prompt.length > 2000) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
+  const target = resolveSelfContinueDeliveryTarget(ds);
+  if (!target.ok) return jsonRes(res, 409, { ok: false, error: target.error });
+  const admission = admitSelfContinueTurn(ds, body);
+  if (!admission.ok) return jsonRes(res, 409, { ok: false, error: admission.error });
+  const idempotencyKey = normalizeSelfContinueKey(body.idempotencyKey);
+  const { caller, turnId: activeTurnId } = admission.snapshot;
+  try {
+    const admitted = await selfContinueAdmissions.admit({
+      sessionId: ds.session.sessionId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      freshTurnId: `self:${randomUUID()}`,
+      now: Date.now(),
+      deliver: turnId => withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+        larkAppId: ds.larkAppId,
+        chatId: target.chatId,
+        turnId,
+        prompt,
+        announcement: { texts: [], images: [] },
+        attachments: [],
+        sessionTitle: 'self-continue',
+        expectedSessionId: ds.session.sessionId,
+        trustedCaller: caller,
+        ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
+        silent: true,
+        queueAfterActiveTurn: true,
+      }, activeSessions, refreshCliVersion, {
+        prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+        assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
+      })),
+    });
+    if (!admitted.ok) {
+      return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: admitted.retryAfterMs });
+    }
+    const delivered = admitted.delivered;
+    logger.info(`[self-continue] ${ds.session.sessionId} queued ${delivered.turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}${admitted.replayed ? ' (replayed)' : ''}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId: delivered.turnId });
+  } catch (err) {
+    return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
 
 // The hook behind a permission card reports that its CLI ended the confirmation
 // without the card (built-in timeout, terminal choice, interrupt). Same caller
