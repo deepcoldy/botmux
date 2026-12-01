@@ -37490,7 +37490,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ));
     },
     onDurableExpiryReady(_ds, context) {
-      vcMeetingRuntimeLeaseRecovery.acknowledge(context);
+      return vcMeetingRuntimeLeaseRecovery.acknowledge(context);
     },
     async onCodexAppLedgerDrained(ds) {
       // Reap any parked HTTP steer-group members for this session: with the

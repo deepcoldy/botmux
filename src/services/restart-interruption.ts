@@ -22,8 +22,11 @@ import {
   backgroundTaskSettledIds,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
   isClaudeUserInterruptEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isScheduledTurnStartEvent,
@@ -249,9 +252,10 @@ export function claudeInterruptedWork(
 
     const isUser = hasTranscriptRole(ev, 'user');
     const isAssistant = hasTranscriptRole(ev, 'assistant');
-    if (isClaudeUserInterruptEvent(ev)) {
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
-    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+    } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
