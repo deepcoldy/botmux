@@ -18,7 +18,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { terminalViewerHoldsWorker } from '../src/core/terminal-viewer-presence.js';
 import type { SessionProbe } from '../src/adapters/backend/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -113,8 +112,17 @@ describe('ensureTerminalWorkerPort — pane probe', () => {
     const port = await ensureTerminalWorkerPort(ds);
     expect(state.forkCalls.length).toBe(shouldWake ? 1 : 0);
     expect(port).toBe(shouldWake ? 47_111 : undefined);
-    expect(terminalViewerHoldsWorker(ds.worker, Date.now())).toBe(probe === 'missing');
-    expect(terminalViewerHoldsWorker(ds.worker, Number.MAX_SAFE_INTEGER)).toBe(false);
+    const forkOptions = state.forkCalls[0]?.[3] as {
+      terminalWakeHold?: { holdMs: number };
+    } | undefined;
+    if (probe === 'missing') {
+      expect(Number.isFinite(forkOptions?.terminalWakeHold?.holdMs)).toBe(true);
+      expect(forkOptions?.terminalWakeHold?.holdMs).toBeGreaterThan(0);
+    } else if (probe === 'exists') {
+      expect(forkOptions).toEqual({});
+    } else {
+      expect(forkOptions).toBeUndefined();
+    }
     // Not just "a line was printed": the two wake kinds must stay
     // distinguishable, and 'unknown' must stay silent about waking.
     const wakeLines = state.logs.filter(l => l.includes('terminal accessed with no live worker'));

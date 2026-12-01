@@ -2879,6 +2879,8 @@ export type WorkerToDaemonBase =
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */
   | { type: 'turn_input_committed'; turnId: string; dispatchAttempt?: number; durablePrimaryInbox?: true }
+  /** Whether this worker has at least one authorized web-terminal viewer. */
+  | { type: 'terminal_viewer_presence'; connected: boolean }
   /** Snapshot of input this worker holds that its CLI has not taken yet.
    * `pending`: anything still queued, being written, or submitted with its
    * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:
@@ -2886,7 +2888,6 @@ export type WorkerToDaemonBase =
    * it to a successor worker. Sent before any other message whenever it
    * changed, so it never trails the commit ACK or the screen status it
    * qualifies. */
-  | { type: 'terminal_viewer_presence'; connected: boolean }
   | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
   /** Native write observation for display timing; never an admission or completion receipt. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
