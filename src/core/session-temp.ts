@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import type { ChildProcess } from 'node:child_process';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 
 const SAFE_SESSION_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -672,14 +672,16 @@ function isSessionTempScratchPath(path: string): boolean {
  * (`FleetBotSpec.external.cwd`); the relative value must be resolved against
  * that cwd rather than the scrubber process's cwd, or a relative session
  * spelling resolves to the real scratch only in the child and evades the
- * check. Defaults to the scrubber's own cwd.
+ * check. When omitted, the scrubber's own cwd is used — but it is read lazily
+ * only for relative values, so a process whose cwd was deleted still scrubs
+ * absolute values and empty envs without throwing uv_cwd.
  */
-export function scrubSessionTempEnv(env: NodeJS.ProcessEnv, cwd: string = process.cwd()): void {
+export function scrubSessionTempEnv(env: NodeJS.ProcessEnv, cwd?: string): void {
   const roots = [sessionTempRoot(), sessionTempCacheRoot()];
   for (const key of SESSION_TEMP_ENV_KEYS) {
     const value = env[key]?.trim();
     if (!value) continue;
-    const path = resolve(cwd, value);
+    const path = isAbsolute(value) ? resolve(value) : resolve(cwd ?? process.cwd(), value);
     const underCurrentRoots = roots.some(root => path === root || path.startsWith(`${root}${sep}`));
     if (underCurrentRoots || isSessionTempScratchPath(path)) delete env[key];
   }

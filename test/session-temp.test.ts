@@ -3,10 +3,12 @@ import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   applySessionTempEnv,
   cleanupSessionTempDir,
@@ -426,6 +428,50 @@ describe('scrubSessionTempEnv', () => {
     const absolute = { TMPDIR: `/tmp/${suffix}` };
     scrubSessionTempEnv(absolute, '/nonexistent-scrub-cwd');
     expect(absolute.TMPDIR).toBeUndefined();
+  });
+
+  // R5 review 6142159327: the `cwd = process.cwd()` default parameter was
+  // evaluated eagerly on every call, so a process whose cwd had been deleted
+  // threw uv_cwd even for absolute TMPDIR or an empty env (a fleet supervisor
+  // started from a since-removed checkout hits this on the next env scrub).
+  // Run the probe in an independent child that deletes its OWN cwd; the test
+  // runner's cwd is never removed.
+  it.skipIf(process.platform === 'win32')('does not read process.cwd() eagerly when the cwd was deleted', () => {
+    const modulePath = fileURLToPath(new URL('../src/core/session-temp.js', import.meta.url));
+    const probeSource = `
+      import { mkdtempSync, rmSync } from 'node:fs';
+      import { tmpdir } from 'node:os';
+      import { join } from 'node:path';
+      import { scrubSessionTempEnv } from ${JSON.stringify(modulePath)};
+      const dir = mkdtempSync(join(tmpdir(), 'uv-cwd-probe-'));
+      process.chdir(dir);
+      rmSync(dir, { recursive: true, force: true });
+      const out = { phases: {} };
+      try {
+        scrubSessionTempEnv({ TMPDIR: '/tmp/absolute-operator-tmp', TMP: '/tmp/absolute-operator-tmp', TEMP: '/tmp/absolute-operator-tmp' });
+        out.phases.absolute = 'ok';
+      } catch (e) { out.phases.absolute = String((e && e.code) || e); }
+      try {
+        scrubSessionTempEnv({});
+        out.phases.empty = 'ok';
+      } catch (e) { out.phases.empty = String((e && e.code) || e); }
+      try {
+        const env = { TMPDIR: '/tmp/absolute-operator-tmp' };
+        scrubSessionTempEnv(env);
+        out.phases.absoluteKept = env.TMPDIR;
+      } catch (e) { out.phases.absoluteKept = 'THREW:' + String((e && e.code) || e); }
+      console.log('PROBE_RESULT ' + JSON.stringify(out));
+    `;
+    const probe = spawnSyncTsEvalWithRepoImports(probeSource, { encoding: 'utf8', timeout: 60_000 });
+    expect(probe.status, `probe failed: ${probe.stderr}`).toBe(0);
+    const line = (probe.stdout ?? '').split('\n').map((l) => l.trim()).find((l) => l.startsWith('PROBE_RESULT '));
+    expect(line, `no probe result; stdout=${probe.stdout} stderr=${probe.stderr}`).toBeTruthy();
+    const result = JSON.parse(line!.slice('PROBE_RESULT '.length)) as {
+      phases: Record<string, string>;
+    };
+    expect(result.phases.absolute, `absolute TMPDIR scrub must not touch cwd: ${JSON.stringify(result)}`).toBe('ok');
+    expect(result.phases.empty, `empty env must not touch cwd: ${JSON.stringify(result)}`).toBe('ok');
+    expect(result.phases.absoluteKept).toBe('/tmp/absolute-operator-tmp');
   });
 });
 

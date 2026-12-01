@@ -573,7 +573,8 @@ describe('plugin services on the built-in supervisor', () => {
     // contains a segment named `session-tmp` must still be recognised via the
     // outer `.cache/botmux/session-tmp` root (the predicate must scan every
     // three-component sequence, not only the last `session-tmp` segment).
-    const workerHome = mkdtempSync(join('/tmp', 'plugin-nested-worker-'));
+    const nestedWorkerParent = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const workerHome = mkdtempSync(join(nestedWorkerParent, 'plugin-nested-worker-'));
     try {
       const cacheRoot = join(workerHome, '.cache', 'botmux', 'session-tmp');
       const scratchLeaf = sessionTempDir(join(workerHome, '.botmux', 'data'), 'sess-nested', cacheRoot);
