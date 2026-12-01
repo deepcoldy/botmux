@@ -33,7 +33,7 @@ import {
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskCardLine, sessionTaskStatusText, taskTone } from './session-task-view.js';
+import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './session-task-view.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
@@ -680,7 +680,7 @@ function KanbanCardBase(props: {
           <span
             className="kanban-card-dot"
             data-status={cssToken(status)}
-            data-task={taskTone(taskStatus)}
+            data-task={sessionTaskTone(row)}
             title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
