@@ -6,12 +6,17 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
   BINARY_TRIGGER_RULES,
+  BUN_FULL_TRIGGER_RULES,
+  BUN_RUNTIME_CANARY_TESTS,
   DOCS_CONSISTENCY_TESTS,
+  classifyBunTestMode,
   classifyChangedFiles,
   classifyDocsOnlyFiles,
   decideCiGates,
   isDocsOnlyPath,
+  isUnitTestFilePath,
   matchBinaryTriggerPath,
+  matchBunFullTriggerPath,
   resolvePullRequestChangedFiles,
 } from '../scripts/ci-binary-trigger.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
@@ -386,10 +391,11 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     expect(seen).toEqual([]);
   });
 
-  it('writes run_binaries and docs_only to GITHUB_OUTPUT when invoked as a CLI script', () => {
+  it('writes run_binaries, docs_only, bun_mode, and targeted file list when invoked as a CLI script', () => {
     const repo = setupSyntheticPrRepo({
       prCommits: [
         (w) => writeRel(w, 'src/worker.ts', 'export const v = 3;\n'),
+        (w) => writeRel(w, 'test/worker-demo.test.ts', 'export {};\n'),
       ],
     });
     const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
@@ -397,6 +403,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     // temporary cwd without changing the repository's shared dependencies.
     symlinkSync(join(ROOT, 'node_modules'), join(runner, 'node_modules'), 'dir');
     const prOutput = join(repo.root, 'github-output-pr.txt');
+    const prTargets = join(repo.root, 'bun-targets.txt');
     const prRun = spawnSyncTsScript(SCRIPT, [], {
       cwd: runner,
       encoding: 'utf8',
@@ -407,10 +414,16 @@ describe('ci-binary-trigger event and git diff resolution', () => {
         PR_BASE_SHA: repo.baseSha,
         PR_HEAD_SHA: repo.headSha,
         GITHUB_OUTPUT: prOutput,
+        BUN_TARGET_FILES_OUT: prTargets,
       },
     });
     expect(prRun.status, prRun.stderr).toBe(0);
-    expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\n');
+    expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=targeted\n');
+    const writtenTargets = readFileSync(prTargets, 'utf8').trim().split('\n');
+    expect(writtenTargets).toContain('test/worker-demo.test.ts');
+    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
+      expect(writtenTargets).toContain(canary);
+    }
 
     const docsRepo = setupSyntheticPrRepo({
       prCommits: [
@@ -434,7 +447,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(docsRun.status, docsRun.stderr).toBe(0);
-    expect(readFileSync(docsOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=true\n');
+    expect(readFileSync(docsOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
 
     const pushOutput = join(repo.root, 'github-output-push.txt');
     const pushRun = spawnSyncTsScript(SCRIPT, [], {
@@ -447,7 +460,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       },
     });
     expect(pushRun.status, pushRun.stderr).toBe(0);
-    expect(readFileSync(pushOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\n');
+    expect(readFileSync(pushOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
   });
 });
 
@@ -695,8 +708,9 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
     expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
     expect(trustedGateRun).toContain('node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"');
-    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\n'");
+    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n'");
     expect(trustedGateRun).toContain("echo 'docs_only=false'");
+    expect(trustedGateRun).toContain("echo 'bun_mode=full'");
     expect(trustedGateRun).not.toContain('node scripts/ci-binary-trigger.mjs');
   });
 
@@ -708,7 +722,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       '',
     ].join('\n');
     const oldBase = classifier('BASE_WITHOUT_DOCS_OUTPUT', 'run_binaries=false\n');
-    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\n');
+    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
     const repo = setupSyntheticPrRepo({
       baseFiles: { 'scripts/ci-binary-trigger.mjs': oldBase },
       prCommits: [(work) => {
@@ -733,8 +747,8 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITHOUT_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    // The base predates docs_only: absence must become an explicit full-CI false.
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\n');
+    // The base predates docs_only / bun_mode: absence must become explicit full-CI values.
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=full\n');
 
     const fallbackOutput = join(repo.root, 'unverified-gate-output.txt');
     execFileSync('bash', ['-euc', trustedGateRun], {
@@ -750,19 +764,19 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
         RUNNER_TEMP: makeTempDir('ci-unverified-gate-runner-temp-'),
       },
     });
-    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\n');
+    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
   });
 
   it('allows a trusted base classifier to enable the docs-only fast-path without consulting the PR version', () => {
     const trustedBase = [
       "import { appendFileSync } from 'node:fs';",
-      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\n');",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\nbun_mode=skip\\n');",
       "console.log('BASE_WITH_DOCS_OUTPUT');",
       '',
     ].join('\n');
     const untrustedHead = [
       "import { appendFileSync } from 'node:fs';",
-      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\n');",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n');",
       "console.log('PR_UNTRUSTED_CLASSIFIER');",
       '',
     ].join('\n');
@@ -787,7 +801,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
     expect(stdout).toContain('BASE_WITH_DOCS_OUTPUT');
     expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
-    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\n');
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
   });
 
   it('computes run_binaries and docs_only inside build using fetch-depth: 2 and audits domains on docs-only PRs', () => {
@@ -880,22 +894,49 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(bunCheckout?.with?.['fetch-depth']).toBe(2);
     const bunGate = bunSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
     expect(bunGate?.id).toBeTruthy();
+    expect(bunGate?.env?.BUN_TARGET_FILES_OUT).toBe('${{ runner.temp }}/bun-target-files.txt');
 
     const bunInstallStep = bunSteps.find((s) => s.run?.includes('bun install --frozen-lockfile'));
-    const bunSuiteStep = bunSteps.find((s) => s.run?.includes('bun run test:bun --'));
+    const bunTargetedStep = bunSteps.find((s) => s.run?.includes('--files-from'));
+    const bunSuiteStep = bunSteps.find((s) => s.run?.includes('--shard='));
     const bunUploadStep = bunSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
-    const bunCtx = (docsOnly: string) => ({ steps: { [bunGate!.id!]: { outputs: { docs_only: docsOnly } } } });
+    expect(bunTargetedStep).toBeDefined();
+    expect(bunSuiteStep).toBeDefined();
 
-    expect(stepRuns(bunInstallStep, bunCtx('true'))).toBe(false);
-    expect(stepRuns(bunSuiteStep, bunCtx('true'))).toBe(false);
-    expect(stepRuns(bunUploadStep, bunCtx('true'))).toBe(false);
-    for (const nonDocs of ['false', '']) {
-      expect(stepRuns(bunInstallStep, bunCtx(nonDocs))).toBe(true);
-      expect(stepRuns(bunSuiteStep, bunCtx(nonDocs))).toBe(true);
-      expect(stepRuns(bunUploadStep, bunCtx(nonDocs))).toBe(true);
+    const bunCtx = (docsOnly: string, bunMode: string, shard: number) => ({
+      steps: { [bunGate!.id!]: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+      matrix: { shard },
+    });
+
+    // Docs-only PR skips both shards completely.
+    for (const shard of [1, 2]) {
+      expect(stepRuns(bunInstallStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunTargetedStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunSuiteStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunUploadStep, bunCtx('true', 'skip', shard))).toBe(false);
     }
 
-    // Aggregator `bun-test` checks out with fetch-depth: 2 and skips download/merge/upload on docs-only PRs.
+    // Targeted PR: shard 1 installs/builds and runs targeted tests only; shard 2 exits immediately.
+    expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 2))).toBe(false);
+
+    // Full mode (master push / sensitive PR / fail-open empty output): both shards run full suite + upload timings.
+    for (const [docsOnly, bunMode] of [['false', 'full'], ['false', ''], ['', '']] as const) {
+      for (const shard of [1, 2]) {
+        expect(stepRuns(bunInstallStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+        expect(stepRuns(bunTargetedStep, bunCtx(docsOnly, bunMode, shard))).toBe(false);
+        expect(stepRuns(bunSuiteStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+        expect(stepRuns(bunUploadStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+      }
+    }
+
+    // Aggregator `bun-test` checks out with fetch-depth: 2 and skips download/merge/upload on docs-only or targeted PRs.
     const aggSteps = ci.jobs['bun-test'].steps ?? [];
     const aggCheckout = aggSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
     expect(aggCheckout?.with?.['fetch-depth']).toBe(2);
@@ -904,16 +945,60 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     const aggDownload = aggSteps.find((s) => s.uses?.startsWith('actions/download-artifact@'));
     const aggMerge = aggSteps.find((s) => s.run?.includes('merge-bun-test-timings.mjs'));
     const aggUpload = aggSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
-    const aggCtx = (docsOnly: string) => ({ steps: { [aggGate!.id!]: { outputs: { docs_only: docsOnly } } } });
+    const aggCtx = (docsOnly: string, bunMode: string) => ({
+      steps: { [aggGate!.id!]: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+    });
 
-    expect(stepRuns(aggDownload, aggCtx('true'))).toBe(false);
-    expect(stepRuns(aggMerge, aggCtx('true'))).toBe(false);
-    expect(stepRuns(aggUpload, aggCtx('true'))).toBe(false);
-    for (const nonDocs of ['false', '']) {
-      expect(stepRuns(aggDownload, aggCtx(nonDocs))).toBe(true);
-      expect(stepRuns(aggMerge, aggCtx(nonDocs))).toBe(true);
-      expect(stepRuns(aggUpload, aggCtx(nonDocs))).toBe(true);
+    for (const [docsOnly, bunMode] of [['true', 'skip'], ['false', 'targeted'], ['false', 'skip']] as const) {
+      expect(stepRuns(aggDownload, aggCtx(docsOnly, bunMode))).toBe(false);
+      expect(stepRuns(aggMerge, aggCtx(docsOnly, bunMode))).toBe(false);
+      expect(stepRuns(aggUpload, aggCtx(docsOnly, bunMode))).toBe(false);
     }
+    for (const [docsOnly, bunMode] of [['false', 'full'], ['false', ''], ['', '']] as const) {
+      expect(stepRuns(aggDownload, aggCtx(docsOnly, bunMode))).toBe(true);
+      expect(stepRuns(aggMerge, aggCtx(docsOnly, bunMode))).toBe(true);
+      expect(stepRuns(aggUpload, aggCtx(docsOnly, bunMode))).toBe(true);
+    }
+  });
+
+  it('validates BUN_FULL_TRIGGER_RULES paths, BUN_RUNTIME_CANARY_TESTS existence, and bun_mode classification', () => {
+    const exactPaths = BUN_FULL_TRIGGER_RULES.flatMap((r) => r.exact);
+    expect(exactPaths.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+    expect(BUN_RUNTIME_CANARY_TESTS.length).toBeGreaterThanOrEqual(8);
+    expect(BUN_RUNTIME_CANARY_TESTS.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+
+    expect(isUnitTestFilePath('test/foo.test.ts')).toBe(true);
+    expect(isUnitTestFilePath('test/desktop/bar.spec.ts')).toBe(true);
+    expect(isUnitTestFilePath('test/e2e-browser/chat.test.ts')).toBe(false);
+    expect(isUnitTestFilePath('test/foo.e2e.ts')).toBe(false);
+    expect(isUnitTestFilePath('src/worker.ts')).toBe(false);
+
+    // Routine PR -> targeted (changed tests + runtime canaries)
+    const routine = classifyBunTestMode(['src/worker.ts', 'test/worker-routing.test.ts']);
+    expect(routine.bunMode).toBe('targeted');
+    expect(routine.changedUnitTests).toEqual(['test/worker-routing.test.ts']);
+    expect(routine.bunTargetFiles).toContain('test/worker-routing.test.ts');
+    for (const c of BUN_RUNTIME_CANARY_TESTS) expect(routine.bunTargetFiles).toContain(c);
+
+    // Bun-sensitive or binary-triggering PR -> full
+    for (const sensitive of [
+      'scripts/run-bun-tests.mjs',
+      'test/bun-test-shim.ts',
+      'test/bun-foo.test.ts',
+      'src/adapters/backend/sandbox.ts',
+      'src/core/sandbox-network-policy.ts',
+      'src/utils/atomic-write.ts',
+      'src/im/lark/client.ts',
+      'package.json',
+      '.github/workflows/ci.yml',
+    ]) {
+      expect(matchBunFullTriggerPath(sensitive)).toBeTruthy();
+      expect(classifyBunTestMode(['src/worker.ts', sensitive]).bunMode).toBe('full');
+    }
+
+    // Empty diff -> full (fail-safe); docsOnly -> skip
+    expect(classifyBunTestMode([]).bunMode).toBe('full');
+    expect(classifyBunTestMode(['README.md'], { docsOnly: true }).bunMode).toBe('skip');
   });
 
   it.each(['bun-binary', 'bun-binary-musl', 'bun-binary-darwin'])(
