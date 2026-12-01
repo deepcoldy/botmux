@@ -96,7 +96,16 @@ export function socketProbeState(tmux, socket, env) {
     return Number.isSafeInteger(pid) && pid > 1 ? 'responding' : 'unknown';
   }
   const text = `${r.stderr ?? ''}\n${r.stdout ?? ''}`;
-  if (/no server running|can't find socket|cannot find socket|no such file or directory|connection refused|error connecting to/i.test(text)) {
+  // Permission/access errors are NOT absence proof (Kimi R8 P2-2): the socket
+  // can exist with a live server while the probe user is denied access.
+  if (/permission denied|operation not permitted|access is denied/i.test(text)) {
+    return 'unknown';
+  }
+  // Explicit, timely absence diagnostics from tmux/the OS. The bare
+  // "error connecting to" prefix is intentionally not matched (it also prefixes
+  // the permission-denied form); "no such file or directory" covers a missing
+  // socket path and "connection refused" covers a socket with no listener.
+  if (/no server running|can't find socket|cannot find socket|no such file or directory|connection refused/i.test(text)) {
     return 'not-running';
   }
   return 'unknown';
@@ -117,7 +126,13 @@ function reconcileSocketInspection(result, tmux, socket, env) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
-  if (!hasUnknown || result.killServerStatus !== 0) return result;
+  // The three-state probe is the authoritative settlement: only two consecutive
+  // EXPLICIT not-running diagnostics clear the uncertainty. A timeout /
+  // permission / unknown probe keeps the failure (fail-closed). The pass's own
+  // killServerStatus is not required here because the server may have been
+  // killed by an earlier pass (e.g. the gap-close pass on an already-dead
+  // socket returns kill-server status 1).
+  if (!hasUnknown) return result;
   let notRunningStreak = 0;
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
@@ -414,12 +429,13 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
         : now - start < LEGACY_INTENT_GRACE_MS
     );
     if (!stillStarting) {
-      // Gap-close pass only when the current reconciled result still has
-      // failures and no current server was positively handled. A result already
-      // cleaned by reconcileSocketInspection (socket probe proved death) must
-      // not be re-passed: a second kill-server on the dead socket returns
-      // status 1 and could re-add a transient inspection_unknown.
-      if (!settled && result.tmuxFailed.length > 0) {
+      // Final postcondition pass after the pending window closes (Kimi R8
+      // P2-1): an announcing client could bind the server in the gap after the
+      // last discovery and then exit. When no current server was positively
+      // handled this pass, run one more kill/discovery; reconcile the result so
+      // a dead-socket second pass's transient unknown is cleared only by an
+      // explicit not-running probe, while timeout/permission stay fail-closed.
+      if (!settled) {
         result = reconcileSocketInspection(
           killSocketOnce(tmux, socket, options, registryRoot).result,
           tmux, socket, env,
@@ -440,7 +456,13 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     result = reconcileSocketInspection(pass.result, tmux, socket, env);
     if (pass.handled) settled = true;
   }
-  return result;
+  // For the settled wrapper the authoritative outcome is the residual failure
+  // list: every unprovable state is recorded in tmuxFailed (and the three-state
+  // probe only clears explicit absence). The single-pass `ok` heuristic also
+  // keys off kill-server status/ref presence, which is muddled across multiple
+  // passes on an already-dead socket; normalize so callers (and the helper's
+  // existedBefore && !ok check) see a consistent contract.
+  return { ...result, ok: result.tmuxFailed.length === 0 };
 }
 
 function registeredSandboxScripts(root) {

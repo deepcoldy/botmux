@@ -247,6 +247,12 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const noserver = join(dir, 'tmux-noserver');
     writeFileSync(noserver, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo "no server running on ${socket}" >&2; exit 1; fi\nexit 0\n`, { mode: 0o755 });
     expect(socketProbeState(noserver, socket, env)).toBe('not-running');
+
+    // Wrapper: permission-denied diagnostic must NOT be classified as absent
+    // (Kimi R8 P2-2): access denied says nothing about server existence.
+    const denied = join(dir, 'tmux-denied');
+    writeFileSync(denied, `#!/bin/sh\nif [ "$3" = "display-message" ]; then echo "error connecting to ${socket} (Permission denied)" >&2; exit 1; fi\nexit 0\n`, { mode: 0o755 });
+    expect(socketProbeState(denied, socket, env)).toBe('unknown');
   }, 30_000);
 
   it('treats a probe timeout as unknown rather than death (Kimi R7 P2)', () => {
