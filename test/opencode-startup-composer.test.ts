@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { shouldDeferInitialPromptForArgLimit } from '../src/utils/pending-input-queue.js';
@@ -122,6 +123,40 @@ describe('OpenCode first input during startup', () => {
     expect(opencode.pty.captureViewportAsync).not.toHaveBeenCalled();
     expect(opencode.received).toEqual(['first']);
     expect(opencode.lost).toEqual(['second']);
+  });
+
+  it('consumes the same first-write check for startup commands and later ordinary input', async () => {
+    const adapter = createOpenCodeAdapter('/bin/opencode');
+    const terminal = fakeOpenCode();
+    terminal.drawComposer();
+    await adapter.waitForStartupCommandInput!(terminal.pty, () => true);
+    const captures = vi.mocked(terminal.pty.captureViewportAsync!);
+    expect(captures).toHaveBeenCalledOnce();
+    terminal.hideComposer();
+    await adapter.writeInput(terminal.pty, '/another');
+    expect(captures).toHaveBeenCalledOnce();
+  });
+
+  it.each(['generation', 'backend', 'restart'])('does not type the waiting startup command after a %s change', async change => {
+    let release!: () => void;
+    const wait = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+    const write = vi.fn();
+    const scope = {
+      lastInitConfig: { startupCommands: ['/models'] }, backend: {}, effectiveBackendType: 'tmux',
+      isRemoteBackendType: () => false, startupCommandsInProgress: false, startupCommandAckHold: null,
+      startupCommandCursor: 0, cliSpawnGeneration: 1, cliRestartInProgress: false,
+      cliAdapter: { waitForStartupCommandInput: wait }, adapterInputHandle: (be: object) => be,
+      sendRawCommandLineWithRecoveryFence: write, log: vi.fn(),
+    };
+    const running = loadWorkerFunction<() => Promise<boolean>>('runStartupCommands', scope)();
+    expect(wait).toHaveBeenCalledOnce();
+    if (change === 'generation') scope.cliSpawnGeneration++;
+    if (change === 'backend') scope.backend = {};
+    if (change === 'restart') scope.cliRestartInProgress = true;
+    release();
+    expect(await running).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(scope.startupCommandCursor).toBe(0);
   });
 
   it('still types after a bounded wait when the input box never shows up', async () => {

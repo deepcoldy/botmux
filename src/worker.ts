@@ -7048,6 +7048,11 @@ async function runStartupCommands(): Promise<boolean> {
       const be: SessionBackend | null = backend;
       if (!be || cliRestartInProgress) return false;
       const generation = cliSpawnGeneration;
+      if (startupCommandCursor === 0 && cliAdapter?.waitForStartupCommandInput) {
+        const isCurrent = () => backend === be && cliSpawnGeneration === generation && !cliRestartInProgress;
+        await cliAdapter.waitForStartupCommandInput(adapterInputHandle(be), isCurrent);
+        if (!isCurrent()) return false;
+      }
       const cmd = cmds[startupCommandCursor]!;
       let probe: (() => boolean) | undefined;
       try { probe = cliAdapter?.commandExecutionProbe?.(be, cmd); } catch { probe = undefined; }
