@@ -338,6 +338,53 @@ describe('backups next to a transcript, registered when a cut wrote them', () =>
     expect(existsSync(kept.backup)).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps an aged registration when a backup entry cannot be inspected', async () => {
+    const dataDir = tempDir();
+    const { dir, backup } = registeredPlace(dataDir, NOW - 40 * DAY);
+    ageMarkers(dataDir, NOW - 30 * DAY);
+    chmodSync(dir, 0o444);
+    try {
+      expect(readdirSync(dir)).toContain(basename(backup));
+      expect(() => lstatSync(backup)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(await pruneRewindBackupDir(dir, { now: NOW })).toEqual([]);
+      expect(await sweepRewindBackups(dataDir, { now: NOW })).toEqual([]);
+      expect(markers(dataDir)).toHaveLength(1);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(await sweepRewindBackups(dataDir, { now: NOW })).toEqual([backup]);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('restores a withdrawn registration when the recheck cannot inspect a new backup', async () => {
+    const dataDir = tempDir();
+    const { dir, backup } = registeredPlace(dataDir, NOW - 40 * DAY);
+    rmSync(backup);
+    ageMarkers(dataDir, NOW - 30 * DAY);
+    try {
+      await sweepRewindBackups(dataDir, { now: NOW, afterUnregister: () => {
+        seedBackup(dir, NOW - 40 * DAY);
+        chmodSync(dir, 0o444);
+      } });
+      expect(markers(dataDir)).toHaveLength(1);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(await sweepRewindBackups(dataDir, { now: NOW })).toEqual([backup]);
+  });
+
+  it('rediscovers a backup written when a missing registered directory is recreated', async () => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 40 * DAY);
+    rmSync(dir, { recursive: true });
+    let backup = '';
+    await sweepRewindBackups(dataDir, { now: NOW, afterUnregister: () => {
+      mkdirSync(dir);
+      backup = seedBackup(dir, NOW - 40 * DAY);
+    } });
+    expect(markers(dataDir)).toHaveLength(1);
+    expect(await sweepRewindBackups(dataDir, { now: NOW })).toEqual([backup]);
+  });
+
   it('a place registered again within the hour stays registered though it holds no backups yet', async () => {
     const dataDir = tempDir();
     const { dir, backup } = registeredPlace(dataDir, NOW - 30 * DAY);
