@@ -1,0 +1,1041 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import {
+  BINARY_TRIGGER_RULES,
+  BUN_FULL_TRIGGER_RULES,
+  BUN_RUNTIME_CANARY_TESTS,
+  DOCS_CONSISTENCY_TESTS,
+  classifyBunTestMode,
+  classifyChangedFiles,
+  classifyDocsOnlyFiles,
+  decideCiGates,
+  isDocsOnlyPath,
+  isUnitTestFilePath,
+  matchBinaryTriggerPath,
+  matchBunFullTriggerPath,
+  resolvePullRequestChangedFiles,
+} from '../scripts/ci-binary-trigger.mjs';
+import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
+
+const ROOT = resolve(import.meta.dirname, '..');
+const SCRIPT = join(ROOT, 'scripts/ci-binary-trigger.mjs');
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const GIT_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_AUTHOR_NAME: 'Test Bot',
+  GIT_AUTHOR_EMAIL: 'test@example.com',
+  GIT_COMMITTER_NAME: 'Test Bot',
+  GIT_COMMITTER_EMAIL: 'test@example.com',
+};
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    env: GIT_ENV,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function writeRel(root: string, rel: string, content: string): void {
+  const full = join(root, rel);
+  mkdirSync(join(full, '..'), { recursive: true });
+  writeFileSync(full, content, 'utf8');
+}
+
+function setupSyntheticPrRepo({
+  baseFiles = { 'src/worker.ts': 'export const v = 1;\n', 'src/core/legacy-pm2-reaper.ts': 'export const r = 1;\n' },
+  prCommits,
+  extraMasterCommits = 3,
+}: {
+  baseFiles?: Record<string, string>;
+  prCommits: Array<(work: string) => void>;
+  extraMasterCommits?: number;
+}) {
+  const root = makeTempDir('ci-binary-trigger-');
+  const remote = join(root, 'remote.git');
+  const work = join(root, 'work');
+  git(root, ['init', '--bare', remote]);
+  git(root, ['clone', remote, work]);
+  git(work, ['checkout', '-b', 'master']);
+
+  for (const [rel, content] of Object.entries(baseFiles)) writeRel(work, rel, content);
+  git(work, ['add', '-A']);
+  git(work, ['commit', '-m', 'base']);
+  git(work, ['push', 'origin', 'HEAD:refs/heads/master']);
+
+  git(work, ['checkout', '-b', 'pr']);
+  for (let i = 0; i < prCommits.length; i += 1) {
+    prCommits[i]!(work);
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-m', `pr-${i + 1}`]);
+  }
+  const headSha = git(work, ['rev-parse', 'HEAD']);
+  git(work, ['push', 'origin', 'HEAD:refs/heads/pr']);
+
+  git(work, ['checkout', 'master']);
+  for (let i = 0; i < extraMasterCommits; i += 1) {
+    // Advance master with a packaging file (package.json) to prove master-only
+    // commits between branch point and merge tip never falsely trigger a PR.
+    writeRel(work, 'package.json', `{"name":"botmux","rev":${i + 1}}\n`);
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-m', `master-${i + 1}`]);
+  }
+  const baseSha = git(work, ['rev-parse', 'HEAD']);
+  git(work, ['push', 'origin', 'HEAD:refs/heads/master']);
+
+  git(work, ['merge', '--no-ff', headSha, '-m', `Merge ${headSha} into master`]);
+  git(work, ['push', 'origin', 'HEAD:refs/pull/42/merge']);
+
+  return { root, remote, work, baseSha, headSha };
+}
+
+function checkoutDepth(root: string, remote: string, ref: string, depth: number): string {
+  const runner = join(root, `runner-d${depth}-${Math.random().toString(36).slice(2, 8)}`);
+  mkdirSync(runner, { recursive: true });
+  git(runner, ['init']);
+  git(runner, ['remote', 'add', 'origin', remote]);
+  git(runner, ['fetch', '--no-tags', '--prune', `--depth=${depth}`, 'origin', `+${ref}:refs/remotes/fetched/head`]);
+  git(runner, ['checkout', '--force', 'refs/remotes/fetched/head']);
+  return runner;
+}
+
+describe('ci-binary-trigger path classification', () => {
+  it('skips binary jobs for routine business, UI, adapter, CLI, doc, and test changes', () => {
+    const routine = [
+      'src/worker.ts',
+      'src/daemon.ts',
+      'src/cli.ts',
+      'src/dashboard.ts',
+      'src/core/worker-pool.ts',
+      'src/core/session-manager.ts',
+      'src/im/lark/card-handler.ts',
+      'src/adapters/cli/antigravity.ts',
+      'src/dashboard/web/bot-defaults-page.tsx',
+      'src/i18n/zh.ts',
+      'test/worker-routing.test.ts',
+      'docs/bun-ci-shards.md',
+      'README.md',
+    ];
+    const result = classifyChangedFiles(routine);
+    expect(result.runBinaries).toBe(false);
+    expect(result.matched).toEqual([]);
+    expect(result.changedCount).toBe(routine.length);
+  });
+
+  it.each([
+    ['package.json', 'dependencies-and-build-config'],
+    ['bun.lock', 'dependencies-and-build-config'],
+    ['bunfig.toml', 'dependencies-and-build-config'],
+    ['tsconfig.json', 'dependencies-and-build-config'],
+    ['.github/workflows/ci.yml', 'ci-and-release-workflows'],
+    ['.github/workflows/release.yml', 'ci-and-release-workflows'],
+    ['.github/actions/setup-bun/action.yml', 'ci-and-release-workflows'],
+    ['build/entitlements.mac.plist', 'ci-and-release-workflows'],
+    ['scripts/build-bun-binary.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/build-linux-glibc-baseline.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/build-dashboard.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/smoke-bun-binary.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/smoke-musl-reaper-probes.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/bun-native-embed-plugin.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/resolve-canvas-native.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/generate-dashboard-embed.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/generate-runtime-build-id.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/audit-embedded-assets.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/ci-net-retry.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/ci-binary-trigger.mjs', 'packaging-and-smoke-scripts'],
+    ['scripts/sign-macos-cli-binaries.sh', 'packaging-and-smoke-scripts'],
+    ['scripts/install-path-entry.mjs', 'packaging-and-smoke-scripts'],
+    ['src/standalone-entry.ts', 'standalone-entrypoints'],
+    ['src/worker-ipc-preload.ts', 'standalone-entrypoints'],
+    ['src/index-core-only.ts', 'standalone-entrypoints'],
+    ['src/index-supervisor.ts', 'standalone-entrypoints'],
+    ['src/index-plugin-supervisor.ts', 'standalone-entrypoints'],
+    ['src/services/statusline-command.ts', 'standalone-entrypoints'],
+    ['src/core/legacy-pm2-reaper.ts', 'standalone-runtime-and-musl'],
+    ['src/core/self-spawn.ts', 'standalone-runtime-and-musl'],
+    ['src/core/fleet-supervisor.ts', 'standalone-runtime-and-musl'],
+    ['src/core/fleet-runtime.ts', 'standalone-runtime-and-musl'],
+    ['src/core/botmux-wrapper.ts', 'standalone-runtime-and-musl'],
+    ['src/core/plugins/service-manager.ts', 'standalone-runtime-and-musl'],
+    ['src/utils/pty.ts', 'native-loaders-and-embedded-assets'],
+    ['src/adapters/backend/pty-backend.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/pty-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/screenshot-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/utils/screenshot-renderer.ts', 'native-loaders-and-embedded-assets'],
+    ['src/utils/darwin-libproc.ts', 'native-loaders-and-embedded-assets'],
+    ['src/services/sqlite-compat.ts', 'native-loaders-and-embedded-assets'],
+    ['src/dashboard/bot-onboarding.ts', 'native-loaders-and-embedded-assets'],
+    ['src/utils/install-info.ts', 'native-loaders-and-embedded-assets'],
+    ['src/utils/runtime-build-id.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/app-icon-data.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/lark-scopes.json', 'native-loaders-and-embedded-assets'],
+    ['src/utils/lark-scope-catalog.ts', 'native-loaders-and-embedded-assets'],
+    ['src/core/bytedcli-operation-catalog.ts', 'native-loaders-and-embedded-assets'],
+    ['vendor/custom.node', 'native-loaders-and-embedded-assets'],
+  ])('triggers binaries when %s changes (%s)', (file, expectedRule) => {
+    expect(matchBinaryTriggerPath(file)).toBe(expectedRule);
+    expect(classifyChangedFiles(['src/worker.ts', file]).runBinaries).toBe(true);
+  });
+
+  it('normalizes Windows separators and leading ./ prefixes', () => {
+    expect(matchBinaryTriggerPath('.\\src\\core\\legacy-pm2-reaper.ts')).toBe('standalone-runtime-and-musl');
+    expect(matchBinaryTriggerPath('./scripts/build-bun-binary.mjs')).toBe('packaging-and-smoke-scripts');
+  });
+
+  it('keeps every exact trigger path pointing to a real file in the repo', () => {
+    const exactPaths = BINARY_TRIGGER_RULES.flatMap((rule) => rule.exact);
+    const missing = exactPaths.filter((rel) => !existsSync(join(ROOT, rel)));
+    expect(missing).toEqual([]);
+  });
+});
+
+describe('ci-binary-trigger event and git diff resolution', () => {
+  it('always triggers binaries on push (master) and unknown non-PR events without calling git', () => {
+    let gitCalls = 0;
+    const runGit = () => { gitCalls += 1; return { ok: false, stdout: '', error: 'should not run' }; };
+    for (const eventName of ['push', 'workflow_dispatch', '']) {
+      const decision = decideCiGates({ eventName, runGit });
+      expect(decision.runBinaries).toBe(true);
+      expect(decision.failClosed).toBe(false);
+      expect(decision.strategy).toBe('non-pr-event');
+    }
+    expect(gitCalls).toBe(0);
+  });
+
+  it('skips binaries on a fetch-depth=2 PR merge commit when only business files change (even after master changed package.json)', () => {
+    const repo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 2;\n'),
+        (w) => writeRel(w, 'test/new-business.test.ts', 'export {};\n'),
+      ],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const decision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: runner,
+      baseRef: 'master',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(decision.runBinaries).toBe(false);
+    expect(decision.failClosed).toBe(false);
+    expect(decision.strategy).toBe('pr-merge-commit');
+    expect(decision.changedCount).toBe(2);
+  });
+
+  it('triggers binaries on a fetch-depth=2 PR merge commit when a guarded file changes or is renamed away', () => {
+    const repo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => {
+          rmSync(join(w, 'src/core/legacy-pm2-reaper.ts'));
+          writeRel(w, 'src/core/reaper-moved.ts', 'export const r = 1;\n');
+        },
+      ],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const decision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: runner,
+      baseRef: 'master',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(decision.runBinaries).toBe(true);
+    expect(decision.failClosed).toBe(false);
+    expect(decision.strategy).toBe('pr-merge-commit');
+    expect(decision.matched).toContainEqual({
+      file: 'src/core/legacy-pm2-reaper.ts',
+      rule: 'standalone-runtime-and-musl',
+    });
+  });
+
+  it('falls back to origin/<baseRef>...HEAD and <baseSha>...HEAD when checked out directly on the PR branch', () => {
+    const repo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'scripts/build-bun-binary.mjs', '// updated\n'),
+      ],
+    });
+    git(repo.work, ['checkout', 'pr']);
+    const viaOrigin = decideCiGates({
+      eventName: 'pull_request',
+      cwd: repo.work,
+      baseRef: 'master',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(viaOrigin.runBinaries).toBe(true);
+    expect(viaOrigin.failClosed).toBe(false);
+    expect(viaOrigin.strategy).toBe('origin-base-ref');
+    expect(viaOrigin.matched).toContainEqual({
+      file: 'scripts/build-bun-binary.mjs',
+      rule: 'packaging-and-smoke-scripts',
+    });
+
+    // Without origin/<baseRef>, falls back cleanly to Strategy 3 (`base-sha`).
+    const viaBaseSha = decideCiGates({
+      eventName: 'pull_request',
+      cwd: repo.work,
+      baseRef: 'nonexistent-branch',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(viaBaseSha.runBinaries).toBe(true);
+    expect(viaBaseSha.failClosed).toBe(false);
+    expect(viaBaseSha.strategy).toBe('base-sha');
+    expect(viaBaseSha.matched).toContainEqual({
+      file: 'scripts/build-bun-binary.mjs',
+      rule: 'packaging-and-smoke-scripts',
+    });
+  });
+
+  it('handles empty PR diffs and non-ASCII/spaced paths under -z without C-quoting corruption', () => {
+    const emptyRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 2;\n'),
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 1;\n'),
+      ],
+    });
+    const emptyRunner = checkoutDepth(emptyRepo.root, emptyRepo.remote, 'refs/pull/42/merge', 2);
+    const emptyDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: emptyRunner,
+      baseRef: 'master',
+      baseSha: emptyRepo.baseSha,
+      headSha: emptyRepo.headSha,
+    });
+    expect(emptyDecision.runBinaries).toBe(false);
+    expect(emptyDecision.failClosed).toBe(false);
+    expect(emptyDecision.changedCount).toBe(0);
+
+    const unicodeRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'docs/中文 说明.md', 'hello\n'),
+        (w) => writeRel(w, 'vendor/原生 模块/addon.node', 'bin'),
+      ],
+    });
+    const unicodeRunner = checkoutDepth(unicodeRepo.root, unicodeRepo.remote, 'refs/pull/42/merge', 2);
+    const unicodeDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: unicodeRunner,
+      baseRef: 'master',
+      baseSha: unicodeRepo.baseSha,
+      headSha: unicodeRepo.headSha,
+    });
+    expect(unicodeDecision.runBinaries).toBe(true);
+    expect(unicodeDecision.changedCount).toBe(2);
+    expect(unicodeDecision.matched).toContainEqual({
+      file: 'vendor/原生 模块/addon.node',
+      rule: 'native-loaders-and-embedded-assets',
+    });
+  });
+
+  it('fails closed (runBinaries=true) on fetch-depth=1 shallow checkouts or git errors', () => {
+    const repo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 2;\n'),
+      ],
+    });
+    const shallow = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 1);
+    const shallowDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: shallow,
+      baseRef: 'master',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(shallowDecision.runBinaries).toBe(true);
+    expect(shallowDecision.failClosed).toBe(true);
+    expect(shallowDecision.strategy).toBe('fail-closed');
+
+    const nonGit = makeTempDir('ci-binary-trigger-nongit-');
+    const broken = decideCiGates({
+      eventName: 'pull_request',
+      cwd: nonGit,
+      baseRef: 'master',
+      baseSha: repo.baseSha,
+      headSha: repo.headSha,
+    });
+    expect(broken.runBinaries).toBe(true);
+    expect(broken.failClosed).toBe(true);
+    expect(broken.strategy).toBe('fail-closed');
+  });
+
+  it('rejects flag-like or unsafe PR_BASE_REF values rather than passing them to git', () => {
+    const seen: string[][] = [];
+    const res = resolvePullRequestChangedFiles({
+      baseRef: '--exec=evil',
+      baseSha: 'not-a-sha',
+      headSha: '',
+      runGit: (args) => { seen.push(args); return { ok: false, stdout: '', error: 'nope' }; },
+    });
+    expect(res.ok).toBe(false);
+    expect(seen).toEqual([]);
+  });
+
+  it('writes run_binaries, docs_only, bun_mode, and targeted file list when invoked as a CLI script', () => {
+    const repo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 3;\n'),
+        (w) => writeRel(w, 'test/worker-demo.test.ts', 'export {};\n'),
+      ],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    // Node's runtime-aware runner injects `--import tsx`; resolve it from this
+    // temporary cwd without changing the repository's shared dependencies.
+    symlinkSync(join(ROOT, 'node_modules'), join(runner, 'node_modules'), 'dir');
+    const prOutput = join(repo.root, 'github-output-pr.txt');
+    const prTargets = join(repo.root, 'bun-targets.txt');
+    const prRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: prOutput,
+        BUN_TARGET_FILES_OUT: prTargets,
+      },
+    });
+    expect(prRun.status, prRun.stderr).toBe(0);
+    expect(readFileSync(prOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=targeted\n');
+    const writtenTargets = readFileSync(prTargets, 'utf8').trim().split('\n');
+    expect(writtenTargets).toContain('test/worker-demo.test.ts');
+    for (const canary of BUN_RUNTIME_CANARY_TESTS) {
+      expect(writtenTargets).toContain(canary);
+    }
+
+    const docsRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'docs-site/docs/en/slash-commands.md', '# Commands\n'),
+        (w) => writeRel(w, 'docs-site/docs/zh/slash-commands.md', '# 命令\n'),
+      ],
+    });
+    const docsRunner = checkoutDepth(docsRepo.root, docsRepo.remote, 'refs/pull/42/merge', 2);
+    symlinkSync(join(ROOT, 'node_modules'), join(docsRunner, 'node_modules'), 'dir');
+    const docsOutput = join(docsRepo.root, 'github-output-docs.txt');
+    const docsRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: docsRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: docsRepo.baseSha,
+        PR_HEAD_SHA: docsRepo.headSha,
+        GITHUB_OUTPUT: docsOutput,
+      },
+    });
+    expect(docsRun.status, docsRun.stderr).toBe(0);
+    expect(readFileSync(docsOutput, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+
+    const pushOutput = join(repo.root, 'github-output-push.txt');
+    const pushRun = spawnSyncTsScript(SCRIPT, [], {
+      cwd: docsRunner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_OUTPUT: pushOutput,
+      },
+    });
+    expect(pushRun.status, pushRun.stderr).toBe(0);
+    expect(readFileSync(pushOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
+  });
+});
+
+describe('docs-only fast-path classification and fail-open guarantees', () => {
+  it.each([
+    'README.md',
+    'README.en.md',
+    'CHANGELOG.md',
+    'CONTRIBUTING.md',
+    'SECURITY.md',
+    'LICENSE',
+    'LICENSE.md',
+    'LICENSE.txt',
+    'LICENSE-MIT',
+    'LICENSE-APACHE.txt',
+    'CLAUDE.md',
+    'AGENTS.md',
+    'CONTEXT.md',
+    'cover.svg',
+    'docs/bun-ci-shards.md',
+    'docs/design/2026-12-01-ci.md',
+    'docs/assets/demo.png',
+    'docs/assets/promo.gif',
+    'docs/assets/diagram.svg',
+    'docs/notes/guide.txt',
+    'docs-site/README.md',
+    'docs-site/docs/en/slash-commands.md',
+    'docs-site/docs/zh/slash-commands.md',
+    'docs-site/docs/en/guide.mdx',
+    'docs-site/static/img/hero.png',
+    'docs-site/static/img/video-promo.mp4',
+    'gif/demo.gif',
+    './docs/中文 说明.md',
+    '.\\docs-site\\docs\\zh\\adapters.md',
+  ])('accepts pure documentation/media path %s and keeps it disjoint from binary triggers', (file) => {
+    expect(isDocsOnlyPath(file)).toBe(true);
+    expect(matchBinaryTriggerPath(file)).toBeNull();
+  });
+
+  it.each([
+    '',
+    'src/worker.ts',
+    'src/adapters/cli/CLAUDE.md',
+    'test/e2e-browser/README.md',
+    'test/slash-commands-doc-sync.test.ts',
+    'scripts/ci-binary-trigger.mjs',
+    'packages/workflow-core/README.md',
+    'desktop/README.md',
+    'package.json',
+    'bun.lock',
+    'bunfig.toml',
+    '.github/workflows/ci.yml',
+    '.github/workflows/docs-deploy.yml',
+    'docs-site/rspress.config.ts',
+    'docs-site/package.json',
+    'docs-site/pnpm-lock.yaml',
+    'docs-site/deploy.sh',
+    'docs-site/scripts/prepare-assets.mjs',
+    'docs-site/index.html',
+    'docs/artifacts/bytedcli-managed-skills/install.py',
+    'docs/artifacts/bytedcli-managed-skills/mindai-manifest.json',
+    'docs/assets/workbench-production-e2e-results.json',
+    'docs/assets/document-ask-preview.html',
+    'docs/interactive/vc-meeting-agent/index.html',
+    'docs/foo.ts',
+    'docs/foo.tsx',
+    'docs/foo.js',
+    'docs/foo.mjs',
+    'docs/foo.cjs',
+    'docs/foo.yml',
+    'docs/foo.yaml',
+    'docs/foo.lock',
+    'README.md.ts',
+    'LICENSE.rb',
+    'LICENSE.go',
+    'LICENSE.xml',
+    'docs/../src/worker.ts',
+    '/etc/passwd',
+  ])('rejects non-doc / code / config path %j from docs-only fast-path', (file) => {
+    expect(isDocsOnlyPath(file)).toBe(false);
+  });
+
+  it('requires at least one changed file and rejects mixed doc + code diffs', () => {
+    expect(classifyDocsOnlyFiles([])).toEqual({ docsOnly: false, changedCount: 0, nonDocFiles: [] });
+    expect(classifyDocsOnlyFiles(['README.md', 'docs-site/docs/zh/slash-commands.md'])).toEqual({
+      docsOnly: true,
+      changedCount: 2,
+      nonDocFiles: [],
+    });
+    expect(classifyDocsOnlyFiles(['README.md', 'src/worker.ts'])).toEqual({
+      docsOnly: false,
+      changedCount: 2,
+      nonDocFiles: ['src/worker.ts'],
+    });
+    expect(classifyDocsOnlyFiles(['docs/guide.md', 'docs-site/rspress.config.ts'])).toEqual({
+      docsOnly: false,
+      changedCount: 2,
+      nonDocFiles: ['docs-site/rspress.config.ts'],
+    });
+  });
+
+  it('keeps every DOCS_CONSISTENCY_TESTS entry pointing to a real test file', () => {
+    expect(DOCS_CONSISTENCY_TESTS.length).toBeGreaterThanOrEqual(2);
+    const missing = DOCS_CONSISTENCY_TESTS.filter((rel) => !existsSync(join(ROOT, rel)));
+    expect(missing).toEqual([]);
+  });
+
+  it('enables docs_only on pure doc PRs and fails open on mixed PRs, renames from src/, empty diffs, master pushes, and git errors', () => {
+    // Pure docs PR (master advancing package.json in parallel must not poison the PR diff).
+    const docsRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'docs-site/docs/en/slash-commands.md', '# EN\n'),
+        (w) => writeRel(w, 'docs-site/docs/zh/slash-commands.md', '# ZH\n'),
+        (w) => writeRel(w, 'README.md', '# Botmux\n'),
+      ],
+    });
+    const docsRunner = checkoutDepth(docsRepo.root, docsRepo.remote, 'refs/pull/42/merge', 2);
+    const docsDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: docsRunner,
+      baseRef: 'master',
+      baseSha: docsRepo.baseSha,
+      headSha: docsRepo.headSha,
+    });
+    expect(docsDecision.docsOnly).toBe(true);
+    expect(docsDecision.runBinaries).toBe(false);
+    expect(docsDecision.failClosed).toBe(false);
+
+    // Master push ALWAYS runs full suite even on the same docs-only checkout.
+    const masterPush = decideCiGates({ eventName: 'push', cwd: docsRunner });
+    expect(masterPush.docsOnly).toBe(false);
+    expect(masterPush.runBinaries).toBe(true);
+
+    // Shallow depth=1 fails safe (full suite + all binaries).
+    const shallow = checkoutDepth(docsRepo.root, docsRepo.remote, 'refs/pull/42/merge', 1);
+    const shallowDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: shallow,
+      baseRef: 'master',
+      baseSha: docsRepo.baseSha,
+      headSha: docsRepo.headSha,
+    });
+    expect(shallowDecision.docsOnly).toBe(false);
+    expect(shallowDecision.runBinaries).toBe(true);
+    expect(shallowDecision.failClosed).toBe(true);
+
+    // Mixed docs + code PR runs full suite.
+    const mixedRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'README.md', '# updated\n'),
+        (w) => writeRel(w, 'src/worker.ts', 'export const v = 99;\n'),
+      ],
+    });
+    const mixedRunner = checkoutDepth(mixedRepo.root, mixedRepo.remote, 'refs/pull/42/merge', 2);
+    const mixedDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: mixedRunner,
+      baseRef: 'master',
+      baseSha: mixedRepo.baseSha,
+      headSha: mixedRepo.headSha,
+    });
+    expect(mixedDecision.docsOnly).toBe(false);
+    expect(mixedDecision.nonDocFiles).toEqual(['src/worker.ts']);
+
+    // Deleting/renaming a src file into docs/ emits src/worker.ts under --no-renames -> full suite.
+    const renameRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => {
+          rmSync(join(w, 'src/worker.ts'));
+          writeRel(w, 'docs/worker-notes.md', '# moved\n');
+        },
+      ],
+    });
+    const renameRunner = checkoutDepth(renameRepo.root, renameRepo.remote, 'refs/pull/42/merge', 2);
+    const renameDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: renameRunner,
+      baseRef: 'master',
+      baseSha: renameRepo.baseSha,
+      headSha: renameRepo.headSha,
+    });
+    expect(renameDecision.docsOnly).toBe(false);
+    expect(renameDecision.nonDocFiles).toContain('src/worker.ts');
+
+    // Empty PR diff fails open to full suite.
+    const emptyRepo = setupSyntheticPrRepo({
+      prCommits: [
+        (w) => writeRel(w, 'README.md', '# temp\n'),
+        (w) => rmSync(join(w, 'README.md')),
+      ],
+    });
+    const emptyRunner = checkoutDepth(emptyRepo.root, emptyRepo.remote, 'refs/pull/42/merge', 2);
+    const emptyDecision = decideCiGates({
+      eventName: 'pull_request',
+      cwd: emptyRunner,
+      baseRef: 'master',
+      baseSha: emptyRepo.baseSha,
+      headSha: emptyRepo.headSha,
+    });
+    expect(emptyDecision.docsOnly).toBe(false);
+    expect(emptyDecision.changedCount).toBe(0);
+  });
+});
+
+// 源码结构护栏(K4)：核对 ci.yml 中 build 输出、三个 bun-binary* job 与纯文档快速通道的依赖和触发表达式一致性。
+describe('ci.yml — binary jobs gate on build, docs-only fast-path, and parallel shard queueing', () => {
+  type CiStep = {
+    name?: string;
+    id?: string;
+    if?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    run?: string;
+    env?: Record<string, string>;
+  };
+  type CiJob = {
+    name?: string;
+    needs?: string | string[];
+    if?: string;
+    outputs?: Record<string, string>;
+    'timeout-minutes'?: number;
+    strategy?: { matrix?: { shard?: number[] } };
+    steps?: CiStep[];
+  };
+
+  const ci = parseYaml(readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8')) as {
+    jobs: Record<string, CiJob>;
+  };
+  const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+  const stepRuns = (step: CiStep | undefined, context: Record<string, unknown>) => {
+    if (!step) return false;
+    if (!step.if) return true;
+    return isTruthy(evaluateExpression(unwrap(step.if), context, { format, always: () => true }));
+  };
+  const gateSteps = (['build', 'test', 'bun-test-shards', 'bun-test'] as const).map((jobId) => {
+    const step = (ci.jobs[jobId]?.steps ?? []).find(s => s.run?.includes('ci-binary-trigger-base.mjs'));
+    expect(step, `${jobId} must use the trusted base classifier`).toBeDefined();
+    return step!;
+  });
+  const trustedGateRun = gateSteps[0]!.run!;
+
+  it('pins all four gates to the same trusted HEAD^1 classifier with fail-safe outputs', () => {
+    expect(new Set(gateSteps.map(step => step.run)).size).toBe(1);
+    expect(trustedGateRun).toContain("git show 'HEAD^1:scripts/ci-binary-trigger.mjs'");
+    expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
+    expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
+    expect(trustedGateRun).toContain('node "$RUNNER_TEMP/ci-binary-trigger-base.mjs"');
+    expect(trustedGateRun).toContain("printf 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n'");
+    expect(trustedGateRun).toContain("echo 'docs_only=false'");
+    expect(trustedGateRun).toContain("echo 'bun_mode=full'");
+    expect(trustedGateRun).not.toContain('node scripts/ci-binary-trigger.mjs');
+  });
+
+  it('executes the base classifier instead of the PR classifier and fails closed on an unverified merge', () => {
+    const classifier = (label: string, output: string) => [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(process.env.GITHUB_OUTPUT, ${JSON.stringify(output)});`,
+      `console.log(${JSON.stringify(label)});`,
+      '',
+    ].join('\n');
+    const oldBase = classifier('BASE_WITHOUT_DOCS_OUTPUT', 'run_binaries=false\n');
+    const untrustedHead = classifier('PR_UNTRUSTED_CLASSIFIER', 'run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+    const repo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': oldBase },
+      prCommits: [(work) => {
+        writeRel(work, 'scripts/ci-binary-trigger.mjs', untrustedHead);
+        writeRel(work, 'README.md', '# docs\n');
+      }],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const output = join(repo.root, 'trusted-gate-output.txt');
+    const stdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: output,
+        RUNNER_TEMP: makeTempDir('ci-trusted-gate-runner-temp-'),
+      },
+    });
+    expect(stdout).toContain('BASE_WITHOUT_DOCS_OUTPUT');
+    expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
+    // The base predates docs_only / bun_mode: absence must become explicit full-CI values.
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=false\nbun_mode=full\n');
+
+    const fallbackOutput = join(repo.root, 'unverified-gate-output.txt');
+    execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: '0'.repeat(40),
+        GITHUB_OUTPUT: fallbackOutput,
+        RUNNER_TEMP: makeTempDir('ci-unverified-gate-runner-temp-'),
+      },
+    });
+    expect(readFileSync(fallbackOutput, 'utf8')).toBe('run_binaries=true\ndocs_only=false\nbun_mode=full\n');
+  });
+
+  it('allows a trusted base classifier to enable the docs-only fast-path without consulting the PR version', () => {
+    const trustedBase = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=false\\ndocs_only=true\\nbun_mode=skip\\n');",
+      "console.log('BASE_WITH_DOCS_OUTPUT');",
+      '',
+    ].join('\n');
+    const untrustedHead = [
+      "import { appendFileSync } from 'node:fs';",
+      "appendFileSync(process.env.GITHUB_OUTPUT, 'run_binaries=true\\ndocs_only=false\\nbun_mode=full\\n');",
+      "console.log('PR_UNTRUSTED_CLASSIFIER');",
+      '',
+    ].join('\n');
+    const repo = setupSyntheticPrRepo({
+      baseFiles: { 'scripts/ci-binary-trigger.mjs': trustedBase },
+      prCommits: [(work) => writeRel(work, 'scripts/ci-binary-trigger.mjs', untrustedHead)],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    const output = join(repo.root, 'trusted-docs-gate-output.txt');
+    const stdout = execFileSync('bash', ['-euc', trustedGateRun], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        GITHUB_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: output,
+        RUNNER_TEMP: makeTempDir('ci-trusted-docs-gate-runner-temp-'),
+      },
+    });
+    expect(stdout).toContain('BASE_WITH_DOCS_OUTPUT');
+    expect(stdout).not.toContain('PR_UNTRUSTED_CLASSIFIER');
+    expect(readFileSync(output, 'utf8')).toBe('run_binaries=false\ndocs_only=true\nbun_mode=skip\n');
+  });
+
+  it('computes run_binaries and docs_only inside build using fetch-depth: 2 and audits domains on docs-only PRs', () => {
+    const build = ci.jobs.build;
+    expect(build).toBeDefined();
+    const checkout = (build.steps ?? []).find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(checkout?.with?.['fetch-depth']).toBe(2);
+
+    const gate = (build.steps ?? []).find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
+    expect(gate?.id).toBeTruthy();
+    expect(build.outputs?.run_binaries).toBe(`\${{ steps.${gate!.id}.outputs.run_binaries }}`);
+    expect(build.outputs?.docs_only).toBe(`\${{ steps.${gate!.id}.outputs.docs_only }}`);
+
+    const domainAudit = (build.steps ?? []).find((s) => s.run?.includes('scripts/audit-public-domains.mjs'));
+    const fullBuild = (build.steps ?? []).find((s) => s.run?.trim() === 'bun run build');
+    const workflowCore = (build.steps ?? []).find((s) => s.run?.trim() === 'bun run workflow-core:test');
+    expect(domainAudit).toBeDefined();
+    expect(fullBuild).toBeDefined();
+    expect(workflowCore).toBeDefined();
+
+    const ctx = (docsOnly: string) => ({ steps: { [gate!.id!]: { outputs: { docs_only: docsOnly } } } });
+    expect(stepRuns(domainAudit, ctx('true'))).toBe(true);
+    expect(stepRuns(fullBuild, ctx('true'))).toBe(false);
+    expect(stepRuns(workflowCore, ctx('true'))).toBe(false);
+
+    for (const nonDocs of ['false', '']) {
+      expect(stepRuns(domainAudit, ctx(nonDocs))).toBe(false);
+      expect(stepRuns(fullBuild, ctx(nonDocs))).toBe(true);
+      expect(stepRuns(workflowCore, ctx(nonDocs))).toBe(true);
+    }
+  });
+
+  it('keeps test and bun-test-shards parallel with build (no needs: build) and evaluates docs-only fast-path per shard', () => {
+    // Design invariant: test and bun-test-shards MUST NOT wait on build, or code
+    // PRs suffer a second runner-queue wait after build completes.
+    expect(ci.jobs.test.needs).toBeUndefined();
+    expect(ci.jobs['bun-test-shards'].needs).toBeUndefined();
+
+    // Vitest shards
+    const testSteps = ci.jobs.test.steps ?? [];
+    const testCheckout = testSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(testCheckout?.with?.['fetch-depth']).toBe(2);
+    const testGate = testSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
+    expect(testGate?.id).toBeTruthy();
+
+    const setupBun = testSteps.find((s) => s.uses === './.github/actions/setup-bun');
+    const bunInstall = testSteps.find((s) => s.run?.includes('bun install --frozen-lockfile'));
+    const buildStep = testSteps.find((s) => s.run?.trim() === 'bun run build');
+    const docTests = testSteps.find((s) => s.name?.includes('Doc consistency tests'));
+    const unitShard = testSteps.find((s) => s.run?.includes('--shard='));
+    expect(docTests?.run).toBeTruthy();
+    for (const docTest of DOCS_CONSISTENCY_TESTS) {
+      expect(docTests!.run).toContain(docTest);
+    }
+
+    const testCtx = (docsOnly: string, shard: number) => ({
+      steps: { [testGate!.id!]: { outputs: { docs_only: docsOnly } } },
+      matrix: { shard },
+    });
+    // Shard 1 on docs-only PR: installs deps and runs all doc consistency tests, skips build & full shard.
+    expect(stepRuns(setupBun, testCtx('true', 1))).toBe(true);
+    expect(stepRuns(bunInstall, testCtx('true', 1))).toBe(true);
+    expect(stepRuns(buildStep, testCtx('true', 1))).toBe(false);
+    expect(stepRuns(docTests, testCtx('true', 1))).toBe(true);
+    expect(stepRuns(unitShard, testCtx('true', 1))).toBe(false);
+
+    // Shards 2 & 3 on docs-only PR: skip bun setup/install/build/tests completely.
+    for (const shard of [2, 3]) {
+      expect(stepRuns(setupBun, testCtx('true', shard))).toBe(false);
+      expect(stepRuns(bunInstall, testCtx('true', shard))).toBe(false);
+      expect(stepRuns(buildStep, testCtx('true', shard))).toBe(false);
+      expect(stepRuns(docTests, testCtx('true', shard))).toBe(false);
+      expect(stepRuns(unitShard, testCtx('true', shard))).toBe(false);
+    }
+
+    // Normal PR / master push / fail-open empty output: all 3 shards run full suite.
+    for (const nonDocs of ['false', '']) {
+      for (const shard of [1, 2, 3]) {
+        expect(stepRuns(setupBun, testCtx(nonDocs, shard))).toBe(true);
+        expect(stepRuns(bunInstall, testCtx(nonDocs, shard))).toBe(true);
+        expect(stepRuns(buildStep, testCtx(nonDocs, shard))).toBe(true);
+        expect(stepRuns(docTests, testCtx(nonDocs, shard))).toBe(false);
+        expect(stepRuns(unitShard, testCtx(nonDocs, shard))).toBe(true);
+      }
+    }
+
+    // Bun shards + aggregator
+    const bunSteps = ci.jobs['bun-test-shards'].steps ?? [];
+    const bunCheckout = bunSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(bunCheckout?.with?.['fetch-depth']).toBe(2);
+    const bunGate = bunSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
+    expect(bunGate?.id).toBeTruthy();
+    expect(bunGate?.env?.BUN_TARGET_FILES_OUT).toBe('${{ runner.temp }}/bun-target-files.txt');
+
+    const bunInstallStep = bunSteps.find((s) => s.run?.includes('bun install --frozen-lockfile'));
+    const bunTargetedStep = bunSteps.find((s) => s.run?.includes('--files-from'));
+    const bunSuiteStep = bunSteps.find((s) => s.run?.includes('--shard='));
+    const bunUploadStep = bunSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
+    expect(bunTargetedStep).toBeDefined();
+    expect(bunSuiteStep).toBeDefined();
+
+    const bunCtx = (docsOnly: string, bunMode: string, shard: number) => ({
+      steps: { [bunGate!.id!]: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+      matrix: { shard },
+    });
+
+    // Docs-only PR skips both shards completely.
+    for (const shard of [1, 2]) {
+      expect(stepRuns(bunInstallStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunTargetedStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunSuiteStep, bunCtx('true', 'skip', shard))).toBe(false);
+      expect(stepRuns(bunUploadStep, bunCtx('true', 'skip', shard))).toBe(false);
+    }
+
+    // Targeted PR: shard 1 installs/builds and runs targeted tests only; shard 2 exits immediately.
+    expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 1))).toBe(true);
+    expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 1))).toBe(false);
+    expect(stepRuns(bunInstallStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunTargetedStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunSuiteStep, bunCtx('false', 'targeted', 2))).toBe(false);
+    expect(stepRuns(bunUploadStep, bunCtx('false', 'targeted', 2))).toBe(false);
+
+    // Full mode (master push / sensitive PR / fail-open empty output): both shards run full suite + upload timings.
+    for (const [docsOnly, bunMode] of [['false', 'full'], ['false', ''], ['', '']] as const) {
+      for (const shard of [1, 2]) {
+        expect(stepRuns(bunInstallStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+        expect(stepRuns(bunTargetedStep, bunCtx(docsOnly, bunMode, shard))).toBe(false);
+        expect(stepRuns(bunSuiteStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+        expect(stepRuns(bunUploadStep, bunCtx(docsOnly, bunMode, shard))).toBe(true);
+      }
+    }
+
+    // Aggregator `bun-test` checks out with fetch-depth: 2 and skips download/merge/upload on docs-only or targeted PRs.
+    const aggSteps = ci.jobs['bun-test'].steps ?? [];
+    const aggCheckout = aggSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(aggCheckout?.with?.['fetch-depth']).toBe(2);
+    const aggGate = aggSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
+    expect(aggGate?.id).toBeTruthy();
+    const aggDownload = aggSteps.find((s) => s.uses?.startsWith('actions/download-artifact@'));
+    const aggMerge = aggSteps.find((s) => s.run?.includes('merge-bun-test-timings.mjs'));
+    const aggUpload = aggSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
+    const aggCtx = (docsOnly: string, bunMode: string) => ({
+      steps: { [aggGate!.id!]: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+    });
+
+    for (const [docsOnly, bunMode] of [['true', 'skip'], ['false', 'targeted'], ['false', 'skip']] as const) {
+      expect(stepRuns(aggDownload, aggCtx(docsOnly, bunMode))).toBe(false);
+      expect(stepRuns(aggMerge, aggCtx(docsOnly, bunMode))).toBe(false);
+      expect(stepRuns(aggUpload, aggCtx(docsOnly, bunMode))).toBe(false);
+    }
+    for (const [docsOnly, bunMode] of [['false', 'full'], ['false', ''], ['', '']] as const) {
+      expect(stepRuns(aggDownload, aggCtx(docsOnly, bunMode))).toBe(true);
+      expect(stepRuns(aggMerge, aggCtx(docsOnly, bunMode))).toBe(true);
+      expect(stepRuns(aggUpload, aggCtx(docsOnly, bunMode))).toBe(true);
+    }
+  });
+
+  it('validates BUN_FULL_TRIGGER_RULES paths, BUN_RUNTIME_CANARY_TESTS existence, and bun_mode classification', () => {
+    const exactPaths = BUN_FULL_TRIGGER_RULES.flatMap((r) => r.exact);
+    expect(exactPaths.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+    expect(BUN_RUNTIME_CANARY_TESTS.length).toBeGreaterThanOrEqual(8);
+    expect(BUN_RUNTIME_CANARY_TESTS.filter((rel) => !existsSync(join(ROOT, rel)))).toEqual([]);
+
+    expect(isUnitTestFilePath('test/foo.test.ts')).toBe(true);
+    expect(isUnitTestFilePath('test/desktop/bar.spec.ts')).toBe(true);
+    expect(isUnitTestFilePath('test/e2e-browser/chat.test.ts')).toBe(false);
+    expect(isUnitTestFilePath('test/foo.e2e.ts')).toBe(false);
+    expect(isUnitTestFilePath('src/worker.ts')).toBe(false);
+
+    // Routine PR -> targeted (changed tests + runtime canaries)
+    const routine = classifyBunTestMode(['src/worker.ts', 'test/worker-routing.test.ts']);
+    expect(routine.bunMode).toBe('targeted');
+    expect(routine.changedUnitTests).toEqual(['test/worker-routing.test.ts']);
+    expect(routine.bunTargetFiles).toContain('test/worker-routing.test.ts');
+    for (const c of BUN_RUNTIME_CANARY_TESTS) expect(routine.bunTargetFiles).toContain(c);
+
+    // Bun-sensitive or binary-triggering PR -> full
+    for (const sensitive of [
+      'scripts/run-bun-tests.mjs',
+      'test/bun-test-shim.ts',
+      'test/bun-foo.test.ts',
+      'src/adapters/backend/sandbox.ts',
+      'src/core/sandbox-network-policy.ts',
+      'src/utils/atomic-write.ts',
+      'src/im/lark/client.ts',
+      'package.json',
+      '.github/workflows/ci.yml',
+    ]) {
+      expect(matchBunFullTriggerPath(sensitive)).toBeTruthy();
+      expect(classifyBunTestMode(['src/worker.ts', sensitive]).bunMode).toBe('full');
+    }
+
+    // Empty diff -> full (fail-safe); docsOnly -> skip
+    expect(classifyBunTestMode([]).bunMode).toBe('full');
+    expect(classifyBunTestMode(['README.md'], { docsOnly: true }).bunMode).toBe('skip');
+  });
+
+  it.each(['bun-binary', 'bun-binary-musl', 'bun-binary-darwin'])(
+    '%s depends on build and evaluates correctly across push vs pull_request',
+    (jobId) => {
+      const job = ci.jobs[jobId];
+      expect(job).toBeDefined();
+      const needs = Array.isArray(job.needs) ? job.needs : [job.needs];
+      expect(needs).toContain('build');
+      expect(job.if).toBeTruthy();
+      const rawExpr = unwrap(job.if!);
+      // Must NOT override GitHub's implicit success() check on `needs: build`, so
+      // a broken or cancelled build never spins up the 3 heavy packaging runners.
+      expect(rawExpr).not.toMatch(/\b(?:always|failure|cancelled)\s*\(/);
+
+      const evalIf = (eventName: string, runBinaries: string) => isTruthy(evaluateExpression(rawExpr, {
+        github: { event_name: eventName },
+        needs: { build: { outputs: { run_binaries: runBinaries } } },
+      }, { format }));
+
+      expect(evalIf('push', 'true')).toBe(true);
+      expect(evalIf('push', 'false')).toBe(true);
+      expect(evalIf('workflow_dispatch', 'false')).toBe(true);
+      expect(evalIf('pull_request', 'true')).toBe(true);
+      // Fail-closed: an empty or missing run_binaries output must still run binaries.
+      expect(evalIf('pull_request', '')).toBe(true);
+      expect(evalIf('pull_request', 'false')).toBe(false);
+    },
+  );
+
+  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with reduced shard counts', () => {
+    expect(ci.jobs.build.name ?? 'build').toBe('build');
+    expect(ci.jobs['test-ok']?.name).toBe('test');
+    expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
+    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2, 3]);
+    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(55);
+    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2]);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
+  });
+});

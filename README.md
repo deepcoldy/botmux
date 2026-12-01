@@ -62,6 +62,10 @@ botmux start
 
 > **Mac 用户**：[GitHub Releases](https://github.com/deepcoldy/botmux/releases) 提供已签名、公证的 Botmux Desktop DMG。当前版本首次使用仍需先按上面第 1、2 步完成一次命令行初始化；已有配置可直接打开 App。详见 [macOS 桌面版](https://deepcoldy.github.io/botmux/desktop)。
 
+### 企业微信智能机器人
+
+支持独立企业微信 WebSocket 网关，复用本机 core-only 执行层，提供私聊/群内 @ 文字连续对话，不使用话题。运行 `botmux setup`（已有机器人时先选「添加新机器人」），在「飞书应用来源」末尾的「企业微信」分区选「扫码创建新机器人」，或对已在企业微信里创建好的机器人选「手动输入 BotID/Secret」；也可在 `botmux dashboard` 的「添加机器人」里点「改为添加企业微信机器人」。再用要授权的企业微信账号私聊发送配对码，完成后自动保存配置并上线。配置与当前能力边界见 [企业微信接入](docs/wecom.md)。
+
 ## 日常能怎么用
 
 - **写代码、修问题** — 「@机器人 帮我修复这个报错，并补上测试。」进度和结果都在飞书里看，详见[实时卡片](https://deepcoldy.github.io/botmux/cards)。
@@ -73,9 +77,11 @@ botmux start
 
 ## 更多能力与文档
 
+- **本地 CLI 启动器**：通过 Dashboard 配置兼容启动器的路径与参数，保存到机器人配置并跨升级保留，详见[使用说明](docs/local-cli-launcher.md)。
+- **ByteCloud 读写身份分离**：已审计读取默认用机器账号，写入和未登记业务命令默认用当前执行人的个人授权；支持通过配置指定机器身份例外，适用于受支持的 Linux 隔离会话。详见[使用说明](docs/bytedcli-read-write-identity.md)。
 - **完整新手路径**：[文档首页](https://deepcoldy.github.io/botmux/) · [快速上手](https://deepcoldy.github.io/botmux/quickstart) · [常见问题](https://deepcoldy.github.io/botmux/faq)
 - **更多协作方式**：[多话题并行](https://deepcoldy.github.io/botmux/multi-topic) · [角色与团队](https://deepcoldy.github.io/botmux/roles) · [多人独立会话](https://deepcoldy.github.io/botmux/global-settings#xpi) · [语音总结](https://deepcoldy.github.io/botmux/voice)
-- **支持的 AI 工具**：已适配包括本地 NCA 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
+- **支持的 AI 工具**：已适配包括本地 NCA、AtomCode 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
 - **按需进阶**：[命令参考](https://deepcoldy.github.io/botmux/cli-commands) · [bots.json 配置](https://deepcoldy.github.io/botmux/bots-json) · [零注入](https://deepcoldy.github.io/botmux/bots-json#zero-prompt-injection) · [最佳实践](https://deepcoldy.github.io/botmux/best-practices) · [架构原理](https://deepcoldy.github.io/botmux/architecture)
 - **多机器与团队协作**：可自托管开源的[中心化平台](https://deepcoldy.github.io/botmux/platform)，单机使用不需要它。
 - **升级与维护**：[升级指南](https://deepcoldy.github.io/botmux/cli-commands#upgrade) · [全局设置](https://deepcoldy.github.io/botmux/global-settings) · [常见踩坑](https://deepcoldy.github.io/botmux/pitfalls)

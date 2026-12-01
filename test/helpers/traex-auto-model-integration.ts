@@ -1,11 +1,11 @@
 // Shared real-Worker/PTY fixture for the TraeX auto-model integration suites,
 // kept in one place so each suite stays well inside the bun leg's per-file wall.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, unlinkSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach } from 'vitest';
 import { nodeTsRunnerPrefix } from './ts-runner.js';
 import { workerTestModules, useWorkerTestModulesCleanup } from './worker-test-modules.js';
@@ -13,6 +13,7 @@ import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { resolveCodexRpcInput } from '../../src/services/codex-rpc-input-policy.js';
 import { killWorkerTmuxSession } from './worker-tmux-session.js';
 import { readJsonLines } from './read-json-lines.js';
+import { observedCleanupOk, observedResourcesGone, type ObservedCleanupState } from './busy-input-cleanup.js';
 import { t } from '../../src/i18n/index.js';
 import { lookupCliDisplayName } from '../../src/adapters/cli/display-names.js';
 import { traexAutoModelPolicyKey } from '../../src/services/traex-auto-model.js';
@@ -52,12 +53,14 @@ if (!modelOrderNoticeFragment) {
 export const children: ChildProcess[] = [];
 const roots: string[] = [];
 const panes: string[] = [];
+const observedPanes: Array<{ socket: string; env: NodeJS.ProcessEnv; output: string; worker: ChildProcess; messages: WorkerToDaemon[] }> = [];
 export const contractHandles: SessionContractStore[] = [];
 export const contractEvents: Promise<unknown>[] = [];
 /** Each suite registers the shared worker/pane/contract cleanup once. */
 export function useTraexAutoModelIntegrationCleanup(): void {
   useWorkerTestModulesCleanup();
   afterEach(async () => {
+    const cleanupErrors: string[] = [];
     for (const child of children.splice(0)) {
       // Host replies to messages the worker sent just before the kill may
       // still be in flight (contractEvents are awaited below).
@@ -71,9 +74,75 @@ export function useTraexAutoModelIntegrationCleanup(): void {
     for (const pane of panes.splice(0)) {
       killWorkerTmuxSession(`=${pane}`);
     }
+    for (const item of observedPanes.splice(0)) {
+      const receipts = item.messages.flatMap((message, index) => {
+        if (!['turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_execution_started', 'native_input_consumed', 'turn_terminal'].includes(message.type)) return [];
+        const value = message as any;
+        return [{ observedSequence: index + 1, type: value.type, turnId: value.turnId, dispatchAttempt: value.dispatchAttempt, errorCode: value.errorCode }];
+      });
+      writeFileSync(join(item.output, 'worker-input-events.json'), JSON.stringify(receipts, null, 2));
+      let serverPid: string | undefined;
+      let panePid: string | undefined;
+      try {
+        const target = `bmx-${item.env.BOTMUX_SESSION_ID!.slice(0, 8)}`;
+        serverPid = execFileSync('tmux', ['-L', item.socket, 'display-message', '-p', '#{pid}'], { env: item.env, timeout: 5_000 }).toString().trim();
+        panePid = execFileSync('tmux', ['-L', item.socket, 'display-message', '-p', '-t', target, '#{pane_pid}'], { env: item.env, timeout: 5_000 }).toString().trim();
+        writeFileSync(join(item.output, 'private-pane.txt'), execFileSync('tmux', ['-L', item.socket, 'capture-pane', '-p', '-t', target], { env: item.env, timeout: 5_000 }));
+      } catch { /* startup may have failed before pane creation */ }
+      const result: ObservedCleanupState & Record<string, unknown> = { workerPid: item.worker.pid, workerExitCode: item.worker.exitCode, workerSignal: item.worker.signalCode };
+      const socket = join(item.env.TMUX_TMPDIR!, `tmux-${process.getuid!()}`, item.socket);
+      result.socketPath = socket;
+      const ready = readJsonLines(join(item.output, 'cli.jsonl')).find((event: any) => event.type === 'ready') as any;
+      const processState = (pid?: string | number) => {
+        if (!pid) return 'not_started';
+        try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[0]; }
+        catch { return 'absent'; }
+      };
+      const refresh = () => {
+        result.serverState = processState(serverPid);
+        result.paneState = processState(panePid);
+        result.cliState = ready ? processState(ready.pid) : undefined;
+        if (existsSync(socket) && ['absent', 'Z'].includes(result.serverState as string)) {
+          try {
+            const stat = lstatSync(socket);
+            if (stat.isSocket() && stat.uid === process.getuid!()) unlinkSync(socket);
+          } catch { /* another cleanup pass may already have removed it */ }
+        }
+        result.socketAbsent = !existsSync(socket);
+      };
+      // A busy private server can answer after the first 5s client timeout. Retry
+      // once and poll actual process/socket state; never hide a surviving resource.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        result.stopAttempts = attempt + 1;
+        try {
+          execFileSync('tmux', ['-L', item.socket, 'kill-server'], { env: item.env, stdio: 'pipe', timeout: 5_000 });
+          result.serverStopped = true;
+          delete result.error;
+        } catch (error) {
+          result.serverStopped = false;
+          result.error = String((error as any).stderr || error);
+        }
+        for (let poll = 0; poll < 100; poll++) {
+          refresh();
+          if (observedResourcesGone(result)) break;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (observedResourcesGone(result)) {
+          result.serverStopped = true;
+          break;
+        }
+      }
+      refresh();
+      if (observedResourcesGone(result)) result.serverStopped = true;
+      result.serverPid = serverPid;
+      result.panePid = panePid;
+      writeFileSync(join(item.output, 'cleanup.json'), JSON.stringify(result, null, 2));
+      if (!observedCleanupOk(result)) cleanupErrors.push(`${item.socket}: ${JSON.stringify(result)}`);
+    }
     await Promise.all(contractEvents.splice(0));
     for (const store of contractHandles.splice(0)) store.close();
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+    if (cleanupErrors.length) throw new Error(`Observed fixture cleanup failed:\n${cleanupErrors.join('\n')}`);
   });
 }
 
@@ -93,13 +162,14 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
-  resumeRolloutDelayMs = 0) {
+  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   roots.push(root);
+  if (observation) writeFileSync(join(root, '.zshrc'), '# Isolated test HOME: suppress first-run shell wizard.\n');
   const dataDir = join(root, 'session');
   const traeHome = join(root, '.trae');
   const cliDir = join(traeHome, 'cli');
-  const nativeId = '00000000-0000-7000-8000-000000000555';
+  const nativeId = observation ? randomUUID() : '00000000-0000-7000-8000-000000000555';
   const rollouts = join(cliDir, 'sessions', '2026', '10', '21');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(rollouts, { recursive: true });
@@ -350,6 +420,12 @@ setInterval(() => {
 }, 100);
 }
 `);
+  if (observation) {
+    const helper = fileURLToPath(new URL('./busy-input-cli.cjs', import.meta.url));
+    const launcher = `#!${nodeTsRunnerPrefix().command}\ntry { require(${JSON.stringify(helper)}).start(${JSON.stringify({ root, output: observation.output, runId: observation.runId, nativeId, dataDir, rollout: rolloutPath, history: historyPath, submissions })}); } catch (error) { require('node:fs').writeFileSync(${JSON.stringify(join(observation.output, 'cli-start-error.json'))}, JSON.stringify({ code:error.code, message:error.message })); throw error; }\n`;
+    writeFileSync(fake, launcher);
+    writeFileSync(join(observation.output, 'generated-fake-launcher.cjs'), launcher);
+  }
   chmodSync(fake, 0o755);
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
@@ -377,9 +453,10 @@ setInterval(() => {
     })}\n`);
   }
   const binary = process.env.BOTMUX_TEST_WORKER_BINARY;
+  if (observation && binary) throw new Error('busy-input observation requires the source worker bootstrap; compiled-worker mode cannot install its loader');
   const modules = workerTestModules({ forceSource: !!binary });
   const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND === 'tmux' ? 'tmux' : 'pty';
-  if (backendType === 'tmux') panes.push(`bmx-${sessionId.slice(0, 8)}`);
+  if (backendType === 'tmux' && !observation) panes.push(`bmx-${sessionId.slice(0, 8)}`);
   const options = {
     cwd: resolve('.'),
     env: { ...process.env, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
@@ -432,9 +509,20 @@ if (__realSend) process.send = function (msg, callback) {
     writeFileSync(entry, `${delayedNoticeSend}${heartbeatProbe}await import(${workerImport});
 `);
   }
+  if (observation) {
+    options.env = { ...options.env, BOTMUX_TMUX_SOCKET: observation.socket, BOTMUX_WORKER_HTTP_HOST: '127.0.0.1' } as any;
+    const backend = pathToFileURL(modules.path('adapters/backend/tmux-pipe-backend.ts')).href;
+    const observer = new URL('./busy-input-worker-observer.cjs', import.meta.url).href;
+    const network = new URL('./busy-input-network.cjs', import.meta.url).href;
+    const loader = new URL('./busy-input-loader.mjs', import.meta.url).href;
+    const observerPath = fileURLToPath(new URL('./busy-input-worker-observer.cjs', import.meta.url));
+    entry = join(root, `busy-observed-worker.${modules.scriptExtension}`);
+    writeFileSync(entry, `const {default:network}=await import(${JSON.stringify(network)});network.install(${JSON.stringify(root)},${JSON.stringify(observation.output)});const {register}=await import('node:module');register(${JSON.stringify(loader)},import.meta.url,{data:${JSON.stringify({ output: observation.output, observer: observerPath })}});const {TmuxPipeBackend}=await import(${JSON.stringify(backend)});const {default:observer}=await import(${JSON.stringify(observer)});observer.install(${JSON.stringify({ root, output: observation.output, runId: observation.runId })},TmuxPipeBackend);await import(${JSON.stringify(pathToFileURL(modules.path('worker.ts')).href)});\n`);
+  }
   const spawnWorker = () => binary ? spawn(binary, ['__worker'], options) : modules.spawn(entry, [], options);
   const child = spawnWorker();
   children.push(child);
+  if (observation) observedPanes.push({ socket: observation.socket, env: options.env, output: observation.output, worker: child, messages });
   const measurements: any[] = [];
   const hostErrors: unknown[] = [];
   const terminalDeliveries: WorkerToDaemon[] = [];
@@ -547,5 +635,5 @@ if (__realSend) process.send = function (msg, callback) {
     child.send(message);
   };
   return { child, spawnWorker, messages, wait, submissions, launches, release, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
-    sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath };
+    sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }

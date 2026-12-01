@@ -30,7 +30,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
 /** PATH can contain a DIRECTORY named `node` (mise/n layout). Directories are
@@ -175,6 +175,21 @@ export function resolveNodeExecutable(pathValue: string = process.env.PATH ?? ''
     }
   }
   return undefined;
+}
+
+/** Give host-layout tests a genuinely trusted Node installation. GitHub's
+ * toolcache can be managed with different directory ownership/permissions from
+ * a production host; the code-freezing tests must not silently depend on that
+ * runner layout. The copy has a private parent and an independent inode. */
+export function copyTrustedNodeExecutable(root: string): string {
+  const source = resolveNodeExecutable();
+  if (!source) throw new Error('node not found on PATH; cannot create a trusted Node fixture');
+  const runtimeRoot = join(root, 'trusted-runtime');
+  mkdirSync(runtimeRoot, { mode: 0o700 });
+  const target = join(runtimeRoot, 'node');
+  copyFileSync(source, target);
+  chmodSync(target, 0o700);
+  return realpathSync(target);
 }
 
 /**

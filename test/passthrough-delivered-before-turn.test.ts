@@ -43,6 +43,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } from '../src/daemon.js';
+import { setFinalOutputOriginRecorder } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -214,5 +215,27 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
       expect(saved.idleAutoCompact?.retry).toEqual(retry);
       expect(saved.idleAutoCompact?.handledIdleSince).toBeUndefined();
     }
+  });
+
+  it('marks local CLI commands noAnswerRequired while keeping model-invoking passthroughs answer-eligible', () => {
+    const ds = liveSession();
+    const recorded: Array<{ turnId: string; noAnswerRequired?: true }> = [];
+    setFinalOutputOriginRecorder((_ds, turnId, _ctx, opts) => {
+      recorded.push({ turnId, noAnswerRequired: opts?.noAnswerRequired });
+    });
+    try {
+      expect(deliverPassthrough(ds, '/clear', '/clear', 'om_root', ds.larkAppId, {
+        messageId: 'om_clear_1', senderOpenId: 'ou_user', senderIsBot: false, substitute: false,
+      })).toBe(true);
+      expect(deliverPassthrough(ds, '/compact', '/compact', 'om_root', ds.larkAppId, {
+        messageId: 'om_compact_1', senderOpenId: 'ou_user', senderIsBot: false, substitute: false,
+      })).toBe(true);
+    } finally {
+      setFinalOutputOriginRecorder(undefined);
+    }
+    expect(recorded).toEqual([
+      { turnId: 'om_clear_1', noAnswerRequired: true },
+      { turnId: 'om_compact_1', noAnswerRequired: undefined },
+    ]);
   });
 });

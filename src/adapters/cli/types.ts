@@ -3,6 +3,7 @@ import type { TriggerUserAuthConfig } from '../../services/trigger-user-auth.js'
 import type { CodexServiceTier } from '../../services/codex-service-tier.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
+import type { BackendType } from '../backend/types.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -74,6 +75,9 @@ export type SubmitRecheckResult = boolean | {
    *  (see the Codex adapter). A candidate, never a binding: callers may use it
    *  only after independently proving the observed CLI process owns it. */
   unprovenCliSessionId?: string;
+  /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
+  proveConsumed?: () => { cliSessionId?: string } | undefined;
+  settleConsumed?: () => void;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -205,6 +209,24 @@ export interface CliLaunchNotice {
   minVersion: string;
 }
 
+/** Options for {@link CliAdapter.detectModels}. */
+export interface CliModelDetectionOptions {
+  /** Effective process environment after inheritance and configured overlays. */
+  env?: NodeJS.ProcessEnv;
+  /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
+  settingsEnv?: NodeJS.ProcessEnv;
+  /** Claude only: false forbids falling back to the caller's implicit ~/.claude.
+   *  An explicit configDir remains allowed. Defaults to true for daemon probes. */
+  allowImplicitConfigRoot?: boolean;
+  /** `env` belongs to a separately launched core rather than this process:
+   *  the probe must run in it and inherit nothing from here. Set by the model
+   *  catalog when its caller probes for such a core (the WeCom Dashboard
+   *  configuration for its managed core). Adapters whose established probe
+   *  runs in this process's own environment switch to `env` only when this
+   *  is set; adapters that already use `env` may ignore it. */
+  isolatedEnv?: boolean;
+}
+
 export interface CliAdapter {
   /** Unique identifier */
   readonly id: string;
@@ -256,6 +278,12 @@ export interface CliAdapter {
      *  launch-time title flag may consume it; others should ignore it. */
     nativeSessionTitle?: string;
     botName?: string;
+    /** Resolved per-bot join bootstrap, frozen for this launch so native-title
+     * adapters can distinguish setup instructions from the first real task. */
+    groupJoinPrompt?: string;
+    /** Persisted normalized bootstrap used to recognize replay after its
+     * configured text changes between runner generations. */
+    groupJoinTitleBootstrap?: { digest: string; length: number };
     botOpenId?: string;
     /** This bot's larkAppId. Lets injectsSessionContext adapters (genius) resolve
      *  their per-bot built-in skill injection mode for the system-prompt catalog;
@@ -413,6 +441,10 @@ export interface CliAdapter {
      *  prompt files can inspect the effective environment without mutating
      *  the worker process.env. */
     env?: NodeJS.ProcessEnv;
+    /** Composed session removals applied to the inherited environment BEFORE
+     *  `env` is overlaid. Adapters that resolve a config/data home while building
+     *  argv must apply the same ordering as the eventual CLI child environment. */
+    envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
@@ -521,6 +553,26 @@ export interface CliAdapter {
     cliSessionId?: string;
   }): string | null;
 
+  /** Non-secret environment required by the local/copy-paste resume command.
+   * Callers apply it AFTER executable/wrapper decoration, so the string returned
+   * by buildResumeCommand keeps its existing grammar. `env` is the same per-bot
+   * overlay supplied to buildArgs, not a request to serialize the whole process
+   * environment. Implementations must allowlist individual location variables
+   * (never credentials/tokens) and return only those needed for resume. */
+  buildResumeCommandEnv?(opts: {
+    env?: NodeJS.ProcessEnv;
+    /** Removals applied to inherited values before the explicit `env` overlay,
+     *  matching buildArgs and the native child environment. */
+    envUnset?: readonly string[];
+  }): Readonly<Record<string, string>> | undefined;
+
+  /** Adapter-allowlisted variables that the copied/local resume shell must
+   *  actually unset, not merely leave without an assignment. */
+  buildResumeCommandEnvUnset?(opts: {
+    env?: NodeJS.ProcessEnv;
+    envUnset?: readonly string[];
+  }): readonly string[] | undefined;
+
   /** True when this adapter's `buildArgs` can only resume a PRECISE
    *  `resumeSessionId` — a resume without one silently starts a FRESH session
    *  (no `--continue` / "latest" fallback, which would risk loading a SIBLING
@@ -544,6 +596,14 @@ export interface CliAdapter {
   /** Exact active identity for a CLI which retains retired conversation DB
    * handles (Antigravity after /fork). Prefer over the generic first-FD probe. */
   resolveActiveSessionId?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined;
+
+  /** Atomic identity + provenance when the adapter has both an authoritative
+   * native stream log and weaker process/fd discovery. Cold-resume policy must
+   * fence only the latter without rejecting a later native-log `/new`. */
+  resolveActiveSessionIdObservation?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): {
+    sessionId: string;
+    source: 'native-log' | 'process-discovery';
+  } | undefined;
 
   /** True when this adapter finds the native session to resume by itself
    *  from the botmux session id (Kimi: its index + wire logs; the
@@ -590,6 +650,14 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The input may have landed but consumption is not proven yet: a read-only probe the worker
+     *  may poll later (without blocking the write path) for the same proof
+     *  `ownershipProven` would have carried. Returns the owned native session
+     *  once proven. Never re-sends input. */
+    proveConsumed?: () => { cliSessionId?: string } | undefined;
+    /** The probed input's turn reached its terminal unproven: release it so
+     *  it can no longer claim a record. */
+    settleConsumed?: () => void;
   }>;
 
   /** Press the composer's SUBMIT key once for a draft already parked in the
@@ -1112,12 +1180,13 @@ export interface CliAdapter {
    *  `modelChoices`. Contract:
    *  - MUST be fail-soft: return null on any error, timeout, or unparseable
    *    output, never throw (the caller falls back to `modelChoices`);
-   *  - MUST be self-contained: one short-lived subprocess (or pure file read)
-   *    with a tight timeout (≤10s) and a capped output buffer — catalogue
-   *    JSON can be hundreds of KB;
+   *  - MUST be self-contained: one short-lived subprocess, a pure file read, or
+   *    a short-timeout (≤10s) request to an endpoint the CLI itself is already
+   *    configured for, with a tight timeout and a capped output buffer —
+   *    catalogue JSON can be hundreds of KB;
    *  - absent = the CLI cannot enumerate its models; the picker shows
    *    `modelChoices` only. */
-  readonly detectModels?: (options?: { env?: NodeJS.ProcessEnv }) => Promise<readonly string[] | null>;
+  readonly detectModels?: (options?: CliModelDetectionOptions) => Promise<readonly string[] | null>;
 
   /** Optional richer form of {@link detectModels}. Adapters that already parse
    *  a model catalogue should implement this and derive detectModels from it,
@@ -1365,13 +1434,14 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Effective backend used to submit the session's input. */
+  backendType?: BackendType;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
   flushTrailingFinal?: boolean;
-  /** Retire a whole conversation: later explicit inputs abandon earlier pending
-   *  turns instead of confirming their waiting narration (Antigravity only). */
-  retirePendingTurns?: boolean;
+  /** Candidate observed by a quiet viewport probe (Antigravity only). */
+  expectedTrailingFinal?: { uuid: string; offset: number };
   /** Number of turns the ATTRIBUTION QUEUE currently holds as started with no
    *  terminal yet, measured by the worker immediately before the drain.
    *  Drivers whose user and final records live in SEPARATE files (doubao:
@@ -1428,7 +1498,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number): string | undefined;
   };
@@ -1465,7 +1535,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

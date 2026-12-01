@@ -28,7 +28,10 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // sameWorker(state.worker, channel) + ownsLifecycleMutation() + single-use UUID
 // activationToken; scoping it to a runtime drops pre-spawn RPC, post-spawn argv,
 // raw-input, and post-rebind deferred ACKs silently while claimOnce blocks retry.
-const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'cli_input_backlog', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted']);
+// A TRAE shared-cache wait is also pre-runtime: it reports why exec has NOT
+// happened. Accept only the current worker (and validate any queued execution);
+// the notice itself must never bind a runtime or commit an input.
+const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'cli_input_backlog', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred']);
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
 export class SessionEventGateway {

@@ -34,7 +34,7 @@ export type PlatformAuthorizationRequestResult =
   /** The platform did not take the request; nothing was sent. `guardRefused`
    * distinguishes a caller's turn fence from a platform/lookup failure so a
    * different, still-valid caller sharing the request can try on its own. */
-  | { kind: 'unavailable'; guardRefused?: true };
+  | { kind: 'unavailable'; guardRefused?: true; writeOutcomeUnknown?: true };
 
 export interface PlatformAuthorizationRequestArgs {
   botConfig: Pick<BotConfig, 'larkAppId' | 'triggerUserAuth'>;
@@ -63,7 +63,8 @@ const realDeps: Deps = {
 };
 
 /** Answers remembered per app, person, tools and scopes for a few minutes. */
-type Remembered = Extract<PlatformAuthorizationRequestResult, { kind: 'sent' | 'undeliverable' | 'request_cap' }>;
+type Remembered = Extract<PlatformAuthorizationRequestResult, { kind: 'sent' | 'undeliverable' | 'request_cap' }>
+  | {kind:'unavailable';writeOutcomeUnknown:true};
 const recent = new Map<string, { at: number; answer: Remembered }>();
 /** The request in flight per app, person, tools and scopes, shared by concurrent refusals. */
 const inFlight = new Map<string, Promise<PlatformAuthorizationRequestResult>>();
@@ -122,20 +123,23 @@ export async function askPlatformToAuthorize(
       }
       return result;
     }
-    const pending = withHardTimeout(() => ask(args, tools, scopes, d), ASK_TIMEOUT_MS)
-      .catch(() => unavailable(`no answer within ${ASK_TIMEOUT_MS}ms`));
+    let dispatched=false;
+    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, d,
+      ()=>{dispatched=true;}), ASK_TIMEOUT_MS)
+      .catch(() => unavailable(`no answer within ${ASK_TIMEOUT_MS}ms`,dispatched));
     inFlight.set(key, pending);
     let result: PlatformAuthorizationRequestResult;
     try { result = await pending; } finally {
       if (inFlight.get(key) === pending) inFlight.delete(key);
     }
-    if (result.kind === 'sent' || result.kind === 'undeliverable' || result.kind === 'request_cap') recent.set(key, { at: d.now(), answer: result });
+    if (result.kind === 'sent' || result.kind === 'undeliverable' || result.kind === 'request_cap'
+      || (result.kind === 'unavailable' && result.writeOutcomeUnknown)) recent.set(key, { at: d.now(), answer: result as Remembered });
     return result;
   }
 }
 
 async function ask(
-  args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[], d: Deps,
+  args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[], d: Deps,onDispatch:()=>void,
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -146,6 +150,7 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
+  onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
     ...(scopes.length ? { scopes } : {}),
@@ -163,13 +168,13 @@ async function ask(
     case 'not_deployed': return { kind: 'legacy' };
     case 'request_cap': return { kind: 'request_cap' };
     case 'unbound': return unavailable('machine is not bound to a platform');
-    case 'failed': return unavailable(result.detail);
+    case 'failed': return unavailable(result.detail,!!result.writeOutcomeUnknown);
   }
 }
 
-function unavailable(detail: string): PlatformAuthorizationRequestResult {
+function unavailable(detail: string,writeOutcomeUnknown=false): PlatformAuthorizationRequestResult {
   logger.warn(`[platform-auth] authorization card not requested: ${detail}`);
-  return { kind: 'unavailable' };
+  return { kind: 'unavailable',...(writeOutcomeUnknown?{writeOutcomeUnknown:true as const}:{}) };
 }
 
 /** @internal test-only */

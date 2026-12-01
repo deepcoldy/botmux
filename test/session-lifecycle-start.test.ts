@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js';
 import { WorkerOwnerDiagnostics } from '../src/core/worker-owner-diagnostic.js';
 import { acceptSessionGroupTitle } from '../src/services/session-group-title.js';
+import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
 const sharedOpenMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/core/shared-thread-opening.js', () => ({
   SharedThreadClient: class {
@@ -208,10 +209,14 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
   saveFrozenCards: vi.fn(),
 }));
 
-vi.mock('../src/core/session-manager.js', () => ({
-  ensureSessionWhiteboard: vi.fn(),
-  persistStreamCardState: vi.fn(),
-}));
+vi.mock('../src/core/session-manager.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/session-manager.js')>();
+  return {
+    ensureSessionWhiteboard: vi.fn(),
+    persistStreamCardState: vi.fn(),
+    prepareFollowUpReforkInput: actual.prepareFollowUpReforkInput,
+  };
+});
 
 vi.mock('../src/core/dashboard-events.js', () => ({
   dashboardEventBus: { publish: vi.fn() },
@@ -345,6 +350,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { getBot } from '../src/bot-registry.js';
+import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
@@ -814,6 +820,7 @@ beforeEach(() => {
   vi.mocked(sessionStore.updateSessionPid).mockImplementation(() => undefined);
   tmuxProbeMock.mockReturnValue('exists');
   __testOnly_resetOrdinaryImDeliveries();
+  __testOnly_resetBytedcliWorkerRetirement();
   vi.mocked(getBot).mockImplementation(() => defaultBot());
   __testOnly_resetSessionLifecycleHooks();
   restartCounts.clear();
@@ -847,6 +854,7 @@ beforeEach(() => {
 
 afterEach(() => {
   __testOnly_setSuspendBackingVerifier();
+  __testOnly_resetBytedcliWorkerRetirement();
   delete process.env.BOTMUX_TASK_CONTINUATION_ENABLED;
   delete process.env.BOTMUX_READONLY_CONTINUATION_ENABLED;
   disposeReadonlyTaskContinuation({ sessionId: 'sid-start-test' });
@@ -1577,7 +1585,7 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
     expect(forkWorker(ds, 'first protected turn', { turnId: 'om_egress_first' }, {
       onAdmission: firstAdmission,
     })).toBe(true);
-    expect(forkWorker(ds, 'second protected turn', {
+    expect(forkWorker(ds, { content: 'second protected turn', isFollowUp: true }, {
       turnId: 'om_egress_second',
     }, { onAdmission: secondAdmission })).toBe(true);
 
@@ -1586,10 +1594,11 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
       expect.objectContaining({
         userPrompt: 'second protected turn',
         turnId: 'om_egress_second',
-        cliInput: expect.objectContaining({ content: 'second protected turn' }),
+        cliInput: expect.objectContaining({ content: 'second protected turn', isFollowUp: true }),
       }),
     ]);
     expect(secondAdmission).toHaveBeenCalledWith('deferred');
+    const queuedFollowUp = ds.session.queuedActivationTail![0]!.cliInput;
 
     finishLookup([['10.20.30.40']]);
     await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(1));
@@ -1611,6 +1620,11 @@ describe('protected HTTP egress policy freezing at worker preparation', () => {
       content: 'second protected turn',
       turnId: 'om_egress_second',
     });
+    // The live promotion stays slim; a later cold recovery of this exact queued
+    // payload restores its declarations instead of losing them at the rebuilds.
+    const cold = prepareFollowUpReforkInput(ds, queuedFollowUp);
+    expect(cold.content).toContain(`<session_id>${ds.session.sessionId}</session_id>`);
+    expect(cold.content).toContain('<botmux_formatting>');
   });
 
   it.each([true, { resume: true, turnId: 'om_dns_resume' }] as const)(
@@ -2431,6 +2445,25 @@ describe('host memory pressure worker admission', () => {
       'om_retry',
       { sourceSessionId: 'sid-start-test' },
     );
+  });
+
+  it('clears the host_memory projection when a later admission is allowed', () => {
+    checkWorkerAdmissionMock.mockReturnValueOnce({ allowed: false, reasons: ['host memory exhausted'],
+      pressure: { warnings: [] }, policy: {} } as any);
+    const ds = makeDs({ hasHistory: true, currentTurnId: 'om_memory_recovery' });
+    const waitingEvents = (): unknown[] => vi.mocked(dashboardEventBus.publish).mock.calls
+      .map(([event]) => event as any)
+      .filter(event => event.type === 'session.update' && event.body.sessionId === ds.session.sessionId
+        && Object.hasOwn(event.body.patch, 'waiting'))
+      .map(event => event.body.patch.waiting);
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toMatchObject({ reason: 'host_memory' });
+    expect(forkMock).not.toHaveBeenCalled();
+
+    forkWorker(ds, 'retry after pressure', { resume: true, turnId: 'om_memory_recovery' });
+    expect(waitingEvents().at(-1)).toBeNull();
+    expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
   it('hands blocked admission to a durable caller without a direct provider reply', () => {
@@ -3974,6 +4007,101 @@ describe('ordinary IM worker receipt acknowledgement', () => {
     await Promise.resolve();
 
     expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it.each([{ live: true }, { live: false }])('retires the exact old broker generation before replacement spawn (live old worker=$live)', async ({ live }) => {
+    const events: string[] = [];
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onWorkerGenerationRetired: async (_session, { workerGeneration }) => {
+        events.push(`retire:${workerGeneration}@${ds.workerGeneration}`);
+      },
+    });
+    const ds = makeDs();
+    ds.session.sessionId = `sid-strict-retirement-${live}`;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    forkMock.mockImplementation(() => { events.push('fork'); return makeFakeWorker(); });
+    forkWorker(ds, 'hello', false);
+    const oldWorker = forkMock.mock.results.at(-1)!.value;
+    oldWorker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    Object.assign(ds.session, { bytecloudBrokerStrict: true, bytecloudBrokerColdStart: true });
+    ds.initConfig = { ...ds.initConfig, bytedcliContainment: {} } as any;
+    if (!live) { ds.worker = null; ds.workerReady = false; }
+
+    forkWorker(ds, '', true);
+    const duplicateAdmission = vi.fn();
+    forkWorker(ds, 'second-replacement', true, { onAdmission: duplicateAdmission });
+    expect(duplicateAdmission).toHaveBeenCalledWith('rejected');
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(2));
+    expect(events).toEqual(['fork', 'retire:1@2', 'fork']);
+  });
+
+  it('does not overwrite a pending retirement when the old worker exits', async () => {
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const retired: number[] = [];
+    const firstAdmission = vi.fn(), retryAdmission = vi.fn();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onWorkerGenerationRetired: async (_session, { workerGeneration }) => {
+        retired.push(workerGeneration);
+        if (workerGeneration === 1) await cleanup;
+      },
+    });
+    const ds = makeDs(); ds.session.sessionId = 'sid-strict-retirement-exit';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    forkWorker(ds, 'hello', false);
+    const oldWorker = forkMock.mock.results.at(-1)!.value;
+    oldWorker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    Object.assign(ds.session, { bytecloudBrokerStrict: true, bytecloudBrokerColdStart: true });
+    ds.initConfig = { ...ds.initConfig, bytedcliContainment: {} } as any;
+
+    forkWorker(ds, 'first-replacement', true, { onAdmission: firstAdmission });
+    await Promise.resolve();
+    expect(firstAdmission).toHaveBeenCalledWith('deferred');
+    expect(retired).toEqual([1]);
+    oldWorker.emit('exit', 0, null);
+    release();
+    await vi.waitFor(() => expect(firstAdmission).toHaveBeenCalledWith('rejected'));
+    expect(forkMock).toHaveBeenCalledTimes(1);
+
+    forkWorker(ds, 'explicit-retry', true, { onAdmission: retryAdmission });
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(2));
+    expect(retired).toEqual([1, ds.workerGeneration - 1]);
+  });
+
+  it('settles the original replacement when runtime identity changes during cleanup', async () => {
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const admission = vi.fn();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn(),
+      onWorkerGenerationRetired: async () => cleanup,
+    });
+    const ds = makeDs(); ds.session.sessionId = 'sid-strict-retirement-takeover';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    forkWorker(ds, 'hello', false);
+    const oldWorker = forkMock.mock.results.at(-1)!.value;
+    oldWorker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    Object.assign(ds.session, { bytecloudBrokerStrict: true, bytecloudBrokerColdStart: true });
+    ds.initConfig = { ...ds.initConfig, bytedcliContainment: {} } as any;
+    forkWorker(ds, 'original-replacement', true, { onAdmission: admission });
+    await Promise.resolve();
+    setActiveSessionsRegistry(new Map());
+    release();
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledWith('rejected'));
+    expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
   it('stays silent when suspendWorker retires the worker after the turn committed', async () => {
@@ -6740,6 +6868,39 @@ describe('delivered-final failure-notice opt-in init wiring', () => {
     const init = vi.mocked(worker.send).mock.calls[0][0];
     expect(init.suppressDeliveredFinalFailureNotice).toBe(true);
     expect(ds.initConfig?.suppressDeliveredFinalFailureNotice).toBe(true);
+  });
+});
+
+describe('cold-fork follow-up declarations', () => {
+  it('restores formatting and session id on the actual resume fork payload', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'codex';
+    const payload = {
+      content: '<botmux_reminder>reply</botmux_reminder>\n\n<user_message>\ncontinue\n</user_message>',
+      isFollowUp: true as const,
+    };
+
+    forkWorker(ds, payload, { resume: true, turnId: 'om_refork_declarations' });
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.prompt).toContain('<session_id>sid-start-test</session_id>');
+    expect(init.prompt).toContain('<botmux_formatting>');
+    expect(init.prompt).toContain('continue');
+  });
+
+  it('also restores declarations when an existing session cold-forks without native resume', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const ds = makeDs();
+    ds.session.cliId = 'codex';
+    const payload = { content: 'fresh follow-up after an empty start', isFollowUp: true as const };
+
+    forkWorker(ds, payload, { resume: false, turnId: 'om_fresh_follow_up' });
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.prompt).toContain('<session_id>sid-start-test</session_id>');
+    expect(init.prompt).toContain('<botmux_formatting>');
+    expect(init.prompt).toContain(payload.content);
   });
 });
 

@@ -1,3 +1,4 @@
+import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
@@ -28,7 +29,13 @@ import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
-import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
+import { createCliAdapterSync, resolveCommandReal, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
+import { precheckTraexRuntime, traexLaunchUsesSharedRuntimeGate } from '../services/traex-runtime-gate.js';
+import { releaseDirForExecutable } from '../services/traex-runtime-snapshot.js';
+import { resolveTraexChildHome } from '../services/traex-paths.js';
+import { botInjectedEnv } from './env-policy.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
 import { isDurableArgvCliId, isExecutionPhaseConfirmedBeyondSubmitting, resolveQueuedActivationEffectiveTurn } from '../services/queued-activation-reconcile.js';
@@ -40,7 +47,8 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
-import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+export { needsFollowUpSessionIdMarker };
 import { usesLarkToolBinding } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
@@ -48,10 +56,13 @@ import {
   builtinSkillEntries,
   buildBuiltinSkillCatalogBlock,
   builtinSkillHelpPointer,
+  builtinSkillsOffered,
   chatManagerEnabledForApp,
+  nativeGatewayAskHintBlock,
   type BuiltinSkillEntry,
 } from '../skills/injection-mode.js';
 import { compactSkillTriggerSummary } from './skills/prompt.js';
+import { isNativeGatewayCoreProcess } from './runtime-mode.js';
 import { resolveConditionalLine } from '../skills/effective-builtins.js';
 import {
   getSessionPersistentBackendType,
@@ -61,6 +72,7 @@ import {
   probePersistentBackendTargets,
   persistentBackendTargetKey,
   killPersistentBackendTarget,
+  isRemoteBackendType,
   type PersistentBackendType,
 } from './persistent-backend.js';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
@@ -249,6 +261,7 @@ async function resumeRestoredPendingRepoSetup(
       anchor,
       localeForBot(ds.larkAppId),
       bot.config.worktreeMultiPicker,
+      undefined, recentRepoChoices(ds, projects),
     );
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = ds.scope === 'thread'
@@ -1495,7 +1508,7 @@ type NewTopicOpts = {
 };
 
 type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role'
-  | 'summaryMemory' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
+  | 'summaryMemory' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
   | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
@@ -1581,7 +1594,10 @@ function buildNewTopicBlocks(
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
     return [{ key: 'userMessage', text: buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments) }];
   }
-  const adapter = createCliAdapterSync(cliId, cliPathOverride);
+  const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
+    ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
+    : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, cliPathOverride);
   if (adapter.inputEnvelope === 'service-user') {
     // service-user 适配器（ebsd）自带完整外壳，不参与分块：包成单块返回，
     // join 后与历史字符串逐字一致；hook 模式下该块不在 ENVELOPE_KEYS 里，
@@ -1635,9 +1651,18 @@ function buildNewTopicBlocks(
   // help. `global` mode installs files (worker-pool ensureCliSkills) and adds
   // nothing to the prompt. Claude-family (injectsSessionContext) inject skills
   // via --plugin-dir, so they're excluded.
+  // A native gateway's core offers no built-in skills (builtinSkillsOffered):
+  // no catalog and no help pointer either.
   let skillBlock = '';
   const remoteRunnerSkillCatalog = (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
-  if (remoteRunnerSkillCatalog) {
+  if (!builtinSkillsOffered()) {
+    // Only the ask hint, for a CLI that used to learn about `botmux ask` from
+    // this catalog / help pointer or from an ask skill file in its plugin or
+    // global skills dir, and does not take questions through its own hook.
+    if (!adapter.injectsSessionContext && !adapter.asksViaHook && (adapter.skillsDir || adapter.pluginDir)) {
+      skillBlock = nativeGatewayAskHintBlock(locale);
+    }
+  } else if (remoteRunnerSkillCatalog) {
     // A Remote Runner executes in an ephemeral environment and has no host
     // skillsDir/pluginDir to discover. Force only the durable-schedule entry
     // into its opening catalog; explicit user disable still wins in
@@ -1670,7 +1695,11 @@ function buildNewTopicBlocks(
 
   const unknown = t('ai.identity.unknown', undefined, locale);
   let identityBlock = '';
-  if (botIdentity && (botIdentity.name || botIdentity.openId)) {
+  if (isNativeGatewayCoreProcess()) {
+    // Native gateway core: only a human display name, never the internal bot id
+    // or the synthetic open_id; nothing when no display name is known.
+    identityBlock = nativeGatewayIdentityBlock(botIdentity?.name, opts?.larkAppId).join('\n');
+  } else if (botIdentity && (botIdentity.name || botIdentity.openId)) {
     // No-transport (apiOnly bot / HTTP virtual chat): keep name/open_id but drop
     // the short_routing rule (--mention collaboration requirement) — same gate as
     // the routing block above and the system-prompt identity path in
@@ -1705,6 +1734,14 @@ function buildNewTopicBlocks(
     larkAppId: opts?.larkAppId,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
+  // once in their system prompt / runner instructions; inline-prompt CLIs get
+  // it once here on the opening turn (and on cold refork) instead of repeating
+  // it on every follow-up. buildBotmuxShellHints already appends the full
+  // no_local_addresses rule when hideLocalAddresses is enabled.
+  const formattingBlock = !adapter.injectsSessionContext && !noTransport && cliId !== 'mira'
+    ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale, compactTraexRpcContext ? hideLocalAddressesFor(opts?.larkAppId) : false)}</botmux_formatting>`
+    : '';
   const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = renderChatContextBlock(opts?.chatContext);
@@ -1773,6 +1810,7 @@ function buildNewTopicBlocks(
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   }
   if (summaryMemoryBlock) blocks.push({ key: 'summaryMemory', text: summaryMemoryBlock });
+  if (formattingBlock) blocks.push({ key: 'formatting', text: formattingBlock });
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
   if (groupJoinContextBlock) blocks.push({ key: 'groupJoin', text: groupJoinContextBlock });
   if (chatContextPolicyBlock) blocks.push({ key: 'chatContextPolicy', text: chatContextPolicyBlock });
@@ -2070,7 +2108,31 @@ type FollowUpOpts = {
    *  native thread already accepted happens only at the worker's RPC write
    *  edge, never in a payload that is queued, persisted or re-forked. */
   traexRpcContext?: true;
+  /** Set by `buildReforkCliInput` when re-spawning a dead/suspended worker:
+   *  for non-`injectsSessionContext` CLIs, re-declares `<botmux_formatting>`
+   *  and `<session_id>` once on the respawned turn instead of repeating them
+   *  on every ordinary live follow-up. */
+  isRefork?: boolean;
 };
+
+function followUpFormattingBlock(
+  opts: Pick<FollowUpOpts, 'cliId' | 'larkAppId' | 'locale' | 'isAdoptMode' | 'isRefork'> | undefined,
+  state: { noTransport: boolean; injectsSessionContext: boolean },
+): string {
+  if (state.noTransport || opts?.cliId === 'mira') return '';
+  const hideLocal = hideLocalAddressesFor(opts?.larkAppId);
+  if (opts?.isRefork && !opts.isAdoptMode && !state.injectsSessionContext) {
+    return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocal)}</botmux_formatting>`;
+  }
+  // Ordinary follow-ups omit the static Feishu emphasis rule (declared once at
+  // session start via system prompt or opening turn). Keep only the opt-in
+  // hideLocalAddresses one-line reminder so toggling the switch takes effect
+  // immediately on already-running sessions.
+  if (hideLocal) {
+    return `<botmux_formatting>${t('ai.followup.no_local_addresses', undefined, opts?.locale)}</botmux_formatting>`;
+  }
+  return '';
+}
 
 function buildFollowUpBlocks(
   content: string,
@@ -2105,12 +2167,17 @@ function buildFollowUpBlocks(
     larkAppId: opts?.larkAppId,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
-  const formattingBlock = opts?.cliId !== 'mira' && !noTransport
-    ? `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale, hideLocalAddressesFor(opts?.larkAppId))}</botmux_formatting>`
-    : '';
-  const skipSessionId = opts?.isAdoptMode || (opts?.cliId
-    ? createCliAdapterSync(opts.cliId, opts.cliPathOverride).injectsSessionContext
-    : false);
+  const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
+    ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
+    : opts?.cliId;
+  const injectsSessionContext = effectiveCliId
+    ? createCliAdapterSync(effectiveCliId, opts?.cliPathOverride).injectsSessionContext === true
+    : false;
+  const formattingBlock = followUpFormattingBlock(opts, { noTransport, injectsSessionContext });
+  const includeSessionId = !opts?.isAdoptMode
+    && !injectsSessionContext
+    && (opts?.isRefork === true || needsFollowUpSessionIdMarker(opts?.cliId));
+  const needsInlineCredentialBoundary = !opts?.isAdoptMode && !injectsSessionContext;
 
   // Put stable context before the user's turn. Follow the new-topic order for
   // shared blocks: stable role first, then session id. The whiteboard block is
@@ -2118,12 +2185,12 @@ function buildFollowUpBlocks(
   // before <user_message> — consistent with new-topic/refork — not after the
   // user's text. Per-turn attribution (sender/attachments/mentions) stays after.
   if (roleBlock) blocks.push({ key: 'role', text: roleBlock });
-  if (!skipSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
+  if (includeSessionId) blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   {
     const session = sessionStore.getSession(sessionId);
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
-    if (noTransport && !skipSessionId && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    if (noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2150,8 +2217,11 @@ function buildFollowUpBlocks(
     // 同样调本函数、但把 reminder 走 per-turn sidecar；只在 inline 分支 gate 会让 hook
     // 模式的续轮 reminder 从 sidecar 漏出去。哨兵语义只在本轮内容的
     // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它）。
+    // A native gateway's core: still no transport of its own, but the gateway
+    // posts the reply into a chat people read, and the turn's <botmux_task> may
+    // hand the model a delivery command — so not the program-only reminder.
     const reminderKey = noTransport
-      ? 'ai.followup.reminder_no_transport'
+      ? (isNativeGatewayCoreProcess() ? 'ai.followup.reminder_native_gateway' : 'ai.followup.reminder_no_transport')
       : hookMode
         ? 'ai.followup.reminder_hook'
         : resolveConditionalLine('ai.followup.reminder_no_resend', config.noVisibleOutputHint)
@@ -2163,8 +2233,16 @@ function buildFollowUpBlocks(
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
 
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
+  // In transcript mode the daemon automatically routes the final reply back to
+  // the session chat, so same-chat `<message_location>` is redundant noise.
+  // Cross-chat followed replies (`crossChatOrigin`) carry `<cross_chat_reply_hint>`
+  // to prevent replying to the wrong group, so they MUST be kept even in
+  // transcript or bare mode. `send` mode keeps `<message_location>` unchanged.
+  const hasCrossChatOrigin = Boolean(opts?.messageLocation?.crossChatOrigin);
   const messageLocation = renderInboundMessageLocation(opts?.messageLocation);
-  if (messageLocation && !bare) blocks.push({ key: 'messageLocation', text: messageLocation });
+  if (messageLocation && (!transcript || hasCrossChatOrigin)) {
+    blocks.push({ key: 'messageLocation', text: messageLocation });
+  }
 
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachments / mentions 块一并跳过；substitute 保留。
@@ -2656,7 +2734,7 @@ function finalizeCliTurnInput(
 }
 
 /** Follow-up counterpart of buildNewTopicCliInput. */
-export function buildFollowUpCliInput(
+function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
@@ -2726,9 +2804,10 @@ export function buildFollowUpCliInput(
     );
   }
   const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
-  const formattingBlock = sessionIsNoTransport(opts.larkAppId, opts.chatId)
-    ? ''
-    : `<botmux_formatting>${feishuReplyPresentationGuidance(opts.locale, hideLocalAddressesFor(opts.larkAppId))}</botmux_formatting>`;
+  const formattingBlock = followUpFormattingBlock(opts, {
+    noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
+    injectsSessionContext: true,
+  });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts.whiteboardId,
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
@@ -2761,6 +2840,14 @@ export function buildFollowUpCliInput(
       attachments: opts.attachments,
     }),
   }, content, opts);
+}
+
+export function buildFollowUpCliInput(
+  content: string,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): CliTurnPayload {
+  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
 }
 
 /**
@@ -2934,7 +3021,97 @@ export function buildReforkCliInput(
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
     traexRpcContext: traexRpcContextForSession(ds, opts?.cliId),
+    isRefork: true,
   });
+}
+
+function insertReforkDeclarations(content: string, declarations: readonly string[]): string {
+  if (declarations.length === 0) return content;
+  const rendered = declarations.join('\n\n');
+  // Keep stable role context first, matching buildFollowUpBlocks. All other
+  // existing blocks and the user body remain byte-identical and in place.
+  const roleClose = content.startsWith('<role') ? content.indexOf('</role>') : -1;
+  if (roleClose >= 0) {
+    const end = roleClose + '</role>'.length;
+    return `${content.slice(0, end)}\n\n${rendered}${content.slice(end)}`;
+  }
+  return `${rendered}\n\n${content}`;
+}
+
+/**
+ * Restore the once-per-process declarations on a persisted follow-up only when
+ * it is actually cold-forked. The live payload stays slim. This covers both a
+ * native resume and a fresh start of an existing/empty-started session.
+ *
+ * This boundary deliberately accepts the whole CliTurnPayload instead of
+ * rebuilding from the raw user text: queued activation, XPI and recovery records
+ * retain attachments, structured Codex input, hook envelopes and caller metadata
+ * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
+ * native commands; registry-only provider input is exact provider control text.
+ */
+export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
+  if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
+  const bot = getBot(ds.larkAppId);
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+  if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
+  const effectiveCliId = cliId === 'dsh'
+    ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
+    : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride);
+  if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
+
+  const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
+  const sessionMarker = `<session_id>${xmlEscape(ds.session.sessionId)}</session_id>`;
+  const userEnvelopeAt = input.content.indexOf('<user_message>');
+  const leading = userEnvelopeAt >= 0 ? input.content.slice(0, userEnvelopeAt) : input.content;
+  // A refork builder emits session_id first or directly after role. Restrict the
+  // idempotence check to that structural position so bare user prose quoting the
+  // same UUID cannot suppress the real declaration.
+  const hasSessionMarker = input.content.startsWith(sessionMarker)
+    || (input.content.startsWith('<role') && leading.includes(sessionMarker));
+  const formatting = followUpFormattingBlock({
+    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
+  }, { noTransport, injectsSessionContext: false });
+  const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
+  const formattingMatch = formattingPattern.exec(input.content);
+  // Only the structured header may be rewritten. Bare turns have no reliable
+  // user-body delimiter, so conservatively leave any existing formatting-shaped
+  // text untouched and prepend the full declaration when it is absent.
+  const hasHeaderFormatting = formattingMatch !== null
+    && userEnvelopeAt >= 0 && formattingMatch.index < userEnvelopeAt;
+  const hasFullFormatting = !!formatting && (userEnvelopeAt >= 0
+    ? leading.includes(formatting)
+    : input.content.includes(formatting));
+  const declarations = [
+    ...(!hasSessionMarker ? [sessionMarker] : []),
+    ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
+  ];
+  let content = insertReforkDeclarations(input.content, declarations);
+  // A non-bare live payload may carry the one-line hideLocalAddresses reminder
+  // in its structured header. Cold-fork replaces that header block with the
+  // complete declaration, never a same-shaped block inside the user body.
+  if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
+  if (content === input.content) return input;
+
+  const upgraded = { ...input, content };
+  if (ds.lastCliInput === input.content) ds.lastCliInput = content;
+  let sessionChanged = false;
+  if (ds.session.lastCliInput === input.content) {
+    ds.session.lastCliInput = content;
+    sessionChanged = true;
+  }
+  if (ds.session.queuedActivationInput === input) {
+    ds.session.queuedActivationInput = upgraded;
+    sessionChanged = true;
+  }
+  for (const entry of ds.session.queuedActivationTail ?? []) {
+    if (entry.cliInput === input) {
+      entry.cliInput = upgraded;
+      sessionChanged = true;
+    }
+  }
+  if (sessionChanged) sessionStore.updateSession(ds.session);
+  return upgraded;
 }
 
 /**
@@ -3009,7 +3186,13 @@ export function rememberLastCliInput(
   ds.suppressRecoveryCard = undefined;
   ds.lastUserPrompt = userPrompt;
   const normalized = typeof cliInput === 'string' ? { content: cliInput } : cliInput;
+  const dsInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.lastCliInput === normalized.content && ds.lastCliInputIsFollowUp === true);
+  const sessionInputIsFollowUp = normalized.isFollowUp === true
+    || (ds.session.lastCliInput === normalized.content && ds.session.lastCliInputIsFollowUp === true);
   ds.lastCliInput = normalized.content;
+  if (dsInputIsFollowUp) ds.lastCliInputIsFollowUp = true;
+  else delete ds.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.lastHookEnvelope;
   ds.lastCliInputTurnId = inputTurnId;
@@ -3033,6 +3216,8 @@ export function rememberLastCliInput(
   else delete ds.lastCodexAppInput;
   ds.session.lastUserPrompt = userPrompt;
   ds.session.lastCliInput = normalized.content;
+  if (sessionInputIsFollowUp) ds.session.lastCliInputIsFollowUp = true;
+  else delete ds.session.lastCliInputIsFollowUp;
   if (normalized.hookEnvelope) ds.session.lastHookEnvelope = normalized.hookEnvelope;
   else delete ds.session.lastHookEnvelope;
   ds.session.lastCliInputTurnId = inputTurnId;
@@ -3853,6 +4038,32 @@ export async function restoreActiveSessions(
       // patch a streaming card. Cleared on the first real CLI input.
       suppressRecoveryCard: true,
     };
+    const cancelledHeadTurnId = session.queuedActivationTurnId;
+    if (session.queuedActivationPending && cancelledHeadTurnId
+      && (session.cancelledActivationTurnIds ?? []).includes(cancelledHeadTurnId)) {
+      // Apply cancellation tombstones BEFORE any recovery callback can select
+      // this head. Then promote the next eligible tail through the normal owner.
+      session.queuedActivationPending = undefined;
+      session.queuedActivationToken = undefined;
+      session.queuedActivationInput = undefined;
+      session.queuedActivationRawInput = undefined;
+      session.queuedActivationRawTurnId = undefined;
+      session.queuedActivationTurnId = undefined;
+      session.queuedActivationDispatchAttempt = undefined;
+      session.queuedActivationResume = undefined;
+      session.queuedPrompt = undefined;
+      session.queuedCodexAppText = undefined;
+      session.queuedCodexAppMessageContext = undefined;
+      if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId) session.pendingRepoSetup = undefined;
+      if (!ds.pendingRawTurnId || ds.pendingRawTurnId === cancelledHeadTurnId) {
+        ds.pendingRawInput = undefined;
+        ds.pendingRawTurnId = undefined;
+      }
+      ds.pendingPrompt = undefined;
+      ds.initialStartPending = false;
+      sessionStore.updateSession(session);
+      if ((session.queuedActivationTail?.length ?? 0) > 0) promoteQueuedActivationTail(ds, { send: false });
+    }
     if (session.deferredScheduleRun) {
       const binding = readDeferredTopicBinding(config.session.dataDir, session.sessionId);
       if (!binding) {
@@ -3957,9 +4168,14 @@ export async function restoreActiveSessions(
       quarantineUnregisteredRestoreSession(session, 'cli_mismatch_close_failed');
       continue;
     }
-    if (!ds.session.queuedActivationPending
+    const activationTailPromotionFailed = !ds.session.queuedActivationPending
       && (ds.session.queuedActivationTail?.length ?? 0) > 0
-      && !promoteQueuedActivationTail(ds, { send: false })) {
+      && !promoteQueuedActivationTail(ds, { send: false });
+    if (activationTailPromotionFailed && hasCleanlyDrainedQueuedActivationTail(ds)) {
+      ds.quarantinedActivationTailPromotion = undefined;
+      ds.initialStartPending = false;
+      ds.initialStartClaimToken = undefined;
+    } else if (activationTailPromotionFailed) {
       // Promotion here only fails on a transient durable-write error (send:false
       // skips the worker-liveness gate, and the caller already checked a non-empty
       // tail). Throwing would drop to the isolation catch below WITHOUT registering
@@ -4283,7 +4499,7 @@ export async function restoreActiveSessions(
       // is pending), which a quarantined owner is not (its promotion failed, so
       // queuedActivationPending stayed false) — the guard rewrites the fork args
       // in that case instead.
-      const recoverExactNonCodex = ds.session.queuedActivationPending
+      const recoverExactNonCodex = hasRecoverableActivationHead(ds.session)
         && ds.session.cliId !== 'codex-app'
         && ds.session.queuedActivationInput;
       const prompt = recoverExactNonCodex || '';
@@ -5137,6 +5353,19 @@ async function buildScheduledTargetNotice(params: {
  * (#2172). Released, the session stays registered under its recovery card;
  * moving it (or rebuilding the worktree) lets the next fire resume it there.
  */
+function disarmRefusedSilentScheduledTurn(ds: DaemonSession, turnId: string): void {
+  disarmSilentScheduledTurn(ds, turnId);
+  if (ds.session.scheduledRun?.turnId === turnId) ds.session.scheduledRun = undefined;
+  if (ds.session.scheduledRuns) {
+    delete ds.session.scheduledRuns[turnId];
+    if (Object.keys(ds.session.scheduledRuns).length === 0) ds.session.scheduledRuns = undefined;
+  }
+  // recordScheduledSessionRun freezes silence durably. A refused admission has
+  // no external effect, so remove that record too rather than suppressing a
+  // later human turn (or a daemon-restart rehydration) forever.
+  sessionStore.updateSession(ds.session);
+}
+
 async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
@@ -5156,9 +5385,22 @@ export async function executeScheduledTask(
     /** Scheduler run id, kept on a hidden run so a later delivery failure can
      *  amend that run's execution-log record. */
     runId?: string;
+    /** Persisted turn id for a deferred retry. Must be reused verbatim so the
+     *  retry is the same logical turn and cannot double-deliver a target. */
+    turnId?: string;
     trigger?: 'scheduler' | 'dashboard';
+    /** Called immediately before the input is handed to a worker, after the
+     *  caller persisted the target's `dispatching` state. Returning `false`
+     *  means that durable admission did not land; the fire must stop before any
+     *  fork/send and report `deferred` instead of a false success. */
+    onBeforeDispatch?: (
+      turnId: string,
+      /** The EXACT session this target's input is being handed to. The daemon
+       *  must classify/accept by this identity, never by a guessed anchor. */
+      selectedSession?: DaemonSession,
+    ) => boolean | void | Promise<boolean | void>;
   },
-): Promise<void> {
+): Promise<'dispatched' | 'deferred' | void> {
   // Resolve which bot to use — prefer the task's original bot so replies come from
   // the same account the user set up the schedule with.
   const allBots = getAllBots();
@@ -5166,7 +5408,7 @@ export async function executeScheduledTask(
     // Expected at startup before bot configs finish loading; scheduler will
     // re-fire on the next cron tick. Not actionable.
     logger.debug('No bots configured, skipping scheduled task');
-    return;
+    return 'dispatched';
   }
   const bot = task.larkAppId
     ? allBots.find(b => b.config.larkAppId === task.larkAppId)
@@ -5254,9 +5496,21 @@ export async function executeScheduledTask(
   };
   await assertScheduledTargetCurrent(true);
 
+  // Managed TRAE runtime handoff: do not create an anchor, banner or session
+  // for a run that cannot start yet. The worker gate stays the authority
+  // immediately before exec; this read-only pre-check only parks the run early
+  // with its exact turn identity intact so the retry can deliver it exactly
+  // once. `unknown` proceeds — the worker holds the input itself. Runs on the
+  // FINAL landing point so it inspects the same session the dispatch selects.
+  const runtimeBlocker = scheduledTraexRuntimeBlocker(bot, task, larkAppId, activeSessions);
+  if (runtimeBlocker) {
+    logger.info(`[scheduler] Task "${task.name}" (${task.id}) deferred: ${runtimeBlocker}`);
+    return 'deferred';
+  }
+
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
-  const scheduledTurnId = `schedule:${task.id}:${randomUUID()}`;
+  const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
   await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
 
@@ -5270,6 +5524,141 @@ export async function executeScheduledTask(
   // Lark root is materialized only by the first successful `botmux send`.
   const silent = task.silent === true;
 
+  let dispatchPersisted = false;
+  /** A refused durable admission (the scheduler could not persist `dispatching`)
+   *  must stop this fire before any fork/send. */
+  /** Persist the target's `dispatching` state once, immediately before the
+   *  first real dispatch attempt. A later fallback within the same turn reuses
+   *  the same turn id and needs no second write. Returns false when the write
+   *  did not land; every fork/send path must then abort. */
+  const persistDispatch = async (selectedSession?: DaemonSession): Promise<boolean> => {
+    if (dispatchPersisted) return true;
+    const taskBeforeAdmission = (() => {
+      if (!runtime?.runId || !runtime.onBeforeDispatch) return undefined;
+      const current = getRuntimeTask(task.id, larkAppId);
+      // Direct callers may exercise dispatch without a scheduler claim. Once a
+      // claim exists, however, its exact identity is the cancellation fence.
+      return current?.lastRunId !== undefined ? current : undefined;
+    })();
+    const admitted = await runtime?.onBeforeDispatch?.(scheduledTurnId, selectedSession);
+    if (admitted === false) {
+      logger.warn(
+        `[scheduler] Task "${task.name}" (${task.id}) dispatch refused: `
+        + 'durable admission did not persist',
+      );
+      return false;
+    }
+    if (runtime?.runId && runtime.onBeforeDispatch) {
+      const current = getRuntimeTask(task.id, larkAppId);
+      const manualAdmission = current?.manualRunAuthorization?.runId === runtime.runId
+        || current?.manualRunRequested === true;
+      const runChanged = !!taskBeforeAdmission && (
+        !current
+        || current.lastRunId !== runtime.runId
+        || (current.lastStatus !== 'running' && current.lastStatus !== 'deferred')
+        || (!!current.untilDone && current.untilDone.status !== 'open')
+        || (!current.enabled && !manualAdmission)
+      );
+      const selectedIsLive = !selectedSession
+        || ([...activeSessions.values()].includes(selectedSession) && selectedSession.session.status !== 'closed');
+      if (runChanged || !selectedIsLive) {
+        logger.warn(
+          `[scheduler] Task "${task.name}" (${task.id}) dispatch refused after admission wait: `
+          + 'run or selected session changed before fork/send',
+        );
+        return false;
+      }
+    }
+    dispatchPersisted = true;
+    return true;
+  };
+  // ── Idempotent continuation of a staged fresh run ─────────────────────────
+  // A previous attempt created and registered this run's fresh session (and,
+  // for a loud new-topic fire, its banner/anchor) but was refused before any
+  // fork/send. Reuse that exact session instead of posting a second banner or
+  // creating a second session. Only the SAME run/turn may bypass the staged
+  // placeholder; every other `initialStartPending` owner keeps its protection.
+  if (runtime?.runId) {
+    const stagedEntry = [...activeSessions.entries()].find(([, candidate]) =>
+      candidate.initialStartPending === true
+      && candidate.session.scheduledRun?.runId === runtime.runId
+      && candidate.session.scheduledRun?.turnId === scheduledTurnId,
+    );
+    if (stagedEntry) {
+      const [stagedKey, staged] = stagedEntry;
+      // Serialize with any concurrent creator/restore of the same anchor.
+      return withActiveSessionKeyLock(activeSessions, stagedKey, async () => {
+        if (activeSessions.get(stagedKey) !== staged) {
+          throw new Error(
+            `scheduled staged session ${staged.session.sessionId} lost its active registration`,
+          );
+        }
+        try {
+          await runtime.prepareTurnIdentity?.(staged, scheduledTurnId);
+        } catch (err) {
+          // The authority was revoked between attempts; this staged session
+          // never accepted input, so retire it rather than leaving a stuck
+          // placeholder.
+          if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
+          sessionStore.closeSession(staged.session.sessionId);
+          throw err;
+        }
+        try {
+          if (!(await persistDispatch(staged))) {
+            if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
+            if (silent) disarmRefusedSilentScheduledTurn(staged, scheduledTurnId);
+            await closeSession(staged.session.sessionId);
+            return 'deferred';
+          }
+          // Re-send the ORIGINAL structured payload. A restart loses the
+          // in-memory copy, so rebuild it from the frozen task identity instead
+          // of degrading to the stored text (which drops trustedCaller).
+          const rebuildStagedInput = () => {
+            const trusted = trustedCallerForScheduledTask(task, larkAppId);
+            const effective = additionalPrompt === undefined
+              ? task.prompt
+              : `${task.prompt}\n\n${additionalPrompt}`;
+            const fire = silent
+              ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effective}`
+              : effective;
+            return buildNewTopicCliInput(
+              fire,
+              staged.session.sessionId,
+              staged.session.cliLaunchSnapshot?.cliId ?? staged.session.cliId ?? bot.config.cliId,
+              staged.session.cliLaunchSnapshot?.cliPathOverride
+                ?? staged.session.cliPathOverride
+                ?? bot.config.cliPathOverride,
+              undefined, undefined, undefined, undefined,
+              { name: bot.botName, openId: bot.botOpenId },
+              localeForBot(larkAppId),
+              undefined,
+              {
+                larkAppId,
+                chatId: task.chatId,
+                whiteboardId: staged.session.whiteboardId,
+                trustedCaller: trusted,
+                promptInjection: sessionPromptInjection(staged),
+                larkToolResume: false,
+              },
+            );
+          };
+          const stagedPrompt = staged.scheduledStagedInput ?? rebuildStagedInput();
+          refreshCliVersion(bot.config);
+          forkWorker(staged, stagedPrompt, scheduledTurnId);
+        } catch (err) {
+          if (silent) disarmSilentScheduledTurn(staged, scheduledTurnId);
+          throw err;
+        }
+        staged.initialStartPending = false;
+        staged.pendingPrompt = undefined;
+        logger.info(
+          `[scheduler] Task "${task.name}" (${task.id}) resumed staged session `
+          + `${staged.session.sessionId} after refused admission`,
+        );
+        return 'dispatched';
+      });
+    }
+  }
   const scheduledTrustedCaller = trustedCallerForScheduledTask(task, larkAppId);
   const rawTopicTitle = task.topicTitle?.trim();
   const createsOwnTopic = executionPosition === 'new-topic' || executionPosition === 'task';
@@ -5691,6 +6080,11 @@ export async function executeScheduledTask(
             // this is the steady-state path for a recurring task (first fire
             // creates the session, every later fire injects into it), so the
             // failure shape would be "worked once, silently identity-less after".
+            // A refused durable admission must stop before the IPC send.
+            if (!(await persistDispatch(existing))) {
+              if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+              return 'deferred';
+            }
             if (sendWorkerInput(
               existing,
               input,
@@ -5698,7 +6092,7 @@ export async function executeScheduledTask(
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
-              return;
+              return 'dispatched';
             }
           } catch (err: any) {
             logger.warn(`[scheduler] Live injection threw (${err.message}); cold-resuming registered session`);
@@ -5709,13 +6103,17 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
+          if (!(await persistDispatch(existing))) {
+            if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+            return 'deferred';
+          }
           forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId });
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
         logger.info(`[scheduler] Task "${task.name}" cold-resumed session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
-        return;
+        return 'dispatched';
       }
 
       // Not a resumable conversation. A daemon-command scratch has no CLI
@@ -5848,9 +6246,21 @@ export async function executeScheduledTask(
       // below receives no resume flag.
       larkToolResume: false,
     });
+    // Keep the EXACT structured payload (content + trustedCaller/linkRefs) so a
+    // refused durable admission can resume the same run/turn without losing the
+    // admitted requester provenance.
+    ds.scheduledStagedInput = prompt;
     rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId);
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);
     try {
+      if (!(await persistDispatch(ds))) {
+        // Authorization refused before any external effect: roll back the new
+        // placeholder completely so this anchor can be created cleanly later.
+        if (activeSessions.get(key) === ds) activeSessions.delete(key);
+        if (silent) disarmRefusedSilentScheduledTurn(ds, scheduledTurnId);
+        await closeSession(session.sessionId);
+        return 'deferred';
+      }
       forkWorker(ds, prompt, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
@@ -5860,8 +6270,93 @@ export async function executeScheduledTask(
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
 
-    logger.info(`[scheduler] Task "${task.name}" spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
+    logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
+    return 'dispatched';
   });
+}
+
+/**
+ * Daemon-side cheap pre-check for the managed TRAE runtime handoff.
+ *
+ * The worker gate immediately before exec remains the authority; this only
+ * avoids creating a session/anchor/banner for a run that is certain to wait.
+ * `unknown` (registry unreadable/corrupt) ALSO defers: a run whose admission
+ * cannot be proven must not be settled as dispatched. The caller keeps the
+ * original run/turn/prompt and retries once the domain is readable.
+ */
+function scheduledTraexRuntimeBlocker(
+  bot: {
+    config: Pick<
+      BotConfig,
+      'cliId' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'sandbox' | 'backendType' | 'env' | 'envUnset' | 'envPolicy'
+    >;
+  },
+  task: ScheduledTask,
+  larkAppId: string,
+  activeSessions: Map<string, DaemonSession>,
+): string | undefined {
+  // Only a RETAINED topic has a provable target before routing: its exact
+  // anchor is task.rootMessageId. New-topic / rootless task / chat top-level
+  // choose their session later; their target proof comes from the actual
+  // dispatch (onBeforeDispatch selectedSession), never from a guessed anchor.
+  if (resolveScheduledTaskExecutionPosition(task) !== 'topic' || !task.rootMessageId) {
+    return undefined;
+  }
+  const selected = activeSessions.get(sessionKey(task.rootMessageId, larkAppId));
+  const targetCliId = selected?.session.cliLaunchSnapshot?.cliId
+    ?? selected?.session.cliId
+    ?? bot.config.cliId;
+  if (targetCliId !== 'traex') return undefined;
+  // Injecting into a live worker does not start another runtime. If that worker
+  // later has to re-exec, its own final gate remains authoritative.
+  if (selected?.worker && !selected.worker.killed && selected.workerReady === true) return undefined;
+  const launchSnapshot = selected?.session.cliLaunchSnapshot;
+  const wrapperCli = launchSnapshot
+    ? launchSnapshot.wrapperCli
+    : selected?.session.wrapperCli ?? bot.config.wrapperCli;
+  const cliLaunchMode = launchSnapshot
+    ? launchSnapshot.cliLaunchMode
+    : selected?.session.cliLaunchMode ?? bot.config.cliLaunchMode;
+  // The worker does not acquire a shared-domain lease for these launch modes;
+  // the scheduler must not invent a blocker the actual dispatch will ignore.
+  if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode })) return undefined;
+  const sandbox = selected?.initConfig?.sandbox ?? selected?.session.sandbox ?? bot.config.sandbox;
+  const backendType = selected?.initConfig?.backendType ?? selected?.session.backendType
+    ?? bot.config.backendType ?? config.daemon.backendType;
+  // Scratch owns a session-private cache and remote backends do not exec in
+  // this daemon's local registry domain, exactly as in the worker gate.
+  if (sandbox === 'scratch' || isRemoteBackendType(backendType)) return undefined;
+  try {
+    const configuredPath = launchSnapshot
+      ? launchSnapshot.cliPathOverride
+      : selected?.session.cliPathOverride ?? bot.config.cliPathOverride;
+    const executablePath = resolveCommandReal(configuredPath?.trim() || 'traex');
+    // A script path is an opaque launcher just like wrapperCli. Do not hold a
+    // scheduled input on a gate its actual worker intentionally does not use.
+    if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode }, executablePath)) return undefined;
+    // Pre-check the SAME cache domain the CLI child will write. Using the
+    // daemon's ambient TRAE_HOME here would read a different domain whenever
+    // the bot has its own env.TRAE_HOME / envUnset, and could report
+    // `dispatched` while the worker actually waits in the target domain.
+    const traeHome = resolveTraexChildHome({
+      baseEnv: process.env,
+      envPolicy: bot.config.envPolicy,
+      envUnset: bot.config.envUnset,
+      perBotEnv: botInjectedEnv(bot.config.env, bot.config.envPolicy),
+    });
+    const check = precheckTraexRuntime({
+      traeHome,
+      releaseDir: releaseDirForExecutable(executablePath),
+      executablePath,
+    });
+    if (check.state === 'blocked') return check.detail;
+    if (check.state === 'unknown') return `runtime registry unavailable: ${check.detail}`;
+    return undefined;
+  } catch {
+    // A missing/unresolvable binary is the worker's error to report; it must
+    // not turn into an endless deferral here.
+    return undefined;
+  }
 }
 
 // ─── 决策看板：owner 提交的一批决定 → 管家群会话的一个回合 ─────────────────────
@@ -6468,7 +6963,7 @@ async function forkOrShowRepoCard(
     const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
     const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions()) : [];
     if (projects.length > 0) {
-      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker);
+      const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
       const { sendMessage } = await import('../im/lark/client.js');
       ds.pendingRepo = true;
       ds.pendingPrompt = userContent;

@@ -4,7 +4,13 @@ import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { askKeyFor } from './ask-persist-store.js';
-import type { AskResult, CreateAskInput } from './ask-types.js';
+import {
+  nativeGatewayExecutionEndedResult,
+  isAskResult,
+  type AskResult,
+  type CreateAskInput,
+  type PendingAsk,
+} from './ask-types.js';
 
 export interface ExplicitAskReceipt {
   version: 1;
@@ -16,7 +22,7 @@ export interface ExplicitAskReceipt {
   /** Daemon-observed origin, never supplied as authority by the caller. */
   origin?: { turnId: string; dispatchAttempt?: number; workerGeneration?: number };
   retirement?: { operationId: string; reason: string; requestedAt: number };
-  card?: { askId: string; cardMessageId?: string; cardDeliveredAt?: number };
+  card?: { askId: string; nonce?: string; cardMessageId?: string; cardDeliveredAt?: number };
 }
 
 export interface ExplicitAskControl {
@@ -47,9 +53,81 @@ function orderedJson(value: unknown): unknown {
 }
 
 function sameExplicitInvocation(left: CreateAskInput, right: CreateAskInput): boolean {
-  const { replyCardTarget: leftTarget, backendSurvivesRestart: leftBackend, ...leftIdentity } = left;
-  const { replyCardTarget: rightTarget, backendSurvivesRestart: rightBackend, ...rightIdentity } = right;
+  const { replyCardTarget: leftTarget, backendSurvivesRestart: leftBackend, nativeGatewayOrigin: leftOrigin, ...leftIdentity } = left;
+  const { replyCardTarget: rightTarget, backendSurvivesRestart: rightBackend, nativeGatewayOrigin: rightOrigin, ...rightIdentity } = right;
+  // Which execution a native gateway ask was asked in is not part of the CLI
+  // invocation: the same call may reconnect while a later execution is live,
+  // and must then get its own receipt's result, not an identity conflict.
+  if ((leftOrigin === undefined) !== (rightOrigin === undefined)) return false;
   return JSON.stringify(orderedJson(leftIdentity)) === JSON.stringify(orderedJson(rightIdentity));
+}
+
+function explicitReceiptKey(input: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>): string {
+  return createHash('sha256').update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
+}
+
+/** Display recovery only: a receipt owns the outcome after the broker handoff
+ * was released. It never grants answer authority or creates another Ask. */
+export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageId?: string): AskResult | undefined {
+  if (ask.originKind !== 'host_explicit' || ask.nativeGatewayOrigin || ask.deliveryTarget) return undefined;
+  let files: string[];
+  try {
+    // New display history carries the invocation id, so unrelated receipts never
+    // participate in this recovery. Legacy records retain the conservative scan.
+    files = ask.requestId ? [`${explicitReceiptKey({
+      larkAppId: ask.larkAppId, sessionId: ask.sessionId, requestId: ask.requestId,
+    })}.json`] : readdirSync(dir);
+  }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  let readError: unknown;
+  let ambiguousReceipt = false;
+  for (const file of files) {
+    if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+    let receipt: ExplicitAskReceipt;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid explicit Ask receipt');
+      receipt = parsed as ExplicitAskReceipt;
+    }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
+      continue;
+    }
+    if (receipt.version !== 1 || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
+      || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
+      || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
+      || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
+      || receipt.input.chatId !== ask.chatId || receipt.input.rootMessageId !== ask.rootMessageId
+      || JSON.stringify(orderedJson(receipt.input.questions)) !== JSON.stringify(orderedJson(ask.questions))) continue;
+    // New receipts bind the nonce. Older receipts must prove the same delivered
+    // message as well as the globally unique askId and frozen invocation route.
+    if (receipt.card.nonce === undefined && (!messageId || !receipt.card.cardMessageId)) {
+      // Identity matches, but delivered-card evidence is insufficient. Never let
+      // the caller misread this as an absent receipt and orphan a valid answer.
+      ambiguousReceipt = true;
+      continue;
+    }
+    if (receipt.card.nonce !== undefined ? receipt.card.nonce !== ask.nonce
+      : receipt.card.cardMessageId !== messageId) continue;
+    if (messageId && receipt.card.cardMessageId && receipt.card.cardMessageId !== messageId) continue;
+    if (!isAskResult(receipt.result, ask.questions.length)) throw new Error('Invalid explicit Ask result');
+    return receipt.result;
+  }
+  // Unrelated corrupt files must not hide an intact exact match. If no match
+  // was found, keep recovery retryable rather than inventing an orphan result.
+  if (readError) throw readError;
+  if (ambiguousReceipt) throw new Error('Explicit Ask receipt lacks delivered-card binding');
+  return undefined;
+}
+
+/** A receipt of a native gateway ask (native gateway core). That ask lived only as
+ * long as the exact HTTP turn execution that asked; a native gateway core runs
+ * no turn the gateway did not start. So such a receipt is never re-sent and
+ * never turned into a recovery turn: once no wait for it runs in this process,
+ * it records the broker's held result or, failing that, is closed as ended
+ * (see settleUnheldNativeGatewayReceipt). */
+function isNativeGatewayReceipt(receipt: ExplicitAskReceipt): boolean {
+  return receipt.input.nativeGatewayOrigin !== undefined;
 }
 
 export async function waitForExplicitAskResult(
@@ -72,7 +150,9 @@ export async function waitForExplicitAskResult(
 
 /** Explicit asks have a daemon-owned claimant, independent of the waiting CLI.
  * Keep terminal receipts until acknowledged or durably dispatched to the SAME
- * session. A stable turn key makes a lost dispatch response safe to retry. */
+ * session. A stable turn key makes a lost dispatch response safe to retry.
+ * Native gateway receipts are the exception: never re-sent, never dispatched (see
+ * isNativeGatewayReceipt). */
 export function createExplicitAskContinuation(deps: {
   dir: string;
   appId: string;
@@ -90,6 +170,7 @@ export function createExplicitAskContinuation(deps: {
   hydrateCardRoot?: (input: CreateAskInput, cardRootMessageId: string) => void;
   snapshot?: (input: CreateAskInput) => {
     askId: string;
+    nonce?: string;
     cardMessageId?: string;
     cardDeliveredAt?: number;
     result?: AskResult;
@@ -107,22 +188,40 @@ export function createExplicitAskContinuation(deps: {
    * identity; freeze it into the receipt before that handoff is released. */
   const withCard = (receipt: ExplicitAskReceipt): ExplicitAskReceipt => {
     const snapshot = deps.snapshot?.(receipt.input);
-    return snapshot ? { ...receipt, card: { askId: snapshot.askId, cardMessageId: snapshot.cardMessageId,
+    return snapshot ? { ...receipt, card: { askId: snapshot.askId, nonce: snapshot.nonce, cardMessageId: snapshot.cardMessageId,
       cardDeliveredAt: snapshot.cardDeliveredAt } } : receipt;
   };
-  const keyFor = (input: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>) => createHash('sha256')
-    .update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
+  const keyFor = explicitReceiptKey;
   const pathFor = (key: string) => join(deps.dir, `${key}.json`);
   const read = (key: string): ExplicitAskReceipt | undefined => {
-    try { return JSON.parse(readFileSync(pathFor(key), 'utf8')); }
+    let receipt: ExplicitAskReceipt | undefined;
+    try { receipt = JSON.parse(readFileSync(pathFor(key), 'utf8')); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return undefined;
     }
+    return receipt;
   };
   const write = (key: string, receipt: ExplicitAskReceipt) => {
     mkdirSync(deps.dir, { recursive: true, mode: 0o700 });
     atomicWriteFileSync(pathFor(key), JSON.stringify(receipt), { mode: 0o600, durable: true });
+  };
+  /** Settle a native gateway receipt that has no result and no running wait in this
+   * process. A terminal result the broker still holds for the same call (its
+   * receipt write failed earlier) is the real outcome and is recorded as is.
+   * Otherwise the ask is gone with its execution (the daemon restarted), and
+   * the receipt is closed with the result the daemon gives a waiter that
+   * reconnects after its turn ended. Never re-sent, never recovered. */
+  const settleUnheldNativeGatewayReceipt = (key: string, receipt: ExplicitAskReceipt): AskResult => {
+    const held = deps.snapshot?.(receipt.input)?.result;
+    if (held) {
+      write(key, withCard({ ...receipt, result: held, settledAt: now() }));
+      deps.releaseHandoff?.(receipt.input);
+      return held;
+    }
+    const result = nativeGatewayExecutionEndedResult();
+    write(key, { ...receipt, result, settledAt: now() });
+    return result;
   };
   function describe(control: Omit<ExplicitAskControl, 'origin'>): ExplicitAskReceipt {
     const key = keyFor(control);
@@ -197,6 +296,9 @@ export function createExplicitAskContinuation(deps: {
       }
       return joined;
     }
+    if (original && isNativeGatewayReceipt(original)) {
+      return Promise.resolve(settleUnheldNativeGatewayReceipt(key, original));
+    }
     if (original && deps.hasHandoff && !deps.hasHandoff(input)) {
       const result = handoffMissing();
       write(key, { ...original, result, settledAt: now() });
@@ -242,10 +344,18 @@ export function createExplicitAskContinuation(deps: {
           // A durable result makes the broker handoff redundant; this also
           // finishes a release interrupted after the receipt write.
           if (receipt.result) deps.releaseHandoff?.(receipt.input);
-          if (receipt.acknowledged || receipt.delivered || receipt.retirement && receipt.result?.kind === 'invalidated') {
+          // A settled native gateway receipt is final: kept only to answer a late
+          // reconnect of the same call, never recovered into a new turn.
+          const nativeGatewaySettled = isNativeGatewayReceipt(receipt) && receipt.result !== undefined;
+          if (receipt.acknowledged || receipt.delivered || receipt.retirement && receipt.result?.kind === 'invalidated'
+            || nativeGatewaySettled) {
             // A retirement recorded on an old settled decision restarts retention.
             const retainedSince = Math.max(receipt.settledAt ?? 0, receipt.retirement?.requestedAt ?? 0);
             if (now() - retainedSince >= CONSUMED_RECEIPT_RETENTION_MS) rmSync(pathFor(key), { force: true });
+            continue;
+          }
+          if (!receipt.result && isNativeGatewayReceipt(receipt) && !running.has(key)) {
+            settleUnheldNativeGatewayReceipt(key, receipt);
             continue;
           }
           if (!receipt.result) {
@@ -305,7 +415,17 @@ export function createExplicitAskContinuation(deps: {
     } catch (error) { deps.onError(error); }
     finally { sweeping = false; }
   }
-  return { wait, acknowledge, sweep, describe, inspect, retire };
+  /** The terminal result already recorded for this exact invocation, if any,
+   * whichever execution is live now (the execution a native gateway ask was asked in
+   * is not part of the invocation). Never registers or re-sends anything. */
+  function recordedResult(input: CreateAskInput & { requestId: string }): AskResult | undefined {
+    const receipt = read(keyFor(input));
+    if (!receipt?.result) return undefined;
+    const { nativeGatewayOrigin: _recordedOrigin, ...recorded } = receipt.input;
+    const { nativeGatewayOrigin: _claimedOrigin, ...claimed } = input;
+    return sameExplicitInvocation(recorded, claimed) ? receipt.result : undefined;
+  }
+  return { wait, acknowledge, sweep, describe, inspect, retire, recordedResult };
 }
 
 /** Whether the live session still owns an explicit Ask's routing binding. The

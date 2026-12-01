@@ -1,8 +1,9 @@
 /**
  * Authorization for runs nobody attends (scheduled turns, background jobs).
  *
- * A person who creates a schedule is offered an authorization entry for what
- * the bot will run as them ({@link offerAuthorizationAtCreation}). At fire time
+ * A person who creates a schedule is offered Lark/ByteCloud authorization
+ * entries ({@link offerAuthorizationAtCreation}). Meego is requested only for
+ * a Meego command or an explicit login. At fire time
  * nothing interactive happens: a governed command that finds no credentials is
  * refused, and the wrapper asks the daemon for the one private notice
  * ({@link requestUnattendedAuthorization}).
@@ -91,27 +92,24 @@ export interface AuthorizationEntry { provider: UnattendedProvider; url?: string
 
 /**
  * The one builder of authorization entries, used by the creation offer, the
- * unattended notice and the attended refusal: every enabled capability whose
- * credential is definitely missing, each with its link, so a person who lacks
- * several is told once. Whether a credential is missing is judged from stored
- * state; the links come from the login flows, so a Meego entry or a device
- * login link starts a login challenge (the live one is handed back until it
- * expires, so asking again mints nothing new). `known` is the provider whose
+ * unattended notice and the attended refusal: enabled Lark/ByteCloud capabilities
+ * whose credentials are definitely missing, each with its link. Meego is included
+ * only when `known` carries an actual Meego refusal; creating a schedule or
+ * requesting another provider must never start a Meego login challenge.
+ * Whether a credential is missing is judged from stored state; device login
+ * links come from the login flows. `known` is the provider whose
  * refusal led here (included without re-checking; `url` when the caller
  * already has its link); `except` leaves one provider out (the caller delivers
  * it itself).
  */
 export async function missingAuthorizationEntries(botConfig: BotConfig, openId: string, opts: {
-  known?: { provider: UnattendedProvider; url?: string | null }; except?: UnattendedProvider; tenant?: MeegoTenant;
+  known?: { provider: UnattendedProvider; url?: string | null }; except?: UnattendedProvider;
   /** The identity this person's current turn already published, per tool; when given it replaces the local login check. */
   published?: (tool: TriggerUserAuthTool) => string | undefined;
-  /** Only include Meego when explicitly opted in via `triggerUserAuth.capabilities` (or when `known.provider === 'meego'`),
-   *  avoiding unsolicited Meego pre-auth prompts for legacy `tools: ['bytedcli']` configs. */
-  explicitMeegoOnly?: boolean;
   /** Providers to omit before probing or minting login challenges (e.g. still inside creation cooldown). */
   skipProviders?: ReadonlySet<UnattendedProvider>;
 } = {}): Promise<AuthorizationEntry[]> {
-  const { known, except, published, explicitMeegoOnly, skipProviders } = opts;
+  const { known, except, published, skipProviders } = opts;
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const entries: AuthorizationEntry[] = [];
   for (const tool of TRIGGER_USER_AUTH_TOOLS) {
@@ -128,17 +126,9 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
   const includeMeego = except !== 'meego'
     && !skipProviders?.has('meego')
     && capabilityOn(botConfig.triggerUserAuth, 'meego')
-    && (!explicitMeegoOnly || known?.provider === 'meego' || botConfig.triggerUserAuth?.capabilities?.includes('meego') === true);
+    && known?.provider === 'meego';
   if (includeMeego) {
-    if (known?.provider === 'meego') entries.push({ provider: 'meego', url: known.url ?? undefined });
-    else {
-      const login = await requestMeegoLogin(openId, opts.tenant).catch(() => undefined);
-      if (login?.state === 'link') {
-        const entry: AuthorizationEntry = { provider: 'meego', url: login.authUrl };
-        entryGenerations.set(entry, snapshotNoticeGeneration(openId));
-        entries.push(entry);
-      }
-    }
+    entries.push({ provider: 'meego', url: known.url ?? undefined });
   }
   return entries;
 }
@@ -188,10 +178,6 @@ interface NoticeGenerationSnapshot {
   tenants: Map<string, number>;
 }
 const noticeGenerations = new Map<string, NoticeGenerationState>();
-/** Entries produced by a fresh Meego provider response carry the generation at
- *  that response, so a replacement challenge is not mistaken for the stale one
- *  that was invalidated earlier in the same assembly. */
-const entryGenerations = new WeakMap<AuthorizationEntry, NoticeGenerationSnapshot>();
 const tenantGenerationKey = (provider: UnattendedProvider, tenant: NoticeTenantKey) => JSON.stringify([provider, tenant]);
 
 function snapshotNoticeGeneration(openId: string): NoticeGenerationSnapshot {
@@ -243,26 +229,25 @@ interface LastSentRecord {
   tenant: NoticeTenantKey;
 }
 
-const ALL_UNATTENDED_PROVIDERS: readonly UnattendedProvider[] = [...TRIGGER_USER_AUTH_TOOLS, 'meego'];
-/** Creation offers already made per app, person, provider and Meego tenant. */
+/** Creation offers already made per app, person and Lark/ByteCloud provider. */
 const offeredAt = new Map<string, OfferRecord>();
 /** Last lapse notice per task, person, provider and Meego tenant. */
 const lastSent = new Map<string, LastSentRecord>();
 /** A creation cooldown must never outlive the link it suppresses. Longer-lived
  *  challenges are further deduplicated by their exact live URL below. */
-const CREATION_OFFER_COOLDOWN_MS: Readonly<Record<UnattendedProvider, number>> = {
+const CREATION_OFFER_COOLDOWN_MS: Readonly<Partial<Record<UnattendedProvider, number>>> = {
   'lark-cli': 9 * 60_000,
-  meego: 25 * 60_000,
   bytedcli: 50 * 60_000,
 };
-/** Longer than any device-login challenge TTL (lark-cli 9m, Meego 25m, ByteCloud 50m)
+/** Longer than either creation device-login challenge TTL (lark-cli 9m, ByteCloud 50m)
  *  so live-URL dedup holds for the full challenge lifetime while bounding memory. */
 const CREATION_OFFER_RETENTION_MS = 60 * 60_000;
 
 /**
  * Sends `openId` ONE private message with an authorization entry for every
- * capability the bot will run as them that they definitely have no credentials
- * for (platform-backed ones arrive as the platform's own card). A capability
+ * enabled Lark/ByteCloud capability they definitely have no credentials for
+ * (platform-backed ones arrive as the platform's own card). Meego waits for
+ * an actual Meego call or explicit login. A capability
  * offered to the person within the cooldown window — or with the exact same
  * live challenge link — is left out before minting new challenges. Never blocks
  * or fails the creation: problems are logged.
@@ -281,14 +266,15 @@ export async function offerAuthorizationAtCreation(args: {
     // cooled-down providers never spawn orphan challenges or background pollers.
     const preNow = Date.now();
     const skipProviders = new Set<UnattendedProvider>();
-    for (const provider of ALL_UNATTENDED_PROVIDERS) {
+    for (const provider of TRIGGER_USER_AUTH_TOOLS) {
       const last = offeredAt.get(keyFor(provider));
-      if (last && preNow - last.at < CREATION_OFFER_COOLDOWN_MS[provider]) skipProviders.add(provider);
+      const cooldown = CREATION_OFFER_COOLDOWN_MS[provider];
+      if (last && cooldown !== undefined && preNow - last.at < cooldown) skipProviders.add(provider);
     }
-    if (skipProviders.size === ALL_UNATTENDED_PROVIDERS.length) return;
+    if (skipProviders.size === TRIGGER_USER_AUTH_TOOLS.length) return;
 
     const missing = await missingAuthorizationEntries(botConfig, openId, {
-      published: args.published, explicitMeegoOnly: true, skipProviders,
+      published: args.published, skipProviders,
     });
     const now = Date.now();
     for (const [key, rec] of offeredAt) {
@@ -296,12 +282,13 @@ export async function offerAuthorizationAtCreation(args: {
     }
     const due = missing.filter(e => {
       const tenant = noticeTenantKey(e.provider);
-      if (!noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, tenant)) return false;
+      if (!noticeGenerationCurrent(generation, e.provider, tenant)) return false;
       if (!e.platform && !e.url) return false;
       const last = offeredAt.get(keyOf(e));
       if (!last) return true;
       if (e.url !== undefined && last.url === e.url) return false;
-      return now - last.at >= CREATION_OFFER_COOLDOWN_MS[e.provider];
+      const cooldown = CREATION_OFFER_COOLDOWN_MS[e.provider];
+      return cooldown !== undefined && now - last.at >= cooldown;
     });
     if (!due.length) return;
     const claimed = new Map<string, OfferRecord>();
@@ -327,7 +314,7 @@ export async function offerAuthorizationAtCreation(args: {
       throw e;
     }
     for (const e of due) {
-      if (!noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, noticeTenantKey(e.provider))) rollback(keyOf(e));
+      if (!noticeGenerationCurrent(generation, e.provider, noticeTenantKey(e.provider))) rollback(keyOf(e));
     }
     if (platform === 'ready' || platform === 'failed') {
       for (const e of due.filter(entry => entry.platform)) rollback(keyOf(e));
@@ -336,13 +323,10 @@ export async function offerAuthorizationAtCreation(args: {
       if (!e.url) rollback(keyOf(e));
     }
     const directEntries = entries.filter(e => !!e.url
-      && noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, noticeTenantKey(e.provider)));
+      && noticeGenerationCurrent(generation, e.provider, noticeTenantKey(e.provider)));
     if (directEntries.length) {
       const lines = directEntries.map(({ provider, url }) =>
         t('unattended.lapse_entry', { capability: capabilityOfProvider(provider), where: url! }, locale));
-      if (directEntries.some(e => e.provider === 'meego')) {
-        lines.push(t('unattended.meego_completion_hint', { command: meegoLoginCommand() }, locale));
-      }
       try {
         await args.sendDirect(openId, [t('creation.auth_entry', undefined, locale), ...lines].join('\n'));
       } catch (e) {
@@ -392,8 +376,8 @@ onMeegoLoginCompleted((openId, tenant) => {
   clearAuthorizationNoticesForUser(openId, 'meego', noticeTenantKey('meego', tenant));
 });
 onMeegoChallengeGone((openId, tenant) => {
-  // Existing lapse rate limits stay intact, but a creation offer must not hide
-  // the replacement for a challenge the provider retired before its local TTL.
+  // Reject an in-flight notice containing the retired challenge while keeping
+  // the existing lapse rate limit for subsequent replacement links.
   clearAuthorizationNoticeRecords(openId, 'meego', noticeTenantKey('meego', tenant), false);
 });
 
@@ -442,8 +426,8 @@ export function unattendedRefusalText(outcome: UnattendedNoticeOutcome | undefin
 
 /**
  * The one private notice for an unattended run whose command was refused for a
- * missing credential, with an authorization entry for every capability the
- * person lacks and was not just told about. Private to the principal only: a
+ * missing credential, with entries for missing Lark/ByteCloud capabilities and
+ * Meego only when the refused command needs it. Private to the principal only: a
  * direct message, or a card only they see in the task's chat when that fails;
  * never a plain group message, the agent or a claim card. Per task, person and
  * provider, the platform card is asked for at most once a day for the same
@@ -470,7 +454,7 @@ export async function deliverUnattendedLapse(args: {
   const tenantOf = (e: AuthorizationEntry) => noticeTenantKey(e.provider, args.tenant);
   const keyOf = (e: AuthorizationEntry) => lapseKey(appId, taskId, openId, e.provider, tenantOf(e));
   const due = entries.filter(e => {
-    if (!noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, tenantOf(e))) return false;
+    if (!noticeGenerationCurrent(generation, e.provider, tenantOf(e))) return false;
     const last = lastSent.get(keyOf(e));
     return !last || (last.marker !== marker(e) && (e.platform || now - last.at >= LINK_NOTICE_INTERVAL_MS));
   });
@@ -500,13 +484,13 @@ export async function deliverUnattendedLapse(args: {
     throw error;
   }
   for (const e of due) {
-    if (!noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, tenantOf(e))) rollback(e);
+    if (!noticeGenerationCurrent(generation, e.provider, tenantOf(e))) rollback(e);
   }
   if (platform === 'ready' || platform === 'failed') for (const e of due.filter(e => e.platform)) rollback(e);
   const outcome = platform === 'failed' ? 'platform_undelivered' : 'delivered';
   const currentRest: AuthorizationEntry[] = [];
   for (const e of rest) {
-    if (noticeGenerationCurrent(entryGenerations.get(e) ?? generation, e.provider, tenantOf(e))) currentRest.push(e);
+    if (noticeGenerationCurrent(generation, e.provider, tenantOf(e))) currentRest.push(e);
     else rollback(e);
   }
   if (!currentRest.length) return outcome;
@@ -552,7 +536,7 @@ export function clearRestoredLapses(args: {
  * The daemon's answer to a refusal in an unattended run: nothing interactive,
  * answered at once. `ready` when the person does have credentials (no notice),
  * `unavailable` when the provider cannot be asked, else how the private notice
- * with every missing entry in it ended.
+ * with the relevant missing entries in it ended.
  */
 export async function requestUnattendedAuthorization(args: {
   appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined; botConfig: BotConfig;
@@ -577,8 +561,9 @@ export async function requestUnattendedAuthorization(args: {
 
 /**
  * The private notice for a refusal already known to be a lapse of `provider`:
- * its own entry (`url` when the caller has the link) and one for every other
- * enabled capability the person lacks, in one message. `scopes` are the extra
+ * its own entry (`url` when the caller has the link) and missing Lark/ByteCloud
+ * entries, in one message. Meego is never added for another provider.
+ * `scopes` are the extra
  * lark-cli scopes the refused command needs, asked of the platform with its card.
  */
 export async function noticeUnattendedLapse(args: {
@@ -588,7 +573,7 @@ export async function noticeUnattendedLapse(args: {
 }): Promise<UnattendedNoticeOutcome> {
   const noticeGeneration = snapshotNoticeGeneration(args.openId);
   const entries = await missingAuthorizationEntries(args.botConfig, args.openId, {
-    known: { provider: args.provider, url: args.url }, tenant: args.tenant,
+    known: { provider: args.provider, url: args.url },
   });
   return await deliverUnattendedLapse({ ...args, entries, noticeGeneration });
 }

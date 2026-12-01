@@ -208,7 +208,7 @@ export function formatAskDeadline(deadlineAt: number, locale: Locale, createdAt?
 }
 
 /** Who may answer: plain footer text, or a designated answerer's mention (kept out of the grey font). */
-function answerable(ask: Pick<PendingAsk, 'answererOpenId' | 'originKind'>, locale: Locale): { text: string } | { mention: string } {
+function answerable(ask: Pick<PendingAsk, 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): { text: string } | { mention: string } {
   if (!ask.answererOpenId) return { text: t('card.ask.footer.talk_members', undefined, locale) };
   // XPI can resolve this id from union_id in another app. It is valid for the broker's callback
   // authorization, but embedding it as an at resource can make Lark reject the card with 230099.
@@ -222,10 +222,12 @@ export function askFooter(first: string, extraLines: string[] = []): El {
 }
 
 /** 「截止 … · 本群可对话成员可答」, or 「截止 … · @someone 可答」 for a designated answerer. */
-export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'originKind'>, locale: Locale): string {
+export function deadlineLine(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt' | 'answererOpenId' | 'ownerAnswererOpenId' | 'originKind'>, locale: Locale): string {
   const who = answerable(ask, locale);
-  return 'text' in who ? grey(`${deadlineText(ask, locale)} · ${who.text}`)
+  const line = 'text' in who ? grey(`${deadlineText(ask, locale)} · ${who.text}`)
     : `${grey(`${deadlineText(ask, locale)} · `)}${who.mention}${grey(t('card.ask.footer.may_answer', undefined, locale))}`;
+  return ask.answererOpenId && ask.ownerAnswererOpenId && ask.ownerAnswererOpenId !== ask.answererOpenId
+    ? `${line}${grey(t('card.ask.footer.owner_also', undefined, locale))}` : line;
 }
 
 /** 「截止 11月24日 03:21」, or the no-deadline wording for a deadline of 0. */

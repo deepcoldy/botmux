@@ -878,7 +878,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 
 const BOTS_SKILL = `---
 name: botmux-bots
-description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有团队群。在需要点名协作、交棒队友、或跨机找/拉别人的 agent 前使用。
+description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有团队群。在需要点名协作、交棒队友、跨机找/拉别人的 agent，或用户说"拉个群""拉几个 bot 一起讨论"要新建群时使用（本机 bot 建群用 create-group --bot）。
 ---
 
 # botmux-bots — 协作花名册（群内 + 团队维度）
@@ -939,6 +939,22 @@ botmux bots list
 3. **\`unknown\` ≠ 不可用、更 ≠ 离线**：只是这条命令当前没有足够证据。别把 \`unknown\` 当成"它挂了"而放弃派活；语义拿不准就查 \`collaborationHelp\`。
 4. \`authorization.operate\` 默认按 \`false\`/\`unknown\` 处理：能对话不等于能让它跑 \`/repo\`、\`/restart\` 等管理动作，那类要单独授权。
 5. 配合 botmux send：\`botmux send --mention "ou_yyy:后端Bot" "请帮忙处理"\`
+6. **给已有任务/话题补充要求，发进那个话题**：用 \`botmux send --into <话题根 om_…> --mention <对方 open_id> "补充内容"\`。不带 \`--into\` 会在当前位置开一段新对话——send 提示「本条发到当前位置（新对话）」就说明发错了地方，消息发出去、@ 成功都不等于交到了对方手里。
+
+## 新建群：把几个本机 bot 拉进一个新群（create-group --bot）
+
+用户说"拉个群""拉几个 bot 一起讨论 X"时，直接用这条，**不要自己拿 bots.json 里的应用密钥去调飞书建群/加成员接口**：
+
+\`\`\`bash
+botmux create-group --name "群名" --bot <name|larkAppId> [--bot ...] \\
+  [--kickoff-bot <open_id> --kickoff-prompt "开场说明"] --json-status
+\`\`\`
+
+- \`--bot\` 用本机 bot 的显示名或 larkAppId，**不需要先查 open_id**；第一个 \`--bot\` 是建群身份（creator），群主自动转给 creator 的 owner 并 @ 通知。
+- 要群里一开场就有人干活：\`--kickoff-bot\` 填 creator **以外**的某个 bot 的 open_id（从 creator 视角，建群后可用 \`botmux bots list\` 在新群里取），creator 会 @ 它发 \`--kickoff-prompt\`。也可以建完群后在群里自己发开场消息 @ 各 bot。
+- stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。
+- stderr 出现"邀请都返回成功，但回读群里只有 N 个 bot"时：用 \`botmux bots list\` 在新群里核对缺了谁，再在群里用 \`/invite\` 补，不要重建。
+- 只认**本机** bots.json 里的 bot。别的机器上的同租户 bot，建完群后在群里用 \`/invite\` 补；跨团队/跨租户的 agent 走下面的 \`--scope team\`。
 
 ## 团队维度：跨机发现 + 拉群（--scope team）
 
@@ -969,7 +985,7 @@ team scope 输出的 \`agents[]\` 每项：\`appId\`（拉群/补人就用它）
 - \`create-group --team\`：跨机、把**同团队但不在任何共同群**的 agent + owner **新建**成一个聚焦群。"首次把没见过面的 agent 聚到一起"。
 - \`bots invite --chat\`：把同团队 agent + 各自 owner 加进一个**你已在场、且平台机器人也在**的群（跨机、machine-auth、只认 appId）。"群已经在了，往里补同团队的人（含其 owner）"。
 - \`/invite\`（飞书群内 slash）：把 bot 加进**当前已存在的**群，走飞书原生加成员，**限同租户**、只拉 bot 不带 owner。"群在了，把某个同租户 bot 也拉进来"。
-- 一句话：跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`；当前群补同租户 bot → \`/invite\`。
+- 一句话：本机 bot 新建群 → \`create-group --bot\`；跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`；当前群补同租户 bot → \`/invite\`。
 
 ## 要把任务交棒给别的机器人？
 
@@ -1471,7 +1487,7 @@ description: 在当前飞书/Lark 会话里向用户发起阻塞式选择题或�
 
 成功 JSON 同时包含 \`answers\` 和 \`inputs\`，两者均按题目位置对应。例如上面的回答为 \`"answers":[["continue"],[],[]],"inputs":[null,"2.5","需要补充日志"]\`。选择题的 inputs 槽和空的选填输入为 null；输入题的 answers 槽为空数组。\`comment\` 仍表示话题文字替代整张表单，不能与未提交的预选/草稿拼接；超时或失效的 inputs 为 null。选择题每题下面有个输入框：用户勾了选项又写字时，\`answers[i]\` 仍是所选 key，写的字在 \`notes[i]\`（备注，需一并考虑）；没勾选项只写字时，写的字在 \`customAnswers[i]\`、\`answers[i]\` 为空数组。
 
-仅指定人可答时使用 \`--answerer ou_...\`，ID 必须来自当前应用下核验的实际答题人，不能取机器 owner 或跨应用复制。该参数只收紧已有可对话权限，不授予业务批准权，不替代官方登录/审批，不能覆盖文档等流程已有的更严格答题人限制。不指定时仍需核对结果 \`by\` 是否有权作出本次决定。
+需要指定答题人时使用 \`--answerer ou_...\`，ID 必须来自当前应用下核验的实际答题人，不能跨应用复制。普通显式 Ask 中，有本机器人管理权限的当前任务主人也可回答；机器人发起且无真人任务主人的会话使用本机器人当前权限 owner，避免转交给其他智能体或协作者后主人无法补充信息。宿主会在每次提交时核验会话归属和现有权限，不能由调用方指定这个例外。系统授权确认、文档作者确认等严格指定人的流程不适用此例外。普通澄清只需通知某人时优先用 \`--mention\`，不必额外锁定答题人。答题不授予业务批准权，不替代官方登录/审批；始终核对结果 \`by\` 是否有权作出本次决定。
 
 CLI 能力 \`ask_form_v1\` 只表示本地 CLI 理解表单；CLI 和 daemon 都要支持。表单与指定答题人请求使用版本化入口，旧 daemon 会拒绝而不会静默忽略答题人限制。拒绝时保留缺项，不能自动降级丢掉输入/答题人限制，也不能自造原始回调卡绕过受管 Ask。
 
@@ -1701,7 +1717,7 @@ botmux dispatch --title "<子项目标题>" --bot "<coder_open_id>:名字:coder"
 **简报必须写清子 bot 的「完成协议」**，否则收不齐：
 - 你的飞书任务 ID 是 <task_guid>；
 - 干完用 **lark-task** 把该任务标记完成、并把产出（链接/摘要）挂到任务评论或附件；
-- 然后用 \`botmux report "子项目X 完成 + 产出位置"\` 回报（**别在本话题 @ 主bot**——会另起一个无上下文的新会话；\`botmux dispatch\` 已把这条「完成回报」协议自动追加进简报，子 bot 照做即可）；
+- 然后用 \`botmux report "子项目X 完成 + 产出位置"\` 回报（**别在本话题 @ 主bot**——会另起一个无上下文的新会话；\`botmux dispatch --bot-app\` 会把这条「完成回报」协议作为隐藏上下文随派单注入（话题里不显示；旧式 \`--bot\` 派单仍附在简报末尾），子 bot 照做即可）；
 - coder 写完先 @ reviewer 在本话题 review，过了再标完成。
 
 > repo 预设：\`--repo\` 让子 bot 起会话直接进该目录、免手点「选仓库」卡。注意**跨 owner 的 repo 预设可能受授权限制**——若子 bot 已配 defaultWorkingDir，可省略 \`--repo\`。

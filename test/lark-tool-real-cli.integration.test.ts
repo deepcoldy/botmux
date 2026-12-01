@@ -1,15 +1,17 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { resolveLarkTestCli } from './helpers/lark-test-cli.js';
 import { larkToolBindingPath, larkToolChildEnv, prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
 import { parseLarkToolInvocation, larkToolExecutionArgs } from '../src/core/lark-tool-command.js';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { machineLarkFixture } from './helpers/lark-machine-fixture.js';
+import { resolveMachineLarkUserCredential } from '../src/services/lark-machine-user-credential.js';
 
 const realCli = resolveLarkTestCli();
 const cliDigest = realCli ? createHash('sha256').update(readFileSync(realCli)).digest('hex') : undefined;
@@ -21,13 +23,18 @@ if (process.env.BOTMUX_TEST_REQUIRE_LARK_CLI === '1' && !canIsolateNetwork) {
   throw new Error('required lark-cli contract needs working bwrap network isolation');
 }
 describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials)', () => {
-  type IdentityRequest = { mode: string; policyOnly?: boolean };
+  type IdentityRequest = { mode: string; policyOnly?: boolean; machineCredential?: boolean };
   let root: string, binding: LarkToolBinding, server: ReturnType<typeof createServer>, port: number, requests: IdentityRequest[];
   let credentialTypeOverride: string | undefined;
+  let machineMode: boolean;
   beforeEach(async () => {
     verifyCli();
-    root = mkdtempSync(join(tmpdir(), 'real-lark-contract-')); requests = [];
+    // Canonicalize the temp root: a symlinked TMPDIR (e.g. the managed session
+    // tmp dir) yields --tmpfs mount targets whose parents do not exist inside
+    // the bwrap namespace, failing before the CLI even starts.
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'real-lark-contract-'))); requests = [];
     credentialTypeOverride = undefined;
+    machineMode = false;
     // Build the normal isolated binding without resolving the host's business wrapper.
     binding = prepareLarkToolEnv({ env: { PATH: process.env.PATH }, effectivePath: '', dataDir: root, sessionId: 'contract', appId: 'cli_contract' });
     binding.realBinary = realCli!;
@@ -41,6 +48,12 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
         return;
       }
       const { mode } = parsed;
+      if (machineMode && mode === 'user') {
+        res.end(JSON.stringify(parsed.machineCredential
+          ? { ok: true, mode, issuer: 'machine', credentialType: 'user_access_token', ...await resolveMachineLarkUserCredential() }
+          : { ok: true, mode, native: true, appId: binding.appId }));
+        return;
+      }
       res.end(JSON.stringify({ ok: true, appId: binding.appId, mode,
         credentialType: credentialTypeOverride ?? (mode === 'bot' ? 'tenant_access_token' : 'user_access_token'),
         credential: 'fake-not-a-live-credential' }));
@@ -54,9 +67,10 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
   afterEach(async () => {
     if (server?.listening) await new Promise<void>(r => server.close(() => r()));
     if (root) rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
     verifyCli();
   });
-  function run(args: string[], inheritedEnv: NodeJS.ProcessEnv = process.env) {
+  function run(args: string[], inheritedEnv: NodeJS.ProcessEnv = process.env, deniedPaths: string[] = []) {
     // Explicit profiles inherit the runner environment. Keep runtime/test
     // fences while isolating the native CLI's config, data and credentials.
     const env = { ...inheritedEnv };
@@ -64,18 +78,39 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
       if (/^(LARKSUITE_CLI_|LARK_CLI_|LARK_APP_|FEISHU_)/.test(key) || key === 'BOTMUX_AS') delete env[key];
     }
     return new Promise<{ code: number | null; out: string; err: string }>((resolveResult, reject) => {
-      const child = spawnTsScript(resolve('src/lark-tool-runner.ts'), ['--binding', larkToolBindingPath(root, 'contract'), '--', ...args], {
+      const script = resolve('src/lark-tool-runner.ts');
+      const runnerArgs = ['--binding', larkToolBindingPath(root, 'contract'), '--', ...args];
+      const options = {
         env: {
           ...env, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),
-          LARKSUITE_CLI_CONFIG_DIR: join(root, 'native-config'), LARKSUITE_CLI_DATA_DIR: join(root, 'native-data'),
+          LARKSUITE_CLI_CONFIG_DIR: deniedPaths[0] ?? join(root, 'native-config'), LARKSUITE_CLI_DATA_DIR: join(root, 'native-data'),
           BOTMUX_DAEMON_IPC_PORT: String(port),
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+        stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
+      };
+      const runtime = tsRunnerPrefix();
+      const child = deniedPaths.length
+        ? spawn('bwrap', ['--unshare-user', '--ro-bind', '/', '/', '--dev', '/dev', ...deniedPaths.flatMap(path => ['--tmpfs', path]),
+          '--ro-bind', binding.configDir, binding.configDir, '--', runtime.command, ...runtime.prefixArgs, script, ...runnerArgs], options)
+        : spawnTsScript(script, runnerArgs, options);
       let out = '', err = ''; child.stdout!.on('data', b => out += b); child.stderr!.on('data', b => err += b);
       child.on('error', reject); child.on('close', code => resolveResult({ code, out, err }));
     });
   }
+  it.skipIf(!canIsolateNetwork)('uses the host-selected user inside a sandbox that cannot read the native config or master key', async () => {
+    const fixture = machineLarkFixture(root);
+    vi.stubEnv('LARKSUITE_CLI_CONFIG_DIR', fixture.configDir); vi.stubEnv('LARKSUITE_CLI_DATA_DIR', fixture.dataDir);
+    machineMode = true; binding.defaultAs = 'user';
+    writeFileSync(larkToolBindingPath(root, 'contract'), JSON.stringify(binding), { mode: 0o600 });
+    const result = await run(['contact', '+search-user', '--query', 'fixture', '--as', 'user', '--dry-run'],
+      process.env, [fixture.configDir, fixture.store]);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ identity: 'user', dry_run: true,
+      data: { context: { app_id: 'cli_machine1234' } } });
+    expect(result.err).not.toMatch(/permission denied|not configured/);
+    expect(result.out + result.err).not.toMatch(/machine-access-fixture|machine-refresh-fixture|machine-app-secret-fixture/);
+    expect(requests).toEqual([{ mode: 'user' }, { mode: 'user', machineCredential: true }]);
+  });
   it.skipIf(!canIsolateNetwork)('resolves the injected bot token for a real API command before the isolated network rejects it', () => {
     const env = larkToolChildEnv({ ...process.env, HOME: join(root, 'home') }, binding,
       { mode: 'bot', credential: 'fake-not-a-live-token' });

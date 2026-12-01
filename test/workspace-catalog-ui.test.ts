@@ -84,7 +84,7 @@ describe('workspace capability catalog', () => {
   it('shows all permitted capabilities, the active schedule badge and live preset selection', () => {
     const root = mount(createElement(CatalogFixture));
     expect(root.findByType('dialog').props).toMatchObject({ role: 'dialog', 'aria-modal': 'true' });
-    expect(cards(root)).toHaveLength(19);
+    expect(cards(root)).toHaveLength(20);
     expect(card(root, 'schedules').findByProps({ className: 'wc-badge is-active' }).children).toEqual(['In use · 3']);
     expect(root.findByProps({ 'data-preset-id': 'minimal' }).props['aria-pressed']).toBe(false);
     for (const preset of WORKSPACE_PRESETS.filter(entry => entry.id !== 'minimal')) {

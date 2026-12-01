@@ -25,7 +25,7 @@ import type { DaemonSession } from './types.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { getBot } from '../bot-registry.js';
 import * as sessionStore from '../services/session-store.js';
-import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { resolveSessionTranscriptPath, type TranscriptKind } from '../services/transcript-resolver.js';
 import { cancelOrdinaryTurnRecoveryForUserInput } from '../services/ordinary-turn-recovery.js';
 import type { QuotaFallbackKind } from '../services/quota-fallback.js';
 import {
@@ -153,16 +153,24 @@ function planSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger): Plan
   };
 }
 
+/** Usage resolvers also cover metadata stores that contain no conversation.
+ *  Keep handoff on an allowlist so a future usage-only kind degrades to topic
+ *  history instead of being presented to the next agent as a raw transcript. */
+const CONVERSATION_TRANSCRIPT_KINDS: ReadonlySet<TranscriptKind> = new Set([
+  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity',
+]);
+
 function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undefined {
   try {
-    return resolveSessionTranscriptPath({
+    const resolved = resolveSessionTranscriptPath({
       cliId,
       sessionId: ds.session.sessionId,
       cliSessionId: ds.session.cliSessionId,
       cwd: ds.workingDir ?? ds.session.workingDir,
       larkAppId: ds.larkAppId,
       fresh: true,
-    })?.path;
+    });
+    return resolved && CONVERSATION_TRANSCRIPT_KINDS.has(resolved.kind) ? resolved.path : undefined;
   } catch {
     return undefined;
   }

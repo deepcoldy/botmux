@@ -316,7 +316,9 @@ export class SessionController {
       // in-worker restart/rebind the worker has no assigned runtime yet, and
       // admitSessionCommand allows runtime-less `message` delivery so turns are
       // never silently dropped as stale_runtime_target.
-      const attachRuntime = message.type !== 'message' && !base.runtime && !!target;
+      const attachRuntime = message.type !== 'message'
+        && message.type !== 'cancel_queued_turn'
+        && !base.runtime && !!target;
       return {
         ...base,
         ...(attachRuntime ? { runtime: target } : {}),
@@ -431,6 +433,83 @@ export class SessionController {
     const active = this.store.read(this.ref)?.activeRuntime;
     return active && !sameRuntime(runtime, active) && this.store.runtimeContinues(this.ref, runtime, active, channel) ? active : runtime;
   }
+  /** Re-run the wait-episode fence after worker-pool's asynchronous primary
+   * flush. The first admission deliberately strips binding/operation/runtime;
+   * the original worker metadata supplies those immutable episode references. */
+  revalidateTraexRuntimeDeferred(
+    message: ControlledWorkerMessage,
+    context: SessionEventContext,
+    channel: WorkerRef,
+    original: WorkerContractContext | undefined,
+  ): SessionEventAdmission {
+    return this.store.atomic(() => {
+      const next: WorkerContractContext = structuredClone(context);
+      if (original?.bindingId) next.bindingId = original.bindingId;
+      if (original?.scope.operationId) next.scope.operationId = original.scope.operationId;
+      const rejected = this.validateTraexRuntimeDeferred(message, next, channel);
+      if (rejected) return rejected;
+      return this.gateway.admit(message.type, next, channel);
+    });
+  }
+  private validateTraexRuntimeDeferred(
+    message: ControlledWorkerMessage,
+    context: WorkerContractContext,
+    channel: WorkerRef,
+  ): SessionEventAdmission | undefined {
+    const state = this.store.read(this.ref);
+    const attempt = context.scope.execution
+      ? this.store.execution(this.ref, context.scope.execution.executionId) : undefined;
+    const operationId = context.scope.operationId;
+    // An operation-scoped wait is valid only while THAT operation is active.
+    // An unscoped wait must not borrow a different lifecycle operation.
+    const operationObsolete = operationId
+      ? state?.activeOperationId !== operationId
+      : !!state?.activeOperationId;
+    // This is a wait, not an acceptance receipt. Once input has started,
+    // ended or been cancelled, a delayed wait must not describe it as queued.
+    if (!state || !sameWorker(state.worker, channel) || state.lifecycle !== 'active'
+      || operationObsolete || (message.turnId && !attempt)
+      || (attempt && (attempt.phase !== 'queued' || attempt.cancelRequested))) {
+      return { kind: 'reject', reason: 'runtime_wait_no_longer_pending' };
+    }
+    if (context.bindingId) {
+      const pending = this.store.binding(this.ref, context.bindingId);
+      // Respect an abort even if its durable write failed, and a successor
+      // whose reservation/bind arrived before the old abort receipt. Use
+      // real pending/active bindings, not the allocator's orphan epoch floor.
+      if (!pending || pending.identity || !this.bindingMayStart(context.bindingId)
+        || this.store.hasPendingRuntimeReplacement(this.ref, pending.ref)
+        || (state.activeRuntime && state.activeRuntime.epoch > pending.ref.epoch)
+        || !this.store.bindingProducer(this.ref, context.bindingId, channel)) {
+        return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
+      }
+    } else {
+      const operation = operationId ? this.store.operation(this.ref, operationId) : undefined;
+      const origin = context.runtimeWaitOrigin?.runtime ?? operation?.targetRuntime;
+      const active = state.activeRuntime ? this.store.runtime(this.ref, state.activeRuntime.runtimeId) : undefined;
+      // A pre-binding wait may carry a queued turn or an active restart. Those
+      // facts do not prove it is still the current launch: compare the runtime
+      // it started from, and fence BOTH reserved and bound successors.
+      const superseded = origin
+        ? (!!active && !sameRuntime(active.ref, origin))
+          || this.store.hasPendingRuntimeStart(this.ref, origin.epoch)
+        : (!!active && active.phase !== 'stopped' && sameWorker(active.worker, channel))
+          || this.store.hasPendingRuntimeStart(this.ref);
+      if (superseded) return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
+      if (!attempt && !operationId) {
+        // Empty-prompt RPC has no execution or operation either. It is a cold
+        // start only while no current-worker runtime or starting successor exists.
+        const coldStart = !active || active.phase === 'stopped' || !sameWorker(active.worker, channel);
+        if (!coldStart) return { kind: 'reject', reason: 'runtime_wait_origin_missing' };
+      }
+    }
+    // The still-pending binding/operation proves WHICH wait this is. Do not
+    // enqueue the explanation behind the runtime it explains cannot start.
+    delete context.bindingId;
+    delete context.scope.runtime;
+    delete context.scope.operationId;
+    return undefined;
+  }
   ingest(message: ControlledWorkerMessage, channel: WorkerRef, recoveredOrigin?: SessionEventContext): SessionEventAdmission {
     return this.store.atomic(() => this.ingestInside(message, channel, recoveredOrigin));
   }
@@ -469,6 +548,10 @@ export class SessionController {
       || !Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`
       || (message.turnId && context.scope.execution && (message.turnId !== context.scope.execution.turnId || ('dispatchAttempt' in message && message.dispatchAttempt !== context.scope.execution.dispatchAttempt)))) return { kind: 'reject', reason: 'session_event_reference_mismatch' };
     if (context.scope.execution && !sameExecution(this.store.execution(this.ref, context.scope.execution.executionId)?.ref, context.scope.execution)) return { kind: 'reject', reason: 'execution_scope_unproven' };
+    if (message.type === 'traex_runtime_deferred') {
+      const rejected = this.validateTraexRuntimeDeferred(message, context, channel);
+      if (rejected) return rejected;
+    }
     if (context.bindingId) {
       const runtime = this.store.binding(this.ref, context.bindingId);
       if (runtime && this.store.bindingProducer(this.ref, context.bindingId, channel)) {
@@ -582,6 +665,22 @@ export class SessionController {
     if (message.type === 'prompt_ready' && liveRuntime) event = { type: 'runtime_ready', runtime: liveRuntime };
     if (message.type === 'screen_update' && liveRuntime && message.status === 'working') event = { type: 'runtime_busy', runtime: liveRuntime };
     if (message.type === 'claude_exit' && runtime) event = { type: 'runtime_lost', runtime, confirmed: true, reason: 'native_exit' };
+    if (message.type === 'turn_input_superseded' && message.rememberTerminal !== false && typeof message.turnId === 'string') {
+      // This is a current-worker queue observation, deliberately admitted without
+      // runtime/execution scope so it can retire an unbound predecessor. Resolve
+      // the exact persisted admission only AFTER the gateway authenticated it.
+      // Reconfirmable drops (rememberTerminal:false) never mint a terminal.
+      const superseded = this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0];
+      if (superseded) {
+        const terminalRuntime = superseded.runtime ?? this.currentRuntime();
+        event = {
+          type: 'execution_terminal', execution: superseded.ref,
+          ...(terminalRuntime ? { runtime: terminalRuntime } : {}),
+          status: 'cancelled', evidence: 'worker_superseded',
+          ...(typeof message.reason === 'string' ? { errorCode: message.reason } : {}),
+        };
+      }
+    }
     if (message.type === 'turn_execution_started' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'submitting' };
     if (message.type === 'native_input_consumed' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'accepted' };
     if (message.type === 'turn_terminal' && runtime && execution) {

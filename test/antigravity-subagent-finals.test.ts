@@ -8,6 +8,7 @@ import {
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { shouldNotifyTurnFailure, turnRetryOffer } from '../src/services/turn-failure-notice.js';
 
 let dir: string;
 let path: string;
@@ -155,13 +156,124 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
   });
 
-  it('resets waits only for an explicit new user input', () => {
+  it('resets waits only for an explicit new user input and aborts its waiting narration', () => {
     launch('agent-1');
     expect(drain([{ type: 'USER_INPUT', source: 'SYSTEM', content: 'not a user turn' }])).toEqual([]);
     expect(hasAntigravityPendingTasks(state)).toBe(true);
-    expect(drain([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next question' }]).map(e => `${e.kind}:${e.text}`))
-      .toEqual(['assistant_final:Waiting for reviews', 'user:Next question']);
+    const superseded = drain([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next question' }]);
+    expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['turn_aborted:', 'user:Next question']);
+    expect(superseded[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
     expect(state).toEqual({});
+  });
+
+  it.each([true, false])('supersedes a managed pending-task turn cleanly without failure notice (hasProvisionalFinal=%s)', hasProvisionalFinal => {
+    const t0 = Date.parse('2026-11-20T17:13:14Z');
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-1', 'Check cluster status', t0);
+    const records: any[] = [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Check cluster status' },
+      { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv/task-1' },
+      ...(hasProvisionalFinal ? [planner('BOTMUX_NOTHING_TO_SEND')] : []),
+    ];
+    queue.ingest(drain(records));
+    expect(hasAntigravityPendingTasks(state)).toBe(true);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    queue.mark('turn-2', 'Next follow-up', t0 + 1_000);
+    const nextEvents = drain([
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next follow-up' },
+      planner('Follow-up done'),
+    ]);
+    expect(nextEvents[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
+    queue.ingest(nextEvents);
+    const delivered = queue.drainEmittable();
+    expect(delivered).toMatchObject([
+      {
+        turnId: 'turn-1',
+        finalText: '',
+        terminalStatus: 'ambiguous',
+        terminalErrorCode: 'antigravity_turn_superseded',
+      },
+      {
+        turnId: 'turn-2',
+        finalText: 'Follow-up done',
+      },
+    ]);
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(false);
+    expect(turnRetryOffer({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe('none');
+  });
+
+  it('does not let a later superseded abort overwrite an earlier antigravity_interrupted terminal', () => {
+    const t0 = Date.parse('2026-11-20T17:13:14Z');
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-1', 'Long task', t0);
+    queue.ingest(drain([
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Long task' },
+      { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv/task-2' },
+    ]));
+    // Worker screen interrupt settles turn-1 first before the transcript sees a follow-up.
+    queue.ingest([{
+      uuid: 'turn-1:0:antigravity_interrupted',
+      timestampMs: t0 + 500,
+      kind: 'turn_aborted',
+      text: '',
+      terminalErrorCode: 'antigravity_interrupted',
+    }]);
+    // A late transcript superseded abort for the already-settled turn must not replace it.
+    queue.ingest(drain([
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Follow-up after interrupt' },
+    ]));
+    const delivered = queue.drainEmittable();
+    expect(delivered).toMatchObject([{
+      turnId: 'turn-1',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'antigravity_interrupted',
+    }]);
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
+  });
+
+  it('preserves the error latch in managed mode when an older out-of-order RUNNING lands after ERROR_MESSAGE', () => {
+    const t0 = Date.parse('2026-11-20T17:13:14Z');
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-err', 'Long task', t0);
+    queue.ingest(drain([
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, content: 'Long task' },
+      { type: 'ERROR_MESSAGE', step_index: 9, content: 'generation failed' },
+      { type: 'GENERIC', status: 'RUNNING', step_index: 2, content: 'Tool is running as a background task with task id: conv/task-late' },
+    ]));
+    expect(hasAntigravityPendingTasks(state)).toBe(true);
+    expect(state.endedWithError).toBe(true);
+    expect(state.errorStep).toBe(9);
+
+    queue.mark('turn-next', 'Follow-up', t0 + 1_000);
+    const nextEvents = drain([
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 10, content: 'Follow-up' },
+      { ...planner('Done'), step_index: 11 },
+    ]);
+    expect(nextEvents[0]).toMatchObject({ kind: 'turn_aborted' });
+    expect(nextEvents[0]!.terminalErrorCode).toBeUndefined();
+    queue.ingest(nextEvents);
+    const delivered = queue.drainEmittable();
+    expect(delivered[0]).toMatchObject({
+      turnId: 'turn-err',
+      finalText: '',
+      terminalStatus: 'ambiguous',
+      terminalErrorCode: 'structured_turn_aborted',
+    });
+    expect(shouldNotifyTurnFailure({
+      status: delivered[0]!.terminalStatus!,
+      errorCode: delivered[0]!.terminalErrorCode,
+    })).toBe(true);
   });
 
   it.each([false, true])('abandons only specifically killed subagents (function encoding: %s)', wrapped => {

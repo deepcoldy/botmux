@@ -1,3 +1,4 @@
+import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
 import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -22,6 +23,8 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
+import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
@@ -1755,6 +1758,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
+  if (value?.action === 'preview_card_action') {
+    const ds = getSessionByActionValue(activeSessions, undefined, larkAppId, value.session_id, value.action);
+    if (!ds || !larkAppId || !operatorOpenId || !cardMessageId || typeof value.card_key !== 'string'
+      || !canOperate(larkAppId, ds.chatId, operatorOpenId, data.operator?.union_id)
+      || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
+      return { toast: { type: 'warning', content: '预览操作不可用' } };
+    }
+    const path = previewCardPath(config.session.dataDir, larkAppId, ds.session.sessionId, value.card_key);
+    const action = resolvePreviewAction(path, cardMessageId, value);
+    if (!action) return { toast: { type: 'warning', content: '预览按钮已失效' } };
+    const hook = process.env.BOTMUX_PREVIEW_ACTION_HOOK;
+    if (!hook) return { toast: { type: 'warning', content: '尚未配置预览动作处理器' } };
+    try {
+      await runPreviewHook(hook, [ds.session.sessionId, action.action, action.id, ...(action.target ? [action.target] : [])]);
+      return { toast: { type: 'success', content: '预览操作已完成' } };
+    } catch {
+      return { toast: { type: 'error', content: '预览动作处理失败' } };
+    }
+  }
   // ─── 机器过载告警卡动作（overload_clean_stopped / overload_suspend_idle / noop）──
   // 不绑 session。owner 强闸门 + nonce 一次性核销（每按钮各一次，防重复点/超时重投/旧卡）。
   // 点完不替换成死卡：重建同一张卡，把点过的按钮标 done+数量并 disabled，另一个仍可点。
@@ -2825,21 +2847,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     // ttadk 网关 bot 用 ttadk 网关模型候选（glm-5.1…），非底层适配器的 opus/gpt-5
     // （否则被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
-    const modelChoices = (() => {
-      const ttadkChoices = ttadkConfigModelChoices(cbot.config.wrapperCli);
+    const modelChoicesFor = (bot: ReturnType<typeof getBot>) => {
+      const ttadkChoices = ttadkConfigModelChoices(bot.config.wrapperCli);
       if (ttadkChoices !== null) return ttadkChoices;
-      try { return createCliAdapterSync(cbot.config.cliId, cbot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
-    })();
+      try { return createCliAdapterSync(bot.config.cliId, bot.config.cliPathOverride).modelChoices ?? []; } catch { return []; }
+    };
+    const modelChoices = modelChoicesFor(cbot);
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
-        const { models, load } = await defaultModelPickerData(larkAppId);
+        const { models, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
-        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
       }
-      const d = getConfigCardData(larkAppId, modelChoices);
+      const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
     };
     // 「文本设置」子卡：点主卡按钮 → **私信新发**一张含输入框的子卡（v1 form 须新发、
@@ -2955,9 +2979,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           selectionKey: String(value.selection_key),
           requireLaunchModelSupport: true,
           actorOpenId: operatorOpenId,
-          ...(effortPicker ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null } : {}),
+          ...(effortPicker
+            ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
+            : { requirePickerModelChoice: true }),
         })
-      : applyConfigField(larkAppId, spec, fieldValue);
+      : applyConfigField(larkAppId, spec, fieldValue, spec.configKey === 'model' ? {
+          selectionKey: defaultModelSelectionKey(larkAppId),
+          requirePickerModelChoice: true,
+          actorOpenId: operatorOpenId,
+        } : undefined);
     let r;
     if (value.action === 'config_toggle') {
       if (spec.kind !== 'boolean') return { toast: { type: 'error', content: t('cmd.config.invalid_bool', { field: spec.key, value: '' }, loc) } };
@@ -2978,8 +3008,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
     }
     if (!r.ok) {
-      if (defaultPicker && r.reason === 'config_selection_changed') {
-        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      if (r.reason === 'model_not_in_custom_picker') {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_not_in_custom_picker', undefined, loc) }, ...(await reRender()) };
+      }
+      if (r.reason === 'config_selection_changed') {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) }, ...(defaultPicker ? {} : await reRender()) };
       }
       if (defaultPicker && r.reason === 'reasoning_effort_not_supported_by_model') {
         return { toast: { type: 'warning', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.models.effort_incompatible', undefined, loc) }, ...(await reRender()) };
@@ -2988,16 +3021,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: failure.actionable ? 'warning' : 'error', content: failure.text } };
     }
     if (defaultPicker) {
-      const refreshKey = defaultModelSelectionKey(larkAppId);
-      const { models: choices, load } = await defaultModelPickerData(larkAppId);
-      const current = getBot(larkAppId);
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
+      const refreshKey = defaultModelSelectionKey(larkAppId);
+      const { models: choices, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
+      const current = getBot(larkAppId);
       if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText} · ${t('card.models.changed', undefined, loc)}${pickerNote}` } };
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
-        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc, refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load)) } };
+        card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
+          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };
@@ -3924,17 +3958,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const changingModel = actionType === 'session_model_pick' || actionType === 'reply_model_pick';
       if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
       const selected = typeof action?.option === 'string' ? action.option : '';
-      const configured = JSON.stringify(getBot(ds.larkAppId).config.customModels);
+      const pickerConfig = getBot(ds.larkAppId).config;
+      const configured = JSON.stringify([pickerConfig.customModelsOnly, pickerConfig.customModels]);
       const models = await sessionModelChoices(ds);
       const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
         const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
+        const currentConfig = getBot(ds.larkAppId).config;
         if (current !== ds || value.session_id !== ds.session.sessionId
           || !sessionUsesClaudeCode(ds)
           || value.lark_app_id !== ds.larkAppId || value.chat_id !== ds.chatId || rootId !== sessionAnchorId(ds)
           || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
           || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)
-          || (pickerAction === 'reply_model_pick' && getBot(ds.larkAppId).config.replyCardActions !== true)
-          || (changingModel && configured !== JSON.stringify(getBot(ds.larkAppId).config.customModels))
+          || (pickerAction === 'reply_model_pick' && currentConfig.replyCardActions !== true)
+          || (changingModel && configured !== JSON.stringify([currentConfig.customModelsOnly, currentConfig.customModels]))
           || value.claude_settings_version !== claudeSettingsPickerVersion(ds)) return 'card.session_settings.stale';
         if (!supportsClaudeSessionSettings(ds)) return 'card.session_settings.unsupported';
         if (!canSaveClaudeSessionSettings(ds)) return 'card.session_settings.busy';
@@ -4522,6 +4558,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = {
         content: replayed.content,
+        ...((ds.lastCliInputIsFollowUp ?? ds.session.lastCliInputIsFollowUp) ? { isFollowUp: true as const } : {}),
         ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
       };
@@ -4739,6 +4776,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       });
       const retryInput = editedInput ?? {
         content: replayed?.content ?? submittedContent,
+        ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
         ...(replayed?.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
         ...(!continueMode && failedTurn.attachments ? { attachments: structuredClone(failedTurn.attachments) } : {}),
         ...(failedTurn.trustedCaller ? { trustedCaller: { ...failedTurn.trustedCaller } } : {}),
@@ -5731,12 +5769,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
       // ACP compaction is a separate turn, not interactive steering. Wait for
       // the business turn and any queued input before rotating reply ownership.
-      if (compactCliId === 'minimax' && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
+      if (isAcpCompact && (!ds.cliReady || !sessionAcceptsDirectCommand(ds))) {
         return { toast: { type: 'warning', content: t('card.action.compact_busy', undefined, locDs) } };
       }
       if (!deps.deliverPassthroughCommand) {
@@ -5747,7 +5786,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         delivered = true;
         // Fence at IPC acceptance, before subsequent card persistence can
         // throw. A second click must not replay an already submitted command.
-        if (compactCliId === 'minimax') ds.cliReady = false;
+        if (isAcpCompact) ds.cliReady = false;
       };
       try {
         const accepted = deps.deliverPassthroughCommand(ds, '/compact', {
@@ -5755,7 +5794,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           senderOpenId: operatorOpenId,
           senderIsBot: false,
           messageId: cardMessageId ?? `compact-${Date.now()}`,
-          ...(compactCliId === 'minimax' ? { turnId: `compact-${randomUUID()}` } : {}),
+          ...(isAcpCompact ? { turnId: `compact-${randomUUID()}` } : {}),
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,
@@ -5828,18 +5867,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               || pickerDs.worker !== pickerWorker || pickerDs.workerGeneration !== pickerGeneration
               || (pickerDs.worker?.killed && !(claude && pickerDs.session.suspendedColdResume))
               || (claude && !supportsClaudeSessionSettings(pickerDs)) || isSessionTransferring(pickerDs)) return;
-            const render = (recipient?: string) => models.length > 0
-              ? buildSessionModelPickerCard(
-                pickerDs,
-                rootId,
-                models,
-                pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
-                loc,
-                'reply_model_pick',
-                load,
-                recipient,
-              )
-              : menuNoticeCard(t('card.reply_actions.model_empty', undefined, loc));
+            const render = (recipient?: string) => buildSessionModelPickerCard(
+              pickerDs,
+              rootId,
+              models,
+              pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
+              loc,
+              'reply_model_pick',
+              load,
+              recipient,
+            );
             await deliverSessionModelPicker(pickerDs, operatorOpenId, render,
               card => sessionReply(rootId, card, 'interactive'));
           },
@@ -6173,7 +6210,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const projects = lastRepoScan.get(ds.chatId) ?? [];
       const recovery = ds.workingDirRecovery?.cardMessageId === cardMessageId ? ds.workingDirRecovery : undefined;
       const newCard = buildRepoSelectCard(projects, getSessionWorkingDir(ds), rootId, locDs, next,
-        recovery ? recoveryCardForm(ds, recovery) : undefined);
+        recovery ? recoveryCardForm(ds, recovery) : undefined, recentRepoChoices(ds, projects, operatorOpenId));
       const oldCardMessageId = ds.repoCardMessageId;
       let newCardMessageId: string;
       try {
