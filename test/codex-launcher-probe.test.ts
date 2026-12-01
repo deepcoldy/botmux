@@ -52,14 +52,16 @@ describe('Codex launcher probes', () => {
 
   it('leaves the process-discovery contract of other CLIs unchanged', () => {
     // The Codex argv filter is gated to targetCliId === 'codex' and must not
-    // change discovery for another CLI. TRAE now has its own non-interactive
-    // argv classification (including `debug models`, covered in
-    // traex-leaf-pid.test.ts), so the cross-CLI isolation case uses an
-    // interactive TRAE invocation that the shared walker must still select.
+    // be applied to another CLI. `cloud` is a Codex non-interactive command
+    // but not a TRAE root command: with the target gate intact the TRAE search
+    // still selects 200, while removing the Codex target gate would classify
+    // this argv as non-interactive and make the assertion fail. TRAE's own
+    // non-interactive classification (including `debug models`) is covered in
+    // traex-leaf-pid.test.ts.
     expect(findLaunchedCliPid(100, 'traex', 6, {
       ...candidates([]),
       commOf: () => 'traex',
-      cmdlineOf: () => ['/opt/traex'],
+      cmdlineOf: () => ['/opt/traex', 'cloud'],
     })).toBe(200);
   });
 
