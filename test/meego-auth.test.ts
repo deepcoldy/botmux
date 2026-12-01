@@ -614,12 +614,20 @@ describe('background completion poller', () => {
     delete process.env.STUB_COMPLETE_FAIL;
     const callsAfterError = completeCalls('').length;
 
-    approve(ALICE, 'alice-restored-login');
-    vi.advanceTimersByTime(60_000);
-    await waitUntil(() => completeCalls('').length > callsAfterError
-      && existsSync(join(m.meegoHomeFor(ALICE), '.meegle', 'credentials-bytedcli.enc')));
-
-    expect(readFileSync(join(m.meegoHomeFor(ALICE), '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('alice-restored-login');
+    let completed = false;
+    const unsubscribe = m.onMeegoLoginCompleted((openId, tenant) => {
+      if (openId === ALICE && tenant === undefined) completed = true;
+    });
+    try {
+      approve(ALICE, 'alice-restored-login');
+      vi.advanceTimersByTime(60_000);
+      // Credentials exist before the CLI exits and the poller checks login status.
+      await waitUntil(() => completed);
+      expect(completeCalls('').length).toBeGreaterThan(callsAfterError);
+      expect(readFileSync(join(m.meegoHomeFor(ALICE), '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('alice-restored-login');
+    } finally {
+      unsubscribe();
+    }
   });
 
   it('applies exponential error backoff and stops after consecutive provider errors while keeping the challenge', async () => {
