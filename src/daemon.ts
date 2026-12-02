@@ -1057,6 +1057,7 @@ import {
   deliverV3SavedWorkflowNotification,
   executeV3SavedWorkflowCommand,
   resolveV3SavedWorkflowMessageTargets,
+  v3DirectImWorkflowGateOrigin,
   v3SavedWorkflowMessageContext,
   type V3SavedWorkflowExecutionEffect,
 } from './im/lark/v3-saved-workflow-handler.js';
@@ -1165,6 +1166,8 @@ import { authorizeSignedChatMutation } from './workflows/v3/signed-chat-mutation
 import { v3RunHasChatBinding } from './workflows/v3/cli-daemon-command-authority.js';
 import { defaultBaseDir as v3DefaultBaseDir } from './workflows/v3/grill-state.js';
 import { persistV3StartIntent } from './workflows/v3/start-intent.js';
+import { authorizeWorkflowGateActor, workflowGateApproval } from './workflows/v3/human-gate-policy.js';
+import type { V3WorkflowGateOrigin } from './workflows/v3/event-contract.js';
 import {
   createWorkflowDaemonIpcNonceStore,
   loadWorkflowDaemonIpcSecret,
@@ -7481,6 +7484,9 @@ async function handleV3SavedWorkflowCommandIfAny(
   const context: SavedWorkflowActorContext = v3SavedWorkflowMessageContext({
     initiatorOpenId, larkAppId, chatId, chatType, runRootMessageId: targets.runRootMessageId, messageId, botSender,
   });
+  const workflowGateOrigin = command.kind === 'run'
+    ? v3DirectImWorkflowGateOrigin({ initiatorOpenId, larkAppId, chatId, messageId, botSender, operatorCanOperate })
+    : undefined;
   const dataDir = dirname(v3DefaultBaseDir());
   const baseDir = v3DefaultBaseDir();
   if (command.kind === 'save' && command.distill) {
@@ -7537,7 +7543,7 @@ async function handleV3SavedWorkflowCommandIfAny(
     return true;
   }
   const result = await executeV3SavedWorkflowCommand(
-    { command, dataDir, baseDir, context, operatorCanOperate },
+    { command, dataDir, baseDir, context, operatorCanOperate, ...(workflowGateOrigin ? { workflowGateOrigin } : {}) },
     {
       ...defaultV3SavedWorkflowExecutionServices,
       loadBots: loadBotConfigs,
@@ -8579,11 +8585,20 @@ const v3BlockedReassignDeps: V3BlockedReassignDeps = {
   mainSessionDir: v3MainSessionDirOf,
 };
 
+// One host-authority loader shared by gate approval and every relay verb family.
+function loadV3ScheduledTaskFromHost(appId: string, taskId: string) {
+  return readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId);
+}
+
 // v3 humanGate run-controller: drives daemon-side v3 runs, posts/​re-posts
 // approval cards to the run's bound topic, and re-arms pending gates on startup
 // (cold-attach).  postCard / notifyTerminal use the daemon's Lark sender; the
 // run logic + in-flight guard live in createV3GateRunner.
 const v3GateRunner = createV3GateRunner({
+  isWorkflowGateActorAllowed: approval => authorizeWorkflowGateActor(approval, {
+    canOperate,
+    loadScheduledTask: loadV3ScheduledTaskFromHost,
+  }),
   // Handed to the runtime only for runs whose run.json pins nodeExecutor "bot".
   externalExecutor: workflowNodeDaemon.executor,
   onExternalError: (error, context) => {
@@ -9367,7 +9382,7 @@ type WorkflowDaemonMutationHandler<K extends WorkflowDaemonMutation> = (
   reply: (status: number, payload: unknown) => void,
   params: Record<string, string>,
   body: WorkflowDaemonMutationBodies[K],
-  identity: { larkAppId: string; bootInstanceId: string },
+  identity: { larkAppId: string; bootInstanceId: string; workflowGateOrigin?: V3WorkflowGateOrigin },
 ) => Promise<void> | void;
 
 /** Post-auth mutation executors, shared verbatim by the signed-envelope route
@@ -9478,7 +9493,11 @@ function workflowDaemonMutationRoute<K extends WorkflowDaemonMutation>(
         ? decision.body
         : 'edit' in decision ? decision.edit : undefined;
       if (!authorizedBody) return reply(400, { ok: false, error: 'bad_body' });
-      return handler(reply, params, authorizedBody as WorkflowDaemonMutationBodies[K], identity);
+      return handler(reply, params, authorizedBody as WorkflowDaemonMutationBodies[K], {
+        ...identity,
+        ...('workflowGateOrigin' in decision && decision.workflowGateOrigin
+          ? { workflowGateOrigin: decision.workflowGateOrigin } : {}),
+      });
     }
 
     const parsed = parseWorkflowDaemonMutationBody(mutation, verified.bodyRaw);
@@ -9793,7 +9812,7 @@ workflowDaemonMutationRoute('start', async (reply, params, _body, identity) => {
  */
 function startV3RunOnThisDaemon(
   runId: string,
-  identity: { larkAppId: string },
+  identity: { larkAppId: string; workflowGateOrigin?: V3WorkflowGateOrigin },
 ): { status: number; body: Record<string, unknown> } {
   if (!isValidV3RunId(runId)) return { status: 400, body: { ok: false, error: 'bad_run_id' } };
   // Machine-wide workflow kill-switch: refuse launching a NEW daemon-driven run
@@ -9830,7 +9849,10 @@ function startV3RunOnThisDaemon(
   // crash. Persist the journal boundary before scheduling detached work; cold
   // attach will re-drive a run that has runStarted but no active attempt.
   try {
-    persistV3StartIntent(runId, runDir);
+    const approval = preflight.context.envelope?.source.kind === 'saved_definition'
+      ? workflowGateApproval(getBot(identity.larkAppId).config, identity.workflowGateOrigin, binding)
+      : undefined;
+    persistV3StartIntent(runId, runDir, approval);
   } catch (err) {
     return {
       status: 409,
@@ -12614,7 +12636,7 @@ function v3RelaySessionView(ds: DaemonSession): import('./workflows/v3/session-r
  *  status/edit ship without them (the initiator's scheduled turns 403'd). */
 function v3RelayScheduleAuth(ds: DaemonSession | undefined) {
   return v3ScheduleTurnRelayAuth({
-    loadTask: (appId, taskId) => readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+    loadTask: loadV3ScheduledTaskFromHost,
     // Mirror canOperate: a bot with no allowlist configured is open; a
     // locked-down bot admits only dashboard admins.
     isOwnerAllowed: (larkAppId, ownerOpenId) => {
@@ -12668,7 +12690,10 @@ for (const sessionRelayMutation of V3_SESSION_RUN_MUTATIONS) {
         (status, payload) => jsonRes(res, status, payload),
         { runId: params.runId },
         decision.body as never,
-        { larkAppId: selfV3LarkAppId, bootInstanceId: selfV3BootInstanceId },
+        {
+          larkAppId: selfV3LarkAppId, bootInstanceId: selfV3BootInstanceId,
+          ...(decision.workflowGateOrigin ? { workflowGateOrigin: decision.workflowGateOrigin } : {}),
+        },
       );
     },
   );

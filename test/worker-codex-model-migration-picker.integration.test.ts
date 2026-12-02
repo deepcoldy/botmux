@@ -38,10 +38,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -49,6 +49,24 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 // 上面列的写入都落在 homedir() 下：HOME 不在本文件的测试围栏内就拒绝加载，一个文件都不写。
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
   throw new Error(`refusing to run: HOME ${homedir()} is not inside the test fence`);
+}
+
+// Precompile src/ once so all 14 worker spawns skip cold `node --import tsx`
+// transforms on both Vitest and Bun (this harness always spawns Node workers).
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  workerModules = workerTestModules();
+}, 60_000);
+
+// Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
 }
 
 const tmuxAvailable = probeTmuxFunctional().ok;
@@ -193,10 +211,10 @@ process.stdout.write(skeleton);
 event('started');
 // Redraw after tmux subscribes to pipe-pane so the worker observes the
 // startup screen, then present the picker the way Codex 0.162 does.
-for (const delay of [200, 400, 700]) setTimeout(() => process.stdout.write(skeleton), delay);
+for (const delay of [100, 250, 450]) setTimeout(() => process.stdout.write(skeleton), delay);
 event('launch:' + launch);
 if (pickerMode !== 'none') {
-  setTimeout(() => { state = 'picker'; process.stdout.write('\x1b[2;6H/tmp/work' + picker()); }, 1000);
+  setTimeout(() => { state = 'picker'; process.stdout.write('\x1b[2;6H/tmp/work' + picker()); }, 650);
 }
 setInterval(() => {
   if (state === 'picker' && fs.existsSync(opts.releaseFile)) {
@@ -211,12 +229,14 @@ setInterval(() => {
 async function runScenario(scenario: Scenario, drive: (ctx: ScenarioContext) => Promise<void>): Promise<void> {
   const { backendType } = scenario;
   const sessionId = randomUUID();
-  const botmuxDir = join(homedir(), '.botmux');
+  const root = mkdtempSync(join(backendType === 'tmux' ? '/tmp' : tmpdir(), 'bmx-migration-'));
+  const fakeHome = join(root, 'home');
+  const botmuxDir = join(fakeHome, '.botmux');
   mkdirSync(botmuxDir, { recursive: true, mode: 0o700 });
   chmodSync(botmuxDir, 0o700);
-  // The runner owns this disposable HOME; do not open zsh-newuser-install.
-  writeFileSync(join(homedir(), '.zshrc'), '# isolated worker test\n');
-  const root = mkdtempSync(join(backendType === 'tmux' ? '/tmp' : tmpdir(), 'bmx-migration-'));
+  // Each scenario owns its own isolated HOME so concurrent runs never share
+  // ~/.codex/history.jsonl or sessions/, and never open zsh-newuser-install.
+  writeFileSync(join(fakeHome, '.zshrc'), '# isolated worker test\n');
   const managedSocket = preferredManagedTmuxSocket(privateTmuxEnv(root));
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -246,6 +266,7 @@ async function runScenario(scenario: Scenario, drive: (ctx: ScenarioContext) => 
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: privateTmuxEnv(root, {
+        HOME: fakeHome, USERPROFILE: fakeHome,
         SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
         ...(scenario.workflow ? { BOTMUX_WORKFLOW: '1' } : {}),
       }),
@@ -264,7 +285,8 @@ async function runScenario(scenario: Scenario, drive: (ctx: ScenarioContext) => 
       execFileSync('tmux', [...tmuxSocketArgs(managedSocket), 'new-session', '-d', '-s', 'test-keepalive', 'sleep 86400'],
         { env: spawnOptions.env, stdio: 'ignore' });
     }
-    child = spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+    const modules = workerModules ??= workerTestModules();
+    child = modules.spawn(modules.path('worker.ts'), [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));
@@ -307,177 +329,191 @@ const inputsThatReachedThePicker = (ctx: ScenarioContext) =>
 const unresolvedNotices = (ctx: ScenarioContext) =>
   ctx.messages.filter(m => m.type === 'user_notify' && String(m.message).includes('Use existing model'));
 
-for (const backendType of ['pty', 'tmux'] as const) {
-  for (const paint of ['stream', 'screen-only'] as const) {
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `keeps the configured model and submits the first message once after the migration picker (${backendType}, ${paint})`,
-      () => runScenario({ backendType, fake: { paint, banner: 'skeleton', picker: 'normal', history: false } }, async ctx => {
-        await ctx.waitFor(() => ctx.events().some(line => line.startsWith('choice:')));
+describe('Codex model-migration picker input hold', () => {
+  concurrentBatch('batch 1: hard timeout and crash-loop respawn', () => {
+    it.concurrent(`holds input past the 90s first-prompt hard timeout while the picker stays open (${productionBackend})`,
+      () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'sticky', history: false } }, async ctx => {
+        // Automatic attempts are exhausted and the user is told to resolve it.
+        await ctx.waitFor(() => unresolvedNotices(ctx).length > 0);
+        // Cross the hard cap. Before the fix the timeout cleared startup state and
+        // force-flushed the queued message straight into the menu.
+        await ctx.waitFor(
+          () => /First prompt (?:hard )?timeout[^\n]*(?:picker still open|forcing queued message flush)/.test(ctx.logs.join('')),
+          110_000,
+        );
+        await new Promise(r => setTimeout(r, 1_200));
+        expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+        expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
+        expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
+        expect(unresolvedNotices(ctx), ctx.detail()).toHaveLength(1);
+
+        // The operator resolves the picker; the held message is delivered once.
+        ctx.releasePicker();
         await ctx.waitFor(() => committed(ctx, 'om_test'));
         expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-        // Keep the user's configured model: never confirm "Try new model".
+        expect(submissions(ctx), ctx.detail()).toHaveLength(1);
+        expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+      }),
+      150_000,
+    );
+
+    // The retry after a crash-loop park respawns through spawnCli() without
+    // killCli(): the previous process's picker-cleared cache must not leak into it.
+    it.concurrent(`re-arms the picker guard for a CLI respawned after a crash-loop park (${productionBackend})`,
+      () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, relaunchPicker: true } }, async ctx => {
+        await ctx.waitFor(() => committed(ctx, 'om_test'));
+        await ctx.waitFor(() => ctx.messages.some(m => m.type === 'claude_exit'));
+        ctx.child.send({ type: 'park_diagnostic' } satisfies DaemonToWorker);
+        await new Promise(r => setTimeout(r, 500));
+        ctx.child.send({ type: 'message', content: 'second-message-after-crash-retry', turnId: 'om_retry' } satisfies DaemonToWorker);
+        await ctx.waitFor(() => ctx.events().includes('launch:2'));
+        await ctx.waitFor(() => committed(ctx, 'om_retry'), 30_000);
+        expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
         expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual(['choice:use-existing-model']);
-        const submitted = submissions(ctx);
-        expect(submitted, ctx.detail()).toHaveLength(1);
-        expect(submitted[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+        expect(submissions(ctx).filter(line => line.includes('second-message-after-crash-retry')), ctx.detail()).toHaveLength(1);
+      }),
+      90_000,
+    );
+  });
+
+  for (const backendType of ['pty', 'tmux'] as const) {
+    concurrentBatch(`batch: configured model (${backendType})`, () => {
+      for (const paint of ['stream', 'screen-only'] as const) {
+        it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+          `keeps the configured model and submits the first message once after the migration picker (${backendType}, ${paint})`,
+          () => runScenario({ backendType, fake: { paint, banner: 'skeleton', picker: 'normal', history: false } }, async ctx => {
+            await ctx.waitFor(() => ctx.events().some(line => line.startsWith('choice:')));
+            await ctx.waitFor(() => committed(ctx, 'om_test'));
+            expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+            // Keep the user's configured model: never confirm "Try new model".
+            expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual(['choice:use-existing-model']);
+            const submitted = submissions(ctx);
+            expect(submitted, ctx.detail()).toHaveLength(1);
+            expect(submitted[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+          }),
+          60_000,
+        );
+      }
+    });
+  }
+
+  concurrentBatch('batch: type-ahead hold', () => {
+    for (const backendType of ['pty', 'tmux'] as const) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(`holds a type-ahead message while the picker stays open (${backendType})`,
+        () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
+          await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));
+          // The boxed banner proved startup, so type-ahead routes this straight into
+          // flushPending (no idle edge involved).
+          ctx.child.send({ type: 'message', content: 'follow-up-while-picker-open', turnId: 'om_follow' } satisfies DaemonToWorker);
+          await new Promise(r => setTimeout(r, 2_000));
+          expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+          expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
+
+          ctx.releasePicker();
+          await ctx.waitFor(() => committed(ctx, 'om_test'));
+          await ctx.waitFor(() => submissions(ctx).some(line => line.includes('follow-up-while-picker-open')));
+          expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+          const delivered = submissions(ctx).join('\n');
+          expect(delivered.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+          expect(delivered.match(/follow-up-while-picker-open/g), ctx.detail()).toHaveLength(1);
+        }),
+        60_000,
+      );
+    }
+  });
+
+  concurrentBatch('batch: raw slash-command passthrough hold', () => {
+    for (const backendType of ['pty', 'tmux'] as const) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(`holds a raw slash-command passthrough while the picker stays open (${backendType})`,
+        () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
+          await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));
+          // Raw passthrough writes literally, even while the CLI is busy.
+          ctx.child.send({ type: 'raw_input', content: '/status', turnId: 'om_status' } satisfies DaemonToWorker);
+          await new Promise(r => setTimeout(r, 2_000));
+          expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+          expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
+
+          ctx.releasePicker();
+          // The queue resumes after the release. Which held item goes first is queue
+          // policy; the fake never finishes a turn, so only the first one lands.
+          await ctx.waitFor(() => ctx.composerInput().includes('/status') || committed(ctx, 'om_test'));
+          expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+          expect((ctx.composerInput().match(/\/status/g) ?? []).length, ctx.detail()).toBeLessThanOrEqual(1);
+        }),
+        60_000,
+      );
+    }
+  });
+
+  concurrentBatch('batch: composer drafts', () => {
+    // A reattached owned session whose composer draft holds the two menu rows,
+    // above the ordinary status footer (no picker confirm footer anywhere).
+    it.concurrent(`never injects picker keys into a composer draft that starts with the menu rows (${productionBackend})`,
+      () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, draft: 'menu-first' } }, async ctx => {
+        await ctx.waitFor(() => ctx.events().includes('started'));
+        // The stream sees both numbered rows, so the startup observer re-checks the
+        // screen ~400ms later; give it several retry periods.
+        await new Promise(r => setTimeout(r, 3_000));
+        expect(ctx.child.exitCode, ctx.detail()).toBeNull();
+        expect(ctx.messages.filter(m => m.type === 'error'), ctx.detail()).toEqual([]);
+        // Down+Enter here would submit the user's draft.
+        expect(ctx.composerInput(), ctx.detail()).not.toMatch(/\x1b\[B|\x1bOB|\x1b\[A|\x1bOA|\r/);
+        expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
+        expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
       }),
       60_000,
     );
-  }
-}
 
-it(`holds input past the 90s first-prompt hard timeout while the picker stays open (${productionBackend})`,
-  () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'sticky', history: false } }, async ctx => {
-    // Automatic attempts are exhausted and the user is told to resolve it.
-    await ctx.waitFor(() => unresolvedNotices(ctx).length > 0);
-    // Cross the hard cap. Before the fix the timeout cleared startup state and
-    // force-flushed the queued message straight into the menu.
-    await ctx.waitFor(
-      () => /First prompt (?:hard )?timeout[^\n]*(?:picker still open|forcing queued message flush)/.test(ctx.logs.join('')),
-      110_000,
+    it.skipIf(!tmuxAvailable).concurrent('protects a composer draft whose guidance text precedes the menu rows (tmux)',
+      () => runScenario({ backendType: 'tmux', fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, draft: 'guided' } }, async ctx => {
+        await ctx.waitFor(() => ctx.events().includes('started'));
+        // Whichever check meets the draft first, the held write keeps re-checking
+        // the box and must keep finding the draft.
+        await ctx.waitFor(() => /Codex input box is not ready yet|Holding opening input|Codex has an existing draft/.test(ctx.logs.join(''))
+          || committed(ctx, 'om_test'));
+        await new Promise(r => setTimeout(r, 3_500));
+        expect(ctx.composerInput(), ctx.detail()).toBe('');
+        expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
+        expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
+        expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
+        expect(submissions(ctx), ctx.detail()).toEqual([]);
+      }),
+      60_000,
     );
-    await new Promise(r => setTimeout(r, 2_000));
-    expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-    expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
-    expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
-    expect(unresolvedNotices(ctx), ctx.detail()).toHaveLength(1);
+  });
 
-    // The operator resolves the picker; the held message is delivered once.
-    ctx.releasePicker();
-    await ctx.waitFor(() => committed(ctx, 'om_test'));
-    expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-    expect(submissions(ctx), ctx.detail()).toHaveLength(1);
-    expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
-  }),
-  150_000,
-);
+  concurrentBatch('batch: workflow worker and resumed transcript history', () => {
+    // A workflow worker never starts the chat screen-update loop. A PTY workflow
+    // worker has no screen source at all (no renderer) and keeps the previous
+    // behaviour, so this needs the production tmux backend.
+    it.skipIf(!tmuxAvailable).concurrent('retries, notifies and delivers once in a v3 workflow worker (tmux)',
+      () => runScenario({ backendType: 'tmux', workflow: true, fake: { paint: 'stream', banner: 'skeleton', picker: 'sticky', history: false } }, async ctx => {
+        await ctx.waitFor(() => ctx.logs.join('').includes('Workflow worker mode'));
+        await ctx.waitFor(() => ctx.logs.join('').includes('(Down+Enter, attempt 3/3)'), 15_000);
+        await ctx.waitFor(() => unresolvedNotices(ctx).length > 0, 10_000);
+        expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+        expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
 
-for (const backendType of ['pty', 'tmux'] as const) {
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`holds a type-ahead message while the picker stays open (${backendType})`,
-    () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
-      await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));
-      // The boxed banner proved startup, so type-ahead routes this straight into
-      // flushPending (no idle edge involved).
-      ctx.child.send({ type: 'message', content: 'follow-up-while-picker-open', turnId: 'om_follow' } satisfies DaemonToWorker);
-      await new Promise(r => setTimeout(r, 3_000));
-      expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-      expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
+        ctx.releasePicker();
+        await ctx.waitFor(() => committed(ctx, 'om_test'));
+        expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
+        expect(submissions(ctx), ctx.detail()).toHaveLength(1);
+        expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+      }),
+      60_000,
+    );
 
-      ctx.releasePicker();
-      await ctx.waitFor(() => committed(ctx, 'om_test'));
-      await ctx.waitFor(() => submissions(ctx).some(line => line.includes('follow-up-while-picker-open')));
-      expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-      const delivered = submissions(ctx).join('\n');
-      expect(delivered.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
-      expect(delivered.match(/follow-up-while-picker-open/g), ctx.detail()).toHaveLength(1);
-    }),
-    60_000,
-  );
-}
-
-for (const backendType of ['pty', 'tmux'] as const) {
-  it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`holds a raw slash-command passthrough while the picker stays open (${backendType})`,
-    () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
-      await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));
-      // Raw passthrough writes literally, even while the CLI is busy.
-      ctx.child.send({ type: 'raw_input', content: '/status', turnId: 'om_status' } satisfies DaemonToWorker);
-      await new Promise(r => setTimeout(r, 3_000));
-      expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-      expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual([]);
-
-      ctx.releasePicker();
-      // The queue resumes after the release. Which held item goes first is queue
-      // policy; the fake never finishes a turn, so only the first one lands.
-      await ctx.waitFor(() => ctx.composerInput().includes('/status') || committed(ctx, 'om_test'));
-      expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-      expect((ctx.composerInput().match(/\/status/g) ?? []).length, ctx.detail()).toBeLessThanOrEqual(1);
-    }),
-    60_000,
-  );
-}
-
-// A reattached owned session whose composer draft holds the two menu rows,
-// above the ordinary status footer (no picker confirm footer anywhere).
-it(`never injects picker keys into a composer draft that starts with the menu rows (${productionBackend})`,
-  () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, draft: 'menu-first' } }, async ctx => {
-    await ctx.waitFor(() => ctx.events().includes('started'));
-    // The stream sees both numbered rows, so the startup observer re-checks the
-    // screen ~400ms later; give it several retry periods.
-    await new Promise(r => setTimeout(r, 5_000));
-    expect(ctx.child.exitCode, ctx.detail()).toBeNull();
-    expect(ctx.messages.filter(m => m.type === 'error'), ctx.detail()).toEqual([]);
-    // Down+Enter here would submit the user's draft.
-    expect(ctx.composerInput(), ctx.detail()).not.toMatch(/\x1b\[B|\x1bOB|\x1b\[A|\x1bOA|\r/);
-    expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
-    expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
-  }),
-  60_000,
-);
-
-it.skipIf(!tmuxAvailable)('protects a composer draft whose guidance text precedes the menu rows (tmux)',
-  () => runScenario({ backendType: 'tmux', fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, draft: 'guided' } }, async ctx => {
-    await ctx.waitFor(() => ctx.events().includes('started'));
-    // Whichever check meets the draft first, the held write keeps re-checking
-    // the box and must keep finding the draft.
-    await ctx.waitFor(() => /Codex input box is not ready yet|Holding opening input|Codex has an existing draft/.test(ctx.logs.join(''))
-      || committed(ctx, 'om_test'));
-    await new Promise(r => setTimeout(r, 6_000));
-    expect(ctx.composerInput(), ctx.detail()).toBe('');
-    expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
-    expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
-    expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
-    expect(submissions(ctx), ctx.detail()).toEqual([]);
-  }),
-  60_000,
-);
-
-// The retry after a crash-loop park respawns through spawnCli() without
-// killCli(): the previous process's picker-cleared cache must not leak into it.
-it(`re-arms the picker guard for a CLI respawned after a crash-loop park (${productionBackend})`,
-  () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: false, relaunchPicker: true } }, async ctx => {
-    await ctx.waitFor(() => committed(ctx, 'om_test'));
-    await ctx.waitFor(() => ctx.messages.some(m => m.type === 'claude_exit'));
-    ctx.child.send({ type: 'park_diagnostic' } satisfies DaemonToWorker);
-    await new Promise(r => setTimeout(r, 500));
-    ctx.child.send({ type: 'message', content: 'second-message-after-crash-retry', turnId: 'om_retry' } satisfies DaemonToWorker);
-    await ctx.waitFor(() => ctx.events().includes('launch:2'));
-    await ctx.waitFor(() => committed(ctx, 'om_retry'), 30_000);
-    expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-    expect(ctx.events().filter(line => line.startsWith('choice:')), ctx.detail()).toEqual(['choice:use-existing-model']);
-    expect(submissions(ctx).filter(line => line.includes('second-message-after-crash-retry')), ctx.detail()).toHaveLength(1);
-  }),
-  90_000,
-);
-
-// A workflow worker never starts the chat screen-update loop. A PTY workflow
-// worker has no screen source at all (no renderer) and keeps the previous
-// behaviour, so this needs the production tmux backend.
-it.skipIf(!tmuxAvailable)('retries, notifies and delivers once in a v3 workflow worker (tmux)',
-  () => runScenario({ backendType: 'tmux', workflow: true, fake: { paint: 'stream', banner: 'skeleton', picker: 'sticky', history: false } }, async ctx => {
-    await ctx.waitFor(() => ctx.logs.join('').includes('Workflow worker mode'));
-    await ctx.waitFor(() => ctx.logs.join('').includes('(Down+Enter, attempt 3/3)'), 15_000);
-    await ctx.waitFor(() => unresolvedNotices(ctx).length > 0, 10_000);
-    expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-    expect(committed(ctx, 'om_test'), ctx.detail()).toBe(false);
-
-    ctx.releasePicker();
-    await ctx.waitFor(() => committed(ctx, 'om_test'));
-    expect(inputsThatReachedThePicker(ctx), ctx.detail()).toEqual([]);
-    expect(submissions(ctx), ctx.detail()).toHaveLength(1);
-    expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
-  }),
-  60_000,
-);
-
-it(`does not treat menu rows quoted in a resumed transcript above the composer as the picker (${productionBackend})`,
-  () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: true } }, async ctx => {
-    await ctx.waitFor(() => committed(ctx, 'om_test'));
-    // No navigation was synthesized into the live composer and nothing held.
-    expect(ctx.composerInput(), ctx.detail()).not.toMatch(/\x1b\[B|\x1bOB|\x1b\[A|\x1bOA/);
-    expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
-    expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
-    expect(submissions(ctx), ctx.detail()).toHaveLength(1);
-    expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
-  }),
-  60_000,
-);
+    it.concurrent(`does not treat menu rows quoted in a resumed transcript above the composer as the picker (${productionBackend})`,
+      () => runScenario({ backendType: productionBackend, fake: { paint: 'stream', banner: 'skeleton', picker: 'none', history: true } }, async ctx => {
+        await ctx.waitFor(() => committed(ctx, 'om_test'));
+        // No navigation was synthesized into the live composer and nothing held.
+        expect(ctx.composerInput(), ctx.detail()).not.toMatch(/\x1b\[B|\x1bOB|\x1b\[A|\x1bOA/);
+        expect(ctx.logs.join(''), ctx.detail()).not.toContain('Codex model-migration picker');
+        expect(unresolvedNotices(ctx), ctx.detail()).toEqual([]);
+        expect(submissions(ctx), ctx.detail()).toHaveLength(1);
+        expect(submissions(ctx)[0]!.match(new RegExp(FIRST_PROMPT, 'g')), ctx.detail()).toHaveLength(1);
+      }),
+      60_000,
+    );
+  });
+});
