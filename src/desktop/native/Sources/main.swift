@@ -120,8 +120,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.remindIfNeeded()
             }
             self.host = host
-            self.windowController?.attach(host: host)
+            // Start the host's serial queue first: HostProcess.call enqueues on
+            // the same serial queue as launch(), so launch runs and creates
+            // stdinHandle before attach() flushes the status page's queued
+            // getOverview / early clicks. Reversing this order made those calls
+            // deterministically fail with "host is not running".
             host.start()
+            self.windowController?.attach(host: host)
             self.updateStatusIcon()
         }
     }

@@ -4,7 +4,7 @@
 
 ## 正式发布
 
-`.github/workflows/release.yml` 的 `desktop` job 在 `macos-15` runner 上复用 `sign-darwin-binaries` 已编译并 Developer ID 签好 `--identifier com.botmux.cli` 的 `botmux-darwin-arm64` / `botmux-darwin-x64`（`workflow_dispatch` 刷新已有 Release 时优先复用该 Release 上已校验的 darwin CLI 资产），通过 `scripts/release-native-macos-desktop.sh` 与 `scripts/build-native-desktop.mjs` 完成双架构原生 Swift 外壳构建、Developer ID hardened runtime 签名、Apple `notarytool` 公证与 `stapler` 盖章，以及 `codesign --verify --deep --strict` + `spctl --assess` + `xcrun stapler validate` 校验，再由 `attach-desktop-assets` / `refresh-desktop-assets` 上传到同一个 GitHub Release。
+`.github/workflows/release.yml` 的 `desktop` job 在 `macos-15` runner 上复用 `sign-darwin-binaries` 已编译并 Developer ID 签好 `--identifier com.botmux.cli` 的 `botmux-darwin-arm64` / `botmux-darwin-x64`（tag push 路径；`workflow_dispatch` 刷新已有 Release 时 checkout 固定在目标 tag，由 `scripts/prepare-macos-desktop-binaries.sh` 从该 tag 源码重新编译双架构 CLI——不把可被有附件写权限者替换的 Release 资产作为 Developer ID 签名输入；早于原生 Swift 管线的旧 tag 会在该步骤明确报错拒绝），通过 `scripts/release-native-macos-desktop.sh` 与 `scripts/build-native-desktop.mjs` 完成双架构原生 Swift 外壳构建、Developer ID hardened runtime 签名、Apple `notarytool` 公证与 `stapler` 盖章，以及 `codesign --verify --deep --strict` + `spctl --assess` + `xcrun stapler validate` 校验，再由 `attach-desktop-assets` / `refresh-desktop-assets` 上传到同一个 GitHub Release。
 
 签名 job 只接受 `deepcoldy` 发起或重新运行，并且必须通过受保护的 `macos-signing` Environment 审批。以下凭据配置为该 Environment 的 Secrets，不应配置成仓库级 Secrets：
 

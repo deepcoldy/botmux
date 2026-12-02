@@ -181,6 +181,15 @@ enum RuntimeInstaller {
     }
 
     /// `botmux --version`, probe mode (no side effects, no update checks).
+    ///
+    /// Bounded by `timeout` (default 15s): the probe is a single CLI process,
+    /// but a child that ignores SIGTERM or a descendant that keeps the stdout
+    /// pipe open must never hang `ensureAsync` (which would block host creation
+    /// and broken-runtime recovery forever). The blocking pipe read runs on a
+    /// utility queue; escalation is SIGTERM at `timeout`, SIGKILL after a 3s
+    /// grace; after exit the reader gets a short grace to reach EOF, and the
+    /// read end is closed on the pathological pipe-hold path. Completion is
+    /// therefore guaranteed within ~`timeout + grace + 2s`.
     static func version(of binary: URL, timeout: TimeInterval = 15) -> String? {
         let proc = Process()
         proc.executableURL = binary
@@ -188,21 +197,53 @@ enum RuntimeInstaller {
         var env = ProcessInfo.processInfo.environment
         env["BOTMUX_INSTALL_PROBE"] = "1"
         proc.environment = env
-        let out = Pipe()
-        proc.standardOutput = out
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch { return nil }
+        let outHandle = outPipe.fileHandleForReading
 
-        let killer = DispatchWorkItem {
-            if proc.isRunning { proc.terminate() }
+        do { try proc.run() } catch {
+            return nil
         }
-        timeoutQueue.asyncAfter(deadline: .now() + timeout, execute: killer)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        killer.cancel()
+        let pid = proc.processIdentifier
+        let grace: TimeInterval = 3
 
-        guard proc.terminationStatus == 0 else { return nil }
-        let text = String(data: data, encoding: .utf8)?
+        let terminateWork = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() } // SIGTERM
+        }
+        let killWork = DispatchWorkItem {
+            if proc.isRunning { kill(pid, SIGKILL) }
+        }
+        timeoutQueue.asyncAfter(deadline: .now() + timeout, execute: terminateWork)
+        timeoutQueue.asyncAfter(deadline: .now() + timeout + grace, execute: killWork)
+
+        // Single reader on a dedicated queue so the caller's serial worker
+        // queue is never pinned by a blocking pipe read. readDataToEndOfFile
+        // captures the complete output once the write end closes.
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        var readData = Data()
+        DispatchQueue.global(qos: .utility).async {
+            readData = outHandle.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        proc.waitUntilExit()
+        terminateWork.cancel()
+        killWork.cancel()
+
+        // The direct child is dead (SIGKILL escalates if needed), so its write
+        // end is closed in the normal case. Give the reader a short grace; if a
+        // descendant still holds the pipe, close the read end and treat the
+        // probe as inconclusive (nil) rather than waiting forever.
+        let readCompleted = readGroup.wait(timeout: .now() + 2.0) == .success
+        if !readCompleted {
+            try? outHandle.close()
+        }
+        try? outHandle.close()
+
+        guard proc.terminationStatus == 0, readCompleted else { return nil }
+        let text = String(data: readData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return text.range(of: #"^\d+\.\d+\.\d+"#, options: .regularExpression) != nil ? text : nil
     }

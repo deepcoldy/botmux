@@ -16,6 +16,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     private var lastLocateError: String?
     private var pendingHostCalls: [(method: String, params: [Any], reply: (Any?, String?) -> Void)] = []
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
+    /// Chosen final destination plus a unique sibling temp file per download.
+    /// The user's existing file is left untouched until `downloadDidFinish`
+    /// atomically swaps the completed temp into place.
+    private var downloadTargets: [ObjectIdentifier: DownloadTarget] = [:]
+
+    private struct DownloadTarget {
+        let finalURL: URL
+        let tempURL: URL
+    }
     private(set) var overview: [String: Any] = [:]
 
     /// Extra bridge methods handled natively (login item, language, folders, …).
@@ -243,17 +252,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.nameFieldStringValue = safeName
 
-        let finish: (NSApplication.ModalResponse) -> Void = { modalResponse in
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] modalResponse in
             guard modalResponse == .OK, let destination = panel.url else {
                 completionHandler(nil)
                 return
             }
-            // WKDownload refuses to overwrite an existing file even after the user
-            // confirmed replacement in NSSavePanel; remove the prior file first.
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try? FileManager.default.removeItem(at: destination)
-            }
-            completionHandler(destination)
+            // Write to a unique sibling temp file (same filesystem for the
+            // final rename). The previously chosen destination — including an
+            // existing file the user confirmed replacing — is NOT touched here;
+            // downloadDidFinish swaps the temp into place only after the bytes
+            // landed, and failure/cancel leaves the old file intact.
+            let dir = destination.deletingLastPathComponent()
+            let tempURL = dir.appendingPathComponent(".botmux-download-\(UUID().uuidString)-\(safeName)")
+            self?.downloadTargets[ObjectIdentifier(download)] = DownloadTarget(
+                finalURL: destination,
+                tempURL: tempURL
+            )
+            completionHandler(tempURL)
         }
 
         if let window = self.window {
@@ -264,11 +279,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        guard let target = downloadTargets.removeValue(forKey: key) else { return }
+        do {
+            let fm = FileManager.default
+            // WKDownload wrote the temp; replace the user-chosen destination
+            // atomically-ish (remove + rename within one directory).
+            if fm.fileExists(atPath: target.finalURL.path) {
+                try fm.removeItem(at: target.finalURL)
+            }
+            try fm.moveItem(at: target.tempURL, to: target.finalURL)
+        } catch {
+            try? FileManager.default.removeItem(at: target.tempURL)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = L10n.t("下载保存失败", "Download Save Failed")
+                alert.informativeText = String(error.localizedDescription.prefix(1200))
+                alert.addButton(withTitle: L10n.t("确定", "OK"))
+                alert.runModal()
+            }
+        }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        if let target = downloadTargets.removeValue(forKey: key) {
+            try? FileManager.default.removeItem(at: target.tempURL)
+        }
         let code = (error as NSError).code
         guard code != NSURLErrorCancelled else { return }
         DispatchQueue.main.async {
@@ -379,8 +418,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
 
     /// Trailing-slash boundary check after symlink & `..` normalization so a sibling
     /// directory like `status-evil/` or `status/../bridge.js` can never match `status/`.
+    /// Only local file URLs (empty host) or `localhost` are accepted; a remote
+    /// `file://host/...` URL is not the bundled status page.
     static func isAllowedStatusFileURL(_ url: URL, within statusDir: URL) -> Bool {
         guard url.isFileURL else { return false }
+        let host = url.host?.lowercased() ?? ""
+        if !host.isEmpty && host != "localhost" { return false }
         let base = statusDir.standardizedFileURL.resolvingSymlinksInPath().path
         let prefix = base.hasSuffix("/") ? base : base + "/"
         let target = url.standardizedFileURL.resolvingSymlinksInPath().path

@@ -99,13 +99,21 @@ jobs:
           name: bun-binaries-darwin
           path: dist-bin
 
-      - name: Prepare darwin CLI binaries for manual refresh
-        # On workflow_dispatch, reuse the verified darwin CLI assets already on
-        # the target GitHub Release; fall back to local build only if absent.
+      - name: Build darwin CLI binaries from the pinned tag (manual refresh)
+        # workflow_dispatch checks out the exact release tag (see the checkout
+        # ref above); the job already installed dependencies and synced
+        # package.json to the tag version. Build the CLI from that source so the
+        # Developer ID signing input is authenticated by the tag, never by
+        # mutable Release attachments. Tags older than the native Swift pipeline
+        # lack the native scripts in their tree — fail closed with an
+        # actionable message instead of a 127 from the missing script.
         if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/prepare-macos-desktop-binaries.sh "$RELEASE_TAG" dist-bin
+        run: |
+          if [ ! -f scripts/release-native-macos-desktop.sh ]; then
+            echo "::error::Tag ${RELEASE_TAG} predates the native Swift desktop pipeline (scripts/release-native-macos-desktop.sh is absent from its tree). Refresh its Electron assets by running this Release workflow from that tag's ref in the Actions UI, or refresh a tag that contains the native pipeline."
+            exit 1
+          fi
+          scripts/prepare-macos-desktop-binaries.sh dist-bin
 
       - name: Build, sign, and notarize native macOS app (arm64 + x64)
         env:

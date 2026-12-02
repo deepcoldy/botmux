@@ -183,9 +183,21 @@ describe('release.yml — native Swift desktop build, signing, notarization, and
     expect(desktopRuns).toContain('xcrun stapler validate');
     expect(desktopRuns).toContain('com.botmux.cli');
 
-    // workflow_dispatch binary reuse script verifies sha256 + codesign before reuse
-    expect(prepareScript).toContain('shasum -a 256 -c');
-    expect(prepareScript).toContain('codesign --verify --strict');
+    // R2 security fix (review P1): the manual-refresh path must build the CLI
+    // from the pinned tag source instead of trusting mutable Release assets as
+    // the Developer ID signing input. The prepare script compiles both arches and
+    // never downloads/reuses Release attachments or their checksum files.
+    expect(prepareScript).toContain('build-bun-binary.mjs');
+    expect(prepareScript).toContain('--target "bun-darwin-$arch"');
+    expect(prepareScript).toContain('for arch in arm64 x64');
+    expect(prepareScript).toContain('lipo -archs');
+    expect(prepareScript).not.toContain('gh release download');
+    expect(prepareScript).not.toContain('shasum -a 256 -c');
+    // The workflow invokes the source-build script and fail-closes on tags that
+    // predate the native pipeline (review P2: the missing script used to 127).
+    expect(desktopRuns).toContain('scripts/prepare-macos-desktop-binaries.sh dist-bin');
+    expect(desktopRuns).toContain('scripts/release-native-macos-desktop.sh');
+    expect(desktopRuns).toContain('predates the native Swift desktop pipeline');
   });
 
   it('uploads and verifies arm64 + x64 DMG and ZIP assets in attach/refresh jobs without gating CLI publish', () => {
@@ -340,5 +352,46 @@ describe('native status page behavior (legacyAutostart warning + zh/en i18n)', (
     expect(elements.get('legacy-autostart')?.hidden).toBe(true);
     expect(elements.get('title')?.textContent).toBe('No Bot Configured');
     expect(elements.get('start')?.textContent).toBe('Set Up / Add Bot');
+  });
+});
+
+// 源码结构护栏(K3)：三个 Swift 修复（启动顺序、覆盖下载原子性、探针有界、file host
+// 边界）在 Linux 评审机无法编译或运行 WKWebView，macOS CI 只编译打包、没有行为用例；
+// 这里钉住 R2 修复的关键结构与顺序，防止回退到复审指出的确定性缺陷。
+describe('R2 review fixes — native Swift structural guards', () => {
+  const swiftSource = (name: string) =>
+    readFileSync(resolve(ROOT, 'src/desktop/native/Sources', name), 'utf-8');
+
+  it('starts the HostProcess serial queue before flushing queued bridge calls', () => {
+    const mainSwift = swiftSource('main.swift');
+    const startIdx = mainSwift.indexOf('host.start()');
+    const attachIdx = mainSwift.indexOf('self.windowController?.attach(host: host)');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(attachIdx).toBeGreaterThan(-1);
+    expect(startIdx).toBeLessThan(attachIdx);
+  });
+
+  it('downloads to a unique temp file and swaps it into place only on finish', () => {
+    const windowSwift = swiftSource('MainWindowController.swift');
+    expect(windowSwift).toContain('struct DownloadTarget');
+    expect(windowSwift).toContain('completionHandler(tempURL)');
+    expect(windowSwift).toContain('moveItem(at: target.tempURL, to: target.finalURL)');
+    expect(windowSwift).toContain('removeItem(at: target.tempURL)');
+    // The old behavior deleted the user-chosen destination before download completed.
+    expect(windowSwift).not.toContain('removeItem(at: destination)');
+  });
+
+  it('bounds the version probe with SIGTERM to SIGKILL escalation and a reader group', () => {
+    const installerSwift = swiftSource('RuntimeInstaller.swift');
+    expect(installerSwift).toContain('readDataToEndOfFile()');
+    expect(installerSwift).toContain('DispatchGroup()');
+    expect(installerSwift).toContain('proc.terminate()');
+    expect(installerSwift).toContain('kill(pid, SIGKILL)');
+    expect(installerSwift).toContain('timeout + grace');
+  });
+
+  it('rejects remote file:// hosts in the status-page boundary', () => {
+    const windowSwift = swiftSource('MainWindowController.swift');
+    expect(windowSwift).toContain('host != "localhost"');
   });
 });
