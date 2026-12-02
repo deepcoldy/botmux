@@ -348,9 +348,24 @@ import { resolveHerdrBackendConfig } from '../adapters/backend/types.js';
 import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js';
 import {
   normalizeRemoteRunnerBackendState,
+  normalizeRemoteRunnerOrphanVerdict,
+  normalizeRemoteRunnerTurnTodos,
   normalizeRemoteRunnerUsageReport,
+  type RemoteRunnerTurnTodos,
 } from '../adapters/backend/remote-runner-protocol.js';
 import type { RemoteRunnerConfig } from '../adapters/backend/remote-runner-config.js';
+import {
+  isPermanentRemoteRunnerStartupFailure,
+  noteRemoteRunnerStartupFailure,
+  recentRemoteRunnerStartupFailure,
+  REMOTE_RUNNER_STATE_PURGED,
+  workerStartFailedMessageKey,
+} from './worker-start-failure.js';
+import {
+  beginRemoteFinalRedeliveryAck,
+  settleRemoteFinalRedeliveryAck,
+  noteRemoteFinalRedeliveryPersisted,
+} from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
@@ -398,6 +413,7 @@ import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
 import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncallCard } from '../im/lark/oncall-group.js';
+import { OncallPrivateIntakeStore } from '../services/oncall-private-intake.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
@@ -1373,6 +1389,8 @@ type WorkerStartupState = {
   ready: boolean;
   failureNotified: boolean;
   onPreReadyExit?: () => void;
+  /** Exact process-level worker ready boundary for a caller-owned startup. */
+  onWorkerReady?: () => void;
   /** Explicit Remote Runner rebuilds cross two readiness boundaries: the Node
    * worker can initialize before the provider returns its rebuild `ready`
    * state. Keep this callback armed across worker `ready` and backend-state
@@ -1674,6 +1692,19 @@ export interface WorkerPoolCallbacks {
   onTurnInputCommitted?: (
     ds: DaemonSession,
     receipt: Extract<WorkerToDaemon, { type: 'turn_input_committed' }>,
+    context: { workerGeneration: number },
+  ) => void;
+  /** Fired when a newly attached Remote Runner worker acknowledges a recovered
+   * provider-owned turn. */
+  onRecoveredTurnAcknowledged?: (
+    ds: DaemonSession,
+    receipt: Extract<WorkerToDaemon, { type: 'turn_input_committed' }>,
+  ) => void;
+  /** Every worker `turn_input_rejected` (ordinary IM or not), for owners that
+   * wait on the input outside the ordinary IM delivery ledger (e.g. steer). */
+  onTurnInputRejected?: (
+    ds: DaemonSession,
+    rejection: Extract<WorkerToDaemon, { type: 'turn_input_rejected' }>,
     context: { workerGeneration: number },
   ) => void;
   /** Worker-authoritative deterministic rejection handoff. Returning true
@@ -2733,9 +2764,34 @@ export function idleCardLabel(ds: DaemonSession): IdleCardLabel | undefined {
 /** 活卡卡头标签（重建活卡的 buildStreamingCard 调用点统一从这里取）：主回合已结束
  *  但仍有后台子任务在跑时为「后台子任务运行中（N）」，盖过 idle 标签；否则同
  *  {@link idleCardLabel}。冻结卡不用它——后台计数只描述当下。 */
-export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined {
+export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): StreamCardLabel | undefined {
+  const todos = ds.remoteTurnTodos?.todos;
+  const startup = activeRemoteStartupStage(ds);
+  if (startup) {
+    return {
+      startupStage: startup.stage,
+      elapsedMs: Math.max(0, now - startup.since),
+      ...(startup.previous ? { previous: startup.previous } : {}),
+      ...(todos ? { todos } : {}),
+    };
+  }
   if (ds.backgroundTaskCount && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'idle')) {
-    return { backgroundTasks: ds.backgroundTaskCount };
+    return { backgroundTasks: ds.backgroundTaskCount, ...(todos ? { todos } : {}) };
+  }
+  const working = activeRemoteWorkingSince(ds);
+  if (working) {
+    const notice = ds.remoteTurnNotice;
+    const activity = ds.remoteTurnActivity;
+    return {
+      workingElapsedMs: Math.max(0, now - working.since),
+      ...(notice && (!notice.turnId || notice.turnId === working.turnId)
+        ? { notice: notice.notice } : {}),
+      ...(ds.remoteFollowUpQueued && ds.remoteFollowUpQueued.turnId === working.turnId
+        ? { followUpQueued: true as const } : {}),
+      ...(activity && (!activity.turnId || activity.turnId === working.turnId)
+        ? { remoteActivity: { kind: activity.kind, agoMs: Math.max(0, now - activity.at) } } : {}),
+      ...(todos ? { todos } : {}),
+    };
   }
   // A failed turn whose automatic continuation waits for the provider: the CLI
   // sits at its prompt, but 「等待输入」 would read as a hang. Claude's
@@ -2744,18 +2800,123 @@ export function streamCardLabel(ds: DaemonSession): StreamCardLabel | undefined 
   if (ds.lastScreenStatus === 'idle' && recovery?.status === 'backoff' && recovery.nextAttemptAt !== undefined
     && ordinaryTurnRecoveryArmed(ds.session) && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code'
     && sessionProviderRecoveryPolicy(ds).enabled) {
-    return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= Date.now() ? { due: true } : {}) };
+    return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
   const waiting = sessionWaiting(ds);
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const observed = sessionExecutionActivity(ds);
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
-  const activity = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  const idle = idleCardLabel(ds);
   if (waiting && (waiting.reason !== 'model_capacity' || notifyQueue)) {
-    return activity ? { ...activity, waiting } : { waiting };
+    if (execLabel) {
+      return {
+        ...execLabel,
+        waiting,
+        ...(todos ? { todos } : {}),
+        ...(idle ? { idleLabel: idle } : {}),
+      };
+    }
+    return {
+      waiting,
+      ...(todos ? { todos } : {}),
+      ...(idle ? { idleLabel: idle } : {}),
+    };
   }
-  return activity ?? idleCardLabel(ds);
+  if (execLabel) return execLabel;
+  return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
+}
+
+function activeRemoteStartupStage(ds: DaemonSession): DaemonSession['remoteStartupStage'] {
+  if (ds.lastScreenStatus !== 'starting' && ds.lastScreenStatus !== 'working') return undefined;
+  return ds.remoteStartupStage;
+}
+
+function activeRemoteWorkingSince(ds: DaemonSession): DaemonSession['remoteWorkingSince'] {
+  if (ds.lastScreenStatus !== 'working') return undefined;
+  return ds.remoteWorkingSince;
+}
+
+export function clearRemoteTurnTiming(ds: DaemonSession): void {
+  ds.remoteStartupStage = undefined;
+  ds.remoteWorkingSince = undefined;
+  ds.remoteTurnNotice = undefined;
+  ds.remoteTurnActivity = undefined;
+  ds.remoteFollowUpQueued = undefined;
+  ds.remoteElapsedPatchedAt = undefined;
+  ds.remoteTurnTodosPatchedAt = undefined;
+  ds.remoteTurnTodosPendingPatch = undefined;
+}
+
+/** Clear a fully completed plan summary when the next turn starts; keep open
+ * steps for follow-up turns. */
+export function clearSettledRemoteTurnTodos(ds: DaemonSession): void {
+  if (ds.remoteTurnTodos && ds.remoteTurnTodos.todos.remaining === 0) {
+    ds.remoteTurnTodos = undefined;
+  }
+  if (ds.session.openTodos && ds.session.openTodos.remaining === 0) {
+    ds.session.openTodos = undefined;
+  }
+}
+
+function sameRemoteTurnTodos(a: RemoteRunnerTurnTodos | undefined, b: RemoteRunnerTurnTodos): boolean {
+  if (!a) return false;
+  if (a.total !== b.total || a.done !== b.done || a.remaining !== b.remaining
+      || a.hasInProgress !== b.hasInProgress || a.explanation !== b.explanation
+      || a.items.length !== b.items.length) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    if (a.items[i]!.status !== b.items[i]!.status || a.items[i]!.text !== b.items[i]!.text) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const REMOTE_ELAPSED_SWEEP_MS = 5_000;
+export const REMOTE_TODOS_MIN_PATCH_INTERVAL_MS = 3_000;
+const REMOTE_STARTUP_ELAPSED_TICK_MS = 5_000;
+const REMOTE_WORKING_ELAPSED_TICK_MS = 30_000;
+
+/** Periodically refresh live Remote Runner cards carrying startup stages,
+ * working elapsed timers, or throttled TODO snapshots. */
+export function refreshRemoteElapsedCards(
+  activeSessions: Map<string, DaemonSession>,
+  now: number = Date.now(),
+): number {
+  let refreshed = 0;
+  const seen = new Set<DaemonSession>();
+  for (const ds of activeSessions.values()) {
+    if (seen.has(ds)) continue;
+    seen.add(ds);
+    const startup = activeRemoteStartupStage(ds);
+    const working = startup ? undefined : activeRemoteWorkingSince(ds);
+    const timer = startup ?? working;
+    if (!timer && !ds.remoteTurnTodosPendingPatch) continue;
+    if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
+      continue;
+    }
+    if (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce) continue;
+    if (ds.remoteTurnTodosPendingPatch
+        && now - (ds.remoteTurnTodosPatchedAt ?? 0) >= REMOTE_TODOS_MIN_PATCH_INTERVAL_MS) {
+      ds.remoteTurnTodosPendingPatch = false;
+      ds.remoteTurnTodosPatchedAt = now;
+      ds.remoteElapsedPatchedAt = now;
+      scheduleRemoteCardRefresh(ds);
+      refreshed += 1;
+      continue;
+    }
+    if (!timer) continue;
+    const tick = startup ? REMOTE_STARTUP_ELAPSED_TICK_MS : REMOTE_WORKING_ELAPSED_TICK_MS;
+    const patchedAt = Math.max(ds.remoteElapsedPatchedAt ?? timer.since, timer.since);
+    if (now - patchedAt < tick) continue;
+    ds.remoteElapsedPatchedAt = now;
+    scheduleRemoteCardRefresh(ds);
+    refreshed += 1;
+  }
+  return refreshed;
 }
 
 /** Push the current-turn execution observation to Dashboard rows. `null`
@@ -3294,6 +3455,44 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
 
+function scheduleRemoteCardRefresh(ds: DaemonSession): void {
+  if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) return;
+  if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) return;
+  const botCfg = getBot(ds.larkAppId).config;
+  const effectiveCliId = sessionCliId(ds, botCfg);
+  const status = effectiveCardRenderStatus(ds);
+  const cardJson = buildStreamingCard(
+    ds.session.sessionId,
+    sessionAnchorId(ds),
+    liveReadableTerminalUrlFor(ds),
+    ds.currentTurnTitle || ds.session.title || sessionCliDisplayName(ds, botCfg),
+    ds.lastScreenContent ?? '',
+    status,
+    effectiveCliId,
+    ds.displayMode ?? 'hidden',
+    ds.streamCardNonce,
+    streamingCardPresentationImageKey(ds),
+    isSharedAdoptSession(ds),
+    false,
+    localeForBot(ds.larkAppId),
+    status === 'limited' ? ds.usageLimit : undefined,
+    writableTerminalLinkFor(ds),
+    isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
+    getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId),
+    sessionRuntimeDisplayName(ds, botCfg),
+    codexServiceTierBadge(effectiveCliId, ds.codexServiceTier),
+    streamCardLabel(ds),
+    dshRuntimeForSession(ds),
+    resolveHiddenStreamingCardButtons(getBot(ds.larkAppId).config),
+    false,
+    substituteCardControlFor(ds),
+    ds.keysPanelOpen === true,
+    codexAppStopCardTarget(ds),
+    resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+  );
+  scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
+}
+
 function flushPendingRiffUrlPatch(ds: DaemonSession): void {
   if (!ds.pendingRiffUrlCardRefresh) return;
   ds.pendingRiffUrlCardRefresh = undefined;
@@ -3318,7 +3517,18 @@ function startupFailureNotice(ds: DaemonSession, cliName: string, reason: string
   const logPath = botIndex !== undefined && /^\d+$/.test(botIndex)
     ? `~/.botmux/logs/daemon-${botIndex}-*.log`
     : tr('worker.start_failed_log_fallback', {}, loc);
-  return tr('worker.start_failed', { cliName, reason, sessionId: tag(ds), logPath }, loc);
+  return tr(workerStartFailedMessageKey(reason), { cliName, reason, sessionId: tag(ds), logPath }, loc);
+}
+
+type PermanentStartupFailureHandler = (ds: DaemonSession) => void;
+let permanentStartupFailureHandler: PermanentStartupFailureHandler | undefined;
+
+/** The daemon closes a Session whose Remote Runner permanently refused to
+ * start (e.g. purged state / unavailable workspace). Unset: Session stays as is. */
+export function setPermanentStartupFailureHandler(
+  handler: PermanentStartupFailureHandler | undefined,
+): void {
+  permanentStartupFailureHandler = handler;
 }
 
 function reportWorkerOwnerDiagnostic(ds: DaemonSession, diagnostic: WorkerOwnerDiagnostic): void {
@@ -11718,6 +11928,7 @@ type RemoteClosePreparation =
         | 'remote_runner_worker_not_ready'
         | 'remote_runner_close_reconciliation_required'
         | 'remote_runner_durable_close_failed'
+        | 'remote_orphan_proof_invalid'
         | 'remote_shutdown_fence_in_progress'
         // mojo reuses this preparation contract: same problem (a remote,
         // credential-bearing session that must be proven gone before the row is
@@ -12714,6 +12925,9 @@ async function prepareRemoteRunnerExplicitClose(
     // session merely to close it.
     if ((!ds.worker || ds.worker.killed)
         && !normalizeRemoteRunnerBackendState(stored.remoteBackendState)) {
+      if (recentRemoteRunnerStartupFailure(session.sessionId) === REMOTE_RUNNER_STATE_PURGED) {
+        return { ok: true };
+      }
       return {
         ok: false,
         error: 'remote_runner_row_inconsistent',
@@ -15949,7 +16163,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
+  opts?: { awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -15969,6 +16183,21 @@ async function closeSessionBody(
   const isOwnedRiffClose = isOwnedClose && closeFrozenBackendType === 'riff';
   const isOwnedMojoClose = isOwnedClose && closeFrozenBackendType === 'mojo';
   const isOwnedRemoteRunnerClose = isOwnedClose && closeFrozenBackendType === 'remote-runner';
+  if (opts?.remoteOrphanProof) {
+    const remote = normalizeRemoteRunnerBackendState(ds?.session.remoteBackendState);
+    const storedRemote = normalizeRemoteRunnerBackendState(stored?.remoteBackendState);
+    if (!isOwnedRemoteRunnerClose || !ds || !stored || ds.session.status !== 'active'
+        || stored.status !== 'active' || ds.workerReady !== true
+        || !remote || !storedRemote || remote.remoteSessionId || storedRemote.remoteSessionId
+        || remote.generation < 1 || storedRemote.generation !== remote.generation) {
+      return {
+        ok: false,
+        alreadyClosed: false,
+        error: 'remote_orphan_proof_invalid',
+        retryable: true,
+      };
+    }
+  }
   const closeJournal = ds?.session.mojoCloseJournal ?? stored?.mojoCloseJournal;
   if (closeJournal && !isOwnedMojoClose) {
     // Never let a Mojo cancellation journal silently disappear through another
@@ -16064,7 +16293,7 @@ async function closeSessionBody(
     ? await prepareRiffExplicitClose(ds, stored)
     : isOwnedMojoClose
       ? await prepareMojoExplicitClose(ds, stored)
-      : isOwnedRemoteRunnerClose
+      : isOwnedRemoteRunnerClose && !opts?.remoteOrphanProof
         ? await prepareRemoteRunnerExplicitClose(ds, stored)
         : { ok: true };
   if (!prepared.ok) {
@@ -16228,7 +16457,12 @@ async function closeSessionBody(
   if (ds) {
     disposeOrdinaryTurnRecovery(ds.session);
     disposeReadonlyTaskContinuation(ds.session);
-    killWorker(ds, {
+    if (opts?.remoteOrphanProof) {
+      // The provider already closed its durable state after an authoritative
+      // read-only missing proof. Retire only this temporary observer so we do
+      // not send a duplicate cancel.
+      retireWorkerProcessOnly(ds, 'remote_orphan_terminalized');
+    } else killWorker(ds, {
       ...(codexArchiveReleaseTicket ? { codexCleanupRelease: codexArchiveReleaseTicket.request } : {}),
       ...(preparedRemoteRequestId ? { remoteCloseCommitRequestId: preparedRemoteRequestId } : {}),
       // The prepare above already proved this cancel; the durable row cleared the
@@ -18338,6 +18572,100 @@ export function interruptExactWorkerTurn(
   });
 }
 
+export type ActiveTurnStopResult =
+  /** The stopped turn's own terminal arrived: `stopped` when it ended
+   * cancelled, `finished` when it ended some other way first; `unconfirmed`
+   * when Ctrl-C was delivered but no terminal arrived within the budget. */
+  | { outcome: 'stopped' | 'finished' | 'unconfirmed'; turnId: string }
+  | { outcome: 'not_ready' | 'no_active_turn' | 'unknown'; turnId?: string };
+
+/** Share of a stop budget kept for the interrupted turn's terminal; the worker
+ * spends the rest asking a provider whose turn is still starting. */
+const STOP_TERMINAL_RESERVE_MS = 5_000;
+
+/** Remote Runner `/stop`: ask the worker to Ctrl-C the turn it is running, then
+ * wait — inside one budget — for that same turn's terminal, so the reply says
+ * what happened rather than only that a key was sent. */
+export function stopActiveWorkerTurn(
+  ds: DaemonSession,
+  budgetMs = 15_000,
+  issuedAt?: number,
+): Promise<ActiveTurnStopResult> {
+  const worker = ds.worker;
+  if (!worker || worker.killed) return Promise.resolve({ outcome: 'no_active_turn' });
+  const requestId = randomUUID();
+  const deadline = Date.now() + Math.max(1_000, budgetMs - STOP_TERMINAL_RESERVE_MS);
+  return new Promise(resolve => {
+    let settled = false;
+    let stoppingTurnId: string | undefined;
+    let receiptUnknown = false;
+    const terminals = new Map<string, Extract<WorkerToDaemon, { type: 'turn_terminal' }>['status']>();
+    let lastTerminalTurnId: string | undefined;
+    const finish = (result: ActiveTurnStopResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      resolve(result);
+    };
+    const byTerminal = (turnId: string, status: Extract<WorkerToDaemon, { type: 'turn_terminal' }>['status']): void => {
+      finish({ outcome: status === 'cancelled' ? 'stopped' : 'finished', turnId });
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type === 'turn_terminal') {
+        if (msg.sessionId !== ds.session.sessionId) return;
+        if (stoppingTurnId !== undefined) {
+          if (msg.turnId === stoppingTurnId) byTerminal(msg.turnId, msg.status);
+          return;
+        }
+        terminals.set(msg.turnId, msg.status);
+        lastTerminalTurnId = msg.turnId;
+        return;
+      }
+      if (msg.type !== 'stop_active_turn_result' || msg.requestId !== requestId) return;
+      const targetTurnId = msg.turnId ?? (msg.outcome === 'no_active_turn' ? lastTerminalTurnId : undefined);
+      const seen = targetTurnId !== undefined ? terminals.get(targetTurnId) : undefined;
+      if (targetTurnId !== undefined && seen !== undefined) return byTerminal(targetTurnId, seen);
+      if (msg.outcome === 'sent' && msg.turnId) {
+        stoppingTurnId = msg.turnId;
+        return;
+      }
+      if (msg.outcome === 'unknown' && msg.turnId) {
+        stoppingTurnId = msg.turnId;
+        receiptUnknown = true;
+        return;
+      }
+      finish({
+        outcome: msg.outcome === 'sent' ? 'unknown' : msg.outcome,
+        ...(msg.turnId ? { turnId: msg.turnId } : {}),
+      });
+    };
+    const unresolved = (): ActiveTurnStopResult => stoppingTurnId !== undefined
+      ? { outcome: receiptUnknown ? 'unknown' : 'unconfirmed', turnId: stoppingTurnId }
+      : { outcome: 'unknown' };
+    const onExit = (): void => finish(unresolved());
+    const timer = setTimeout(() => finish(unresolved()), budgetMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    const queued = afterWorkerIpcBootstrap(worker, () => {
+      if (settled) return;
+      try {
+        worker.send({
+          type: 'stop_active_turn',
+          requestId,
+          deadline,
+          ...(issuedAt !== undefined ? { issuedAt } : {}),
+        } satisfies DaemonToWorker);
+      } catch {
+        finish({ outcome: 'unknown' });
+      }
+    });
+    if (!queued) finish({ outcome: 'no_active_turn' });
+  });
+}
+
 export type QueuedWorkerTurnCancelStatus = Extract<WorkerToDaemon, {
   type: 'queued_turn_cancel_result';
 }>['status'] | 'no_worker' | 'timeout' | 'delivery_failed';
@@ -20350,6 +20678,10 @@ export function sendWorkerInput(
      * Persisted on the accepted ledger entry and forwarded to the worker so the
      * serial runner may steer this turn into an active one. */
     codexAppSteerable?: true;
+    /** Explicit Remote Runner in-turn steer authorization. */
+    activeTurnSteer?: true;
+    /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
+    steerSenderOpenId?: string;
     /** At-most-once (idempotency lease): forward to the worker so a keyed
      * follow-up delivered to a LIVE worker is tagged noReplay and never replays
      * onto an auto-restarted CLI after a crash+terminalize (turn-level PR #71).
@@ -20571,6 +20903,8 @@ export function sendWorkerInput(
     ...(opts.durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
     ...(codexAppDispatchId ? { codexAppDispatchId } : {}),
     ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+    ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
+    ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.atMostOnce ? { atMostOnce: true } : {}),
     ...(opts.purgeUndersizedImages ? { purgeUndersizedImages: true as const } : {}),
     ...(opts.purgeToolImages ? { purgeToolImages: true as const } : {}),
@@ -21733,7 +22067,7 @@ export type ForkResumeOrTurnId = boolean | string | {
   resume?: boolean;
   /** Explicit close reactivation asks a Remote Runner provider to replace the
    * cancelled remote generation instead of reattaching it. */
-  remoteResumeMode?: 'reattach' | 'rebuild';
+  remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   turnId?: string;
   dispatchAttempt?: number;
   /** The opening prompt is a claimed durable-primary Inbox row and must ACK
@@ -21774,10 +22108,14 @@ export type ForkWorkerOptions = {
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
   onAdmission?: (admission: WorkerForkAdmission) => void;
+  /** Privileged Remote Runner lifecycle intent for this exact worker spawn. */
+  remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
+  /** Called once after this exact fork reaches its process-level ready IPC. */
+  onWorkerReady?: () => void;
   /** Called once when an admitted Remote Runner worker survives startup but
    * its backend exits before publishing the rebuilt backend state. */
   onRemoteBackendStartupExit?: () => boolean | Promise<boolean>;
@@ -22780,7 +23118,7 @@ function forkWorkerPrepared(
     && promptInput !== null
     && promptInput.codexAppSteerable === true;
   let resume = false;
-  let remoteResumeMode: 'reattach' | 'rebuild' | undefined;
+  let remoteResumeMode: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile' | undefined = opts.remoteResumeMode;
   let initTurnId: string | undefined;
   let initDispatchAttempt: number | undefined;
   let initDurablePrimaryInbox: true | undefined;
@@ -22794,7 +23132,7 @@ function forkWorkerPrepared(
     initTurnId = resumeOrTurnId;
   } else if (typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null) {
     resume = resumeOrTurnId.resume === true;
-    remoteResumeMode = resumeOrTurnId.remoteResumeMode;
+    remoteResumeMode ??= resumeOrTurnId.remoteResumeMode;
     initTurnId = resumeOrTurnId.turnId;
     initDispatchAttempt = resumeOrTurnId.dispatchAttempt;
     initDurablePrimaryInbox = resumeOrTurnId.durablePrimaryInbox;
@@ -23802,6 +24140,7 @@ function forkWorkerPrepared(
     ownerOnlyActivationToken: opts.memoryNoticeAudience === 'owner-only'
       ? ds.session.queuedActivationToken : undefined,
     onPreReadyExit: opts.onPreReadyExit,
+    onWorkerReady: opts.onWorkerReady,
     onRemoteBackendStartupExit: opts.onRemoteBackendStartupExit,
   };
 
@@ -26477,9 +26816,10 @@ function setupWorkerHandlers(
         // transcript JSONL and forwarded it to us. Dedup with a session-scoped
         // key so a re-drain can't re-send the same answer or cross-suppress
         // another session.
-        if (!msg.content || !msg.content.trim()) return { status: 'suppressed' };
-        if (shouldDropMismatchedFinalOutput(ds, msg, t)) return undefined;
-        if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) return undefined;
+        const answerPersisted = finalOutputPersistAck(worker, msg, ds);
+        if (!msg.content || !msg.content.trim()) { answerPersisted(true); return { status: 'suppressed' }; }
+        if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
+        if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
         const triggerFailureNotice = msg.turnFailed === true
           && isTriggerFinalSuppressed(ds, policyTurnId)
@@ -26488,6 +26828,7 @@ function setupWorkerHandlers(
         if (managedFinalOutputSuppressed(policyTurnId, msg.dispatchAttempt, Boolean(triggerFailureNotice))
           || (triggerFailureNotice && managedAuxUiSuppressed(policyTurnId, msg.dispatchAttempt))) {
           logger.debug(`[${t}] final_output captured/discarded for silent turn ${msg.turnId.substring(0, 8)}`);
+          answerPersisted(true);
           return { status: 'suppressed' };
         }
         // Keep suppressed partial answers and machine receipts out of chat.
@@ -26499,6 +26840,7 @@ function setupWorkerHandlers(
         const dedupeKey = finalOutputDedupeKey(ds, msg);
         if (ds.lastBridgeEmittedUuid === dedupeKey) {
           logger.debug(`[${t}] final_output deduped (key ${dedupeKey.substring(0, 48)})`);
+          answerPersisted(true);
           return { status: 'suppressed' };
         }
         // Worker pops the turn off its queue right after emit, so it will
@@ -26524,11 +26866,18 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, finalOutput, t, ownsLifecycleMutation);
+          deliverFinalOutputWithShutdownDrain(ds, finalOutput, t, ownsLifecycleMutation, answerPersisted);
           return undefined;
         }
-        return deliverFinalOutputWithOutputControl(ds, finalOutput, t, outputControl,
-          outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : undefined);
+        try {
+          const receipt = await deliverFinalOutputWithOutputControl(ds, finalOutput, t, outputControl,
+            outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : undefined);
+          answerPersisted(receipt !== undefined);
+          return receipt;
+        } catch (error) {
+          answerPersisted(false);
+          throw error;
+        }
 
   };
   const journal = ds.initConfig?.finalOutputHandoff?.version === 2 ? outputDeliveryJournal(config.session.dataDir, ds.larkAppId) : undefined;
@@ -26950,6 +27299,11 @@ function setupWorkerHandlers(
         const reconciliationOnlyRejection = typeof decideOrdinaryImRejectionAction === 'function'
           && decideOrdinaryImRejectionAction(msg.reason) === 'clear_without_retry';
         if (!reconciliationOnlyRejection) discardTriggerStreamingCard(ds, msg.turnId);
+        try {
+          cb.onTurnInputRejected?.(ds, msg, { workerGeneration });
+        } catch (err) {
+          logger.warn(`[${t}] turn input rejection handler failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
         const purgeClick = takePurgeClickRollback(ds, msg.turnId);
         if (purgeClick) {
           if (purgeClick.receipt && refundRetryAttempt(ds.session, purgeClick.receipt)) {
@@ -27288,7 +27642,9 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        if (msg.durablePrimaryInbox) {
+        if (msg.durablePrimaryInbox || msg.recoveredTurn
+            || (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+            || ds.session.cliId === 'remote-runner') {
           try {
             cb.onTurnInputCommitted?.(ds, msg, { workerGeneration });
           } catch (err) {
@@ -27296,6 +27652,47 @@ function setupWorkerHandlers(
               `[${t}] durable-primary input commit handler failed: `
               + `${err instanceof Error ? err.message : String(err)}`,
             );
+          }
+        }
+        if (msg.recoveredTurn) {
+          ds.recoveredTurnId = msg.turnId;
+          ds.currentTurnId ??= msg.turnId;
+          const now = Date.now();
+          const since = typeof msg.startedAtMs === 'number'
+            && Number.isFinite(msg.startedAtMs)
+            && msg.startedAtMs >= 0
+            ? Math.min(msg.startedAtMs, now)
+            : (ds.remoteWorkingSince?.turnId === msg.turnId ? ds.remoteWorkingSince.since : now);
+          ds.remoteStartupStage = undefined;
+          ds.remoteWorkingSince = {
+            turnId: msg.turnId,
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+            since,
+          };
+          if (!ds.remoteTurnTodos) {
+            const persistedTodos = normalizeRemoteRunnerTurnTodos(ds.session.openTodos);
+            if (persistedTodos && persistedTodos.remaining > 0) {
+              ds.remoteTurnTodos = {
+                turnId: msg.turnId,
+                todos: persistedTodos,
+                updatedAt: now,
+              };
+            }
+          }
+          if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+            if (!ds.suppressRecoveryCard
+                && (ds.lastScreenStatus === 'starting' || ds.lastScreenStatus === 'working')) {
+              ds.remoteElapsedPatchedAt = now;
+              scheduleRemoteCardRefresh(ds);
+            } else if (ds.remoteTurnTodos) {
+              ds.remoteTurnTodosPendingPatch = true;
+            }
+          }
+          try {
+            cb.onRecoveredTurnAcknowledged?.(ds, msg);
+          } catch (err) {
+            logger.warn(`[${t}] recovered turn handler failed: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
         // Compatibility/fallback: a commit also proves receipt if the earlier
@@ -27508,7 +27905,13 @@ function setupWorkerHandlers(
         notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         startupState.ready = true;
         startupState.onPreReadyExit = undefined;
+        const onWorkerReady = startupState.onWorkerReady;
+        startupState.onWorkerReady = undefined;
         ds.workerReady = true;
+        try { onWorkerReady?.(); }
+        catch (error) {
+          logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
         resumeCotMessage(ds);
         // A generation reached ready: the transient-startup failing streak is
         // over. Clear the budget and any still-pending retry timer (an inbound
@@ -28246,6 +28649,12 @@ function setupWorkerHandlers(
         if (!msg.injected) logger.info(`[${t}] prompt-cache keep-alive refused by worker: ${msg.reason ?? 'unknown'}`);
         break;
       }
+      case 'active_turn_controls': {
+        if (ds.worker !== worker) break;
+        ds.activeTurnControls = { worker, steer: msg.steer, interrupt: msg.interrupt };
+        break;
+      }
+
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
         if (msg.settledTurn?.turnId) {
@@ -30991,6 +31400,8 @@ function setupWorkerHandlers(
 
       case 'error': {
         logger.error(`[${t}] Worker error: ${msg.message}`);
+        noteRemoteRunnerStartupFailure(ds.session.sessionId, msg.message);
+        if (isPermanentRemoteRunnerStartupFailure(msg.message)) permanentStartupFailureHandler?.(ds);
         // A start failure while recovering from a backend outage belongs to
         // that recovery: it decides on a retry and shows it on the topic card.
         if (backendOutage.onStartupFailure(ds.session.sessionId, msg.message)) break;
@@ -31073,6 +31484,115 @@ function setupWorkerHandlers(
           logger.error(
             `[${t}] Failed to persist Riff lineage ${msg.taskId}: ${err instanceof Error ? err.message : String(err)}`,
           );
+        }
+        break;
+      }
+
+      case 'remote_orphan_verdict': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const verdict = normalizeRemoteRunnerOrphanVerdict(msg.verdict);
+        if (!verdict) break;
+        ds.remoteOrphanVerdict = verdict;
+        logger.info(`[${t}] Remote Runner proved the Session is not an orphan (${verdict.reason})`);
+        break;
+      }
+
+      case 'remote_final_acknowledged': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (!msg.ok) {
+          logger.warn(`[${t}] Provider did not record the acknowledgement of re-delivered final ${msg.turnId.substring(0, 8)}`);
+        }
+        settleRemoteFinalRedeliveryAck(ds, msg.turnId);
+        break;
+      }
+
+      case 'remote_startup_progress': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const now = Date.now();
+        if (msg.stage === null) {
+          ds.remoteStartupStage = undefined;
+          ds.remoteWorkingSince = {
+            ...(msg.turnId ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+            since: now,
+          };
+        } else {
+          const prev = ds.remoteStartupStage;
+          ds.remoteStartupStage = {
+            stage: msg.stage,
+            ...(msg.turnId ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+            since: now,
+            ...(prev && prev.stage !== msg.stage
+              ? { previous: { stage: prev.stage, ms: Math.max(0, now - prev.since) } }
+              : {}),
+          };
+        }
+        if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          ds.remoteElapsedPatchedAt = now;
+          scheduleRemoteCardRefresh(ds);
+        }
+        break;
+      }
+
+      case 'remote_turn_notice': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (msg.notice !== 'model_slow' && msg.notice !== 'model_retrying') break;
+        ds.remoteTurnNotice = { ...(msg.turnId ? { turnId: msg.turnId } : {}), notice: msg.notice };
+        if (!managedAuxUiSuppressed(msg.turnId)) scheduleRemoteCardRefresh(ds);
+        break;
+      }
+
+      case 'remote_turn_activity': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        ds.remoteTurnActivity = {
+          ...(msg.turnId ? { turnId: msg.turnId } : {}),
+          kind: msg.kind,
+          at: Date.now(),
+        };
+        break;
+      }
+
+      case 'remote_turn_todos': {
+        if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const todos = normalizeRemoteRunnerTurnTodos(msg.todos);
+        if (!todos) break;
+        const activeTurn = ds.remoteWorkingSince?.turnId ?? ds.currentTurnId;
+        if (msg.turnId && activeTurn && msg.turnId !== activeTurn) break;
+        if (sameRemoteTurnTodos(ds.remoteTurnTodos?.todos, todos)) break;
+        const now = Date.now();
+        ds.remoteTurnTodos = {
+          ...(msg.turnId ? { turnId: msg.turnId } : {}),
+          todos,
+          updatedAt: now,
+        };
+        const priorOpenTodos = ds.session.openTodos;
+        ds.session.openTodos = todos;
+        try {
+          sessionStore.updateSession(ds.session);
+        } catch (err) {
+          ds.session.openTodos = priorOpenTodos;
+          logger.debug(`[${t}] Failed to persist remote turn todos: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        dashboardEventBus.publish({
+          type: 'session.update',
+          body: { sessionId: ds.session.sessionId, patch: { openTodos: todos } },
+        });
+        if (managedAuxUiSuppressed(msg.turnId)) break;
+        if (ds.lastScreenStatus !== 'working' && ds.lastScreenStatus !== 'analyzing'
+            && ds.lastScreenStatus !== 'stalled' && ds.lastScreenStatus !== 'idle') {
+          break;
+        }
+        if (!ds.suppressRecoveryCard
+            && (ds.lastScreenStatus === 'idle'
+              || now - (ds.remoteTurnTodosPatchedAt ?? 0) >= REMOTE_TODOS_MIN_PATCH_INTERVAL_MS)) {
+          ds.remoteTurnTodosPendingPatch = false;
+          ds.remoteTurnTodosPatchedAt = now;
+          scheduleRemoteCardRefresh(ds);
+        } else {
+          ds.remoteTurnTodosPendingPatch = true;
         }
         break;
       }
@@ -32509,12 +33029,23 @@ function setupWorkerHandlers(
         // 现在统一走失败卡。仍然刻意**不**碰已经有可见卡片的路径：`failed` 的
         // 结构化终态由 Channel B 的 final_output 卡承载（还带半截答案），在这里
         // 再发一张就是重复通知。
-        const structuredFailedOwnsNotice = !isClaudeProviderFailure && msg.status === 'failed'
-          && !(msg.errorCode === CODEX_CAPACITY_ERROR_CODE && recoveryOwnsTerminal && !recoveryHandled);
+        // Remote Runner always emits a structured final_output diagnostic
+        // before its failed/ambiguous terminal (unless suppressed after a
+        // confirmed final outbound delivery). Do not post a duplicate generic
+        // terminal failure card for Remote Runner ambiguous or post-final
+        // terminals.
+        clearRemoteTurnTiming(ds);
+        const remoteRunnerFailureOwnsNotice = !isClaudeProviderFailure
+          && (msg.status === 'ambiguous' || msg.failureAfterFinalDelivered === true)
+          && (ds.session.backendType === 'remote-runner' || ds.session.cliId === 'remote-runner');
+        const structuredFailedOwnsNotice = remoteRunnerFailureOwnsNotice
+          || (!isClaudeProviderFailure && msg.status === 'failed'
+            && !(msg.errorCode === CODEX_CAPACITY_ERROR_CODE && recoveryOwnsTerminal && !recoveryHandled));
         const shouldPostFailureCard = shouldNotifyTurnFailure({
           status: msg.status,
           ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
         })
+          && msg.failureAfterFinalDelivered !== true
           && !structuredFailedOwnsNotice
           && !nonLarkFailureHandled
           && !recoveryHandled
@@ -34783,7 +35314,7 @@ function setupWorkerHandlers(
           },
         },
       });
-      if (preReadyExit) {
+      if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;
         try { onPreReadyExit?.(); }
@@ -35009,11 +35540,47 @@ export function setDurableBridgeFinalOutputHandler(
  * shutdown drain registration alive across all bounded retry attempts; the
  * provider terminal alone must not allow its worker generation to retire while
  * attempt 0 is still queued on the event loop. */
+/** Answer a worker's `persistAckRequestId` exactly once. Tracks pending
+ * re-delivered finals so callers retiring an orphan proof owner can wait for
+ * `remote_final_acknowledged`. */
+function finalOutputPersistAck(
+  worker: ChildProcess,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+  ds: DaemonSession,
+): (ok: boolean) => void {
+  const requestId = msg.persistAckRequestId;
+  if (!requestId) return () => {};
+  const settleRedeliveryAck = msg.pendingFinalRedelivery
+    ? beginRemoteFinalRedeliveryAck(ds, msg.turnId, requestId)
+    : undefined;
+  let answered = false;
+  return ok => {
+    if (answered) return;
+    answered = true;
+    // Persistence is a separate fact from provider final_ack. Record it before
+    // worker liveness/IPC checks so terminalization can safely distinguish a
+    // slow acknowledgement from an answer that never reached durable delivery.
+    noteRemoteFinalRedeliveryPersisted(ds, requestId, ok);
+    if (worker.killed || worker.connected === false || typeof worker.exitCode === 'number') {
+      settleRedeliveryAck?.();
+      return;
+    }
+    try {
+      worker.send({ type: 'final_output_persisted', requestId, ok } as DaemonToWorker);
+    } catch {
+      settleRedeliveryAck?.();
+      return;
+    }
+    if (!ok) settleRedeliveryAck?.();
+  };
+}
+
 function deliverFinalOutputWithShutdownDrain(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
   t: string,
   isStillOwned: () => boolean,
+  onSettled: (owned: boolean) => void = () => {},
 ): void {
   const finishDrain = beginFinalOutputDelivery(ds, msg.turnId);
   try {
@@ -35022,11 +35589,15 @@ function deliverFinalOutputWithShutdownDrain(
       msg,
       t,
       0,
-      () => finishDrain(),
+      owned => {
+        finishDrain();
+        onSettled(owned);
+      },
       isStillOwned,
     );
   } catch (error) {
     finishDrain();
+    onSettled(false);
     throw error;
   }
 }
@@ -36413,10 +36984,13 @@ function deliverFinalOutput(
           && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
           && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
       });
+      const privateIntake = !managedReceiver && ds.chatType === 'p2p'
+        ? new OncallPrivateIntakeStore(config.session.dataDir).find(ds.larkAppId, ds.chatId, sessionAnchorId(ds))
+        : undefined;
       const nativeLink = !managedReceiver ? await prepareNativeOncallCard(ds.larkAppId, ds.chatId, msg.replyTurnId ?? msg.turnId, ds.session.sessionId) : undefined;
       if (!managedReceiver) {
         cardJson = attachOncallGroupButton(cardJson, getBot(ds.larkAppId).config.oncallGroup, ds.chatId, ds.chatType, {
-          appId: ds.larkAppId, sessionId: ds.session.sessionId, questionId: msg.replyTurnId ?? msg.turnId, phase: 'final', nativeLink,
+          appId: ds.larkAppId, sessionId: ds.session.sessionId, questionId: msg.replyTurnId ?? msg.turnId, phase: 'final', nativeLink, privateIntake,
         });
       }
       // §11 / §5.5: a node session's replies carry the run's「工作流 ›」entry
@@ -36685,7 +37259,8 @@ function deliverFinalOutput(
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
-          answer: explicit?.finalText ?? safeAssistantText, card: JSON.parse(explicit?.finalCard ?? cardJson), nativeLink,
+          answer: privateIntake ? '' : explicit?.finalText ?? safeAssistantText,
+          card: JSON.parse(explicit?.finalCard ?? cardJson), nativeLink, privateIntake,
         });
       }
       if (msg.turnId.startsWith('mlrp_turn_')) {
