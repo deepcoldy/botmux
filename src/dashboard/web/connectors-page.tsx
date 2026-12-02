@@ -4,7 +4,7 @@ import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLab
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { WebhookLogsContent } from './webhook-logs-page.js';
 import { copyText } from './clipboard.js';
 import { confirm } from './confirm-modal.js';
@@ -286,6 +286,10 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
 
 export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
+  // useT returns the stable module-level t; subscribe to the locale so the
+  // translated synthetic group names built inside allowlistGroups recompute
+  // after a dashboard language switch instead of keeping the old language.
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bots, setBots] = useState<BotOpt[]>([]);
@@ -311,7 +315,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       chatId,
       name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
     }))];
-  }, [editingConnector, form.botId, groupsForBot, tr]);
+  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),

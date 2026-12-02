@@ -14,6 +14,9 @@ const connector = {
   verify: { type: 'token' },
 };
 
+// 非文本断言：本文件读取 src/dashboard/web 下的 design-tokens.css 与 style.css
+// 仅作为浏览器路由夹具原样注入页面，不断言任何源码文本；全部断言针对 Chromium
+// 内的真实交互与发往本地测试接口的保存请求体。
 describe('editing existing Webhook groups in Chromium', () => {
   let browser: Browser;
   let page: Page;
@@ -96,7 +99,7 @@ describe('editing existing Webhook groups in Chromium', () => {
   it('can clear the whole allowlist explicitly without restoring saved hidden choices', async () => {
     await openEditor();
     await page.locator('#cn-allow-chats').click({ timeout: 3500 });
-    await page.getByRole('option', { name: /全部群/ }).click({ timeout: 3500 });
+    await page.locator('.connector-group-option-all').click({ timeout: 3500 });
     await page.locator('#cn-create').click();
     await expect.poll(() => requests.length).toBe(1);
     expect(requests[0].body.target.allowChats).toEqual([]);
