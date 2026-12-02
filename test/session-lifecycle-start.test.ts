@@ -8635,6 +8635,14 @@ describe('OpenCode launch notice visible delivery', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
 
+    // The real attempt-scoped replay receipt is committed, not received: the
+    // latter is reserved for attemptless ordinary IM. Its exact attempt must
+    // still keep the pending report suppressed.
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_replay', dispatchAttempt: 1 });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key });
+
     // A later ordinary visible input flushes the pending notice once, attributed
     // to the visible turn; the replay attempt watermark does not gate it.
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
@@ -8642,6 +8650,38 @@ describe('OpenCode launch notice visible delivery', () => {
     expect(sessionReply.mock.calls[0]?.[1]).toBe(replayNotice.message);
     expect(sessionReply.mock.calls[0]?.[4]).toBe('om_visible');
     await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key }));
+  });
+
+  it('settles a pending old-version notice on a supported launch resolution', async () => {
+    const sessionReply = vi.fn(async () => 'om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'opencode', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    ds.silentScheduledTurns = new Map([['om_silent', Date.now()]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const oldKey = 'opencode-auto-1.17.11';
+    worker.emit('message', {
+      type: 'user_notify',
+      cliLaunchNotice: { key: oldKey, kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11' },
+      message: 'upgrade OpenCode to 1.17.12', turnId: 'om_silent',
+    });
+    await vi.waitFor(() => expect(ds.cliLaunchNoticePending?.has(oldKey)).toBe(true));
+
+    worker.emit('message', {
+      type: 'cli_launch_notice_resolved', turnId: 'om_silent',
+      cliLaunchNotice: {
+        key: 'opencode-auto-1.17.12', kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+        pendingKeys: [oldKey],
+      },
+    });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'cli_launch_notice_ack', key: oldKey }));
+    expect(ds.cliLaunchNoticePending?.size ?? 0).toBe(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_visible' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessionReply).not.toHaveBeenCalled();
   });
 });
 

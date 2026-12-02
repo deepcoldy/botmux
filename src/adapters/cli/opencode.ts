@@ -5,7 +5,7 @@ import { resolveCommand } from './registry.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliLaunchNotice, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
+import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliLaunchNotice, type CliLaunchResolution, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
 import { opencodeDbPath } from '../../services/opencode-paths.js';
 
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -553,6 +553,7 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
   const rawBin = pathOverride ?? runtime.defaultBin;
   let cachedBin: string | undefined;
   let launchNotice: CliLaunchNotice | undefined;
+  let launchResolution: CliLaunchResolution | undefined;
   // 已等过输入框的终端句柄。每次 spawn 都是新的 backend 句柄，所以只有启动
   // 后的第一次写入会等；之后输入框被弹窗遮住也照常打字。
   const composerChecked = new WeakSet<PtyHandle>();
@@ -566,8 +567,10 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
     launchNotice: () => launchNotice,
+    launchResolution: () => launchResolution,
     buildArgs({ sessionId, resume, resumeSessionId, initialPrompt, model, disableCliBypass, cliVersion }) {
       launchNotice = undefined;
+      launchResolution = undefined;
       const args: string[] = [...(runtime.startupArgs ?? [])];
       // 权限确认放行：不传 `--auto` 时，OpenCode 的默认 `ask`（V1 是
       // external_directory / .env 等）会停在 TUI 里等确认，而飞书侧完全看不到，
@@ -577,8 +580,14 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
       if (runtime.autoApproveArg && !disableCliBypass) {
         const minVersion = runtime.autoApproveMinVersion;
         const supported = minVersion ? versionAtLeast(cliVersion, minVersion) : true;
-        if (supported) args.push(runtime.autoApproveArg);
-        else if (supported === false && cliVersion && minVersion) {
+        if (supported) {
+          args.push(runtime.autoApproveArg);
+          if (cliVersion) {
+            launchResolution = {
+              kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion,
+            };
+          }
+        } else if (supported === false && cliVersion && minVersion) {
           launchNotice = { kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion, minVersion };
         }
       }

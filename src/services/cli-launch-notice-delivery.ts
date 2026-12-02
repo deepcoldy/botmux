@@ -27,10 +27,11 @@ export interface CliLaunchNoticeReport {
 export interface CliLaunchNoticeSessionState {
   /** Reports awaiting a visible turn. In-memory only. */
   cliLaunchNoticePending?: Map<string, CliLaunchNoticeReport>;
-  /** Visible deliveries already accepted, keyed like the worker report. */
+  /** Visible deliveries already accepted, keyed by normalized option/version
+   * identity so equivalent spellings cannot deliver twice. */
   cliLaunchNoticeDelivered?: Set<string>;
-  /** One unsettled send per key. Later visible reports await it and retry a
-   * failure themselves instead of losing their visible opportunity. */
+  /** One unsettled send per normalized option/version identity. Later visible
+   * reports await it and retry a failure instead of losing their opportunity. */
   cliLaunchNoticeInFlight?: Map<string, Promise<boolean>>;
   /** Latest human-visible delivery attribution per key, kept separately from
    * the report facts so a later silent launch cannot re-anchor a visible retry. */
@@ -85,21 +86,32 @@ export function inheritCliLaunchNoticeAttribution(
 /** The worker only reports versions it successfully parsed and found too old.
  * Unknown versions therefore need no ordering rule here; if one ever arrives,
  * keep it rather than accidentally superseding a known report. */
+function parseVersionParts(version: string): number[] | undefined {
+  const core = version.trim().replace(/^[^0-9]*/, '').split(/[-+]/, 1)[0];
+  const parts = core.split('.');
+  if (parts.length < 2 || parts.some(part => !/^\d+$/.test(part))) return undefined;
+  return parts.map(Number);
+}
+
 function compareVersions(a: string, b: string): number {
-  const parse = (version: string): number[] | undefined => {
-    const core = version.trim().replace(/^[^0-9]*/, '').split(/[-+]/, 1)[0];
-    const parts = core.split('.');
-    if (parts.length < 2 || parts.some(part => !/^\d+$/.test(part))) return undefined;
-    return parts.map(Number);
-  };
-  const left = parse(a);
-  const right = parse(b);
+  const left = parseVersionParts(a);
+  const right = parseVersionParts(b);
   if (!left || !right) return 0;
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     const delta = (left[i] ?? 0) - (right[i] ?? 0);
     if (delta) return delta < 0 ? -1 : 1;
   }
   return 0;
+}
+
+/** Identity used only for visible-delivery coalescing. Raw worker keys remain
+ * on pending reports and ACKs, while prerelease/spelling variants share one send. */
+function coalescingIdentity(report: Pick<CliLaunchNoticeReport, 'kind' | 'flag' | 'version'>): string {
+  const parts = parseVersionParts(report.version);
+  if (!parts) return `${groupOf(report)}\0${report.version.trim()}`;
+  while (parts.length < 3) parts.push(0);
+  while (parts.length > 3 && parts.at(-1) === 0) parts.pop();
+  return `${groupOf(report)}\0${parts.join('.')}`;
 }
 
 /** Returns false only for an actually-older report. Equal versions are handled
@@ -129,9 +141,10 @@ async function deliverVisible(
   hooks: CliLaunchNoticeDeliveryHooks,
 ): Promise<void> {
   const { key } = report;
+  const identity = coalescingIdentity(report);
   let registered = false;
   for (;;) {
-    if (ds.cliLaunchNoticeDelivered?.has(key)) {
+    if (ds.cliLaunchNoticeDelivered?.has(identity)) {
       ds.cliLaunchNoticePending?.delete(key);
       ds.cliLaunchNoticeVisibleAttribution?.delete(key);
       safeAcknowledge(key, hooks);
@@ -154,7 +167,7 @@ async function deliverVisible(
         });
       registered = true;
     }
-    const current = ds.cliLaunchNoticeInFlight?.get(key);
+    const current = ds.cliLaunchNoticeInFlight?.get(identity);
     if (current) {
       await current;
       // Success settles delivered above; failure leaves pending. Loop so THIS
@@ -180,7 +193,7 @@ async function deliverVisible(
       }
       // Settle BEFORE resolving the shared attempt. Waiters then either see the
       // delivered latch or retry the still-pending failure; none can double-post.
-      (ds.cliLaunchNoticeDelivered ??= new Set<string>()).add(key);
+      (ds.cliLaunchNoticeDelivered ??= new Set<string>()).add(identity);
       ds.cliLaunchNoticePending?.delete(key);
       ds.cliLaunchNoticeVisibleAttribution?.delete(key);
       hooks.log(`CLI launch notice ${key}: visible delivery settled`);
@@ -188,11 +201,11 @@ async function deliverVisible(
       return true;
     })();
     const inFlight = ds.cliLaunchNoticeInFlight ??= new Map<string, Promise<boolean>>();
-    inFlight.set(key, attempt);
+    inFlight.set(identity, attempt);
     try {
       await attempt;
     } finally {
-      if (inFlight.get(key) === attempt) inFlight.delete(key);
+      if (inFlight.get(identity) === attempt) inFlight.delete(identity);
     }
     return;
   }
@@ -210,9 +223,10 @@ export async function handleCliLaunchNoticeReport(input: {
   const report = inheritCliLaunchNoticeAttribution(ds, input.report);
   const { key } = report;
   const group = groupOf(report);
+  const identity = coalescingIdentity(report);
   hooks.log(`CLI launch notice reported: ${key}${report.turnId ? ` turn=${report.turnId}` : ''}`);
 
-  if (ds.cliLaunchNoticeDelivered?.has(key)) {
+  if (ds.cliLaunchNoticeDelivered?.has(identity)) {
     ds.cliLaunchNoticePending?.delete(key);
     ds.cliLaunchNoticeVisibleAttribution?.delete(key);
     safeAcknowledge(key, hooks);
@@ -223,12 +237,6 @@ export async function handleCliLaunchNoticeReport(input: {
     return;
   }
 
-  const latest = ds.cliLaunchNoticeLatest?.get(group);
-  if (latest && latest.key !== key && compareVersions(report.version, latest.version) === 0
-    && ds.cliLaunchNoticeDelivered?.has(latest.key)) {
-    supersede(ds, key, hooks, 'the same version was already delivered');
-    return;
-  }
   // A newer report replaces only UNSEEN reports for the same option. Delivered
   // history remains latched; a late old launch can no longer be re-enqueued.
   for (const [pendingKey, pending] of ds.cliLaunchNoticePending ?? []) {
@@ -246,6 +254,30 @@ export async function handleCliLaunchNoticeReport(input: {
     return;
   }
   await deliverVisible(ds, report, hooks);
+}
+
+/** A known-supported launch settles every still-unseen report for this option,
+ * without showing a stale upgrade notice. The supported version also becomes
+ * the latest observation so a delayed old report can only receive an ACK. */
+export function resolveCliLaunchNoticeForSupportedLaunch(input: {
+  ds: CliLaunchNoticeSessionState;
+  resolution: Omit<CliLaunchNoticeReport, 'message'> & { pendingKeys: readonly string[] };
+  hooks: CliLaunchNoticeDeliveryHooks;
+}): void {
+  const { ds, resolution, hooks } = input;
+  const group = groupOf(resolution);
+  (ds.cliLaunchNoticeLatest ??= new Map<string, { key: string; version: string }>()).set(group, {
+    key: resolution.key, version: resolution.version,
+  });
+  hooks.log(`CLI launch option ${group} supported by ${resolution.version}; pending notices settled`);
+  const keys = new Set<string>();
+  for (const [key, pending] of ds.cliLaunchNoticePending ?? []) {
+    if (groupOf(pending) === group) keys.add(key);
+  }
+  for (const key of resolution.pendingKeys) {
+    if (key.startsWith(`${group}\0`)) keys.add(key);
+  }
+  for (const key of keys) supersede(ds, key, hooks, 'a known-supported launch resolved this option');
 }
 
 /** Flush all deferred notices at a later human-visible input. This path does

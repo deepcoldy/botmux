@@ -2450,6 +2450,22 @@ describe('opencode buildArgs', () => {
     }
   });
 
+  it('resolves a gated option only on a launch that actually injects it', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.17.12' });
+    expect(args).toContain('--auto');
+    expect(adapter.launchResolution?.()).toEqual({
+      kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+    });
+    for (const opts of [
+      { cliVersion: 'unknown' }, {},
+      { cliVersion: '1.17.11' },
+      { cliVersion: '1.17.12', disableCliBypass: true },
+    ]) {
+      adapter.buildArgs({ sessionId: 'sess-6', resume: false, ...opts });
+      expect(adapter.launchResolution?.()).toBeUndefined();
+    }
+  });
+
   it('mimo (same adapter family) never gets --auto: it has no such flag', () => {
     const mimo = createMiMoCodeAdapter('/usr/bin/mimo');
     expect(mimo.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '2.1.4' })).toEqual(['--trust']);

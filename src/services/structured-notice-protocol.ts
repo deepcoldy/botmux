@@ -20,13 +20,21 @@ export function isCliLaunchNoticeProtocolMessage(message: {
   message?: unknown;
   cliLaunchNotice?: unknown;
 }): boolean {
-  if (message.type !== 'user_notify' || typeof message.message !== 'string'
-    || !message.cliLaunchNotice || typeof message.cliLaunchNotice !== 'object') return false;
+  const report = message.type === 'user_notify' && typeof message.message === 'string';
+  const resolution = message.type === 'cli_launch_notice_resolved';
+  if ((!report && !resolution) || !message.cliLaunchNotice || typeof message.cliLaunchNotice !== 'object') return false;
   const notice = message.cliLaunchNotice as Record<string, unknown>;
-  return notice.kind === 'opencode_auto_needs_newer_cli'
-    && typeof notice.flag === 'string' && notice.flag.length > 0
+  const kind = notice.kind;
+  const flag = notice.flag;
+  const pendingKeys = notice.pendingKeys;
+  const pendingKeysValid = pendingKeys === undefined
+    ? report
+    : Array.isArray(pendingKeys) && pendingKeys.every(key => typeof key === 'string' && key.startsWith(`${kind}\0${flag}\0`));
+  return kind === 'opencode_auto_needs_newer_cli'
+    && typeof flag === 'string' && flag.length > 0
     && typeof notice.version === 'string' && notice.version.length > 0
-    && notice.key === `${notice.kind}\0${notice.flag}\0${notice.version}`;
+    && notice.key === `${kind}\0${flag}\0${notice.version}`
+    && pendingKeysValid;
 }
 
 export function isWorkerScopedNoticeProtocolMessage(message: Parameters<typeof isCliLaunchNoticeProtocolMessage>[0]

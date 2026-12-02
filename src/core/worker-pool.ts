@@ -45,6 +45,7 @@ import {
   flushCliLaunchNoticesForVisibleTurn,
   handleCliLaunchNoticeReport,
   inheritCliLaunchNoticeAttribution,
+  resolveCliLaunchNoticeForSupportedLaunch,
   type CliLaunchNoticeDeliveryHooks,
 } from '../services/cli-launch-notice-delivery.js';
 import {
@@ -26934,6 +26935,9 @@ function setupWorkerHandlers(
         acknowledgeOrdinaryImDeliveryReceipt(ds, msg.turnId, workerGeneration);
         // A pending launch notice was deferred on an earlier silent launch.
         // This visible input is enough to deliver it; no new buildArgs is due.
+        // turn_input_received is ordinary-IM-only and therefore attemptless by
+        // construction. Attempt-scoped replays arrive as turn_input_committed,
+        // whose handler below passes the exact attempt into this same flush.
         flushVisibleCliLaunchNotices(msg.turnId);
         break;
       }
@@ -31550,6 +31554,19 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'cli_launch_notice_resolved': {
+        resolveCliLaunchNoticeForSupportedLaunch({
+          ds,
+          resolution: {
+            ...msg.cliLaunchNotice,
+            pendingKeys: msg.cliLaunchNotice.pendingKeys ?? [],
+            ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+          },
+          hooks: cliLaunchNoticeHooks,
+        });
+        break;
+      }
       case 'user_notify': {
         if (msg.cliLaunchNotice) {
           // The worker reports each not-yet-acknowledged launch adaptation.

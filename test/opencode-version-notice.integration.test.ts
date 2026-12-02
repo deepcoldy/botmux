@@ -222,6 +222,12 @@ it('uses --auto without a launch notice on a supported version', async () => {
     await h.wait(() => h.launches().length >= 1 && ready(h.messages), 'supported launch and ready barrier');
     expect(h.launches()).toHaveLength(1);
     expect(h.launches()[0]).toContain('--auto');
+    expect(h.messages.find(msg => msg.type === 'cli_launch_notice_resolved')).toMatchObject({
+      cliLaunchNotice: {
+        kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12', pendingKeys: [],
+      },
+      turnId: 'om_visible',
+    });
     expect(h.delivered).toEqual([]);
     expect(h.messages.filter(msg => msg.type === 'user_notify'
       && typeof msg.message === 'string' && msg.message.includes('--auto'))).toEqual([]);

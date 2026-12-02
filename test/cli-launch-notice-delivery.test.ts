@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   flushCliLaunchNoticesForVisibleTurn,
   handleCliLaunchNoticeReport,
+  resolveCliLaunchNoticeForSupportedLaunch,
   type CliLaunchNoticeDeliveryHooks,
   type CliLaunchNoticeReport,
   type CliLaunchNoticeSessionState,
@@ -11,6 +12,8 @@ import {
   isWorkerScopedNoticeProtocolMessage,
 } from '../src/services/structured-notice-protocol.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
+import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 function makeReport(version = '1.17.11', turnId = 'om_silent'): CliLaunchNoticeReport {
   return {
@@ -92,6 +95,25 @@ describe('daemon-owned CLI launch notice delivery', () => {
     await Promise.all([first, second, third]);
     expect(send).toHaveBeenCalledTimes(1);
     expect(f.acknowledged).toContain(report.key);
+  });
+
+  it('coalesces equivalent version spellings into one in-flight delivery', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.fn(() => gate);
+    const f = fixture(send);
+    const beta = makeReport('1.17.11-beta.1', 'om_visible');
+    const stable = makeReport('1.17.11', 'om_visible');
+    const first = handleCliLaunchNoticeReport({ ds: f.ds, report: beta, auxUiSuppressed: false, hooks: f.hooks });
+    const second = handleCliLaunchNoticeReport({ ds: f.ds, report: stable, auxUiSuppressed: false, hooks: f.hooks });
+    expect(send).toHaveBeenCalledTimes(1);
+
+    release();
+    await Promise.all([first, second]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(f.acknowledged).toContain(beta.key);
+    expect(f.acknowledged).toContain(stable.key);
+    // Existing distinct-patch tests continue to cover 1.17.10 → 1.17.11 ordering.
   });
 
   it.each(['flush', 'report'])('retries a failed in-flight send at the latest visible %s', async mode => {
@@ -200,9 +222,88 @@ describe('worker-scoped launch notice protocol', () => {
       expect(isCliLaunchNoticeProtocolMessage(invalid)).toBe(false);
       expect(isWorkerScopedNoticeProtocolMessage(invalid)).toBe(false);
     }
+    const supportedNotice = {
+      ...cliLaunchNotice, version: '1.17.12',
+      key: `opencode_auto_needs_newer_cli\0--auto\0${'1.17.12'}`,
+      pendingKeys: [cliLaunchNotice.key],
+    };
+    expect(isWorkerScopedNoticeProtocolMessage({
+      type: 'cli_launch_notice_resolved', cliLaunchNotice: supportedNotice,
+    })).toBe(true);
+    expect(isWorkerScopedNoticeProtocolMessage({
+      type: 'cli_launch_notice_resolved',
+      cliLaunchNotice: { ...supportedNotice, pendingKeys: ['unrelated-key'] },
+    })).toBe(false);
     expect(isWorkerScopedNoticeProtocolMessage({
       type: 'user_notify', kind: 'structured_turn_not_collected', turnId: 'om_turn', noticeId: 'notice-1',
     })).toBe(true);
     expect(admitSessionCommand('cli_launch_notice_ack', undefined)).toEqual({ allowed: true });
+  });
+});
+
+describe('known-supported launch resolution', () => {
+  it('settles both worker and daemon pending without a stale visible notice', async () => {
+    const adapter = createOpenCodeAdapter('/unused/opencode');
+    const oldKey = `opencode_auto_needs_newer_cli\0--auto\0${'1.17.11'}`;
+    const ds: CliLaunchNoticeSessionState = {};
+    const delivered: CliLaunchNoticeReport[] = [];
+    const acknowledged: string[] = [];
+    const scope: Record<string, any> = {
+      cliLaunchNoticesSent: new Set<string>(),
+      cliLaunchNoticesPending: new Map<string, any>(),
+      currentBotmuxTurnId: 'om_silent', currentBotmuxDispatchAttempt: 1,
+      cliName: () => 'OpenCode',
+      t: (_key: string, params: Record<string, string>) => `upgrade ${params.version}`,
+      log: () => {},
+    };
+    const acknowledge = loadWorkerMessageHandler('cli_launch_notice_ack', scope);
+    const hooks: CliLaunchNoticeDeliveryHooks = {
+      onAttention: () => {},
+      deliver: async item => { delivered.push(item); },
+      acknowledge: key => {
+        acknowledged.push(key);
+        void acknowledge({ type: 'cli_launch_notice_ack', key });
+      },
+      log: () => {},
+    };
+    scope.send = (msg: any) => {
+      if (msg.type === 'user_notify') {
+        void handleCliLaunchNoticeReport({
+          ds,
+          report: { ...msg.cliLaunchNotice, message: msg.message, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+          auxUiSuppressed: true, hooks,
+        });
+      } else if (msg.type === 'cli_launch_notice_resolved') {
+        resolveCliLaunchNoticeForSupportedLaunch({
+          ds,
+          resolution: { ...msg.cliLaunchNotice, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+          hooks,
+        });
+      }
+    };
+    const postNotice = loadWorkerFunction<(notice: any, reattaching?: boolean, attribution?: any) => void>('postCliLaunchNotice', scope);
+    const postResolution = loadWorkerFunction<(resolution: any, reattaching?: boolean, attribution?: any) => void>('postCliLaunchResolution', scope);
+
+    adapter.buildArgs({ sessionId: 'sess', resume: false, cliVersion: '1.17.11' });
+    postNotice(adapter.launchNotice?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 });
+    await Promise.resolve();
+    expect(scope.cliLaunchNoticesPending.size).toBe(1);
+    expect(ds.cliLaunchNoticePending?.size).toBe(1);
+
+    const supportedArgs = adapter.buildArgs({ sessionId: 'sess', resume: false, cliVersion: '1.17.12' });
+    expect(supportedArgs).toContain('--auto');
+    // A hot reattach is not a launch and must not withdraw the pending report.
+    postResolution(adapter.launchResolution?.(), true, { turnId: 'om_silent', dispatchAttempt: 1 });
+    expect(scope.cliLaunchNoticesPending.size).toBe(1);
+    expect(ds.cliLaunchNoticePending?.size).toBe(1);
+
+    postResolution(adapter.launchResolution?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 });
+    await Promise.resolve();
+    expect(scope.cliLaunchNoticesPending.size).toBe(0);
+    expect(ds.cliLaunchNoticePending?.size ?? 0).toBe(0);
+    expect(acknowledged).toEqual([oldKey]);
+
+    await flushCliLaunchNoticesForVisibleTurn({ ds, turnId: 'om_visible', hooks });
+    expect(delivered).toEqual([]);
   });
 });
