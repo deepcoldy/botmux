@@ -60,17 +60,17 @@ interface AtomcodeCachedUsage {
   workingDir: string;
   validMeta: boolean;
   stamp: FileStamp | null;
-  /** Monotonic ms of the last content verification (full parse or digest match). */
-  verifiedMono?: number;
-  /** Wall-clock ms of the last observation, used to detect backward wall jumps. */
-  wallMs?: number;
   /**
-   * True only after a post-horizon content verification of the current stamp
-   * succeeded. A fresh entry starts unsealed: the first call reaching the
-   * stability horizon must still verify content (digest/readdir) before the
-   * stamp may be served stat-only, otherwise a same-stamp overwrite that
-   * happened inside the horizon with no intervening read would be missed.
+   * Monotonic ms at which the current stamp's stability period started.
+   * Reset only on a new stamp, a content change, or an observed wall-clock
+   * rollback. Ordinary young digest/readdir checks do not reset it, so
+   * continuous polling can still age past the horizon and seal.
    */
+  stabilityStartMono?: number;
+  /** Wall-clock high-water mark of observations (forward advances; a rollback
+   *  observation is detected against this mark without lowering it). */
+  wallMs?: number;
+  /** True after a post-horizon content verification of the current stamp succeeded. */
   sealed?: boolean;
   /** SHA-256 of the verified bytes for the current stamp; parse-free hit check. */
   contentDigest?: Buffer;
@@ -79,7 +79,7 @@ interface AtomcodeCachedUsage {
 interface SessionsDirCacheEntry {
   stamp: DirStamp;
   buckets: string[];
-  verifiedMono?: number;
+  stabilityStartMono?: number;
   wallMs?: number;
   sealed?: boolean;
 }
@@ -207,39 +207,35 @@ function hasCoarseTimestampQuantum(stat: BigIntStats): boolean {
 }
 
 /**
- * Whether a stamp-equal cache hit may be served stat-only (zero file reads /
- * zero readdir). The entry must already be `sealed` — i.e. a post-horizon
- * content verification succeeded for this exact stamp — and the stamp must be
- * on a fine local clock with no observed backward wall jump. Coarse-quantum
- * stamps never qualify (they keep the digest / rescan backstop for the whole
- * entry life). The monotonic basis is unaffected by the timestamp source's
- * absolute clock offset, so a lagging NFS server cannot make a fresh stamp
- * look stable.
+ * After a successful same-stamp content verification (digest match or
+ * directory readdir), decide whether the stamp may be sealed for stat-only
+ * reuse. The stability period start is NOT moved by ordinary verifications;
+ * sealing requires the period to have aged at least STABILITY_HORIZON_MS.
+ * Callers reset `stabilityStartMono`/`sealed` on stamp change, content
+ * change, or observed wall rollback.
  */
-function canServeStatOnly(
-  previous: { sealed?: boolean; wallMs?: number } | undefined,
-  leafStat: BigIntStats,
-  nowWallMs: number,
+function sealAfterVerification(
+  stabilityStartMono: number | undefined,
+  nowMonoMs: number,
 ): boolean {
-  if (!previous || previous.sealed !== true) return false;
-  if (hasCoarseTimestampQuantum(leafStat)) return false;
-  if (previous.wallMs !== undefined && nowWallMs < previous.wallMs) return false;
-  return true;
+  if (stabilityStartMono === undefined) return false;
+  return nowMonoMs - stabilityStartMono >= STABILITY_HORIZON_MS;
 }
 
 /**
- * After a successful content verification (digest match or directory
- * readdir), decide whether the stamp may now be sealed for stat-only reuse:
- * the verification must happen at/after the stability horizon measured from
- * the entry's previous verification. Young/burst verifications leave the
- * entry unsealed so the next hit keeps verifying.
+ * Update the wall-clock high-water mark. Forward observations advance it; a
+ * rollback observation (now below the stored mark) keeps the previous
+ * high-water so later partial rollbacks remain detectable. Returns the mark
+ * to store and whether the current observation is a backward jump.
  */
-function shouldSealAfterVerification(
-  previous: { verifiedMono?: number } | undefined,
-  nowMonoMs: number,
-): boolean {
-  if (previous?.verifiedMono === undefined) return false;
-  return nowMonoMs - previous.verifiedMono >= STABILITY_HORIZON_MS;
+function observeWallHighWater(
+  previousWallMs: number | undefined,
+  nowWallMs: number,
+): { wallMs: number; rolledBack: boolean } {
+  return {
+    wallMs: previousWallMs === undefined ? nowWallMs : Math.max(previousWallMs, nowWallMs),
+    rolledBack: previousWallMs !== undefined && nowWallMs < previousWallMs,
+  };
 }
 
 function lstatBigIntOrNull(path: string): BigIntStats | null {
@@ -276,28 +272,20 @@ interface BoundedFileRead {
 
 function finalizeBoundedRead(
   fd: number,
-  preStat: BigIntStats,
-  expectedBytes: number,
   buf: Buffer,
   maxBytes: number,
 ): BoundedFileRead | null {
-  if (buf.length !== expectedBytes) {
-    // File grew or shrank concurrently between fstatSync and readSync:
-    // re-stat the fd so mtimeMs and stamp match the post-read state. The
-    // cache gate treats the resulting stamp as young and verifies content
-    // (digest) on the next hit instead of trusting a mid-write stat.
-    const postStat = fstatSync(fd, { bigint: true });
-    if (!postStat.isFile() || postStat.size <= 0n || postStat.size > BigInt(maxBytes)) return null;
-    return {
-      buf,
-      stamp: fileStampFromBigIntStats(postStat),
-      mtimeMs: Number(postStat.mtimeNs) / 1e6,
-    };
-  }
+  // Always re-stat after the reads: post-read metadata is the authoritative
+  // upper bound for the bytes actually read. A same-size concurrent replace
+  // between the pre-read fstat and readSync must not pair the new content
+  // with the old pre-read mtime. The cache entry built from this read starts
+  // unsealed, so a concurrent modification is re-verified on the next hit.
+  const postStat = fstatSync(fd, { bigint: true });
+  if (!postStat.isFile() || postStat.size <= 0n || postStat.size > BigInt(maxBytes)) return null;
   return {
     buf,
-    stamp: fileStampFromBigIntStats(preStat),
-    mtimeMs: Number(preStat.mtimeNs) / 1e6,
+    stamp: fileStampFromBigIntStats(postStat),
+    mtimeMs: Number(postStat.mtimeNs) / 1e6,
   };
 }
 
@@ -348,7 +336,7 @@ function readRegularFileBounded(path: string, maxBytes: number): BoundedFileRead
           grownTotal += read;
         }
         if (grownTotal <= 0 || grownTotal > maxBytes) return null;
-        return finalizeBoundedRead(fd, stat, expectedBytes, grown.subarray(0, grownTotal), maxBytes);
+        return finalizeBoundedRead(fd, grown.subarray(0, grownTotal), maxBytes);
       }
       const read = readSync(fd, buf, total, toRead, null);
       if (read <= 0) break;
@@ -356,7 +344,7 @@ function readRegularFileBounded(path: string, maxBytes: number): BoundedFileRead
       if (total > maxBytes) return null;
     }
     if (total <= 0) return null;
-    return finalizeBoundedRead(fd, stat, expectedBytes, buf.subarray(0, total), maxBytes);
+    return finalizeBoundedRead(fd, buf.subarray(0, total), maxBytes);
   } catch {
     return null;
   } finally {
@@ -435,15 +423,20 @@ function listSessionBucketsCached(
   const stamp = dirStampFromBigIntStats(sessionsStat);
   const nowMono = monotonicNowMs();
   const cached = sessionsDirCache.get(sessionsRoot);
+  const sameStamp = cached !== undefined && dirStampsEqual(cached.stamp, stamp);
+  const wall = observeWallHighWater(cached?.wallMs, nowMs);
+
   // Stat-only reuse of the bucket list only for a sealed fine-local stamp
-  // with no wall rollback. Refresh wallMs on every stat-only observation so
-  // a later partial backward jump is judged against the last observation.
+  // with no observed wall rollback. The wall high-water advances on forward
+  // observations and is never lowered by a rollback.
   if (
     cached
-    && dirStampsEqual(cached.stamp, stamp)
-    && canServeStatOnly(cached, sessionsStat, nowMs)
+    && sameStamp
+    && cached.sealed === true
+    && !hasCoarseTimestampQuantum(sessionsStat)
+    && !wall.rolledBack
   ) {
-    cached.wallMs = nowMs;
+    cached.wallMs = wall.wallMs;
     setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, cached);
     return cached.buckets;
   }
@@ -466,18 +459,17 @@ function listSessionBucketsCached(
     }
     buckets.push(entry.name);
   }
-  // Seal inheritance is valid only when the current stamp is the same one the
-  // cached entry was verified against. A changed stamp must start unsealed so
-  // its first post-horizon observation still rescans instead of inheriting
-  // the old stamp's verification age and being sealed immediately.
-  const sealed = cached !== undefined
-    && dirStampsEqual(cached.stamp, stamp)
-    && shouldSealAfterVerification(cached, nowMono);
+  // Reset the stability period on a new stamp or an observed wall rollback.
+  // Ordinary same-stamp rescans (e.g. continuous 1 Hz fresh polling) keep the
+  // existing start, so polling can still age past the horizon and seal.
+  const resetPeriod = !sameStamp || wall.rolledBack;
+  const stabilityStartMono = resetPeriod ? nowMono : (cached?.stabilityStartMono ?? nowMono);
+  const sealed = !resetPeriod && sealAfterVerification(stabilityStartMono, nowMono);
   setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, {
     stamp,
     buckets,
-    verifiedMono: nowMono,
-    wallMs: nowMs,
+    stabilityStartMono,
+    wallMs: wall.wallMs,
     sealed,
   });
   return buckets;
@@ -794,6 +786,9 @@ function readAtomcodeIndexEntry(
   const previous = usageCache.get(key);
 
   if (!fresh && previous && now >= previous.at && now - previous.at < CACHE_TTL_MS) {
+    // TTL observations maintain the wall-clock high-water so a later partial
+    // rollback on a fresh read is detected against the most advanced wall time.
+    previous.wallMs = observeWallHighWater(previous.wallMs, now).wallMs;
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
     return previous;
   }
@@ -809,7 +804,7 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      verifiedMono: nowMono,
+      stabilityStartMono: nowMono,
       wallMs: now,
     });
     return null;
@@ -824,7 +819,7 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      verifiedMono: nowMono,
+      stabilityStartMono: nowMono,
       wallMs: now,
     });
     return null;
@@ -832,18 +827,22 @@ function readAtomcodeIndexEntry(
 
   const leafStamp = fileStampFromBigIntStats(leafStat);
   if (previous && fileStampsEqual(previous.stamp, leafStamp)) {
-    if (canServeStatOnly(previous, leafStat, now)) {
+    const wall = observeWallHighWater(previous.wallMs, now);
+    const wallRolledBack = wall.rolledBack;
+    if (
+      previous.sealed === true
+      && !hasCoarseTimestampQuantum(leafStat)
+      && !wallRolledBack
+    ) {
       previous.at = now;
-      previous.wallMs = now;
+      previous.wallMs = wall.wallMs;
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
       return previous;
     }
 
-    // Not sealed yet (first post-horizon call, burst/young entry, coarse
-    // quantum, clock skew, or wall rollback): read bounded bytes and verify
-    // against the armed digest. A match proves unchanged content and skips
-    // JSON.parse + turn folding; a mismatch is a same-stamp overwrite and is
-    // re-parsed with a fresh unsealed entry.
+    // Content verification (digest) for unsealed/young/coarse/skew/rollback
+    // hits. A matching digest proves unchanged content and skips parse/folding;
+    // a mismatch is a same-stamp overwrite and starts a fresh period.
     const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
     if (!read) {
       const negative: AtomcodeCachedUsage = {
@@ -853,8 +852,8 @@ function readAtomcodeIndexEntry(
         workingDir: '',
         validMeta: false,
         stamp: null,
-        verifiedMono: nowMono,
-        wallMs: now,
+        stabilityStartMono: nowMono,
+        wallMs: wall.wallMs,
       };
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, negative);
       return null;
@@ -865,15 +864,18 @@ function readAtomcodeIndexEntry(
       && previous.contentDigest !== undefined
       && previous.contentDigest.equals(digest)
     ) {
-      // Recompute the seal state from this verification using the entry's
-      // previous verification time (verifiedMono is refreshed below). A young
-      // verification — e.g. after a wall rollback on an otherwise sealed
-      // entry — unseals the stamp so the next hit keeps verifying; only a
-      // post-horizon verification seals it.
-      previous.sealed = shouldSealAfterVerification(previous, nowMono);
+      // Same-stamp content unchanged. An observed wall rollback unconditionally
+      // reopens the stability period (old age must not re-seal immediately);
+      // ordinary verifications keep the existing start so continuous polling
+      // can still age past the horizon and seal.
+      if (wallRolledBack) {
+        previous.stabilityStartMono = nowMono;
+        previous.sealed = false;
+      } else {
+        previous.sealed = sealAfterVerification(previous.stabilityStartMono, nowMono);
+      }
       previous.at = now;
-      previous.wallMs = now;
-      previous.verifiedMono = nowMono;
+      previous.wallMs = wall.wallMs;
       previous.mtimeMs = read.mtimeMs;
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
       return previous;
@@ -887,7 +889,7 @@ function readAtomcodeIndexEntry(
       validMeta: parsed.validMeta,
       stamp: read.stamp,
       contentDigest: digest,
-      verifiedMono: nowMono,
+      stabilityStartMono: nowMono,
       wallMs: now,
       sealed: false,
     };
@@ -904,7 +906,7 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      verifiedMono: nowMono,
+      stabilityStartMono: nowMono,
       wallMs: now,
     });
     return null;
@@ -918,7 +920,7 @@ function readAtomcodeIndexEntry(
     validMeta: parsed.validMeta,
     stamp: read.stamp,
     contentDigest: sha256Digest(read.buf),
-    verifiedMono: nowMono,
+    stabilityStartMono: nowMono,
     wallMs: now,
     sealed: false,
   };

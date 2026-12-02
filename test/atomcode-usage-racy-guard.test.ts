@@ -577,4 +577,109 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     expect(got?.tokens?.inputTokens).toBe(20);
     expect(ctrl.readSyncCalls).toBeGreaterThan(0);
   });
+
+  it('long-sealed file reopens the stability period on any observed wall rollback', () => {
+    // R7 blocker 1: after a long sealed/stat-only interval the old stability
+    // start is far past the horizon; a wall rollback digest match must reset
+    // the period unconditionally instead of re-sealing from the old age.
+    const wall0 = alignedTime('2026-12-02T17:00:00Z', 1000);
+    vi.useFakeTimers();
+    vi.setSystemTime(wall0);
+    const t0 = 15_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = BigInt(wall0) * 1_000_000n + 333_444_555n;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    mono = t0 + 3_000;
+    vi.setSystemTime(wall0 + 3_000);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10); // seal
+
+    mono = t0 + 10_000;
+    vi.setSystemTime(wall0 + 10_000);
+    ctrl.readSyncCalls = 0;
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBe(0); // long sealed stat-only interval
+
+    mono = t0 + 10_100;
+    vi.setSystemTime(wall0 + 9_000); // rollback below high-water wall0+10000
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10); // rollback verify
+
+    writeTokens(20); // same pinned stamp, same size
+    ctrl.readSyncCalls = 0;
+    const got = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(got?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('non-fresh TTL observations advance the wall high-water for later rollback detection', () => {
+    // R7 blocker 2: a fresh:false TTL hit must maintain wallMs high-water; a
+    // later partial rollback (below the TTL-observed wall but above the seal
+    // wall) must be detected on the next fresh read.
+    const wall0 = alignedTime('2026-12-02T18:00:00Z', 1000);
+    vi.useFakeTimers();
+    vi.setSystemTime(wall0);
+    const t0 = 16_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = BigInt(wall0) * 1_000_000n + 444_555_666n;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    mono = t0 + 3_000;
+    vi.setSystemTime(wall0 + 3_000);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10); // seal
+
+    vi.setSystemTime(wall0 + 3_500); // 500 ms TTL observation
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, false)?.tokens?.inputTokens).toBe(10);
+
+    vi.setSystemTime(wall0 + 3_400); // partial rollback below TTL high-water
+    writeTokens(20);
+    ctrl.readSyncCalls = 0;
+    const got = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(got?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('continuous young fresh polling keeps the stability start and eventually zero-reads', () => {
+    // R7 performance issue: ordinary young digest checks must not slide the
+    // stability start forever. At 1 Hz-style monotonic phases the period
+    // reaches the horizon, seals, and the next hit is stat-only (readSync=0).
+    let mono = 0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    writeFileSync(indexPath, JSON.stringify(indexDocument(10)));
+
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10); // cold
+
+    for (const m of [1_000, 2_000, 3_000]) {
+      mono = m;
+      ctrl.readSyncCalls = 0;
+      expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+      expect(ctrl.readSyncCalls).toBeGreaterThan(0); // pre-seal verification
+    }
+
+    // The mono=3000 verification sealed the stamp (start=0, age 3000 >= H).
+    ctrl.readSyncCalls = 0;
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBe(0); // sealed stat-only under continuous polling
+  });
 });
