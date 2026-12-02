@@ -62,6 +62,10 @@ fi
 # runner administrator — a job mutating them would affect every concurrent slot
 # and later job on the same machine.
 runner_environment="${RUNNER_ENVIRONMENT:-}"
+# Test seam: the profile path is fixed in production, but the regression tests
+# point this at a sandbox file so the unload branch is exercised without ever
+# touching the host's real /etc/apparmor.d profile.
+export apparmor_profile_path="${BOTMUX_CI_BWRAP_APPARMOR_PROFILE:-/etc/apparmor.d/bwrap-userns-restrict}"
 
 if [ "$runner_environment" = "github-hosted" ]; then
   # GitHub-hosted Ubuntu runners have passwordless sudo; a non-root shell uses
@@ -80,9 +84,9 @@ if [ "$runner_environment" = "github-hosted" ]; then
       fi
       run_priv sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       command -v bwrap >/dev/null 2>&1 || (run_priv apt-get update && run_priv apt-get install -y bubblewrap) || true
-      if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-        run_priv apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict \
-          && echo "unloaded AppArmor profile bwrap-userns-restrict (bwrap, unpriv_bwrap)" || true
+      if [ -e "$apparmor_profile_path" ]; then
+        run_priv apparmor_parser -R "$apparmor_profile_path" \
+          && echo "unloaded AppArmor profile ${apparmor_profile_path##*/} (bwrap, unpriv_bwrap)" || true
       fi
     ' || echo "bwrap setup timed out — continuing without a confirmed sandbox"
   else

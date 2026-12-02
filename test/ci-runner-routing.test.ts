@@ -458,21 +458,32 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
   it('still runs the privileged repair on throwaway github-hosted runners as root (positive control)', () => {
     const sandbox = makeTempDir('botmux-bwrap-githubhosted-root-');
     const fakeBin = join(sandbox, 'bin');
-    const sysctlLog = join(sandbox, 'sysctl.log');
+    const callDir = join(sandbox, 'calls');
+    const fakeProfile = join(sandbox, 'bwrap-userns-restrict');
     mkdirSync(fakeBin);
+    mkdirSync(callDir);
+    writeFileSync(fakeProfile, 'profile bwrap-userns-restrict {}\n', 'utf8');
 
     writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 0\n');
     writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\nexit 1\n');
-    writeExecutable(
-      join(fakeBin, 'sysctl'),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sysctlLog}'\nexit 0\n`,
-    );
+    // Every privileged mutation is a recording fake shadowing the real PATH, so
+    // this root-shaped hosted path can never invoke the real host commands —
+    // especially `apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`.
+    for (const cmd of ['sysctl', 'apt-get', 'apparmor_parser', 'sudo']) {
+      const log = join(callDir, `${cmd}.log`);
+      writeExecutable(
+        join(fakeBin, cmd),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexit 0\n`,
+      );
+    }
 
     const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
       encoding: 'utf8',
       env: {
         ...process.env,
         RUNNER_ENVIRONMENT: 'github-hosted',
+        // Exercise the AppArmor unload branch against a sandbox profile seam.
+        BOTMUX_CI_BWRAP_APPARMOR_PROFILE: fakeProfile,
         PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
       },
       timeout: 10_000,
@@ -480,9 +491,19 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
 
     expect(res.error).toBeUndefined();
     expect(res.status).toBe(0);
-    expect(readFileSync(sysctlLog, 'utf8').trim()).toBe(
+    expect(readFileSync(join(callDir, 'sysctl.log'), 'utf8').trim()).toBe(
       '-w kernel.apparmor_restrict_unprivileged_userns=0',
     );
+    // The AppArmor branch runs with the exact -R argument against the sandbox
+    // profile; the real /etc profile and the real apparmor_parser are untouched.
+    expect(readFileSync(join(callDir, 'apparmor_parser.log'), 'utf8').trim()).toBe(
+      `-R ${fakeProfile}`,
+    );
+    // Fake bwrap is on PATH so the apt install branch is skipped; the root path
+    // calls privileged commands directly, so sudo is never invoked.
+    expect(existsSync(join(callDir, 'apt-get.log'))).toBe(false);
+    expect(existsSync(join(callDir, 'sudo.log'))).toBe(false);
+    expect(res.stdout).toContain('unloaded AppArmor profile bwrap-userns-restrict');
     expect(res.stdout).not.toContain('bwrap setup skipped on self-hosted runner');
   });
 });
