@@ -176,7 +176,7 @@ describe('usage report refresh in Chromium', () => {
 
   it('keeps the stale report and still surfaces the actionable ledger-too-large guidance', async () => {
     // 同范围刷新因账本增长返回 usage_ledger_too_large（可操作错误）：旧报表保留，
-    // 但横幅必须同时给出「缩小日期范围」的具体指引，不能被通用 stale 文案吞掉。
+    // 且横幅必须追加解析到 usage.tooLarge 的指引元素（用语义 i18n 键标记断言，不钉中文措辞）。
     const value = await openReport('100');
     response = 'too-large';
     await page.getByRole('button', { name: '刷新' }).click();
@@ -185,23 +185,21 @@ describe('usage report refresh in Chromium', () => {
     expect(await value.textContent()).toBe('100');
     expect(await alert.getAttribute('data-stale-report')).toBe('true');
     expect(await alert.getAttribute('data-error-code')).toBe('usage_ledger_too_large');
-    expect(await alert.textContent()).toContain('缩小日期范围');
+    expect(await alert.locator('[data-error-key="usage.tooLarge"]').count()).toBe(1);
   });
 
   it('shows the empty trend state instead of a no-data error when a zero-record report is retained', async () => {
-    // 成功读取 records=0 的报表后同范围刷新失败：顶部保留 0 值报表，趋势区应显示
-    // 普通空态（data-usage-empty="empty"），而不是「当前没有可用的统计结果」的加载失败文案。
+    // 成功读取 records=0 的报表后同范围刷新失败：顶部保留 0 值报表，趋势区应保持普通空态
+    // （data-usage-empty="empty" 标记），而不是无报表时的加载失败分支；不重复断言空态文案。
     response = 'empty-zero';
     const value = await openReport('0');
     const trendEmpty = page.locator('.usage-trend .usage-empty');
     expect(await trendEmpty.getAttribute('data-usage-empty')).toBe('empty');
-    expect(await trendEmpty.textContent()).toContain('暂无已记录用量');
     response = 'offline';
     await page.getByRole('button', { name: '刷新' }).click();
     const alert = page.getByRole('alert');
     await alert.waitFor({ timeout: 3500 });
     expect(await alert.getAttribute('data-stale-report')).toBe('true');
     expect(await trendEmpty.getAttribute('data-usage-empty')).toBe('empty');
-    expect(await trendEmpty.textContent()).toContain('暂无已记录用量');
   });
 });

@@ -155,9 +155,12 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
         data-error-code={error || undefined}
       >
         {data ? t('usage.showingPrevious') : t(errorKey)}
-        {/* 保留旧报表时，若错误带可操作指引（如 usage_ledger_too_large → 缩小范围），追加具体文案；
-            泛化的 unavailable 错误不追加，避免「没有统计」与仍展示的旧报表矛盾。 */}
-        {data && errorKey !== 'usage.loadError' ? ` ${t(errorKey)}` : null}
+        {/* 保留旧报表时，若错误带可操作指引（如 usage_ledger_too_large → 指引键 usage.tooLarge），
+            以带 data-error-key（i18n 键，非文案）的语义元素追加；泛化 unavailable 不追加，
+            避免「没有统计」与仍展示的旧报表矛盾。 */}
+        {data && errorKey !== 'usage.loadError' && (
+          <span className="usage-error-guidance" data-error-key={errorKey}>{` ${t(errorKey)}`}</span>
+        )}
       </p>
     )}
     {loading && <p role="status">{t('usage.loading')}</p>}
