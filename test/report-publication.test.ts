@@ -100,7 +100,10 @@ describe('durable report publication', () => {
     { providerError: { response: { status: 400, data: { code: LARK_CODE_MESSAGE_BEING_SENT } } },
       status: 502, reason: 'report_publication_unknown', pending: true },
   ])('preserves the outcome of the first attempt when a retry becomes stale ($reason)', async row => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    // Real timers on purpose: the gate's single retry waits 500ms. The
+    // vi fake-timer + runAllTimersAsync flush hangs under the Bun test runner
+    // (each row hits the 180s per-test timeout in CI bun-test shard 1), while
+    // awaiting `delivery` below lets the real backoff elapse on both engines.
     const f = fixture();
     let current = true;
     let sent!: () => void;
@@ -116,7 +119,6 @@ describe('durable report publication', () => {
     }, { retryMaxAttempts: 1 }));
     const delivery = deliverPublishedReport(f);
     await Promise.race([firstAttempt, delivery]);
-    await vi.runAllTimersAsync();
     expect(await delivery).toMatchObject({ status: row.status, body: { error: row.reason } });
     expect(existsSync(join(f.dataDir, 'report-deliveries', `${f.key}.json`))).toBe(row.pending);
     expect(provider).toHaveBeenCalledTimes(1);
