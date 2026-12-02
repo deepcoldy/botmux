@@ -82,7 +82,10 @@ async function allocate(runId: string, reference: ExecutionCreatorBirthReference
   return row;
 }
 beforeEach(async context => {
-  diagnosticName = context.task.name;
+  // Vitest exposes the current task on the hook context; Bun's native hook
+  // context has no `task`. diagnosticName only labels optional evidence dumps
+  // (env-gated), so fall back to a stable name on the Bun leg.
+  diagnosticName = context?.task?.name ?? 'birth-correlation';
   dataDir = '';
   if (!root || process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('owned test fence required');
   if (evidence) mkdirSync(evidence, { recursive: true });
