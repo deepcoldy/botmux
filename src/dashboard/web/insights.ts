@@ -532,7 +532,8 @@ function isSummaryRow(row: SafeInsightOverviewSession): boolean {
       && Number.isSafeInteger(report.agg.totalSpans)
       && Number.isSafeInteger(report.agg.failedSpans)
       && Number.isSafeInteger(report.agg.slowSpans)
-      && Array.isArray(report.suggestions);
+      && Array.isArray(report.suggestions)
+      && report.suggestions.every(s => s != null && typeof s.id === 'string');
   }
   return report?.status === 'transcript_missing' || report?.status === 'unsupported_cli' || report?.status === 'parse_error';
 }

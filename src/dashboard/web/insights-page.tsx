@@ -1606,6 +1606,10 @@ function InsightsPage() {
   const [statusText, setStatusText] = useState('');
   const [summaryReadFailed, setSummaryReadFailed] = useState(false);
   const summaryRead = useRef(0);
+  // Generation of the most recent summary refresh whose response was applied
+  // as an authorized success. Lets a stale 401/403 be dropped only when a
+  // newer authorized success already won; otherwise the denial must clear data.
+  const summaryAppliedRead = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<InsightTab>(initial.tab);
   const [filter, setFilter] = useState<InsightFilter>(initial.filter);
@@ -1809,16 +1813,30 @@ function InsightsPage() {
       const nextRecords = overviewNext.sessions.map(toRecord);
       setOverviewData(overviewNext);
       setRecords(nextRecords);
+      // A successful apply clears any failure banner a superseded request's
+      // late error may have set after this refresh started.
+      setSummaryReadFailed(false);
+      summaryAppliedRead.current = read;
       setStatusText(tr('insights.loaded', { count: overviewNext.meta.analyzedSessions }));
     } catch (e) {
-      if (read !== summaryRead.current) return;
-      if (e instanceof DashboardRequestError && (e.status === 401 || e.status === 403)) {
-        setOverviewData(null);
-        setRecords([]);
-        selectedIdRef.current = null;
-        setSelectedId(null);
-        resetDetailState();
+      const denied = e instanceof DashboardRequestError && (e.status === 401 || e.status === 403);
+      if (denied) {
+        // 401/403 is a page-wide authorization signal, not a data response.
+        // A superseded request's denial still clears retained data unless a
+        // newer refresh has already applied an authorized summary: that newer
+        // success is the later truth and the stale denial must not undo it.
+        if (summaryAppliedRead.current <= read) {
+          setOverviewData(null);
+          setRecords([]);
+          selectedIdRef.current = null;
+          setSelectedId(null);
+          resetDetailState();
+          setSummaryReadFailed(true);
+          setStatusText(`${tr('insights.unavailable')}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        return;
       }
+      if (read !== summaryRead.current) return;
       setSummaryReadFailed(true);
       setStatusText(`${tr('insights.unavailable')}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -1991,7 +2009,7 @@ function InsightsPage() {
             <h1>{tr('insights.title')}</h1>
             <InsightTabs active={tab} onChange={next => setTab(next)} />
             <div id="insight-status" className="insight-page-status" role={summaryReadFailed ? 'alert' : 'status'}>
-              {statusText}{summaryReadFailed && overviewData ? ` · ${tr('insights.showingPrevious')}` : ''}
+              {statusText}{summaryReadFailed && overviewData ? <span data-testid="insight-showing-previous"> · {tr('insights.showingPrevious')}</span> : ''}
             </div>
           </div>
         </div>

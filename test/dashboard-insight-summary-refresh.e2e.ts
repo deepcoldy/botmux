@@ -22,7 +22,7 @@ describe('Insights summary refresh in Chromium', () => {
   let page: Page;
   let bundle: string;
   let title: string;
-  let response: 'good' | 'offline' | 'malformed' | 'denied' | 'hold' | 'bad-row' | 'bad-aggregate';
+  let response: 'good' | 'offline' | 'malformed' | 'denied' | 'hold' | 'bad-row' | 'bad-aggregate' | 'bad-suggestion';
   let held: Route[];
   let holdDetail: boolean;
   let detail: Route | undefined;
@@ -68,6 +68,11 @@ describe('Insights summary refresh in Chromium', () => {
         } } });
         if (response === 'bad-row') return route.fulfill({ json: overview({ toString: null }) });
         if (response === 'bad-aggregate') return route.fulfill({ json: overview(title, 'not a report aggregate') });
+        if (response === 'bad-suggestion') {
+          const body = overview(title);
+          (body.overview.sessions[0]!.report as unknown as { suggestions: unknown[] }).suggestions = [null];
+          return route.fulfill({ json: body });
+        }
         return route.fulfill({ json: overview(title) });
       }
       if (pathname === `/api/sessions/${sessionId}/insight`) {
@@ -87,13 +92,13 @@ describe('Insights summary refresh in Chromium', () => {
     return render;
   }
 
-  it.each(['offline', 'malformed', 'bad-row', 'bad-aggregate'] as const)('keeps the selected session and marks prior results after a %s response', async fault => {
+  it.each(['offline', 'malformed', 'bad-row', 'bad-aggregate', 'bad-suggestion'] as const)('keeps the selected session and marks prior results after a %s response', async fault => {
     const heading = await openDetails();
     const before = title;
     const refresh = page.locator('#insight-refresh');
     response = fault;
     await refresh.click({ timeout: 3500 });
-    const previous = page.getByText(/上一次读取的数据/);
+    const previous = page.getByTestId('insight-showing-previous');
     await previous.waitFor({ timeout: 3500 });
     expect(await heading.textContent()).toBe(before);
     if (process.env.BOTMUX_INSIGHTS_SUMMARY_SCREENSHOT && fault === 'offline') {
@@ -138,8 +143,15 @@ describe('Insights summary refresh in Chromium', () => {
     const delivered = page.waitForResponse(res => new URL(res.url()).pathname === pathname);
     await (latestDenied ? good(held[0]) : deny(held[0]));
     expect(await (await delivered).finished()).toBeNull();
-    if (latestDenied) expect(await heading.count()).toBe(0);
-    else expect(await heading.textContent()).toBe('Newest authorized report');
+    if (latestDenied) {
+      expect(await heading.count()).toBe(0);
+      // The stale older success must not restore the list/overview after the
+      // newest denial cleared the page (pins the success-generation guard).
+      await expect.poll(() => page.locator('#insight-list-subtitle').textContent({ timeout: 3500 })).toMatch(/0\/0/);
+      expect(await page.getByText('Newest authorized report').count()).toBe(0);
+    } else {
+      expect(await heading.textContent()).toBe('Newest authorized report');
+    }
   });
 
   it('does not keep displaying the last report after an explicit access denial', async () => {
@@ -147,6 +159,52 @@ describe('Insights summary refresh in Chromium', () => {
     response = 'denied';
     await page.locator('#insight-refresh').click({ timeout: 3500 });
     await heading.waitFor({ state: 'hidden', timeout: 3500 });
-    expect(await page.getByText(/上一次读取的数据/).count()).toBe(0);
+    expect(await page.getByTestId('insight-showing-previous').count()).toBe(0);
+  });
+
+  it.each([
+    ['newest-503-then-old-403', 'transient-first'] as const,
+    ['newest-pending-then-old-403', 'pending-newest'] as const,
+  ])('clears retained data when an older refresh answers 403 after %s, and a later newest success recovers', async (_label, mode) => {
+    const heading = await openDetails();
+    response = 'hold';
+    await page.evaluate(() => {
+      const button = document.querySelector<HTMLButtonElement>('#insight-refresh')!;
+      button.click();
+      button.click();
+    });
+    await expect.poll(() => held.length).toBe(2);
+    const older = held[0]!;
+    const newer = held[1]!;
+    const deny403 = (route: Route) => route.fulfill({ status: 403, json: { error: 'host_admin_required' } });
+    const fail503 = (route: Route) => route.fulfill({ status: 503, json: { error: 'temporarily_unavailable' } });
+    const good = (route: Route) => route.fulfill({ json: overview('Recovered after denial') });
+
+    if (mode === 'transient-first') {
+      // Newest refresh fails transiently: the PR keeps the previous data.
+      await fail503(newer);
+      await page.getByTestId('insight-showing-previous').waitFor({ timeout: 3500 });
+      expect(await heading.textContent()).toBe('Archived release review');
+      // The older refresh then carries the definitive authorization denial.
+      await deny403(older);
+    } else {
+      // Newest refresh is still pending when the older one's 403 arrives.
+      await deny403(older);
+    }
+
+    await heading.waitFor({ state: 'hidden', timeout: 3500 });
+    expect(await heading.count()).toBe(0);
+    expect(await page.locator('.detailtabbar').count()).toBe(0);
+    expect(await page.getByTestId('insight-showing-previous').count()).toBe(0);
+    await expect.poll(() => page.locator('#insight-list-subtitle').textContent({ timeout: 3500 })).toMatch(/0\/0/);
+    expect(await page.getByText('Archived release review').count()).toBe(0);
+    await expect.poll(() => page.locator('#insight-status').textContent({ timeout: 3500 })).toContain('host_admin_required');
+
+    if (mode === 'pending-newest') {
+      // The still-pending newest refresh is authorized and restores the list.
+      await good(newer);
+      await expect.poll(() => page.getByText('Recovered after denial').count(), { timeout: 5000 }).toBeGreaterThan(0);
+      await expect.poll(() => page.locator('#insight-list-subtitle').textContent({ timeout: 3500 })).toMatch(/1\/1/);
+    }
   });
 });
