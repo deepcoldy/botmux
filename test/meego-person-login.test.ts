@@ -183,34 +183,45 @@ describe('one Meego login per person across bots', () => {
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 
-  it('merges tenant profiles independently instead of deleting a nonconflicting older login', async () => {
+  // meegle encrypts a store's logins with the `.machine-key` beside them (random
+  // per store): a credential file copied into another store stops
+  // authenticating. The fixtures give each store its own key, and the person's
+  // store must only ever hold credentials next to the key they came with.
+  const machineKey = (openId: string, key: string) => writeFileSync(join(root(), openId, 'epoch-0', '.meegle', '.machine-key'), key);
+  const keyAt = (home: string) => readFileSync(join(home, '.meegle', '.machine-key'), 'utf8');
+
+  it('keeps the person\'s store whole when another store has a tenant it lacks', async () => {
     openIdLogin(ALICE_A, 'default-login', 0, 1_800_000_000);
+    machineKey(ALICE_A, 'key-a');
     m.recordPerson(APP_A, ALICE_A, ALICE);
     const home = m.meegoHomeFor(ALICE_A);
 
-    // This legacy HOME has only a dcar login. The newer default credential in
-    // the person HOME must not decide the fate of this different profile.
-    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'dcar-login', 0, 1_700_000_000);
+    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'dcar-login', 0, 1_900_000_000);
+    machineKey(ALICE_B, 'key-b');
     m.recordPerson(APP_B, ALICE_B, ALICE);
     m.meegoHomeFor(ALICE_B);
 
+    expect(keyAt(home)).toBe('key-a');
     expect(readFileSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('default-login');
-    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('dcar-login');
+    expect(existsSync(join(home, '.meegle', 'credentials-dcar.enc'))).toBe(false);
     expect(existsSync(join(root(), ALICE_B))).toBe(false);
   });
 
-  it('chooses the newer credential independently within each tenant profile', async () => {
+  it('a store with every tenant the person\'s has replaces it whole when newer', async () => {
     openIdLogin(ALICE_A, 'newer-default', 0, 1_800_000_000);
     openIdCredential(ALICE_A, 'credentials-dcar.enc', 'older-dcar', 0, 1_700_000_000);
+    machineKey(ALICE_A, 'key-a');
     m.recordPerson(APP_A, ALICE_A, ALICE);
     const home = m.meegoHomeFor(ALICE_A);
 
     openIdLogin(ALICE_B, 'older-default', 0, 1_700_000_000);
     openIdCredential(ALICE_B, 'credentials-dcar.enc', 'newer-dcar', 0, 1_800_000_001);
+    machineKey(ALICE_B, 'key-b');
     m.recordPerson(APP_B, ALICE_B, ALICE);
     m.meegoHomeFor(ALICE_B);
 
-    expect(credentialAt(home)).toBe('newer-default');
+    expect(keyAt(home)).toBe('key-b');
+    expect(credentialAt(home)).toBe('older-default');
     expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('newer-dcar');
   });
 
@@ -226,7 +237,7 @@ describe('one Meego login per person across bots', () => {
     expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('post-logout-dcar');
   });
 
-  it('filters revoked profiles independently when the person already has a live login', async () => {
+  it('drops revoked profiles, and keeps the person\'s live store over one lacking its tenant', async () => {
     openIdLogin(ALICE_A, 'person-default', 0, 1_800_000_000);
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.meegoHomeFor(ALICE_A);
@@ -245,7 +256,7 @@ describe('one Meego login per person across bots', () => {
 
     const currentHome = m.meegoHomeFor(ALICE_A);
     expect(credentialAt(currentHome)).toBe('person-current-default');
-    expect(readFileSync(join(currentHome, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('live-legacy-dcar');
+    expect(existsSync(join(currentHome, '.meegle', 'credentials-dcar.enc'))).toBe(false);
   });
 
   it('a link a second bot also delivered counts as consent to both bots', async () => {

@@ -1,8 +1,7 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/user-token.js';
 import { cliAuthEpochChangedAt, readCliAuthEpoch } from './cli-auth-epoch.js';
@@ -65,56 +64,38 @@ function meegoLoginMs(home: string): number {
   return newest;
 }
 
-/** True when any non-empty credential in this HOME predates the tombstone. */
-function hasRevokedMeegoCredential(home: string, revokedAt: number): boolean {
-  try {
-    for (const file of readdirSync(join(home, MEEGO_STORE_DIR))) {
-      if (!/^credentials.*\.enc$/.test(file)) continue;
-      const stat = statSync(join(home, MEEGO_STORE_DIR, file));
-      if (stat.size > 0 && stat.mtimeMs <= revokedAt) return true;
-    }
-  } catch { /* no credential directory */ }
-  return false;
-}
-
-/** Merge each meegle tenant/profile independently when both HOMEs have a login. */
-function mergeMeegoCredentials(sourceHome: string, destinationHome: string, revokedAt: number): void {
-  const source = join(sourceHome, MEEGO_STORE_DIR);
-  const destination = join(destinationHome, MEEGO_STORE_DIR);
-  mkdirSync(destination, { recursive: true, mode: 0o700 });
-  // The destination is the person's current epoch. Anything older than its
-  // tombstone must not survive merely because a different profile is newer.
-  for (const file of readdirSync(destination)) {
-    if (!/^credentials.*\.enc$/.test(file)) continue;
-    const path = join(destination, file);
-    const stat = statSync(path);
-    if (stat.size > 0 && stat.mtimeMs <= revokedAt) rmSync(path, { force: true });
-  }
-  const files = readdirSync(source);
+/**
+ * The meegle logins in one HOME (a credential file per profile, i.e. per
+ * tenant) with when each was saved. Those saved before `revokedAt` (the
+ * person's last /logout all) are deleted: a newer login of another profile in
+ * the same store must not keep them alive.
+ */
+function liveMeegoLogins(home: string, revokedAt: number): Map<string, number> {
+  const store = join(home, MEEGO_STORE_DIR);
+  const logins = new Map<string, number>();
+  let files: string[];
+  try { files = readdirSync(store); } catch { return logins; }
   for (const file of files) {
     if (!/^credentials.*\.enc$/.test(file)) continue;
-    const from = join(source, file);
-    const to = join(destination, file);
-    const sourceStat = statSync(from);
-    if (sourceStat.size === 0 || sourceStat.mtimeMs <= revokedAt) continue;
-    let destinationStat: ReturnType<typeof statSync> | undefined;
-    try { destinationStat = statSync(to); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    if (destinationStat && destinationStat.size > 0 && destinationStat.mtimeMs >= sourceStat.mtimeMs) continue;
-    atomicWriteFileSync(to, readFileSync(from), { mode: 0o600, followTargetSymlink: false });
-    // Preserve the credential's age: a copied older profile must not look
-    // newer than a future login merely because the copy happened later.
-    utimesSync(to, sourceStat.atimeMs / 1000, sourceStat.mtimeMs / 1000);
+    const path = join(store, file);
+    let stat: ReturnType<typeof statSync>;
+    try { stat = statSync(path); } catch { continue; }
+    if (stat.size === 0) continue;
+    if (stat.mtimeMs <= revokedAt) rmSync(path, { force: true });
+    else logins.set(file, stat.mtimeMs);
   }
+  return logins;
 }
+
+const newestLogin = (logins: Map<string, number>): number => Math.max(-1, ...logins.values());
 
 /**
  * Move a login stored under one of the person's open_ids to their union_id.
  * Only the open_id's current epoch counts, and it lands in the person's current
- * epoch. A login older than the person's last revocation of all bots, or older
- * than the one the person already has, is deleted. A bot whose open_id held a
- * live login keeps the person's consent: they had logged in through it.
+ * epoch. Logins older than the person's last revocation of all bots are
+ * deleted; of two stores with live logins one is kept whole (see below). A bot
+ * whose open_id held a live login keeps the person's consent: they had logged
+ * in through it.
  */
 function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
   const legacyRoot = join(MEEGO_HOME_ROOT, openId);
@@ -127,16 +108,22 @@ function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
     const live = legacyLogin >= 0 && legacyLogin > cliAuthEpochChangedAt(person.unionId);
     const home = join(personRoot, `epoch-${readCliAuthEpoch(person.unionId)}`);
     if (live) {
-      const personLogin = meegoLoginMs(home);
       const revokedAt = cliAuthEpochChangedAt(person.unionId);
-      if (personLogin < 0 && !hasRevokedMeegoCredential(legacyHome, revokedAt)) {
+      const legacy = liveMeegoLogins(legacyHome, revokedAt);
+      const current = liveMeegoLogins(home, revokedAt);
+      // meegle encrypts the logins of a `.meegle` with the key kept beside them
+      // (`.machine-key`, random per store): a credential file copied into
+      // another store no longer authenticates. One store is kept whole. The
+      // open_id's replaces the person's when it has every profile the
+      // person's has and adds one or is newer.
+      if ([...current.keys()].every(profile => legacy.has(profile))
+        && (legacy.size > current.size || newestLogin(legacy) > newestLogin(current))) {
         rmSync(home, { recursive: true, force: true });
         mkdirSync(personRoot, { recursive: true, mode: 0o700 });
         renameSync(legacyHome, home);
       } else {
-        // Choose every credential independently. A live dcar login must not
-        // resurrect the default login revoked by the same person-wide logout.
-        mergeMeegoCredentials(legacyHome, home, revokedAt);
+        const dropped = [...legacy.keys()].filter(profile => !current.has(profile));
+        if (dropped.length) logger.warn(`[meego-home] ${openId} had Meego logins (${dropped.join(', ')}) the person's store has not; they are not kept`);
       }
     }
     rmSync(legacyRoot, { recursive: true, force: true });
