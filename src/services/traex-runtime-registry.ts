@@ -96,6 +96,10 @@ interface TraexRuntimeRegistryFile {
 export interface TraexStartRequest {
   occupantId: string;
   comboKey: string;
+  /** Snapshot rows independently verified by the gate as differing ONLY in
+   * installation JSON whitespace. Transient admission proof, not persisted
+   * identity; never supplied by an unverified process/IPC observation. */
+  formatCompatibleSnapshots?: readonly { occupantId: string; comboKey: string; snapshotDir: string; isCurrent: () => boolean }[];
   installSignature?: string;
   /** Private snapshot directory this runtime execs from, when one is used.
    *  Recorded at `starting` so a daemon crash before `markRunning` can still be
@@ -527,9 +531,16 @@ function pruneDead(registry: TraexRuntimeRegistryFile, now: number): { occupants
   return { occupants: kept, pruned };
 }
 
-function blockersFor(occupants: readonly TraexRuntimeOccupant[], requestedComboKey: string): TraexRuntimeBlocker[] {
+function blockersFor(
+  occupants: readonly TraexRuntimeOccupant[],
+  requestedComboKey: string,
+  formatCompatibleSnapshots: NonNullable<TraexStartRequest['formatCompatibleSnapshots']> = [],
+): TraexRuntimeBlocker[] {
   return occupants
-    .filter((occupant) => !contentCompatible(occupant.comboKey, requestedComboKey))
+    .filter((occupant) => !contentCompatible(occupant.comboKey, requestedComboKey)
+      && !(requestedComboKey.length > 0 && occupant.comboKey.length > 0
+        && formatCompatibleSnapshots.some(proof => proof.occupantId === occupant.occupantId
+          && proof.comboKey === occupant.comboKey && proof.snapshotDir === occupant.snapshotDir && proof.isCurrent())))
     .map((occupant) => ({
       occupantId: occupant.occupantId,
       comboKey: occupant.comboKey,
@@ -622,7 +633,7 @@ export async function acquireTraexRuntimeStart(
     // `force` registers occupancy without asserting content compatibility.
     // Used only for runtimes this worker did not start (adopt/reattach/...),
     // which must still make an incompatible start wait.
-    const blockers = request.force === true ? [] : blockersFor(remaining, effectiveComboKey);
+    const blockers = request.force === true ? [] : blockersFor(remaining, effectiveComboKey, request.formatCompatibleSnapshots);
     if (blockers.length > 0) {
       if (pruned.pruned.length > 0 || superseded.length > 0 || reconciled.changed) {
         writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: remaining });

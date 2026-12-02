@@ -49,17 +49,78 @@ import {
   reconcileTraexStartingOrphans,
   releaseTraexRuntime,
   type TraexRuntimeBlocker,
+  type TraexStartRequest,
 } from './traex-runtime-registry.js';
 export type { TraexRuntimeBlocker } from './traex-runtime-registry.js';
 import {
+  captureTraexReleaseIdentity,
   captureTraexExecutableIdentity,
+  comboKeyFromHashes,
   defaultTraexSnapshotRoot,
   materializeTraexSnapshot,
   readTraexSnapshotProvenance,
   releaseDirForExecutable,
+  traexInstallationFormatKey,
+  traexSnapshotFormatStamp,
   type TraexRuntimeContent,
   type TraexReleaseIdentity,
 } from './traex-runtime-snapshot.js';
+
+type SnapshotFormatProof = { rawKey: string; stamp: string; formatKey: string };
+
+async function verifiedSnapshotFormat(dir: string, rawKey: string, cache: Map<string, SnapshotFormatProof>): Promise<SnapshotFormatProof | undefined> {
+  const stamp = traexSnapshotFormatStamp(dir);
+  if (!stamp) return undefined;
+  const cached = cache.get(dir);
+  if (cached?.stamp === stamp && cached.rawKey === rawKey) return cached;
+  const release = await captureTraexReleaseIdentity(dir, undefined, { skipCache: true });
+  if (release.comboKey !== rawKey || !release.installation || !release.hashes.installation) return undefined;
+  const normalized = traexInstallationFormatKey(release.installation, release.hashes.installation);
+  if (!normalized || traexSnapshotFormatStamp(dir) !== stamp) return undefined;
+  const proof = { rawKey, stamp, formatKey: comboKeyFromHashes({ ...release.hashes, installation: normalized }) };
+  cache.set(dir, proof);
+  return proof;
+}
+
+/**
+ * Verify byte identities before treating two raw snapshot keys as compatible.
+ * Do large-file hashing OUTSIDE the registry flock. The critical section still
+ * compares the exact keys of every current occupant, including legacy rows.
+ * Never infer a running runtime's content from a mutable install path.
+ */
+async function formattingCompatibleSnapshots(
+  domain: TraexRuntimeDomain,
+  snapshot: TraexRuntimeContent,
+  cache: Map<string, SnapshotFormatProof>,
+): Promise<NonNullable<TraexStartRequest['formatCompatibleSnapshots']>> {
+  if (!snapshot.snapshot || !snapshot.manifest?.installation) return [];
+  try {
+    const candidates = (readTraexRuntimeOccupants(domain) ?? [])
+      .filter(occupant => occupant.comboKey && occupant.comboKey !== snapshot.comboKey && occupant.snapshotDir);
+    if (candidates.length === 0) return [];
+    const compatible: NonNullable<TraexStartRequest['formatCompatibleSnapshots']>[number][] = [];
+    let requested: SnapshotFormatProof | undefined;
+    for (const occupant of candidates) {
+      if (!occupant.snapshotDir) continue;
+      try {
+        const dir = occupant.snapshotDir;
+        const oldManifest = readTraexSnapshotProvenance(dir)?.manifest;
+        if (oldManifest?.comboKey === occupant.comboKey && oldManifest.traex &&
+          (oldManifest.traex.sha256 !== snapshot.manifest.traex.sha256 || oldManifest.helper?.sha256 !== snapshot.manifest.helper?.sha256)) continue;
+        requested ??= await verifiedSnapshotFormat(snapshot.dir, snapshot.comboKey, cache);
+        if (!requested) return [];
+        const old = await verifiedSnapshotFormat(dir, occupant.comboKey, cache);
+        if (old?.formatKey !== requested.formatKey) continue;
+        const requestedStamp = requested.stamp;
+        compatible.push({ occupantId: occupant.occupantId, comboKey: occupant.comboKey, snapshotDir: dir,
+          isCurrent: () => traexSnapshotFormatStamp(snapshot.dir) === requestedStamp && traexSnapshotFormatStamp(dir) === old.stamp });
+      } catch { /* An unprovable old snapshot keeps blocking. */ }
+    }
+    return compatible;
+  } catch {
+    return [];
+  }
+}
 
 /** Wrapper and Forge launches do not expose a content identity BotMux can
  * verify before exec. They deliberately retain their pre-handoff behaviour
@@ -471,6 +532,7 @@ export async function acquireTraexRuntimeLease(
   let snapshot: TraexRuntimeContent | undefined;
   let snapshotSignature: string | undefined;
   let installSignature: string | undefined;
+  const formatCache = new Map<string, SnapshotFormatProof>();
 
   for (;;) {
     const aborted = input.abort?.();
@@ -504,9 +566,13 @@ export async function acquireTraexRuntimeLease(
     }
     const changedSnapshot = opaqueEntryError(snapshot.traexPath);
     if (changedSnapshot) return changedSnapshot;
+    const formatCompatibleSnapshots = await formattingCompatibleSnapshots(domain, snapshot, formatCache);
+    const abortedAfterProof = input.abort?.();
+    if (abortedAfterProof) return { kind: 'aborted', reason: abortedAfterProof };
     const decision = await acquireTraexRuntimeStart(domain, {
       occupantId,
       comboKey: snapshot.comboKey,
+      formatCompatibleSnapshots,
       ownershipDomainKey: domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(snapshot.snapshot ? { snapshotDir: snapshot.dir } : {}),
@@ -634,15 +700,20 @@ export async function acquireTraexRuntimePeerLease(
   const now = input.now ?? Date.now;
   const occupantId = [input.workerPid, input.workerStart ?? 'nostart', now(), Math.random().toString(36).slice(2, 10)].join('-');
   const installSignature = parent.installSignature ?? parent.snapshot.sourceSignature ?? parent.snapshot.manifest?.sourceSignature;
+  const formatCache = new Map<string, SnapshotFormatProof>();
   const deadline = now() + Math.max(0, input.waitMs ?? 0);
   const pollMs = Math.max(50, input.pollMs ?? 500);
   let reportedSignature: string | undefined;
   for (;;) {
     const aborted = input.abort?.();
     if (aborted) return { kind: 'aborted', reason: aborted };
+    const formatCompatibleSnapshots = await formattingCompatibleSnapshots(parent.domain, parent.snapshot, formatCache);
+    const abortedAfterProof = input.abort?.();
+    if (abortedAfterProof) return { kind: 'aborted', reason: abortedAfterProof };
     const decision = await acquireTraexRuntimeStart(parent.domain, {
       occupantId,
       comboKey: parent.snapshot.comboKey,
+      formatCompatibleSnapshots,
       ownershipDomainKey: parent.domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(parent.snapshot.snapshot ? { snapshotDir: parent.snapshot.dir } : {}),
@@ -781,7 +852,9 @@ export type TraexRuntimePrecheck =
  * This deliberately does NOT hash the install (that is the worker's job before
  * exec). It compares the cheap install signature: if every occupant was
  * recorded from the same release signature, a new start is very likely the same
- * content; anything else is `blocked` so the scheduler defers instead of
+ * content. With unchanged main/helper stat signatures, verified snapshot
+ * metadata can also prove a formatting-only change cheaply. Anything else is
+ * `blocked` so the scheduler defers instead of
  * spawning into a possible overlap. A false `blocked` only delays a run; a
  * false `compatible` would break the guarantee, hence unknown signatures are
  * never compatible.
@@ -833,6 +906,22 @@ export function precheckTraexRuntime(input: {
     // treated as incompatible so the scheduler defers rather than risks an
     // overlap.
     if (sameSignature) continue;
+    // Advisory only: unchanged program signatures let the worker perform the
+    // full byte-hash proof. Retain all unknown/changed-program blockers here.
+    if (signature && occupant.installSignature && occupant.snapshotDir
+      && signature.split('|').slice(0, 2).join('|') === occupant.installSignature.split('|').slice(0, 2).join('|')) {
+      try {
+        const provenance = readTraexSnapshotProvenance(occupant.snapshotDir);
+        const manifest = provenance?.manifest;
+        if (manifest?.installation && manifest.comboKey === occupant.comboKey
+          && comboKeyFromHashes({
+            traex: manifest.traex.sha256, helper: manifest.helper?.sha256, installation: manifest.installation.sha256,
+          }) === occupant.comboKey) {
+          const oldFormat = traexInstallationFormatKey(join(occupant.snapshotDir, 'trae-installation.json'), manifest.installation.sha256);
+          if (oldFormat && oldFormat === traexInstallationFormatKey(join(releaseDir, 'trae-installation.json'))) continue;
+        }
+      } catch { /* A malformed provenance cannot make the scheduler skip its blocker. */ }
+    }
     blockers.push({
       occupantId: occupant.occupantId,
       comboKey: occupant.comboKey,
