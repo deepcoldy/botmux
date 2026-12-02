@@ -26,7 +26,7 @@ import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '..
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
-import { claudeConfigIdentity, readClaudeProbeSnapshot } from '../adapters/cli/claude-model-catalog.js';
+import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
@@ -299,6 +299,10 @@ async function detectModelCatalogWith(
             // 只缓存非空成功结果；失败（null/空数组/异常）不缓存，下次调用重试。
             if (models === null) return null;
             if (models.length === 0) return { models: [] };
+            // Claude append 的「自定义项 + 静态内置表」离线回退带标记：它不是
+            // 成功 live 目录，不写 TTL 缓存，端点恢复后下次请求会重新探测。
+            const staticFallback = Array.isArray(models)
+              && (models as unknown as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER] === true;
             const detected = {
               models: [...models],
               // A wrapper can remap models or credentials. Until its probe runs
@@ -308,7 +312,7 @@ async function detectModelCatalogWith(
                 : {}),
               ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
             };
-            cache.set(cacheKey, { at: now(), ...detected });
+            if (!staticFallback) cache.set(cacheKey, { at: now(), ...detected });
             return detected;
           } catch {
             return null;

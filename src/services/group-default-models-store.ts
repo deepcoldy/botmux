@@ -4,6 +4,7 @@ import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
 import { getBot } from '../bot-registry.js';
 import { normalizeGroupDefaultModels, parseGroupDefaultModels } from '../core/group-default-models.js';
 import { rmwBotEntry } from './config-store.js';
+import { isModelAllowedByClaudeReplace } from './claude-replace-policy.js';
 
 const configWrites = new AsyncSerialQueue();
 
@@ -17,6 +18,13 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       const effectiveModel = setting.model ?? (cli === bot.config.cliId ? bot.config.model : undefined);
       if (setting.reasoningEffort && !cliModelSupportsReasoningEffort(cli, effectiveModel, setting.reasoningEffort)) {
         return { ok: false as const, reason: 'unsupported_reasoning_effort' };
+      }
+      // R20：群默认模型直写同样过 Claude settings replace 权威名单（该路径
+      // 直接 rmwBotEntry，不经 applyConfigField 的锁内复核）；边界与
+      // bots.json 写入同源（probe 上下文/canProbe/显式网关/customOnly 不涉及）。
+      if (cli === 'claude-code' && setting.model
+        && !isModelAllowedByClaudeReplace(bot.config, cli, setting.model)) {
+        return { ok: false as const, reason: 'config_selection_changed' };
       }
     }
     const result = await rmwBotEntry(appId, entry => {

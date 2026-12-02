@@ -95,6 +95,8 @@ it('R19: ModelPickerField strictCatalogue 时不把不在 options 的当前值�
   const strictValues = (renderer.root.findByType(DropdownMenu).props.options as Array<{ value: string }>).map(o => o.value);
   expect(strictValues).not.toContain('opus');
   expect(strictValues).toContain('custom-model');
+  // R20：严格模式下连「自定义模型」入口也移除，选项恰为声明名单。
+  expect(strictValues).toEqual(['custom-model']);
   await act(async () => renderer.unmount());
 
   let loose!: TestRenderer.ReactTestRenderer;

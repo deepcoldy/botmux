@@ -45,6 +45,14 @@ const ENDPOINT_MAX_PAGES = 20;
 
 type FetchImpl = typeof fetch;
 
+/**
+ * 标记返回列表是「picker 自定义项 + 项目维护的静态内置表」的离线回退结果
+ * （端点与磁盘签名目录都不可用），并非成功的 live 探测。服务层据此不缓存
+ * 该结果，使端点恢复后的下一次请求重新探测，而不是在 TTL 内一直返回旧静态表。
+ * 标记以不可枚举属性附加，不影响数组相等断言与序列化。
+ */
+export const CLAUDE_STATIC_FALLBACK_MARKER = '__claudeStaticFallback';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -544,7 +552,12 @@ export async function detectClaudeModels(
       // append 语义（replaceBuiltInOptions=false）：自定义项补充内置候选。
       // 端点与官方缓存都不可用时，以项目维护的静态内置表为基础合并，避免非空
       // 自定义 live 被上层当成完整目录而丢掉内置模型；显式 replace 已在前面短路。
-      return mergeUniqueModels(picker.models, discovered ?? CLI_MODEL_CHOICES['claude-code']);
+      const merged = mergeUniqueModels(picker.models, discovered ?? CLI_MODEL_CHOICES['claude-code']);
+      // 两端 live/磁盘来源都缺失：这是静态回退，打标让缓存层不要把它当成功 live 缓存。
+      if (!discovered && merged) {
+        Object.defineProperty(merged, CLAUDE_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+      }
+      return merged;
     }
     return discovered;
   } catch {

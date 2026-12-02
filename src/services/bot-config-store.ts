@@ -40,8 +40,8 @@ import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { dropConfiguredCliRuntime } from '../adapters/cli/runtime.js';
-import { claudeConfigIdentity, readClaudeReplaceCatalogue } from '../adapters/cli/claude-model-catalog.js';
-import { modelCatalogProbeContext } from '../dashboard/model-catalog-request.js';
+import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
+import { freshClaudeStrictModels } from './claude-replace-policy.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { resolveTeamRoleFile } from '../core/role-resolver.js';
 import { existsSync, statSync } from 'node:fs';
@@ -767,16 +767,10 @@ async function applyConfigFieldInternal(
           typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined,
           entry.cliLaunchMode as BotConfig['cliLaunchMode'],
         );
-        const freshProbe = modelCatalogProbeContext(freshKey, entry as BotConfig, process.env);
-        if (freshProbe.canProbe) {
-          const freshStrict = readClaudeReplaceCatalogue({
-            configDir: freshProbe.configDir,
-            env: freshProbe.probeEnv,
-            settingsEnv: freshProbe.probeSettingsEnv,
-          });
-          if (freshStrict && !freshStrict.models.includes(nextModel)) {
-            return { write: false, result: 'config_selection_changed' };
-          }
+        // 共享 helper 内部完成 probe 上下文/canProbe/显式网关/快照读取边界。
+        const freshStrict = freshClaudeStrictModels(entry as BotConfig, freshKey, process.env);
+        if (freshStrict && !freshStrict.includes(nextModel)) {
+          return { write: false, result: 'config_selection_changed' };
         }
       } catch {
         // 新校验不得成为写入可用性的单点：上下文/快照异常时回退既有链。

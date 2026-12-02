@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { DropdownMenu, dropdownLabel } from './dashboard-components.js';
 import { useT } from './react-hooks.js';
 
@@ -84,6 +84,11 @@ export function ModelPickerField(props: {
   const [customMode, setCustomMode] = useState(false);
   const datalistId = useId();
   const current = props.value;
+  // R20：进入严格目录（replace）后不得再走自由文本自定义入口；若 customMode
+  // 已打开（例如探测结果晚到把 strictCatalogue 从 false 翻 true），立即退回下拉。
+  useEffect(() => {
+    if (props.strictCatalogue) setCustomMode(false);
+  }, [props.strictCatalogue]);
   const dropdownOptions = useMemo(() => {
     const opts: { value: string; label: ReactNode }[] = [];
     if (props.includeDefault) opts.push({ value: '', label: props.defaultLabel });
@@ -91,7 +96,8 @@ export function ModelPickerField(props: {
       opts.push({ value: current, label: current });
     }
     for (const item of props.options) opts.push({ value: item, label: item });
-    opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
+    // 严格名单是独占集合：不提供「自定义模型」入口（持久化边界也会拒绝名单外值）。
+    if (!props.strictCatalogue) opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
     return opts;
   }, [current, props.options, props.customLabel, props.includeDefault, props.defaultLabel, props.strictCatalogue]);
 

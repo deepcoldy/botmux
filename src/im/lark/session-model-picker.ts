@@ -9,7 +9,7 @@ import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
-import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
+import { freshClaudeStrictModels } from '../../services/claude-replace-policy.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
@@ -264,24 +264,18 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
-    // R19：Bot 级 customModelsOnly 独占轴优先（与 resolvedPickerCatalogue 的
-    // custom-only 早返回同源）；此时会话 pin 只受 Bot custom 名单约束，不叠加
-    // settings replace 名单，避免两套严格轴互相误拒。
+    // R20 边界收口：只对原生 Claude 选择键生效（Codex/ttadk 等不得套用
+    // Claude settings 名单）；会话自身的 canProbe 已编码 adopt/绑定/端点/
+    // codexProfile/会话与 Bot 的 cliConfigDir 匹配/readIsolation 等边界，
+    // 不满足时绝不回退读宿主 ~/.claude 或其它 profile。
+    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
+    // R19：Bot 级 customModelsOnly 独占轴优先（与 resolvedPickerCatalogue
+    // 的 custom-only 早返回同源）。
     if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
       return null;
     }
-    const probe = modelCatalogProbeContext(
-      ctx.key,
-      ctx.matchesBot ? config : undefined,
-      process.env,
-    );
-    if (!probe.canProbe) return null;
-    const strict = readClaudeReplaceCatalogue({
-      configDir: probe.configDir,
-      env: probe.probeEnv,
-      settingsEnv: probe.probeSettingsEnv,
-    });
-    return strict ? strict.models : null;
+    // 共享 helper 内部再走 probe 上下文与显式网关/快照边界。
+    return freshClaudeStrictModels(config, ctx.key, process.env);
   } catch {
     return null;
   }

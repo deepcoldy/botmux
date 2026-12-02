@@ -57,3 +57,37 @@ it('persists and reloads Antigravity effort and refuses unsupported levels witho
   await expect(setGroupDefaultModels('app-a', 'oc_agy', { antigravity: { reasoningEffort: 'max' } })).resolves.toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
   expect(readFileSync(configPath, 'utf8')).toBe(before);
 });
+
+it('R20: 群默认 Claude 模型写入复用 settings replace 名单，名单外值拒绝且不落盘', async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'botmux-group-replace-'));
+  writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+    modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+  }));
+  const customConfig = join(dir, 'bots-replace.json');
+  writeFileSync(customConfig, JSON.stringify([
+    { larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: profileDir },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+  const saved = {
+    base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+  };
+  delete process.env.ANTHROPIC_BASE_URL;
+  delete process.env.ANTHROPIC_AUTH_TOKEN;
+  delete process.env.BOTMUX_SANDBOX;
+  try {
+    await expect(setGroupDefaultModels('app-b', 'oc_g', { 'claude-code': { model: 'opus' } }))
+      .resolves.toEqual({ ok: false, reason: 'config_selection_changed' });
+    expect(readFileSync(customConfig, 'utf8')).not.toContain('oc_g');
+
+    await expect(setGroupDefaultModels('app-b', 'oc_g', { 'claude-code': { model: 'custom-model' } }))
+      .resolves.toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(customConfig, 'utf8'))[0].groupDefaultModels.oc_g['claude-code'].model).toBe('custom-model');
+  } finally {
+    if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+    if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+    rmSync(profileDir, { recursive: true, force: true });
+  }
+});

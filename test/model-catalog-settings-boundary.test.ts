@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
-import { detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
+import { CLAUDE_STATIC_FALLBACK_MARKER, detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
 
 const fsState = vi.hoisted(() => ({
   realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
@@ -214,6 +214,48 @@ describe('Claude settings 缓存边界（R4）', () => {
       const resp = await buildModelChoicesResponse('claude-code', { probeConfigDir: root });
       expect(resp.models).toEqual(['dash-custom']);
       expect(resp.claudePickerReplace).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R20: append 离线静态回退带不可枚举标记，服务层不缓存该结果（端点恢复后重探）', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: false, options: [{ model: 'picker-custom' }] },
+    }));
+    try {
+      // 直接探测器：无端点/磁盘目录 → picker + 静态内置回退，带标记且不可枚举。
+      const models = await detectClaudeModels({ configDir: root });
+      expect(models).toContain('picker-custom');
+      expect(models).toContain('opus');
+      expect((models as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER]).toBe(true);
+      expect(Object.keys(models as unknown as object)).not.toContain(CLAUDE_STATIC_FALLBACK_MARKER);
+
+      // 服务层：带标记的结果不写缓存 → 两次调用都重新走 adapter。
+      let taggedCalls = 0;
+      const taggedCatalog = createModelCatalog();
+      const taggedAdapter = {
+        detectModels: async () => {
+          taggedCalls += 1;
+          const list = ['picker-custom', 'opus'] as string[];
+          Object.defineProperty(list, CLAUDE_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+          return list;
+        },
+      } as any;
+      const opts = { probeConfigDir: root, runtimeExecutable: '/nonexistent/claude', adapterFactory: () => taggedAdapter };
+      await taggedCatalog.detectModelCatalog('claude-code', opts);
+      await taggedCatalog.detectModelCatalog('claude-code', opts);
+      expect(taggedCalls).toBe(2);
+
+      // 正对照：无标记的成功 live 结果正常缓存 → adapter 只调一次。
+      let liveCalls = 0;
+      const liveCatalog = createModelCatalog();
+      const liveAdapter = { detectModels: async () => { liveCalls += 1; return ['endpoint-model']; } } as any;
+      const liveOpts = { probeConfigDir: root, runtimeExecutable: '/nonexistent/claude', adapterFactory: () => liveAdapter };
+      await liveCatalog.detectModelCatalog('claude-code', liveOpts);
+      await liveCatalog.detectModelCatalog('claude-code', liveOpts);
+      expect(liveCalls).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

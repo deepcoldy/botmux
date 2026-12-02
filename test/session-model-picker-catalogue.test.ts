@@ -563,3 +563,32 @@ describe('R19 readSessionStrictModels customOnly 优先级', () => {
     }
   });
 });
+
+describe('R20 readSessionStrictModels CLI/账户边界', () => {
+  it('Codex 会话不套用 Claude replace 名单', () => {
+    bot.cliId = 'codex';
+    bot.customModels = undefined;
+    const session = sessionFixture();
+    session.session.cliId = 'codex';
+    expect(readSessionStrictModels(session)).toBeNull();
+  });
+
+  it('会话 profile 与 Bot profile 不匹配（ctx.canProbe=false）时不读源/宿主名单', () => {
+    const profileA = mkdtempSync(join(tmpdir(), 'pr4370-r20-profile-a-'));
+    const profileB = mkdtempSync(join(tmpdir(), 'pr4370-r20-profile-b-'));
+    // Bot 指向 A（A 有 replace 名单）；会话冻结在不匹配的 B。
+    writeFileSync(join(profileA, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'profile-a-model' }] },
+    }));
+    bot.cliConfigDir = profileA;
+    const session = sessionFixture();
+    session.session.cliConfigDir = profileB;
+    try {
+      // 边界门控生效时必须为 null；若门控被摘除，下游会读到 Bot 的 A 名单而泄漏。
+      expect(readSessionStrictModels(session)).toBeNull();
+    } finally {
+      rmSync(profileA, { recursive: true, force: true });
+      rmSync(profileB, { recursive: true, force: true });
+    }
+  });
+});
