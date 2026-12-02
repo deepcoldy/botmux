@@ -147,6 +147,47 @@ describe('worker final-output topic transport', () => {
     expect(new ProtectedResultStore(config.session.dataDir).hasUncertainFinal(APP, ds.session.sessionId, 'om_turn_old')).toBe(mode === 'final');
   });
 
+  it.each(['pending', 'unknown'] as const)(
+    'withholds the completed terminal receipt route when a protected final is uncertain (%s)',
+    async status => {
+      vi.useFakeTimers();
+      try {
+        const store = new ProtectedResultStore(config.session.dataDir);
+        const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+          turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+        store.begin(context, 'terminal_route_uncertain_fixture', 'a'.repeat(64));
+        store.update(context, 'terminal_route_uncertain_fixture', { status });
+        const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+          send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+        ds.worker = worker as never;
+        __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+        worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+          turnId: 'om_turn_old', status: 'completed' });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.patch).not.toHaveBeenCalled();
+        expect(mocks.create).not.toHaveBeenCalled();
+      } finally { vi.useRealTimers(); }
+    },
+  );
+
+  it('posts the completed terminal receipt strip on the same route when protection is settled', async () => {
+    vi.useFakeTimers();
+    try {
+      const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+        send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+      ds.worker = worker as never;
+      __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', status: 'completed' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).toHaveBeenCalled();
+      const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+      expect(request?.data?.msg_type).toBe('interactive');
+      expect(mocks.create).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['send', 'reply'] as const)('durable automatic %s reuses a protected receipt at provider boundary', async method => {
     const store = new ProtectedResultStore(config.session.dataDir);
     const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
