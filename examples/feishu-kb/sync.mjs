@@ -318,6 +318,10 @@ export async function syncKnowledgePacks(rawCfg, {
           continue;
         }
         if (processedNew >= maxNew) continue;
+        // Count every uncached image we actually process (download + summary),
+        // including alt-only fallbacks, so max_new_per_sync bounds media-preview
+        // downloads even when no vision model/credentials are configured.
+        processedNew += 1;
         try {
           const ext = img.mime === 'image/jpeg' || img.mime === 'image/jpg' ? '.jpg' : img.mime === 'image/webp' ? '.webp' : '.png';
           const outFile = join(filesDir, `${img.token}${ext}`);
@@ -367,7 +371,6 @@ export async function syncKnowledgePacks(rawCfg, {
             itemsMap[img.token] = record;
             mediaItems[img.token] = record;
             mediaSummary.understood += 1;
-            processedNew += 1;
           } else {
             mediaItems[img.token] = { token: img.token, vision_summary: summary };
           }
@@ -388,12 +391,15 @@ export async function syncKnowledgePacks(rawCfg, {
   let totalBytes = 0;
   for (const { item, markdown } of rawDocs) {
     const enriched = annotateMarkdownWithMedia(markdown, mediaItems);
+    // item.url stays raw for the fetch call (a signed query may be the access
+    // reference lark-cli needs); sanitize only the copy persisted to outputs.
+    const safeUrl = sanitizeMarkdown(item.url);
     const fmLines = [
       '---',
       `title: ${JSON.stringify(item.title)}`,
       `node_token: ${item.node_token}`,
       `pack_id: ${item.pack_id}`,
-      `source_url: ${item.url}`,
+      `source_url: ${safeUrl}`,
       `reference_only: ${item.reference_only ? 'true' : 'false'}`,
     ];
     if (item.updated_at) fmLines.push(`updated_at: ${item.updated_at}`);
@@ -412,6 +418,7 @@ export async function syncKnowledgePacks(rawCfg, {
     fetched.push({
       meta: {
         ...item,
+        url: safeUrl,
         category: item.pack_id,
         category_label: item.pack_label,
         relative_path: relPath,
@@ -420,6 +427,14 @@ export async function syncKnowledgePacks(rawCfg, {
       },
       data: buf,
     });
+  }
+
+  // Empty-after-budget is a configuration error for both dry-run and real sync:
+  // run this before the dry-run fork so `--dry-run` cannot report success for
+  // a configuration that would publish zero documents (and so the real path
+  // never switches `current` to an empty snapshot).
+  if (fetched.length === 0) {
+    throw new Error('all_documents_exceed_total_bytes_budget');
   }
 
   const contentEntries = fetched
@@ -456,14 +471,6 @@ export async function syncKnowledgePacks(rawCfg, {
       total_bytes: totalBytes,
       packs: cfg.packs.map(p => ({ id: p.id, label: p.label, source_count: p.source_count })),
     };
-  }
-
-  // If every fetched document was filtered by the total-byte budget, do not
-  // publish an empty snapshot and repoint `current` at it: that would silently
-  // invalidate a previously good knowledge base. Fail loudly and leave the
-  // existing current pointer/snapshot untouched; the operator raises budgets.
-  if (fetched.length === 0) {
-    throw new Error('all_documents_exceed_total_bytes_budget');
   }
 
   const snapshotsDir = join(cfg.snapshot_root, 'snapshots');

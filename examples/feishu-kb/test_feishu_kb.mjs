@@ -471,3 +471,78 @@ test('R4 review regressions: pack-scoped dedup, budget-empty guard, metadata dig
   }
 });
 
+test('R5 boundary fixes: raw fetch URL kept while outputs redacted, media cap counts alt, dry-run budget parity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-feishu-kb-r5-'));
+  try {
+    // P1: the operational fetch reference must stay raw (signed query usable by
+    // lark-cli); only persisted copies are redacted.
+    const f1 = join(dir, 'p1');
+    const signedUrl = 'https://feishu.cn/wiki/signedToken0001?token=secretvalue123456&x=1';
+    const fetchDocs = [];
+    const runner1 = (cmd, args) => {
+      if (args.includes('+node-list')) return { status: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, nodes: [] } }), stderr: '' };
+      if (args.includes('+fetch')) {
+        fetchDocs.push(args[args.indexOf('--doc') + 1]);
+        return { status: 0, stdout: JSON.stringify({ ok: true, data: { document: { revision_id: 1, content: 'body' } } }), stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+    await syncKnowledgePacks({
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000001', snapshot_root: join(f1, 'snap'),
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'signedToken0001', title: 'Signed', url: signedUrl }] }],
+    }, { runner: runner1, env: {} });
+    assert.equal(fetchDocs.length, 1);
+    assert.ok(fetchDocs[0].includes('secretvalue123456'), 'fetch must receive the raw signed URL');
+    assert.ok(!fetchDocs[0].includes('[REDACTED]'));
+    const s1 = join(f1, 'snap', 'current');
+    const out1 = [
+      readFileSync(join(s1, 'feishu', 'kb', 'signedToken0001.md'), 'utf8'),
+      readFileSync(join(s1, 'feishu', 'INDEX.md'), 'utf8'),
+      readFileSync(join(s1, 'manifest.json'), 'utf8'),
+    ].join('\n');
+    assert.ok(!out1.includes('secretvalue123456'));
+    assert.ok(out1.includes('[REDACTED]'));
+
+    // P2: max_new_per_sync bounds media-preview downloads even for alt-only images.
+    const f2 = join(dir, 'p2');
+    let previewCalls = 0;
+    const runner2 = (cmd, args) => {
+      if (args.includes('+fetch')) {
+        return { status: 0, stdout: JSON.stringify({ ok: true, data: { document: { revision_id: 1, content: '<img src="AltImg000001" mime="image/png" alt="a" /><img src="AltImg000002" mime="image/png" alt="b" />' } } }), stderr: '' };
+      }
+      if (args.includes('+media-preview')) {
+        previewCalls += 1;
+        writeFileSync(args[args.indexOf('--output') + 1], Buffer.from('PNG'));
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args.includes('+node-list')) return { status: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, nodes: [] } }), stderr: '' };
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+    await syncKnowledgePacks({
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000002', snapshot_root: join(f2, 'snap'),
+      media_enrichment: { enabled: true, media_root: join(f2, 'media'), max_new_per_sync: 1, model: '', api_key: '' },
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'CapTok000001', title: 'Cap' }] }],
+    }, { runner: runner2, env: {} });
+    assert.equal(previewCalls, 1);
+
+    // P3: dry-run and real sync apply the same empty-budget rejection.
+    const f3 = join(dir, 'p3');
+    const budgetCfg = {
+      schema_version: 1, identity: 'bot', space_id: '7000000000000000003', snapshot_root: join(f3, 'snap'),
+      max_total_bytes: 16384,
+      packs: [{ id: 'kb', label: 'KB', sources: [{ node_token: 'BudgetTok0001', title: 'Budget' }] }],
+    };
+    const bigRunner = () => ({ status: 0, stdout: JSON.stringify({ ok: true, data: { document: { revision_id: 1, content: 'y'.repeat(20000) } } }), stderr: '' });
+    await assert.rejects(
+      syncKnowledgePacks(budgetCfg, { runner: bigRunner, env: {}, dryRun: true }),
+      /all_documents_exceed_total_bytes_budget/,
+    );
+    await assert.rejects(
+      syncKnowledgePacks(budgetCfg, { runner: bigRunner, env: {} }),
+      /all_documents_exceed_total_bytes_budget/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

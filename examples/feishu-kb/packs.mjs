@@ -147,10 +147,10 @@ export function normalizeConfig(rawCfg) {
         space_id: String(rawSrc.space_id || spaceId).trim(),
         node_token: token,
         title: String(rawSrc.title || token).trim(),
-        // Config-supplied URLs may carry signed query secrets (token /
-        // X-Amz-Signature); redact at this normalization chokepoint so the
-        // value reaching frontmatter, INDEX.md and manifest.json is clean.
-        url: sanitizeMarkdown(String(rawSrc.url || `${wikiBaseUrl}/${token}`).trim()),
+        // Keep the raw URL as the operational fetch reference (a signed query
+        // may be required by lark-cli); redaction of persisted copies happens
+        // at publication time in sync.mjs, not here.
+        url: String(rawSrc.url || `${wikiBaseUrl}/${token}`).trim(),
         usage: String(rawSrc.usage || '').trim(),
         expand_children: Boolean(rawSrc.expand_children),
         max_depth: Math.max(1, Math.min(3, Number(rawSrc.max_depth || 2))),
