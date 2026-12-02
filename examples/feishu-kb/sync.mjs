@@ -88,7 +88,8 @@ function runLarkJson(cfg, args, { profile, timeoutMs = 45000, runner = defaultRu
   const fullArgs = [];
   const chosenProfile = profile || cfg.lark_profile || '';
   if (chosenProfile) fullArgs.push('--profile', chosenProfile);
-  fullArgs.push(...args, '--as', cfg.identity, '--format', 'json');
+  // Both commands default to JSON; docs +fetch rejects --format/--json outright.
+  fullArgs.push(...args, '--as', cfg.identity);
   const proc = runner(cfg.lark_cli, fullArgs, { timeoutMs, env });
   if (proc.status !== 0) {
     throw new Error(`lark_cli_failed:${proc.status}`);

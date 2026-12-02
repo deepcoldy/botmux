@@ -181,6 +181,8 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
       const i = a.indexOf('--doc-format');
       return i !== -1 && a[i + 1] === 'markdown';
     }), 'docs +fetch must pass --doc-format markdown');
+    assert.ok(fetchArgLog.every(a => !a.includes('--format') && !a.includes('--json')),
+      'docs +fetch defaults to JSON and rejects output-format flags');
 
     // The Responses API takes input_image.image_url as a data-URL string, unlike
     // Chat Completions which nests it under image_url.url.
