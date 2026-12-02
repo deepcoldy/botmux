@@ -8574,7 +8574,13 @@ async function readReplyCardRenderSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { snapshot?: unknown };
         const snapshot = normalizeReplyCardRenderSnapshot(body.snapshot);
-        if (snapshot) return snapshot;
+        if (snapshot) {
+          // A new daemon's usage already carries the bound display name; the
+          // helper re-binds idempotently. An older daemon answers this route
+          // with a raw model snapshot, so apply this CLI process's bots.json
+          // map on the success path too (the offline fallback does the same).
+          return { ...snapshot, usage: applySendModelDisplayNames(larkAppId, snapshot.usage) };
+        }
       }
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }

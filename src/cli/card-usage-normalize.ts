@@ -106,6 +106,12 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   for (const key of ['model', 'reasoningEffort', 'modelBackendVariant'] as const) {
     if (typeof raw[key] === 'string' && raw[key].trim()) identity[key] = raw[key].trim();
   }
+  // Effort provenance drives the selected/last-execution wording in the
+  // runtime identity segment; preserve only the two protocol enums so an
+  // unknown/forged value cannot alter card copy.
+  if (raw.reasoningEffortSource === 'selected' || raw.reasoningEffortSource === 'last-execution') {
+    identity.reasoningEffortSource = raw.reasoningEffortSource;
+  }
   if (identity.model && raw.modelDisplayNameModel === identity.model
     && typeof raw.modelDisplayName === 'string' && raw.modelDisplayName.trim()
     && raw.modelDisplayName.length <= 128 && !MODEL_DISPLAY_UNSAFE_CONTROL.test(raw.modelDisplayName)) {

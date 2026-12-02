@@ -187,4 +187,17 @@ describe('model display IPC and daemon paths', () => {
     const unknown = getDaemonReplyCardRenderSnapshot(session(), { replyModel: 'unknown-model' }, 'traex');
     expect(unknown.usage.modelDisplayName).toBeUndefined();
   });
+
+  it('preserves reasoningEffortSource through the IPC whitelist for mapped cards', () => {
+    const bound = withModelDisplayName(
+      { ...usage(), reasoningEffort: 'high', reasoningEffortSource: 'last-execution' }, MODEL_DISPLAY_NAMES);
+    const normalized = normalizeCardUsageSnapshot(JSON.parse(JSON.stringify(bound)) as unknown)!;
+    expect(normalized.reasoningEffortSource).toBe('last-execution');
+    expect(normalized.modelDisplayName).toBe('Provider Alpha');
+    expect(cardUsageRuntimeSegment(normalized, 'zh')).toBe('**Provider Alpha** (High（最近执行）)');
+    expect(cardUsageRuntimeSegment(normalized, 'en')).toBe('**Provider Alpha** (High (last run))');
+    // Only the two protocol enums survive; an unknown provenance value is dropped.
+    const forged = normalizeCardUsageSnapshot({ ...usage(), reasoningEffortSource: 'bogus' })!;
+    expect(forged.reasoningEffortSource).toBeUndefined();
+  });
 });
