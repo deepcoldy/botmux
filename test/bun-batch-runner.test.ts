@@ -52,8 +52,15 @@ describe('conservative Bun batch classification', () => {
     'process.on("exit", () => {});',
     'Object.assign(globalThis, { fetch: async () => new Response() });',
     'v.mock("aliased-namespace", () => ({}));',
+    "import { runWorkerHarness } from './helpers/worker-function-harness.js';",
+    "import { makeHarness } from '../helpers/worker-function-harness';",
   ])('isolates process or module state mutation: %s', source => {
     expect(classifyBunTestFile('test/stateful.test.ts', source).batchable).toBe(false);
+  });
+
+  it('keeps non-harness pure imports batchable', () => {
+    const source = "import { helper } from './helpers/other-helper.js';\nit('pure', () => expect(1).toBe(1));";
+    expect(classifyBunTestFile('test/pure.test.ts', source).batchable).toBe(true);
   });
 
   it('does not classify comments, strings, local functions, or reads as mutations', () => {

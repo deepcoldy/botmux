@@ -217,7 +217,17 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
   const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const calls = new Set();
   let globalWrite = false;
+  let importsWorkerHarness = false;
   const visit = node => {
+    // The worker-function harness spawns real workers/daemons and holds
+    // module-level seam state; co-batching its consumers shares that module
+    // graph and produced random "diagnoseBackendSubmitFailure is undefined"
+    // corruption that polluted sibling tests (CI run 46824500105). Every
+    // consumer therefore keeps its own process boundary.
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+      && node.moduleSpecifier.text.includes('worker-function-harness')) {
+      importsWorkerHarness = true;
+    }
     if (ts.isCallExpression(node)) {
       const path = accessPath(node.expression);
       const parts = path?.split('.') ?? [];
@@ -248,6 +258,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
   visit(sourceFile);
   reasons.push(...[...calls].sort().map(call => `stateful call ${call}`));
   if (globalWrite) reasons.push('global/process write');
+  if (importsWorkerHarness) reasons.push('imports worker-function-harness (process-spawning harness needs its own process)');
   return { file, batchable: reasons.length === 0, reasons };
 }
 
