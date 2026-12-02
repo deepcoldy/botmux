@@ -4001,6 +4001,66 @@ describe('PUT /api/bot-grant-prefs — scheduleCreateByTalkers (对话用户自�
   });
 });
 
+describe('PUT /api/bot-grant-prefs — workflowAutoApproveHumanGates (定时工作流自动审批)', () => {
+  it('surfaces it in the Bot Defaults payload, persists explicit on/off and drops non-booleans', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-scheduled-workflow-gates-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-scheduled-workflow-gates-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).workflowAutoApproveHumanGates).toBe(false);
+
+      const on = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: true }),
+      });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, workflowAutoApproveHumanGates: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].workflowAutoApproveHumanGates).toBe(true);
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).workflowAutoApproveHumanGates).toBe(true);
+      // The schedule routes read the live registry, so the write must land there too.
+      expect(getBot(appId).config.workflowAutoApproveHumanGates).toBe(true);
+
+      const off = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: false }),
+      });
+      expect(off.status).toBe(200);
+      expect(await off.json()).toMatchObject({ ok: true, workflowAutoApproveHumanGates: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].workflowAutoApproveHumanGates).toBeUndefined();
+      expect(getBot(appId).config.workflowAutoApproveHumanGates).toBeUndefined();
+
+      const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: 'yes' }),
+      });
+      expect(bogus.status).toBe(400);
+      expect(await bogus.json()).toMatchObject({ ok: false, error: 'no_valid_fields' });
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-grant-prefs — p2pOpen (私聊对话全开)', () => {
   it('surfaces it in the Bot Defaults payload and persists explicit on/off', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-p2p-open-'));
@@ -5247,6 +5307,32 @@ describe('IPC server shutdown after an abandoned request body', () => {
 });
 
 describe('POST /api/grants/chat', () => {
+  it('reads expiry from the addressed receiver even when a sibling grants the same member permanently', async () => {
+    const chatGrants = { oc_shared: ['ou_guest'] };
+    registerBot({
+      larkAppId: 'cli_expired', larkAppSecret: 'fixture', chatGrants,
+      grantExpiryState: { 'chat:oc_shared:ou_guest': { expiresAt: Date.now() - 1 } },
+    });
+    registerBot({ larkAppId: 'cli_permanent', larkAppSecret: 'fixture', chatGrants });
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const port = handle.port;
+    for (const [receiver, expectedActive] of [['cli_expired', false], ['cli_permanent', true]] as const) {
+      setLarkAppId(receiver);
+      const path = '/api/grants/chat';
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...tokenAuthHeaders(TEST_IPC_SECRET, cliAuthBind('POST', path, port)) },
+        body: JSON.stringify({ operation: 'readback', receiverLarkAppId: receiver, chatId: 'oc_shared', subjectOpenIds: ['ou_guest'] }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        receiverLarkAppId: receiver, grantsTalk: expectedActive, grantsOperate: false,
+        subjects: [{ subjectOpenId: 'ou_guest', changed: false, chatGrantActive: expectedActive }],
+      });
+    }
+  });
+
   it('requires loopback HMAC before invoking the permission service', async () => {
     const handler = vi.fn();
     setExactChatGrantHandler(handler as any);

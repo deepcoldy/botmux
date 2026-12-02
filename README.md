@@ -60,7 +60,7 @@ botmux start
 
 机器人会边干活边更新卡片，完成后给出结果。不想建群，直接私聊机器人也可以。
 
-> **Mac 用户**：[GitHub Releases](https://github.com/deepcoldy/botmux/releases) 提供已签名、公证的 Botmux Desktop DMG。当前版本首次使用仍需先按上面第 1、2 步完成一次命令行初始化；已有配置可直接打开 App。详见 [macOS 桌面版](https://deepcoldy.github.io/botmux/desktop)。
+> **Mac 用户**：[GitHub Releases](https://github.com/deepcoldy/botmux/releases) 提供已签名、公证的原生 Swift `Botmux.app`（支持 Apple Silicon `arm64` 与 Intel `x64`，要求 macOS 13.0+）。双击即可直接打开引导控制台扫码/添加机器人，无需先在终端初始化；内置运行时自动植入 `~/.botmux/app-runtime/botmux`，支持跟随配置自动更新/应用内更新，并在缺失或失效时自动写入 `~/.botmux/bin/botmux` CLI shim 供终端与 Agent 会话使用。详见 [macOS 桌面版](https://deepcoldy.github.io/botmux/desktop)。
 
 ### 企业微信智能机器人
 

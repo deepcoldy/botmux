@@ -10131,7 +10131,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via an ID-precise re-query', async () => {
+      it('/adopt <bare atomcode id> reaches a session beyond the 20-entry display cap via a single ID-targeted query', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10168,13 +10168,11 @@ describe('handleCommand', () => {
 
           expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
           expect(ds.session.cliSessionId).toBe('acp-old-native');
-          // The capped collection stays the first call without targetId...
+          // Direct `/adopt <id>` on AtomCode narrows straight to targetId in one call
+          // without paying an upfront full-store capped scan.
+          expect(list).toHaveBeenCalledTimes(1);
           expect(list.mock.calls[0]![0].limit).toBe(20);
-          expect(list.mock.calls[0]![0].targetId).toBeUndefined();
-          // ...and the direct miss triggers one ID-precise re-query carrying the bare id.
-          const precise = list.mock.calls.find(call => call[0].targetId === 'old-native');
-          expect(precise).toBeTruthy();
-          expect(precise?.[0].limit).toBe(20);
+          expect(list.mock.calls[0]![0].targetId).toBe('old-native');
         } finally {
           resumeStore.list = undefined;
           if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
@@ -10182,7 +10180,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the precise re-query (no second import of a running pane)', async () => {
+      it('/adopt <bare atomcode id> keeps the live-pane exclusion on the targeted query (no second import of a running pane)', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10235,7 +10233,8 @@ describe('handleCommand', () => {
           expect(ds.session.cliSessionId).toBeUndefined();
           const precise = list.mock.calls.find(call => call[0].targetId === liveNative);
           expect(precise).toBeTruthy();
-          // Both the first collection and the precise re-query carry the live id.
+          // The single targeted collection call carries both the target id and
+          // the same live-pane exclusion set the rendered picker used.
           expect(list.mock.calls[0]![0].exclude?.has(liveNative)).toBe(true);
           expect(precise?.[0].exclude?.has(liveNative)).toBe(true);
         } finally {
@@ -10245,7 +10244,7 @@ describe('handleCommand', () => {
         }
       });
 
-      it('/adopt <atomcode id> still runs the precise re-query when the capped first collection is empty', async () => {
+      it('/adopt <atomcode id> runs the ID-targeted query directly when a capped listing would be empty', async () => {
         const prevGetBot = vi.mocked(getBot).getMockImplementation();
         vi.mocked(getBot).mockReturnValue({
           config: { larkAppId: LARK_APP_ID, larkAppSecret: 'sec', cliId: 'atomcode', env: { ATOMCODE_HOME: '/tmp/custom-atomcode-bot-home' } },
@@ -10254,8 +10253,8 @@ describe('handleCommand', () => {
           botOpenId: 'ou_bot',
         } as any);
         try {
-          // The bounded listing returns nothing (newer candidates starve the scan
-          // caps); only the ID-precise query can see the valid older session.
+          // A non-targeted bounded listing returns nothing (newer candidates
+          // starve the scan caps); the single ID-targeted query sees the older session.
           const list = vi.fn(async (opts: { limit: number; targetId?: string }) =>
             opts.targetId ? [history('acp-old-target', 1)] : []);
           resumeStore.list = list as any;
