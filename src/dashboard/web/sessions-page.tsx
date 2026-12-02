@@ -2797,18 +2797,34 @@ export function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    // A failed row stays selected only while it is still a retryable close
-    // target: present in the store, open and still declaring close support.
-    // Rows that closed, vanished or lost the capability mid-batch are pruned
-    // here so they cannot flip canClose=false and hide the bulk-close button
-    // that retries the rows which actually failed.
+    const batchIds = new Set(ids);
+    // Checkbox pruning is scoped to this batch's own ids: a batch row that
+    // closed, vanished or lost close capability mid-batch is no longer a
+    // retryable close target and is dropped so it cannot flip canClose=false
+    // and hide the bulk-close button for the rows that actually failed.
+    // Selections the user added while the batch was in flight are outside
+    // batchIds and must survive settlement untouched.
     const isRetryableClose = (id: string): boolean => {
       const row = store.sessions.get(id);
       return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
     };
-    setSelected(prev => new Set([...prev].filter(id => !confirmed.has(id) && isRetryableClose(id))));
+    setSelected(prev => new Set([...prev].filter(id => {
+      if (confirmed.has(id)) return false;
+      if (!batchIds.has(id)) return true;
+      return isRetryableClose(id);
+    })));
     refresh();
-    const unconfirmed = ids.filter(id => !confirmed.has(id) && isRetryableClose(id)).length;
+    // The receipt covers every batch row without an explicit ok acknowledgement
+    // that still exists and is open — including a row the worker skipped because
+    // its close capability disappeared while the confirm was open. "Still
+    // retryable" (checkbox retention) and "close unconfirmed" (the receipt) are
+    // different predicates; closed or vanished rows are excluded so they never
+    // produce a false count.
+    const isUnconfirmedOpen = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed';
+    };
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isUnconfirmedOpen(id)).length;
     if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {

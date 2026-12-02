@@ -35,6 +35,7 @@ describe('Dashboard bulk session close in Chromium', () => {
           { sessionId: 'untouched', title: 'Follow-up work', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture' },
           { sessionId: 'controlled', title: 'Controlled WeCom session', status: 'idle', provider: 'wecom', cliId: 'wecom-gateway', larkAppId: 'cli_fixture', controlGeneration: 'A', capabilities: { close: true } },
           { sessionId: 'caplost', title: 'Capability flip row', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture', capabilities: { close: true } },
+          { sessionId: 'lockedout', title: 'Locked out row', status: 'idle', cliId: 'codex', larkAppId: 'cli_fixture', capabilities: { close: false } },
         ]);
         renderSessionsPage(document.getElementById('root'));
         window.observeSessionClose = sessionId => store.applySse('session.update', { sessionId, patch: { status: 'closed' } });
@@ -227,5 +228,51 @@ describe('Dashboard bulk session close in Chromium', () => {
     await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
     expect(requests).toEqual([]);
     expect(await page.locator('.toast-item-error').count()).toBe(0);
+  });
+
+  it('gives an unconfirmed receipt when the only batch row loses close capability before send', async () => {
+    await selection('Capability flip row').check();
+    await page.locator('#bulk-close').click();
+    // The row loses the server-declared close capability while the confirm is open.
+    await observePatch('caplost', { capabilities: { close: false } });
+    await page.getByRole('button', { name: '确认', exact: true }).click();
+    // No close request is sent for the capability-lost row...
+    const errorToast = page.locator('.toast-item-error');
+    await errorToast.waitFor();
+    expect(requests).toEqual([]);
+    // ...but the still-open row must get a visible receipt instead of silently completing.
+    expect(await errorToast.textContent()).toContain('1/1');
+    expect(await selection('Capability flip row').count()).toBe(1);
+    // The batch selection is pruned and the bulk bar collapses.
+    expect(await selection('Capability flip row').isChecked()).toBe(false);
+    await page.locator('#bulk-bar').waitFor({ state: 'hidden' });
+  });
+
+  it('keeps a selection added mid-batch that is outside the batch ids', async () => {
+    let releaseReply!: () => void;
+    holdUnsettledReply = new Promise(resolve => { releaseReply = resolve; });
+    try {
+      await selection('Release notes').check();
+      await selection('Production checklist').check();
+      await closeSelection();
+      await expect.poll(() => requests).toContain('/api/sessions/unsettled/close');
+      // While the batch is in flight, the user selects a different row that does not support close.
+      await selection('Locked out row').check();
+      releaseReply();
+      // The unsettled row answers 503 (failedReply defaults to 'unavailable').
+      await page.locator('.toast-item-error').waitFor();
+      // The mid-batch out-of-batch selection must survive settlement pruning.
+      expect(await selection('Locked out row').isChecked()).toBe(true);
+      // The batch's own failed row stays selected; the acknowledged row is removed.
+      expect(await selection('Production checklist').isChecked()).toBe(true);
+      expect(await selection('Release notes').isChecked()).toBe(false);
+      // The newly selected row never entered the batch queue.
+      expect(requests.filter(path => path.includes('/lockedout/'))).toHaveLength(0);
+      expect(requests.filter(path => path.includes('/settled/'))).toHaveLength(1);
+      expect(requests.filter(path => path.includes('/unsettled/'))).toHaveLength(1);
+    } finally {
+      releaseReply();
+      holdUnsettledReply = undefined;
+    }
   });
 });
