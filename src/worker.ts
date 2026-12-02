@@ -52632,9 +52632,10 @@ function startFailedTurnRewind(
         waitForQuiescence: () => waitForRetiringCliQuiescence(retiring),
         withTranscript: use => {
           if (transcriptScope.backupDir) mkdirSync(transcriptScope.backupDir, { recursive: true, mode: 0o700 });
+          const scope = { ...transcriptScope, onBackupWritten: (path: string) => registerRewindBackup(path, dataDir, log) };
           return traexCheckpoint
-            ? withTraexFailedPrompt(plan.target.jsonlPath, traeSessionsRoot(), transcriptScope, traexCheckpoint, directive.failedInput, use)
-            : withFailedTurnTranscript(plan.target.jsonlPath, projectsRoot, transcriptScope, use);
+            ? withTraexFailedPrompt(plan.target.jsonlPath, traeSessionsRoot(), scope, traexCheckpoint, directive.failedInput, use)
+            : withFailedTurnTranscript(plan.target.jsonlPath, projectsRoot, scope, use);
         },
         planned: { offset: plan.offset, ...(plan.uuid ? { uuid: plan.uuid } : {}) },
         failedInput: directive.failedInput,
@@ -52650,9 +52651,6 @@ function startFailedTurnRewind(
       }
       const queued = state.queued!;
       landedBackup = outcome.result.backupPath;
-      // Next to the transcript: registered at once, so the periodic sweep
-      // reaches its directory even if this worker never settles the rewind.
-      registerRewindBackup(landedBackup, dataDir, log);
       const cut: FailedTurnCut = {
         path: plan.target.jsonlPath,
         offset: plan.offset,
