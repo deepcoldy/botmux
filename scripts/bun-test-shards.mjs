@@ -1,11 +1,36 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
+
+const EXCLUDED_TEST_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
+
+/**
+ * Mirror vitest's unit include/exclude exactly: recursive test/spec TypeScript
+ * files, minus browser-e2e and explicit e2e files. The runner and the Vitest-only
+ * allowlist guard both use this collector so a new nested directory cannot be
+ * visible to one and invisible to the other.
+ */
+export function collectBunTestFiles(dir = 'test') {
+  const found = [];
+  const walk = current => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (EXCLUDED_TEST_DIRS.has(entry.name)) continue;
+        walk(full);
+      } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
+        found.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return found.map(file => file.split(sep).join('/')).sort();
+}
 
 /** Per-case results do not prove the file's remaining tests have finished. */
 export function createBunPostResultIdleMonitor(now = Date.now) {

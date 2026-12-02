@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isDeferredFromBunLeg, stripComments } from './helpers/bun-leg-selectors.js';
+import { getBunLegDeferralReasons, isDeferredFromBunLeg, stripComments } from './helpers/bun-leg-selectors.js';
 
 /**
  * Guards the selectors that decide which files the `bun test` leg may run.
@@ -45,6 +45,13 @@ describe('bun leg selectors — files that must be deferred', () => {
     ['a value inject beside a type specifier', "import { type Mock, inject } from 'vitest';"],
   ])('defers: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(true);
+  });
+
+  it('reports the concrete APIs that caused deferral', () => {
+    expect(getBunLegDeferralReasons("vi.doMock('./x.js'); vi.resetModules();"))
+      .toEqual(['vi.doMock', 'vi.resetModules']);
+    expect(getBunLegDeferralReasons("import { inject } from 'vitest';"))
+      .toEqual(['inject from vitest']);
   });
 });
 
