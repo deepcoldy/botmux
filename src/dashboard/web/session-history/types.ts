@@ -95,6 +95,7 @@ export interface HistoryState {
   sessionId: string;
   loading: boolean;
   loadingMore?: boolean;
+  loadMoreFailed?: boolean;
   messages: HistoryMessageItem[];
   ownerOpenId?: string;
   scope?: 'chat' | 'thread';

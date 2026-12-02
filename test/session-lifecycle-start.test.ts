@@ -11285,6 +11285,105 @@ describe('worker startup failure delivery', () => {
     expect(sessionReply.mock.calls[0]?.[1]).toContain('CLI relaunch dependency disappeared');
   });
 
+  it.each(['managed', 'adopt'] as const)('lets the %s worker finish an acknowledged transfer after a real late IPC write', async mode => {
+    // Use an actual IPC channel: send() on the disconnected ChildProcess emits
+    // a next-tick error, separately from the child's subsequent exit. The
+    // snippet is self-contained (no repo imports); spawnTsEval picks the
+    // runtime eval form and passes cwd/stdio (including the 'ipc' slot) through.
+    const child = spawnTsEval(`
+      process.on('message', msg => {
+        if (msg.type !== 'detach_for_transfer') return;
+        process.send({ type: 'transfer_detached', requestId: msg.requestId }, () => process.disconnect());
+      });
+      setInterval(() => {}, 60000);
+    `, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+    const onOwnerDiagnostic = vi.fn();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    forkMock.mockImplementationOnce(() => child);
+    try {
+      if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+      else forkWorker(ds, 'hello', { turnId: 'om_start' });
+      expect(ds.worker).toBe(child);
+      const disconnected = once(child, 'disconnect');
+      const detached = detachWorkerForTransfer(ds, { timeoutMs: 3000 });
+      await disconnected;
+      // The responder has an acknowledged transfer, but exit has not released
+      // the exact child yet. A late reply must not interfere with its fence.
+      expect(ds.worker).toBe(child);
+      expect(child.exitCode).toBeNull();
+      const writeError = new Promise<NodeJS.ErrnoException>(resolve => child.once('error', resolve));
+      // Deliver the last worker message now, as if its handler had been queued
+      // behind the detach. The production handler writes its goal_update_ack.
+      child.emit('message', { type: 'goal_update', goal: null, signature: 'last-goal-update' } satisfies WorkerToDaemon);
+      expect((await writeError).code).toBe('ERR_IPC_CHANNEL_CLOSED');
+      expect(ds.worker).toBe(child);
+      expect(onOwnerDiagnostic).not.toHaveBeenCalled();
+      expect(emitHookEventMock).not.toHaveBeenCalledWith('session.requires_attention',
+        expect.objectContaining({ reason: 'worker_fork_error' }));
+      child.kill('SIGTERM');
+      await expect(detached).resolves.toBe(true);
+      expect(ds.worker).toBeNull();
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
+  it.each(['managed', 'adopt'] as const)('reports a disconnected but unretired %s worker as a real fault', async mode => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs(mode === 'adopt' ? { adoptedFrom: {
+      tmuxTarget: 'fixture:0.0', originalCliPid: 23456, cliId: 'codex', cwd: REPO,
+    } } : {});
+    // The session still has an older retiring child while this replacement
+    // becomes current. Only the precise retired child can suppress an IPC error.
+    const previous = makeFakeWorker();
+    ds.worker = previous;
+    if (mode === 'adopt') forkAdoptWorker(ds, { turnId: 'om_adopt' });
+    else forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    expect(child).not.toBe(previous);
+    expect(previous.kill).toHaveBeenCalled();
+    Object.assign(child, { connected: false, signalCode: null, exitCode: null });
+    child.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }));
+    await vi.waitFor(() => expect(onOwnerDiagnostic).toHaveBeenCalledOnce());
+    previous.emit('exit', 0);
+    expect(emitHookEventMock).toHaveBeenCalledWith('session.requires_attention', expect.objectContaining({ reason: 'worker_fork_error' }));
+  });
+
+  it.each([['EPIPE', 0], ['ECONNRESET', 0], ['EIO', 1]] as const)('classifies %s during transfer by its error code', async (code, expectedDiagnostics) => {
+    const onOwnerDiagnostic = vi.fn();
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), onOwnerDiagnostic, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, 'hello', { turnId: 'om_start' });
+    const child = ds.worker!;
+    Object.assign(child, { connected: true, signalCode: null, exitCode: null });
+    let requestId: string | undefined;
+    vi.mocked(child.send).mockImplementation((msg: any, callback?: any) => {
+      if (msg.type === 'detach_for_transfer') requestId = msg.requestId;
+      callback?.(null);
+      return true;
+    });
+    const detached = detachWorkerForTransfer(ds, { timeoutMs: 1000 });
+    expect(requestId).toBeTruthy();
+    // Even an EPIPE-looking message is not proof of IPC failure without
+    // one of the expected transport codes.
+    child.emit('error', Object.assign(new Error('EPIPE in a child operation'), { code }));
+    expect(onOwnerDiagnostic).toHaveBeenCalledTimes(expectedDiagnostics);
+    child.emit('message', { type: 'transfer_detached', requestId });
+    child.emit('exit', 0, null);
+    await detached;
+  });
+
   it('marks a current adopt fork failure as requiring attention and replies once', async () => {
     const onOwnerDiagnostic = vi.fn();
     const sessionReply = vi.fn(async () => 'om_error_reply');
