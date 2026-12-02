@@ -686,6 +686,44 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(mockSendMessage).not.toHaveBeenCalled();
     });
 
+    it('keeps the verified person and the untrusted webhook event on the same turn', async () => {
+      const req = runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
+      req.envelope = { format: 'botmux.webhook.v1', sourceName: 'alerts', trusted: false, payload: { event: 'ci-red' } };
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      ds.session.cliId = 'codex-app';
+      const services = { ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true };
+      admit.mockResolvedValueOnce({ ok: false, reason: 'not_allowed' });
+      expect(await triggerSessionTurn(req, services)).toMatchObject({ ok: false, errorCode: 'run_as_not_allowed' });
+      expect(send).not.toHaveBeenCalled();
+      const res = await triggerSessionTurn(req, services);
+      expect(res.ok).toBe(true);
+      expect(admit).toHaveBeenCalledWith(CHAT, 'person@example.com');
+      const turn = send.mock.calls[0]![0] as PendingCliInput;
+      expect(turn.trustedCaller?.requestUserOpenId).toBe(PERSON);
+      expect(turn.content).toContain('ci-red');
+      const contexts = turn.codexAppInput?.additionalContext;
+      expect(contexts?.botmux_application_context).toMatchObject({ kind: 'application', value: expect.stringContaining('Check the build') });
+      expect(contexts?.botmux_application_context?.value).not.toContain('ci-red');
+      expect(contexts?.botmux_message_context).toMatchObject({ kind: 'untrusted', value: expect.stringContaining('ci-red') });
+    });
+
+    it.each(['bot', 'session'] as const)('checks the %s strict policy before redeeming signed webhook credentials', async policySource => {
+      mockGetBot.mockReturnValue({ config: { larkAppId: APP, cliId: 'codex', workingDir: '/tmp', triggerUserAuth: {
+        enabled: true, capabilities: ['bytecloud'], bytecloudExecution: policySource === 'bot' ? 'read-machine-write-actor' : 'trigger-user',
+      } } });
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      ds.session.bytecloudBrokerStrict = policySource === 'session';
+      const req = runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
+      const result = await triggerSessionTurn(req, {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookCredentialProof: 'fixture-proof',
+      });
+      expect(admit).toHaveBeenCalledWith(CHAT, 'person@example.com');
+      expect(result).toMatchObject({ ok: false, errorCode: 'webhook_tool_credential_unavailable', error: expect.stringContaining('trigger-user') });
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it('supports the asyncReturnSessionId mode on a new topic', async () => {
       const activeSessions = new Map<string, DaemonSession>();
       const res = await triggerSessionTurn(runAsRequest({}, { asyncReturnSessionId: true }), deps(activeSessions));
