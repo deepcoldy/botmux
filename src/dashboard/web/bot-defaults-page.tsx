@@ -1649,11 +1649,9 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
-            {activeTab === 'sessions' && !bot.apiOnly ? (
-              <div className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
-                <SubstituteRoutesPanel appId={bot.larkAppId} />
-              </div>
-            ) : null}
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
+              <SubstituteRoutesPanel appId={bot.larkAppId} />
+            </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
               <CrossBotSection bot={bot} putCardPref={putCardPref} />

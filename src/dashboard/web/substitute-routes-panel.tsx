@@ -12,7 +12,7 @@ export function SubstituteRoutesPanel({ appId }: { appId: string }) {
   const [open, setOpen] = useState(false);
   return (
     <details className="bd-section substitute-routes-panel" onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>{tr('substituteRoutes.title')}</summary>
+      <summary><span className="bd-section-title">{tr('substituteRoutes.title')}</span></summary>
       {open ? <SubstituteRoutesHistory key={appId} appId={appId} /> : null}
     </details>
   );
