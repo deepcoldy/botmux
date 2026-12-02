@@ -426,7 +426,8 @@ function RoleCopyNote(props: { result: CopyChatRolesResult; bots: GroupBot[]; tr
       {tr('groups.cloneRolesFailed', { n: result.failed.length, ok: result.copied.length })}
       {result.failed.map(item => (
         <span key={item.larkAppId}>
-          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error}
+          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error === 'source_role_unconfirmed' ? tr('groups.cloneRoleSourceUnconfirmed')
+            : item.error === 'role_copy_unconfirmed' ? tr('groups.cloneRoleWriteUnconfirmed') : item.error}
         </span>
       ))}
     </p>

@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn() }));
+const mocks = { request: vi.fn(), create: vi.fn(), reply: vi.fn() };
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
-  request = mocks.request;
-  im = { v1: { message: { create: mocks.create, reply: mocks.reply } } };
+  request = (...a: any[]) => mocks.request(...a);
+  im = { v1: { message: { create: (...a: any[]) => mocks.create(...a), reply: (...a: any[]) => mocks.reply(...a) } } };
 } }));
 import { registerBot } from '../src/bot-registry.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
