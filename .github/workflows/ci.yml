@@ -135,14 +135,6 @@ jobs:
           fi
           emit "$run_binaries" "$docs_only" "$bun_mode" "$vitest_mode" "$vitest_partition"
 
-      # Independent partition completeness gate (R2 review fix): runs the
-      # dependency-free checker as its own required build step so deleting the
-      # vitest-only allowlist guard suite or adding a standalone *.test.ts under
-      # test/helpers|fixtures|__snapshots__ cannot silently open a coverage gap
-      # between the Bun and allowlist-only Vitest legs.
-      - name: Verify Vitest/Bun partition completeness
-        run: node scripts/check-vitest-partition.mjs
-
       # Even pure documentation PRs must pass the public domain leak check
       # (audit-public-domains.mjs scans README*.md, docs/, and docs-site/ using
       # Node built-ins only, requiring no dependency install).
@@ -160,6 +152,14 @@ jobs:
           bun-version: 1.4.4
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
+      # plus the REAL Bun deferral-vs-allowlist equality scan. Runs after setup-bun
+      # so the content scan can use the repo's selector; fails the required build
+      # job if the guard suite is deleted OR itself becomes deferred, or if a new
+      # deferred test is missing from the allowlist.
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        name: Verify Vitest/Bun partition completeness
+        run: node scripts/check-vitest-partition.mjs
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run build
       - if: steps.binary-gate.outputs.docs_only != 'true'

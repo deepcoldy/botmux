@@ -1,14 +1,19 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { diffDeferredAllowlist } from '../scripts/bun-test-shards.mjs';
+import { loadVitestOnlyAllowlist } from '../scripts/duration-shards.mjs';
 import {
   REGISTERED_CHILD_PROCESS_FIXTURES,
   checkPartitionCompleteness,
   collectVitestUnitTestFiles,
   reconcileTestUniverse,
+  scanDeferredFilesWithBun,
 } from '../scripts/check-vitest-partition.mjs';
+
+const ROOT = resolve(import.meta.dirname, '..');
 
 const tempDirs: string[] = [];
 
@@ -116,4 +121,40 @@ describe('check-vitest-partition checker', () => {
     expect(files).not.toContain('test/e2e-browser/browser-probe.test.ts');
     expect(files).not.toContain('test/flows.e2e.ts');
   });
+});
+
+describe('deferred-set vs allowlist equality gate (R3 guard-eligibility hole)', () => {
+  it('reports no drift when the real deferred set equals the allowlist', () => {
+    const allowlist = ['test/a.test.ts', 'test/b.test.ts'];
+    const diff = diffDeferredAllowlist(allowlist, allowlist);
+    expect(diff).toEqual({ extraDeferred: [], missingDeferred: [], duplicateAllowlist: [] });
+  });
+
+  it('flags the guard itself turning deferred plus a new deferred probe missing from the allowlist (review finding 3)', () => {
+    const guard = 'test/vitest-only-allowlist.test.ts';
+    const probe = 'test/zz-r3-deferred.test.ts';
+    const allowlist = ['test/a.test.ts', 'test/b.test.ts'];
+    const diff = diffDeferredAllowlist(['test/a.test.ts', 'test/b.test.ts', guard, probe], allowlist);
+    expect(diff.extraDeferred).toEqual([guard, probe]);
+    expect(diff.missingDeferred).toEqual([]);
+  });
+
+  it('flags allowlisted entries the selector no longer defers (stale entries) and duplicates', () => {
+    const diff = diffDeferredAllowlist(['test/a.test.ts'], ['test/a.test.ts', 'test/stale.test.ts', 'test/a.test.ts']);
+    expect(diff.missingDeferred).toEqual(['test/stale.test.ts']);
+    expect(diff.duplicateAllowlist).toEqual(['test/a.test.ts']);
+    expect(diff.extraDeferred).toEqual([]);
+  });
+
+  it('runs the real selector subprocess and classifies the guard as runnable while allowlisted files are deferred', () => {
+    const allowlist = loadVitestOnlyAllowlist();
+    const deferredSample = scanDeferredFilesWithBun(ROOT, [
+      'test/vitest-only-allowlist.test.ts',
+      allowlist[0]!,
+      'test/check-vitest-partition.test.ts',
+    ]);
+    expect(deferredSample).toContain(allowlist[0]);
+    expect(deferredSample).not.toContain('test/vitest-only-allowlist.test.ts');
+    expect(deferredSample).not.toContain('test/check-vitest-partition.test.ts');
+  }, 60_000);
 });

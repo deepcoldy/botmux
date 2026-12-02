@@ -29,8 +29,9 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
 
-import { collectBunTestFiles } from './bun-test-shards.mjs';
+import { collectBunTestFiles, diffDeferredAllowlist } from './bun-test-shards.mjs';
 import { loadVitestOnlyAllowlist } from './duration-shards.mjs';
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -180,10 +181,51 @@ export function checkWiring(root = REPO_ROOT) {
 }
 
 /**
- * Run all partition completeness checks against a repo root.
- * @param {{root?: string, allowlist?: string[]}} [options]
+ * Run the REAL Bun deferral selector (`test/helpers/bun-leg-selectors.ts`, the
+ * same source-text scan scripts/run-bun-tests.mjs uses) over the Bun-collected
+ * files via a short-lived `bun -e` subprocess. This catches the R3 attack where
+ * the guard suite itself becomes deferred (e.g. gains a `vi.hoisted` call) and
+ * therefore stops running on either CI leg even though its path still exists.
+ *
+ * @param {string} root repo root
+ * @param {readonly string[]} files repo-relative posix paths to scan
+ * @returns {string[]} deferred repo-relative paths
  */
-export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist } = {}) {
+export function scanDeferredFilesWithBun(root = REPO_ROOT, files) {
+  const scanProbe = [
+    "const { isDeferredFromBunLeg } = await import('./test/helpers/bun-leg-selectors.ts');",
+    "const { readFileSync } = await import('node:fs');",
+    'const out = [];',
+    "for (const file of JSON.parse(readFileSync(0, 'utf8') || '[]')) {",
+    "  if (isDeferredFromBunLeg(readFileSync(file, 'utf8'))) out.push(file);",
+    '}',
+    'process.stdout.write(JSON.stringify(out));',
+  ].join('\n');
+  const result = spawnSync('bun', ['-e', scanProbe], {
+    cwd: root,
+    encoding: 'utf8',
+    input: JSON.stringify(files),
+    timeout: 120_000,
+  });
+  if (result.error) {
+    throw new Error(`content-deferral scan failed to launch bun: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`content-deferral scan exited ${result.status}: ${(result.stderr || result.stdout || '').slice(0, 500)}`);
+  }
+  try {
+    const parsed = JSON.parse(result.stdout || '[]');
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (error) {
+    throw new Error(`content-deferral scan returned unparseable output: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Run all partition completeness checks against a repo root.
+ * @param {{root?: string, allowlist?: string[], scanContentDeferral?: boolean}} [options]
+ */
+export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist, scanContentDeferral = false } = {}) {
   const vitestFiles = collectVitestUnitTestFiles(root);
   const bunFiles = collectBunTestFiles(join(root, 'test'))
     .map((file) => relative(root, file).split(sep).join('/'));
@@ -194,6 +236,21 @@ export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist } = {})
     ...checkWiring(root),
   ];
 
+  let contentDiff = null;
+  if (scanContentDeferral) {
+    const deferred = scanDeferredFilesWithBun(root, bunFiles);
+    contentDiff = diffDeferredAllowlist(deferred, resolvedAllowlist);
+    for (const file of contentDiff.extraDeferred) {
+      violations.push(`content-deferral drift: ${file} is deferred by the real Bun selector but missing from the allowlist (the guard may have lost Bun eligibility)`);
+    }
+    for (const file of contentDiff.missingDeferred) {
+      violations.push(`content-deferral drift: ${file} is allowlisted but no longer deferred by the Bun selector (stale entry)`);
+    }
+    for (const file of contentDiff.duplicateAllowlist) {
+      violations.push(`content-deferral drift: duplicate allowlist entry ${file}`);
+    }
+  }
+
   return {
     ok: violations.length === 0,
     violations,
@@ -203,13 +260,14 @@ export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist } = {})
       allowlist: resolvedAllowlist.length,
       registeredFixtures: REGISTERED_CHILD_PROCESS_FIXTURES.length,
     },
+    contentDiff,
   };
 }
 
 function main() {
   let result;
   try {
-    result = checkPartitionCompleteness();
+    result = checkPartitionCompleteness({ root: REPO_ROOT, scanContentDeferral: true });
   } catch (error) {
     console.error(`[vitest-partition] ERROR: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
