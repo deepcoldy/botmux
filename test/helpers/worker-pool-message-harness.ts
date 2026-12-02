@@ -23,6 +23,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
+  // PR #4050's turn_terminal branch clears Remote Runner timing via this local
+  // worker-pool function; extracted IPC clauses run under a plain `with(scope)`
+  // and cannot see module-scope declarations, so wire the real implementation.
+  if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

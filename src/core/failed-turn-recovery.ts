@@ -9,6 +9,7 @@ import {
   buildFailedTurnRecord,
   failedTurnDirectFailureProofMatches,
   syncFailedTurnDirectFailureProof,
+  clearRecoveredRemoteTurnMarker,
 } from '../services/failed-turn-retry.js';
 import { turnAnswersInChat } from './failed-turn-rewind.js';
 import { isAutoCompactSafeComposerRefusal } from './auto-compact.js';
@@ -299,7 +300,7 @@ export function clearLimitedFailedTurn(
  * active turn; a late terminal must not erase an already-claimed receipt. */
 export function recordFailedTurnTerminal(
   ds: DaemonSession,
-  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
+  terminal: { turnId: string; status: string; errorCode?: string; retryable?: boolean; directFailure?: true; recoveredRemoteTurn?: true; traexPromptCheckpoint?: FailedTurnRecord["traexPromptCheckpoint"] },
   context: { workerGeneration: number; caller: TrustedCaller | undefined; silent: boolean },
 ): void {
   const pendingRecordRetry = limitedFailedTurnRecordRetries.get(ds);
@@ -308,6 +309,14 @@ export function recordFailedTurnTerminal(
   }
   if (terminal.status === 'completed' && ds.session.workerGeneration === context.workerGeneration) {
     clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
+    if (clearRecoveredRemoteTurnMarker(ds.session, terminal.turnId)) {
+      // Keep the failed-turn record available for /retry, but stop presenting
+      // its historical recovered failure as current orphan evidence. Keep the
+      // in-memory clear on an I/O error so the live-owner guard stays safe;
+      // the next admission/snapshot persists it again.
+      try { store.updateSession(ds.session); }
+      catch (error) { logger.warn(`[recovery] Failed to clear recovered-turn marker: ${String(error)}`); }
+    }
   }
   if (terminal.status !== 'failed' && terminal.status !== 'ambiguous') return;
   // A fail-closed refusal of synthetic maintenance is expected operational
@@ -331,6 +340,7 @@ export function recordFailedTurnTerminal(
   // Where its answer was to go is known only now (HTTP and suppression state
   // is dropped once the terminal settles): freeze it for rewind and visible retries.
   if (record && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
+  if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) { ds.session.lastFailedTurn = record; store.updateSession(ds.session); }
 }
