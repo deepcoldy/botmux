@@ -3378,7 +3378,12 @@ export function SessionsPage(): React.JSX.Element {
         </div>
       ) : null}
       <BulkBar
-        canClose={selectedRows.every(row=>sessionSupports(row,'close'))}
+        // The close action operates on the closeable subset (runBulkClose
+        // filters selectedRows by capability), so the button stays available
+        // whenever at least one selected row can close — a preserved
+        // out-of-batch selection that cannot close must not hide the action
+        // and strand a retained failed row's retry (review 6160329546).
+        canClose={selectedRows.some(row=>sessionSupports(row,'close'))}
         canLock={selectedRows.every(row=>sessionSupports(row,'lock'))}
         canMonitor={selectedRows.every(row=>sessionSupports(row,'monitorRoom'))}
         selectedCount={selected.size}

@@ -270,6 +270,23 @@ describe('Dashboard bulk session close in Chromium', () => {
       expect(requests.filter(path => path.includes('/lockedout/'))).toHaveLength(0);
       expect(requests.filter(path => path.includes('/settled/'))).toHaveLength(1);
       expect(requests.filter(path => path.includes('/unsettled/'))).toHaveLength(1);
+
+      // R5 regression (review 6160329546): the retained failed batch row B
+      // (Production checklist) and the preserved out-of-batch disabled row C
+      // (Locked out row, close=false) are both selected after settlement. The
+      // bulk-close action must stay available for the closeable subset B;
+      // gating the button on EVERY selected row supporting close would hide it
+      // and strand B's retry.
+      await page.locator('#bulk-close').waitFor({ state: 'visible' });
+      expect(await page.locator('#bulk-close').isVisible()).toBe(true);
+      // Retry processes only the closeable subset: B is resent and succeeds,
+      // while C never receives a close request and stays checked.
+      failedReply = 'acknowledged';
+      await closeSelection();
+      await expect.poll(() => requests.filter(path => path.includes('/unsettled/'))).toHaveLength(2);
+      expect(requests.filter(path => path.includes('/lockedout/'))).toHaveLength(0);
+      await expect.poll(() => selection('Production checklist').isChecked()).toBe(false);
+      expect(await selection('Locked out row').isChecked()).toBe(true);
     } finally {
       releaseReply();
       holdUnsettledReply = undefined;
