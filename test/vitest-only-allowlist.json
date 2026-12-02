@@ -18,6 +18,7 @@
   "test/assistant-spawn.test.ts",
   "test/async-terminal-settle.test.ts",
   "test/async-usage-glue.test.ts",
+  "test/atomcode-usage-racy-guard.test.ts",
   "test/audio-transcribe.test.ts",
   "test/backend-type-store.test.ts",
   "test/background-held-terminal.test.ts",
