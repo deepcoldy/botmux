@@ -374,7 +374,7 @@ import { cardClickOperatorIsBotOrApp, createCardClickTurnBinder } from './servic
 import { setSessionLifecycleShutdown } from './services/session-lifecycle-hooks.js';
 import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 
-import { setUsageLedgerPricingResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
+import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
@@ -36686,7 +36686,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 超阈值时私聊 bot owner 告警。sink 内异常被 catch，绝不影响 ledger 主路径。
   setUsageLedgerPricingResolver((larkAppId) => {
     if (!larkAppId) return undefined;
-    return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+    try {
+      return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+    } catch {
+      return undefined;
+    }
+  });
+  setUsageLedgerProviderResolver((larkAppId) => {
+    if (!larkAppId) return undefined;
+    try {
+      return getBot(larkAppId)?.config?.usageProvider;
+    } catch {
+      return undefined;
+    }
   });
   setUsageLedgerRecordSink((record) => {
     if (!record.larkAppId || !record.costCny || record.costCny <= 0) return;
