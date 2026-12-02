@@ -206,6 +206,7 @@
   "test/mtr-transcript.test.ts",
   "test/native-gateway-ask-hint.test.ts",
   "test/native-gateway-ask-lifecycle.test.ts",
+  "test/native-status-relay-witness.test.ts",
   "test/oauth-loopback-origin.test.ts",
   "test/observe-context-chain.test.ts",
   "test/oncall-create-recovery.test.ts",
