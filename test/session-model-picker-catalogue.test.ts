@@ -243,3 +243,38 @@ it('带 cliConfigDir 的 Claude Bot 在会话与默认选择器中按该配置�
   expect(await sessionModelChoices(mismatchedSession)).toEqual(['static-model']);
   expect(detectModelsMock).not.toHaveBeenCalled();
 });
+
+it('探测 pending 期间管理员切换 cliConfigDir 时，默认卡片不串用旧配置目录的模型', async () => {
+  bot.cliId = 'claude-code';
+  bot.cliConfigDir = '/profiles/profile-a';
+  bot.customModels = undefined;
+  bot.model = undefined;
+
+  // 可控 deferred：第一次（也是本次卡片加载唯一一次）探测在 A 目录上挂起。
+  let resolveProbe: (models: string[]) => void = () => {};
+  let markProbeStarted: () => void = () => {};
+  const probeStarted = new Promise<void>(resolve => { markProbeStarted = resolve; });
+  detectModelsMock.mockImplementation(() => new Promise<string[]>(resolve => {
+    resolveProbe = resolve;
+    markProbeStarted();
+  }));
+
+  const reply = vi.fn(async (_rootId: string, _content: string, _type?: string) => 'om_card');
+  const cardPromise = showDefaultModelPicker(app, 'root', 'ou_owner', reply, 'zh');
+  await probeStarted;
+
+  // 探测返回前，管理员把同一 Bot 的配置目录从 A 切到 B。
+  bot.cliConfigDir = '/profiles/profile-b';
+  resolveProbe(['profile-a-model']);
+
+  await cardPromise;
+  expect(reply).toHaveBeenCalledTimes(1);
+  const card = JSON.parse(reply.mock.calls[0][1]);
+  const select = card.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'models_default_pick');
+  const values = select.options.map((option: any) => option.value);
+  // 旧目录的 live 结果必须被丢弃，不能渲染进当前（B 目录）配置的卡片。
+  expect(values).not.toContain('profile-a-model');
+  // 正对照：当前 key 的静态候选仍正常渲染，证明是旧结果被隔离而非整条选择器失败。
+  expect(values).toContain('static-model');
+});

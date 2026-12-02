@@ -91,7 +91,9 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
     && !session.codexProfile && (!configDir || (matchesBot && cliId === 'claude-code'))
     && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
-  return { key, matchesBot, canProbe };
+  // configDir 是本次探测实际读取的配置根：探测在途时管理员切换 Bot 的
+  // cliConfigDir，前后两次上下文的 configDir 不同，旧 live 结果必须判为不兼容。
+  return { key, matchesBot, canProbe, configDir };
 }
 
 export { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN };
@@ -147,6 +149,8 @@ async function resolvedPickerModels(
     matchesBot: true,
     canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
+    // 与 sessionModelCatalogueContext 返回的有效配置根对齐，供 compatible 比对。
+    configDir: config.cliConfigDir,
   };
   const before = getBot(appId).config;
   const launch = context(before);
@@ -160,7 +164,8 @@ async function resolvedPickerModels(
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
-  const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot && current.canProbe;
+  const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot
+    && launch.configDir === current.configDir && current.canProbe;
   const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
