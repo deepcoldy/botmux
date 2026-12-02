@@ -126,6 +126,8 @@ import {
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
 
+import { AssistantComposer, useAssistantNotes } from './session-history/AssistantComposer.js';
+
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
 
 type FiltersState = SessionRowFilters;
@@ -2995,6 +2997,15 @@ export function SessionsPage(): React.JSX.Element {
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
+    && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const historyWithNotes = historyState && assistantNotes?.notes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...assistantNotes.notes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
@@ -3200,10 +3211,12 @@ export function SessionsPage(): React.JSX.Element {
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
-        state={historyState}
+        state={historyWithNotes}
         onClose={closeHistoryModal}
         onLoadMore={loadMoreSessionHistory}
-        footer={historyState ? (
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} sessionId={assistantSession} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}
@@ -3211,7 +3224,7 @@ export function SessionsPage(): React.JSX.Element {
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
           />
-        ) : undefined}
+        </>) : undefined}
       />
       {createDialogEl ? createPortal(
         <CreateSessionDialog

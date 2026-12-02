@@ -4,8 +4,12 @@ export function isDutyTurn(turnId?: string): boolean {
   return turnId?.startsWith('trg_duty_') === true;
 }
 
+export function isDutyOwnerTurn(turnId?: string): boolean {
+  return turnId?.startsWith('trg_owner_duty_') === true;
+}
+
 export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unknown> }, turnId?: string): boolean {
-  if (isDutyTurn(turnId)) return true;
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   for (const id of ds.pendingWaitPromises?.keys() ?? []) {
     if (isDutyTurn(id)) return true;
   }

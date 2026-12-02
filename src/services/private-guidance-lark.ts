@@ -26,9 +26,17 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
     if (!operators.some(operator => operator.unionId === operatorUnionId)) throw new Error('仅本机器人的值班人员可以纠偏');
   }
 
-  if ((body as { op?: unknown } | null)?.op === 'summary') {
+  const request = body as { op?: unknown; text?: unknown } | null;
+  if (request?.op === 'summary' || request?.op === 'append') {
     if (session.cliId !== 'codex-app' || session.chatType === 'p2p' || !session.chatId.startsWith('oc_')) {
       throw new Error('请选择 Codex App 群会话');
+    }
+    if (request.op === 'append') {
+      const text = typeof request.text === 'string' ? request.text.trim() : '';
+      if (!text || text.length > 8000) throw new Error('请输入 1 到 8000 字的补充');
+      const result = await dispatchOperatorInput(session, text, 'reply');
+      if (!result.ok) throw new Error(result.error || '未能追加到原会话');
+      return { turnId: result.triggerId };
     }
     return openingQuestion(session);
   }
@@ -55,30 +63,32 @@ async function openingQuestion(session: Session) {
   };
 }
 
-export async function correctOriginalSession(session: Session, text: string) {
+async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'reply') {
   const ds = findActiveBySessionId(session.sessionId);
   const activeSessions = getActiveSessionsRegistry();
   if (!ds || !activeSessions || ds.larkAppId !== session.larkAppId || !ds.session.cliSessionId) {
     throw new Error('原 Codex 会话未就绪');
   }
-  const id = 'trg_duty_' + randomUUID();
+  const reply = mode === 'reply';
+  const id = (reply ? 'trg_owner_duty_' : 'trg_duty_') + randomUUID();
   const steer = computeCodexAppSteerable({
     humanSender: true, adopted: !!ds.adoptedFrom, isForeignBot: false, isBotSenderType: false,
     explicitBotSteer: false, substituteTrigger: false, controlRewrite: false,
     messageListener: !!ds.session.messageListenerRun, vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
     vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
   });
-  const result = await triggerSessionTurn({
+  return triggerSessionTurn({
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
-    envelope: { format: 'text', sourceName: '值班人员', trusted: false, rawText: text },
-    instruction: ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
+    envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(reply ? {} : { rawText: text }) },
+    ...(reply ? { actor: 'owner' as const } : {}),
+    instruction: reply ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: { steer, waitForFinalOutput: true, timeoutMs: 300_000 },
+    options: reply ? { steer } : { steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    stableTurnId: id, operatorMessage: text, persistInputHistory: false,
+    stableTurnId: id, operatorMessage: reply ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {
       if (!ds.session.dutyPrivateTranscript) {
         ds.session.dutyPrivateTranscript = true;
@@ -86,6 +96,10 @@ export async function correctOriginalSession(session: Session, text: string) {
       }
     },
   });
+}
+
+export async function correctOriginalSession(session: Session, text: string) {
+  const result = await dispatchOperatorInput(session, text, 'draft');
   if (!result.ok || !result.output?.content) throw new Error(result.error || '原会话未返回答复');
   const raw = result.output.content.trim();
   try {

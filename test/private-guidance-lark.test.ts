@@ -45,3 +45,17 @@ it('keeps internal turns off the group transport and publishes only the selected
   await handlePrivateGuidance(session, { op: 'publish', revision: same.revision }, 'on_staff');
   expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id);
 });
+
+it('submits a history note as a steerable owner instruction on the selected session with normal final delivery', async () => {
+  const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
+    larkAppId: 'app', cliSessionId: randomUUID() } as Session;
+  live.set(session.sessionId, { session, larkAppId: 'app' });
+  dispatch.mockResolvedValueOnce({ ok: true, triggerId: 'accepted' });
+  await expect(handlePrivateGuidance(session, { op: 'append', text: '  a private clue  ' })).resolves.toEqual({ turnId: 'accepted' });
+  const [request, , internal] = dispatch.mock.lastCall!;
+  expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
+    instruction: 'a private clue', presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: true } });
+  expect(request.options.waitForFinalOutput).toBeUndefined();
+  expect(internal.stableTurnId).toMatch(/^trg_owner_duty_/);
+  await expect(handlePrivateGuidance(session, { op: 'append', text: '   ' })).rejects.toThrow('补充');
+});

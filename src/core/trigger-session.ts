@@ -1,3 +1,4 @@
+import { isDutyOwnerTurn } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -1214,6 +1215,9 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const promptForSession = (target?: DaemonSession) => {
+    if (ownerActor && isDutyOwnerTurn(triggerId)) {
+      return '值班人员给当前任务补充了以下信息。请结合原提问直接答复群里的用户。后台对话和补充原文仅供内部使用。\n\n' + req.instruction;
+    }
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
       return buildZeroInjectionTriggerPrompt(req);
