@@ -386,6 +386,7 @@ import {
   defaultGatewayEntry,
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
+  ensureQoderConfigGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
@@ -45034,6 +45035,14 @@ async function spawnCliBody(
           }
         }
       }
+    }
+    if (cfg.cliId === 'qodercli' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)
+      && !willReattachPersistent
+      && cliAdapter.mcpGateway
+      && (mcpRuntimeManifest?.entries.length ?? 0) > 0
+      && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      const report = ensureQoderConfigGatewayEntry(cliAdapter, perBotInjectEnv, cfg.envUnset);
+      if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,
