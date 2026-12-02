@@ -617,6 +617,8 @@ export interface WorkflowNodeSessionMarker {
 }
 
 export interface Session {
+  /** Pins the environment overrides across continuation and daemon restarts. */
+  triggerEnvDigest?: string;
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
   bytecloudBrokerStrict?: true;
   /** Persisted only before the first, credential-free managed generation. */
@@ -2749,6 +2751,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        triggerEnv?: Record<string, string>;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;
         adoptOrcaSizeVerified?: boolean;
