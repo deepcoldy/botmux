@@ -10,7 +10,7 @@ import {
 } from '../src/services/traex-runtime-gate.js';
 import { acquireTraexRuntimeStart, readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
-import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
+import { materializeTraexSnapshot, traexInstallationFormatKey } from '../src/services/traex-runtime-snapshot.js';
 
 const roots: string[] = [];
 const metadata = { version: 'test', auto_update: true, note: 'two  spaces; quote " and backslash \\' };
@@ -157,5 +157,37 @@ describe('installation formatting does not change cache compatibility', () => {
     const f = fixture(); await running(f.input);
     writeFileSync(f.installation, JSON.stringify({ ...metadata, version: 'different' }, null, 2));
     expect(precheckTraexRuntime(f.input).state).toBe('blocked');
+  });
+});
+
+describe('traexInstallationFormatKey 证明边界', () => {
+  it('非法 JSON、缺失文件与 raw hash 不符都拿不到格式证明', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-format-key-unit-'));
+    roots.push(root);
+    const file = join(root, 'trae-installation.json');
+    writeFileSync(file, '{invalid json}');
+    expect(traexInstallationFormatKey(file)).toBeUndefined();
+    expect(traexInstallationFormatKey(join(root, 'missing.json'))).toBeUndefined();
+    writeFileSync(file, '{"version":"0.217.0"}');
+    expect(traexInstallationFormatKey(file, '0'.repeat(64))).toBeUndefined();
+    // 正对照：同一合法文件不带期望 hash 时必须给出键，证明上面的 undefined 来自防线而非读不到文件。
+    expect(typeof traexInstallationFormatKey(file)).toBe('string');
+  });
+
+  it('只忽略字符串外空白，字符串内部空格与数字拼写差异仍然显著', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bmx-format-key-unit-'));
+    roots.push(root);
+    const compact = join(root, 'compact.json');
+    const pretty = join(root, 'pretty.json');
+    const changed = join(root, 'changed.json');
+    writeFileSync(compact, '{"note":"two  spaces","n":9007199254740992}');
+    writeFileSync(pretty, '{\n  "note": "two  spaces",\n  "n": 9007199254740992\n}');
+    writeFileSync(changed, '{"note":"two spaces","n":9007199254740993}');
+    const compactKey = traexInstallationFormatKey(compact);
+    const prettyKey = traexInstallationFormatKey(pretty);
+    const changedKey = traexInstallationFormatKey(changed);
+    expect(compactKey).toBeTruthy();
+    expect(prettyKey).toBe(compactKey);
+    expect(changedKey).not.toBe(compactKey);
   });
 });
