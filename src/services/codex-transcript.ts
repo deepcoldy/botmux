@@ -323,13 +323,24 @@ export function isCursorInputMarker(value: string | undefined): value is string 
 }
 
 /** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
- * correlation block on its own single line so the marker is unchanged. */
+ * correlation block on its own single line so the marker is unchanged.
+ *
+ * Real Cursor transcript user records are wrapped by Cursor itself in a
+ * `<timestamp>…</timestamp>` prefix and a `<user_query>…</user_query>`
+ * envelope whose closing tag is the record's last line (observed on
+ * cursor-agent 2026.08–2026.09 transcripts: every user row has this shape),
+ * so the marker is not the final line of `event.text`. Scan from the last
+ * line and take the last marker-shaped line: the write's own marker is
+ * appended after the prompt and therefore outranks any marker-shaped text
+ * the prompt itself may contain. The raw submitted message passed to
+ * `CodexBridgeQueue.mark` has no envelope and still resolves to its marker. */
 export function readCursorInputMarker(text: string): string | undefined {
-  const input = text.trimEnd();
-  const lastBreak = Math.max(input.lastIndexOf('\n'), input.lastIndexOf('\r'));
-  if (lastBreak < 0) return undefined;
-  const candidate = input.slice(lastBreak + 1);
-  return isCursorInputMarker(candidate) ? candidate : undefined;
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i]!.trim();
+    if (isCursorInputMarker(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 export interface CodexBridgeEvent {

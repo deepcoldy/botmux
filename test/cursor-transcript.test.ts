@@ -12,6 +12,7 @@ import {
   cursorChatIdFromStoreDbPath,
   findCursorTranscriptByChatId,
 } from '../src/services/cursor-transcript.js';
+import { readCursorInputMarker } from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { CodexBridgeQueue, CURSOR_BUSY_REFRESH_MAX_MS, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -885,6 +886,28 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     writeFileSync(path, turnBody(text, 'literal answer'));
     ingestRawPty(q)();
     expect(emittedFinals(q)).toEqual(['literal:literal answer']);
+  });
+
+  it('reads the managed marker through Cursor timestamp/user_query record envelope', () => {
+    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts) wrap
+    // every user record in a <timestamp> prefix and a <user_query> envelope
+    // whose closing tag is the last line; the marker is an inner line.
+    const marker = createCursorInputMarker();
+    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${appendCursorInputMarker('plain prompt', marker)}\n</user_query>`;
+    expect(readCursorInputMarker(enveloped)).toBe(marker);
+
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'Read the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'enveloped', prompt);
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${appendCursorInputMarker(prompt, managedMarker)}\n</user_query>`;
+    writeFileSync(path, line(cursorUser(recorded)));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ turnId: 'enveloped', started: true });
+
+    appendFileSync(path, line(assistantFinal('enveloped reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['enveloped:enveloped reply']);
   });
 
   it('zero-prompt fresh spawn: every turn starts and closes, not just the first', () => {
