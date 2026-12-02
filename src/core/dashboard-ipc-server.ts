@@ -384,7 +384,7 @@ import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand,
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
-import { requestMeegoLogin } from '../services/meego-auth.js';
+import { confirmMeegoLoginLinkDelivery, requestMeegoLogin } from '../services/meego-auth.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, startBytedcliLogin } from '../services/bytedcli-auth.js';
 import { safeRequirementUrl } from './dispatch-task-tree.js';
@@ -6036,6 +6036,7 @@ async function handleProviderAuthRequest(
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
   }, {
     requestMeegoLogin: (person, meegoTenant) => requestMeegoLogin(person, meegoTenant, ds.larkAppId),
+    meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
     sharedLoginConsent: {
       granted: () => sharedLoginConsented(ds.larkAppId, openId),
       declined: () => sharedLoginDeclined(ds.larkAppId, openId),

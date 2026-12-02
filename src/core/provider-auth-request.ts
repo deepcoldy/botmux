@@ -37,6 +37,8 @@ export interface ProviderAuthResult {
 
 export interface ProviderAuthDeps {
   requestMeegoLogin: (openId: string, tenant?: MeegoTenant) => Promise<MeegoLoginRequest>;
+  /** Confirm only after a Meego link's private provider write succeeded. */
+  meegoLinkDelivered?: (deliveryId: string) => void;
   /** True once the person's ByteCloud login works (finishing one they approved
    *  meanwhile); 'unknown' when the provider cannot be asked. */
   bytedcliAuthorized: (openId: string) => Promise<boolean | 'unknown'>;
@@ -80,7 +82,7 @@ export async function requestProviderAuth(
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
-  let link: { authUrl: string; text: string; command: string };
+  let link: { authUrl: string; text: string; command: string; deliveryId?: string };
   if (provider === 'meego') {
     const login = await deps.requestMeegoLogin(openId, tenant);
     if (login.state === 'ready') {
@@ -94,6 +96,7 @@ export async function requestProviderAuth(
     }
     link = {
       authUrl: login.authUrl,
+      ...(login.deliveryId ? { deliveryId: login.deliveryId } : {}),
       text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '', t('auth_link.meego_footer', undefined, locale)].join('\n'),
       command: meegoLoginCommand(tenant),
     };
@@ -176,8 +179,8 @@ export function platformAuthLink(page: string, locale?: Locale): { authUrl: stri
 /** Delivers `link` privately, once per interval for the same link, and answers the agent without it. */
 export async function deliverProviderLink(
   input: { provider: AuthProvider | 'lark-cli'; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
-  link: { authUrl: string; text: string; command: string },
-  deps: Pick<ProviderAuthDeps, 'deliver' | 'now'>,
+  link: { authUrl: string; text: string; command: string; deliveryId?: string },
+  deps: Pick<ProviderAuthDeps, 'deliver' | 'now' | 'meegoLinkDelivered'>,
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, chatId, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
@@ -203,6 +206,10 @@ export async function deliverProviderLink(
     // dm_failed is also used for unknown post-write outcomes, so it never
     // proves that releasing the claim would be safe.
     recent.set(key, { at, reached: delivery !== 'dm_failed' });
+  }
+  if (provider === 'meego' && link.deliveryId
+    && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral')) {
+    deps.meegoLinkDelivered?.(link.deliveryId);
   }
   switch (delivery) {
     case 'inline': return { status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) };

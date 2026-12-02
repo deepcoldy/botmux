@@ -20,7 +20,9 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 import * as auth from '../src/services/meego-auth.js';
 import * as home from '../src/services/bytedcli-home.js';
@@ -96,11 +98,15 @@ const begins = () => existsSync(join(dir, 'begins')) ? Number(readFileSync(join(
 
 /** A login made before logins were shared: stored under one bot's open_id. */
 function openIdLogin(openId: string, credential: string, epoch = 0, mtimeSec?: number): void {
+  openIdCredential(openId, 'credentials-bytedcli.enc', credential, epoch, mtimeSec);
+}
+
+function openIdCredential(openId: string, file: string, credential: string, epoch = 0, mtimeSec?: number): void {
   const store = join(root(), openId, `epoch-${epoch}`, '.meegle');
   mkdirSync(store, { recursive: true });
-  const file = join(store, 'credentials-bytedcli.enc');
-  writeFileSync(file, credential);
-  if (mtimeSec !== undefined) utimesSync(file, mtimeSec, mtimeSec);
+  const path = join(store, file);
+  writeFileSync(path, credential);
+  if (mtimeSec !== undefined) utimesSync(path, mtimeSec, mtimeSec);
 }
 
 const credentialAt = (home: string) => readFileSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 'utf8');
@@ -110,7 +116,10 @@ describe('one Meego login per person across bots', () => {
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
 
-    expect(await m.requestMeegoLogin(ALICE_A, undefined, APP_A)).toEqual({ state: 'link', authUrl: `https://meego.example/device?code=${ALICE}-1` });
+    const link = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
+    expect(link).toMatchObject({ state: 'link', authUrl: `https://meego.example/device?code=${ALICE}-1` });
+    if (link.state !== 'link' || !link.deliveryId) throw new Error('expected a deliverable login link');
+    m.confirmMeegoLoginLinkDelivery(link.deliveryId);
     writeFileSync(join(dir, `approved-${ALICE}`), 'alice-login');
     expect(await m.requestMeegoLogin(ALICE_A, undefined, APP_A)).toEqual({ state: 'ready' });
 
@@ -174,15 +183,102 @@ describe('one Meego login per person across bots', () => {
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 
+  it('merges tenant profiles independently instead of deleting a nonconflicting older login', async () => {
+    openIdLogin(ALICE_A, 'default-login', 0, 1_800_000_000);
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.meegoHomeFor(ALICE_A);
+
+    // This legacy HOME has only a dcar login. The newer default credential in
+    // the person HOME must not decide the fate of this different profile.
+    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'dcar-login', 0, 1_700_000_000);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.meegoHomeFor(ALICE_B);
+
+    expect(readFileSync(join(home, '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('default-login');
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('dcar-login');
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+  });
+
+  it('chooses the newer credential independently within each tenant profile', async () => {
+    openIdLogin(ALICE_A, 'newer-default', 0, 1_800_000_000);
+    openIdCredential(ALICE_A, 'credentials-dcar.enc', 'older-dcar', 0, 1_700_000_000);
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.meegoHomeFor(ALICE_A);
+
+    openIdLogin(ALICE_B, 'older-default', 0, 1_700_000_000);
+    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'newer-dcar', 0, 1_800_000_001);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.meegoHomeFor(ALICE_B);
+
+    expect(credentialAt(home)).toBe('newer-default');
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('newer-dcar');
+  });
+
+  it('does not resurrect a revoked profile when another tenant has a post-logout login', async () => {
+    openIdLogin(ALICE_A, 'pre-logout-default', 0, 1_700_000_000);
+    m.bumpCliAuthEpoch(ALICE);
+    openIdCredential(ALICE_A, 'credentials-dcar.enc', 'post-logout-dcar', 0, Date.now() / 1000 + 10);
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+
+    const home = m.meegoHomeFor(ALICE_A);
+    expect(home).toBe(join(root(), ALICE, 'epoch-1'));
+    expect(existsSync(join(home, '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
+    expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('post-logout-dcar');
+  });
+
+  it('filters revoked profiles independently when the person already has a live login', async () => {
+    openIdLogin(ALICE_A, 'person-default', 0, 1_800_000_000);
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    m.meegoHomeFor(ALICE_A);
+    m.bumpCliAuthEpoch(ALICE);
+    // Move the existing default credential into the person's current epoch
+    // without changing its post-tombstone age.
+    const liveHome = join(root(), ALICE, 'epoch-1', '.meegle');
+    mkdirSync(liveHome, { recursive: true });
+    writeFileSync(join(liveHome, 'credentials-bytedcli.enc'), 'person-current-default');
+    utimesSync(join(liveHome, 'credentials-bytedcli.enc'), Date.now() / 1000 + 10, Date.now() / 1000 + 10);
+
+    openIdLogin(ALICE_B, 'revoked-legacy-default', 0, 1_700_000_000);
+    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'live-legacy-dcar', 0, Date.now() / 1000 + 10);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.meegoHomeFor(ALICE_B);
+
+    const currentHome = m.meegoHomeFor(ALICE_A);
+    expect(credentialAt(currentHome)).toBe('person-current-default');
+    expect(readFileSync(join(currentHome, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('live-legacy-dcar');
+  });
+
   it('a link a second bot also delivered counts as consent to both bots', async () => {
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
     const first = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
-    expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual(first);
+    if (first.state !== 'link' || !first.deliveryId) throw new Error('expected A delivery proof');
+    m.confirmMeegoLoginLinkDelivery(first.deliveryId);
+    const second = await m.requestMeegoLogin(ALICE_B, undefined, APP_B);
+    expect(second).toMatchObject({ state: 'link', authUrl: first.authUrl });
+    if (second.state !== 'link' || !second.deliveryId) throw new Error('expected B delivery proof');
+    m.confirmMeegoLoginLinkDelivery(second.deliveryId);
+
     writeFileSync(join(dir, `approved-${ALICE}`), 'alice-login');
     expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual({ state: 'ready' });
     expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+  });
+
+  it('a bot whose link delivery was never confirmed gets no consent from another bot\'s completion', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    const first = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
+    if (first.state !== 'link' || !first.deliveryId) throw new Error('expected A delivery proof');
+    m.confirmMeegoLoginLinkDelivery(first.deliveryId);
+    const undelivered = await m.requestMeegoLogin(ALICE_B, undefined, APP_B);
+    expect(undelivered).toMatchObject({ state: 'link', authUrl: first.authUrl });
+    // No confirmMeegoLoginLinkDelivery for B: both private writes failed.
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'alice-login');
+    expect(await m.requestMeegoLogin(ALICE_A, undefined, APP_A)).toEqual({ state: 'ready' });
+    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 
   it('declining is remembered until the person consents', async () => {
@@ -194,15 +290,72 @@ describe('one Meego login per person across bots', () => {
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
   });
 
+  it('declining after allowing withdraws the existing consent', async () => {
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.grantSharedLoginConsent(APP_B, ALICE_B);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+
+    m.declineSharedLoginConsent(APP_B, ALICE_B);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m.sharedLoginDeclined(APP_B, ALICE_B)).toBe(true);
+
+    m.grantSharedLoginConsent(APP_B, ALICE_B);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+    expect(m.sharedLoginDeclined(APP_B, ALICE_B)).toBe(false);
+  });
+
   it('a person the directory does not know keeps a store of this bot\'s own that needs no consent', async () => {
     expect(m.meegoHomeFor(BOB_A)).toBe(join(root(), BOB_A, 'epoch-0'));
     expect(m.sharedLoginConsented(APP_A, BOB_A)).toBe(true);
   });
 
-  it('an open_id never changes owner', async () => {
-    m.recordPerson(APP_A, ALICE_A, ALICE);
-    m.recordPerson(APP_A, ALICE_A, 'on_someone_else');
-    expect(m.personOf(ALICE_A)).toEqual({ unionId: ALICE, appId: APP_A });
+  it('first record wins across two daemons racing conflicting mappings', async () => {
+    const moduleUrl = pathToFileURL(join(__dirname, '..', 'src', 'services', 'person-directory.ts')).href;
+    const count = 40;
+    const runDaemon = (side: string) => {
+      const source = `
+        import { existsSync, writeFileSync } from 'node:fs';
+        import { recordPerson, personOf } from ${JSON.stringify(moduleUrl)};
+        const dir = ${JSON.stringify(dir)};
+        const side = ${JSON.stringify(side)};
+        writeFileSync(dir + '/ready-' + side, '');
+        const started = Date.now();
+        while (!existsSync(dir + '/go') && Date.now() - started < 10000) {}
+        const seen = {};
+        for (let i = 0; i < ${count}; i++) {
+          const openId = 'ou_race' + i;
+          const unionId = 'on_union_' + side + '_' + i;
+          recordPerson('cli_raceapp', openId, unionId);
+          seen[openId] = personOf(openId)?.unionId;
+        }
+        console.log(JSON.stringify(seen));
+      `;
+      return new Promise<Record<string, string>>((resolve, reject) => {
+        const child = spawnTsEvalWithRepoImports(source, { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout!.on('data', chunk => { stdout += chunk; });
+        child.stderr!.on('data', chunk => { stderr += chunk; });
+        child.on('error', reject);
+        child.on('close', code => {
+          if (code !== 0) { reject(new Error(`directory daemon ${side} exited ${code}: ${stderr}`)); return; }
+          try { resolve(JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}')); } catch (error) { reject(error); }
+        });
+      });
+    };
+
+    const daemonA = runDaemon('a');
+    const daemonB = runDaemon('b');
+    for (let i = 0; i < 500 && !(existsSync(join(dir, 'ready-a')) && existsSync(join(dir, 'ready-b'))); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    writeFileSync(join(dir, 'go'), '');
+    const [a, b] = await Promise.all([daemonA, daemonB]);
+    for (let i = 0; i < count; i++) {
+      const openId = `ou_race${i}`;
+      expect(a[openId]).toBe(b[openId]);
+      expect(m.personOf(openId)?.unionId).toBe(a[openId]);
+    }
   });
 });
 
@@ -215,6 +368,25 @@ describe('revoking a shared Meego login', () => {
     m.grantSharedLoginConsent(APP_B, ALICE_B);
     return m;
   }
+
+  it('completing a shared challenge does not restore a bot that logged out', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    const first = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
+    if (first.state !== 'link' || !first.deliveryId) throw new Error('expected A delivery proof');
+    m.confirmMeegoLoginLinkDelivery(first.deliveryId);
+    const second = await m.requestMeegoLogin(ALICE_B, undefined, APP_B);
+    if (second.state !== 'link' || !second.deliveryId) throw new Error('expected B delivery proof');
+    m.confirmMeegoLoginLinkDelivery(second.deliveryId);
+
+    await m.revokeTriggerUserAuth({ openId: ALICE_A, appId: APP_A, brand: 'feishu', sessionDataDir: join(dir, 'data') });
+    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(false);
+
+    writeFileSync(join(dir, `approved-${ALICE}`), 'alice-login');
+    expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual({ state: 'ready' });
+    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+  });
 
   it('/logout on a bot whose login was never moved still revokes it for good', async () => {
     openIdLogin(ALICE_B, 'b-login');

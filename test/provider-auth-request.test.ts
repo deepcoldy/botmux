@@ -23,7 +23,7 @@ let deps: ProviderAuthDeps & { deliver: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   __resetProviderAuthForTest();
   clock = 1_000_000;
-  meego = { state: 'link', authUrl: MEEGO_URL };
+  meego = { state: 'link', authUrl: MEEGO_URL, deliveryId: 'delivery-proof-1' };
   delivery = 'dm';
   deps = {
     requestMeegoLogin: vi.fn(async () => meego),
@@ -31,6 +31,7 @@ beforeEach(() => {
     adoptBytedcliForTurn: vi.fn(async () => 'none' as 'adopted' | 'already' | 'none' | 'unavailable'),
     startBytedcliLogin: vi.fn(async () => ({ state: 'challenge', challenge: { authUrl: BYTED_URL, completeToken: 'tok-b' } }) as BytedcliLoginStart),
     deliver: vi.fn(async () => delivery),
+    meegoLinkDelivered: vi.fn(),
     now: () => clock,
   };
 });
@@ -102,6 +103,25 @@ describe('requestProviderAuth — Meego', () => {
     expect(command).toBe('/login meego');
     expect(r.message).not.toContain(MEEGO_URL);
     expect(r.message).not.toMatch(/https?:\/\//);
+  });
+
+  it('confirms requester consent only after a private Meego link write succeeds', async () => {
+    await ask('meego');
+    expect(deps.meegoLinkDelivered).toHaveBeenCalledExactlyOnceWith('delivery-proof-1');
+
+    await ask('meego'); // dedup-only pending sends and confirms nothing new
+    expect(deps.meegoLinkDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not confirm a Meego link that failed or was cancelled before writing', async () => {
+    for (const outcome of ['dm_failed', 'cancelled_before_write'] as const) {
+      __resetProviderAuthForTest();
+      deps.deliver.mockClear();
+      vi.mocked(deps.meegoLinkDelivered!).mockClear();
+      delivery = outcome;
+      expect((await ask('meego')).status).toBe('undeliverable');
+      expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
+    }
   });
 
   it('a burst of refused commands sends the link once; it goes again after a while', async () => {

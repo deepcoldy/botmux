@@ -860,6 +860,7 @@ export const messages: Record<string, string> = {
   'cmd.login.no_credentials': '❌ Cannot read app credentials.',
   'cmd.logout.ok': 'Your trigger-user authorization for this bot has been revoked; later turns will not use your credentials here. Your Meego login on this machine stays for your other bots; send /logout all to revoke it everywhere. Send /login when you want to authorize again.',
   'cmd.logout.ok_all': 'Your trigger-user authorization for every bot on this machine has been revoked and your Meego login here removed. Later turns will not use those credentials; send /login when you want to authorize again.',
+  'cmd.logout.ok_partial_all': 'Your trigger-user authorization for this bot has been revoked, but your cross-bot identity could not be confirmed, so this is not a confirmed all-bot revocation. Retry /logout all here later; if it still fails, send /logout separately to each other bot you have used.',
   'cmd.logout.platform_note': 'Use the platform credentials page to revoke your centrally managed authorization for {tool} at {url}.',
   'cmd.logout.platform_unbound': 'The central-platform grant was not revoked — this process cannot revoke it. This machine is not bound to a platform, so there is no credentials page to open.',
   'cmd.logout.no_sender': 'Could not tell who sent /logout, so nothing was revoked.',

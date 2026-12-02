@@ -626,6 +626,11 @@ vi.mock('../src/services/revoke-trigger-user-auth.js', () => ({
   })),
 }));
 
+vi.mock('../src/core/platform-credential-source.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/platform-credential-source.js')>(),
+  platformUnionIdFor: vi.fn(async () => null),
+}));
+
 vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(() => ({ authUrl: 'https://open.feishu.cn/auth/v1/test' })),
   getTokenStatus: vi.fn(() => 'User token: active'),
@@ -849,6 +854,7 @@ import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/sess
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
 import { discoverSlashCommandsForAdapter } from '../src/core/command-discovery.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../src/services/revoke-trigger-user-auth.js';
+import { platformUnionIdFor } from '../src/core/platform-credential-source.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -8414,6 +8420,7 @@ describe('handleCommand', () => {
     beforeEach(() => {
       vi.mocked(revokeTriggerUserAuth).mockClear();
       vi.mocked(revokeAllTriggerUserAuth).mockClear();
+      vi.mocked(platformUnionIdFor).mockClear();
     });
 
     it('revokes only the sender, even when the text names someone else', async () => {
@@ -8447,6 +8454,21 @@ describe('handleCommand', () => {
       expect(args.brandOf('app-missing')).toBeUndefined();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain(t('cmd.logout.ok_all', undefined, 'zh'));
+    });
+
+    it('/logout all reports the real partial scope when the sender union stays unresolved', async () => {
+      vi.mocked(revokeAllTriggerUserAuth)
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' })
+        .mockResolvedValueOnce({ ok: false, error: 'person_unresolved' });
+      const deps = makeDeps();
+      await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout all'), deps, LARK_APP_ID);
+
+      expect(platformUnionIdFor).toHaveBeenCalledExactlyOnceWith('app-1', 'ou_sender');
+      expect(revokeAllTriggerUserAuth).toHaveBeenCalledTimes(2);
+      expect(revokeTriggerUserAuth).toHaveBeenCalledTimes(1);
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(t('cmd.logout.ok_partial_all', undefined, 'zh'));
+      expect(replyContent).not.toContain(t('cmd.logout.ok_all', undefined, 'zh'));
     });
 
     it('does not revoke when the sender id is unusable', async () => {

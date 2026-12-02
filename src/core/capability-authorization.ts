@@ -13,7 +13,7 @@ import { t, type Locale } from '../i18n/index.js';
 import type { BotConfig } from '../bot-registry.js';
 import { beginBytedcliLogin, describeBytedcliAuth } from '../services/bytedcli-auth.js';
 import { beginLarkCliLogin, describeLarkCliAuth } from '../services/lark-cli-auth.js';
-import { onMeegoChallengeGone, onMeegoLoginCompleted, requestMeegoLogin } from '../services/meego-auth.js';
+import { confirmMeegoLoginLinkDelivery, onMeegoChallengeGone, onMeegoLoginCompleted, requestMeegoLogin } from '../services/meego-auth.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { SHARED_LOGIN_CONSENT_ACTION, sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
@@ -491,6 +491,8 @@ export async function deliverUnattendedLapse(args: {
   isCurrent?: () => boolean;
   /** Captured by noticeUnattendedLapse before its asynchronous entry assembly. */
   noticeGeneration?: NoticeGenerationSnapshot;
+  /** Called only when the private notice actually carried the Meego URL. */
+  onMeegoLinkDelivered?: () => void;
 }): Promise<UnattendedNoticeOutcome> {
   if (args.isCurrent?.() === false) return 'undelivered';
   const { appId, taskId, openId, locale, entries } = args;
@@ -553,8 +555,11 @@ export async function deliverUnattendedLapse(args: {
     lines.push(t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, locale));
   }
   const text = [t('unattended.lapse_notice', { task: args.taskName, capabilities: currentRest.map(e => capabilityOfProvider(e.provider)).join(', ') }, locale), ...lines].join('\n');
-  try { await args.sendDirect(openId, text); return outcome; }
-  catch (error) {
+  try {
+    await args.sendDirect(openId, text);
+    if (currentRest.some(e => e.provider === 'meego' && !!e.url)) args.onMeegoLinkDelivered?.();
+    return outcome;
+  } catch (error) {
     for (const e of currentRest) rollback(e);
     logger.warn(`[unattended-auth] lapse notice not delivered: ${error instanceof Error ? error.message : String(error)}`);
     return 'undelivered';
@@ -593,12 +598,14 @@ export async function requestUnattendedAuthorization(args: {
 }): Promise<'ready' | 'unavailable' | UnattendedNoticeOutcome> {
   const { provider, botConfig, openId } = args;
   let url: string | undefined;
+  let meegoDeliveryId: string | undefined;
   if (provider === 'meego') {
     const login = await requestMeegoLogin(openId, args.tenant, args.appId);
     if (login.state === 'unavailable') return 'unavailable';
     if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) return await offerUnattendedConsent(args);
     if (login.state === 'ready') { clearUnattendedLapse(args.appId, args.taskId, openId, provider, args.tenant); return 'ready'; }
     url = login.authUrl;
+    meegoDeliveryId = login.deliveryId;
   } else if (credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(provider)) !== 'platform'
     && !platformBacked(botConfig, provider)
     && await localLoginState(provider, botConfig, openId) === 'authorized') {
@@ -606,7 +613,10 @@ export async function requestUnattendedAuthorization(args: {
     clearUnattendedLapse(args.appId, args.taskId, openId, provider);
     return 'ready';
   }
-  return await noticeUnattendedLapse({ ...args, url });
+  return await noticeUnattendedLapse({
+    ...args, url,
+    ...(meegoDeliveryId ? { onMeegoLinkDelivered: () => confirmMeegoLoginLinkDelivery(meegoDeliveryId) } : {}),
+  });
 }
 
 /** The person is logged in to Meego through another bot but has not let this one use it: ask them, at most hourly per task. */
@@ -643,6 +653,7 @@ export async function noticeUnattendedLapse(args: {
   appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined; botConfig: BotConfig;
   provider: UnattendedProvider; url?: string | null; tenant?: MeegoTenant; scopes?: readonly string[]; sendDirect: SendDirect;
   isCurrent?: () => boolean;
+  onMeegoLinkDelivered?: () => void;
 }): Promise<UnattendedNoticeOutcome> {
   const noticeGeneration = snapshotNoticeGeneration(args.openId);
   const entries = await missingAuthorizationEntries(args.botConfig, args.openId, {

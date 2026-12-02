@@ -13,6 +13,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ALICE = 'ou_alice';
 const BOB = 'ou_bob';
+const ALICE_B = 'ou_alice_b';
+const PERSON = 'on_alice';
+const APP_A = 'cli_appaaaa';
+const APP_B = 'cli_appbbbb';
 const COMPLETE_TOKEN = 'stub-complete-token-secret';
 
 const realSetTimeout = globalThis.setTimeout;
@@ -92,8 +96,11 @@ async function load() {
   const auth = await import('../src/services/meego-auth.js');
   const home = await import('../src/services/bytedcli-home.js');
   const epoch = await import('../src/services/cli-auth-epoch.js');
+  const directory = await import('../src/services/person-directory.js');
+  const consent = await import('../src/services/shared-login-consent.js');
+  const revoke = await import('../src/services/revoke-trigger-user-auth.js');
   loadedModules.push(auth);
-  return { ...auth, ...home, ...epoch };
+  return { ...auth, ...home, ...epoch, ...directory, ...consent, ...revoke };
 }
 
 const approve = (openId: string, credential: string) => writeFileSync(join(dir, `approved-${openId}`), credential);
@@ -104,9 +111,9 @@ const cliCalls = () => readFileSync(join(dir, 'cli.log'), 'utf8').replace(/\n+$/
 });
 
 /** Run `act` while the next login call is in flight, then let it finish. */
-async function whileLoginRuns<T>(request: Promise<T>, act: () => void): Promise<T> {
+async function whileLoginRuns<T>(request: Promise<T>, act: () => void | Promise<void>): Promise<T> {
   for (let i = 0; i < 200 && !existsSync(join(dir, 'held')); i++) await new Promise(r => setTimeout(r, 25));
-  act();
+  await act();
   writeFileSync(join(dir, 'go'), '');
   return await request;
 }
@@ -272,6 +279,71 @@ describe('revocation', () => {
     // The first in-flight request may leave an empty person-root after removing
     // its old epoch; the queued request must not create the current epoch HOME.
     expect(existsSync(m.meegoHomeFor(ALICE))).toBe(false);
+  });
+
+  it('an in-flight completion after single-bot logout grants only the surviving bot', async () => {
+    const m = await load();
+    m.recordPerson(APP_A, ALICE, PERSON);
+    m.recordPerson(APP_B, ALICE_B, PERSON);
+    for (const [openId, appId] of [[ALICE, APP_A], [ALICE_B, APP_B]] as const) {
+      const link = await m.requestMeegoLogin(openId, undefined, appId);
+      if (link.state !== 'link' || !link.deliveryId) throw new Error('expected delivery proof');
+      m.confirmMeegoLoginLinkDelivery(link.deliveryId);
+    }
+    approve(PERSON, 'shared-login');
+    writeFileSync(join(dir, 'hold'), '');
+
+    const result = await whileLoginRuns(m.requestMeegoLogin(ALICE_B, undefined, APP_B), async () => {
+      await m.revokeTriggerUserAuth({ openId: ALICE, appId: APP_A, brand: 'feishu', sessionDataDir: join(dir, 'sessions') });
+    });
+    expect(result).toEqual({ state: 'ready' });
+    expect(m.sharedLoginConsented(APP_A, ALICE)).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+  });
+
+  it('an in-flight completion after logout all leaves no consent behind', async () => {
+    const m = await load();
+    m.recordPerson(APP_A, ALICE, PERSON);
+    m.recordPerson(APP_B, ALICE_B, PERSON);
+    for (const [openId, appId] of [[ALICE, APP_A], [ALICE_B, APP_B]] as const) {
+      const link = await m.requestMeegoLogin(openId, undefined, appId);
+      if (link.state !== 'link' || !link.deliveryId) throw new Error('expected delivery proof');
+      m.confirmMeegoLoginLinkDelivery(link.deliveryId);
+    }
+    approve(PERSON, 'shared-login');
+    writeFileSync(join(dir, 'hold'), '');
+
+    const result = await whileLoginRuns(m.requestMeegoLogin(ALICE_B, undefined, APP_B), async () => {
+      await m.revokeAllTriggerUserAuth({
+        openId: ALICE, appId: APP_A, brand: 'feishu', sessionDataDir: join(dir, 'sessions'), brandOf: () => 'feishu',
+      });
+    });
+    expect(result.state).toBe('unavailable');
+    expect(m.sharedLoginConsented(APP_A, ALICE)).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+  });
+
+  it('the union fence blocks grants in the logout-all window before HOME cleanup', async () => {
+    const m = await load();
+    m.recordPerson(APP_A, ALICE, PERSON);
+    m.recordPerson(APP_B, ALICE_B, PERSON);
+    for (const [openId, appId] of [[ALICE, APP_A], [ALICE_B, APP_B]] as const) {
+      const link = await m.requestMeegoLogin(openId, undefined, appId);
+      if (link.state !== 'link' || !link.deliveryId) throw new Error('expected delivery proof');
+      m.confirmMeegoLoginLinkDelivery(link.deliveryId);
+    }
+    approve(PERSON, 'shared-login');
+    writeFileSync(join(dir, 'hold'), '');
+
+    const result = await whileLoginRuns(m.requestMeegoLogin(ALICE_B, undefined, APP_B), () => {
+      // The first persisted step of logout all. Keep the old HOME alive so this
+      // test pins the owner-epoch grant fence itself, not only final deletion.
+      m.bumpCliAuthEpoch(PERSON);
+      m.clearSharedLoginConsents(PERSON);
+    });
+    expect(result.state).toBe('unavailable');
+    expect(m.sharedLoginConsented(APP_A, ALICE)).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 });
 

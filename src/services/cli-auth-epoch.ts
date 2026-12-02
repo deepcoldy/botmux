@@ -43,19 +43,22 @@ export function readCliAuthEpoch(openId: string): number {
   return readEpochFile(epochPath(openId));
 }
 
+/** Run a read/compare/write section against the same lock used by revocation. */
+export function withCliAuthEpochLock<T>(key: string, fn: (currentEpoch: number) => T): T {
+  if (!isUsableOpenId(key)) throw new Error(`[cli-auth-epoch] unusable key: ${JSON.stringify(key)}`);
+  const path = epochPath(key);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return withFileLockSync(path, () => fn(readEpochFile(path)));
+}
+
 /**
  * Advance this person's epoch by one. The read stays inside the lock and must
  * not take it again — `withFileLockSync` is not reentrant.
  */
 export function bumpCliAuthEpoch(openId: string): number {
-  if (!isUsableOpenId(openId)) {
-    throw new Error(`[cli-auth-epoch] unusable open_id: ${JSON.stringify(openId)}`);
-  }
-  const path = epochPath(openId);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  return withFileLockSync(path, () => {
-    const next = readEpochFile(path) + 1;
-    atomicWriteFileSync(path, String(next), { mode: 0o600 });
+  return withCliAuthEpochLock(openId, current => {
+    const next = current + 1;
+    atomicWriteFileSync(epochPath(openId), String(next), { mode: 0o600 });
     return next;
   });
 }

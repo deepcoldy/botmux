@@ -44,6 +44,7 @@ vi.mock('../src/services/meego-auth.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   requestMeegoLogin: vi.fn(async (openId: string) => meegoLoggedIn.has(openId)
     ? { state: 'ready' } : { state: 'link', authUrl: 'https://meego.example.test/device' }),
+  confirmMeegoLoginLinkDelivery: vi.fn(),
   onMeegoLoginCompleted: (listener: (openId: string, tenant?: 'dcar') => void) => {
     meegoCompletionBus.listeners.add(listener);
     return () => { meegoCompletionBus.listeners.delete(listener); };
@@ -65,7 +66,7 @@ const { recallProvenIdentityContent, forgetProvenIdentityContent } = await impor
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { beginBytedcliLogin } = await import('../src/services/bytedcli-auth.js');
 const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
-const { requestMeegoLogin } = await import('../src/services/meego-auth.js');
+const { requestMeegoLogin, confirmMeegoLoginLinkDelivery } = await import('../src/services/meego-auth.js');
 const { requestUnattendedAuthorization, noticeUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
 const { __resetPlatformAuthorizationRequestForTest } = await import('../src/core/platform-authorization-request.js');
@@ -83,6 +84,7 @@ beforeEach(async () => {
   (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
   vi.mocked(beginBytedcliLogin).mockClear();
   vi.mocked(requestMeegoLogin).mockClear();
+  vi.mocked(confirmMeegoLoginLinkDelivery).mockClear();
   meegoLoggedIn.clear();
   bytedcliJwts.clear();
   bytedcliJwts.set(ALICE, { cloudJwt: 'cloud-jwt', codeJwt: 'code-jwt' });
@@ -327,6 +329,23 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send.mock.calls[0][1]).toContain('该命令未执行');
       await asked('bytedcli', { task: 't2' });
       expect(send).toHaveBeenCalledTimes(2);
+    });
+
+    it('confirms a Meego requester only for an actual private send, not dedup or failure', async () => {
+      const first = { state: 'link' as const, authUrl: 'https://meego.example.test/device-proof', deliveryId: 'proof-delivered' };
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce(first).mockResolvedValueOnce(first);
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledExactlyOnceWith('proof-delivered');
+
+      expect(await asked('meego', { caps: ['meego'] })).toBe('delivered');
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledTimes(1);
+
+      const second = { state: 'link' as const, authUrl: 'https://meego.example.test/device-failed', deliveryId: 'proof-failed' };
+      vi.mocked(requestMeegoLogin).mockResolvedValueOnce(second);
+      send.mockRejectedValueOnce(new Error('private delivery failed'));
+      expect(await asked('meego', { caps: ['meego'], task: 't2' })).toBe('undelivered');
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledTimes(1);
     });
 
     it('an expired challenge means a fresh link: a later refusal sends it, at most once an hour', async () => {

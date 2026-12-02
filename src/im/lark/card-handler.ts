@@ -61,7 +61,8 @@ import { updateBotGrantPrefs } from '../../services/grant-prefs-store.js';
 import { MAX_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { writeTeamRoleFile, deleteTeamRoleFile } from '../../core/role-resolver.js';
 import { addChatGrant, addGlobalGrant } from '../../services/grant-store.js';
-import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsented } from '../../services/shared-login-consent.js';
+import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsented, sharedLoginDeclined } from '../../services/shared-login-consent.js';
+import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
 import { noteSenderUnionId } from '../../core/platform-credential-source.js';
 import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
 import {
@@ -1940,6 +1941,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     else declineSharedLoginConsent(larkAppId, operatorOpenId);
     if (allowed && !sharedLoginConsented(larkAppId, operatorOpenId)) {
       return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+    }
+    if (!allowed) {
+      if (sharedLoginConsented(larkAppId, operatorOpenId) || !sharedLoginDeclined(larkAppId, operatorOpenId)) {
+        return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
+      }
+      requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
     }
     return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
   }

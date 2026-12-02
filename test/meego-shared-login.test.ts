@@ -53,6 +53,9 @@ beforeEach(() => {
     '  status)',
     '    if [ -s "$store/credentials-bytedcli.enc" ]; then a=true; else a=false; fi',
     '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$a" ;;',
+    '  logout)',
+    '    rm -f "$store/credentials-bytedcli.enc"',
+    '    echo \'{"status":"success","action":"logout"}\' ;;',
     '  login)',
     '    mkdir -p "$store"',
     '    if [ "$2" = --complete ]; then',
@@ -446,9 +449,68 @@ describe('a bot the person has not allowed to use their shared login', () => {
     expect(allowed.stdout).toContain('alice-login');
   });
 
+  it('does not let an unconsented bot inspect an existing shared login with status', () => {
+    const topic = withoutConsent('sess-consent-status-shared', ALICE);
+    loginInStore(ALICE, 'alice-login');
+
+    const asked = run(topic, 'sess-consent-status-shared', ['-j', 'meego', 'status']);
+    expect(asked.code).toBe(77);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+    expect(cliCalls()).toEqual([]);
+    expect(storedCredential(ALICE)).toBe('alice-login');
+  });
+
+  it('does not let an unconsented bot delete the shared login with logout', () => {
+    const topic = withoutConsent('sess-consent-logout', ALICE);
+    loginInStore(ALICE, 'alice-login');
+
+    const asked = run(topic, 'sess-consent-logout', ['-j', 'meego', 'logout']);
+    expect(asked.code).toBe(77);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+    expect(cliCalls()).toEqual([]);
+    expect(storedCredential(ALICE)).toBe('alice-login');
+
+    const allowed = run(topic, 'sess-consent-logout', ['-j', 'meego', 'logout'], { botmuxExit: 0 });
+    expect(allowed.code).toBe(0);
+    expect(existsSync(join(storeHome(ALICE), '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
+  });
+
+  it('keeps a login arriving after the empty-store scan out of this consent-required exec', () => {
+    const topic = withoutConsent('sess-consent-arrival', ALICE);
+    const shared = join(storeHome(ALICE), '.meegle', 'credentials-bytedcli.enc');
+    const arrived = join(dir, 'credential-arrived');
+    const plant = [
+      '#!/bin/sh',
+      'case "$*" in *".meegle"*)',
+      '  if [ ! -f "$STUB_ARRIVED" ]; then printf "late-shared-login" > "$STUB_SHARED"; : > "$STUB_ARRIVED"; fi ;;',
+      'esac',
+    ].join('\n');
+    writeFileSync(join(stubBin, 'mkdir'), `${plant}\nexec /bin/mkdir "$@"\n`);
+    writeFileSync(join(stubBin, 'readlink'), `${plant}\nexec /usr/bin/readlink "$@"\n`);
+    chmodSync(join(stubBin, 'mkdir'), 0o755);
+    chmodSync(join(stubBin, 'readlink'), 0o755);
+    const env = { STUB_ARRIVED: arrived, STUB_SHARED: shared };
+
+    const logout = run(topic, 'sess-consent-arrival', ['-j', 'meego', 'logout'], { env });
+    expect(logout.code).toBe(0);
+    expect(readFileSync(shared, 'utf8')).toBe('late-shared-login');
+    expect(lstatSync(join(bytedcliTurnHome(dataDir(), 'sess-consent-arrival', { openId: ALICE }), '.meegle')).isSymbolicLink()).toBe(false);
+
+    // Start status from an empty shared store again; the late login must stay
+    // invisible to this execution too.
+    rmSync(shared);
+    rmSync(arrived);
+    const status = run(topic, 'sess-consent-arrival', ['-j', 'meego', 'status'], { env });
+    expect(status.code).toBe(0);
+    expect(status.stdout).toContain('"official_meegle_cli_authenticated":false');
+    expect(readFileSync(shared, 'utf8')).toBe('late-shared-login');
+    expect(botmuxCalls()).toEqual([]);
+  });
+
   it('calls that never use the login run without asking', () => {
     const topic = withoutConsent('sess-consent-status', ALICE);
     expect(run(topic, 'sess-consent-status', ['-j', 'meego', 'status']).code).toBe(0);
+    expect(run(topic, 'sess-consent-status', ['-j', 'meego', 'logout']).code).toBe(0);
     expect(botmuxCalls()).toEqual([]);
   });
 

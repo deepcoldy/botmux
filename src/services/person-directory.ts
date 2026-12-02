@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
 const DIRECTORY_ROOT = join(homedir(), '.botmux', 'data', 'person-directory');
@@ -48,7 +49,7 @@ function readRecord(openId: string): PersonRecord | undefined {
 }
 
 /** Record that `openId` of `appId` is the person `unionId`. Malformed input is ignored. */
-export function recordPerson(appId: string, openId: string, unionId: string): void {
+export function recordPerson(appId: string, openId: string, unionId: string, beforeFirstRecord?: () => void): void {
   if (!APP_ID_RE.test(appId) || !OPEN_ID_RE.test(openId) || !UNION_ID_RE.test(unionId)) return;
   const known = personOf(openId);
   if (known) {
@@ -57,10 +58,27 @@ export function recordPerson(appId: string, openId: string, unionId: string): vo
     }
     return;
   }
+  const path = recordPath(openId);
   try {
     mkdirSync(DIRECTORY_ROOT, { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(recordPath(openId), JSON.stringify({ unionId, appId }), { mode: 0o600 });
-    cache.set(openId, { unionId, appId });
+    // Atomic rename prevents torn JSON, not competing first writers. Only the
+    // lock + second read makes "first record wins" true across bot daemons.
+    withFileLockSync(path, () => {
+      const winner = readRecord(openId);
+      if (winner) {
+        cache.set(openId, winner);
+        if (winner.unionId !== unionId || winner.appId !== appId) {
+          logger.warn(`[person-directory] ${openId} is already recorded for another person or app; keeping the first record`);
+        }
+        return;
+      }
+      // Apply an earlier person-wide tombstone before this mapping becomes
+      // visible to any store resolver. If it fails, no record is published and
+      // the next trusted event retries the cleanup.
+      beforeFirstRecord?.();
+      atomicWriteFileSync(path, JSON.stringify({ unionId, appId }), { mode: 0o600 });
+      cache.set(openId, { unionId, appId });
+    });
   } catch (error) {
     logger.warn(`[person-directory] could not record ${openId}: ${error instanceof Error ? error.message : String(error)}`);
   }

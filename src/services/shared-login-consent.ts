@@ -36,7 +36,9 @@ function personConsentPath(appId: string, openId: string): string | undefined {
 export function sharedLoginConsented(appId: string, openId: string): boolean {
   if (personStoreKey(openId) === openId) return true;
   const path = personConsentPath(appId, openId);
-  return !!path && existsSync(path);
+  // A deny written after an allow must fail closed even if a crash or an older
+  // daemon left both markers behind. A later explicit allow removes the deny.
+  return !!path && existsSync(path) && !existsSync(`${path}.declined`);
 }
 
 /** True when the person behind `openId` declined `appId` and has not consented since. */
@@ -71,7 +73,15 @@ export function grantSharedLoginConsent(appId: string, openId: string): void {
 /** Record that the person behind `openId` declined `appId`: it stops asking until they consent. */
 export function declineSharedLoginConsent(appId: string, openId: string): void {
   const path = personConsentPath(appId, openId);
-  if (path) writeMarker(`${path}.declined`);
+  if (!path) return;
+  writeMarker(`${path}.declined`);
+  rmSync(path, { force: true });
+}
+
+/** A completed login link may add consent, but must never override a denial. */
+export function grantSharedLoginConsentFromChallenge(appId: string, openId: string): void {
+  const path = personConsentPath(appId, openId);
+  if (path && !existsSync(`${path}.declined`)) writeMarker(path);
 }
 
 /** Withdraw the consent the person behind `openId` gave `appId`. */

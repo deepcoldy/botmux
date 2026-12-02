@@ -858,6 +858,7 @@ export const messages: Record<string, string> = {
   'cmd.login.no_credentials': '❌ 无法获取应用凭证',
   'cmd.logout.ok': '已撤销你对这个机器人的触发人授权，之后的轮次它不会再用你的凭证；你在本机其他机器人上的 Meego 登录不受影响，要一起撤销请发送 /logout all。需要时重新发送 /login。',
   'cmd.logout.ok_all': '已撤销你在这台机器上所有机器人的触发人授权，并删除了你在本机的 Meego 登录。之后的轮次不会再使用这些凭证；需要时重新发送 /login。',
+  'cmd.logout.ok_partial_all': '已撤销你对当前机器人的触发人授权，但暂时无法确认你的跨机器人身份，因此不能声称其他机器人也已撤销。请稍后在当前机器人重试 /logout all；如仍失败，请在你使用过的其他机器人里分别发送 /logout。',
   'cmd.logout.platform_note': '{tool} 的平台授权请在平台凭据页撤销。{url}',
   'cmd.logout.platform_unbound': '中心化平台上的授权这次没有撤销（本进程撤不掉平台 grant）。本机尚未绑定平台，无法给出凭据页链接。',
   'cmd.logout.no_sender': '无法确认是谁发送的 /logout，没有撤销任何授权。',

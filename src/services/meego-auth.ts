@@ -26,13 +26,16 @@
  * is never saved here.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { parseEnvelope, runBytedcliInHome } from './bytedcli-auth.js';
 import { ensureMeegoStore, meegoAuthEpoch, meegoHomeFor, meegoPersonRoot, MEEGO_STORE_DIR, MEEGO_TENANTS, type MeegoTenant } from './bytedcli-home.js';
-import { grantSharedLoginConsent } from './shared-login-consent.js';
+import { personOf } from './person-directory.js';
+import { withCliAuthEpochLock } from './cli-auth-epoch.js';
+import { grantSharedLoginConsentFromChallenge } from './shared-login-consent.js';
 
 /** Ours, under bytedcli's 30-minute challenge lifetime. The device code itself
  *  may expire sooner; bytedcli then reports it and a new one is started. */
@@ -44,21 +47,45 @@ export type MeegoLoginRequest =
   /** The login works now; the refused call can simply run. */
   | { state: 'ready' }
   /** The person has to open `authUrl` (the same one until it expires). */
-  | { state: 'link'; authUrl: string }
+  | { state: 'link'; authUrl: string; /** Opaque daemon-local proof used only after confirmed private delivery. */ deliveryId?: string }
   | { state: 'unavailable'; detail: string };
+
+interface ChallengeRequester {
+  appId: string;
+  openId: string;
+  openIdEpoch: number;
+}
 
 interface SavedChallenge {
   token: string;
   authUrl: string;
   createdAt: number;
-  /** The bots that sent the person this link: completing it is consent to them (shared-login-consent.ts). */
-  requestedBy?: string[];
+  /** The person key and its epoch when this challenge was created. */
+  ownerKey?: string;
+  ownerEpoch?: number;
+  /** Only bots whose private delivery was confirmed may be granted on completion. */
+  requestedBy?: ChallengeRequester[];
 }
+
+interface DeliveryProof {
+  home: string;
+  tenant?: MeegoTenant;
+  token: string;
+  authUrl: string;
+  ownerKey: string;
+  ownerEpoch: number;
+  requester: ChallengeRequester;
+  expiresAt: number;
+}
+
+const pendingLinkDeliveries = new Map<string, DeliveryProof>();
 
 interface Ctx {
   home: string;
   tenant?: MeegoTenant;
-  requestedBy?: string;
+  requester?: ChallengeRequester;
+  ownerKey?: string;
+  ownerEpoch?: number;
 }
 
 function challengePath({ home, tenant }: Ctx): string {
@@ -71,9 +98,19 @@ function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
     if (typeof raw.token !== 'string' || !raw.token || typeof raw.authUrl !== 'string' || !raw.authUrl
       || typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || raw.createdAt > now
       || now - raw.createdAt > CHALLENGE_TTL_MS) return null;
+    const requestedBy = Array.isArray(raw.requestedBy) ? raw.requestedBy.flatMap((entry): ChallengeRequester[] => {
+      if (!entry || typeof entry !== 'object') return [];
+      const value = entry as Partial<ChallengeRequester>;
+      return typeof value.appId === 'string' && typeof value.openId === 'string'
+        && typeof value.openIdEpoch === 'number' && Number.isInteger(value.openIdEpoch) && value.openIdEpoch >= 0
+        ? [{ appId: value.appId, openId: value.openId, openIdEpoch: value.openIdEpoch }]
+        : [];
+    }) : [];
     return {
       token: raw.token, authUrl: raw.authUrl, createdAt: raw.createdAt,
-      ...(Array.isArray(raw.requestedBy) ? { requestedBy: raw.requestedBy.filter((app): app is string => typeof app === 'string') } : {}),
+      ...(typeof raw.ownerKey === 'string' ? { ownerKey: raw.ownerKey } : {}),
+      ...(typeof raw.ownerEpoch === 'number' && Number.isInteger(raw.ownerEpoch) && raw.ownerEpoch >= 0 ? { ownerEpoch: raw.ownerEpoch } : {}),
+      ...(requestedBy.length ? { requestedBy } : {}),
     };
   } catch { return null; }
 }
@@ -99,15 +136,55 @@ function writeChallengeIfAbsent(ctx: Ctx, challenge: SavedChallenge, now: number
   });
 }
 
-/** Another bot sends the person the same live link: completing it is consent to that bot too. */
-function addChallengeRequester(ctx: Ctx, token: string, appId: string): void {
+/** Confirm a link only after the caller's private provider write succeeded. */
+export function confirmMeegoLoginLinkDelivery(deliveryId: string): void {
+  const proof = pendingLinkDeliveries.get(deliveryId);
+  if (!proof) return;
+  pendingLinkDeliveries.delete(deliveryId);
+  if (proof.expiresAt <= Date.now()) return;
+  const ctx: Ctx = { home: proof.home, ...(proof.tenant ? { tenant: proof.tenant } : {}) };
   try {
     withChallengeLock(ctx, () => {
       const current = readChallenge(ctx, Date.now());
-      if (!current || current.token !== token || current.requestedBy?.includes(appId)) return;
-      atomicWriteFileSync(challengePath(ctx), JSON.stringify({ ...current, requestedBy: [...current.requestedBy ?? [], appId] }), { mode: 0o600 });
+      if (!current || current.token !== proof.token || current.authUrl !== proof.authUrl
+        || current.ownerKey !== proof.ownerKey || current.ownerEpoch !== proof.ownerEpoch) return;
+      const existing = current.requestedBy?.find(entry => entry.appId === proof.requester.appId && entry.openId === proof.requester.openId);
+      // A late confirmation from an older request must not overwrite a newer
+      // post-revoke fence for the same app/open_id.
+      if (existing && existing.openIdEpoch >= proof.requester.openIdEpoch) return;
+      const requestedBy = [...current.requestedBy?.filter(entry => !(entry.appId === proof.requester.appId && entry.openId === proof.requester.openId)) ?? [], proof.requester];
+      atomicWriteFileSync(challengePath(ctx), JSON.stringify({ ...current, requestedBy }), { mode: 0o600 });
     });
   } catch { /* the link still works; only that bot's consent waits for its card */ }
+}
+
+/** Clear a completed challenge and grant only requesters whose revocation
+ * fences are still current. Lock ordering makes every grant either precede a
+ * logout (which then removes it) or observe that logout's epoch and skip. */
+function completeChallenge(ctx: Ctx, completed: SavedChallenge): void {
+  try {
+    withChallengeLock(ctx, () => {
+      const current = readChallenge(ctx, Date.now());
+      if (!current || current.token !== completed.token) return;
+      const finish = () => removeChallengeUnlocked(ctx);
+      if (!current.ownerKey || current.ownerEpoch === undefined || !current.requestedBy?.length) {
+        finish();
+        return;
+      }
+      withCliAuthEpochLock(current.ownerKey, ownerEpoch => {
+        if (ownerEpoch !== current.ownerEpoch) { finish(); return; }
+        for (const requester of current.requestedBy ?? []) {
+          withCliAuthEpochLock(requester.openId, openIdEpoch => {
+            const person = personOf(requester.openId);
+            if (openIdEpoch !== requester.openIdEpoch
+              || !person || person.unionId !== current.ownerKey || person.appId !== requester.appId) return;
+            grantSharedLoginConsentFromChallenge(requester.appId, requester.openId);
+          });
+        }
+        finish();
+      });
+    });
+  } catch { /* login remains usable; consent can still be granted by its card */ }
 }
 
 /** Remove the challenge only when it still belongs to `token`. The comparison
@@ -196,7 +273,11 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
     logger.warn('[meego-auth] could not start a login; provider failed or returned an invalid challenge');
     return { result: { state: 'unavailable', detail: 'Meego login could not be started.' } };
   }
-  const challenge: SavedChallenge = { token, authUrl, createdAt: now, ...(ctx.requestedBy ? { requestedBy: [ctx.requestedBy] } : {}) };
+  const challenge: SavedChallenge = {
+    token, authUrl, createdAt: now,
+    ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
+    ...(ctx.ownerEpoch !== undefined ? { ownerEpoch: ctx.ownerEpoch } : {}),
+  };
   const stored = writeChallengeIfAbsent(ctx, challenge, Date.now());
   return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
 }
@@ -206,8 +287,7 @@ async function attempt(openId: string, ctx: Ctx, now: number): Promise<AttemptOu
   if (pending) {
     const outcome = await completeOnce(ctx, pending.token);
     if (outcome === 'success') {
-      clearChallengeIfMatches(ctx, pending.token);
-      for (const app of pending.requestedBy ?? []) grantSharedLoginConsent(app, openId);
+      completeChallenge(ctx, pending);
       if (await loginStatus(ctx) === 'authorized') return { result: { state: 'ready' } };
       return { result: { state: 'unavailable', detail: 'Meego login completed but is not usable yet; retry shortly.' } };
     }
@@ -366,8 +446,7 @@ function ensureChallengePoller(
         if (handle.stopped) return 'stop' as const;
 
         if (outcome === 'success') {
-          clearChallengeIfMatches(ctx, challenge.token);
-          for (const app of current.requestedBy ?? []) grantSharedLoginConsent(app, openId);
+          completeChallenge(ctx, current);
           const status = await loginStatus(ctx).catch(() => 'unavailable' as const);
           if (meegoAuthEpoch(openId) !== startEpoch) {
             try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -407,6 +486,7 @@ function ensureChallengePoller(
  *  and fence any in-flight `requestMeegoLogin` for `openId` from arming a new one. */
 export function stopMeegoPollersForUser(openId: string): void {
   userPollerGeneration.set(openId, (userPollerGeneration.get(openId) ?? 0) + 1);
+  for (const [id, proof] of pendingLinkDeliveries) if (proof.requester.openId === openId) pendingLinkDeliveries.delete(id);
   const prefix = `${openId}\0`;
   for (const [key, handle] of [...activePollers]) {
     if (key.startsWith(prefix)) handle.stop();
@@ -418,6 +498,7 @@ export function stopMeegoPollersForUser(openId: string): void {
 export function stopAllMeegoPollers(): void {
   globalPollerGeneration += 1;
   userPollerGeneration.clear();
+  pendingLinkDeliveries.clear();
   for (const handle of [...activePollers.values()]) handle.stop();
 }
 
@@ -427,7 +508,7 @@ interface RequestFence {
   startUserGen: number;
 }
 
-async function request(openId: string, tenant: MeegoTenant | undefined, requestedBy: string | undefined, now: number, fence: RequestFence): Promise<MeegoLoginRequest> {
+async function request(openId: string, tenant: MeegoTenant | undefined, requester: ChallengeRequester | undefined, now: number, fence: RequestFence): Promise<MeegoLoginRequest> {
   const { epoch, startGlobalGen, startUserGen } = fence;
   // The fence is captured when requestMeegoLogin is called, not when a queued
   // request finally runs. A pre-revoke operation must not recreate a HOME after
@@ -437,11 +518,13 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
     || (userPollerGeneration.get(openId) ?? 0) !== startUserGen) {
     return { state: 'unavailable', detail: 'Meego authorization was revoked meanwhile.' };
   }
-  const ctx: Ctx = { home: ensureMeegoStore(openId, epoch), tenant, ...(requestedBy ? { requestedBy } : {}) };
+  const person = personOf(openId);
+  const ctx: Ctx = {
+    home: ensureMeegoStore(openId, epoch), tenant,
+    ...(person ? { ownerKey: person.unionId, ownerEpoch: epoch } : {}),
+    ...(requester ? { requester } : {}),
+  };
   const { result, challenge } = await attempt(openId, ctx, now);
-  if (result.state === 'link' && challenge && requestedBy && !challenge.requestedBy?.includes(requestedBy)) {
-    addChallengeRequester(ctx, challenge.token, requestedBy);
-  }
   if (meegoAuthEpoch(openId) !== epoch) {
     // Revoked meanwhile. Revoking removed the person's directory, but a provider
     // call already running here can write a login back into it afterwards. That
@@ -460,6 +543,17 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
   if (result.state === 'ready') {
     stopPoller(pollerKey(openId, tenant));
     notifyListeners(completionListeners, openId, tenant);
+  }
+  if (result.state === 'link' && challenge && requester && challenge.ownerKey && challenge.ownerEpoch !== undefined
+    && globalPollerGeneration === startGlobalGen && (userPollerGeneration.get(openId) ?? 0) === startUserGen) {
+    for (const [id, proof] of pendingLinkDeliveries) if (proof.expiresAt <= now) pendingLinkDeliveries.delete(id);
+    const deliveryId = randomBytes(16).toString('hex');
+    pendingLinkDeliveries.set(deliveryId, {
+      home: ctx.home, ...(tenant ? { tenant } : {}), token: challenge.token, authUrl: challenge.authUrl,
+      ownerKey: challenge.ownerKey, ownerEpoch: challenge.ownerEpoch, requester,
+      expiresAt: challenge.createdAt + CHALLENGE_TTL_MS,
+    });
+    result.deliveryId = deliveryId;
   }
   return result;
 }
@@ -492,12 +586,19 @@ async function runSerialized<T>(openId: string, fn: () => Promise<T>): Promise<T
 export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant, requestedBy?: string): Promise<MeegoLoginRequest> {
   meegoPersonRoot(openId);
   if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) throw new Error(`[meego-auth] unknown tenant: ${JSON.stringify(tenant)}`);
+  const person = personOf(openId);
+  // Capture the app-scoped epoch at invocation, not after an async queue or the
+  // provider write. A delivery that began before logout can never borrow a
+  // newer request's fence when it finally returns.
+  const requester = requestedBy && person
+    ? { appId: requestedBy, openId, openIdEpoch: withCliAuthEpochLock(openId, current => current) }
+    : undefined;
   const fence: RequestFence = {
     epoch: meegoAuthEpoch(openId),
     startGlobalGen: globalPollerGeneration,
     startUserGen: userPollerGeneration.get(openId) ?? 0,
   };
-  return await runSerialized(openId, () => request(openId, tenant, requestedBy, Date.now(), fence));
+  return await runSerialized(openId, () => request(openId, tenant, requester, Date.now(), fence));
 }
 
 /** Forget this person's Meego login on this host, every epoch included.

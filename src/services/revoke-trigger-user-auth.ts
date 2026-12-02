@@ -28,7 +28,7 @@ import { clearSharedLoginConsents, revokeSharedLoginConsent, sharedLoginConsente
 export type RemoteLogout = 'skipped' | 'ok' | 'failed';
 
 export type RevokeTriggerUserAuthResult =
-  | { ok: false; error: 'invalid_open_id' }
+  | { ok: false; error: 'invalid_open_id' | 'person_unresolved' }
   | {
     ok: true;
     openId: string;
@@ -121,7 +121,7 @@ export async function revokeAllTriggerUserAuth(args: {
 }): Promise<RevokeTriggerUserAuthResult> {
   if (!isUsableOpenId(args.openId)) return { ok: false, error: 'invalid_open_id' };
   const person = personOf(args.openId);
-  if (!person) return revokeTriggerUserAuth(args);
+  if (!person) return { ok: false, error: 'person_unresolved' };
   // Bumped before anything is deleted, as for one bot: a refresh in flight
   // can only write under an epoch that is never handed out again.
   bumpCliAuthEpoch(person.unionId);

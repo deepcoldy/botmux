@@ -46,6 +46,8 @@ import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
@@ -71,7 +73,15 @@ export function sessionIdentityDir(sessionDataDir: string): string {
  * store for one session.
  */
 /** A new object for every publication, even if the credentials are identical. */
-export interface ProvenIdentitySnapshot { readonly body: string }
+export interface ProvenIdentitySnapshot {
+  readonly body: string;
+  /** Local revocation fence captured at publication; checked again on every recall. */
+  readonly openId?: string;
+  readonly authEpoch?: number;
+  /** Known person-wide revocation fence, for /logout all's first atomic step. */
+  readonly personKey?: string;
+  readonly personEpoch?: number;
+}
 
 const provenIdentityContents = new Map<
   string,
@@ -106,7 +116,16 @@ export function rememberProvenIdentityContent(
   const key = provenSessionKey(sessionDataDir, sessionId);
   const turns = provenSessionMap(key, true)!;
   const tools = turns.get(turnId) ?? {};
-  tools[tool] = { body };
+  const openId = stampedOpenId(body);
+  const denied = body.split('\n').includes(`${MODE_VAR}='denied'`);
+  const person = openId && !denied ? personOf(openId) : undefined;
+  tools[tool] = {
+    body,
+    // Denials carry no credential and must remain readable after a revocation;
+    // only granted snapshots are fenced by the shared auth epoch.
+    ...(openId && !denied ? { openId, authEpoch: readCliAuthEpoch(openId) } : {}),
+    ...(person ? { personKey: person.unionId, personEpoch: readCliAuthEpoch(person.unionId) } : {}),
+  };
   turns.set(turnId, tools);
 }
 
@@ -125,7 +144,24 @@ export function recallProvenIdentitySnapshot(
   sessionDataDir: string, sessionId: string, turnId: string, tool: IdentityTool,
 ): ProvenIdentitySnapshot | undefined {
   if (tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) return undefined;
-  return provenSessionMap(provenSessionKey(sessionDataDir, sessionId), false)?.get(turnId)?.[tool];
+  const key = provenSessionKey(sessionDataDir, sessionId);
+  const turns = provenSessionMap(key, false);
+  const tools = turns?.get(turnId);
+  const snapshot = tools?.[tool];
+  if (!snapshot) return undefined;
+  const openIdRevoked = snapshot.openId && snapshot.authEpoch !== undefined
+    && readCliAuthEpoch(snapshot.openId) !== snapshot.authEpoch;
+  const personRevoked = snapshot.personKey && snapshot.personEpoch !== undefined
+    && readCliAuthEpoch(snapshot.personKey) !== snapshot.personEpoch;
+  if (openIdRevoked || personRevoked) {
+    // Another daemon may have performed /logout all. Its disk epoch is shared
+    // even though its in-memory identity map is not, so serving must fail closed.
+    delete tools![tool];
+    if (tools && Object.keys(tools).length === 0) turns?.delete(turnId);
+    if (turns?.size === 0) provenIdentityContents.delete(key);
+    return undefined;
+  }
+  return snapshot;
 }
 
 /** Forget one turn/tool, one whole turn, or everything the session holds. */
@@ -253,6 +289,62 @@ export function dropPublishedIdentitiesForOpenId(sessionDataDir: string, openId:
   }
   dropped += dropMatchingEnvFiles(sessionIdentityDir(sessionDataDir), openId);
   return dropped;
+}
+
+function bodyWithRequiredMeegoConsent(body: string, openId: string): string | undefined {
+  if (!identityMatchesOpenId(body, openId) || !body.split('\n').some(line => line.startsWith(`${MEEGO_HOME_VAR}=`))) return undefined;
+  if (body.split('\n').some(line => line === `${MEEGO_CONSENT_VAR}=required`)) return undefined;
+  return `${body}${body.endsWith('\n') ? '' : '\n'}${MEEGO_CONSENT_VAR}=required`;
+}
+
+/** A card denial does not revoke ByteCloud/Lark credentials, but an already
+ * published bytedcli snapshot must stop bypassing the Meego consent IPC. */
+export function requireMeegoConsentForPublishedIdentities(sessionDataDir: string, openId: string): number {
+  if (!isUsableOpenId(openId)) return 0;
+  const wanted = new Set<string>();
+  try { wanted.add(realpathSync(sessionDataDir)); } catch { /* dir may be missing */ }
+  wanted.add(resolve(sessionDataDir));
+  let changed = 0;
+  for (const key of [...provenIdentityContents.keys()]) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parsed) || typeof parsed[0] !== 'string' || !wanted.has(parsed[0])) continue;
+    const turns = provenIdentityContents.get(key);
+    if (!turns) continue;
+    for (const tools of turns.values()) {
+      for (const tool of Object.keys(tools) as IdentityTool[]) {
+        const snapshot = tools[tool];
+        if (!snapshot) continue;
+        const body = bodyWithRequiredMeegoConsent(snapshot.body, openId);
+        if (!body) continue;
+        tools[tool] = { ...snapshot, body };
+        changed += 1;
+      }
+    }
+  }
+  const updateFiles = (dir: string): void => {
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const path = join(dir, ent.name);
+      if (ent.isDirectory()) { updateFiles(path); continue; }
+      if (!ent.isFile() || !ent.name.endsWith('.env')) continue;
+      let before: string;
+      try { before = readFileSync(path, 'utf8'); } catch { continue; }
+      const after = bodyWithRequiredMeegoConsent(before, openId);
+      if (!after) continue;
+      try {
+        atomicWriteFileSync(path, after, { mode: 0o600 });
+        changed += 1;
+      } catch {
+        // If the old snapshot cannot be fenced, it must not remain executable.
+        try { rmSync(path, { force: true }); } catch { /* absence is retried on the next denial/logout */ }
+      }
+    }
+  };
+  updateFiles(sessionIdentityDir(sessionDataDir));
+  return changed;
 }
 
 /**
@@ -1539,6 +1631,17 @@ const BYTEDCLI_MEEGO_FN: readonly string[] = [
   '  case "$__botmux_sc_w2" in ""|status|logout|config|help) return 1 ;; esac',
   `  printf '%s' "$__botmux_sc_w2"`,
   '}',
+  // Consent also covers operations that read or mutate an existing shared
+  // store without needing a login first (status/logout/config). Keep this
+  // separate from the missing-login classifier so e.g. logout with no store
+  // does not mint a device link.
+  '__botmux_meego_access() {',
+  '  [ -z "$__botmux_sc_help" ] || return 1',
+  '  [ "$__botmux_sc_w1" = meego ] || return 1',
+  '  [ -z "$__botmux_sc_login" ] || return 1',
+  '  case "$__botmux_sc_w2" in ""|help) return 1 ;; esac',
+  `  printf '%s' "$__botmux_sc_w2"`,
+  '}',
   // The Meego tenant this call runs under, in bytedcli's order: the
   // `--tenant` flag, BYTEDCLI_MEEGO_TENANT, the tenant saved in this HOME ($1).
   // Sets __botmux_mg_tenant (`dcar`, or empty for the default) and
@@ -1612,15 +1715,24 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `    unset ${MEEGO_ENV_CREDENTIALS.join(' ')}`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
+    '    __botmux_mg_access=$(__botmux_meego_access) || __botmux_mg_access=',
     // The login is the person's, shared by their bots; this bot may use it only
-    // with their consent. botmux checks it (and asks them privately) before a
-    // command that would use a login already there. Without one, the missing-
-    // login request below sends this bot's link; `meego login` asks botmux below.
+    // with their consent. botmux checks it (and asks them privately) before any
+    // command that would read or mutate an existing shared login. Without one,
+    // the missing-login request below sends this bot's link only for commands
+    // that actually need authentication; `meego login` asks botmux below.
     '    __botmux_mg_shared=',
-    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_sub" ] && [ "$__botmux_mg_sub" != login ]; then`,
+    '    __botmux_mg_detached=',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ]; then`,
     '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
     '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_shared=1; fi',
     '      done',
+    '    fi',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ] && [ -z "$__botmux_mg_shared" ]; then`,
+    // A login arriving after this scan is outside this exec's authority. Keep
+    // status/logout/config and the missing-login path on an empty scratch store
+    // instead of exposing a shared store that was empty a moment ago.
+    '      __botmux_mg_detached=1',
     '    fi',
     '    if [ -n "$__botmux_mg_shared" ]; then',
     '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
@@ -1641,7 +1753,22 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // before this existed) and a link into a revoked epoch. `-n` matters when
     // two calls race here: without it, `ln` onto the other's fresh link to a
     // directory would create a link inside the person's store instead.
-    '    if [ -d "$__botmux_mg_store" ]; then',
+    '    if [ -n "$__botmux_mg_detached" ]; then',
+    '      __botmux_mg_link="$__botmux_home/.meegle"',
+    '      rm -rf "$__botmux_mg_link"',
+    '      mkdir -p "$__botmux_mg_link"',
+    '      __botmux_mg_tok=1',
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
+    '      __botmux_mg_has=',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
+    '      done',
+    '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
+    `        if [ -n "$${UNATTENDED_VAR}" ]; then __botmux_unattended_refuse meego ${shellSingleQuote(UNATTENDED_MEEGO_MSG)} "$__botmux_mg_tenant"; fi`,
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      fi',
+    '    elif [ -d "$__botmux_mg_store" ]; then',
     '      __botmux_mg_link="$__botmux_home/.meegle"',
     '      if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
     '        [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
@@ -1674,7 +1801,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // `meego login` above then asks for this one. botmux unreachable or the
     // provider down (4): the command runs and fails as it would have.
     '      __botmux_mg_has=',
-    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
     '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
     '      done',
     '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
@@ -1688,7 +1815,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_f __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_ar_out',
     '  fi',
   ];
 }
