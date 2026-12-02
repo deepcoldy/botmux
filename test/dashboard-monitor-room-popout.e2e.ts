@@ -108,6 +108,14 @@ describe('monitor room enlarged terminal while a session changes', () => {
     expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
   });
 
+  it('returns focus to the popout trigger when the backdrop is dismissed', async () => {
+    await openMonitor();
+    // 直接在遮罩上派发 pointerdown：点在面板外的遮罩区域走同一条关闭路径。
+    await page.locator('.monitor-room-popover-backdrop').dispatchEvent('pointerdown', { bubbles: true });
+    await page.locator('.monitor-room-popover').waitFor({ state: 'hidden' });
+    expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
+  });
+
   it('reattaches to the same HTTPS session proxy after terminal availability returns', async () => {
     await openMonitor(true);
     const previous = await page.locator('.monitor-room-popover-frame').elementHandle();

@@ -330,7 +330,8 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
     };
     const onPointerDown = (event: PointerEvent) => {
       if (panel.contains(event.target as Node)) return;
-      close();
+      // 与关闭按钮、Escape 一致：点遮罩关闭后把焦点还给打开浮层的按钮。
+      close(true);
     };
     const onFocusOut = () => {
       window.setTimeout(() => {
