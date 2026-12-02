@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-const ORIGIN = 'http://create-session.test';
+const ORIGIN = 'http://localhost';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jG1sAAAAASUVORK5CYII=';
 type Submission = { content: string; images: Array<{ name: string; dataBase64: string }> };
 
@@ -46,7 +46,7 @@ describe('Dashboard create-session composer in Chromium', () => {
   beforeEach(async () => {
     await page?.close();
     submissions.length = 0;
-    page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page = await browser.newPage({ viewport: { width: 1280, height: 900 }, permissions: ['clipboard-read', 'clipboard-write'] });
     const bots = [{ larkAppId: 'cli_fixture', botName: 'Fixture bot' }];
     await page.route(`${ORIGIN}/**`, async route => {
       const url = new URL(route.request().url());
@@ -88,6 +88,17 @@ describe('Dashboard create-session composer in Chromium', () => {
     await page.evaluate(({ index, fails }) => {
       (window as unknown as { releasePendingRead(index: number, fails: boolean): void }).releasePendingRead(index, fails);
     }, { index, fails });
+  }
+
+  async function selectMarker(marker: string, last = false): Promise<void> {
+    // Settle the paste caret frame before explicitly selecting the marker.
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await page.locator('#create-session-modal textarea').evaluate((element: HTMLTextAreaElement, { marker, last }) => {
+      const start = last ? element.value.lastIndexOf(marker) : element.value.indexOf(marker);
+      if (start < 0) throw new Error(`missing marker ${marker}`);
+      element.focus();
+      element.setSelectionRange(start, start + marker.length);
+    }, { marker, last });
   }
 
   it('keeps later typing and pastes in user order when reads finish in reverse order', async () => {
@@ -338,5 +349,82 @@ describe('Dashboard create-session composer in Chromium', () => {
     await page.locator('.cs-image-remove').first().click();
     await expect.poll(() => page.locator('.cs-image-list figure').count()).toBe(0);
     expect(await textarea.inputValue()).toBe('Hello\n');
+  });
+
+  it('does not adopt the only user label after the generated marker was deleted', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('x[图片 1]y');
+    await textarea.press('End');
+    await paste('broken.png');
+    await selectMarker('[图片 1]', true);
+    await textarea.evaluate((element: HTMLTextAreaElement) => document.execCommand('delete'));
+    expect(await textarea.inputValue()).toBe('x[图片 1]y ');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await textarea.inputValue()).toBe('x[图片 1]y ');
+  });
+
+  it('keeps attachment identity through cut/paste so removing a moved marker cleans it', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('A B');
+    await textarea.press('End');
+    await paste('one.png');
+    await selectMarker('[图片 1]');
+    await textarea.press('Control+X');
+    await textarea.press('Home');
+    await textarea.press('Control+V');
+    expect(await textarea.inputValue()).toContain('[图片 1]');
+    await page.locator('.cs-image-remove').click();
+    expect(await page.locator('.cs-image-list figure').count()).toBe(0);
+    expect(await textarea.inputValue()).not.toContain('[图片 1]');
+    expect(await textarea.inputValue()).toContain('A B');
+  });
+
+  it('renumbers a moved surviving marker when another image is removed', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('A');
+    await textarea.press('End');
+    await paste('one.png', 'two.png');
+    await selectMarker('[图片 2]');
+    await textarea.press('Control+X');
+    await textarea.press('Home');
+    await textarea.press('Control+V');
+    await page.locator('.cs-image-remove').first().click();
+    expect(await page.locator('.cs-image-list figure').count()).toBe(1);
+    expect(await textarea.inputValue()).toContain('[图片 1]');
+    expect(await textarea.inputValue()).not.toContain('[图片 2]');
+    expect(await page.locator('.cs-image-list figcaption strong').textContent()).toBe('[图片 1]');
+  });
+
+  it('preserves pre-existing ASCII spaces at marker boundaries', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Hello ');
+    await textarea.press('End');
+    await paste('one.png');
+    expect(await textarea.inputValue()).toBe('Hello [图片 1]');
+    await page.locator('.cs-image-remove').click();
+    expect(await textarea.inputValue()).toBe('Hello ');
+
+    await textarea.fill(' world');
+    await textarea.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(0, 0));
+    await paste('two.png');
+    await page.locator('.cs-image-remove').click();
+    expect(await textarea.inputValue()).toBe(' world');
+  });
+
+  it('uses the caret to disambiguate typing [ immediately before a surviving marker', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('A');
+    await textarea.press('End');
+    await paste('one.png', 'two.png');
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await textarea.evaluate((element: HTMLTextAreaElement) => {
+      const start = element.value.indexOf('[图片 2]');
+      element.setSelectionRange(start, start);
+    });
+    await textarea.pressSequentially('[');
+    await page.locator('.cs-image-remove').first().click();
+    expect(await textarea.inputValue()).toContain('[[图片 1]');
+    expect(await textarea.inputValue()).not.toContain('[图片 2]');
   });
 });
