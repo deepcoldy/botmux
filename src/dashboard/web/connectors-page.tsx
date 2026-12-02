@@ -36,6 +36,7 @@ interface Connector {
     extractors?: Record<string, ConnectorTopicMessageExtractor>;
   };
   suppressFinalOutput?: boolean;
+  hideThinking?: boolean;
   loggingPolicy?: { storePayload: boolean; storeHeaders: boolean; retentionDays: number };
   lifecycleExtractors?: { dedupKey: string } | null;
   lifecycleGroupName?: {
@@ -82,6 +83,7 @@ interface CreateForm {
   topicMessageText: string;
   topicMessageExtractors: string;
   suppressFinalOutput: boolean;
+  hideThinking: boolean;
   trustPayload: boolean;
   verify: 'token' | 'hmac-sha256';
   secret: string;
@@ -126,6 +128,7 @@ const emptyForm: CreateForm = {
   topicMessageText: '',
   topicMessageExtractors: '{}',
   suppressFinalOutput: false,
+  hideThinking: false,
   trustPayload: false,
   verify: 'token',
   secret: '',
@@ -265,6 +268,7 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
     topicMessageText: connector.topicMessage?.text || '',
     topicMessageExtractors: JSON.stringify(connector.topicMessage?.extractors || {}, null, 2),
     suppressFinalOutput: connector.suppressFinalOutput === true,
+    hideThinking: connector.hideThinking === true,
     trustPayload: connector.promptEnvelope?.trustPayload === true,
     verify: connector.verify?.type || 'token',
     secret: '',
@@ -494,6 +498,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
+      ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
       verify: { type: form.verify },
       loggingPolicy: { storePayload: form.storePayload, storeHeaders: true, retentionDays: 14 },
     };
@@ -594,6 +599,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
           topicMessageText: '',
           topicMessageExtractors: '{}',
           suppressFinalOutput: false,
+          hideThinking: false,
           trustPayload: false,
           allowChats: [],
           storePayload: true,
@@ -1030,6 +1036,18 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <small>{tr('connectors.storePayloadHint')}</small>
             </span>
           </label>
+
+          {form.kind === 'turn' ? (
+            <label className="connector-log-policy cn-field-wide" htmlFor="cn-hide-thinking">
+              <input id="cn-hide-thinking" type="checkbox" checked={form.hideThinking}
+                aria-labelledby="cn-hide-thinking-label" aria-describedby="cn-hide-thinking-hint"
+                onChange={e => patchForm({ hideThinking: e.currentTarget.checked })} />
+              <span>
+                <strong id="cn-hide-thinking-label">{tr('connectors.hideThinking')}</strong>
+                <small id="cn-hide-thinking-hint">{tr('connectors.hideThinkingHint')}</small>
+              </span>
+            </label>
+          ) : null}
 
           <label className="connector-log-policy cn-field-wide" htmlFor="cn-suppress-final">
             <input id="cn-suppress-final" type="checkbox" checked={form.suppressFinalOutput} onChange={e => patchForm({ suppressFinalOutput: e.currentTarget.checked })} />

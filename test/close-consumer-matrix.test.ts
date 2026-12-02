@@ -218,7 +218,10 @@ const CONSUMERS: Record<string, Rule> = {
     category: 'background',
     why: 'Loser cleanup on an idempotency race; wrapper logs both.',
   },
-  'core/trigger-session.ts::triggerSessionTurnAdmitted::closeSessionForBackgroundCleanup': {
+  // PR #4055 split this function: the webhook-credential wrapper keeps the name
+  // triggerSessionTurnAdmitted, while the former admission/dispatch body (and
+  // these four close call sites) was renamed dispatchSessionTurn.
+  'core/trigger-session.ts::dispatchSessionTurn::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Admission failure cleanup; wrapper logs both.',
     count: 4,
@@ -319,6 +322,15 @@ const CONSUMERS: Record<string, Rule> = {
   'daemon.ts::retireVcMeetingCodexAppDispatchAfterBackingMissing::closeCliMismatchedSessionsForBot': {
     category: 'background',
     why: 'VC retire path resweep; the sweep counts residual and failed.',
+  },
+  'daemon.ts::terminalizeOrphanSession::closeSession': {
+    category: 'background',
+    why: 'Orphan-reconciliation terminalization runs only after the provider '
+      + 'authoritatively proves the remote lineage is gone (missing-remote proof), so '
+      + 'there is no residual remote session; closeSession failures return {ok:false} and '
+      + 'the remote control resolver settles the control as not_applied for retry while '
+      + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
+      + 'by the resolver through the control outbox, not by this close call itself.',
   },
 };
 

@@ -22,6 +22,40 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 afterEach(() => { for (const s of sessions.splice(0)) recovery.disposeOrdinaryTurnRecovery(s); vi.useRealTimers(); });
 
 describe('capacity recovery adversarial interleavings', () => {
+  it('links the exact continuation lineage before accepting the input', async () => {
+    vi.useFakeTimers(); const h = host();
+    const previous = { resultId: 'a'.repeat(64), recoveryLogicalTurnId: 'om_original', recoveryAttempt: 0,
+      originalTurnId: 'om_original', turnId: 'om_original', caller: {} };
+    h.ds.session.failedTurnRecovery = previous;
+    const linked = vi.fn((session: any, logicalTurnId: string, turnId: string, recoveryAttempt: number) => {
+      session.session.failedTurnRecovery = { ...previous, recoveryLogicalTurnId: logicalTurnId, turnId, recoveryAttempt };
+      return { previous };
+    });
+    h.scope.linkRecoveryOutcomeContinuation = linked;
+    recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(linked).toHaveBeenCalledOnce();
+    expect(linked.mock.calls[0].slice(1)).toEqual(['om_original', expect.stringMatching(/^bmx-recovery-/), 1]);
+    expect(h.ds.session.failedTurnRecovery).toMatchObject({ recoveryLogicalTurnId: 'om_original', recoveryAttempt: 1 });
+    expect(h.send).toHaveBeenCalledOnce();
+    expect(h.ds.session.ordinaryTurnRecovery.status).toBe('running');
+  });
+
+  it('restores the previous recovery routing when continuation enqueue is rejected', async () => {
+    vi.useFakeTimers(); const h = host(); h.send.mockReturnValue(false);
+    const previous = { resultId: 'a'.repeat(64), recoveryLogicalTurnId: 'om_original', recoveryAttempt: 0,
+      originalTurnId: 'om_original', turnId: 'om_original', caller: {} };
+    h.ds.session.failedTurnRecovery = previous;
+    h.scope.linkRecoveryOutcomeContinuation = (session: any) => {
+      session.session.failedTurnRecovery = { ...previous, turnId: 'bmx-recovery-rejected', recoveryAttempt: 1 };
+      return { previous };
+    };
+    recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.ds.session.failedTurnRecovery).toBe(previous);
+    expect(h.ds.session.ordinaryTurnRecovery.status).toBe('attention_required');
+  });
+
   it('records one opt-out notice and cancels the timer even if disabling recovery cannot persist', async () => {
     vi.useFakeTimers(); const h = host();
     recovery.beginOrdinaryTurnRecovery(h.ds.session, 'om_original'); h.fail();
