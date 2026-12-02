@@ -8,6 +8,7 @@ import { sameWorker } from '../src/services/session-contract.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { fixture, rows, children, contractHandles, contractEvents, useTraexAutoModelIntegrationCleanup } from './helpers/traex-auto-model-integration.js';
+import { killChildAndWaitExit } from './helpers/child-exit.js';
 
 useTraexAutoModelIntegrationCleanup();
 
@@ -28,8 +29,12 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     await f.wait(() => dropped > 0, 'approved receipt deliberately lost');
     expect(rows(f.submissions)).toHaveLength(1);
     const restartedDs = { ...f.ds, session: structuredClone(f.ds.session) };
-    const exited = new Promise<void>(resolveExit => f.child.once('exit', () => resolveExit()));
-    f.child.kill('SIGKILL'); await exited;
+    // Gate the replacement on the OLD worker actually exiting: SIGKILL delivery
+    // is not death, and racing a fixed 3s timeout could start two workers that
+    // share the tmux session/contract store/submission log (Kimi R3 P2-1). On
+    // timeout this throws before touching the store; the runner-level afterEach
+    // cleanup reaps f.child.
+    await killChildAndWaitExit(f.child, { timeoutMs: 10_000, label: 'approved-window restart old worker' });
     contractHandles.splice(contractHandles.indexOf(f.controller!.store), 1); f.controller!.store.close();
     const store = new SessionContractStore(f.options.env.SESSION_DATA_DIR, 'app_test'); contractHandles.push(store);
     const controller = new SessionController(restartedDs, store); const bootstrap = controller.bindWorker(2);
@@ -76,7 +81,7 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     expect(f.messages.filter(message => message.type === 'turn_input_rejected')).toEqual([]);
     expect(rows(f.submissions)[1].text).toBe(t('worker.traex_auto_model.continue_prompt'));
     expect(rows(f.launches).slice(1).every(row => row.args[0] === 'resume' && row.args.at(-1) === f.nativeId)).toBe(true);
-    await new Promise(resolveWait => setTimeout(resolveWait, 3_000));
+    await new Promise(resolveWait => setTimeout(resolveWait, 800));
     writeFileSync(f.release, 'finish');
     await f.wait(() => f.messages.some(message => message.type === 'turn_terminal'
       && message.turnId === 'om_contract' && message.status === 'completed'), 'continued execution terminal');
@@ -103,7 +108,7 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     // first registration has no native proof, so the queued continuation must
     // wait and re-register instead of being refused as a duplicate.
     const f = await fixture(true, 'ordered', false, undefined, true, undefined, true,
-      undefined, 0, 0, false, false, undefined, undefined, undefined, false, false, true, 2_500);
+      undefined, 0, 0, false, false, undefined, undefined, undefined, false, false, true, 2_000);
     f.sendInput('original late-proof task', 'om_late_proof');
     await f.wait(() => rows(f.submissions).length === 1, 'original late-proof input');
     await f.wait(() => rows(f.launches).length === 2, 'exact model replacement');
@@ -176,7 +181,7 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
       const terminals = fixtureState.messages.filter(message => message.type === 'turn_terminal'
         && message.turnId === 'om_reservation_refused').length;
       expect(terminals).toBeGreaterThan(1);
-      await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
+      await new Promise(resolveWait => setTimeout(resolveWait, 800));
       expect(fixtureState.messages.filter(message => message.type === 'turn_terminal'
         && message.turnId === 'om_reservation_refused')).toHaveLength(terminals);
       expect(fixtureState.terminalDeliveries.filter(message => message.type === 'turn_terminal'
@@ -223,7 +228,7 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
   it.skipIf(!probeTmuxFunctional().ok).each(['pending', 'lost-approval', 'missing-native-identity'] as const)('bounds an unanswered continuation grant and releases queued input (%s)', async mode => {
     const fixtureState = await fixture(true, 'ordered', false, undefined, true, undefined, true,
       undefined, 0, 0, false, false, undefined, undefined, undefined, false, false, true,
-      mode === 'missing-native-identity' ? 60_000 : 0);
+      mode === 'missing-native-identity' ? 15_000 : 0);
     const controller = fixtureState.controller!;
     const pausedGrant = mode === 'pending' ? vi.spyOn(controller.store, 'commitExecutionContinuation').mockImplementation(() => {}) : undefined;
     const originalSend = fixtureState.child.send.bind(fixtureState.child);
@@ -243,6 +248,14 @@ describe('TraeX auto-model current-turn continuation real Worker and PTY', () =>
     await fixtureState.wait(() => rows(fixtureState.launches).length === 2, 'replacement awaiting continuation grant');
     await fixtureState.wait(() => rows(fixtureState.submissions).some(row => row.text === 'queued ungranted follow-up'),
       'bounded grant wait releases queued input', 45_000);
+    // The follow-up wait observes the fake CLI's disk file, which can land
+    // before the worker's turn_terminal IPC and host contract settlement
+    // finish processing. Wait on the IPC/store channel before asserting it.
+    await fixtureState.wait(
+      () => fixtureState.messages.some(message => message.type === 'turn_terminal' && message.turnId === 'om_ungranted')
+        && controller.store.executions(controller.ref, 'om_ungranted')[0]?.phase === 'failed',
+      'ungranted execution terminal settled',
+    );
     expect(fixtureState.child.exitCode).toBeNull();
     expect(fixtureState.hostErrors).toEqual([]);
     expect(rows(fixtureState.submissions).map(row => row.text)).toEqual([
