@@ -2680,6 +2680,7 @@ button.primary {
 }
 
 /* 休眠会话不上看板时的一行提示，放在看板下方。 */
+.sessions-link-feedback,
 .sessions-dormant-hint,
 .sessions-history-pagination {
   margin: 10px 2px 0;
@@ -2687,6 +2688,7 @@ button.primary {
   font-size: 12px;
 }
 
+.sessions-link-feedback button,
 .sessions-dormant-hint button,
 .sessions-history-pagination button {
   margin-left: 6px;
@@ -2698,6 +2700,7 @@ button.primary {
   cursor: pointer;
 }
 
+.sessions-link-feedback button:hover,
 .sessions-dormant-hint button:hover,
 .sessions-history-pagination button:hover:not(:disabled) {
   text-decoration: underline;
@@ -5077,6 +5080,16 @@ table[hidden] { display: none !important; }
   border-bottom: 1px solid var(--border-soft);
 }
 
+.monitor-room-popover-body { min-height: 0; }
+.monitor-room-popover-body > .monitor-room-placeholder {
+  height: 100%;
+  /* 覆盖 .monitor-room-placeholder 的 min-height:260px：矮视口下占位不得
+     超出 grid 行被 .monitor-room-popover 的 overflow:hidden 裁切；极端
+     矮屏内容放不下时在占位内部滚动。 */
+  min-height: 0;
+  overflow: auto;
+}
+
 .monitor-room-popover-frame {
   display: block;
   width: 100%;
@@ -6816,7 +6829,8 @@ dialog.onboarding-dialog::backdrop {
   appearance: auto;
 }
 .bd-section-note[data-trigger-user-auth-token-advisory],
-.bd-section-note[data-trigger-user-auth-mcp-advisory] {
+.bd-section-note[data-trigger-user-auth-mcp-advisory],
+.bd-section-note[data-trigger-user-auth-missing-tools-advisory] {
   margin-top: 8px;
   padding: 7px 10px;
   border-radius: 9px;
