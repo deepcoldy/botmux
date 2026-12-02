@@ -137,6 +137,30 @@ describe('OpenCode first input during startup', () => {
     expect(captures).toHaveBeenCalledOnce();
   });
 
+  it('does not poll the viewport when the liveness predicate is already stale', async () => {
+    const adapter = createOpenCodeAdapter('/bin/opencode');
+    const terminal = fakeOpenCode();
+
+    await adapter.waitForStartupCommandInput!(terminal.pty, () => false);
+
+    expect(terminal.pty.captureViewportAsync).not.toHaveBeenCalled();
+  });
+
+  it('stops polling promptly after the liveness predicate turns stale mid-wait', async () => {
+    const adapter = createOpenCodeAdapter('/bin/opencode');
+    const terminal = fakeOpenCode(); // screen stays blank until the composer is drawn
+    let current = true;
+    const wait = adapter.waitForStartupCommandInput!(terminal.pty, () => current);
+    setTimeout(() => { current = false; }, 20);
+
+    await wait;
+
+    // BOTMUX_TIME_SCALE=0.01 makes the bounded deadline 450ms with ~2.5ms polls;
+    // honoring the flipped predicate exits after a handful of captures, while
+    // ignoring it would poll until the deadline (~180 captures).
+    expect(vi.mocked(terminal.pty.captureViewportAsync!).mock.calls.length).toBeLessThan(20);
+  });
+
   it.each(['generation', 'backend', 'restart'])('does not type the waiting startup command after a %s change', async change => {
     let release!: () => void;
     const wait = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
