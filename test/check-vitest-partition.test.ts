@@ -44,7 +44,10 @@ describe('check-vitest-partition checker', () => {
     expect(result.counts.vitestGlob).toBe(
       result.counts.bunCollected + result.counts.registeredFixtures,
     );
-    expect(result.counts.allowlist).toBeGreaterThan(500);
+    // 白名单规模随 Batch 2 精简（#4372 一次移除 143 项）与新分区登记变化，
+    // 不钉固定下限；校验检查器计数与签入的白名单数据一致且非空。
+    expect(result.counts.allowlist).toBe(loadVitestOnlyAllowlist().length);
+    expect(result.counts.allowlist).toBeGreaterThan(0);
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );
