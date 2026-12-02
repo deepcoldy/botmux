@@ -465,6 +465,22 @@ describe('compact_session card action', () => {
     expect(result.toast.content).toContain('/compact');
   });
 
+  it('gives repeated non-ACP compact clicks distinct turn IDs on the same stable card', async () => {
+    const ds = makeDs();
+    const deliver = vi.fn();
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+
+    const first = deliver.mock.calls[0][2];
+    const second = deliver.mock.calls[1][2];
+    expect(first.messageId).toBe('om_clicked');
+    expect(second.messageId).toBe('om_clicked');
+    expect(first.turnId).toMatch(/^compact-/);
+    expect(second.turnId).toMatch(/^compact-/);
+    expect(second.turnId).not.toBe(first.turnId);
+  });
+
   it('keeps the thread root as the reply root for a thread-scope session', async () => {
     const ds = makeDs();
     const deliver = vi.fn();
