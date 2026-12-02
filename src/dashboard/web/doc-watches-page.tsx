@@ -9,7 +9,7 @@ import {
   deleteDocWatch,
   docWatchUrl,
   isPollingMode,
-  loadDocWatches,
+  loadDocWatchResults,
   outcomeMeta,
   relTime,
   setDocWatchMode,
@@ -128,13 +128,15 @@ function AddForm(props: {
   bots: BotRow[];
   selectedBot: string;
   onBot: (id: string) => void;
-  busy: boolean;
+  submitting: boolean;
+  rosterUnavailable: boolean;
   onSubmit: (input: { docRef: string; commentTriggerMode: DocWatchMode; workingDir?: string }) => void;
 }) {
   const [docRef, setDocRef] = useState('');
   const [mode, setMode] = useState<DocWatchMode>('mention-only');
   const [workingDir, setWorkingDir] = useState('');
-  const canSubmit = !props.busy && docRef.trim().length > 0 && props.selectedBot.length > 0;
+  const blocked = props.submitting || props.rosterUnavailable;
+  const canSubmit = !blocked && docRef.trim().length > 0 && props.selectedBot.length > 0;
   return (
     <div className="dw-add">
       <div className="dw-add-row">
@@ -145,7 +147,7 @@ function AddForm(props: {
           <DropdownMenu<string>
             className="dw-bot-select"
             ariaLabel="选择机器人"
-            disabled={props.busy || props.bots.length === 0}
+            disabled={blocked || props.bots.length === 0}
             label={props.bots.find(b => b.larkAppId === props.selectedBot)?.botName || props.selectedBot || '选择机器人'}
             value={props.selectedBot}
             options={props.bots.map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId }))}
@@ -159,7 +161,7 @@ function AddForm(props: {
           <DropdownMenu<DocWatchMode>
             className="dw-mode"
             ariaLabel="触发范围"
-            disabled={props.busy}
+            disabled={props.submitting}
             label={MODE_OPTIONS.find(o => o.value === mode)?.label ?? mode}
             value={mode}
             options={MODE_OPTIONS}
@@ -172,7 +174,7 @@ function AddForm(props: {
         <input
           type="text"
           value={docRef}
-          disabled={props.busy}
+          disabled={props.submitting}
           placeholder="https://…feishu.cn/docx/<token>  或直接粘贴 token"
           onChange={e => setDocRef(e.currentTarget.value)}
         />
@@ -182,7 +184,7 @@ function AddForm(props: {
         <input
           type="text"
           value={workingDir}
-          disabled={props.busy}
+          disabled={props.submitting}
           placeholder="留空则用该 bot 的默认工作目录"
           onChange={e => setWorkingDir(e.currentTarget.value)}
         />
@@ -198,7 +200,7 @@ function AddForm(props: {
             ...(workingDir.trim() ? { workingDir: workingDir.trim() } : {}),
           })}
         >
-          {props.busy ? '登记中…' : '开始监听'}
+          {props.submitting ? '登记中…' : '开始监听'}
         </button>
       </div>
       <p className="hint">
@@ -217,60 +219,48 @@ function AddForm(props: {
 function DocWatchesPage() {
   const tr = useT();
   const mountedRef = useRef(false);
-  const [bots, setBots] = useState<BotRow[]>([]);
-  const [results, setResults] = useState<DocWatchBotResult[]>([]);
+  const loadGeneration = useRef(0);
+  const [results, setResults] = useState<DocWatchBotResult[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyToken, setBusyToken] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [selectedBot, setSelectedBot] = useState('');
 
-  const reload = useCallback(async (botRows: BotRow[]): Promise<void> => {
-    const settled = await Promise.all(botRows.map(async (b): Promise<DocWatchBotResult> => {
-      const r = await loadDocWatches(b.larkAppId);
-      return {
-        larkAppId: b.larkAppId,
-        botName: b.botName ?? undefined,
-        watches: r.watches,
-        ...(r.error ? { error: r.error } : {}),
-      };
-    }));
-    if (!mountedRef.current) return;
-    setResults(settled);
+  const reload = useCallback(async (): Promise<void> => {
+    const generation = ++loadGeneration.current;
+    setLoading(true);
+    try {
+      const current = await loadDocWatchResults();
+      if (generation !== loadGeneration.current) return;
+      setResults(current);
+      setSelectedBot(selected => current.some(bot => bot.larkAppId === selected) ? selected : current[0]?.larkAppId ?? '');
+      setError(null);
+    } catch (err) {
+      if (generation === loadGeneration.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (generation === loadGeneration.current) setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
     mountedRef.current = true;
-    void (async () => {
-      setLoading(true);
-      try {
-        const r = await fetch('/api/bots');
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(body?.error ?? `HTTP ${r.status}`);
-        const rows: BotRow[] = Array.isArray(body.bots) ? body.bots : [];
-        if (!mountedRef.current) return;
-        setBots(rows);
-        setSelectedBot(cur => cur || rows[0]?.larkAppId || '');
-        await reload(rows);
-        if (mountedRef.current) setError(null);
-      } catch (err) {
-        if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (mountedRef.current) setLoading(false);
-      }
-    })();
-    return () => { mountedRef.current = false; };
+    void reload();
+    return () => {
+      mountedRef.current = false;
+      loadGeneration.current += 1;
+    };
   }, [reload]);
 
   const botName = useCallback((larkAppId: string): string => (
-    bots.find(b => b.larkAppId === larkAppId)?.botName || larkAppId
-  ), [bots]);
-
-  const flat = useMemo(() => (
-    results.flatMap(r => r.watches.map(w => ({ ...w, larkAppId: w.larkAppId ?? r.larkAppId })))
+    results?.find(b => b.larkAppId === larkAppId)?.botName || larkAppId
   ), [results]);
 
-  const botErrors = useMemo(() => results.filter(r => r.error), [results]);
+  const flat = useMemo(() => (
+    results?.flatMap(r => r.watches.map(w => ({ ...w, larkAppId: w.larkAppId ?? r.larkAppId }))) ?? []
+  ), [results]);
+
+  const botErrors = useMemo(() => results?.filter(r => r.error) ?? [], [results]);
 
   const attention = useMemo(() => flat.filter(w => {
     const kind = outcomeMeta(w.lastOutcome).kind;
@@ -291,7 +281,7 @@ function DocWatchesPage() {
               ? '已改为「@ 负责人才回复（替身）」（下一轮先重建基线）'
               : '已改为「所有新评论（含未 @ 机器人）」（下一轮先重建基线）')
           : '已改为「@ 本机器人才回复」');
-    await reload(bots);
+    await reload();
   }
 
   async function removeWatch(row: DocWatchRow): Promise<void> {
@@ -311,7 +301,7 @@ function DocWatchesPage() {
     setBusyToken(null);
     if (!r.ok) { toast(`停止失败：${r.error}`, { kind: 'error' }); return; }
     toast('已停止监听');
-    await reload(bots);
+    await reload();
   }
 
   async function addWatch(input: { docRef: string; commentTriggerMode: DocWatchMode; workingDir?: string }): Promise<void> {
@@ -327,7 +317,7 @@ function DocWatchesPage() {
     toast(r.keptBinding
       ? '已保存。这篇文档原本绑在某个飞书话题上，本次只更新了触发范围/工作目录，评论仍回到原话题'
       : '已开始监听');
-    await reload(bots);
+    await reload();
   }
 
   const heading = (
@@ -340,29 +330,31 @@ function DocWatchesPage() {
         label="刷新"
         busy={loading}
         disabled={loading || busyToken !== null}
-        onClick={() => { void reload(bots); }}
+        onClick={() => { void reload(); }}
       />
     </div>
   );
 
-  if (error) {
+  if (!results && error) {
     return <section className="page dw-page">{heading}<p className="hint-warn">加载失败：{error}</p></section>;
   }
-  if (loading) {
+  if (!results) {
     return <section className="page dw-page">{heading}<LoadingState label={tr('common.loading')} /></section>;
   }
 
   return (
     <section className="page dw-page">
       {heading}
+      {error ? <p className="hint-warn" role="status">加载失败：{error}。下方显示上次读取的结果。</p> : null}
 
       <section className="overview-block">
         <h2>开始监听一篇文档</h2>
         <AddForm
-          bots={bots}
+          bots={results}
           selectedBot={selectedBot}
           onBot={setSelectedBot}
-          busy={adding}
+          submitting={adding}
+          rosterUnavailable={loading || !!error}
           onSubmit={input => { void addWatch(input); }}
         />
       </section>
@@ -385,11 +377,11 @@ function DocWatchesPage() {
         <h2>
           监听中的文档
           <small className="dw-count">
-            {flat.length} 条{attention.length > 0 ? ` · ${attention.length} 条需要注意` : ''}
+            {botErrors.length > 0 ? '已读取 ' : ''}{flat.length} 条{attention.length > 0 ? ` · ${attention.length} 条需要注意` : ''}
           </small>
         </h2>
         {flat.length === 0 ? (
-          <p className="empty">
+          botErrors.length > 0 ? <p className="empty">部分机器人的监听暂不可查看，刷新后可重试。</p> : <p className="empty">
             还没有任何文档监听。上面贴一个文档链接即可开始；
             也可以直接在飞书文档里 @ 机器人 —— 那会自动创建一条「@ 本机器人才回复」的监听，并在这里显示为「自动创建」。
           </p>
@@ -400,7 +392,7 @@ function DocWatchesPage() {
                 key={`${row.larkAppId}:${row.fileToken}`}
                 row={row}
                 botName={botName(row.larkAppId ?? '')}
-                busy={busyToken === row.fileToken}
+                busy={loading || !!error || busyToken === row.fileToken}
                 onMode={mode => { void changeMode(row, mode); }}
                 onDelete={() => { void removeWatch(row); }}
               />
