@@ -2425,11 +2425,28 @@ export async function handleCommand(
               break;
             }
             if (live.status === 'invalid') {
-              if (ds.session.modelPin === writtenPin) {
-                try { writeSessionModelPin(ds, beforePin); } catch { /* best effort rollback */ }
-              }
               const choices = live.choices?.length ? `（可选：${live.choices.join(', ')}）` : '';
-              await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+              // 热切换被 ACP 拒绝时运行会话配置未变；但话题 pin 已先持久化，需要回滚。
+              // 并发的更新可能已覆盖本次写入的 pin（测试与多发送者场景），那种情况不能回滚成 beforePin。
+              const pinReplacedConcurrently = ds.session.modelPin !== writtenPin;
+              let rollbackFailed = false;
+              if (!pinReplacedConcurrently) {
+                try {
+                  writeSessionModelPin(ds, beforePin);
+                } catch (rollbackError) {
+                  // writeSessionModelPin 写库失败时会把内存 pin 补偿回滚到本次回滚调用前的
+                  // 被拒 pin 并 rethrow；空吞会让用户误以为已恢复，后续启动仍解析被拒配置。
+                  rollbackFailed = true;
+                  logger.warn(`[${logTag}] AtomCode /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+                }
+              }
+              if (rollbackFailed) {
+                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
+              } else if (pinReplacedConcurrently) {
+                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
+              } else {
+                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+              }
               break;
             }
           }

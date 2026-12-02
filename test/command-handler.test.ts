@@ -795,7 +795,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -13024,6 +13024,44 @@ describe('Codex App /effort command', () => {
     vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({ status: 'unavailable' });
     await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin AtomGit-qwen3.8-27b max'), deps, LARK_APP_ID);
     expect(requestSessionRestart).toHaveBeenCalledTimes(1);
+  });
+
+  it('AtomCode /modelpin invalid: rollback write failure is reported honestly and the rejected pin stays', async () => {
+    // 复审 P2（PR #4273）：首次 pin 写入成功、ACP 判 invalid 后回滚写库抛错时，
+    // 不得回复「已恢复原话题模型设置」；必须告知回滚失败、被拒配置仍保存。
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id),
+      config: { ...defaultGetBot(id).config, cliId: 'atomcode' as const },
+    })) as any);
+    const worker = { killed: false, send: vi.fn() } as any;
+    const ds = makeDaemonSession({
+      worker,
+      workerReady: true,
+      cliReady: true,
+      lastScreenStatus: 'idle',
+      session: makeSession({
+        cliId: 'atomcode',
+        backendType: 'pty',
+        cliLaunchSnapshot: { cliId: 'atomcode', model: 'AtomGit-qwen3.8-27b', reasoningEffort: 'high' } as any,
+      }),
+    });
+    const deps = makeDeps(ds);
+    // 第一次 writeSessionModelPin（写入被拒新 pin）成功；第二次（回滚到 beforePin）存储失败。
+    vi.mocked(writeSessionModelPin)
+      .mockImplementationOnce((target: any, pin: any) => { target.session.modelPin = pin; return true; })
+      .mockImplementationOnce(() => { throw new Error('SQLITE_READONLY'); });
+    vi.mocked(updateAtomcodeRuntimeConfig).mockResolvedValueOnce({
+      status: 'invalid', choices: ['AtomGit-qwen3.8-27b', 'AtomGit-glm5.3-flash'],
+    });
+
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin rejected-model max'), deps, LARK_APP_ID);
+
+    // 回滚失败后内存中仍是本次被拒的 pin（真实实现的写失败补偿同样回到被拒 pin）。
+    expect(ds.session.modelPin).toMatchObject({ model: 'rejected-model', effort: 'max' });
+    const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
+    expect(reply).toContain('回滚失败');
+    expect(reply).not.toContain('已恢复原话题模型设置');
+    expect(requestSessionRestart).not.toHaveBeenCalled();
   });
 
   it('rejects unauthorized callers and missing sessions', async () => {
