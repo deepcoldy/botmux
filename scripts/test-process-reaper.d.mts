@@ -12,6 +12,8 @@ export interface TmuxRegistrationOptions {
   env?: NodeJS.ProcessEnv;
   serverLog?: string;
   registryRoot?: string;
+  /** Override the 15s pending-intent startup cap (load-sensitive late-bind tests). */
+  startupCapMs?: number;
 }
 
 export interface ReapTestProcessesResult {

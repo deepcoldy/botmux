@@ -412,6 +412,14 @@ export function killPrivateTmuxServer(tmux, socket, options = {}) {
 export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   const env = options.env ?? process.env;
   const registryRoot = resolveRegistryRoot(options, env);
+  // The pending-intent startup cap is a safety bound for a late-binding server.
+  // Integration callers keep the 15s default; timing-sensitive regression
+  // tests with a real detached late binder may pass a larger cap so a
+  // scheduler-starved CI shard does not report startup_unsettled before the
+  // late server is observed and reaped (bun-test 2/2 run 46817824763,
+  // tmux-process-reaper stale-ref test took 16.8s under 4-file load).
+  const parsedCap = Number(options.startupCapMs);
+  const startupCapMs = Number.isSafeInteger(parsedCap) && parsedCap > 0 ? parsedCap : INTENT_STARTUP_CAP_MS;
   let pass = killSocketOnce(tmux, socket, options, registryRoot);
   let result = pass.result;
   if (!registryRoot) return result;
@@ -443,7 +451,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
       }
       break;
     }
-    if (now - start >= INTENT_STARTUP_CAP_MS) {
+    if (now - start >= startupCapMs) {
       result = {
         ...result,
         ok: false,

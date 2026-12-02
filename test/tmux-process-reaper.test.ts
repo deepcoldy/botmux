@@ -162,7 +162,11 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     let result: ReturnType<typeof killPrivateTmuxServerSettled>;
     let sutElapsed = 0;
     try {
-      result = killPrivateTmuxServerSettled(realTmux!, socket, { env });
+      // CI Bun shard under 4-file load stretched the real late binder past the
+      // default 15s cap (run 46817824763, 16.8s -> startup_unsettled). Give
+      // this timing-sensitive regression a 45s cap; the correct path still
+      // settles as soon as the ~0.4s late server is observed (local ~1s).
+      result = killPrivateTmuxServerSettled(realTmux!, socket, { env, startupCapMs: 45_000 });
       sutElapsed = Date.now() - startedAt;
     } finally {
       // Let the detached late binder finish its start sequence before probing.
@@ -183,7 +187,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     // Best-effort survivor cleanup for the red (buggy-code) run.
     try { killPrivateTmuxServer(realTmux!, socket, { env }); } catch { /* already gone */ }
     if (liveClient.exitCode === null && liveClient.signalCode === null) liveClient.kill('SIGKILL');
-  }, 30_000);
+  }, 60_000);
 
   it('reconciles transient inspection_unknown after kill-server via the socket probe', () => {
     // 申晗 12-01 CI 红：5 个分片的 PR 集成用例 afterEach 同报
