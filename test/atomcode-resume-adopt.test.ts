@@ -935,4 +935,59 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
     const out = await discoverAtomcodeSessions({ limit: 20.000000000000004, dataDir: home });
     expect(out).toEqual([]);
   }, 20_000);
+
+  it.each([
+    ['corrupt primary index', 'corrupt'],
+    ['ambiguous primary copies', 'ambiguous'],
+    ['subagent primary filtered', 'subagent'],
+  ])('literal-bare fallback runs after the primary interpretation fails full validation (%s)', async (_label, shape) => {
+    const home = process.env.ATOMCODE_HOME!;
+    // The literal interpretation "acp-demo" is a valid session in its own bucket.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-literal',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Literal double prefix session'],
+    });
+    // The wire-first primary interpretation "demo" has a raw index but cannot
+    // yield a recoverable session.
+    if (shape === 'corrupt') {
+      writeAtomcodeSession({ home, bucket: 'bucket-primary', nativeId: 'demo', indexRaw: 'not-json' });
+    } else if (shape === 'ambiguous') {
+      writeAtomcodeSession({ home, bucket: 'bucket-primary-a', nativeId: 'demo', indexOverrides: { updated_at: 40_000 }, userMessages: ['Primary demo A'] });
+      writeAtomcodeSession({ home, bucket: 'bucket-primary-b', nativeId: 'demo', indexOverrides: { updated_at: 41_000 }, userMessages: ['Primary demo B'] });
+    } else {
+      writeAtomcodeSession({
+        home, bucket: 'bucket-primary', nativeId: 'demo',
+        indexOverrides: { owner: 'subagent' }, userMessages: ['Primary demo subagent'],
+      });
+    }
+    const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-demo' });
+    expect(out.map(r => r.cliSessionId)).toEqual(['acp-acp-demo']);
+    expect(out[0]?.title).toBe('Literal double prefix session');
+  });
+
+  it('applies exclude per interpretation: a bare "demo" exclusion does not block the literal "acp-demo" fallback', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-literal',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Literal session not excluded by demo'],
+    });
+    // The exclude set contains only the PRIMARY bare native id "demo"; the
+    // literal candidate forms "acp-acp-demo" / "acp-demo" are not excluded.
+    const out = await discoverAtomcodeSessions({
+      limit: 20, dataDir: home, targetId: 'acp-demo', exclude: new Set(['demo']),
+    });
+    expect(out.map(r => r.cliSessionId)).toEqual(['acp-acp-demo']);
+
+    // The literal candidate's own bare form is still honored as an exclusion.
+    const blocked = await discoverAtomcodeSessions({
+      limit: 20, dataDir: home, targetId: 'acp-demo', exclude: new Set(['acp-demo']),
+    });
+    expect(blocked).toEqual([]);
+  });
 });

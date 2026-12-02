@@ -602,8 +602,9 @@ export async function discoverAtomcodeSessions(opts: {
    *  yields `[]` instead of falling back to a full scan. An ambiguous argument
    *  that is both a valid wire id after one `acp-` strip and a valid literal
    *  native id (a bare native id itself starting with `acp-`) is tried
-   *  wire-first, then retried as the literal bare id when the first sweep has
-   *  no index. */
+   *  wire-first; if that interpretation completes validation without a
+   *  session (a missing index OR a present but corrupt/ambiguous/filtered
+   *  index), the whole argument is retried as the literal bare native id. */
   targetId?: string;
 }): Promise<ResumableSession[]> {
   // All scan budgets, batch sizes and the final slice assume an integer cap.
@@ -612,11 +613,29 @@ export async function discoverAtomcodeSessions(opts: {
   // without ever reaching the cap; production callers always pass an integer.
   const limit = Math.floor(opts.limit);
   if (!Number.isFinite(limit) || limit <= 0) return [];
-  const targetNativeId = opts.targetId !== undefined ? normalizeAdoptTargetId(opts.targetId) : null;
-  if (opts.targetId !== undefined && !targetNativeId) return [];
-  if (targetNativeId && (opts.exclude?.has(`acp-${targetNativeId}`) || opts.exclude?.has(targetNativeId))) {
-    return [];
+  const rawTarget = opts.targetId;
+  const primaryNative = rawTarget !== undefined ? normalizeAdoptTargetId(rawTarget) : null;
+  if (rawTarget !== undefined && !primaryNative) return [];
+  // Explicit target interpretations in priority order. Wire-first normalization
+  // strips one "acp-" prefix; when the whole trimmed argument is itself a
+  // distinct valid native id (a bare native that starts with "acp-", e.g.
+  // native "acp-demo" -> wire "acp-acp-demo"), it is tried as a literal bare
+  // id after the primary interpretation fails full validation.
+  const targetCandidates: string[] = [];
+  if (primaryNative) targetCandidates.push(primaryNative);
+  const literalNative = rawTarget?.trim() ?? '';
+  if (NATIVE_SESSION_ID_RE.test(literalNative) && literalNative !== primaryNative) {
+    targetCandidates.push(literalNative);
   }
+  // Exclude decisions are per interpretation: the wire form of native id X is
+  // "acp-X" and its bare form is X. A bare "demo" exclusion must not block the
+  // literal "acp-demo" interpretation (whose forms are "acp-acp-demo" and
+  // "acp-demo").
+  const isExcludedNative = (nativeId: string): boolean =>
+    opts.exclude?.has(`acp-${nativeId}`) === true || opts.exclude?.has(nativeId) === true;
+  // Zero-I/O fast path: every interpretation is excluded (the common exact-id
+  // exclusion case asserted by the targeted discovery tests).
+  if (targetCandidates.length > 0 && targetCandidates.every(isExcludedNative)) return [];
 
   const effectiveEnv = opts.env ?? process.env;
   const effectiveDataDir = opts.dataDir?.trim()
@@ -634,19 +653,32 @@ export async function discoverAtomcodeSessions(opts: {
   }
 
   // Phase 1: parallel stat-only sweep across buckets (zero JSON reads yet).
-  // When `targetNativeId` is set, skip `fs.readdir(bucketDir)` completely and
-  // directly `lstat` `<bucketDir>/<targetNativeId>.index` per bucket.
-  const rawByNativeId = new Map<string, RawIndexEntry[]>();
   const validBuckets = bucketDirents.filter(b => b.isDirectory() && isValidBucketName(b.name));
 
-  // Direct-ID sweep for one normalized native id: lstat `<bucket>/<nativeId>.index`
-  // in every valid bucket (no per-bucket readdir), keeping the symlink/FIFO/size
-  // guards and multi-bucket grouping. `applyExclude` is only used by the
-  // literal-bare fallback; the primary target already passed the exclude
-  // short-circuit at the top of this function.
-  const sweepTargetNative = async (nativeId: string, applyExclude: boolean): Promise<void> => {
+  type OrderedRawGroup = { entries: RawIndexEntry[]; maxMtimeMs: number; key: string };
+  // Order unique native IDs by their newest `.index` mtime so Phase 2 inspects
+  // only the freshest candidates.
+  const orderRawGroups = (map: Map<string, RawIndexEntry[]>): OrderedRawGroup[] =>
+    [...map.values()]
+      .map(entries => {
+        entries.sort((a, b) =>
+          b.mtimeMs - a.mtimeMs
+          || (a.indexPath < b.indexPath ? -1 : a.indexPath > b.indexPath ? 1 : 0));
+        return { entries, maxMtimeMs: entries[0]!.mtimeMs, key: entries[0]!.indexPath };
+      })
+      .sort((a, b) =>
+        b.maxMtimeMs - a.maxMtimeMs
+        || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  // Direct-ID sweep for one native id: lstat `<bucket>/<nativeId>.index` in
+  // every valid bucket (no per-bucket readdir), keeping the symlink/FIFO/size
+  // guards and multi-bucket grouping. Exclude is decided by the caller per
+  // interpretation.
+  const sweepTargetNative = async (
+    nativeId: string,
+    map: Map<string, RawIndexEntry[]>,
+  ): Promise<void> => {
     const targetWireId = `acp-${nativeId}`;
-    if (applyExclude && (opts.exclude?.has(targetWireId) || opts.exclude?.has(nativeId))) return;
     const targetIndexName = `${nativeId}.index`;
     const targetEventsName = `${nativeId}.events`;
     await Promise.all(validBuckets.map(async (bucket) => {
@@ -669,92 +701,17 @@ export async function discoverAtomcodeSessions(opts: {
         eventsPath: join(bucketDir, targetEventsName),
         mtimeMs: indexStat.mtimeMs,
       };
-      const group = rawByNativeId.get(nativeId);
+      const group = map.get(nativeId);
       if (group) group.push(entry);
-      else rawByNativeId.set(nativeId, [entry]);
+      else map.set(nativeId, [entry]);
     }));
   };
-
-  if (targetNativeId) {
-    await sweepTargetNative(targetNativeId, false);
-    // Ambiguous argument: a bare native id may itself start with the "acp-"
-    // wire prefix (native "acp-demo" -> wire "acp-acp-demo"). Wire-first
-    // normalization turns "acp-demo" into native "demo", so the primary sweep
-    // looks for "demo.index" and misses the real "acp-demo.index". When the
-    // primary interpretation has no on-disk index, retry with the whole
-    // trimmed argument as a literal bare native id. Wire-first priority is
-    // unchanged: ordinary wire ids and card confirmations hit the primary
-    // sweep and never run this retry.
-    if (rawByNativeId.size === 0) {
-      const literalNative = opts.targetId?.trim() ?? '';
-      if (NATIVE_SESSION_ID_RE.test(literalNative) && literalNative !== targetNativeId) {
-        await sweepTargetNative(literalNative, true);
-      }
-    }
-  } else {
-    await Promise.all(validBuckets.map(async (bucket) => {
-      const bucketDir = join(sessionsRoot, bucket.name);
-      let fileDirents;
-      try {
-        fileDirents = await fs.readdir(bucketDir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-
-      await Promise.all(fileDirents.map(async (file) => {
-        // Dirent.isFile() returns false for symlinks.
-        if (!file.isFile() || !file.name.endsWith('.index')) return;
-        const nativeId = file.name.slice(0, -'.index'.length);
-        if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
-        const wireId = `acp-${nativeId}`;
-        if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
-
-        const indexPath = join(bucketDir, file.name);
-        let indexStat;
-        try {
-          indexStat = await fs.lstat(indexPath);
-        } catch {
-          return;
-        }
-        if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
-          return;
-        }
-        const entry: RawIndexEntry = {
-          nativeId,
-          wireId,
-          bucketDir,
-          indexPath,
-          eventsPath: join(bucketDir, `${nativeId}.events`),
-          mtimeMs: indexStat.mtimeMs,
-        };
-        const group = rawByNativeId.get(nativeId);
-        if (group) group.push(entry);
-        else rawByNativeId.set(nativeId, [entry]);
-      }));
-    }));
-  }
-
-  // Order unique native IDs by their newest `.index` mtime so Phase 2 inspects
-  // only the freshest candidates.
-  const orderedGroups = [...rawByNativeId.values()]
-    .map(entries => {
-      entries.sort((a, b) =>
-        b.mtimeMs - a.mtimeMs
-        || (a.indexPath < b.indexPath ? -1 : a.indexPath > b.indexPath ? 1 : 0));
-      return { entries, maxMtimeMs: entries[0]!.mtimeMs, key: entries[0]!.indexPath };
-    })
-    .sort((a, b) =>
-      b.maxMtimeMs - a.maxMtimeMs
-      || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   // Phase 2: bounded lazy inspection in ordered parallel batches. Keep a wide
   // cap on cheap `.index` metadata filters (so hundreds of subagent/empty
   // `.index` files never starve valid external sessions) and a tighter cap
   // specifically on `.events` stream reads. Processing batches strictly in
   // `orderedGroups` order preserves exact deterministic caps and results.
-  const targetPool = Math.max(limit * 3, 30);
-  const maxIndexInspected = Math.max(limit * 50, 1_000);
-  const maxEventsInspected = Math.max(limit * 10, 100);
   const PHASE2_BATCH_SIZE = 12;
   const verifiedBuckets = new Map<string, Promise<boolean>>();
   const workingDirExists = new Map<string, Promise<boolean>>();
@@ -825,38 +782,105 @@ export async function discoverAtomcodeSessions(opts: {
     };
   };
 
-  const collected: ResumableSession[] = [];
-  let indexInspected = 0;
-  let eventsInspected = 0;
-  let cursor = 0;
+  const inspectOrderedGroups = async (orderedGroups: OrderedRawGroup[]): Promise<ResumableSession[]> => {
+    const targetPool = Math.max(limit * 3, 30);
+    const maxIndexInspected = Math.max(limit * 50, 1_000);
+    const maxEventsInspected = Math.max(limit * 10, 100);
+    const collected: ResumableSession[] = [];
+    let indexInspected = 0;
+    let eventsInspected = 0;
+    let cursor = 0;
 
-  while (
-    cursor < orderedGroups.length
-    && collected.length < targetPool
-    && indexInspected < maxIndexInspected
-    && eventsInspected < maxEventsInspected
-  ) {
-    const remainingIndex = maxIndexInspected - indexInspected;
-    const remainingEvents = maxEventsInspected - eventsInspected;
-    const batchCount = Math.min(PHASE2_BATCH_SIZE, orderedGroups.length - cursor, remainingIndex, remainingEvents);
-    const batch = orderedGroups.slice(cursor, cursor + batchCount);
-    cursor += batchCount;
+    while (
+      cursor < orderedGroups.length
+      && collected.length < targetPool
+      && indexInspected < maxIndexInspected
+      && eventsInspected < maxEventsInspected
+    ) {
+      const remainingIndex = maxIndexInspected - indexInspected;
+      const remainingEvents = maxEventsInspected - eventsInspected;
+      const batchCount = Math.min(PHASE2_BATCH_SIZE, orderedGroups.length - cursor, remainingIndex, remainingEvents);
+      const batch = orderedGroups.slice(cursor, cursor + batchCount);
+      cursor += batchCount;
 
-    const results = await Promise.all(batch.map(group => inspectCandidateGroup(group.entries)));
-    for (const res of results) {
-      indexInspected += 1;
-      if (res.inspectedEvents) eventsInspected += 1;
-      if (res.session) {
-        collected.push(res.session);
-        if (collected.length >= targetPool) break;
+      const results = await Promise.all(batch.map(group => inspectCandidateGroup(group.entries)));
+      for (const res of results) {
+        indexInspected += 1;
+        if (res.inspectedEvents) eventsInspected += 1;
+        if (res.session) {
+          collected.push(res.session);
+          if (collected.length >= targetPool) break;
+        }
+        if (indexInspected >= maxIndexInspected || eventsInspected >= maxEventsInspected) break;
       }
-      if (indexInspected >= maxIndexInspected || eventsInspected >= maxEventsInspected) break;
     }
+
+    return collected
+      .sort((a, b) =>
+        b.lastActivityAt - a.lastActivityAt
+        || (a.cliSessionId < b.cliSessionId ? -1 : a.cliSessionId > b.cliSessionId ? 1 : 0))
+      .slice(0, limit);
+  };
+
+  if (targetCandidates.length > 0) {
+    // Targeted lookup: try interpretations in priority order. An interpretation
+    // only yields to the next one after its FULL validation produces no
+    // session (corrupt/ambiguous/filtered index, unreadable events, missing
+    // cwd or title all count as a miss), so a bad primary `demo` index does
+    // not hide a valid literal `acp-demo` session. The first interpretation
+    // that returns a session wins, preserving wire-first priority.
+    for (const nativeId of targetCandidates) {
+      if (isExcludedNative(nativeId)) continue;
+      const candidateMap = new Map<string, RawIndexEntry[]>();
+      await sweepTargetNative(nativeId, candidateMap);
+      const sessions = await inspectOrderedGroups(orderRawGroups(candidateMap));
+      if (sessions.length > 0) return sessions;
+    }
+    return [];
   }
 
-  return collected
-    .sort((a, b) =>
-      b.lastActivityAt - a.lastActivityAt
-      || (a.cliSessionId < b.cliSessionId ? -1 : a.cliSessionId > b.cliSessionId ? 1 : 0))
-    .slice(0, limit);
+  // Full store scan (no explicit target): enumerate every bucket's `.index`.
+  const rawByNativeId = new Map<string, RawIndexEntry[]>();
+  await Promise.all(validBuckets.map(async (bucket) => {
+    const bucketDir = join(sessionsRoot, bucket.name);
+    let fileDirents;
+    try {
+      fileDirents = await fs.readdir(bucketDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    await Promise.all(fileDirents.map(async (file) => {
+      // Dirent.isFile() returns false for symlinks.
+      if (!file.isFile() || !file.name.endsWith('.index')) return;
+      const nativeId = file.name.slice(0, -'.index'.length);
+      if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
+      const wireId = `acp-${nativeId}`;
+      if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
+
+      const indexPath = join(bucketDir, file.name);
+      let indexStat;
+      try {
+        indexStat = await fs.lstat(indexPath);
+      } catch {
+        return;
+      }
+      if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
+        return;
+      }
+      const entry: RawIndexEntry = {
+        nativeId,
+        wireId,
+        bucketDir,
+        indexPath,
+        eventsPath: join(bucketDir, `${nativeId}.events`),
+        mtimeMs: indexStat.mtimeMs,
+      };
+      const group = rawByNativeId.get(nativeId);
+      if (group) group.push(entry);
+      else rawByNativeId.set(nativeId, [entry]);
+    }));
+  }));
+
+  return inspectOrderedGroups(orderRawGroups(rawByNativeId));
 }
