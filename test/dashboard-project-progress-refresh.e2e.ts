@@ -3,6 +3,8 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 
+// 非文本断言：路由夹具把仓库真实的 design-tokens.css / style.css 读入后交给 Chromium 渲染，
+// 用例不断言这两个 CSS 文件的文本，只验证刷新行为、提示与请求序列。
 it('refreshes project progress in the open group without saving or resetting the edited card template', async () => {
   const bundle = await build({
     stdin: { resolveDir: process.cwd(), contents: `

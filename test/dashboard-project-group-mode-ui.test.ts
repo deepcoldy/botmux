@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectGroupModeSection } from '../src/dashboard/web/groups-page.js';
-import type { GroupChat } from '../src/dashboard/web/groups-api.js';
+import type { GroupChat, GroupsSnapshot } from '../src/dashboard/web/groups-api.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -265,4 +265,65 @@ it('updates confirmed project progress from the groups snapshot while keeping th
     expect(renderer.root.findByProps({ value: 'compact-list' }).props.checked).toBe(true);
     expect(onSaved).not.toHaveBeenCalled();
   } finally { await act(async () => renderer.unmount()); }
+});
+
+async function flushRefresh(): Promise<void> {
+  // 让 onSaved 的 Promise 链与 refreshRuntime 的收尾状态更新全部落盘。
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await settle();
+}
+
+function findRefreshButton(renderer: TestRenderer.ReactTestRenderer): TestRenderer.ReactTestInstance {
+  const button = renderer.root.findAllByType('button')
+    .find(candidate => candidate.children.join('') === 'groups.refreshProjectProgress');
+  if (!button) throw new Error('refresh button not rendered');
+  return button;
+}
+
+it('flags a refresh whose snapshot omits the open chat and clears the alert on a successful retry', async () => {
+  const group = { ...chat, collaborationMode: 'project' as const };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => ({ chats: [], bots: [] }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr, onSaved })); });
+  try {
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    let alerts = renderer.root.findAllByProps({ role: 'alert' });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].children.join('')).toBe('groups.projectProgressReadFailed');
+    expect(findRefreshButton(renderer).props.disabled).toBe(false);
+
+    onSaved.mockResolvedValueOnce({ chats: [{ ...chat, collaborationMode: 'project' }], bots: [] });
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    expect(onSaved).toHaveBeenCalledTimes(2);
+    alerts = renderer.root.findAllByProps({ role: 'alert' });
+    expect(alerts).toHaveLength(0);
+    expect(findRefreshButton(renderer).props.disabled).toBe(false);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+it('flags a rejected refresh while keeping the edited card draft and save action usable', async () => {
+  const group = { ...chat, collaborationMode: 'project' as const };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => { throw new Error('network down'); });
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, { chat: group, members, tr, onSaved })); });
+  try {
+    act(() => renderer.root.findByProps({ value: 'compact-list' }).props.onChange());
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].children.join('')).toBe('groups.projectProgressReadFailed');
+    expect(renderer.root.findByProps({ value: 'compact-list' }).props.checked).toBe(true);
+    const saveButton = renderer.root.findAllByType('button')
+      .find(candidate => candidate.children.join('') === 'groups.projectModeSave');
+    expect(saveButton?.props.disabled).toBe(false);
+    expect(findRefreshButton(renderer).props.disabled).toBe(false);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
 });
