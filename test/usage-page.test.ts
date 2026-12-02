@@ -54,6 +54,21 @@ describe('token usage page', () => {
     expect(renderer!.root.findByProps({ 'data-usage-metric': 'average-tpm' }).findByType('strong').children.join('')).toBe('2.5');
   });
 
+  it('keeps a seeded initialData report usable when applying a different filter scope', async () => {
+    // initialData 种子路径下 apply() 会在同一事件里直接 load(新快照) 并 setQuery；
+    // 加载 effect 的 cleanup 不得 abort 这次刚启动的请求，否则新范围报表永不结算、loading 卡死。
+    api();
+    await act(async () => { renderer = TestRenderer.create(page(body(100))); });
+    expect(total()).toBe('100');
+    change('usage-bot', 'bot-a');
+    await submit();
+    const usage = requests.filter(r => r.url.pathname === '/api/usage/summary');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]!.url.searchParams.get('bot')).toBe('bot-a');
+    expect(usage[0]!.signal?.aborted).toBe(false);
+    expect(total()).toBe('5');
+  });
+
   it('does not replace a failed or missing read with a zero consumption claim', async () => {
     api(() => Promise.resolve(response({ error: 'usage_ledger_unavailable' }, false)));
     await act(async () => { renderer = TestRenderer.create(React.createElement(UsagePage)); });

@@ -87,10 +87,16 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
     } finally { if (!controller.signal.aborted) setLoading(false); }
   }, []);
 
+  // 挂载时（无服务端种子）按当前查询加载；query 变化后由本 effect 用新快照加载。
+  // 不在此 effect 的 cleanup 里 abort：initialData 种子路径下 apply() 会在同一事件里
+  // 直接 load(snapshot) 并 setQuery，随后的 cleanup 会 abort request.current，误杀这次
+  // 刚启动的新范围请求。旧请求的取消由 load() 开头的 request.current?.abort() 完成。
   useEffect(() => {
     if (!initialData) void load(query);
-    return () => request.current?.abort();
   }, [load, query, initialData]);
+
+  // 仅卸载时中止在途请求；query 切换的取消归 load() 自身。
+  useEffect(() => () => { request.current?.abort(); }, []);
 
   const apply = (next: UsagePageFilters) => {
     setDraft(next);
