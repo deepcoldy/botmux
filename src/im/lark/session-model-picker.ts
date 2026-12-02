@@ -88,7 +88,8 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   // externally launched adopt target. Unknown launchers must not substitute
   // the host's native CLI catalogue either.
   const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
-    && !session.codexProfile && !configDir && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
+    && !session.codexProfile && (!configDir || (matchesBot && cliId === 'claude-code'))
+    && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
   return { key, matchesBot, canProbe };
 }
@@ -112,10 +113,12 @@ async function detectPickerModels(key: string, botConfig: BotConfig | undefined)
       runtimeContext: probe.runtimeContext,
       probeEnv: probe.probeEnv,
       probeSettingsEnv: probe.probeSettingsEnv,
+      probeConfigDir: probe.configDir,
       runtimeExecutable: probe.runtimeExecutable,
       adapterFactory: requestedCliId => createCliAdapterSync(
         requestedCliId,
         requestedCliId === probe.cliId ? probe.runtimeExecutable : undefined,
+        requestedCliId === probe.cliId && probe.configDir ? { configDir: probe.configDir } : undefined,
       ),
     });
   } catch { return null; }
@@ -142,7 +145,7 @@ async function resolvedPickerModels(
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && !config.cliConfigDir
+    canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
   };
   const before = getBot(appId).config;

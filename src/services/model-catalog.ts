@@ -26,6 +26,7 @@ import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '..
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
+import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
@@ -61,6 +62,8 @@ export interface DetectModelsOptions {
   readonly probeEnv?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay, kept separate from inherited probeEnv. */
   readonly probeSettingsEnv?: NodeJS.ProcessEnv;
+  /** Per-bot CLI config directory (e.g. Claude `cliConfigDir`) for config-file cache identity. */
+  readonly probeConfigDir?: string;
   /**
    * `probeEnv` belongs to a separately launched core (the WeCom managed core),
    * not to this process: every probe must run in it and inherit nothing from
@@ -212,8 +215,13 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; key on it too.
-        const configIdentity = isCodexReasoningCliId(opt.cliId) ? codexConfigIdentity(probeEnv ?? process.env) : '';
+        // Codex reads its catalogue under CODEX_HOME/config.toml; Claude reads
+        // settings.json (modelPicker / env) under its effective config root.
+        const configIdentity = isCodexReasoningCliId(opt.cliId)
+          ? codexConfigIdentity(probeEnv ?? process.env)
+          : opt.cliId === 'claude-code'
+            ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+            : '';
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
@@ -226,6 +226,71 @@ describe('detectModels（live 探测，fail-soft）', () => {
       expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe('http://bot.invalid/v1/models');
     } finally {
       vi.unstubAllGlobals();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude-code 读取 settings.json modelPicker 并在修改 settings.json 后失效缓存，保留带冒号模型 ID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-picker-'));
+    const settingsPath = join(root, 'settings.json');
+    try {
+      const dir = join(root, 'cache', 'model-catalog');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'published-a.json'), JSON.stringify({
+        surfaces: { cc: { model_selector_config: [{ models: [{ id: 'claude-opus-5-5' }] }] } },
+      }));
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'agent-plan:0:doubao-seed-evolving-latest-version' },
+            { model: 'team-plan:62:gpt-6-2-sol' },
+          ],
+        },
+      }));
+
+      const catalog = createModelCatalog();
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
+      };
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'agent-plan:0:doubao-seed-evolving-latest-version',
+        'team-plan:62:gpt-6-2-sol',
+      ]);
+
+      // 修改 settings.json 后，即使仍在 TTL 内也应感知变更并重新读取
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            { model: 'team-plan:62:gpt-6-2-sol' },
+            { model: 'agent-plan:0:glm-5-4-261123' },
+          ],
+        },
+      }));
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(settingsPath, future, future);
+
+      expect(await catalog.detectModels('claude-code', opts)).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+
+      // Bot 配置页响应构造直接消费同一 live 目录，不截断/过滤带冒号 ID
+      const response = await buildModelChoicesResponse('claude-code', {
+        ...opts,
+        runtimeContext: `test-picker-${root}`,
+      });
+      expect(response.source).toBe('live');
+      expect(response.models).toEqual([
+        'team-plan:62:gpt-6-2-sol',
+        'agent-plan:0:glm-5-4-261123',
+      ]);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

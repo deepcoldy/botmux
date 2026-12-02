@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -21,12 +21,13 @@ vi.mock('../src/services/model-catalog.js', () => ({
 }));
 
 vi.mock('../src/dashboard/model-catalog-request.js', () => ({
-  modelCatalogProbeContext: (key: string) => ({
+  modelCatalogProbeContext: (key: string, botConfig?: { cliConfigDir?: string }) => ({
     cliId: key,
     runtimeExecutable: undefined,
     runtimeContext: 'probe-context',
     probeEnv: {},
     probeSettingsEnv: {},
+    configDir: botConfig?.cliConfigDir,
     fingerprint: 'probe-fingerprint',
     canProbe: sharedProbeCanRun,
   }),
@@ -183,4 +184,62 @@ it.each([false, true])('runtime-deviating launch snapshots use their own choices
   expect(models).toEqual(['observed-model', 'static-model']);
   expect(models).not.toContain('gateway/custom');
   expect(models).not.toContain('configured-model');
+});
+
+it('Bot 默认与会话模型选择器完整保留带冒号的自定义模型 ID（如 team-plan:62:gpt-6-2-sol）', async () => {
+  const colonModels = [
+    'agent-plan:0:doubao-seed-evolving-latest-version',
+    'team-plan:62:gpt-6-2-sol',
+  ];
+  bot.customModels = undefined;
+  bot.model = undefined;
+  detectModelsMock.mockResolvedValue(colonModels);
+
+  const session = sessionFixture();
+  session.activeModel = undefined;
+  session.session.model = undefined;
+
+  const sessionModels = await sessionModelChoices(session);
+  expect(sessionModels).toEqual(colonModels);
+  const sessionCard = JSON.parse(buildSessionModelPickerCard(session, 'root', sessionModels, undefined, 'zh'));
+  const sessionSelect = sessionCard.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'reply_model_pick');
+  expect(sessionSelect.options.map((option: any) => option.value)).toEqual(colonModels);
+
+  const defaultModels = await defaultModelChoices(app);
+  expect(defaultModels).toEqual(colonModels);
+  const defaultCard = JSON.parse(buildDefaultModelPickerCard(app, defaultModels, undefined, 'zh', 'claude-code'));
+  const defaultSelect = defaultCard.elements.flatMap((element: any) => element.actions ?? [])
+    .find((action: any) => action.value?.action === 'models_default_pick');
+  expect(defaultSelect.options.map((option: any) => option.value)).toEqual(['__unset__', ...colonModels]);
+});
+
+it('带 cliConfigDir 的 Claude Bot 在会话与默认选择器中按该配置目录探测，不跨目录混用', async () => {
+  bot.cliConfigDir = '/profiles/team-claude';
+  bot.customModels = undefined;
+  bot.model = undefined;
+  detectModelsMock.mockResolvedValue(['team-plan:62:gpt-6-2-sol']);
+
+  const matchingSession = sessionFixture();
+  matchingSession.activeModel = undefined;
+  matchingSession.session.model = undefined;
+  matchingSession.session.cliConfigDir = '/profiles/team-claude';
+
+  expect(await sessionModelChoices(matchingSession)).toEqual(['team-plan:62:gpt-6-2-sol']);
+  expect(detectModelsMock).toHaveBeenLastCalledWith('claude-code', expect.objectContaining({
+    probeConfigDir: '/profiles/team-claude',
+  }));
+
+  expect(await defaultModelChoices(app)).toEqual(['team-plan:62:gpt-6-2-sol']);
+  expect(detectModelsMock).toHaveBeenLastCalledWith('claude-code', expect.objectContaining({
+    probeConfigDir: '/profiles/team-claude',
+  }));
+
+  detectModelsMock.mockClear();
+  const mismatchedSession = sessionFixture();
+  mismatchedSession.activeModel = undefined;
+  mismatchedSession.session.model = undefined;
+  mismatchedSession.session.cliConfigDir = '/profiles/other-claude';
+  expect(await sessionModelChoices(mismatchedSession)).toEqual(['static-model']);
+  expect(detectModelsMock).not.toHaveBeenCalled();
 });

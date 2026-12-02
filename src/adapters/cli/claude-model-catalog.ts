@@ -1,16 +1,21 @@
 /**
  * claude-model-catalog.ts
  *
- * Claude Code 的「用户能用哪些模型」有两个可读来源，按可靠性排序：
+ * Claude Code 的「用户能用哪些模型」有三个可读来源：
  *
  *   1. **bot 实际指向的 Anthropic 兼容端点**（`ANTHROPIC_BASE_URL` + token）。
  *      走网关 / 代理（coding-plan、GLM 等）的 bot，可选集合只有网关知道，
  *      `GET /v1/models` 是唯一权威来源 —— 官方目录里那些 id 在这类 bot 上根本跑不到。
- *   2. **CLI 自己缓存的签名模型目录**
+ *   2. **有效配置根下 `settings.json` 中的 `modelPicker`**（`options[].model` 与
+ *      `replaceBuiltInOptions`）。本地 bridge / 自定义模型列表场景常在这里声明本机
+ *      Claude Code 的 `/model` 候选项：当 `replaceBuiltInOptions === true` 且 `options`
+ *      非空（且无显式 bot 端点覆盖）时，它就是权威可用模型列表；未开启替换时，
+ *      自定义项与端点/官方缓存目录保序合并去重。
+ *   3. **CLI 自己缓存的签名模型目录**
  *      `<CLAUDE_CONFIG_DIR>/cache/model-catalog/published-*.json`。官方账户没有
  *      base override，`/model` 选择器就是按这份目录渲染的，与用户本机 `claude` 一致。
  *
- * 两者都失败才由调用方回退 `CLI_MODEL_CHOICES` 的静态快照（项目维护，不取自任何一台机器）。
+ * 都不可用才由调用方回退 `CLI_MODEL_CHOICES` 的静态快照（项目维护，不取自任何一台机器）。
  *
  * 目录里的 `document` 形如：
  *   { surfaces: { cc: { model_selector_config: [{ models: [{ id, name, section }] }] } } }
@@ -185,22 +190,103 @@ export async function readClaudeModelCatalog(
   }
 }
 
+// ─── settings.json 读取（modelPicker 与 env）─────────────────────────────────
+
+export interface ClaudeModelPickerConfig {
+  readonly models: readonly string[];
+  readonly replaceBuiltInOptions: boolean;
+}
+
+/** 读取 `<root>/settings.json` 顶层对象；缺失或损坏时 fail-soft 返回 null。 */
+function readSettingsJson(root: string): Record<string, unknown> | null {
+  try {
+    return parseJsonRecord(readFileSync(join(root, 'settings.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从 `settings.json` 顶层对象中提取 `modelPicker.options`（非空 `model`，保序去重）
+ * 与 `replaceBuiltInOptions`。缺少有效模型项时返回 null（调用方回退既有逻辑）。
+ */
+export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig | null {
+  if (!isRecord(input)) return null;
+  const picker = input.modelPicker;
+  if (!isRecord(picker) || !Array.isArray(picker.options)) return null;
+
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of picker.options) {
+    if (!isRecord(entry)) continue;
+    const raw = entry.model;
+    if (typeof raw !== 'string') continue;
+    const slug = raw.trim();
+    if (slug === '' || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(slug);
+  }
+  if (models.length === 0) return null;
+  return {
+    models,
+    replaceBuiltInOptions: picker.replaceBuiltInOptions === true,
+  };
+}
+
+/** 读 `<root>/settings.json` 中的 `modelPicker` 配置；缺失或非法时返回 null。 */
+export function readClaudeModelPickerFromRoot(root: string): ClaudeModelPickerConfig | null {
+  return parseClaudeModelPicker(readSettingsJson(root));
+}
+
+/**
+ * Claude 有效配置根下 `settings.json` 的缓存指纹（供上层目录缓存感知修改）。
+ * 严格复用 `catalogRoots` 的隔离边界，绝不抛异常。
+ */
+export function claudeConfigIdentity(
+  env?: NodeJS.ProcessEnv,
+  configDir?: string,
+  allowImplicitConfigRoot = true,
+): string {
+  try {
+    const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
+    if (!root) return 'no-root';
+    try {
+      const stat = statSync(join(root, 'settings.json'));
+      return `${root}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return `${root}:absent`;
+    }
+  } catch {
+    return 'error';
+  }
+}
+
+function mergeUniqueModels(...lists: readonly (readonly string[] | null | undefined)[]): readonly string[] | null {
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const item of list) {
+      if (seen.has(item)) continue;
+      seen.add(item);
+      models.push(item);
+    }
+  }
+  return models.length > 0 ? models : null;
+}
+
 // ─── 端点探测（bot 实际指向的 Anthropic 兼容网关）─────────────────────────────
 
 /** 读 `<root>/settings.json` 里的 `env` 块（CLI 启动时确实会应用它）。 */
 function readSettingsEnvFile(root: string): Record<string, string> {
-  try {
-    const parsed = parseJsonRecord(readFileSync(join(root, 'settings.json'), 'utf8'));
-    const env = parsed?.env;
-    if (!isRecord(env)) return {};
-    const out: Record<string, string> = {};
-    for (const [key, value] of Object.entries(env)) {
-      if (typeof value === 'string') out[key] = value;
-    }
-    return out;
-  } catch {
-    return {};
+  const parsed = readSettingsJson(root);
+  const env = parsed?.env;
+  if (!isRecord(env)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === 'string') out[key] = value;
   }
+  return out;
 }
 
 /**
@@ -368,8 +454,12 @@ export async function detectModelsViaEndpoint(
 }
 
 /**
- * Claude Code 的模型探测入口：端点 → 磁盘目录 → null（调用方回退静态表）。
- * 绝不抛异常。
+ * Claude Code 的模型探测入口：
+ * - bot/调用方显式覆盖 `ANTHROPIC_BASE_URL` 时：仅探测该端点（不混入宿主配置或官方缓存）；
+ * - 否则读取有效配置根下的 `settings.json` `modelPicker`：
+ *   - `replaceBuiltInOptions === true` 且 `options` 非空 → 直接返回自定义列表；
+ *   - 否则探测端点 → 磁盘 `published-*.json`，若 `options` 非空则自定义项在前保序合并去重；
+ * - 都不可用时返回 null（调用方回退静态表）。绝不抛异常。
  */
 export async function detectClaudeModels(
   options: {
@@ -382,24 +472,36 @@ export async function detectClaudeModels(
     fetchImpl?: FetchImpl;
   } = {},
 ): Promise<readonly string[] | null> {
-  const viaEndpoint = await detectModelsViaEndpoint(
-    resolveEndpointEnvironment(
-      options.env,
-      options.configDir,
-      options.settingsEnv,
-      options.allowImplicitConfigRoot,
-    ),
-    options.fetchImpl,
-  );
-  if (viaEndpoint) return viaEndpoint;
-  // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
-  // 而磁盘目录是官方账户的签名目录。端点一次失败就退回官方列表，会让网关
-  // bot 拿到一批根本跑不到的模型，所以这里直接回退静态表。
-  // base URL 来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
-  if (options.env?.ANTHROPIC_BASE_URL?.trim() || options.settingsEnv?.ANTHROPIC_BASE_URL?.trim()) return null;
-  return readClaudeModelCatalog({
-    env: options.env,
-    configDir: options.configDir,
-    allowImplicitConfigRoot: options.allowImplicitConfigRoot,
-  });
+  try {
+    const hasExplicitBaseOverride = Boolean(
+      options.env?.ANTHROPIC_BASE_URL?.trim() || options.settingsEnv?.ANTHROPIC_BASE_URL?.trim(),
+    );
+    const root = catalogRoots({
+      env: options.env,
+      configDir: options.configDir,
+      allowImplicitConfigRoot: options.allowImplicitConfigRoot,
+    })[0];
+
+    // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
+    // 不能让宿主 settings.json 的 modelPicker 或官方磁盘目录污染网关 bot。
+    // base URL 仅来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
+    const picker = !hasExplicitBaseOverride && root ? readClaudeModelPickerFromRoot(root) : null;
+    if (picker?.replaceBuiltInOptions) return picker.models;
+
+    const viaEndpoint = await detectModelsViaEndpoint(
+      resolveEndpointEnvironment(
+        options.env,
+        options.configDir,
+        options.settingsEnv,
+        options.allowImplicitConfigRoot,
+      ),
+      options.fetchImpl,
+    );
+    if (hasExplicitBaseOverride) return viaEndpoint;
+
+    const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
+    return picker ? mergeUniqueModels(picker.models, discovered) : discovered;
+  } catch {
+    return null;
+  }
 }
