@@ -181,7 +181,7 @@ const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b
 const LIST_HEADER_RE = /^(?:models?(?:\s+id|\s+name)?|name|available\s+models:?)(?:\s{2,}.*|\t.*)?$/i;
 const LIST_SEPARATOR_RE = /^[-=+_:─━═│┃║┌┐└┘├┤┬┴┼╭╮╰╯╔╗╚╝╠╣╦╩╬╞╡╤╧╪╟╢╥╨╫|\s]+$/;
 const LIST_TABLE_BORDER_RE = /[│┃║]|^\||\|$|\s\|\s/;
-const LIST_NON_MODEL_PREFIX_RE = /^(?:error|warning|usage):/i;
+const LIST_NON_MODEL_PREFIX_RE = /^(?:error|warning|usage):|^(?:not\s+logged\s+in\b|please\s+(?:log\s*in|authenticate)\b|no\s+models?\b)/i;
 const LIST_BULLET_PREFIX_RE = /^[•*✓✔▸►>-]\s+/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -590,8 +590,10 @@ export function parseQoderListModelsOutput(stdout: string): string[] {
     if (LIST_HEADER_RE.test(primaryColumn)) continue;
 
     const modelId = resolveQoderModelId(primaryColumn);
+    // Reject unrecognized multi-word prose/diagnostics (e.g. unauthenticated CLI hints).
+    if (!modelId || /\s|`/.test(modelId)) continue;
     const dedupKey = modelId.toLowerCase();
-    if (!modelId || seen.has(dedupKey)) continue;
+    if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
     out.push(modelId);
   }

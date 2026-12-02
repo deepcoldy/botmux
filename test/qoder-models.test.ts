@@ -493,6 +493,15 @@ describe('parseQoderListModelsOutput & parseQoderAcpAvailableModels', () => {
     expect(parseQoderListModelsOutput('MODEL\n---\n')).toEqual([]);
   });
 
+  it('rejects unauthenticated and instructional prose instead of exposing it as a model', () => {
+    expect(parseQoderListModelsOutput([
+      'Not logged in. Run `qodercli login` to authenticate.',
+      'Run `qodercli login` to continue.',
+      'Please  authenticate to continue.',
+      'No models available.',
+    ].join('\n'))).toEqual([]);
+  });
+
   it('safely parses ACP availableModels payloads and deduplicates case-insensitively', () => {
     const parsed = parseQoderAcpAvailableModels({
       currentModelId: 'gmodel_latest',
@@ -509,6 +518,13 @@ describe('parseQoderListModelsOutput & parseQoderAcpAvailableModels', () => {
       { modelId: 'custom/OnlyId', name: 'custom/OnlyId' },
     ]);
     expect(parseQoderAcpAvailableModels(null)).toEqual([]);
+
+    expect(parseQoderAcpAvailableModels([
+      { modelId: 'GMODEL_LATEST', name: 'Uppercase First' },
+      { modelId: 'gmodel_latest', name: 'Lowercase Duplicate' },
+    ])).toEqual([
+      { modelId: 'GMODEL_LATEST', name: 'Uppercase First' },
+    ]);
   });
 });
 
