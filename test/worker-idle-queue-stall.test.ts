@@ -2,11 +2,20 @@ import { admitScheduledInput } from '../src/core/scheduled-input-admission.js';
 import { describe, expect, it, vi } from 'vitest';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
-import { pendingInputAllowsTypeAhead, pendingInputMayFlush, promoteInteractiveInputPastSchedules } from '../src/utils/pending-input-queue.js';
+import {
+  pendingInputAllowsTypeAhead,
+  pendingInputMayFlush,
+  promoteInteractiveInputPastSchedules,
+  shouldStopPendingBatch,
+} from '../src/utils/pending-input-queue.js';
+import { shouldAllowTypeAheadOnReattach } from '../src/services/queued-activation-reconcile.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { AsyncSerialQueue } from '../src/utils/async-serial-queue.js';
 import { runAdoptQueuedWriteSequence } from '../src/services/adopt-input-sequence.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { CodexRunnerFreshnessInputQueue } from '../src/services/codex-runner-freshness.js';
+import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 function harness(cliId = 'codex') {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -71,6 +80,36 @@ function harness(cliId = 'codex') {
 }
 
 describe('scheduled queue heads do not swallow human input', () => {
+  it('retains raw commands and their bundled follow-up until a full runtime grant redrives the queue', async () => {
+    const h = harness();
+    const scope = new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
+    const binding = scope.beginRuntime(); const runtime = { runtimeId: 'runtime', epoch: 1 };
+    let freshness: any;
+    const queue = new CodexRunnerFreshnessInputQueue<any, any>(() => freshness, value => { freshness = value; });
+    Object.assign(h, { workerSessionEventScope: scope, freshnessInputQueue: queue,
+      pendingMessages: queue.normal, pendingRawInputs: queue.raw, currentBotmuxTurnId: undefined,
+      hasPendingInputForFlush: () => queue.normal.length > 0 || queue.raw.length > 0,
+      restoredObserverGrantWait: { decide: () => false }, deliverRawInput: vi.fn() });
+    h.activeTurnAuthority.clear();
+    const assign = loadWorkerMessageHandler('runtime_contract_assigned', h);
+    const raw = loadWorkerMessageHandler('raw_input', h);
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true, physicalOnly: true });
+    const first = { type: 'raw_input', content: '/status', turnId: 'first', followUpContent: 'follow-up', followUpTurnId: 'follow-up' };
+    const second = { type: 'raw_input', content: '/help', turnId: 'second' };
+    await raw(first); await raw(second);
+    await h.flushPending();
+    expect(queue.raw).toEqual([first, second]);
+    expect(h.deliverRawInput).not.toHaveBeenCalled();
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true });
+    expect(h.deliverRawInput.mock.calls.map((call: any[]) => call[0])).toEqual([first]);
+    expect(queue.raw).toEqual([second]);
+    await h.flushPending();
+    expect(h.deliverRawInput.mock.calls.map((call: any[]) => call[0])).toEqual([first, second]);
+    expect(queue.raw).toEqual([]);
+    await assign({ type: 'runtime_contract_assigned', bindingId: binding.bindingId, runtime, mayExecute: true });
+    expect(h.deliverRawInput).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['codex', 'claude-code'])('admits the controlling human past a blocked %s schedule, retaining authority and schedule', async cli => {
     const h = harness(cli);
     const oldAuthority = h.activeTurnAuthority.snapshot();
@@ -213,6 +252,540 @@ describe('scheduled queue heads do not swallow human input', () => {
     await h.flushPending();
     expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
     expect(h.pendingMessages).toEqual([human]);
+  });
+
+  it.each(['claude-code', 'codex'])('promotes interactive human input past a serial %s schedule when busy with no activeTurnAuthority', async cli => {
+    const h = harness(cli);
+    // Live steward regression: background shell holds OSC 7501 `working`
+    // (isPromptReady=false) while activeTurnAuthority was already released on
+    // a background wake / local turn. A queued serial schedule at head cannot
+    // type-ahead and must not deadlock subsequent interactive human messages.
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    h.awaitingFirstPrompt = false;
+    const schedule = h.pendingMessages[0];
+    const human = h.pendingMessages[1];
+    h.freshnessInputQueue = { takeNormal: vi.fn(() => {
+      expect(h.pendingMessages[0]).toBe(human);
+      h.pendingMessages.shift();
+      return undefined;
+    }) };
+    await h.flushPending();
+    expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
+    expect(h.pendingMessages).toEqual([schedule]);
+  });
+
+  it('drains multiple interactive human messages past a blocked schedule when busy with empty authority without leaking the schedule', async () => {
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    h.awaitingFirstPrompt = false;
+    const caller = h.pendingMessages[1].trustedCaller;
+    const schedule = h.pendingMessages[0];
+    const h1 = { turnId: 'om_human_1', content: 'first follow-up', trustedCaller: caller };
+    const h2 = { turnId: 'om_human_2', content: 'second follow-up', trustedCaller: caller };
+    h.pendingMessages = [schedule, h1, h2];
+
+    const written: string[] = [];
+    Object.assign(h, {
+      shouldStopPendingBatch,
+      freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
+      cliAdapter: {
+        id: 'claude-code',
+        reliableTurnTerminal: true,
+        writeInput: vi.fn(async (_be: unknown, text: string) => {
+          written.push(text);
+          return { submitted: true };
+        }),
+      },
+      SubmissionWriteError: class extends Error {},
+      adapterInputHandle: (be: unknown) => be,
+      t: (k: string) => k,
+      cliName: () => 'Claude',
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      armInputDeliveryQuarantine: vi.fn(),
+      maybeQueuePostSubmitNativeSessionTitle: () => false,
+      deferTurnInputCommitUntilSubmission: () => false,
+      redriveRejectedStructuredReady: vi.fn(),
+      settleVerifiableSubmissionForJournal: vi.fn(),
+      runAmbiguousSubmissionTransaction: async (
+        _be: unknown,
+        fn: () => Promise<any>,
+        _settle: unknown,
+        beforeWrite: () => void,
+      ) => {
+        beforeWrite();
+        return { result: await fn(), recoveryFailureReason: undefined };
+      },
+      settleSubmission: () => {},
+      syncQueuedTurnsFromMarkerDisk: () => false,
+      currentTurnHasFinalEvidence: () => false,
+      queuedTypeAheadTurns: [],
+      // Pre-populate currentBotmuxTurnId so H1 takes the isTypeAhead branch and
+      // leaves activeTurnAuthority empty — proving the loop/batch guard itself
+      // stops before the schedule even without activeTurnAuthority!
+      currentBotmuxTurnId: 'om_prev_unclosed',
+      currentBotmuxDispatchAttempt: undefined,
+      turnTerminalEmitted: () => false,
+      retiredTurnIds: new Set<string>(),
+      inflightInputs: { onWrite: vi.fn() },
+      noteCliInputWritten: vi.fn(),
+      writeCliPidMarker: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+      markTurnExecutionStart: vi.fn(),
+      resetFinalTransitionRetryBackoff: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      send: vi.fn(),
+      cliSpawnGeneration: 1,
+      cliInterruptGeneration: 0,
+      webTerminalInputGeneration: 0,
+      cliGenerationTurnWrites: 0,
+      webTerminalInputWireDirty: () => false,
+      closeRequested: false,
+      inlineParkedTraexSkillCatalog: () => {},
+      attachDeferredPluginSkillCatalog: () => {},
+      applyMojoLivePatch: () => {},
+      settleFailedTurnRewindOffQueue: () => {},
+      putBackStoppedRewindCutBeforeWrites: () => false,
+      failedTurnRewindWriteEdge: () => 'proceed',
+      traexNativeStartupInputIsPending: () => false,
+      traexFirstInputAdmissionPending: false,
+      traexNativeStartupInputPending: false,
+      traexQuestionBridgeActive: () => false,
+      traexQuestionDeliveryOwnsInput: () => false,
+      sessionInputBlocksDeliveryNow: () => false,
+      bareShellLaunchBlocked: false,
+      isSettlingFirstFlush: false,
+      awaitingPostSessionStartPromptEvidence: false,
+      initialInputOwnershipPending: false,
+      ambiguousSubmissionRecoveryHold: null,
+      remoteRunnerRecoveredTurnInFlight: false,
+      openingInputBoxSettled: true,
+      codexRpcEngine: null,
+      codexAppTurnLiveness: { hasActiveTurn: () => false },
+      publishedCliInputBacklog: undefined,
+      cliSubmissionInFlight: null,
+      parseScheduledTurnId: () => null,
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      admitTraexCatalogModelBeforeInput: () => false,
+      acknowledgeQueuedActivation: () => {},
+      recordStructuredInput: () => {},
+      markOrdinaryImInputCommitted: () => {},
+      inputDeliveryEvidence: { start: vi.fn(), completeWrite: vi.fn() },
+      sendCliInputBacklog: () => {},
+    });
+
+    await h.flushPending();
+    // Flush the microtask re-kick from `finally` that promotes and drains H2.
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(written).toEqual(['first follow-up', 'second follow-up']);
+    expect(h.pendingMessages).toEqual([schedule]);
+    expect(h.armInputDeliveryQuarantine).not.toHaveBeenCalled();
+  });
+
+  it('does not leak a schedule exposed mid-flush after settleInputBox or admitTraexAutoModelPendingInput removes the promoted human', async () => {
+    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    const schedule = {
+      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
+      content: 'scheduled patrol',
+      queueAfterActiveTurn: true as const,
+      trustedCaller: { ...caller, source: 'schedule_creator' as const },
+    };
+    const makeBase = () => {
+      const h = harness('claude-code');
+      h.activeTurnAuthority.clear();
+      h.isPromptReady = false;
+      h.awaitingFirstPrompt = false;
+      const human = { turnId: 'om_cancelled_mid_gate', content: 'cancel me', trustedCaller: caller };
+      h.pendingMessages = [schedule, human];
+      const written: string[] = [];
+      Object.assign(h, {
+        shouldStopPendingBatch,
+        freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
+        runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite: () => void) => {
+          beforeWrite();
+          return { result: await fn(), recoveryFailureReason: undefined };
+        },
+        SubmissionWriteError: class extends Error {},
+        adapterInputHandle: (be: unknown) => be,
+        t: (k: string) => k,
+        cliName: () => 'Claude',
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        armInputDeliveryQuarantine: vi.fn(),
+        maybeQueuePostSubmitNativeSessionTitle: () => false,
+        deferTurnInputCommitUntilSubmission: () => false,
+        redriveRejectedStructuredReady: vi.fn(),
+        settleVerifiableSubmissionForJournal: vi.fn(),
+        syncQueuedTurnsFromMarkerDisk: () => false,
+        currentTurnHasFinalEvidence: () => true,
+        queuedTypeAheadTurns: [],
+        retiredTurnIds: new Set<string>(),
+        markTurnRetired: (tid: string) => { h.retiredTurnIds.add(tid); },
+        setCaptureIdentity: (tid?: string, attempt?: number) => {
+          h.currentBotmuxTurnId = tid;
+          h.currentBotmuxDispatchAttempt = attempt;
+        },
+        markActiveTurnStarted: vi.fn(),
+        inflightInputs: { onWrite: vi.fn() },
+        noteCliInputWritten: vi.fn(),
+        writeCliPidMarker: vi.fn(),
+        publishSandboxRelayCapability: vi.fn(),
+        usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+        markTurnExecutionStart: vi.fn(),
+        resetFinalTransitionRetryBackoff: vi.fn(),
+        stampMojoTurnMark: vi.fn(),
+        send: vi.fn(),
+        cliSpawnGeneration: 1,
+        cliInterruptGeneration: 0,
+        webTerminalInputGeneration: 0,
+        cliGenerationTurnWrites: 0,
+        webTerminalInputWireDirty: () => false,
+        closeRequested: false,
+        inlineParkedTraexSkillCatalog: () => {},
+        attachDeferredPluginSkillCatalog: () => {},
+        applyMojoLivePatch: () => {},
+        settleFailedTurnRewindOffQueue: () => {},
+        putBackStoppedRewindCutBeforeWrites: () => false,
+        failedTurnRewindWriteEdge: () => 'proceed',
+        traexNativeStartupInputIsPending: () => false,
+        traexFirstInputAdmissionPending: false,
+        traexNativeStartupInputPending: false,
+        traexQuestionBridgeActive: () => false,
+        traexQuestionDeliveryOwnsInput: () => false,
+        sessionInputBlocksDeliveryNow: () => false,
+        bareShellLaunchBlocked: false,
+        isSettlingFirstFlush: false,
+        awaitingPostSessionStartPromptEvidence: false,
+        initialInputOwnershipPending: false,
+        ambiguousSubmissionRecoveryHold: null,
+        remoteRunnerRecoveredTurnInFlight: false,
+        codexRpcEngine: null,
+        codexAppTurnLiveness: { hasActiveTurn: () => false },
+        publishedCliInputBacklog: undefined,
+        cliSubmissionInFlight: null,
+        parseScheduledTurnId: () => null,
+        recoverSessionRenameAfterPersistentReattach: () => false,
+        admitTraexCatalogModelBeforeInput: () => false,
+        recordStructuredInput: () => {},
+      });
+      return { h, written, human };
+    };
+
+    // Gate A: head removed while awaiting settleInputBox
+    const a = makeBase();
+    a.h.openingInputBoxSettled = false;
+    a.h.inputBoxJudgeable = () => true;
+    a.h.cliAdapter = {
+      id: 'claude-code',
+      reliableTurnTerminal: true,
+      settleInputBox: vi.fn(async () => {
+        a.h.pendingMessages.splice(0, 1); // cancel promoted human -> exposes schedule
+        return undefined;
+      }),
+      writeInput: vi.fn(async (_be: unknown, text: string) => { a.written.push(text); return { submitted: true }; }),
+    };
+    await a.h.flushPending();
+    expect(a.written).toEqual([]);
+    expect(a.h.pendingMessages).toEqual([schedule]);
+
+    // Gate B: head removed while awaiting admitTraexAutoModelPendingInput
+    const b = makeBase();
+    b.h.openingInputBoxSettled = true;
+    b.h.traexAutoModelRuntimeEligible = () => true;
+    b.h.admitTraexAutoModelPendingInput = vi.fn(async () => {
+      b.h.pendingMessages.splice(0, 1); // cancel promoted human -> exposes schedule
+      return true;
+    });
+    b.h.cliAdapter = {
+      id: 'claude-code',
+      reliableTurnTerminal: true,
+      writeInput: vi.fn(async (_be: unknown, text: string) => { b.written.push(text); return { submitted: true }; }),
+    };
+    await b.h.flushPending();
+    expect(b.written).toEqual([]);
+    expect(b.h.pendingMessages).toEqual([schedule]);
+  });
+
+  it('promotes and drains human #2 when promoted human #1 is dropped by canSubmit while busy', async () => {
+    const h = harness('claude-code');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    h.awaitingFirstPrompt = false;
+    const caller = h.pendingMessages[1].trustedCaller;
+    const schedule = h.pendingMessages[0];
+    const h1 = { turnId: 'om_h1_drop', content: 'drop me', trustedCaller: caller };
+    const h2 = { turnId: 'om_h2_keep', content: 'deliver me', trustedCaller: caller };
+    h.pendingMessages = [schedule, h1, h2];
+    const written: string[] = [];
+    Object.assign(h, {
+      shouldStopPendingBatch,
+      freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
+      workerSessionEventScope: {
+        canSubmit: (tid: string) => tid !== 'om_h1_drop',
+        enterTurn: () => {},
+        currentBinding: () => undefined,
+      },
+      cliAdapter: {
+        id: 'claude-code',
+        reliableTurnTerminal: true,
+        writeInput: vi.fn(async (_be: unknown, text: string) => { written.push(text); return { submitted: true }; }),
+      },
+      SubmissionWriteError: class extends Error {},
+      adapterInputHandle: (be: unknown) => be,
+      t: (k: string) => k,
+      cliName: () => 'Claude',
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      armInputDeliveryQuarantine: vi.fn(),
+      maybeQueuePostSubmitNativeSessionTitle: () => false,
+      deferTurnInputCommitUntilSubmission: () => false,
+      redriveRejectedStructuredReady: vi.fn(),
+      settleVerifiableSubmissionForJournal: vi.fn(),
+      runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite: () => void) => {
+        beforeWrite();
+        return { result: await fn(), recoveryFailureReason: undefined };
+      },
+      syncQueuedTurnsFromMarkerDisk: () => false,
+      currentTurnHasFinalEvidence: () => true,
+      queuedTypeAheadTurns: [],
+      retiredTurnIds: new Set<string>(),
+      markTurnRetired: (tid: string) => { h.retiredTurnIds.add(tid); },
+      setCaptureIdentity: (tid?: string, attempt?: number) => {
+        h.currentBotmuxTurnId = tid;
+        h.currentBotmuxDispatchAttempt = attempt;
+      },
+      markActiveTurnStarted: vi.fn(),
+      inflightInputs: { onWrite: vi.fn() },
+      noteCliInputWritten: vi.fn(),
+      writeCliPidMarker: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+      markTurnExecutionStart: vi.fn(),
+      resetFinalTransitionRetryBackoff: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      send: vi.fn(),
+      cliSpawnGeneration: 1,
+      cliInterruptGeneration: 0,
+      webTerminalInputGeneration: 0,
+      cliGenerationTurnWrites: 0,
+      webTerminalInputWireDirty: () => false,
+      closeRequested: false,
+      inlineParkedTraexSkillCatalog: () => {},
+      attachDeferredPluginSkillCatalog: () => {},
+      applyMojoLivePatch: () => {},
+      settleFailedTurnRewindOffQueue: () => {},
+      putBackStoppedRewindCutBeforeWrites: () => false,
+      failedTurnRewindWriteEdge: () => 'proceed',
+      traexNativeStartupInputIsPending: () => false,
+      traexFirstInputAdmissionPending: false,
+      traexNativeStartupInputPending: false,
+      traexQuestionBridgeActive: () => false,
+      traexQuestionDeliveryOwnsInput: () => false,
+      sessionInputBlocksDeliveryNow: () => false,
+      bareShellLaunchBlocked: false,
+      isSettlingFirstFlush: false,
+      awaitingPostSessionStartPromptEvidence: false,
+      initialInputOwnershipPending: false,
+      ambiguousSubmissionRecoveryHold: null,
+      remoteRunnerRecoveredTurnInFlight: false,
+      openingInputBoxSettled: true,
+      codexRpcEngine: null,
+      codexAppTurnLiveness: { hasActiveTurn: () => false },
+      publishedCliInputBacklog: undefined,
+      cliSubmissionInFlight: null,
+      parseScheduledTurnId: () => null,
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      admitTraexCatalogModelBeforeInput: () => false,
+      recordStructuredInput: () => {},
+    });
+
+    await h.flushPending();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(written).toEqual(['deliver me']);
+    expect(h.pendingMessages).toEqual([schedule]);
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_rejected', turnId: 'om_h1_drop' }));
+  });
+
+  it('does not promote or re-kick in finally when WAKE_ACTIVE begins mid-write or Codex trustedCaller breaks the batch', async () => {
+    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    const schedule = {
+      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
+      content: 'scheduled patrol',
+      queueAfterActiveTurn: true as const,
+      trustedCaller: { ...caller, source: 'schedule_creator' as const },
+    };
+    const runCase = async (cli: 'claude-code' | 'codex', enterWakeDuringWrite: boolean) => {
+      const h = harness(cli);
+      h.activeTurnAuthority.clear();
+      h.isPromptReady = false;
+      h.awaitingFirstPrompt = false;
+      const h1 = { turnId: 'om_h1', content: 'first', trustedCaller: caller };
+      const h2 = { turnId: 'om_h2', content: 'second', trustedCaller: caller };
+      h.pendingMessages = [schedule, h1, h2];
+      let wakeActive = false;
+      h.backgroundAuthorityHold = { isWakeActive: () => wakeActive, isIdleWaiting: () => false };
+      const written: string[] = [];
+      Object.assign(h, {
+        shouldStopPendingBatch,
+        freshnessInputQueue: { takeNormal: () => h.pendingMessages.shift() },
+        cliAdapter: {
+          id: cli,
+          reliableTurnTerminal: true,
+          writeInput: vi.fn(async (_be: unknown, text: string) => {
+            written.push(text);
+            if (enterWakeDuringWrite) wakeActive = true;
+            return { submitted: true };
+          }),
+        },
+        SubmissionWriteError: class extends Error {},
+        adapterInputHandle: (be: unknown) => be,
+        t: (k: string) => k,
+        cliName: () => cli,
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        armInputDeliveryQuarantine: vi.fn(),
+        maybeQueuePostSubmitNativeSessionTitle: () => false,
+        deferTurnInputCommitUntilSubmission: () => false,
+        redriveRejectedStructuredReady: vi.fn(),
+        settleVerifiableSubmissionForJournal: vi.fn(),
+        runAmbiguousSubmissionTransaction: async (_be: unknown, fn: () => Promise<any>, _settle: unknown, beforeWrite: () => void) => {
+          beforeWrite();
+          return { result: await fn(), recoveryFailureReason: undefined };
+        },
+        syncQueuedTurnsFromMarkerDisk: () => false,
+        currentTurnHasFinalEvidence: () => true,
+        queuedTypeAheadTurns: [],
+        retiredTurnIds: new Set<string>(),
+        markTurnRetired: (tid: string) => { h.retiredTurnIds.add(tid); },
+        setCaptureIdentity: (tid?: string, attempt?: number) => {
+          h.currentBotmuxTurnId = tid;
+          h.currentBotmuxDispatchAttempt = attempt;
+        },
+        markActiveTurnStarted: vi.fn(),
+        inflightInputs: { onWrite: vi.fn() },
+        noteCliInputWritten: vi.fn(),
+        writeCliPidMarker: vi.fn(),
+        publishSandboxRelayCapability: vi.fn(),
+        usageLimitTracker: { currentTurn: () => 1, beginTurn: () => 1, detectedThisTurn: () => false },
+        markTurnExecutionStart: vi.fn(),
+        resetFinalTransitionRetryBackoff: vi.fn(),
+        stampMojoTurnMark: vi.fn(),
+        send: vi.fn(),
+        cliSpawnGeneration: 1,
+        cliInterruptGeneration: 0,
+        webTerminalInputGeneration: 0,
+        cliGenerationTurnWrites: 0,
+        webTerminalInputWireDirty: () => false,
+        closeRequested: false,
+        inlineParkedTraexSkillCatalog: () => {},
+        attachDeferredPluginSkillCatalog: () => {},
+        applyMojoLivePatch: () => {},
+        settleFailedTurnRewindOffQueue: () => {},
+        putBackStoppedRewindCutBeforeWrites: () => false,
+        failedTurnRewindWriteEdge: () => 'proceed',
+        traexNativeStartupInputIsPending: () => false,
+        traexFirstInputAdmissionPending: false,
+        traexNativeStartupInputPending: false,
+        traexQuestionBridgeActive: () => false,
+        traexQuestionDeliveryOwnsInput: () => false,
+        sessionInputBlocksDeliveryNow: () => false,
+        bareShellLaunchBlocked: false,
+        isSettlingFirstFlush: false,
+        awaitingPostSessionStartPromptEvidence: false,
+        initialInputOwnershipPending: false,
+        ambiguousSubmissionRecoveryHold: null,
+        remoteRunnerRecoveredTurnInFlight: false,
+        openingInputBoxSettled: true,
+        codexRpcEngine: null,
+        codexAppTurnLiveness: { hasActiveTurn: () => false },
+        publishedCliInputBacklog: undefined,
+        cliSubmissionInFlight: null,
+        parseScheduledTurnId: () => null,
+        recoverSessionRenameAfterPersistentReattach: () => false,
+        admitTraexCatalogModelBeforeInput: () => false,
+        recordStructuredInput: () => {},
+      });
+      await h.flushPending();
+      await Promise.resolve();
+      await Promise.resolve();
+      return { written, remaining: h.pendingMessages.map((m: any) => m.turnId) };
+    };
+
+    // WAKE_ACTIVE flips true during H1 write -> finally must NOT promote H2 or re-kick!
+    expect(await runCase('claude-code', true)).toEqual({
+      written: ['first'],
+      remaining: [schedule.turnId, 'om_h2'],
+    });
+    // Codex trustedCaller breaks single-item batch -> finally must NOT bypass it to write H2!
+    expect(await runCase('codex', false)).toEqual({
+      written: ['first'],
+      remaining: [schedule.turnId, 'om_h2'],
+    });
+  });
+
+  it('does not promote past a schedule during cold startup boot or reattach open-turn gate', async () => {
+    const boot = harness('claude-code');
+    boot.activeTurnAuthority.clear();
+    boot.isPromptReady = false;
+    boot.awaitingFirstPrompt = true;
+    boot.idleDetector = { isStartupPending: () => false, isStartupComplete: () => false };
+    const bootBefore = [...boot.pendingMessages];
+    boot.freshnessInputQueue = { takeNormal: vi.fn() };
+    await boot.flushPending();
+    expect(boot.pendingMessages).toEqual(bootBefore);
+    expect(boot.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+
+    const reattach = harness('claude-code');
+    reattach.activeTurnAuthority.clear();
+    reattach.isPromptReady = false;
+    reattach.awaitingFirstPrompt = false;
+    reattach.reattachOpenTurnGate = true;
+    reattach.shouldAllowTypeAheadOnReattach = shouldAllowTypeAheadOnReattach;
+    const reattachBefore = [...reattach.pendingMessages];
+    reattach.freshnessInputQueue = { takeNormal: vi.fn() };
+    await reattach.flushPending();
+    expect(reattach.pendingMessages).toEqual(reattachBefore);
+    expect(reattach.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+  });
+
+  it('does not reorder the queue when OSC 7501 reports an approval block', async () => {
+    const h = harness('codex');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    h.cliAdapter = { programStatusBlockedHoldsInput: true };
+    h.idleDetector = { isStartupPending: () => false, programStatusBlock: () => ({ kind: 'permission' }) };
+    const before = [...h.pendingMessages];
+    h.freshnessInputQueue = { takeNormal: vi.fn() };
+    await h.flushPending();
+    expect(h.pendingMessages).toEqual(before);
+    expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+  });
+
+  it('promotes interactive human input past an ownerless scheduled turn id while still refusing non-schedule serial turns', () => {
+    const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    const ownerlessSchedule = {
+      turnId: 'schedule:3136b6d7:be8c5b17-cd82-433b-874f-32e17123755f',
+      content: 'legacy cron task',
+      queueAfterActiveTurn: true as const,
+    };
+    const human = { turnId: 'om_human', content: 'question', trustedCaller: caller };
+    const pending = [ownerlessSchedule, human];
+    expect(promoteInteractiveInputPastSchedules(pending, () => true)).toBe(true);
+    expect(pending).toEqual([human, ownerlessSchedule]);
+
+    const nonScheduleSerial = {
+      turnId: 'om_serial_other',
+      content: 'group fifo turn',
+      queueAfterActiveTurn: true as const,
+    };
+    const blocked = [nonScheduleSerial, human];
+    expect(promoteInteractiveInputPastSchedules(blocked, () => true)).toBe(false);
+    expect(blocked).toEqual([nonScheduleSerial, human]);
   });
 
   it('does not re-kick flush from the finally clause when the drain wrote nothing', async () => {

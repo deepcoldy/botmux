@@ -80,6 +80,7 @@ import type { Readable } from 'node:stream';
 import { locateOnPath } from '../cli/registry.js';
 import { buildWrappedLaunch } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
+import { t } from '../../i18n/index.js';
 import type {
     BackendTurnFailure,
     SessionBackend,
@@ -2724,6 +2725,7 @@ export class MojoBackend implements SessionBackend {
         const preamble = [
             this.config.systemPrompt?.trim(),
             this.config.builtinSkillBlock?.trim(),
+            t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
             this.hostGuidanceBlock(),
         ]
             .filter((s): s is string => !!s)
