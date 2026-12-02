@@ -150,6 +150,8 @@ botmux list --plain  # 纯文本表格，适合脚本 / 管道
 botmux list --json   # JSON 输出
 ```
 
+如果相关机器人的旧 JSON 会话库尚未迁移到 SQLite，`--json` 会附带 `partial: true` 和 `reason: "unmigrated_store"`。已能读取的活跃会话仍列在 `sessions` 中。如果没有可见的活跃会话，这份不完整结果的退出码为 1。
+
 交互式列表里的按键：
 
 | 按键 | 作用 |

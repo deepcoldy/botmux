@@ -2680,6 +2680,7 @@ button.primary {
 }
 
 /* 休眠会话不上看板时的一行提示，放在看板下方。 */
+.sessions-link-feedback,
 .sessions-dormant-hint,
 .sessions-history-pagination {
   margin: 10px 2px 0;
@@ -2687,6 +2688,7 @@ button.primary {
   font-size: 12px;
 }
 
+.sessions-link-feedback button,
 .sessions-dormant-hint button,
 .sessions-history-pagination button {
   margin-left: 6px;
@@ -2698,6 +2700,7 @@ button.primary {
   cursor: pointer;
 }
 
+.sessions-link-feedback button:hover,
 .sessions-dormant-hint button:hover,
 .sessions-history-pagination button:hover:not(:disabled) {
   text-decoration: underline;
@@ -6816,7 +6819,8 @@ dialog.onboarding-dialog::backdrop {
   appearance: auto;
 }
 .bd-section-note[data-trigger-user-auth-token-advisory],
-.bd-section-note[data-trigger-user-auth-mcp-advisory] {
+.bd-section-note[data-trigger-user-auth-mcp-advisory],
+.bd-section-note[data-trigger-user-auth-missing-tools-advisory] {
   margin-top: 8px;
   padding: 7px 10px;
   border-radius: 9px;
