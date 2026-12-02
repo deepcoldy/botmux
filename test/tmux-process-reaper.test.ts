@@ -8,6 +8,7 @@ import {
   killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
   reapRegisteredTestProcesses,
+  reconcileSocketInspection,
   registerSandboxScriptForCleanup,
   registerTmuxServer,
   socketProbeState,
@@ -220,6 +221,40 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.ok).toBe(true);
     expect(alive(pid)).toBe(false);
   });
+
+  it('waits out slow loaded probes when corroborating death (wide reconcile window)', () => {
+    // CI run 46784109087 bun-test (1/2): the Bun shard runs one process per
+    // file, four at a time on a 4-core runner; tmux probe spawns were slow
+    // enough that the old 3s deadline / 2s probe timeout could not fit two
+    // consecutive explicit not-running answers, so a kill-server status=0
+    // left a transient inspection_unknown and failed afterEach in
+    // worker-traex-startup-readiness. Drive reconcile directly with a wrapper
+    // whose absence probe sleeps 3s (beyond the old 2s probe timeout, inside
+    // the new 4s timeout / 12s deadline): two consecutive proofs clear it.
+    const dir = root('/tmp/bmx-reconcile-window-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const slowAbsence = join(dir, 'tmux-slow-absence');
+    writeFileSync(slowAbsence, `#!/bin/sh
+if [ "$3" = "display-message" ]; then
+  sleep 3
+  echo "no server running on ${socket}" >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+    const env = { ...process.env, TMUX: undefined, TMUX_PANE: undefined };
+    const result = {
+      ok: false,
+      killServerStatus: 0,
+      killServerError: undefined,
+      tmuxFailed: [{ pid: 0, identity: 'inspection_unknown', socket }],
+    };
+    const t0 = Date.now();
+    const reconciled = reconcileSocketInspection(result, slowAbsence, socket, env);
+    expect(Date.now() - t0).toBeGreaterThan(5_000); // two slow probes really ran
+    expect(reconciled.tmuxFailed).toEqual([]);
+    expect(reconciled.ok).toBe(true);
+  }, 30_000);
 
   it('classifies socket probe responses into responding / not-running / unknown', () => {
     const dir = root('/tmp/bmx-probe-state-');

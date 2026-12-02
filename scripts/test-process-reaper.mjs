@@ -86,9 +86,9 @@ function queryTmuxServer(tmux, socket, env) {
  *    treated as death (Kimi R7 P2: a replacement server under load can time out
  *    the probe while alive).
  */
-export function socketProbeState(tmux, socket, env) {
+export function socketProbeState(tmux, socket, env, timeoutMs = 2_000) {
   const r = spawnSync(tmux, ['-S', socket, 'display-message', '-p', '#{pid}'], {
-    encoding: 'utf8', env, timeout: 2_000,
+    encoding: 'utf8', env, timeout: timeoutMs,
   });
   if (r.error || r.signal) return 'unknown';
   if (r.status === 0) {
@@ -122,7 +122,7 @@ export function socketProbeState(tmux, socket, env) {
  * failure is kept (fail-closed): callers retain the root and fail loudly.
  * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
  */
-function reconcileSocketInspection(result, tmux, socket, env) {
+export function reconcileSocketInspection(result, tmux, socket, env) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
@@ -134,9 +134,9 @@ function reconcileSocketInspection(result, tmux, socket, env) {
   // socket returns kill-server status 1).
   if (!hasUnknown) return result;
   let notRunningStreak = 0;
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + RECONCILE_NOT_RUNNING_DEADLINE_MS;
   while (Date.now() < deadline) {
-    const state = socketProbeState(tmux, socket, env);
+    const state = socketProbeState(tmux, socket, env, RECONCILE_PROBE_TIMEOUT_MS);
     if (state === 'not-running') {
       notRunningStreak++;
       if (notRunningStreak >= 2) break;
@@ -507,6 +507,18 @@ function sandboxPids(scripts) {
 /** Bounds for a server start announced by a client that may still be running. */
 const LEGACY_INTENT_GRACE_MS = 2_000;
 const INTENT_STARTUP_CAP_MS = 15_000;
+/**
+ * Socket-death corroboration window after a successful `kill-server`. On an
+ * oversubscribed CI runner (the Bun shard runs one process per file, four at a
+ * time on a 4-core host) spawning the tmux probe can take seconds; the old 3s
+ * window / 2s probe timeout could not fit two consecutive explicit
+ * not-running answers, so a dead server's transient inspection_unknown survived
+ * and failed afterEach (run 46784109087 bun-test 1/2,
+ * worker-traex-startup-readiness). Widening the patience does NOT weaken
+ * fail-closed: fewer than two explicit absence proofs still keeps the failure.
+ */
+const RECONCILE_NOT_RUNNING_DEADLINE_MS = 12_000;
+const RECONCILE_PROBE_TIMEOUT_MS = 4_000;
 
 export function reapRegisteredTestProcesses(root) {
   const registered = registeredServers(root);

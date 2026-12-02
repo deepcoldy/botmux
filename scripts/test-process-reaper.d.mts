@@ -56,5 +56,18 @@ export declare function socketProbeState(
   tmux: string,
   socket: string,
   env?: NodeJS.ProcessEnv,
+  timeoutMs?: number,
 ): 'responding' | 'not-running' | 'unknown';
+export interface SocketInspectionResult {
+  ok: boolean;
+  killServerStatus: number | null;
+  killServerError?: Error;
+  tmuxFailed: Array<{ pid: number; identity: string; socket: string }>;
+}
+export declare function reconcileSocketInspection(
+  result: SocketInspectionResult,
+  tmux: string,
+  socket: string,
+  env?: NodeJS.ProcessEnv,
+): SocketInspectionResult;
 export declare function reapRegisteredTestProcesses(root: string): ReapTestProcessesResult;
