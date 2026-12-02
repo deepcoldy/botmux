@@ -1103,6 +1103,28 @@ describe('validateRelayRequest', () => {
     expect(validateRelayRequest({ ...dispatchBase, cardFile: 'c.card.json' }).ok).toBe(false);
     expect(validateRelayRequest({ ...dispatchBase, completionProposalFile: 'c.proposal.json' }).ok).toBe(false);
   });
+
+  it('allowlists dispatch result-delivery and session-mode with enum bounds', () => {
+    const base = { command: 'dispatch' as const, contentFile: 'c.brief' };
+    const ok = validateRelayRequest({
+      ...base,
+      flags: [
+        '--result-delivery', 'publish-and-relay', '--session-mode', 'fresh',
+        '--kind', 'review', '--task-id', 'T-1', '--task-url', 'https://example.com/t',
+      ],
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.value.flags).toEqual([
+        '--result-delivery', 'publish-and-relay', '--session-mode', 'fresh',
+        '--kind', 'review', '--task-id', 'T-1', '--task-url', 'https://example.com/t',
+      ]);
+    }
+    expect(validateRelayRequest({ ...base, flags: ['--result-delivery', 'bogus'] }).ok).toBe(false);
+    expect(validateRelayRequest({ ...base, flags: ['--session-mode', 'continue'] }).ok).toBe(false);
+    // Governance/launch flags stay outside the dispatch relay allowlist.
+    expect(validateRelayRequest({ ...base, flags: ['--result-delivery', 'relay', '--model', 'x'] }).ok).toBe(false);
+  });
 });
 
 // ── materializeOutboxFile: TOCTOU-safe read of an outbox file (UNCHANGED) ────

@@ -1,4 +1,5 @@
 import type { CliAdapter } from '../adapters/cli/types.js';
+import { parseTestMsEnv } from './timing.js';
 
 export type IdleEvidenceSource = 'screen' | 'external' | 'program-status';
 
@@ -51,6 +52,8 @@ const RULE_JOINED_CLEAR_CHAR = /[─━]/;
 const QUIESCENCE_MS = 2_000;
 /** Spinner guard — don't declare idle if spinner seen within this window */
 const SPINNER_GUARD_MS = 3_000;
+const effectiveQuiescenceMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS') ?? QUIESCENCE_MS;
+const effectiveSpinnerGuardMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_SPINNER_GUARD_MS') ?? SPINNER_GUARD_MS;
 
 /** Strip ANSI escape sequences from a screen/PTY text before running
  *  line-anchored adapter patterns. Shared by the IdleDetector PTY stream path
@@ -158,6 +161,8 @@ export class IdleDetector {
   private awaitingCycleBusy = false;
   /** The latest root report this process sent, whether or not it was acted on. */
   private lastRootReport: ProgramStatusEvent | undefined;
+  private rootDoneAvailableForWrite = false;
+  private previousClaudeDone?: { report: ProgramStatusEvent; defer: () => boolean };
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
@@ -364,12 +369,13 @@ export class IdleDetector {
     // couple more cold-start cycles but changes no readiness criterion: the
     // startup hold, spinner guard and static-busy latch all still apply, and
     // the completion branch above keeps its fixed 500ms.
+    const baseQuiescenceMs = effectiveQuiescenceMs();
     const quiescenceMs = !this.firstIdlePublished
       && !this.readyPattern
       && typeof this.firstPromptQuiescenceMs === 'number'
-      && this.firstPromptQuiescenceMs > QUIESCENCE_MS
+      && this.firstPromptQuiescenceMs > baseQuiescenceMs
       ? this.firstPromptQuiescenceMs
-      : QUIESCENCE_MS;
+      : baseQuiescenceMs;
     this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), quiescenceMs);
   }
 
@@ -378,6 +384,7 @@ export class IdleDetector {
    *  phase of `programStatusFollowsInputCycle`. */
   reset(opts: { inputCycle?: boolean } = {}): void {
     if (opts.inputCycle) {
+      this.previousClaudeDone = undefined;
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -493,8 +500,25 @@ export class IdleDetector {
     ) {
       return;
     }
-    if (event.id === undefined) this.lastRootReport = event;
     const busyReport = event.state === 'working' || event.state === 'blocked';
+    const previous = this.previousClaudeDone;
+    if (event.id === undefined) {
+      // A changed summary can re-publish the previous turn's root done.
+      // The owning write decides synchronously whether it is still pending.
+      if (previous && event.state === 'done' && event.app === previous.report.app
+        && event.kind === previous.report.kind && event.progress === previous.report.progress
+        && event.msg && event.msg !== previous.report.msg) {
+        // The transcript drain can also settle this write and start another
+        // one. The old observation must not publish idle on the new cycle.
+        if (previous.defer() || this.previousClaudeDone !== previous) return;
+      }
+      this.lastRootReport = event;
+      this.rootDoneAvailableForWrite = event.state === 'done';
+      this.previousClaudeDone = undefined;
+    } else if (busyReport) {
+      this.rootDoneAvailableForWrite = false;
+      this.previousClaudeDone = undefined;
+    }
     if (this.followsInputCycle) {
       // Before the first write the screen gates own readiness: Codex reports
       // idle on its provisional composer (#3289), both CLIs report working
@@ -553,6 +577,15 @@ export class IdleDetector {
 
   programStatusActive(): boolean {
     return this.programStatusAuthority;
+  }
+
+  /** Called at the literal write of a managed Claude PTY turn. A root done
+   * with live children does not describe a completed CLI. */
+  noteClaudePtyWrite(defer?: () => boolean): void {
+    this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
+      && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
+      ? { report: this.lastRootReport, defer } : undefined;
+    this.rootDoneAvailableForWrite = false;
   }
 
   /** The latest root state this CLI process reported, including reports the
@@ -627,10 +660,11 @@ export class IdleDetector {
    * question records after both the transcript and OSC have settled; preserve
    * permission gates, active children and unknown evicted busy records. */
   releaseStaleQuestionStatus(): boolean {
+    const quiescenceMs = effectiveQuiescenceMs();
     if (!this.yieldsToTranscriptTerminal || this.isStartupPending()
       || this.transcriptTerminalObservedAtMs === undefined
-      || Date.now() - this.transcriptTerminalObservedAtMs < QUIESCENCE_MS
-      || this.programStatusQuietMs() < QUIESCENCE_MS
+      || Date.now() - this.transcriptTerminalObservedAtMs < quiescenceMs
+      || this.programStatusQuietMs() < quiescenceMs
       || this.programStatusBlockInfo?.kind !== 'question'
       || this.evictedBusyIds.size > 0) return false;
     for (const [id, record] of this.programStatusRecords) {
@@ -816,11 +850,12 @@ export class IdleDetector {
     // idle and do not re-arm: the latch clears on the composer redraw, whose
     // feed() re-arms quiescence.
     if (this.staticBusyLatch) return;
+    const spinnerGuardMs = effectiveSpinnerGuardMs();
     const sinceSpinner = Date.now() - this.lastSpinnerAt;
-    if (sinceSpinner < SPINNER_GUARD_MS) {
+    if (sinceSpinner < spinnerGuardMs) {
       this.quiescenceTimer = setTimeout(
         () => this.quiescenceCheck(),
-        SPINNER_GUARD_MS - sinceSpinner + 200,
+        spinnerGuardMs - sinceSpinner + 200,
       );
       return;
     }
@@ -1113,7 +1148,7 @@ export class IdleDetector {
     if (!wasActive || this.isIdle) return;
     if (this.readyPattern && !this.readySeen) return;
     this.clearTimer();
-    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), QUIESCENCE_MS);
+    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), effectiveQuiescenceMs());
   }
 
   private clearProgramStatusFallback(): void {

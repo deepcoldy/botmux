@@ -156,7 +156,7 @@ const BOTMUX_INJECTION_PATTERNS: readonly RegExp[] = [
  *  the prompt opens with, so a new block needs one entry here rather than a new
  *  ordering permutation in BOTMUX_INJECTION_PATTERNS. */
 const BOTMUX_LEADING_BLOCK_TAGS: readonly string[] = [
-  'botmux_routing', 'botmux_builtin_skills', 'identity', 'session_id', 'role',
+  'botmux_routing', 'botmux_builtin_skills', 'botmux_credentials', 'identity', 'session_id', 'role',
   'summary_memory', 'botmux_reminder', 'botmux_formatting', 'whiteboard', 'botmux_group_join', 'chat_context_policy', 'chat_context',
   'cross_chat_reply_hint',
 ];
