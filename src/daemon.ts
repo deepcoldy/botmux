@@ -39985,6 +39985,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const deliverDurablePrimaryMessage = async (
       request: DurableSessionSendRequest, replyFileDigest?: string,
     ): Promise<DurableSessionSendResult> => {
+      const assertProtectedFinalCertain = () => {
+        if (request.hookContext?.protectedFinal === true && new ProtectedResultStore(config.session.dataDir)
+          .hasUncertainFinal(request.daemonSession.larkAppId, request.daemonSession.session.sessionId, request.turnId)) {
+          throw new Error('protected_final_delivery_uncertain');
+        }
+      };
+      assertProtectedFinalCertain();
       const runtime = durablePrimaryRuntimeByApp.get(request.daemonSession.larkAppId);
       if (!runtime) throw new Error('durable primary output runtime is unavailable');
       const canonicalKey = sessionKey(
@@ -40015,6 +40022,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         providerUuid: request.providerUuid,
         hookContext: request.hookContext,
       });
+      assertProtectedFinalCertain();
       const output = await enqueueDurableLarkFinalOutput({
         daemonSession: request.daemonSession,
         facade: runtime.session,

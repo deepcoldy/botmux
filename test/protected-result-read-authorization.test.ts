@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  createProtectedResultReadAuthorizationHost, isProtectedResultReadAuthorized, runWithProtectedResultReadAuthorization,
+  createProtectedResultReadAuthorizationHost, hasExplicitProtectedResultReadIntent, isProtectedResultReadAuthorized, runWithProtectedResultReadAuthorization,
   type ProtectedResultOriginalReadRequest, type ProtectedResultReadBinding, type ProtectedResultReadProof,
 } from '../src/services/protected-result-read-authorization.js';
+import { withProtectedLarkReadContext } from '../src/core/protected-lark-read-context.js';
 
 const binding: ProtectedResultReadBinding = { appId: 'cli_reader', userUnionId: 'on_reader',
   sessionId: 'session_one', taskId: 'om_request', chatId: 'oc_request' };
@@ -19,6 +20,42 @@ function fixture(overrides: Partial<ProtectedResultOriginalReadRequest> = {}) {
 afterEach(() => vi.useRealTimers());
 
 describe('host-owned protected-result read grants', () => {
+  it.each(['帮我看看', '解释一下', '帮我解释一下', '这个数说明什么', '这个数据说明什么'])('recognizes familiar original read intent through the real context helper: %s', async phrase => {
+    const content = `${phrase} https://example.feishu.cn/docx/doc_original`;
+    expect(hasExplicitProtectedResultReadIntent(content)).toBe(true);
+    const f = fixture({ originalText: content });
+    expect(await f.host.authorize(binding)).toBeDefined();
+    await withProtectedLarkReadContext({ binding, callerOpenId: 'ou_human',
+      resolveOriginal: async () => ({ messageId: binding.taskId, senderOpenId: 'ou_human', senderType: 'user',
+        chatId: binding.chatId, content }), checkPermission: async () => true, isCurrent: () => true,
+      audit: vi.fn(), work: async () => expect(isProtectedResultReadAuthorized({ kind: 'document', id: 'doc_original' })).toBe(true) });
+  });
+
+  it.each(['```', '~~~'])('keeps direct human read intent outside a closed %s fence', async fence => {
+    const content = `${fence}\n不要分析\n${fence}\n帮我看看 https://example.feishu.cn/docx/doc_original`;
+    expect(hasExplicitProtectedResultReadIntent(content)).toBe(true);
+    expect(await fixture({ originalText: content }).host.authorize(binding)).toBeDefined();
+  });
+
+  it.each(['app', 'bot', 'tool', 'model'] as const)('never lets familiar read expressions authorize %s-origin requests', async senderType => {
+    const f = fixture({ senderType, originalText: '帮我看看 https://example.feishu.cn/docx/doc_original' });
+    expect(await f.host.authorize(binding)).toBeUndefined();
+    expect(f.checkPermission).not.toHaveBeenCalled();
+  });
+
+  it.each(['> 帮我看看', '```text\n解释一下\n```', '~~~text\n这个数说明什么\n~~~',
+    '```\n帮我看看', '~~~\n解释一下', '不要帮我看看', '别解释一下', '不需要解释一下',
+    '这个数据无需说明什么', 'https://example.feishu.cn/docx/doc_original'])('rejects quoted, fenced, negative or bare-link intent through the real helper: %s', async phrase => {
+    const content = `${phrase}\nhttps://example.feishu.cn/docx/doc_original`;
+    expect(hasExplicitProtectedResultReadIntent(content)).toBe(false);
+    expect(await fixture({ originalText: content }).host.authorize(binding)).toBeUndefined();
+    const checkPermission = vi.fn(async () => true);
+    await withProtectedLarkReadContext({ binding, callerOpenId: 'ou_human',
+      resolveOriginal: async () => ({ messageId: binding.taskId, senderOpenId: 'ou_human', senderType: 'user',
+        chatId: binding.chatId, content }), checkPermission, isCurrent: () => true,
+      audit: vi.fn(), work: async () => expect(isProtectedResultReadAuthorized({ kind: 'document', id: 'doc_original' })).toBe(false) });
+    expect(checkPermission).not.toHaveBeenCalled();
+  });
   it('rechecks live authority after permission waits and after proof issuance', async () => {
     let current = true;
     const f = fixture();

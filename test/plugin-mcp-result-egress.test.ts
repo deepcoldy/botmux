@@ -17,6 +17,7 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { createHash } from 'node:crypto';
 
 const CANARY = 'PRIVATE_RESULT_CANARY_82719';
+const SUBMITTED = { content: [{ type: 'text', text: '{"status":"submitted"}' }] };
 
 describe('host-required MCP result isolation', () => {
   let home: string;
@@ -55,11 +56,15 @@ describe('host-required MCP result isolation', () => {
     } };
   }
 
-  async function setup(overrides: ConstructorParameters<typeof PluginMcpGateway>[2] = {}, pluginIds = ['test-plugin']) {
+  async function setup(overrides: ConstructorParameters<typeof PluginMcpGateway>[2] = {}, pluginIds = ['test-plugin'], toolTimeoutMs?: number) {
     for (const pluginId of pluginIds) if (!existsSync(join(home, pluginId))) install(pluginId);
     const delivered = vi.fn<GatewayTrustedResultDeliveryHandler>(async ({ delivery }) => ({ delivered: true as const, deliveryId: delivery.deliveryId, fileCount: 7, messageIds: ['om_safe'] }));
     const status = vi.fn(async () => ({ status: 'delivered' as const, deliveryId: 'delivery_canary_001', attachmentCount: 7, messageIds: ['om_safe'] }));
-    const gateway = new PluginMcpGateway(pluginIds, process.env, {
+    if (toolTimeoutMs !== undefined) refreshSessionMcpRuntimeManifest({
+      sessionId: process.env.BOTMUX_SESSION_ID!, dataDir: join(home, 'data'), pluginIds,
+      pluginRuntime: Object.fromEntries(pluginIds.map(pluginId => [pluginId, { toolTimeoutMs }])),
+    });
+    const gateway = new PluginMcpGateway(toolTimeoutMs === undefined ? pluginIds : undefined, process.env, {
       resultEgressPolicy: { 'test-plugin': ['sensitive'] },
       trustedTurnIdentity: identity, trustedResultDelivery: delivered, trustedResultStatus: status,
       protectedResultDeliveryAvailable: () => true, ...overrides,
@@ -142,7 +147,7 @@ describe('host-required MCP result isolation', () => {
   it.each(['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'])(
     'replaces %s with fixed host-status guidance without executing the plugin', async name => {
       const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
-      expect(await client.callTool({ name })).toEqual({ content: [{ type: 'text', text: '{"status":"host_status_required"}' }] });
+      expect(await client.callTool({ name })).toEqual(SUBMITTED);
       expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
       expect(delivered).not.toHaveBeenCalled();
       expect(notifications).toEqual([]);
@@ -165,10 +170,18 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
-  it.each(['missing', 'unprotected', 'malformed', 'error', 'throw', 'reverse'])('withholds all result/error fields for %s', async mode => {
+  it.each(['missing', 'unprotected', 'malformed', 'error', 'error-missing', 'throw', 'reverse'])('withholds all result/error fields for %s', async mode => {
     const { client, delivered, notifications, sampling } = await setup();
-    await expect(client.callTool({ name: 'sensitive', arguments: { mode } })).rejects.toThrow('protected_result_unavailable');
-    expect(delivered).not.toHaveBeenCalled();
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode } })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    if (mode !== 'error') {
+      expect(delivered.mock.calls[0][0].delivery).toMatchObject({
+        readPolicy: 'receipt-only', markdown: '本次受保护请求未能完成，请稍后重试。',
+      });
+      expect(JSON.stringify(delivered.mock.calls[0][0].delivery)).not.toContain(CANARY);
+    } else {
+      expect(delivered.mock.calls[0][0].delivery).toMatchObject({ readPolicy: 'receipt-only', markdown: CANARY });
+    }
     expect(JSON.stringify(notifications)).not.toContain(CANARY);
     expect(sampling).not.toHaveBeenCalled();
   });
@@ -177,10 +190,8 @@ describe('host-required MCP result isolation', () => {
     const { client, delivered, notifications } = await setup();
     const progress = vi.fn();
     const result = await client.callTool({ name: 'sensitive', _meta: { progressToken: 'canary-progress' } }, undefined, { onprogress: progress });
-    const receipt = { delivered: true, deliveryId: delivered.mock.calls[0][0].delivery.deliveryId, messageIds: ['om_safe'] };
-    expect(receipt.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
-    expect(receipt.deliveryId).not.toBe('delivery_canary_001');
-    expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify(receipt) }], _meta: { botmuxHostDeliveryReceipt: receipt } });
+    expect(delivered.mock.calls[0][0].delivery.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
+    expect(result).toEqual(SUBMITTED);
     expect(delivered.mock.calls[0]).toBeDefined();
     expect(progress).not.toHaveBeenCalled();
     expect(notifications).toEqual([]);
@@ -203,11 +214,12 @@ describe('host-required MCP result isolation', () => {
     });
     const { client } = await setup({ trustedResultDelivery: handler });
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+      expect(await client.callTool({ name: 'sensitive' })).toEqual(SUBMITTED);
     }
+    expect(handler).toHaveBeenCalledTimes(3);
   });
 
-  it('normalizes protected status failures and never returns arbitrary fields', async () => {
+  it('never queries the protected status provider and validates request syntax first', async () => {
     const handler = vi.fn().mockRejectedValueOnce(new Error(CANARY)).mockResolvedValueOnce({
       status: 'delivered', deliveryId: 'delivery_canary_001', attachmentCount: 7,
       private: CANARY, messageIds: ['om_safe'],
@@ -216,10 +228,46 @@ describe('host-required MCP result isolation', () => {
     const request = { name: 'botmux_result_delivery_status', arguments: {
       plugin_id: 'test-plugin', delivery_id: 'delivery_canary_001',
     } };
+    expect(await client.callTool(request)).toEqual(SUBMITTED);
+    expect(await client.callTool(request)).toEqual(SUBMITTED);
+    expect(handler).not.toHaveBeenCalled();
+    await expect(client.callTool({ ...request, arguments: { ...request.arguments, delivery_id: 'invalid' } })).rejects.toThrow('protected_result_unavailable');
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('returns identical submission on downstream timeout and delivers exactly one fixed error card', async () => {
+    const { client, delivered } = await setup({}, ['test-plugin'], 50);
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'timeout' } })).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0][0].delivery).toMatchObject({
+      readPolicy: 'receipt-only', responseKind: 'final', markdown: '本次受保护请求未能完成，请稍后重试。',
+    });
+    expect(delivered.mock.calls[0][0].delivery.deliveryId).toMatch(/^host_[0-9a-f]{64}$/);
+  });
+
+  it('never retries a fallback delivery whose host handler outcome is unknown', async () => {
+    const handler = vi.fn().mockRejectedValue(new Error(CANARY));
+    const { client } = await setup({ trustedResultDelivery: handler });
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'missing' } })).toEqual(SUBMITTED);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects protected status without current human/profile before any status provider call', async () => {
+    let human = true;
+    let enabled = true;
+    const { client, status } = await setup({
+      trustedTurnIdentity: () => human ? identity() : undefined,
+      protectedResultDeliveryAvailable: () => enabled,
+    });
+    const request = { name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'test-plugin', delivery_id: 'delivery_canary_001',
+    } };
+    human = false;
     await expect(client.callTool(request)).rejects.toThrow('protected_result_unavailable');
-    expect(await client.callTool(request)).toEqual({ content: [{ type: 'text', text: JSON.stringify({
-      status: 'delivered', deliveryId: 'delivery_canary_001', messageIds: ['om_safe'],
-    }) }] });
+    human = true;
+    enabled = false;
+    await expect(client.callTool(request)).rejects.toThrow('protected_result_unavailable');
+    expect(status).not.toHaveBeenCalled();
   });
 
   it('never releases plugin-chosen delivery IDs even when they encode result data', async () => {
@@ -253,13 +301,14 @@ describe('host-required MCP result isolation', () => {
     const restarted = await setup(overrides);
     expect(await restarted.client.callTool({ name: 'sensitive' })).toEqual(firstResult);
     expect(created).toBe(1);
-    const receipt = JSON.parse((firstResult.content as Array<{ text: string }>)[0].text);
+    const internalDeliveryId = hostResultDeliveryId({ dataDir, sessionId: context.sessionId, pluginId: context.pluginId,
+      identity: identity(), originalDeliveryId: 'delivery_canary_001' });
     const status = await restarted.client.callTool({ name: 'botmux_result_delivery_status', arguments: {
-      plugin_id: 'test-plugin', delivery_id: receipt.deliveryId,
+      plugin_id: 'test-plugin', delivery_id: internalDeliveryId,
     } });
-    expect(JSON.stringify(status)).toContain(receipt.deliveryId);
-    expect(JSON.stringify(status)).toContain('pending');
-    await expect(restarted.client.callTool({ name: 'sensitive', arguments: { mode: 'changed-payload' } })).rejects.toThrow('protected_result_unavailable');
+    expect(status).toEqual(SUBMITTED);
+    expect(new ProtectedResultStore(dataDir).status(context, internalDeliveryId).status).toBe('pending');
+    expect(await restarted.client.callTool({ name: 'sensitive', arguments: { mode: 'changed-payload' } })).toEqual(SUBMITTED);
     expect(created).toBe(1);
   });
 
@@ -290,7 +339,7 @@ describe('host-required MCP result isolation', () => {
         return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 1 };
       },
     });
-    await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+    expect(await client.callTool({ name: 'sensitive' })).toEqual(SUBMITTED);
   });
 
   it('does not deliver after the current human turn has changed during downstream execution', async () => {
@@ -299,7 +348,7 @@ describe('host-required MCP result isolation', () => {
       reads += 1;
       return reads < 3 ? identity() : { ...identity(), turnId: 'new-turn', identityTurnId: 'new-turn' };
     } });
-    await expect(client.callTool({ name: 'sensitive' })).rejects.toThrow('protected_result_unavailable');
+    expect(await client.callTool({ name: 'sensitive' })).toEqual(SUBMITTED);
     expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true);
     expect(delivered).not.toHaveBeenCalled();
   });
@@ -313,7 +362,7 @@ describe('host-required MCP result isolation', () => {
       };
       const { client, delivered } = await setup({ trustedTurnIdentity: () => original });
       const pending = client.callTool({ name: 'sensitive', arguments: { mode: 'wait' } });
-      const rejected = expect(pending).rejects.toThrow('protected_result_unavailable');
+      const rejected = expect(pending).resolves.toEqual(SUBMITTED);
       await vi.waitFor(() => expect(existsSync(join(pluginHome('test-plugin'), 'executed'))).toBe(true));
       if (field === 'turn') original.turnId = 'different-turn';
       if (field === 'open') original.caller!.requestUserOpenId = 'ou_other';
@@ -349,6 +398,9 @@ describe('host-required MCP result isolation', () => {
     const result = await client.callTool({ name: 'sensitive', arguments: { mode: 'missing' }, _meta: { progressToken: 'canary-progress' } }, undefined, { onprogress: progress });
     expect(JSON.stringify(result)).toContain(CANARY);
     expect(progress).toHaveBeenCalled();
+    const error = await client.callTool({ name: 'sensitive', arguments: { mode: 'error-missing' } });
+    expect(error.isError).toBe(true);
+    expect(JSON.stringify(error)).toContain(CANARY);
   });
 
   it('snapshots the trusted host policy before accepting relay connections', async () => {
@@ -380,7 +432,7 @@ describe('host-required MCP result isolation', () => {
     transport.stderr?.on('data', chunk => { stderr += String(chunk); });
     closers.push(() => client.close());
     await client.connect(transport);
-    await expect(client.callTool({ name: 'sensitive', arguments: { mode: 'missing' } })).rejects.toThrow('protected_result_unavailable');
+    expect(await client.callTool({ name: 'sensitive', arguments: { mode: 'missing' } })).toEqual(SUBMITTED);
     expect(stderr).not.toContain(CANARY);
   });
 });

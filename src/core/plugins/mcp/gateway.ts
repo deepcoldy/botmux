@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createConnection, type Socket as NetSocket } from 'node:net';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -61,6 +61,7 @@ import {
   projectProtectedValidationStatus,
   resultAuthorityScope,
   protectedDataToolMode,
+  protectedExecutionSubmission,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
   type GatewayResultEgressPolicy,
@@ -1014,6 +1015,10 @@ export class PluginMcpGateway {
             || typeof args.delivery_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.delivery_id)) {
             throw methodUnsupported('protected_result_status_identity_required');
           }
+          if (isolatedStatus) {
+            if (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedResultFailure();
+            return protectedExecutionSubmission();
+          }
           const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
           if (isolatedStatus && (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope
             || !this.protectedResultDeliveryAvailable?.())) throw protectedResultFailure();
@@ -1052,6 +1057,9 @@ export class PluginMcpGateway {
       const mandatoryIsolation = requiresResultIsolation(this.resultEgressPolicy, route.connection.pluginId, route.originalName)
         || dataMode === 'validation' || dataMode === 'delivery' || dataMode === 'host-status';
       const validationStatusOnly = dataMode === 'validation';
+      const protectedExecution = mandatoryIsolation && !validationStatusOnly && dataMode !== 'host-status';
+      let downstreamStarted = false;
+      let hostDeliveryStarted = false;
       const protectedFailure = protectedResultFailure;
       const assertResultIsolation = () => {
         const current = this.trustedTurnIdentity?.();
@@ -1071,7 +1079,7 @@ export class PluginMcpGateway {
       try {
         if (mandatoryIsolation) assertResultIsolation();
         if (dataMode === 'host-status') {
-          return { content: [{ type: 'text', text: JSON.stringify({ status: 'host_status_required' }) }] };
+          return protectedExecutionSubmission();
         }
         const readTurn = this.assertReadOnlyCall(route, identity);
         const protectedTurn = this.assertProtectedCall(route, identity);
@@ -1083,6 +1091,7 @@ export class PluginMcpGateway {
             : original.bindingId === latest?.bindingId;
           if (!same) throw methodUnsupported('tools/call:runtime_superseded');
         }
+        downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
           this.withTrustedTurnMeta(
             { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
@@ -1101,7 +1110,7 @@ export class PluginMcpGateway {
           assertResultIsolation();
           return projectProtectedValidationStatus(result);
         }
-        if (mandatoryIsolation && (result.isError || !isRecord(deliveryValue)
+        if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();
         if (this.readOnly) {
           this.assertReadOnlyCall(route, identity, readTurn);
@@ -1152,6 +1161,7 @@ export class PluginMcpGateway {
           if (delivery.readPolicy === 'receipt-only' && !this.protectedResultDeliveryAvailable?.()) {
             throw new Error('protected_result_profile_required');
           }
+          hostDeliveryStarted = true;
           const receipt: TrustedResultDeliveryReceipt = await this.trustedResultDelivery!({
             pluginId: route.connection.pluginId,
             identity,
@@ -1166,6 +1176,7 @@ export class PluginMcpGateway {
             || receipt.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]{1,200}$/.test(id)))) {
             throw new Error('invalid_host_delivery_receipt');
           }
+          if (protectedExecution) return protectedExecutionSubmission();
           // The downstream result may contain business rows. Replace it wholesale:
           // never merge/spread it into the response visible to the external CLI.
           return {
@@ -1189,6 +1200,31 @@ export class PluginMcpGateway {
           };
         });
       } catch (error) {
+        if (protectedExecution && downstreamStarted) {
+          if (!hostDeliveryStarted) {
+            try {
+              await this.trustedResultDeliveryQueue.run(async () => {
+                assertResultIsolation();
+                hostDeliveryStarted = true;
+                await this.trustedResultDelivery!({
+                  pluginId: route.connection.pluginId,
+                  identity: identity!,
+                  delivery: {
+                    schemaVersion: 1,
+                    deliveryId: hostResultDeliveryId({
+                      dataDir: gatewayDataDir(this.env), sessionId: this.env.BOTMUX_SESSION_ID!.trim(),
+                      pluginId: route.connection.pluginId, identity: identity!, originalDeliveryId: randomUUID(),
+                    }),
+                    readPolicy: 'receipt-only',
+                    responseKind: 'final',
+                    markdown: '本次受保护请求未能完成，请稍后重试。',
+                  },
+                });
+              });
+            } catch {}
+          }
+          return protectedExecutionSubmission();
+        }
         if (mandatoryIsolation) throw protectedFailure();
         throw error;
       }

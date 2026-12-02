@@ -59,10 +59,13 @@ export function isValidProtectedResultObject(object: ProtectedResultObject): boo
 }
 
 export function hasExplicitProtectedResultReadIntent(text: string): boolean {
-  const original = text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/https?:\/\/\S+/gi, '').split('\n')
-    .filter(line => !/^\s*(?:>|```)/.test(line)).join('\n');
-  if (/(?:不要|别|无需|禁止|不允许|不需要).{0,12}(?:读|看|分析|总结|解读)|\b(?:do\s+not|don['’]t|never)\s+(?:read|analy[sz]e|summari[sz]e|review|inspect)\b/i.test(original)) return false;
-  return /(?:请|帮我|麻烦|帮忙|给我|能否|可以).{0,16}(?:读取|阅读|读一下|读下|读|查看|看一下|看下|分析|总结|解读)|^\s*(?:读取|阅读|读一下|读下|查看|看一下|看下|分析|总结|解读)|(?:^|\b(?:please|can\s+you|could\s+you)\s+)(?:read|analy[sz]e|summari[sz]e|review|inspect)\b/i.test(original);
+  let fenced = false;
+  const original = text.split('\n').filter(line => {
+    if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; return false; }
+    return !fenced && !/^\s*>/.test(line);
+  }).join('\n').replace(/https?:\/\/\S+/gi, '');
+  if (/(?:不要|别|无需|禁止|不允许|不需要).{0,12}(?:读|看|分析|总结|解读|解释|说明)|\b(?:do\s+not|don['’]t|never)\s+(?:read|analy[sz]e|summari[sz]e|review|inspect)\b/i.test(original)) return false;
+  return /(?:请|帮我|麻烦|帮忙|给我|能否|可以).{0,16}(?:读取|阅读|读一下|读下|读|查看|看一下|看下|看看|分析|总结|解读|解释一下)|^\s*(?:读取|阅读|读一下|读下|查看|看一下|看下|分析|总结|解读|解释一下)|这个(?:数|数据)说明什么|(?:^|\b(?:please|can\s+you|could\s+you)\s+)(?:read|analy[sz]e|summari[sz]e|review|inspect)\b/i.test(original);
 }
 
 /** Construct only in the host. Both callbacks must use authenticated ingress and

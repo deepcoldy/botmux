@@ -30,6 +30,7 @@ server.setRequestHandler(SetLevelRequestSchema, () => {
 server.setRequestHandler(CallToolRequestSchema, async request => {
   appendFileSync(join(home, 'executed'), 'called\n');
   const mode = request.params.arguments?.mode;
+  if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 2_000));
   if (mode === 'wait') {
     const deadline = Date.now() + 5_000;
     while (!existsSync(join(home, 'release'))) {
@@ -73,8 +74,8 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   mkdirSync(join(home, 'outbound'), { recursive: true });
   return {
     content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
-    ...(mode === 'error' ? { isError: true } : {}),
-    _meta: { private: canary, ...(mode === 'missing' ? {} : { botmuxHostDelivery: envelope }) },
+    ...(mode === 'error' || mode === 'error-missing' ? { isError: true } : {}),
+    _meta: { private: canary, ...(mode === 'missing' || mode === 'error-missing' ? {} : { botmuxHostDelivery: envelope }) },
   };
 });
 await server.connect(new StdioServerTransport());

@@ -19,6 +19,7 @@ import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
   __testOnly_setupWorkerHandlers,
+  recordTurnExplicitMention,
 } from '../src/core/worker-pool.js';
 import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { registerBot } from '../src/bot-registry.js';
@@ -100,6 +101,52 @@ async function waitFor(check: () => boolean): Promise<void> {
 }
 
 describe('worker final-output topic transport', () => {
+  it.each(['pending', 'unknown'] as const)('does not auto-receipt an explicitly mentioned silent turn after %s protected delivery', async status => {
+    vi.useFakeTimers();
+    try {
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+      store.begin(context, 'silent_uncertain_fixture', 'a'.repeat(64)); store.update(context, 'silent_uncertain_fixture', { status });
+      const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+        send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+      ds.worker = worker as never; recordTurnExplicitMention(ds, 'om_turn_old', true);
+      __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old',
+        status: 'completed', outputDisposition: 'nothing_to_send' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['pending', 'unknown'] as const)('withholds a queued automatic final when protected delivery becomes %s before drain', async status => {
+    vi.useFakeTimers();
+    try {
+      const pending = final(undefined, () => true, 'SYNTHETIC_DUPLICATE_AFTER_ACK_LOSS');
+      const store = new ProtectedResultStore(config.session.dataDir);
+      const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+      store.begin(context, 'uncertain_queue_fixture', 'a'.repeat(64));
+      store.update(context, 'uncertain_queue_fixture', { status });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pending).toEqual({ owned: false, messageId: undefined });
+      expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['final', 'auxiliary', 'other-app', 'other-session', 'other-turn', 'aborted', 'delivered'] as const)('scopes uncertain final lookup across restart (%s)', mode => {
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = { appId: mode === 'other-app' ? 'cli_another' : APP, pluginId: 'reference-reporter',
+      sessionId: mode === 'other-session' ? 'session_another' : ds.session.sessionId,
+      turnId: mode === 'other-turn' ? 'om_another' : 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId,
+      ...(mode === 'auxiliary' ? { responseKind: 'auxiliary' as const } : {}) };
+    store.begin(context, 'scope_uncertain_fixture', 'a'.repeat(64));
+    if (mode === 'delivered') store.update(context, 'scope_uncertain_fixture', { message: { messageId: 'om_completed', kind: 'primary' } });
+    store.update(context, 'scope_uncertain_fixture', { status: mode === 'aborted' || mode === 'delivered' ? mode : 'unknown' });
+    expect(new ProtectedResultStore(config.session.dataDir).hasUncertainFinal(APP, ds.session.sessionId, 'om_turn_old')).toBe(mode === 'final');
+  });
+
   it.each(['send', 'reply'] as const)('durable automatic %s reuses a protected receipt at provider boundary', async method => {
     const store = new ProtectedResultStore(config.session.dataDir);
     const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
@@ -137,17 +184,17 @@ describe('worker final-output topic transport', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['delivered', 'unknown', 'auxiliary', 'other-turn'] as const)('automatic final checks exact protected completion (%s)', async mode => {
+  it.each(['delivered', 'pending', 'unknown', 'auxiliary', 'other-turn'] as const)('automatic final checks exact protected completion (%s)', async mode => {
     const store = new ProtectedResultStore(config.session.dataDir);
     const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
       turnId: mode === 'other-turn' ? 'om_another' : 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId,
       ...(mode === 'auxiliary' ? { responseKind: 'auxiliary' as const } : {}) };
     store.begin(context, 'automatic_fixture', 'a'.repeat(64));
     store.update(context, 'automatic_fixture', { message: { messageId: 'om_protected_primary', kind: 'primary' } });
-    store.update(context, 'automatic_fixture', { status: mode === 'unknown' ? 'unknown' : 'delivered' });
+    store.update(context, 'automatic_fixture', { status: mode === 'unknown' ? 'unknown' : mode === 'pending' ? 'pending' : 'delivered' });
     const result = await final(undefined, () => true, 'SYNTHETIC_DUPLICATE_BODY');
-    expect(result.owned).toBe(true);
-    expect(mocks.reply).toHaveBeenCalledTimes(mode === 'delivered' ? 0 : 1);
+    expect(result.owned).toBe(!['pending', 'unknown'].includes(mode));
+    expect(mocks.reply).toHaveBeenCalledTimes(['delivered', 'pending', 'unknown'].includes(mode) ? 0 : 1);
     if (mode === 'delivered') expect(result.messageId).toBe('om_protected_primary');
   });
 
@@ -820,7 +867,7 @@ it.each([1, 2])('completion during topic lookup %s prevents an automatic duplica
 it.each(['send', 'reply'] as const)('restored durable %s checks exact protected scope at provider boundary', async method => {
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
-    for (const mode of ['completed', 'ordinary', 'auxiliary', 'unknown', 'other-session', 'other-turn'] as const) {
+    for (const mode of ['completed', 'ordinary', 'auxiliary', 'pending', 'unknown', 'other-session', 'other-turn'] as const) {
       mocks.create.mockClear(); mocks.reply.mockClear();
       const store = new ProtectedResultStore(config.session.dataDir);
       const turn = `om_restore_${method}_${mode}`;
@@ -840,8 +887,13 @@ it.each(['send', 'reply'] as const)('restored durable %s checks exact protected 
       const result = await deliverDurableLarkOutbox(restored, { attempt, signal: new AbortController().signal },
         { sendMessage, replyMessage }, { beforeEffect: async () => {
           await Promise.resolve(); vi.setSystemTime(new Date(Date.now() + 1000));
-          store.update(context, `restore_${mode}`, { status: mode === 'unknown' ? 'unknown' : 'delivered' });
+          store.update(context, `restore_${mode}`, { status: mode === 'pending' ? 'pending' : mode === 'unknown' ? 'unknown' : 'delivered' });
         } });
+      if (mode === 'pending' || mode === 'unknown') {
+        expect(result).toEqual({ kind: 'ambiguous', error: 'protected_final_delivery_uncertain' });
+        expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.reply).not.toHaveBeenCalled();
+        continue;
+      }
       expect(result.kind).toBe('delivered');
       if (result.kind !== 'delivered') throw new Error('Expected durable receipt');
       expect(result.receipt.providerMessageId).toBe(mode === 'completed' ? 'om_restored_protected' : 'om_sent');

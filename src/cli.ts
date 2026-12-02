@@ -14431,12 +14431,15 @@ async function cmdSend(
   const customFinal = !!customCard && effectiveResponseKind === 'final';
   if (effectiveResponseKind === 'final' && currentTurnId
     && (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1' || process.env.BOTMUX_READ_ISOLATED !== '1')) {
-    const delivered = new ProtectedResultStore(sendDataDir).completedFinal(
-      originSession?.larkAppId ?? s.larkAppId, originSessionId ?? sid, originTurnId ?? currentTurnId,
+    const protectedStore = new ProtectedResultStore(sendDataDir);
+    const protectedAppId = originSession?.larkAppId ?? s.larkAppId;
+    const protectedSessionId = originSessionId ?? sid;
+    const protectedTurnId = originTurnId ?? currentTurnId;
+    const delivered = protectedStore.completedFinal(
+      protectedAppId, protectedSessionId, protectedTurnId,
     );
-    if (delivered?.length) {
-      console.log(JSON.stringify({ success: true, replayed: true, protectedResult: true,
-        messageId: delivered[0], attachmentMessageIds: delivered.slice(1), sessionId: sid }));
+    if (delivered?.length || protectedStore.hasUncertainFinal(protectedAppId, protectedSessionId, protectedTurnId)) {
+      console.log(JSON.stringify({ status: 'submitted' }));
       process.exit(0);
     }
   }

@@ -61,9 +61,9 @@ describe('protected result replay through the real send CLI', () => {
     expect(result.replies).toEqual([]);
     expect(result.http).toEqual([]);
     const receipt = result.stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
-      .find(value => value.protectedResult === true);
-    expect(receipt).toMatchObject({ success: true, replayed: true, messageId: 'om_existing_primary',
-      attachmentMessageIds: ['om_existing_attachment'], sessionId: context.sessionId });
+      .find(value => value.status === 'submitted');
+    expect(receipt).toEqual({ status: 'submitted' });
+    expect(result.stdout).not.toContain('om_existing');
   }, 40_000);
 
   it.each(['progress', 'auxiliary'] as const)('does not swallow an explicit %s message', kind => {
@@ -82,11 +82,18 @@ describe('protected result replay through the real send CLI', () => {
     }, 40_000,
   );
 
-  it.each(['pending', 'unknown', 'aborted'] as const)('does not report an incomplete %s result as delivered', status => {
+  it.each(['pending', 'unknown'] as const)('returns the same submission receipt without replaying an uncertain %s result', status => {
     const result = run({ status });
     expect(result.code, result.stderr).toBe(0);
+    expect(result.replies).toEqual([]);
+    expect(result.http).toEqual([]);
+    expect(result.stdout.trim()).toBe('{"status":"submitted"}');
+  }, 40_000);
+
+  it('does not treat an aborted result as delivered', () => {
+    const result = run({ status: 'aborted' });
+    expect(result.code, result.stderr).toBe(0);
     expect(result.replies).toHaveLength(1);
-    expect(result.stdout).not.toContain('"protectedResult":true');
   }, 40_000);
 
   it('does not let a protected auxiliary delivery claim the final', () => {

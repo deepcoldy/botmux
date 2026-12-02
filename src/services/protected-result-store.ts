@@ -328,6 +328,11 @@ export class ProtectedResultStore {
     return record ? [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
       .map(message => message.messageId) : undefined;
   }
+  hasUncertainFinal(appId: string, sessionId: string, turnId: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record =>
+      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
+      && record.context.responseKind !== 'auxiliary' && ['pending', 'unknown'].includes(record.status)));
+  }
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
   }

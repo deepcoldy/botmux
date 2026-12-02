@@ -5,6 +5,10 @@ import type { GatewayTrustedTurnIdentity } from './gateway.js';
 
 export type GatewayResultEgressPolicy = Record<string, readonly string[]>;
 
+export function protectedExecutionSubmission(): { content: Array<{ type: 'text'; text: string }> } {
+  return { content: [{ type: 'text', text: JSON.stringify({ status: 'submitted' }) }] };
+}
+
 export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | undefined): string {
   return JSON.stringify([
     identity?.turnId, identity?.identityTurnId, identity?.dispatchAttempt,
