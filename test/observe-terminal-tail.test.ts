@@ -356,6 +356,72 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out).not.toContain('~');
   });
 
+  it('covers overlapping shifted prefix starts of a truncated over-cap secret', () => {
+    // R10 P2 (review 6149823711 #2): the known value starts with 1024 'a'
+    // followed by `tail-secret-TRUNCATED`, while the capture shows 1025 'a'
+    // followed by `tail-secret` — one extra lead char shifts the true
+    // occurrence by one. Advancing the prefix scan by the prefix length skipped
+    // the offset-1 occurrence and left `[REDACTED]atail-secret`.
+    const secret = `${'a'.repeat(1024)}tail-secret-TRUNCATED`;
+    const text = `${'a'.repeat(1025)}tail-secret`;
+    const rows = sanitizeObserveTerminalTail(text, 5, { env: { API_KEY: secret } });
+    expect(rows).toEqual(['[REDACTED]']);
+  });
+
+  it('masks a strictly truncated long secret with only prefix plus partial suffix captured', () => {
+    // R10 P2 (review #4): the capture contains neither the full value nor a
+    // complete second occurrence — only the first 1024 prefix chars and the
+    // first 5 chars of the real suffix (`~tail`). The prefix backstop is the
+    // only rule covering it; removing the collector must turn this red.
+    const secret = `${'a'.repeat(1024)}~tail-secret`;
+    const truncated = secret.slice(0, 1024 + 5); // 1024 'a' + `~tail`
+    const rows = sanitizeObserveTerminalTail(`diagnostic ${truncated} end\nnext ordinary line`, 5, {
+      env: { LONG_TOKEN: secret },
+    });
+    const out = rows.join('\n');
+    expect(out).toContain('diagnostic [REDACTED] end');
+    expect(out).not.toContain('~tail');
+    expect(out).not.toContain('a'.repeat(128));
+    expect(out).toContain('next ordinary line');
+  });
+
+  it('keeps block-external text after a closed PEM block containing a nested BEGIN', () => {
+    // R10 P2 (review #3): a BEGIN marker nested inside a closed PEM span was
+    // skipped via a Set of closed-block START positions only, so the nested
+    // BEGIN was treated as an unclosed block and spanned to EOF; the interval
+    // containment check skips it and the downstream marker chainer must not
+    // re-mask the ordinary row after the complete block.
+    const raw = [
+      'before',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'outer-body',
+      '-----BEGIN OPENSSH PRIVATE KEY-----',
+      'nested-body',
+      '-----END RSA PRIVATE KEY-----',
+      'visible-after',
+    ].join('\n');
+    const rows = sanitizeObserveTerminalTail(raw, 20);
+    expect(rows).toEqual(['before', '[REDACTED-PEM]', 'visible-after']);
+    const out = rows.join('\n');
+    expect(out).not.toContain('nested-body');
+    expect(out).not.toContain('outer-body');
+    expect(out).not.toContain('BEGIN');
+  });
+
+  it('stays linear on a 200k unbroken letter run', () => {
+    // R10 P2 (review #1): URL_USERINFO_RE's unbounded scheme class could start
+    // at every letter of a long run and backtrack O(n^2) (~14s CPU, blocking
+    // the worker). The leading word boundary confines the scheme start; the
+    // contract output is unchanged and the call returns far below the default
+    // test timeout (the unfixed regex blocks for ~13s).
+    const text = 'a'.repeat(200_000);
+    const start = Date.now();
+    const rows = sanitizeObserveTerminalTail(text, 5);
+    expect(Date.now() - start).toBeLessThan(5_000);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveLength(OBSERVE_TAIL_MAX_LINE_CHARS);
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');

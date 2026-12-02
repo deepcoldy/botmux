@@ -107,8 +107,12 @@ const CREDENTIAL_ASSIGNMENT_RE =
   /(\b(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi;
 
 /** URL userinfo (`scheme://user:secret@host`). Keeps scheme/user, hides the
- *  password component. */
-const URL_USERINFO_RE = /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g;
+ *  password component. The leading `\b` is load-bearing for linearity: without
+ *  it the scheme class `[A-Za-z][A-Za-z0-9+.-]*` can start at every letter of
+ *  a long unbroken run, greedily consume to EOF and backtrack O(n) lengths at
+ *  each start — an O(n^2) stall measured at ~14s on 200k `a`. A real URL is
+ *  always preceded by a non-word boundary (space, quote, `(`, `>`, start). */
+const URL_USERINFO_RE = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g;
 
 /** A complete PEM private-key block. `BLOCK` covers PGP's `PRIVATE KEY BLOCK`
  *  marker, which the failure sanitizer also accepts. */
@@ -216,6 +220,27 @@ interface EnvNeedles {
   long: string[];
 }
 
+/**
+ * Return the closed PEM span containing `pos`, if any. Closed PEM matches are
+ * disjoint and emitted by `matchAll` in ascending start order, so the last
+ * span whose `start <= pos` is the only candidate that can contain `pos`.
+ * Interval containment (rather than a Set of block-start positions) is required
+ * for a BEGIN marker nested inside an already-closed block: a start-only lookup
+ * treats the nested BEGIN as a genuine unclosed block and spans to EOF,
+ * deleting diagnostic text after the outer block.
+ */
+function findClosedPemContaining(pos: number, closed: readonly RedactionSpan[]): RedactionSpan | undefined {
+  let lo = 0;
+  let hi = closed.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (closed[mid]!.start <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  const candidate = closed[lo - 1];
+  return candidate !== undefined && pos < candidate.end ? candidate : undefined;
+}
+
 /** Build the bounded list of env-value mask needles. Pure and deterministic. */
 function envNeedles(env: Record<string, string | undefined> | undefined): EnvNeedles {
   const needles: EnvNeedles = { exact: [], long: [] };
@@ -261,11 +286,20 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
  * preserved. This replaces a generic `\S*`/character-class extension that
  * either leaked suffix chars outside its class or swallowed neighboring
  * diagnostics.
+ *
+ * Prefix occurrences are scanned at EVERY start (advance by one, not by the
+ * prefix length): a capture can contain a shifted/extra run of the prefix's
+ * repeated lead character — e.g. the known value starts with 1024 `a` while
+ * the capture shows 1025 `a` followed by the real suffix — and the occurrence
+ * offset by one is the one whose continuation aligns with the value. The
+ * longest-wins merger unions the overlapping covers. `addSpan` returns false
+ * once the global span budget is exhausted; the collector then stops scanning
+ * immediately instead of burning CPU on matches that will never be applied.
  */
 function collectPrefixBackstopSpans(
   text: string,
   longValues: readonly string[],
-  addSpan: (span: RedactionSpan) => void,
+  addSpan: (span: RedactionSpan) => boolean,
 ): void {
   for (const value of longValues) {
     const prefix = value.slice(0, ENV_NEEDLE_MAX_LEN);
@@ -278,8 +312,8 @@ function collectPrefixBackstopSpans(
       while (end < text.length && end - at < value.length && text[end] === value[end - at]) {
         end += 1;
       }
-      addSpan({ start: at, end, marker: REDACTED });
-      from = at + prefix.length;
+      if (!addSpan({ start: at, end, marker: REDACTED })) return;
+      from = at + 1;
     }
   }
 }
@@ -301,7 +335,7 @@ function collectPrefixBackstopSpans(
 function collectWrappedEnvSpans(
   text: string,
   exact: readonly string[],
-  addSpan: (span: RedactionSpan) => void,
+  addSpan: (span: RedactionSpan) => boolean,
 ): void {
   const prefixes = new Map<string, string[]>();
   let entries = 0;
@@ -340,8 +374,8 @@ function collectWrappedEnvSpans(
       if (!suffix) continue;
       // First fragment = last k chars of row i; second = first suffix.length
       // chars of row i+1. Both are exact pieces of the wrapped secret.
-      addSpan({ start: rowStarts[i]! + row.length - k, end: rowStarts[i]! + row.length, marker: REDACTED });
-      addSpan({ start: rowStarts[i + 1]!, end: rowStarts[i + 1]! + suffix.length, marker: REDACTED });
+      if (!addSpan({ start: rowStarts[i]! + row.length - k, end: rowStarts[i]! + row.length, marker: REDACTED })) return;
+      if (!addSpan({ start: rowStarts[i + 1]!, end: rowStarts[i + 1]! + suffix.length, marker: REDACTED })) return;
       // Longest matching fragment handled; shorter prefixes cannot match again.
       break;
     }
@@ -396,18 +430,24 @@ export function sanitizeObserveTerminalTail(
     const spans: RedactionSpan[] = [];
     let spanCount = 0;
     let budgetExceeded = false;
-    const addSpan = (span: RedactionSpan): void => {
+    // Returns false once the hard span budget is exhausted. Every collector
+    // must treat that as "stop scanning now": the fail-closed whole-capture
+    // redaction is already decided, and continuing matchAll/indexOf scans on a
+    // hostile input would keep the worker event loop blocked for seconds.
+    const addSpan = (span: RedactionSpan): boolean => {
       if (spanCount >= MAX_COLLECTED_SPANS) {
-        // Collection is bounded; the caller fails closed by redacting all.
         budgetExceeded = true;
-        return;
+        return false;
       }
       spans.push(span);
       spanCount += 1;
+      return true;
     };
     const addRegexSpans = (re: RegExp, marker: string, secretGroup?: number): void => {
+      if (budgetExceeded) return;
       re.lastIndex = 0;
       for (const match of clean.matchAll(re)) {
+        if (budgetExceeded) break;
         const base = match.index ?? 0;
         if (secretGroup !== undefined && match[secretGroup] !== undefined) {
           // Rules that keep a label/prefix (`NAME=`, `scheme://user:`) only
@@ -420,52 +460,59 @@ export function sanitizeObserveTerminalTail(
     };
 
     // PEM spans are collected on the same original text. Closed blocks define
-    // complete PEM regions; the greedy unterminated regex (`...[\s\S]*$`) also
-    // yields a spurious whole-tail match starting at a closed block's BEGIN,
-    // so drop unclosed matches whose start lies inside a closed PEM span.
+    // complete PEM regions; a BEGIN marker nested inside a closed block is part
+    // of that region and must not start a greedy-to-EOF unclosed span.
     const pemClosedSpans: RedactionSpan[] = [];
     PEM_BLOCK_RE.lastIndex = 0;
     for (const match of clean.matchAll(PEM_BLOCK_RE)) {
+      if (budgetExceeded) break;
       const base = match.index ?? 0;
       const span: RedactionSpan = { start: base, end: base + match[0].length, marker: REDACTED_PEM };
       pemClosedSpans.push(span);
       addSpan(span);
     }
-    const closedBeginStarts = new Set(pemClosedSpans.map(s => s.start));
-    // The greedy unterminated regex (`...[\s\S]*$`) yields only one match from
-    // the FIRST begin (it consumes to EOF), which may belong to a closed block.
-    // Instead scan every PEM begin marker, skip those inside closed spans, and
-    // cover from the first genuinely unclosed begin to EOF — equivalent to the
-    // old sequential PEM_UNCLOSED pass after closed blocks were masked, but in
-    // original coordinates so the span merger can coordinate with env needles.
-    const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
-    pemBeginRe.lastIndex = 0;
+    // Scan every PEM begin marker; skip those contained in a closed span
+    // (including the closed block's own BEGIN at its start and any nested
+    // BEGIN). Cover from the first genuinely unclosed begin to EOF. This is
+    // equivalent to the old sequential PEM_UNCLOSED pass after closed blocks
+    // were masked, but in original coordinates so the span merger can
+    // coordinate with env needles.
     let firstUnclosedPemStart = -1;
-    for (const match of clean.matchAll(pemBeginRe)) {
-      const base = match.index ?? 0;
-      if (closedBeginStarts.has(base)) continue;
-      if (firstUnclosedPemStart === -1) firstUnclosedPemStart = base;
+    if (!budgetExceeded) {
+      const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
+      pemBeginRe.lastIndex = 0;
+      for (const match of clean.matchAll(pemBeginRe)) {
+        const base = match.index ?? 0;
+        if (findClosedPemContaining(base, pemClosedSpans) !== undefined) continue;
+        if (firstUnclosedPemStart === -1) firstUnclosedPemStart = base;
+      }
     }
     if (firstUnclosedPemStart !== -1) {
       addSpan({ start: firstUnclosedPemStart, end: clean.length, marker: REDACTED_PEM });
     }
 
-    for (const shape of TOKEN_SHAPES) addRegexSpans(shape, REDACTED);
-    addRegexSpans(CREDENTIAL_ASSIGNMENT_RE, REDACTED, 1);
-    addRegexSpans(URL_USERINFO_RE, REDACTED, 1);
-    for (const needle of needles.exact) {
-      addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    if (!budgetExceeded) {
+      for (const shape of TOKEN_SHAPES) addRegexSpans(shape, REDACTED);
+      addRegexSpans(CREDENTIAL_ASSIGNMENT_RE, REDACTED, 1);
+      addRegexSpans(URL_USERINFO_RE, REDACTED, 1);
+      for (const needle of needles.exact) {
+        if (budgetExceeded) break;
+        addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+      }
+      for (const needle of needles.long) {
+        if (budgetExceeded) break;
+        addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+      }
+      // Prefix backstop for truncated over-cap values, extended along the real
+      // env value suffix rather than a generic character class.
+      collectPrefixBackstopSpans(clean, needles.long, addSpan);
     }
-    for (const needle of needles.long) {
-      addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    if (!budgetExceeded) {
+      // Cross-line hard wraps of short env secrets derive fragment spans from
+      // the original text here, so the longest-wins merge beats a short
+      // overlapping env needle that would otherwise destroy the reconstruction.
+      collectWrappedEnvSpans(clean, needles.exact, addSpan);
     }
-    // Prefix backstop for truncated over-cap values, extended along the real
-    // env value suffix rather than a generic character class.
-    collectPrefixBackstopSpans(clean, needles.long, addSpan);
-    // Cross-line hard wraps of short env secrets derive fragment spans from the
-    // original text here, so the longest-wins merge beats a short overlapping
-    // env needle that would otherwise destroy the reconstruction prefix.
-    collectWrappedEnvSpans(clean, needles.exact, addSpan);
 
     if (budgetExceeded) {
       // Span budget exhausted: some matches were not collected. Fail closed by
@@ -477,11 +524,18 @@ export function sanitizeObserveTerminalTail(
 
     // Reuse failure-diagnostic masking for wrapped values, quoted credentials,
     // and signed URL query strings. It chains wrapped rows only for its own
-    // ‹hidden› marker, so re-run the same heuristics for this module's
-    // placeholders: a token/env secret masked on one row must not re-appear as
+    // ‹hidden› marker, so re-run the same heuristics for this module's generic
+    // placeholder: a token/env secret masked on one row must not re-appear as
     // a token-shaped continuation on the next. Normalize remaining tabs after.
+    //
+    // `[REDACTED-PEM]` is deliberately NOT fed to the row-continuation chainer:
+    // every PEM marker here comes from a span that already covers the whole
+    // region in original coordinates — a closed block through its END row, or a
+    // genuinely unclosed BEGIN through EOF. The row after a standalone PEM
+    // marker is therefore block-external diagnostic text; chaining would
+    // over-redact it (e.g. `visible-after` matching the token-tail shape).
     clean = maskFailureText(clean);
-    clean = maskWrappedRowsForMarkers(clean, [REDACTED_PEM, REDACTED]).replace(/\t/g, ' ');
+    clean = maskWrappedRowsForMarkers(clean, [REDACTED]).replace(/\t/g, ' ');
 
     // ── Step 3: split, clip to the recent window, enforce output budgets ────
     const rows = clean.split('\n').map(row => row.trimEnd());
