@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { logger } from '../utils/logger.js';
-import type { Session } from '../types.js';
+import type { FrozenSessionReplyTarget, Session } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 
 export interface GuidanceTurn {
@@ -11,6 +11,10 @@ export interface GuidanceTurn {
   answer: string;
   draft: string;
   published?: string;
+  askedAt?: number;
+  answeredAt?: number;
+  history?: boolean;
+  target?: FrozenSessionReplyTarget;
 }
 
 export interface GuidanceMessage {
@@ -28,6 +32,7 @@ interface RecordData extends TopicContext {
   revision: string;
   error?: string;
   pending?: string;
+  pendingHistoryAt?: number;
 }
 
 export interface GuidanceView extends RecordData {
@@ -39,15 +44,15 @@ export interface GuidanceView extends RecordData {
 
 export interface GuidanceIo {
   context(): Promise<TopicContext>;
-  generate(prompt: string): Promise<{ answer: string; draft: string }>;
-  publish(draft: string, id: string): Promise<string>;
+  generate(prompt: string): Promise<{ answer: string; draft: string; target?: FrozenSessionReplyTarget }>;
+  publish(draft: string, id: string, target?: FrozenSessionReplyTarget): Promise<string>;
   conversation(): Promise<GuidanceMessage[]>;
 }
 
 const running = new Set<string>();
 export async function privateGuidance(dir: string, session: Session, input: unknown, io: GuidanceIo): Promise<GuidanceView> {
-  const body = input as Partial<Record<'op'|'text'|'revision', unknown>> | null;
-  if (!body || !['open', 'inspect', 'ask', 'publish'].includes(String(body.op))) throw new Error('操作无效');
+  const body = input as Partial<Record<'op'|'text'|'revision'|'turnId', unknown>> | null;
+  if (!body || !['open', 'inspect', 'ask', 'publish', 'append', 'publish-answer'].includes(String(body.op))) throw new Error('操作无效');
   if (!session.larkAppId || session.chatType === 'p2p' || !session.chatId.startsWith('oc_') || session.cliId !== 'codex-app') {
     throw new Error('请选择飞书群里的 Codex App 会话');
   }
@@ -65,6 +70,7 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   if (record.pending && !running.has(file)) {
     record.error = '上次内部对话中断，请重新发送。';
     delete record.pending;
+    delete record.pendingHistoryAt;
     record.revision = randomUUID();
     save(record);
   }
@@ -77,13 +83,15 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   }
   if (body.op === 'open') return view();
   if (running.has(file) || body.revision !== record.revision) throw new Error('会话已更新，请刷新后重试');
-  if (body.op === 'publish') {
-    const turn = record.turns.at(-1);
-    if (!turn || !turn.draft.trim() || record.error) throw new Error('请先取得可公开的答复');
+  if (body.op === 'publish' || body.op === 'publish-answer') {
+    const selected = body.op === 'publish-answer';
+    const turn = selected ? record.turns.find(t => t.history && t.id === body.turnId) : record.turns.at(-1);
+    const content = selected ? turn?.answer : turn?.draft;
+    if (!turn || !content?.trim()) throw new Error('找不到可发送的回答');
     if (turn.published) return view();
     running.add(file);
     try {
-      turn.published = await io.publish(turn.draft, turn.id);
+      turn.published = await io.publish(content, turn.id, turn.target);
       record.revision = randomUUID();
       save(record);
     } finally { running.delete(file); }
@@ -93,17 +101,21 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   const text = body.text.trim();
   record.revision = randomUUID();
   record.pending = text;
+  const askedAt = Date.now();
+  if (body.op === 'append') record.pendingHistoryAt = askedAt;
   delete record.error;
   save(record);
   running.add(file);
   void (async () => {
     try {
       const result = await io.generate(text);
-      record.turns.push({ input: text, ...result, id: randomUUID() });
+      record.turns.push({ input: text, ...result, id: randomUUID(),
+        ...(body.op === 'append' ? { history: true, askedAt, answeredAt: Date.now() } : {}) });
     } catch {
       record.error = '本轮未完成，请检查原话题及 Codex 会话后重新发送。';
     } finally {
       delete record.pending;
+      delete record.pendingHistoryAt;
       record.revision = randomUUID();
       try { save(record); } finally { running.delete(file); }
     }

@@ -4,13 +4,14 @@ import { getBot, getBotBrand } from '../bot-registry.js';
 import { config } from '../config.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
 import { botOneShotEnv } from '../core/session-env-resolve.js';
+import { resolveSessionReplyTarget } from '../core/reply-target.js';
 import { triggerSessionTurn } from '../core/trigger-session.js';
 import { findActiveBySessionId, getActiveSessionsRegistry, publishDutyReply } from '../core/worker-pool.js';
 import { resolveDashboardAdminOpenIds } from '../dashboard/dashboard-admins.js';
 import { getMessageDetail, resolveUserUnionId } from '../im/lark/client.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { extractAuthoredMessageText, extractCardContent } from '../im/lark/message-parser.js';
-import type { Session } from '../types.js';
+import type { FrozenSessionReplyTarget, Session } from '../types.js';
 import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { codexSessionsRootFromRolloutPath } from './codex-transcript.js';
@@ -27,24 +28,22 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   }
 
   const request = body as { op?: unknown; text?: unknown } | null;
-  if (request?.op === 'summary' || request?.op === 'append') {
+  if (request?.op === 'summary') {
     if (session.cliId !== 'codex-app' || session.chatType === 'p2p' || !session.chatId.startsWith('oc_')) {
       throw new Error('请选择 Codex App 群会话');
-    }
-    if (request.op === 'append') {
-      const text = typeof request.text === 'string' ? request.text.trim() : '';
-      if (!text || text.length > 8000) throw new Error('请输入 1 到 8000 字的补充');
-      const result = await dispatchOperatorInput(session, text, 'reply');
-      if (!result.ok) throw new Error(result.error || '未能追加到原会话');
-      return { turnId: result.triggerId };
     }
     return openingQuestion(session);
   }
   return privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session),
-    generate: text => correctOriginalSession(session, text),
+    generate: async text => {
+      if (request?.op !== 'append') return correctOriginalSession(session, text);
+      const result = await dispatchOperatorInput(session, text, 'history');
+      if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
+      return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
+    },
     conversation: () => readPrivateGuidanceMessages(guidanceThread(session)),
-    publish: (draft, id) => publishDutyReply(session.sessionId, draft, id),
+    publish: (draft, id, target) => publishDutyReply(session.sessionId, draft, id, target),
   });
 }
 
@@ -63,39 +62,42 @@ async function openingQuestion(session: Session) {
   };
 }
 
-async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'reply') {
+async function dispatchOperatorInput(session: Session, text: string, mode: 'draft' | 'history') {
   const ds = findActiveBySessionId(session.sessionId);
   const activeSessions = getActiveSessionsRegistry();
   if (!ds || !activeSessions || ds.larkAppId !== session.larkAppId || !ds.session.cliSessionId) {
     throw new Error('原 Codex 会话未就绪');
   }
-  const reply = mode === 'reply';
-  const id = (reply ? 'trg_owner_duty_' : 'trg_duty_') + randomUUID();
+  const history = mode === 'history';
+  const id = (history ? 'trg_duty_history_' : 'trg_duty_') + randomUUID();
   const steer = computeCodexAppSteerable({
     humanSender: true, adopted: !!ds.adoptedFrom, isForeignBot: false, isBotSenderType: false,
     explicitBotSteer: false, substituteTrigger: false, controlRewrite: false,
     messageListener: !!ds.session.messageListenerRun, vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
     vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
   });
-  return triggerSessionTurn({
+  let replyTarget: FrozenSessionReplyTarget | undefined;
+  const result = await triggerSessionTurn({
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
-    envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(reply ? {} : { rawText: text }) },
-    ...(reply ? { actor: 'owner' as const } : {}),
-    instruction: reply ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
+    envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
+    ...(history ? { actor: 'owner' as const } : {}),
+    instruction: history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: reply ? { steer } : { steer, waitForFinalOutput: true, timeoutMs: 300_000 },
+    options: { steer: history ? false : steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
-    stableTurnId: id, operatorMessage: reply ? undefined : text, persistInputHistory: false,
+    stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {
+      if (history) replyTarget = resolveSessionReplyTarget(ds, id);
       if (!ds.session.dutyPrivateTranscript) {
         ds.session.dutyPrivateTranscript = true;
         updateSession(ds.session);
       }
     },
   });
+  return { ...result, replyTarget };
 }
 
 export async function correctOriginalSession(session: Session, text: string) {

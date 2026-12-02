@@ -43,19 +43,33 @@ it('keeps internal turns off the group transport and publishes only the selected
   expect(dispatch.mock.calls[0][0]).toMatchObject({ target: { sessionId: session.sessionId }, options: { steer: true, waitForFinalOutput: true } });
   expect(same.turns[0].input).toBe('internal clue');
   await handlePrivateGuidance(session, { op: 'publish', revision: same.revision }, 'on_staff');
-  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id);
+  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id, undefined);
 });
 
-it('submits a history note as a steerable owner instruction on the selected session with normal final delivery', async () => {
+it('returns history replies to the operator and publishes exactly the earlier answer selected', async () => {
   const session = { sessionId: randomUUID(), chatType: 'group', chatId: 'oc_group', cliId: 'codex-app',
     larkAppId: 'app', cliSessionId: randomUUID() } as Session;
   live.set(session.sessionId, { session, larkAppId: 'app' });
-  dispatch.mockResolvedValueOnce({ ok: true, triggerId: 'accepted' });
-  await expect(handlePrivateGuidance(session, { op: 'append', text: '  a private clue  ' })).resolves.toEqual({ turnId: 'accepted' });
+  const call = (body: object) => handlePrivateGuidance(session, body);
+  const open = async () => {
+    const view = await call({ op: 'open' });
+    if (!('turns' in view)) throw new Error('missing history');
+    return view;
+  };
+  publish.mockClear();
+  for (const answer of ['first private answer', 'second private answer']) {
+    dispatch.mockResolvedValueOnce({ ok: true, output: { content: answer } });
+    await call({ op: 'append', text: 'a private clue', revision: (await open()).revision });
+    await vi.waitFor(async () => expect((await open()).turns.at(-1)?.answer).toBe(answer));
+  }
   const [request, , internal] = dispatch.mock.lastCall!;
   expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
-    instruction: 'a private clue', presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: true } });
-  expect(request.options.waitForFinalOutput).toBeUndefined();
-  expect(internal.stableTurnId).toMatch(/^trg_owner_duty_/);
-  await expect(handlePrivateGuidance(session, { op: 'append', text: '   ' })).rejects.toThrow('补充');
+    presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
+  expect(internal.stableTurnId).toMatch(/^trg_duty_/);
+  expect(publish).not.toHaveBeenCalled();
+  const history = await open();
+  const selected = history.turns[0].id;
+  await call({ op: 'publish-answer', turnId: selected, revision: history.revision });
+  await call({ op: 'publish-answer', turnId: selected, revision: (await open()).revision });
+  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'first private answer', selected, undefined);
 });

@@ -7289,10 +7289,10 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
-      const { op, text, revision } = (await readJsonBody(req, 48_000) ?? {}) as Record<string, unknown>;
-      if (op === 'append' && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const { op, text, revision, turnId } = (await readJsonBody(req, 48_000) ?? {}) as Record<string, unknown>;
+      if ((op === 'append' || op === 'publish-answer') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, revision, ...(authed ? {} : { operatorUnionId }) }),
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, revision, turnId, ...(authed ? {} : { operatorUnionId }) }),
       });
       res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(await upstream.text());

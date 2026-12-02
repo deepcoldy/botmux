@@ -1,4 +1,4 @@
-import { isDutyOwnerTurn } from '../utils/duty-turn.js';
+import { isDutyTurn } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -1215,8 +1215,8 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const promptForSession = (target?: DaemonSession) => {
-    if (ownerActor && isDutyOwnerTurn(triggerId)) {
-      return '这是值班人员对当前任务的引导。沿用原对话，完成下面的要求并直接回复原提问人。可以在答复中使用要求公开的事实。请省略后台引导过程和标明仅供内部使用的信息。\n\n' + req.instruction;
+    if (ownerActor && isDutyTurn(triggerId)) {
+      return '当前轮是值班人员在会话历史中的私下对话。沿用当前任务的上下文，直接用最终回答回复值班人员。由值班人员通过界面按钮决定是否发布。请勿调用 botmux send 或其他飞书发信工具。\n\n' + req.instruction;
     }
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
@@ -1943,7 +1943,7 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId)) ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });

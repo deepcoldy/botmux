@@ -162,3 +162,9 @@
 .user-bridge-config-link:hover {
   text-decoration: underline;
 }
+
+.fh-private-publish {
+  margin: 4px 0 6px 42px;
+  font-size: 12px;
+  color: var(--accent);
+}

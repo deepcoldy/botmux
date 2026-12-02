@@ -126,7 +126,7 @@ import {
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
 
-import { AssistantComposer, useAssistantNotes } from './session-history/AssistantComposer.js';
+import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
 
@@ -1218,6 +1218,7 @@ export function HistoryModal(props: {
   onClose: () => void;
   onLoadMore?: () => void;
   footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1314,6 +1315,7 @@ export function HistoryModal(props: {
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
                 onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
               />
             ) : null}
@@ -3001,9 +3003,11 @@ export function SessionsPage(): React.JSX.Element {
   const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
     && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
-  const historyWithNotes = historyState && assistantNotes?.notes.length ? {
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
     ...historyState,
-    messages: [...historyState.messages, ...assistantNotes.notes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
   } : historyState;
 
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
@@ -3212,11 +3216,24 @@ export function SessionsPage(): React.JSX.Element {
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
         state={historyWithNotes}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">已发到{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
         onClose={closeHistoryModal}
         onLoadMore={loadMoreSessionHistory}
         footer={historyState ? (<>
           {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
-          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} sessionId={assistantSession} />}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}

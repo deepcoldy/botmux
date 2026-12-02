@@ -34,5 +34,5 @@ it('keeps one private conversation per session when its current reply target cha
   const sent = await call({ op: 'publish', revision: latest.revision });
   await call({ op: 'publish', revision: sent.revision });
   expect(io.publish).toHaveBeenCalledTimes(1);
-  expect(io.publish).toHaveBeenCalledWith('public answer', latest.turns[1].id);
+  expect(io.publish).toHaveBeenCalledWith('public answer', latest.turns[1].id, undefined);
 });

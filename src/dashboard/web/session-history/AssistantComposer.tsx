@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isDutyOwnerTurn } from '../../../utils/duty-turn.js';
 import { controlCsrfHeaders } from '../control-csrf.js';
+import type { GuidanceView } from '../../../services/private-guidance.js';
 import type { HistoryMessageItem } from './types.js';
 
 interface Turn {
@@ -55,41 +56,83 @@ export function useAssistantNotes(sessionId: string | undefined, refreshHistory:
   return state?.id === sessionId ? state : undefined;
 }
 
-export function AssistantComposer({ sessionId }: { sessionId: string }) {
-  const [text, setText] = useState('');
+export function usePrivateHistory(sessionId: string | undefined) {
+  const [current, setCurrent] = useState<{ sessionId: string; view: GuidanceView }>();
+  const view = current && current.sessionId === sessionId ? current.view : undefined;
   const [sending, setSending] = useState(false);
-  const [status, setStatus] = useState('');
-  async function send() {
-    if (sending || !text.trim()) return;
+  const [error, setError] = useState('');
+  const generation = useRef(0);
+  const request = useCallback(async (op: 'open' | 'append' | 'publish-answer', data?: {
+    text?: string; turnId?: string; revision?: string;
+  }) => {
+    if (!sessionId) return false;
+    const seq = ++generation.current;
     setSending(true);
-    setStatus('');
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/private-guidance`, {
         method: 'POST', headers: { 'content-type': 'application/json', ...controlCsrfHeaders() },
-        body: JSON.stringify({ op: 'append', text: text.trim() }),
+        body: JSON.stringify({ op, ...data }),
       });
       const result = await response.json();
-      if (!response.ok || !result.turnId) throw new Error(result.error || '发送失败');
-      setText('');
-      setStatus('已提交给原会话');
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : '发送失败');
-    } finally { setSending(false); }
+      if (seq !== generation.current) return false;
+      if (!response.ok) throw new Error(result.error || '请求失败');
+      setCurrent({ sessionId, view: result });
+      setError('');
+      return true;
+    } catch (e) {
+      if (seq === generation.current) setError(e instanceof Error ? e.message : '请求失败');
+      return false;
+    } finally { if (seq === generation.current) setSending(false); }
+  }, [sessionId]);
+  useEffect(() => {
+    setCurrent(undefined);
+    setError('');
+    void request('open');
+    return () => { generation.current++; };
+  }, [request]);
+  useEffect(() => {
+    if (!view?.busy || sending || error) return;
+    const timer = setTimeout(() => void request('open'), 1200);
+    return () => clearTimeout(timer);
+  }, [view, sending, error, request]);
+  const notes: HistoryMessageItem[] = [];
+  function add(id: string, text: string, at: number, assistant = false) {
+    notes.push({ messageId: id, createTime: at, senderType: assistant ? 'app' : 'user',
+      senderName: assistant ? '助手 · 仅后台可见' : '值班人员 · 仅后台可见',
+      msgType: 'text', parts: [{ type: 'text', text }] });
+  }
+  for (const t of view?.turns ?? []) {
+    if (!t.history || !t.askedAt || !t.answeredAt) continue;
+    add(t.id + '-input', t.input, t.askedAt);
+    add(t.id, t.answer, t.answeredAt, true);
+  }
+  if (view?.pending && view.pendingHistoryAt) add('pending-note', view.pending, view.pendingHistoryAt);
+  return { view, notes, sending, error, request };
+}
+
+export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
+  const [text, setText] = useState('');
+  const { view, error, sending, request } = history;
+  const disabled = !view || sending || view.busy;
+  async function send() {
+    if (!view || disabled || !text.trim()) return;
+    if (await request('append', { text: text.trim(), revision: view.revision })) setText('');
   }
   return <div className="user-bridge-composer">
-    <label className="user-bridge-header" htmlFor="history-assistant-input">补充给 AI · 助手将回复原群或话题</label>
+    <label className="user-bridge-header" htmlFor="history-assistant-input">与助手私聊 · 仅后台可见</label>
     <div className="user-bridge-input-row">
       <textarea id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
-        placeholder="给当前 AI 会话补充…" value={text} disabled={sending}
-        onChange={e => setText(e.target.value)} onKeyDown={e => {
+        placeholder="给当前 AI 会话补充…" value={text} disabled={sending && !view?.busy} onChange={e => setText(e.target.value)} onKeyDown={e => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
             e.preventDefault();
             void send();
           }
         }} />
-      <button type="button" className="user-bridge-send-btn" disabled={sending || !text.trim()}
-        onClick={() => void send()}>{sending ? '发送中…' : '发送给助手'}</button>
+      <button type="button" className="user-bridge-send-btn" disabled={disabled || !text.trim()}
+        onClick={() => void send()}>私下发送</button>
     </div>
-    {status && <span role="status">{status}</span>}
+    {(error || view?.error) && <div role="alert">{error || view?.error}
+      <button type="button" onClick={() => void request('open')}>刷新</button></div>}
+    {view?.busy && <span role="status">等待助手的私下回复…</span>}
   </div>;
 }
