@@ -955,7 +955,7 @@ import { isAllowedStuckKeySequence, redactStuckPageTail, stuckScreenTail } from 
 import { turnFailureDiagnostics } from './services/turn-failure-diagnostics.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
-import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven } from './utils/transient-snapshot.js';
+import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven, type TransientSnapshot } from './utils/transient-snapshot.js';
 import { chooseWebTerminalSeed } from './utils/web-terminal-seed.js';
 import {
   mergeHerdrWebSnapshot,
@@ -37379,7 +37379,7 @@ function startScreenUpdates(): void {
   let lastSentActivityRequestAt: number | undefined;
   let lastSentModelRequestSessionId: string | undefined;
   let lastSentAwaySummaryPending = false;
-  let lastTextSnapshotHash = '';
+  let lastPipeFrame: TransientSnapshot | null = null;
   let lastContent = '';
   const permissionNotice = new ClaudePermissionNoticeTracker();
   let permissionCapture: { backend: typeof backend; key: string; expiresAt: number } | undefined;
@@ -37508,7 +37508,7 @@ function startScreenUpdates(): void {
           refreshed = true;
           const capturedPtyActivity = ptyActivity;
           const capturedGridRevision = gridRevision;
-          let textSnapshotHash = lastTextSnapshotHash;
+          let pipeFrame = lastPipeFrame;
           let analyzerSnapshot = lastAnalyzerSnapshot;
           let replaceAnalyzerSnapshot = false;
           let observeSuggestion: (() => void) | undefined;
@@ -37516,7 +37516,11 @@ function startScreenUpdates(): void {
           // from tmux every tick. This eliminates the accumulated-buffer drift
           // that produced duplicated/staircase text in 'text' display mode.
           const suggestionReader = cliAdapter?.promptSuggestion;
-          const pipeText = await snapshotToText(capacityBackend, renderCols, renderRows, { filter: true, ...(suggestionReader ? { cells: true } : {}) });
+          const pipeText = await snapshotToText(capacityBackend, renderCols, renderRows, {
+            filter: true,
+            ...(suggestionReader ? { cells: true } : {}),
+            includeUnfiltered: true,
+          });
           if (!ownsSample()) return null;
           if (pipeText) {
             content = pipeText.content;
@@ -37524,21 +37528,13 @@ function startScreenUpdates(): void {
               const cells = pipeText.cells;
               observeSuggestion = () => promptSuggestions.observe(suggestionReader(cells), screenTurn);
             }
-            // Geometry is part of the frame: the same ANSI re-wrapped on a
-            // resized pane renders different text.
-            const hash = `${pipeText.cols}x${pipeText.rows}:${pipeText.ansi}`;
-            changed = hash !== lastTextSnapshotHash;
-            textSnapshotHash = hash;
-            // Refresh the unfiltered cache that ScreenAnalyzer reads from. Same
-            // tmux call would otherwise need to fire twice per tick.
-            if (changed) {
-              const rawSnap = await snapshotToText(capacityBackend, renderCols, renderRows, { filter: false });
-              if (!ownsSample()) return null;
-              if (rawSnap) {
-                analyzerSnapshot = rawSnap.content;
-                replaceAnalyzerSnapshot = true;
-              }
-            }
+            pipeFrame = { cols: pipeText.cols, rows: pipeText.rows, ansi: pipeText.ansi };
+            // Compare against the frame already committed when this async
+            // capture finishes. A newer sample can return to earlier bytes.
+            changed = !lastPipeFrame || pipeFrame.cols !== lastPipeFrame.cols
+              || pipeFrame.rows !== lastPipeFrame.rows || pipeFrame.ansi !== lastPipeFrame.ansi;
+            analyzerSnapshot = pipeText.unfilteredContent ?? '';
+            replaceAnalyzerSnapshot = true;
             nativeScreen = analyzerSnapshot;
             footerScreen = pipeText.ansi;
           } else if (renderer) {
@@ -37560,7 +37556,7 @@ function startScreenUpdates(): void {
           commitCapture = () => {
             lastSnapshotPtyActivity = capturedPtyActivity;
             lastSnapshotGridRevision = capturedGridRevision;
-            lastTextSnapshotHash = textSnapshotHash;
+            lastPipeFrame = pipeFrame;
             if (replaceAnalyzerSnapshot) lastAnalyzerSnapshot = analyzerSnapshot;
             lastContent = content;
             observeSuggestion?.();
