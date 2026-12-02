@@ -51,6 +51,45 @@ describe('journal app identity', () => {
   });
 });
 
+describe('WorkerOutputJournal.readPending concurrent record removal', () => {
+  // CI run 46771059920 test (1/3) failed on worker-doubao-export: the handoff
+  // ACK path unlinks a journal record between readdir and read, so the
+  // enumeration must skip the vanished (ENOENT) record instead of failing.
+  it('skips a record that vanishes between listing and reading (ENOENT)', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    const first = outputSnapshot(app, { ...output, turnId: 'om_turn_first', lastUuid: 'uuid-first', content: 'first answer' });
+    const second = outputSnapshot(app, { ...output, turnId: 'om_turn_second', lastUuid: 'uuid-second', content: 'second answer' });
+    journal.save(first);
+    journal.save(second);
+    const vanishedPath = join(journal.directory, `${first.id}.json`);
+    const originalRead = (WorkerOutputJournal.prototype as any).read as (path: string) => unknown;
+    vi.spyOn(journal as any, 'read').mockImplementation(function (this: WorkerOutputJournal, path: string) {
+      if (path === vanishedPath) {
+        const error = new Error(`ENOENT: no such file or directory, open '${path}'`) as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return originalRead.call(this, path);
+    });
+    const pending = journal.readPending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].output.content).toBe('second answer');
+  });
+
+  it('still propagates non-ENOENT read failures', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    journal.save(outputSnapshot(app, output));
+    vi.spyOn(journal as any, 'read').mockImplementation(() => {
+      const error = new Error('unsafe_output_journal_record') as NodeJS.ErrnoException;
+      error.code = 'EACCES';
+      throw error;
+    });
+    expect(() => journal.readPending()).toThrow('unsafe_output_journal_record');
+  });
+});
+
 it('preserves the first reply model without changing the final output identity', () => {
   const db = database();
   const first = outputSnapshot(app, { ...output, replyModel: 'gemini-4-carbon-high' });

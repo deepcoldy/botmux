@@ -475,6 +475,7 @@ export function buildPageItems(pages: readonly PalettePageEntry[]): PaletteItem[
       page.id,
     ],
     iconId: page.id,
+    ...(page.parent ? {} : { mainPageId: page.id }),
     primary: { label: t('palette.actionGoto'), href: page.href },
   }));
 }
