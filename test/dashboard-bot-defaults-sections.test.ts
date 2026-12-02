@@ -281,6 +281,30 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     expect(blocked).not.toContain('<details');
   });
 
+  it('SharedBotSandboxAdvice keeps credential-risk copy, enable guidance, and verified state for group-chat reasons', () => {
+    // Restores the security-copy contract merged away from
+    // dashboard-shared-sandbox-advice-ui: the credential-exposure risk line and
+    // the enable path must remain, and the allowedChatGroups reason leg must
+    // still carry the verified CLI state attribute.
+    const shared = {
+      larkAppId: 'cli_demo', cliId: 'claude-code', sandboxMode: 'off',
+      oncallSharedChatCount: 2, allowedUsersCount: 3,
+      localSandboxApplies: true, sandboxCapable: true, sandboxNetworkPolicyPlatform: 'linux',
+    } as unknown as BotDefaultsRow;
+    const render = (bot: Partial<BotDefaultsRow>) =>
+      renderToStaticMarkup(createElement(SharedBotSandboxAdvice, { bot: { ...shared, ...bot } as BotDefaultsRow }));
+
+    const html = render({ cliId: 'claude-code' });
+    expect(html).toContain('群成员可以通过 agent 读到本机凭证');
+    expect(html).toMatch(/开启：在下方选「[^」]+」，新会话生效/);
+
+    const groupHtml = render({ oncallSharedChatCount: 0, allowedUsersCount: 1, allowedChatGroupsCount: 2 });
+    expect(groupHtml).toContain('原因：allowedChatGroups 授权了整群发言');
+    expect(groupHtml).toContain('data-shared-sandbox-advice="verified"');
+    expect(groupHtml).toContain('群成员可以通过 agent 读到本机凭证');
+    expect(groupHtml).toMatch(/开启：在下方选「[^」]+」，新会话生效/);
+  });
+
   it.each(['zh', 'en'] as const)('RoleSection uses distinct Feishu vs WeCom help texts (%s)', async (locale: DashboardLocale) => {
     const roleHelp = async (bot: Record<string, unknown>, kind: 'lark' | 'wecom') => {
       vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });

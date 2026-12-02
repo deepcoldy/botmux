@@ -439,4 +439,26 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     await flushAction(() => cmdToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
   });
+
+  it('AutoStartControls discards an unsaved seed draft when switching Bot with identical default copy', () => {
+    // Isolates the bot.larkAppId dependency of the seed-sync effect: the
+    // dynamic default copy is unchanged across the switch, so only the Bot id
+    // changes. Without that dependency the previous Bot's UNSAVED draft stays
+    // in the editor and could later be saved into the next Bot.
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const element = (appId: string, defaultSeed: string) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, autoStartOnGroupJoinSeedDefault: defaultSeed },
+      putCardPref,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a', '默认文案')); });
+    activeRenderers.push(renderer);
+    const seedInput = () => renderer.root.findByProps({ 'data-input': 'autoJoinSeed' });
+
+    act(() => seedInput().props.onChange({ currentTarget: { value: '只属于 A 的草稿' } }));
+    expect(seedInput().props.value).toBe('只属于 A 的草稿');
+
+    act(() => { renderer.update(element('app_b', '默认文案')); });
+    expect(seedInput().props.value).toBe('默认文案');
+  });
 });
