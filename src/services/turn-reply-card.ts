@@ -769,21 +769,31 @@ export class TurnReplyCardStore {
   /** 按 `settledReplyCardProcess` 处理一张已结束的卡：strip 重绘成不带执行过程区的版本，
    * recall 撤回整张卡。资格在锁内重新判定（见 settledReplyCardProcessAction），中途出了
    * 失败、提问等变化就不动；只重绘、撤回已有的卡，从不新建。撤回失败（超出撤回时限等）
-   * 退化为 strip。返回实际做了什么，没动返回 undefined。 */
+   * 退化为 strip。返回实际做了什么，没动返回 undefined。
+   * 按 recall 的短延迟排上（scheduledFor 为 recall）、锁内却已只该 strip（答复晚到了）时，不在短延迟点
+   * 收起：持锁返回 { deferMs, record }，不碰飞书，由调用方按普通延迟的剩余时间重排。 */
   async settleProcess(key: TurnReplyCardKey, mode: SettledReplyCardProcessMode, io: {
     beforeEffect(): void | Promise<void>;
     render(record: TurnReplyCardRecord): string;
     patch(messageId: string, content: string): Promise<void>;
     recall(messageId: string): Promise<boolean>;
     isWithdrawn(error: unknown): boolean;
-    oncall?: boolean;
-  }): Promise<SettledReplyCardProcessAction | undefined> {
+    oncall?: boolean | ((record: TurnReplyCardRecord) => boolean);
+    scheduledFor?: SettledReplyCardProcessAction;
+    delayMs?: number;
+  }): Promise<SettledReplyCardProcessAction | { deferMs: number; record: TurnReplyCardRecord } | undefined> {
     if (!this.read(key)) return undefined;
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record) return undefined;
-      let action = settledReplyCardProcessAction(record, mode, { oncall: io.oncall });
+      const oncall = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
+      let action = settledReplyCardProcessAction(record, mode, { oncall });
       if (!action) return undefined;
+      if (io.scheduledFor === 'recall' && action !== 'recall' && io.delayMs !== undefined) {
+        const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
+        const remaining = settledAt + io.delayMs - Date.now();
+        if (remaining > 0) return { deferMs: remaining, record };
+      }
       await io.beforeEffect();
       const messageId = record.messageId!;
       const finishLocked = () => {

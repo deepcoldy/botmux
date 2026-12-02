@@ -234,6 +234,25 @@ describe('TurnReplyCardStore.settleProcess', () => {
     expect(await store.settleProcess(key, 'strip', settleIo())).toBe('strip');
   });
 
+  it('defers instead of stripping early when a card scheduled for recall now holds the answer', async () => {
+    await finishWithAnswerInCard();
+    vi.mocked(io.patch).mockClear();
+    const result = await store.settleProcess(key, 'recall', { ...settleIo(), scheduledFor: 'recall', delayMs: 3_600_000 });
+    expect(result).toMatchObject({ deferMs: expect.any(Number) });
+    expect((result as { deferMs: number }).deferMs).toBeGreaterThan(0);
+    expect(io.patch).not.toHaveBeenCalled(); expect(recall).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBeUndefined();
+    // 普通延迟也已到期：照常收起。
+    expect(await store.settleProcess(key, 'recall', { ...settleIo(), scheduledFor: 'recall', delayMs: 0 })).toBe('strip');
+  });
+
+  it('evaluates a function oncall guard against the locked record', async () => {
+    await finishWithAnswerInCard();
+    const seen: string[] = [];
+    expect(await store.settleProcess(key, 'strip', { ...settleIo(), oncall: r => { seen.push(r.turnId); return true; } })).toBeUndefined();
+    expect(seen).toEqual([key.turnId]);
+  });
+
   it('does not touch an oncall card', async () => {
     await finishWithAnswerInCard();
     vi.mocked(io.patch).mockClear();

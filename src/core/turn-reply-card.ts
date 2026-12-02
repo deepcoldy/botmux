@@ -714,8 +714,29 @@ export function __testOnlyClearSettledReplyCardProcessTimers(): void {
   settledProcessTimers.clear();
 }
 
-function inOncallGroup(cfg: ReturnType<typeof getBot>['config'], chatId: string): boolean {
-  return cfg.oncallGroup?.enabled === true && cfg.oncallGroup.chatIds?.includes(chatId) === true;
+const settledProcessInFlight = new Set<Promise<void>>();
+
+/** Test-only: how many timer-fired settles are still running (the timer callback does not await them). */
+export function __testOnlySettledReplyCardProcessInFlight(): number {
+  return settledProcessInFlight.size;
+}
+
+/**
+ * 这张卡算不算 oncall 卡（不收起、不撤回）：当前配置把这个群列为 oncall 群，或这一轮已有成功的
+ * 人工 Oncall 转交请求（卡上挂着「进入人工 Oncall 群」，与发布路径 oncallEnabled 同一口径）。
+ * 读转交记录出错时按 oncall 处理，宁可不动。
+ */
+function settledProcessOncall(
+  cfg: ReturnType<typeof getBot>['config'], key: TurnReplyCardKey,
+  record: import('../services/turn-reply-card.js').TurnReplyCardRecord,
+): boolean {
+  if (cfg.oncallGroup?.enabled === true && cfg.oncallGroup.chatIds?.includes(record.chatId) === true) return true;
+  try {
+    return new OncallGroupStore(config.session.dataDir).getRequest({ appId: key.larkAppId, sessionId: key.sessionId,
+      chatId: record.chatId, messageId: '', questionId: key.turnId, answer: '' })?.status === 'succeeded';
+  } catch {
+    return true;
+  }
 }
 
 /** 立刻按当前配置处理一张卡（资格在存储锁内判定）；配置为 keep、卡不合格都返回 undefined。 */
@@ -729,23 +750,16 @@ export async function runSettledReplyCardProcess(
   const store = new TurnReplyCardStore(config.session.dataDir);
   const record = store.read(key);
   if (!record) return undefined;
-  // 按「撤回」的短延迟排上、到点却不再该撤（比如答复晚到了）：不提前收起，按普通延迟的剩余时间重排。
-  if (scheduledFor === 'recall') {
-    const now = settledReplyCardProcessAction(record, mode, { oncall: inOncallGroup(cfg, record.chatId) });
-    if (now && now !== 'recall') {
-      const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
-      const remaining = settledAt + settings.delayMs - Date.now();
-      if (remaining > 0) { scheduleSettledReplyCardProcess(key, record, remaining); return undefined; }
-    }
-  }
   const beforeEffect = () => {
     if (getBot(key.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   const localContext = localAddressContextForBot(key.larkAppId, sessionWorkingDir(record.sessionId));
   // 与恢复路径一致：已被接受的模型卡重绘时保留它的链接字段。
-  return replayVettedBody([record.finalCard], 'interactive', () => store.settleProcess(key, mode, {
-    beforeEffect,
-    oncall: inOncallGroup(cfg, record.chatId),
+  // 按「撤回」的短延迟排上、到点却不再该撤（答复晚到）：退化判定和剩余时间都在存储锁内按最新记录算，
+  // 不在短延迟点收起，按普通延迟的剩余时间重排。
+  const result = await replayVettedBody([record.finalCard], 'interactive', () => store.settleProcess(key, mode, {
+    beforeEffect, scheduledFor, delayMs: settings.delayMs,
+    oncall: latest => settledProcessOncall(cfg, key, latest),
     render: state => prepareLocalAddressContent(buildTurnReplyCard(state, {
       ...replyCardPresentation(cfg, record.chatId),
       locale: localeForBot(key.larkAppId), canStop: false, workingDir: sessionWorkingDir(record.sessionId),
@@ -757,6 +771,11 @@ export async function runSettledReplyCardProcess(
     recall: id => deleteMessage(key.larkAppId, id, { beforeWrite: beforeEffect, acceptWithdrawn: true }),
     isWithdrawn: error => error instanceof MessageWithdrawnError,
   }));
+  if (typeof result === 'object') {
+    scheduleSettledReplyCardProcess(key, result.record, result.deferMs);
+    return undefined;
+  }
+  return result;
 }
 
 function runSettledReplyCardProcessLogged(key: TurnReplyCardKey, scheduledFor?: SettledReplyCardProcessAction): Promise<void> {
@@ -774,13 +793,15 @@ export function scheduleSettledReplyCardProcess(
   let cfg;
   try { cfg = getBot(key.larkAppId).config; } catch { return; }
   const settings = resolveSettledReplyCardProcess(cfg);
-  const action = settledReplyCardProcessAction(record, settings.mode, { oncall: inOncallGroup(cfg, record.chatId) });
+  const action = settledReplyCardProcessAction(record, settings.mode, { oncall: settledProcessOncall(cfg, key, record) });
   if (!action) return;
   const id = new TurnReplyCardStore(config.session.dataDir).id(key);
   if (settledProcessTimers.has(id)) return;
   const timer = setTimeout(() => {
     settledProcessTimers.delete(id);
-    void runSettledReplyCardProcessLogged(key, action);
+    const running = runSettledReplyCardProcessLogged(key, action);
+    settledProcessInFlight.add(running);
+    void running.finally(() => settledProcessInFlight.delete(running));
   }, delayMs ?? settledReplyCardProcessDelayFor(action, settings));
   timer.unref();
   settledProcessTimers.set(id, timer);
@@ -804,7 +825,7 @@ export async function sweepSettledReplyCardProcess(larkAppId: string): Promise<v
       const key = JSON.parse(readFileSync(join(store.directory, file), 'utf8')) as TurnReplyCardKey;
       if (key.larkAppId !== larkAppId) continue;
       const record = store.read(key);
-      const action = record && settledReplyCardProcessAction(record, settings.mode, { oncall: inOncallGroup(cfg, record.chatId) });
+      const action = record && settledReplyCardProcessAction(record, settings.mode, { oncall: settledProcessOncall(cfg, key, record) });
       if (!record || !action) continue;
       const settledAt = record.completedAtMs ?? record.updatedAtMs ?? record.createdAtMs;
       const remaining = settledAt + settledReplyCardProcessDelayFor(action, settings) - now;

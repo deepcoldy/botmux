@@ -1,13 +1,16 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { config } from '../src/config.js';
 import { getBot } from '../src/bot-registry.js';
 import {
-  __testOnlyClearSettledReplyCardProcessTimers, settleTurnReplyCardTerminal, sweepSettledReplyCardProcess,
+  __testOnlyClearSettledReplyCardProcessTimers, __testOnlySettledReplyCardProcessInFlight,
+  settleTurnReplyCardTerminal, sweepSettledReplyCardProcess,
 } from '../src/core/turn-reply-card.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
@@ -31,10 +34,12 @@ const NOW = 1_000_000_000;
 const answer = '运行时答复';
 
 async function yieldIO() { for (let i = 0; i < 10; i++) await stat(tmpdir()); }
+// 定时器回调不等 settle 跑完（fire-and-forget），所以除了等 p 本身，还要等到点触发的 settle 全部落定。
 async function drain<T>(p: Promise<T>): Promise<T> {
   let done = false; const watched = p.finally(() => { done = true; });
-  for (let i = 0; i < 300 && !done; i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
-  if (!done) throw new Error('clock drain timed out');
+  const settled = () => done && __testOnlySettledReplyCardProcessInFlight() === 0;
+  for (let i = 0; i < 300 && !settled(); i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
+  if (!settled()) throw new Error('clock drain timed out');
   return watched;
 }
 
@@ -174,6 +179,75 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     await drain(vi.advanceTimersByTimeAsync(DELAY));
     expect(deleteMessage).not.toHaveBeenCalled();
     expect(store.read(key)!.processSettled).toBe('stripped');
+  });
+
+  it('does not strip at the short recall point when a late answer lands while the settle waits on the store lock', async () => {
+    setMode('recall', DELAY, 5_000);
+    await terminal('nothing_to_send');
+    // 先算出晚到答复落盘后的记录，再把磁盘还原成「还没有答复」，用来在持锁期间原样写入。
+    const file = (store as any).path(key) as string;
+    const before = readFileSync(file, 'utf8');
+    await store.update(key, { kind: 'final', text: answer, card: buildCanonicalFinalReplyCard({ markdown: answer }), source: 'explicit' }, io);
+    const after = readFileSync(file, 'utf8');
+    writeFileSync(file, before);
+    vi.mocked(updateMessage).mockClear();
+    // 晚到答复持有存储锁、尚未落盘时，短延迟到点：settle 只能排在锁后面等；之后答复落盘、放锁。
+    await drain(withFileLock(file, async () => {
+      await vi.advanceTimersByTimeAsync(5_000 + 1_000);
+      for (let i = 0; i < 20; i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
+      expect(__testOnlySettledReplyCardProcessInFlight()).toBe(1);
+      writeFileSync(file, after);
+    }));
+    expect(deleteMessage).not.toHaveBeenCalled(); expect(updateMessage).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBeUndefined();
+    await drain(vi.advanceTimersByTimeAsync(DELAY));
+    expect(deleteMessage).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBe('stripped');
+  });
+
+  const handOffToHuman = () => {
+    const source = { appId: key.larkAppId, sessionId: key.sessionId, chatId: input.chatId, messageId: 'om_existing', questionId: key.turnId, answer: '' };
+    const oncall = new OncallGroupStore(dir); oncall.registerTurn(key.larkAppId, key.sessionId, key.turnId); oncall.recordSource(source);
+    oncall.claim(source); oncall.finish(source, { status: 'succeeded', openChatId: 'oc_human' }, oncall.getRequest(source)!.attemptId);
+  };
+
+  it('does not recall the card of a turn handed to a human Oncall group', async () => {
+    setMode('recall');
+    handOffToHuman();
+    await terminal('nothing_to_send');
+    await drain(vi.advanceTimersByTimeAsync(DELAY * 2));
+    await drain(sweepSettledReplyCardProcess(key.larkAppId));
+    expect(deleteMessage).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBeUndefined();
+  });
+
+  it('re-checks the Oncall hand-off under the store lock, not before waiting for it', async () => {
+    setMode('strip');
+    await store.update(key, { kind: 'final', text: answer, card: buildCanonicalFinalReplyCard({ markdown: answer }), source: 'explicit' }, io);
+    await terminal();
+    vi.mocked(updateMessage).mockClear();
+    const file = (store as any).path(key) as string;
+    // 到点时卡还没转交人工；settle 排在锁后面等的时候，转交成功落盘。
+    await drain(withFileLock(file, async () => {
+      await vi.advanceTimersByTimeAsync(DELAY + 1_000);
+      for (let i = 0; i < 20; i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
+      expect(__testOnlySettledReplyCardProcessInFlight()).toBe(1);
+      handOffToHuman();
+    }));
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBeUndefined();
+  });
+
+  it('leaves a card alone once its turn was handed to a human Oncall group, even after the group is unlisted', async () => {
+    setMode('strip');
+    handOffToHuman();
+    await store.update(key, { kind: 'final', text: answer, card: buildCanonicalFinalReplyCard({ markdown: answer }), source: 'explicit' }, io);
+    await terminal();
+    vi.mocked(updateMessage).mockClear();
+    await drain(vi.advanceTimersByTimeAsync(DELAY * 2));
+    await drain(sweepSettledReplyCardProcess(key.larkAppId));
+    expect(updateMessage).not.toHaveBeenCalled(); expect(deleteMessage).not.toHaveBeenCalled();
+    expect(store.read(key)!.processSettled).toBeUndefined();
   });
 
   describe('after a daemon restart', () => {
