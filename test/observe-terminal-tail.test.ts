@@ -269,6 +269,19 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out).not.toContain('c'.repeat(128));
   });
 
+  it('lets the longer Bearer span win over a short env scheme needle', () => {
+    // R4 P2: a legitimate env value `AUTH_TYPE=Bearer` made the env-literal
+    // pass replace the scheme word first; the Bearer heuristic then lost its
+    // scheme and the attached token leaked (`[REDACTED] abc.def.ghi-token`).
+    // Overlapping spans must resolve longest-wins so the full
+    // `Bearer <token>` span is masked.
+    const out = sanitizeObserveTerminalTail('Bearer abc.def.ghi-token', 5, {
+      env: { AUTH_TYPE: 'Bearer' },
+    }).join('\n');
+    expect(out).not.toContain('abc.def.ghi-token');
+    expect(out).toContain('REDACTED');
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');

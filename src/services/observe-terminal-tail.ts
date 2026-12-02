@@ -160,6 +160,49 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+interface RedactionSpan {
+  start: number;
+  end: number;
+  /** Placeholder used when this span is the longest covering span. */
+  marker: string;
+}
+
+/**
+ * Apply masking spans computed from the SAME pre-mask text. Multiple rules
+ * overlap (a short env value such as the scheme word `Bearer` sits inside a
+ * longer `Bearer <token>` match; a long env secret can contain a token-shaped
+ * sub-span). Sequential replacements let an earlier short replacement destroy
+ * the context a longer rule needs and leak the longer secret. Overlapping
+ * spans are merged into their covered region and the marker of the longest
+ * span wins, so the longest secret span always covers the overlap. Spans are
+ * applied right-to-left so earlier indices stay valid.
+ */
+function applyLongestWinsRedactions(text: string, spans: readonly RedactionSpan[]): string {
+  if (spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start
+    || (b.end - b.start) - (a.end - a.start));
+  const groups: Array<{ start: number; end: number; marker: string; maxLen: number }> = [];
+  for (const span of sorted) {
+    const len = span.end - span.start;
+    const last = groups[groups.length - 1];
+    if (last && span.start < last.end) {
+      if (len > last.maxLen) {
+        last.marker = span.marker;
+        last.maxLen = len;
+      }
+      if (span.end > last.end) last.end = span.end;
+    } else {
+      groups.push({ start: span.start, end: span.end, marker: span.marker, maxLen: len });
+    }
+  }
+  let out = text;
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    const group = groups[i]!;
+    out = out.slice(0, group.start) + group.marker + out.slice(group.end);
+  }
+  return out;
+}
+
 interface EnvNeedles {
   /** Values that fit the needle cap: matched literally. */
   exact: string[];
@@ -295,35 +338,51 @@ export function sanitizeObserveTerminalTail(
       // Normalize CRLF / lone CR to LF.
       .replace(/\r\n?/g, '\n');
 
-    // ── Step 1b: mask caller-supplied env secrets FIRST, as exact literals ──
-    // These are known values (the worker passes the session env as needles), so
-    // they must be replaced whole before the heuristic shape rules below can
-    // partially rewrite a long value (e.g. a Bearer-shaped prefix) and make
-    // the full needle mismatch and leak its tail. Full/long literals cover
-    // internal spaces and normalized newlines; the prefix loop is a backstop
-    // for captures that truncate a long value mid-secret.
-    const needles = envNeedles(opts?.env);
-    for (const needle of needles.exact) {
-      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
-    }
-    for (const needle of needles.long) {
-      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
-    }
-    for (const prefix of needles.prefix) {
-      clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
-    }
-
-    // ── Step 2: mask heuristic secret shapes on the FULL text (before clipping)
+    // ── Step 2: collect every masking span on the FULL pre-mask text ───────
+    // Env literals (caller-supplied known secrets) and the fixed-shape
+    // heuristics are matched against the same `clean` first; overlapping spans
+    // are resolved longest-wins (applyLongestWinsRedactions) so rule order
+    // cannot let a short replacement shadow a longer secret (e.g. a short env
+    // value `Bearer` inside a longer `Bearer <token>` match, or a long env
+    // secret containing a token-shaped sub-span).
+    // PEM blocks keep their intentional sequential pair: the closed-block
+    // regex runs first so the greedy unterminated-block regex (`...[\s\S]*$`,
+    // which spans to EOF) only covers genuinely cut blocks after the complete
+    // blocks' markers are gone. This must not be collected as a span on the
+    // original text, or its whole-tail match would win longest-span merging.
     clean = clean
       .replace(PEM_BLOCK_RE, REDACTED_PEM)
       .replace(PEM_UNCLOSED_RE, REDACTED_PEM);
-    for (const shape of TOKEN_SHAPES) {
-      shape.lastIndex = 0;
-      clean = clean.replace(shape, REDACTED);
+
+    const needles = envNeedles(opts?.env);
+    const spans: RedactionSpan[] = [];
+    const addRegexSpans = (re: RegExp, marker: string, secretGroup?: number): void => {
+      re.lastIndex = 0;
+      for (const match of clean.matchAll(re)) {
+        const base = match.index ?? 0;
+        if (secretGroup !== undefined && match[secretGroup] !== undefined) {
+          // Rules that keep a label/prefix (`NAME=`, `scheme://user:`) only
+          // redact the secret sub-range after that captured group.
+          spans.push({ start: base + match[secretGroup]!.length, end: base + match[0].length, marker });
+        } else {
+          spans.push({ start: base, end: base + match[0].length, marker });
+        }
+      }
+    };
+    for (const shape of TOKEN_SHAPES) addRegexSpans(shape, REDACTED);
+    addRegexSpans(CREDENTIAL_ASSIGNMENT_RE, REDACTED, 1);
+    addRegexSpans(URL_USERINFO_RE, REDACTED, 1);
+    for (const needle of needles.exact) {
+      addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
     }
-    clean = clean
-      .replace(CREDENTIAL_ASSIGNMENT_RE, `$1${REDACTED}`)
-      .replace(URL_USERINFO_RE, `$1${REDACTED}`);
+    for (const needle of needles.long) {
+      addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    }
+    for (const prefix of needles.prefix) {
+      addRegexSpans(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
+    }
+    clean = applyLongestWinsRedactions(clean, spans);
+
     // A hard line break inside an env secret defeats literal needle matching;
     // reconstruct it from split-point fragments before any clipping.
     clean = maskWrappedEnvNeedles(clean, needles.exact);
