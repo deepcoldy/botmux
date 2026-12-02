@@ -285,7 +285,18 @@ jobs:
       # rather than be retried away (#2464).
       - name: Unit tests (shard ${{ matrix.shard }}/3)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted'
-        run: bun run test -- --shard=${{ matrix.shard }}/3
+        # The self-hosted slots are 32-core hosts with each slot pinned to 8
+        # exclusive cores (CPUAffinity), but os.cpus().length still reports 32,
+        # so Vitest's default worker count oversubscribes the slot ~4x and the
+        # PTY/tmux/CLI integration tests time out under contention. Cap workers
+        # at 6 on self-hosted (headroom for test-spawned tmux/bwrap/node
+        # children); GitHub-hosted runners keep Vitest's default.
+        run: |
+          worker_flag=""
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            worker_flag="--maxWorkers=6"
+          fi
+          bun run test -- --shard=${{ matrix.shard }}/3 $worker_flag
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This

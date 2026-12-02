@@ -45,7 +45,10 @@ describe('unit test shards in ci.yml', () => {
     expect(shardJob.name).toBe(`test (\${{ matrix.shard }}/${count})`);
     const unitSteps = (shardJob.steps ?? []).filter(step => step.run?.includes('--shard='));
     expect(unitSteps).toHaveLength(1);
-    expect(unitSteps[0]!.run).toBe(`bun run test -- --shard=\${{ matrix.shard }}/${count}`);
+    // The shard invocation itself is pinned; the step may append a self-hosted
+    // worker cap (`--maxWorkers=6`) via a shell conditional, so compare the
+    // shard command as a substring rather than the whole multi-line script.
+    expect(unitSteps[0]!.run).toContain(`bun run test -- --shard=\${{ matrix.shard }}/${count}`);
     expect(unitSteps[0]!.name).toBe(`Unit tests (shard \${{ matrix.shard }}/${count})`);
     // A red shard must not cancel the others: their walls are the evidence
     // for the next shard-count decision.

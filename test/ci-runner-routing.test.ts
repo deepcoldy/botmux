@@ -626,3 +626,72 @@ describe.skipIf(process.platform !== 'linux')('.github/actions/setup-bun/action.
     expect(readFileSync(githubPathFile, 'utf8').trim()).toBe(join(fakeHome, '.bun', 'bin'));
   });
 });
+
+describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on self-hosted runners', () => {
+  interface CiStep {
+    name?: string;
+    run?: string;
+  }
+  const testJob = CI.jobs.test as unknown as { steps?: CiStep[] };
+  const shardStep = testJob.steps?.find(step => step.name?.startsWith('Unit tests (shard'));
+
+  it('pins the --maxWorkers=6 conditional to the self-hosted pool in the shard step', () => {
+    expect(shardStep?.run).toBeTruthy();
+    const runScript = shardStep!.run!;
+    // Static guard: the cap is decided from the runner-injected environment.
+    expect(runScript).toContain('${RUNNER_ENVIRONMENT:-}');
+    expect(runScript).toContain('"self-hosted"');
+    expect(runScript).toContain('worker_flag="--maxWorkers=6"');
+    // The cap is only appended inside the self-hosted branch.
+    const selfBranch = runScript.slice(runScript.indexOf('if ['), runScript.indexOf('fi'));
+    expect(selfBranch).toContain('--maxWorkers=6');
+  });
+
+  it('passes --maxWorkers=6 to vitest only when RUNNER_ENVIRONMENT=self-hosted', () => {
+    const sandbox = makeTempDir('botmux-ci-worker-cap-');
+    const fakeBin = join(sandbox, 'bin');
+    mkdirSync(fakeBin);
+    writeExecutable(
+      join(fakeBin, 'bun'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "$BUN_ARGS_LOG"\nexit 0\n`,
+    );
+    // Simulate GitHub's matrix interpolation; the rest is real shell.
+    const script = shardStep!.run!.replaceAll('${{ matrix.shard }}', '1');
+    const pathEnv = `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`;
+    const { RUNNER_ENVIRONMENT: _inheritedRunnerEnv, ...baseEnv } = process.env;
+
+    const probe = (runnerEnv: string | undefined, logFile: string) =>
+      spawnSync('bash', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          ...(runnerEnv === undefined ? {} : { RUNNER_ENVIRONMENT: runnerEnv }),
+          BUN_ARGS_LOG: logFile,
+          PATH: pathEnv,
+        },
+        timeout: 10_000,
+      });
+
+    const selfLog = join(sandbox, 'bun-self.log');
+    const self = probe('self-hosted', selfLog);
+    expect(self.error).toBeUndefined();
+    expect(self.status).toBe(0);
+    const selfArgs = readFileSync(selfLog, 'utf8').trim();
+    expect(selfArgs).toContain('run test -- --shard=1/3');
+    expect(selfArgs).toContain('--maxWorkers=6');
+
+    const hostedLog = join(sandbox, 'bun-hosted.log');
+    const hosted = probe('github-hosted', hostedLog);
+    expect(hosted.error).toBeUndefined();
+    expect(hosted.status).toBe(0);
+    const hostedArgs = readFileSync(hostedLog, 'utf8').trim();
+    expect(hostedArgs).toContain('run test -- --shard=1/3');
+    expect(hostedArgs).not.toContain('--maxWorkers');
+
+    const unsetLog = join(sandbox, 'bun-unset.log');
+    const unset = probe(undefined, unsetLog);
+    expect(unset.error).toBeUndefined();
+    expect(unset.status).toBe(0);
+    expect(readFileSync(unsetLog, 'utf8').trim()).not.toContain('--maxWorkers');
+  });
+});
