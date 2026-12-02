@@ -941,9 +941,26 @@ function isCardSnapshotStale(updateTime: number | undefined, snapshot: CardSnaps
   );
 }
 
+// Resolve an `at` node inside a task title. The platform post shape often puts
+// only the mention placeholder key (`@_user_N`) in `node.user_id` and leaves
+// `user_name` empty; the display name is carried by the message-level mentions
+// list. Unresolved targets are omitted so placeholder keys or open_ids never
+// reach the projected title.
+function taskTitleMention(node: Record<string, unknown>, mentions: readonly HistoryMention[]): string {
+  const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
+  if (inlineName) return `@${inlineName}`;
+  const target = typeof node.user_id === 'string' ? node.user_id.trim() : '';
+  if (!target) return '';
+  if (target.toLowerCase() === 'all') return '@所有人';
+  const known = mentions.find(m => m.key === target
+    || m.id === target || m.openId === target || m.appId === target
+    || m.userId === target || m.unionId === target);
+  return known?.name.trim() ? `@${known.name.trim()}` : '';
+}
+
 // Only project the visible task title. Media keys, unlabelled mentions and
 // unrelated task fields do not belong in the history bubble or quote preview.
-function historyTaskSummary(summary: unknown): string {
+function historyTaskSummary(summary: unknown, mentions: readonly HistoryMention[] = []): string {
   if (!isPlainObject(summary)) return '';
   const { title, content } = resolvePostBody(summary);
   const lines = content.map(paragraph => {
@@ -957,7 +974,7 @@ function historyTaskSummary(summary: unknown): string {
         case 'code_block':
           return typeof node.text === 'string' ? node.text : '';
         case 'at':
-          return typeof node.user_name === 'string' && node.user_name ? '@' + node.user_name : '';
+          return taskTitleMention(node, mentions);
         default:
           return '';
       }
@@ -1128,7 +1145,7 @@ export function buildStructuredHistoryMessage(
       if (isPlainObject(value)) body = value;
     } catch { /* Render just the message kind if the body is unavailable. */ }
     if (msgType === 'todo') {
-      content = historyTaskSummary(body.summary);
+      content = historyTaskSummary(body.summary, mentions);
       parts = [{ type: 'task', summary: content, dueMs: historyAgendaTime(body.due_time) }];
     } else {
       content = typeof body.summary === 'string' ? body.summary.trim() : '';

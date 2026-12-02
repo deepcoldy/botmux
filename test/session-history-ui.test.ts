@@ -9,6 +9,7 @@ import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuote
 import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
 import { store } from '../src/dashboard/web/store.js';
 
@@ -53,12 +54,70 @@ describe('FeishuHistoryView & message renderers', () => {
     const startIso = new Date(Number(start)).toISOString();
     const endIso = new Date(Number(end)).toISOString();
     expect(html).toContain(endIso);
-    if (!task) {
+    // 每行联合断言：标签 + 绑定的 dateTime + 非空且含数字的可见时间文本，
+    // 防止只验证机器可读属性而标签互换、可见时间被清空时测试仍绿。
+    const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const timeLine = (label: string, iso: string) => new RegExp(
+      `${escapeRe(label)}\\s*<time[^>]*\\b(?:dateTime|datetime)="${escapeRe(iso)}"[^>]*>[^<]*\\d[^<]*</time>`,
+    );
+    if (task) {
+      expect(html).toMatch(timeLine(t('sessions.history.taskDue'), endIso));
+    } else {
       expect(html).toContain(startIso);
       // 开始/结束必须分别绑定 start_time/end_time：卡片里开始时间的 dateTime 先于结束时间。
       // 互换两个字段会反转该顺序（变异复验：swap start/end 必须咬红）。
       expect(html.indexOf(startIso)).toBeLessThan(html.indexOf(endIso));
+      expect(html).toMatch(timeLine(t('sessions.history.eventStart'), startIso));
+      expect(html).toMatch(timeLine(t('sessions.history.eventEnd'), endIso));
     }
+  });
+
+  it('restores empty-user_name at mentions in task titles from the message mention list', async () => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const message = buildStructuredHistoryMessage({
+      message_id: 'om_at_task',
+      msg_type: 'todo',
+      body: { content: JSON.stringify({
+        task_id: 'internal-task-key',
+        summary: { title: '', content: [[
+          { tag: 'text', text: '请 ' },
+          { tag: 'at', user_id: '@_user_1', user_name: '' },
+          { tag: 'text', text: ' 审核' },
+        ]] },
+        due_time: '1751364000000',
+      }) },
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+      mentions: [
+        { key: '@_user_1', name: 'Alice', id: { open_id: 'ou_alice_secret' } },
+        { key: '@_user_2', name: 'Bob', id: { open_id: 'ou_bob_secret' } },
+      ],
+    });
+    expect(message.mentions?.map(m => m.name)).toContain('Alice');
+    expect(message.content).toBe('请 @Alice 审核');
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [message] }));
+    expect(html).toContain('@Alice');
+    expect(html).not.toContain('@_user_1');
+    expect(html).not.toContain('ou_alice_secret');
+    expect(html).not.toContain('internal-task-key');
+
+    // 无法解析的 at 节点继续省略：占位 key 与他人 open_id 不得进入标题或 HTML。
+    const unresolved = buildStructuredHistoryMessage({
+      message_id: 'om_at_unresolved',
+      msg_type: 'todo',
+      body: { content: JSON.stringify({
+        summary: { title: '', content: [[
+          { tag: 'text', text: 'ping ' },
+          { tag: 'at', user_id: '@_user_9', user_name: '' },
+          { tag: 'text', text: ' now' },
+        ]] },
+      }) },
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+      mentions: [{ key: '@_user_1', name: 'Alice', id: { open_id: 'ou_alice_secret' } }],
+    });
+    expect(unresolved.content).toBe('ping  now');
+    const html2 = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [unresolved] }));
+    expect(html2).not.toContain('@_user_9');
+    expect(html2).not.toContain('ou_alice_secret');
   });
 
   it('keeps readable parts of an incomplete task and never renders identifiers or unavailable dates', async () => {

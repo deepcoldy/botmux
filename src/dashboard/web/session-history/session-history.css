@@ -893,6 +893,10 @@
   overflow-wrap: anywhere;
 }
 
+.fh-agenda strong {
+  white-space: pre-wrap;
+}
+
 .fh-share-chip {
   display: inline-flex;
   align-items: center;
