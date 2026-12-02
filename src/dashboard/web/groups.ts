@@ -375,14 +375,16 @@ export interface AddBotsReconcilerDeps {
  * This is the cross-chat safety valve: the add-bots reconciler's guards are per-chat, but a
  * server snapshot fetched while reconciling chat-X still carries chat-Y's not-yet-propagated
  * (missing) membership. Committing the whole snapshot would roll Y back; merging just X's row
- * keeps Y optimistic until its own poll converges. The available-bot roster is refreshed from
- * `source` (it carries no per-chat membership, so it cannot cause a rollback). If `source` has
- * no row for `chatId`, `base` is returned unchanged.
+ * keeps Y optimistic until its own poll converges. The merge adopts ONLY the target
+ * chat's row from `source`; the top-level `bots` roster is kept from `base` too
+ * (a stale source roster can omit a bot the newer live roster contains, which would
+ * empty the page's bots ∩ coverage warning). If `source` has no row for `chatId`,
+ * `base` is returned unchanged.
  *
- * Global coverage (`unavailableBotIds`) is deliberately NOT merged from `source`:
- * reconciler polls and manual full refreshes are independent requests, and a late
- * reconciler response can predate a newer full refresh. Coverage stays on the live
- * `base` snapshot and is updated only by the monotonic-generation-guarded full
+ * The global fields `bots` and `unavailableBotIds` are deliberately NOT merged from
+ * `source`: reconciler polls and manual full refreshes are independent requests, and
+ * a late reconciler response can predate a newer full refresh. Both stay on the live
+ * `base` snapshot and are updated only by the monotonic-generation-guarded full
  * refresh commit path.
  */
 export function mergeReconciledChat(
@@ -393,15 +395,17 @@ export function mergeReconciledChat(
   const sourceRow = (source.chats ?? []).find(chat => chat.chatId === chatId);
   if (!sourceRow) return base;
   return {
-    bots: source.bots ?? base.bots,
-    // `unavailableBotIds` is a GLOBAL aggregate owned by the generation-guarded
-    // full-snapshot refresh entry (reloadGroups / refreshUntilSeen). This per-chat
-    // reconciliation merge keeps the live `base` coverage instead of adopting
-    // `source`: a reconciler poll can be an older in-flight response than a newer
-    // full refresh, and adopting its coverage would roll the warning backward in
-    // either direction (a stale failure revives a cleared warning; a stale
-    // recovery clears a newer failure). Optimistic transforms carry coverage
-    // forward synchronously; the next full refresh updates it from the latest matrix.
+    bots: base.bots,
+    // `bots` (global roster) and `unavailableBotIds` (global coverage) are both
+    // owned by the monotonic-generation-guarded full-refresh entry
+    // (reloadGroups / refreshUntilSeen) and stay on the live `base` here. This
+    // per-chat merge adopts ONLY the target chat row from `source`: a reconciler
+    // poll can be an older in-flight response than a newer full refresh, and its
+    // stale global fields would roll the warning backward — stale coverage revives
+    // a cleared warning or clears a newer failure; a stale roster can omit the
+    // failing bot so the page's `bots ∩ unavailableBotIds` warning becomes empty
+    // even though coverage still lists it. Optimistic transforms carry both fields
+    // forward synchronously; the next full refresh updates them from the latest matrix.
     ...(base.unavailableBotIds ? { unavailableBotIds: base.unavailableBotIds } : {}),
     chats: (base.chats ?? []).map(chat => (chat.chatId === chatId ? sourceRow : chat)),
   };

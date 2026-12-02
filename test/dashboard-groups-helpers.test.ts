@@ -874,4 +874,87 @@ describe('unavailableBotIds coverage metadata — survives snapshot transforms',
     });
     expect(coverage).toEqual(['cli_beta']);
   });
+
+  it('mergeReconciledChat keeps the live bots roster when a stale source roster differs', () => {
+    // The top-level bots roster is global state like coverage: a late reconciler
+    // source may predate a bot's re-registration and omit a bot the newer live
+    // roster contains. The per-chat merge must keep base.bots by reference.
+    const live = snapshotWithCoverage(); // bots = [Alpha, Beta], coverage=['cli_beta']
+    const staleSource = {
+      bots: [live.bots[0]], // stale roster: Beta missing (offline at the old poll)
+      chats: [{
+        chatId: 'oc_one',
+        name: 'One',
+        memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+      }],
+      unavailableBotIds: ['cli_beta'],
+    };
+    const merged = mergeReconciledChat(live as any, 'oc_one', staleSource as any);
+    expect(merged.bots).toBe(live.bots);
+    // The page derives the banner as bots ∩ unavailableBotIds (groups-page.tsx).
+    const warningBots = (merged.bots as any[]).filter((bot: any) =>
+      merged.unavailableBotIds?.includes(bot.larkAppId));
+    expect(warningBots.map((bot: any) => bot.larkAppId)).toEqual(['cli_beta']);
+  });
+
+  it('late reconciler response with a stale roster must not hide the coverage warning', async () => {
+    // Sequence from the R4 review: the stale reconciler poll was fetched while Beta
+    // was offline (source.bots lacks Beta); the newer full refresh committed
+    // live bots=[Alpha,Beta] + coverage=['cli_beta'] (Beta back but /api/groups 503);
+    // the stale response commits last. The page's exact warning derivation must
+    // still yield Beta instead of an empty intersection.
+    const fullBots = [
+      { larkAppId: 'cli_alpha', botName: 'Alpha' },
+      { larkAppId: 'cli_beta', botName: 'Beta' },
+    ];
+    const targetRow = () => ({
+      chatId: 'oc_one',
+      name: 'One',
+      memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+    });
+    const fullRefresh: any = {
+      bots: fullBots,
+      chats: [targetRow()],
+      unavailableBotIds: ['cli_beta'],
+    };
+    let live: any = fullRefresh;
+    const commit = createReconciledChatCommitter({
+      getSnapshot: () => live,
+      applySnapshot: (merged: any) => { live = merged; },
+    });
+    const waiters: Array<() => void> = [];
+    const clock = {
+      delay: () => new Promise<void>(resolve => { waiters.push(resolve); }),
+      async tick() {
+        const pending = waiters.splice(0, waiters.length);
+        for (const resolve of pending) resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      },
+    };
+    let resolveOldFetch!: (s: unknown) => void;
+    const oldFetch = new Promise(resolve => { resolveOldFetch = resolve; });
+    const reconciler = createAddBotsReconciler({
+      fetchSnapshot: () => oldFetch as any,
+      delay: clock.delay,
+      isMounted: () => true,
+      commit,
+      delays: [1],
+    });
+    void reconciler.reconcile('oc_one', ['cli_alpha']);
+    await clock.tick(); // pass the delay; the reconciler awaits the deferred fetch
+    expect(live).toBe(fullRefresh);
+    const staleSource: any = {
+      bots: [fullBots[0]], // old roster without Beta
+      chats: [targetRow()],
+      unavailableBotIds: ['cli_beta'],
+    };
+    resolveOldFetch(staleSource);
+    await new Promise(resolve => setTimeout(resolve, 20)); // flush continuation + commit
+    // Exact expression used by GroupsPage to compute the partial-roster banner.
+    const warningBots = live.bots.filter((bot: any) =>
+      live.unavailableBotIds?.includes(bot.larkAppId));
+    expect(warningBots.map((bot: any) => bot.larkAppId)).toEqual(['cli_beta']);
+    expect(live.bots).toBe(fullBots); // newer live roster survives the stale merge
+  });
 });
