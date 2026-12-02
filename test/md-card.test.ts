@@ -1842,6 +1842,54 @@ describe('cardUsageFooterSegment — Claude Code statusline quota (ctx / 5h / 7d
     expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 23% · 5h 21% · 7d 7%');
     expect(cardUsageFooterSegment(usage, 'zh', 'streaming')).toBe('ctx 23% · 5h 21% · 7d 7% · 累计 ↑300K ↓12K');
   });
+
+  it('renders same-source token counts alongside percentage when quota includes contextUsedTokens', () => {
+    const usage = {
+      context: { usedTokens: 265_921 },
+      tokens: { in: 8_100_000, out: 29_200 },
+      turnTokens: { in: 2_700_000, out: 29_200 },
+      quota: { contextPercent: 27, contextUsedTokens: 265_921, contextWindowTokens: 1_000_000, fiveHourPercent: 18 },
+    };
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer')).toBe('ctx 265.9K/1M (27%) · 5h 18%');
+    expect(cardUsageFooterSegment(usage, 'zh', 'streaming'))
+      .toBe('ctx 265.9K/1M (27%) · 5h 18% · 本轮 ↑2.7M ↓29.2K · 累计 ↑8.1M ↓29.2K');
+    // Without windowTokens, still renders `ctx <used> (<pct>%)`
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 27, contextUsedTokens: 265_921 } },
+      'zh',
+    )).toBe('ctx 265.9K (27%)');
+    // Compact hint appends cleanly after token + percent form
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextPercent: 91, contextUsedTokens: 910_000, contextWindowTokens: 1_000_000 } },
+      'zh',
+      'streaming',
+      { compactHintThreshold: 90 },
+    )).toBe('ctx 910K/1M (91%) · 建议压缩');
+  });
+
+  it('renders token-only quota (`contextUsedTokens` without percent/window) without dropping it or falling back to mismatched transcript', () => {
+    // Only contextUsedTokens, no context -> renders `ctx 4.1K` (not null)
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextUsedTokens: 4_096 } },
+      'zh',
+      'footer',
+    )).toBe('ctx 4.1K');
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { contextUsedTokens: 4_096, fiveHourPercent: 18 } },
+      'zh',
+      'footer',
+    )).toBe('ctx 4.1K · 5h 18%');
+
+    // Old/mismatched transcript present -> still renders same-source `ctx 4.1K`, never `上下文 265.9K` or `ctx 4.1K (27%)`
+    const withStaleTranscript = {
+      context: { usedTokens: 265_921, windowTokens: 1_000_000, percentUsed: 27 },
+      tokens: null,
+      quota: { contextUsedTokens: 4_096 },
+    };
+    expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'footer')).toBe('ctx 4.1K');
+    expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'streaming')).toBe('ctx 4.1K');
+    expect(contextOverCompactThreshold(withStaleTranscript, 20)).toBe(false);
+  });
 });
 
 describe('unified diff reply cards', () => {
