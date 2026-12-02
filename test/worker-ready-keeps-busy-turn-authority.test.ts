@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
-import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import {
   isAntigravityIdleComposerScreen,
@@ -196,10 +196,10 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
       expect(h.isPromptReady).toBe(false);
       expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
       expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
-      expect(h.scheduleStructuredStartGraceRecheck).toHaveBeenCalledWith(16_500);
+      expect(h.scheduleStructuredStartGraceRecheck).toHaveBeenCalledWith(STRUCTURED_SUBMIT_START_GRACE_MS - 3_500);
 
       // A swallowed submit expires through the normal bridge lease path.
-      now += 20_001;
+      now += STRUCTURED_SUBMIT_START_GRACE_MS + 1;
       // An open predecessor protects FIFO attribution but must not keep the
       // successor's ability to veto an idle edge alive forever.
       expect(queue.pruneExpiredPreStartHeads().map(turn => turn.turnId))

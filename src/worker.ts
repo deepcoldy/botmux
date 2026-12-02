@@ -5548,7 +5548,7 @@ const CLI_HELD_INPUT_PROBE_INTERVAL_MS = 750;
 /** A write that settled at least this long before a screen showing the CLI
  *  free (nothing running, nothing queued) had time to be drawn as taken. */
 const CLI_HELD_INPUT_SETTLE_MS = 2_000;
-let cliHeldInputProbe: { atMs: number; generation: number; held: boolean; freeSinceMs?: number } | undefined;
+let cliHeldInputProbe: { atMs: number; generation: number; held: boolean; freeSinceMs?: number; settleAnchorMs?: number } | undefined;
 /** Heads the CLI was seen holding nothing pending at all after their write
  *  settled (screenShowsNoPendingInput). A later busy screen belongs to other
  *  work (e.g. a successor) and must not keep them. */
@@ -5582,8 +5582,29 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
     }
     const sameGeneration = cliHeldInputProbe?.generation === cliSpawnGeneration;
     if (cliHeldInputProbe && !sameGeneration) cliHeldInputReleased = new WeakSet();
-    const freeSinceMs = free ? (sameGeneration ? cliHeldInputProbe?.freeSinceMs : undefined) ?? now : undefined;
-    cliHeldInputProbe = { atMs: now, generation: cliSpawnGeneration, held, freeSinceMs };
+    // The stable-free anchor belongs to one write episode. The probe state
+    // survives ticks where the early return above skips sampling (e.g. the
+    // predecessor is started and no successor is marked yet), so without an
+    // explicit episode boundary a freeSinceMs left by the previous turn can
+    // make the 2s Cursor settle gate pass on the new turn's FIRST transient
+    // empty-composer sample, permanently adding it to cliHeldInputReleased
+    // even when the follow-ups panel appears a second later (R2 #4390 P1).
+    const latestSettleMs = codexBridgeQueue.peek().reduce(
+      (max, turn) => Math.max(max, turn.writeSettledAtMs ?? 0), 0,
+    );
+    const newWriteEpisode = sameGeneration
+      && latestSettleMs > (cliHeldInputProbe?.settleAnchorMs ?? 0);
+    const inheritedFreeSinceMs = free && sameGeneration && !newWriteEpisode
+      ? cliHeldInputProbe?.freeSinceMs
+      : undefined;
+    const freeSinceMs = free ? inheritedFreeSinceMs ?? now : undefined;
+    cliHeldInputProbe = {
+      atMs: now,
+      generation: cliSpawnGeneration,
+      held,
+      freeSinceMs,
+      settleAnchorMs: latestSettleMs,
+    };
     // Cursor can redraw the empty composer before it renders busy or the
     // follow-ups box. A single such sample must not permanently disqualify
     // the write from later queue evidence.

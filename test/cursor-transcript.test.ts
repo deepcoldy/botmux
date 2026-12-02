@@ -11,6 +11,7 @@ import {
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
   findCursorTranscriptByChatId,
+  unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
 import { readCursorInputMarker } from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
@@ -888,26 +889,54 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     expect(emittedFinals(q)).toEqual(['literal:literal answer']);
   });
 
-  it('reads the managed marker through Cursor timestamp/user_query record envelope', () => {
-    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts) wrap
-    // every user record in a <timestamp> prefix and a <user_query> envelope
-    // whose closing tag is the last line; the marker is an inner line.
+  it('reads the managed marker and preserves whole-input proof through the real timestamp/user_query envelope', () => {
+    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts): every
+    // user record is `<timestamp>…</timestamp>\n<user_query>\n<submitted>\n</user_query>`,
+    // so the marker is an inner line and the envelope must be normalised away
+    // before whole-input proof matching (R2 #4390 P2).
     const marker = createCursorInputMarker();
-    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${appendCursorInputMarker('plain prompt', marker)}\n</user_query>`;
+    const inner = appendCursorInputMarker('plain prompt', marker);
+    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${inner}\n</user_query>`;
     expect(readCursorInputMarker(enveloped)).toBe(marker);
+    expect(unwrapCursorUserInput(enveloped)).toBe(inner);
 
     const q = new CodexBridgeQueue();
     const ingest = ingestRawPty(q, true);
     const prompt = 'Read the example project and summarize the README.';
     const managedMarker = markManagedCursor(q, 'enveloped', prompt);
-    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${appendCursorInputMarker(prompt, managedMarker)}\n</user_query>`;
-    writeFileSync(path, line(cursorUser(recorded)));
+    const submitted = appendCursorInputMarker(prompt, managedMarker);
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${submitted}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
     ingest();
-    expect(q.peek()[0]).toMatchObject({ turnId: 'enveloped', started: true });
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'enveloped', started: true, exactUserInputMatch: true,
+    });
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
 
     appendFileSync(path, line(assistantFinal('enveloped reply')));
     ingest();
     expect(emittedFinals(q)).toEqual(['enveloped:enveloped reply']);
+  });
+
+  it('keeps marker routing but not exact proof when the enveloped record has soft-newline rewrite', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'rewritten', prompt);
+    // Raw PTY soft-newline backslash residue plus altered trailing wording.
+    const rewritten = appendCursorInputMarker(
+      '<task>\\\nRead the example project and summarize the extracted attachment.',
+      managedMarker,
+    );
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${rewritten}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ turnId: 'rewritten', started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('rewritten reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['rewritten:rewritten reply']);
   });
 
   it('zero-prompt fresh spawn: every turn starts and closes, not just the first', () => {
