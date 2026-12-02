@@ -43,6 +43,9 @@ describe('Codex App clean-input protocol mapping', () => {
     const priv = buildCodexAppTurnStartParams({ ...options, replyTurnId: 'trg_duty_history_1' });
     expect(priv.params.additionalContext?.botmux_delivery?.kind).toBe('application');
     expect(priv.params.input[0].text).toBe(options.legacyContent);
+    // App-server emits changed application context on each follow-up.
+    const next = buildCodexAppTurnStartParams({ ...options, replyTurnId: 'trg_duty_history_2' });
+    expect(next.params.additionalContext).not.toEqual(priv.params.additionalContext);
     expect(buildCodexAppTurnStartParams({ ...options, replyTurnId: 'om_1' }).params.additionalContext).toBeUndefined();
   });
 
