@@ -168,6 +168,8 @@ vi.mock('../src/global-config.js', () => ({
 
 const staticModelChoicesMock = vi.fn(() => ['fable', 'opus', 'sonnet', 'haiku']);
 const detectModelsMock = vi.fn(async () => null);
+// R13：模拟 Claude settings replaceBuiltInOptions 的同源严格标记。
+let catalogReplaceBuiltIn = false;
 const readTraexModelLoadsMock = vi.fn(async (..._args: any[]) => null as Map<string, number> | null);
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -175,6 +177,12 @@ vi.mock('../src/services/traex-model-load.js', () => ({
 vi.mock('../src/services/model-catalog.js', () => ({
   staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),
   detectModels: (...args: any[]) => detectModelsMock(...args),
+  // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；委托
+  // detectModelsMock 列表并按测试开关附加 replace 严格标记。
+  detectModelCatalog: (...args: any[]) => detectModelsMock(...args).then((models: any) => ({
+    models: Array.isArray(models) ? models : [],
+    ...(catalogReplaceBuiltIn ? { claudePickerReplace: true } : {}),
+  })),
   // Mirror the real helper: a non-empty live catalogue wins; static is only
   // the fallback when live probing returns null/empty.
   mergeModelChoices: (stat: string[], live: string[] | null) => ({ models: live && live.length ? [...live] : [...stat] }),
@@ -309,6 +317,7 @@ beforeEach(() => {
   deliverEphemeralOrReplyMock.mockClear();
   staticModelChoicesMock.mockReset().mockImplementation(() => ['fable', 'opus', 'sonnet', 'haiku']);
   detectModelsMock.mockReset().mockResolvedValue(null);
+  catalogReplaceBuiltIn = false;
   readTraexModelLoadsMock.mockReset().mockResolvedValue(null);
   remoteAccessEnabledMock.mockReset().mockReturnValue(false);
   platformTerminalBaseUrlMock.mockReset().mockReturnValue(null);
@@ -986,6 +995,59 @@ describe('/models bot defaults at top level', () => {
     expect(applyConfigField).not.toHaveBeenCalled();
   });
 
+  it('R13: replace 目录开启后，replace 前发出的旧卡仍选内置 opus 时按当前严格目录拒绝落盘', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    // 当前 settings 代际为 replace=true，权威目录只有 custom-model。
+    catalogReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'opus' } as any);
+    vi.mocked(applyConfigField).mockClear();
+
+    // 旧卡片的 action 值仍携带渲染时的目录代际（与当前目录一致），但选项里有
+    // replace 开启前的内置模型 opus——目录代际守卫放行，严格目录守卫必须拦下。
+    const result = await handleCardAction(
+      defaultPick('opus', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('warning');
+    expect(applyConfigField).not.toHaveBeenCalled();
+  });
+
+  it('R13: replace 严格目录内的声明模型正常落盘，并把严格名单传入写锁前置条件', async () => {
+    const bot = adminBot();
+    bot.config.cliConfigDir = '/profiles/replace';
+    catalogReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'custom-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'custom-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('custom-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'custom-model',
+      expect.objectContaining({
+        selectionKey: 'claude-code',
+        cliConfigDir: '/profiles/replace',
+        strictPickerModels: ['custom-model'],
+      }),
+    );
+    // 保存后重建的响应卡片同样是严格目录：只有清除项与声明模型。
+    const refreshedSelect = result.card.data.elements.flatMap((e: any) => e.actions ?? [])
+      .find((action: any) => action.value?.action === 'models_default_pick');
+    expect(refreshedSelect.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+  });
+
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {
     adminBot();
     const ds = makeDs({ scope: 'chat', sessionOverrides: { model: 'session-model' } });
@@ -1071,10 +1133,17 @@ describe('/models bot defaults at top level', () => {
 
   it.each(['cli', 'backend'])('does not stamp old model choices with changed defaults after saving: %s', async change => {
     const bot = adminBot();
-    let resolve!: (models: string[] | null) => void;
-    let started!: () => void;
-    const detectionStarted = new Promise<void>(r => { started = r; });
-    detectModelsMock.mockImplementation(() => { started(); return new Promise(r => { resolve = r; }); });
+    let resolveDetection!: (models: string[] | null) => void;
+    let markStarted!: () => void;
+    const detectionStarted = new Promise<void>(r => { markStarted = r; });
+    // R13 后点击链路在写前严格目录解析与写后卡片重建各读一次目录；真实服务层
+    // 有 in-flight 去重与 TTL 缓存，这里让所有调用共享同一个受控探测结果。
+    const detection = new Promise<(string[] | null)>(resolve => { resolveDetection = resolve; });
+    let firstDetectionCall = true;
+    detectModelsMock.mockImplementation(() => {
+      if (firstDetectionCall) { firstDetectionCall = false; markStarted(); }
+      return detection;
+    });
     vi.mocked(findConfigField).mockReturnValue(modelSpec);
     vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'haiku' } as any);
     vi.mocked(applyConfigField).mockImplementation(async () => { bot.config.model = 'haiku'; return { ok: true, newText: 'haiku', effect: 'next-session' } as any; });
@@ -1082,7 +1151,7 @@ describe('/models bot defaults at top level', () => {
     await detectionStarted;
     if (change === 'cli') bot.config.cliId = 'codex';
     else bot.config.backendType = 'riff';
-    resolve(['opus', 'sonnet']);
+    resolveDetection(['opus', 'sonnet']);
     const result = await pending;
     expect(result.toast.type).toBe('success');
     expect(result.card).toBeUndefined();

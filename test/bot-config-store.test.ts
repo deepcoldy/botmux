@@ -216,6 +216,37 @@ describe('bot-config store', () => {
     expect(readConfig().model).toBe('gpt-5');
   });
 
+  it('R13: 写锁内按当前 replace 严格目录拒绝名单外模型（旧卡绕过），名单内放行', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/replace' });
+    const model = store.findConfigField('model')!;
+    const precondition = {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/replace',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    };
+
+    const stale = await store.applyConfigField('app_default', model, 'opus', precondition);
+    expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+    expect(readConfig().model).toBe('opus');
+
+    const accepted = await store.applyConfigField('app_default', model, 'custom-model', precondition);
+    expect(accepted).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('custom-model');
+  });
+
+  it('R13: 严格目录前置条件下清除模型（null）仍放行', async () => {
+    const { store } = await loaded({ model: 'custom-model' });
+    const model = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', model, null, {
+      selectionKey: 'claude-code',
+      requirePickerModelChoice: true,
+      strictPickerModels: ['custom-model'],
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBeUndefined();
+  });
+
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
     const { store } = await loaded({
       backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],

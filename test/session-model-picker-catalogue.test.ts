@@ -7,6 +7,8 @@ const staticModelChoicesMock = vi.fn();
 const readTraexModelLoadsMock = vi.fn();
 let sharedProbeCanRun = true;
 let probeThrowKey: string | null = null;
+// R13：模拟 Claude settings modelPicker.replaceBuiltInOptions 的同源严格标记。
+let liveReplaceBuiltIn = false;
 
 vi.mock('../src/services/traex-model-load.js', () => ({
   readTraexModelLoads: (...args: any[]) => readTraexModelLoadsMock(...args),
@@ -14,6 +16,12 @@ vi.mock('../src/services/traex-model-load.js', () => ({
 
 vi.mock('../src/services/model-catalog.js', () => ({
   detectModels: (...args: any[]) => detectModelsMock(...args),
+  // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；这里委托
+  // detectModelsMock 的列表，并按测试开关附加 replace 严格标记。
+  detectModelCatalog: (...args: any[]) => detectModelsMock(...args).then((models: any) => ({
+    models: Array.isArray(models) ? models : [],
+    ...(liveReplaceBuiltIn ? { claudePickerReplace: true } : {}),
+  })),
   staticModelChoices: (...args: any[]) => staticModelChoicesMock(...args),
   mergeModelChoices: (staticChoices: readonly string[], live: readonly string[] | null) => ({
     models: [...new Set(live && live.length > 0 ? live : staticChoices)],
@@ -43,6 +51,7 @@ let bot: any;
 beforeEach(() => {
   sharedProbeCanRun = true;
   probeThrowKey = null;
+  liveReplaceBuiltIn = false;
   bot = {
     larkAppId: app,
     cliId: 'claude-code',
@@ -429,4 +438,79 @@ it('await 后重判 probe 上下文抛错（未知恢复 CLI）时 fail-soft 回
   const models = await defaultModelChoices(app);
   expect(models).toContain('static-model');
   expect(models).not.toContain('live-model');
+});
+
+describe('R13 replaceBuiltInOptions 严格目录贯穿最终选择器', () => {
+  it('默认选择器：replace 仅声明 custom-model 且 Bot 旧值为 opus 时，只渲染声明项，旧值仅作占位状态', async () => {
+    bot.cliId = 'claude-code';
+    bot.cliConfigDir = '/profiles/replace';
+    bot.model = 'opus';
+    bot.customModels = undefined;
+    liveReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+
+    // 行为断言 1：解析出的目录不含任何 fallback 回灌的内置/配置旧值。
+    await expect(defaultModelChoices(app)).resolves.toEqual(['custom-model']);
+
+    const data = await defaultModelPickerData(app);
+    expect(data).not.toBeNull();
+    expect(data!.replaceBuiltIn).toBe(true);
+    expect(data!.models).toEqual(['custom-model']);
+    expect(data!.cliConfigDir).toBe('/profiles/replace');
+
+    // 行为断言 2：实际发出的默认卡片选项严格 = 清除项 + 声明项；opus 不可选、
+    // 不成为 initial_option，只出现在 placeholder（当前值状态文本）。
+    const reply = vi.fn(async (_rootId: string, _content: string, _type?: string) => 'om_card');
+    await showDefaultModelPicker(app, 'root', 'ou_owner', reply, 'zh');
+    expect(reply).toHaveBeenCalledTimes(1);
+    const card = JSON.parse(reply.mock.calls[0][1]);
+    const select = card.elements.flatMap((element: any) => element.actions ?? [])
+      .find((action: any) => action.value?.action === 'models_default_pick');
+    expect(select.options.map((option: any) => option.value)).toEqual(['__unset__', 'custom-model']);
+    expect(select.options.some((option: any) => option.value === 'opus')).toBe(false);
+    expect(select.placeholder.content).toBe('opus');
+    expect(select.initial_option).toBeUndefined();
+    expect(select.value.cli_config_dir).toBe('/profiles/replace');
+  });
+
+  it('会话选择器：replace 严格目录下 configured/active/pinned 旧值都不回灌为选项', async () => {
+    bot.cliId = 'claude-code';
+    bot.cliConfigDir = '/profiles/replace';
+    bot.model = 'opus';
+    bot.customModels = undefined;
+    liveReplaceBuiltIn = true;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+
+    const session = sessionFixture();
+    session.activeModel = 'opus';
+    session.session.model = 'opus';
+    session.session.cliConfigDir = '/profiles/replace';
+    session.session.modelPin = { model: 'opus', source: 'card', setBy: 'ou_owner', setAt: '2026-12-03T00:00:00.000Z' };
+
+    const models = await sessionModelChoices(session);
+    expect(models).toEqual(['custom-model']);
+
+    const card = JSON.parse(buildSessionModelPickerCard(
+      session, 'root', models, 'opus', 'zh', 'session_model_pick',
+    ));
+    const select = card.elements.flatMap((element: any) => element.actions ?? [])
+      .find((action: any) => action.value?.action === 'session_model_pick');
+    expect(select.options.map((option: any) => option.value)).toEqual(['custom-model']);
+    expect(select.options.some((option: any) => option.value === 'opus')).toBe(false);
+    expect(select.placeholder.content).toContain('opus');
+    expect(select.initial_option).toBeUndefined();
+  });
+
+  it('正对照：replace 标记缺失（append 语义）时 configured 旧值仍按既有合并进入选项', async () => {
+    bot.cliId = 'claude-code';
+    bot.cliConfigDir = '/profiles/replace';
+    bot.model = 'opus';
+    bot.customModels = undefined;
+    liveReplaceBuiltIn = false;
+    detectModelsMock.mockResolvedValue(['custom-model']);
+
+    const models = await defaultModelChoices(app);
+    expect(models).toContain('custom-model');
+    expect(models).toContain('opus');
+  });
 });

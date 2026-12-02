@@ -2855,6 +2855,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (effortPicker && value.expected_model !== (cbot.config.model?.trim() || '')) {
       return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
     }
+    // R13：Claude settings replaceBuiltInOptions 开启后，当前权威目录只含声明
+    // options。replace 开启前发出的旧卡片仍可能携带内置模型选项（卡片值本身
+    // 不带严格标记）；点击时按当前配置代际重新解析严格名单，名单外的值在落盘
+    // 前直接按「卡片已变更」拒绝，并把名单传入写锁前置条件做锁内二次校验。
+    // 解析预算耗尽（代际持续抖动）时 fail-closed 提示重开卡片。
+    let strictPickerModels: readonly string[] | undefined;
+    if (defaultPicker && !effortPicker) {
+      const currentPickerData = await defaultModelPickerData(larkAppId);
+      if (!currentPickerData) {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
+      }
+      if (currentPickerData.replaceBuiltIn) strictPickerModels = currentPickerData.models;
+    }
     // ttadk 网关 bot 用 ttadk 网关模型候选（glm-5.1…），非底层适配器的 opus/gpt-5
     // （否则被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
     const modelChoicesFor = (bot: ReturnType<typeof getBot>) => {
@@ -2868,7 +2881,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const refreshKey = defaultModelSelectionKey(larkAppId);
         const pickerData = await defaultModelPickerData(larkAppId);
         if (!pickerData) return {};
-        const { models, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = pickerData;
+        const { models, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn } = pickerData;
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
@@ -2877,7 +2890,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (dataCliConfigDir !== (current.config.cliConfigDir ?? '')) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '')) } };
+          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
       }
       const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
@@ -2996,6 +3009,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           requireLaunchModelSupport: true,
           actorOpenId: operatorOpenId,
           cliConfigDir: String((value as any).cli_config_dir ?? ''),
+          ...(strictPickerModels ? { strictPickerModels } : {}),
           ...(effortPicker
             ? { model: typeof value.expected_model === 'string' && value.expected_model ? value.expected_model : null }
             : { requirePickerModelChoice: true }),
@@ -3014,6 +3028,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const raw = (action as any)?.option ?? (action as any)?.input_value ?? '';
       if (defaultPicker && raw !== CONFIG_UNSET && (effortPicker ? !isCodexReasoningEffort(raw) : !DEFAULT_MODEL_VALUE_PATTERN.test(raw))) {
         return { toast: { type: 'error', content: t(effortPicker ? 'card.models.effort_invalid' : 'card.reply_actions.model_unsupported', undefined, loc) } };
+      }
+      // R13：replace 严格目录下，卡片值（可能来自 replace 开启前的旧卡）不在
+      // 当前声明名单内时直接拒绝，不进入 coerce/落盘；清除项 CONFIG_UNSET 放行。
+      if (defaultPicker && !effortPicker && raw !== CONFIG_UNSET && strictPickerModels
+        && !strictPickerModels.some(model => model === raw)) {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
       if (raw === CONFIG_UNSET) {
         if (!spec.clearable) return { toast: { type: 'error', content: t('cmd.config.not_clearable', { field: spec.key }, loc) }, ...(await reRender()) };
@@ -3039,23 +3059,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     if (defaultPicker) {
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
-      const refreshKey = defaultModelSelectionKey(larkAppId);
+      // 以卡片携带的 selection_key（卡片渲染/点击时的选择形态）为代际基准：
+      // 点击链路中的任何 await（写前严格目录解析、落盘、写后目录重取）期间，
+      // CLI/wrapper/launch 形态若被并发改动，都不得把新卡片盖到旧形态上。
+      const cardSelectionKey = String(value.selection_key);
       const pickerData = await defaultModelPickerData(larkAppId);
       const current = getBot(larkAppId);
       // 内层配置预算耗尽（代际持续不稳定）：保存已成功，只回 toast、不补卡片。
       if (!pickerData) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` } };
       }
-      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = pickerData;
-      if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
+      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn } = pickerData;
+      if (defaultModelSelectionKey(larkAppId) !== cardSelectionKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)
         || dataCliConfigDir !== (current.config.cliConfigDir ?? '')) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText} · ${t('card.models.changed', undefined, loc)}${pickerNote}` } };
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
         card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
-          refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '')) } };
+          cardSelectionKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
+          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };

@@ -7,7 +7,7 @@ import { getBot, type BotConfig } from '../../bot-registry.js';
 import { CONFIG_UNSET } from './card-builder.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
-import { staticModelChoices, detectModels, mergeModelChoices } from '../../services/model-catalog.js';
+import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
@@ -107,11 +107,20 @@ export { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN };
  * derived through the same helper as the dashboard endpoint so the menu sees
  * exactly the runtime the session is running.
  */
-async function detectPickerModels(key: string, botConfig: BotConfig | undefined): Promise<readonly string[] | null> {
+/**
+ * 探测模型选择键对应的 live 目录，并带回与模型列表同源的目录元数据。
+ * `replaceBuiltIn` 来自 Claude settings 的 `modelPicker.replaceBuiltInOptions`
+ * （服务层让标记与 models 共用同一次 settings 快照与缓存条目）。任何失败
+ * fail-soft 为「无 live、非严格」，由调用方回退静态/既有合并逻辑。
+ */
+async function detectPickerCatalogue(
+  key: string,
+  botConfig: BotConfig | undefined,
+): Promise<{ models: readonly string[] | null; replaceBuiltIn: boolean }> {
   try {
     const probe = modelCatalogProbeContext(key, botConfig, process.env);
-    if (!probe.canProbe) return null;
-    return await detectModels(key, {
+    if (!probe.canProbe) return { models: null, replaceBuiltIn: false };
+    const catalog = await detectModelCatalog(key, {
       runtimeContext: probe.runtimeContext,
       probeEnv: probe.probeEnv,
       probeSettingsEnv: probe.probeSettingsEnv,
@@ -123,7 +132,23 @@ async function detectPickerModels(key: string, botConfig: BotConfig | undefined)
         requestedCliId === probe.cliId && probe.configDir ? { configDir: probe.configDir } : undefined,
       ),
     });
-  } catch { return null; }
+    return {
+      models: catalog?.models ?? null,
+      replaceBuiltIn: catalog?.claudePickerReplace === true,
+    };
+  } catch {
+    return { models: null, replaceBuiltIn: false };
+  }
+}
+
+/** 最终选择器目录：models 是可渲染选项；replaceBuiltIn 表示 Claude 替换目录的严格代际。 */
+export interface ResolvedPickerCatalogue {
+  readonly models: readonly string[];
+  /**
+   * true 时 models 是 settings modelPicker 声明的独占权威集合：
+   * configured/custom/active/pinned/静态内置都不得回灌为选项，当前值只作占位状态。
+   */
+  readonly replaceBuiltIn: boolean;
 }
 
 function pickerUsesBotModels(config: BotConfig, matchesBot: boolean): boolean {
@@ -141,9 +166,9 @@ function sessionHasCustomOnlyCatalogue(ds: DaemonSession): boolean {
   }
 }
 
-async function resolvedPickerModels(
+async function resolvedPickerCatalogue(
   appId: string, session?: DaemonSession,
-): Promise<readonly string[]> {
+): Promise<ResolvedPickerCatalogue> {
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
@@ -155,9 +180,9 @@ async function resolvedPickerModels(
   const before = getBot(appId).config;
   const launch = context(before);
   const customOnly = before.customModelsOnly && pickerUsesBotModels(before, launch.matchesBot);
-  const live = launch.canProbe && !customOnly
-    ? await detectPickerModels(launch.key, launch.matchesBot ? before : undefined)
-    : null;
+  const liveCatalogue = launch.canProbe && !customOnly
+    ? await detectPickerCatalogue(launch.key, launch.matchesBot ? before : undefined)
+    : { models: null, replaceBuiltIn: false };
   const config = getBot(appId).config;
   const current = context(config);
   // 探测在途时配置可能变化（例如管理员开启 readIsolation，使共享 probe 上下文
@@ -178,14 +203,36 @@ async function resolvedPickerModels(
   const useConfigured = pickerUsesBotModels(config, current.matchesBot);
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
-  if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
+  if (useConfigured && config.customModelsOnly) {
+    return { models: custom.filter(accepts), replaceBuiltIn: false };
+  }
   const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot
     && launch.configDir === current.configDir && current.canProbe && probeStillAllowed;
-  const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
+  // R13：Claude settings 的 replaceBuiltInOptions 是「替换内置目录」语义——
+  // 声明 options 是该配置代际下唯一权威集合。只有探测上下文代际兼容、标记与
+  // models 同源时才走严格分支；configured/custom/active/pinned/静态内置一律不
+  // 回灌为选项（当前值由卡片 placeholder 作状态文本展示）。代际不兼容时丢弃
+  // 旧 live，落到下方既有合并/回退逻辑。
+  if (compatible && liveCatalogue.replaceBuiltIn) {
+    return {
+      models: [...new Set((liveCatalogue.models ?? []).filter(accepts))],
+      replaceBuiltIn: true,
+    };
+  }
+  const models = mergeModelChoices(staticModelChoices(current.key), compatible ? liveCatalogue.models : null).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
     .filter((model): model is string => !!model && !models.includes(model));
-  return [...new Set([...custom, ...fallback, ...models].filter(accepts))];
+  return {
+    models: [...new Set([...custom, ...fallback, ...models].filter(accepts))],
+    replaceBuiltIn: false,
+  };
+}
+
+async function resolvedPickerModels(
+  appId: string, session?: DaemonSession,
+): Promise<readonly string[]> {
+  return (await resolvedPickerCatalogue(appId, session)).models;
 }
 
 /** The picker and callback resolve the same session-specific catalogue. */
@@ -197,10 +244,11 @@ export function sessionModelChoices(ds: DaemonSession): Promise<readonly string[
 export async function sessionModelPickerData(ds: DaemonSession) {
   const config = getBot(ds.larkAppId).config;
   const { key } = sessionModelCatalogueContext(ds, config);
-  const [models, load] = await Promise.all([
-    sessionModelChoices(ds), pickerLoad(key, config, ds),
+  const [catalogue, load] = await Promise.all([
+    resolvedPickerCatalogue(ds.larkAppId, ds),
+    pickerLoad(key, config, ds),
   ]);
-  return { models, load };
+  return { models: catalogue.models, load, replaceBuiltIn: catalogue.replaceBuiltIn };
 }
 
 type ModelPickerAction = 'reply_model_pick' | 'session_model_pick';
@@ -389,6 +437,8 @@ export interface DefaultModelPickerData {
   load: ModelPickerLoad;
   customModelsOnly: boolean;
   cliConfigDir: string;
+  /** Claude settings replaceBuiltInOptions 严格目录代际（与 models 同源）。 */
+  replaceBuiltIn: boolean;
 }
 
 /** defaultModelPickerData 内层配置稳定重试上限；耗尽返回 null 由外层处理。 */
@@ -401,8 +451,8 @@ export async function defaultModelPickerData(appId: string): Promise<DefaultMode
     const pickerSnapshot = JSON.stringify([
       cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels, cfg.cliConfigDir ?? '',
     ]);
-    const [models, load] = await Promise.all([
-      defaultModelChoices(appId),
+    const [catalogue, load] = await Promise.all([
+      resolvedPickerCatalogue(appId),
       pickerLoad(key, cfg),
     ]);
     const current = getBot(appId).config;
@@ -412,10 +462,11 @@ export async function defaultModelPickerData(appId: string): Promise<DefaultMode
     // configuration (including the config-dir generation) is stable.
     if (pickerSnapshot === JSON.stringify([customModelsOnly, current.customModels, current.cliConfigDir ?? ''])) {
       return {
-        models: customModelsOnly ? current.customModels ?? [] : models,
+        models: customModelsOnly ? current.customModels ?? [] : catalogue.models,
         load,
         customModelsOnly,
         cliConfigDir: current.cliConfigDir ?? '',
+        replaceBuiltIn: catalogue.replaceBuiltIn,
       };
     }
   }
@@ -436,13 +487,17 @@ export function buildDefaultModelPickerCard(
   customModelsOnly = false,
   /** 卡片渲染时 Bot 的 cliConfigDir 代际，随 action 值回传以在落盘前比对。 */
   cliConfigDir?: string,
+  /** R13：Claude replaceBuiltInOptions 严格目录；为 true 时不把 currentModel 补成选项。 */
+  replaceBuiltIn = false,
 ): string {
   const safe = [...models].filter(model => DEFAULT_MODEL_VALUE_PATTERN.test(model));
-  if (!customModelsOnly && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
+  // replace 严格目录下当前值若不在声明 options 中，只由 placeholder 作状态展示，
+  // 绝不能 unshift 回选项（否则被替换掉的内置模型仍可选可存）。
+  if (!customModelsOnly && !replaceBuiltIn && currentModel && DEFAULT_MODEL_VALUE_PATTERN.test(currentModel) && !safe.includes(currentModel)) safe.unshift(currentModel);
   const choices = [{ text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
     ...limitModelOptions(safe, currentModel, true).map(model => ({ text: modelOptionLabel(model, load, loc), value: model }))];
   const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel
-    : customModelsOnly && currentModel ? undefined : CONFIG_UNSET;
+    : (customModelsOnly || replaceBuiltIn) && currentModel ? undefined : CONFIG_UNSET;
   const efforts = reasoning ? reasoningEffortsForCliModel(reasoning.cliId, currentModel) : [];
   const effortControls = reasoning && isConfigurableReasoningCliId(reasoning.cliId) ? [
     { tag: 'div', text: { tag: 'plain_text', content: t('card.models.effort_title', undefined, loc) } },
@@ -539,5 +594,5 @@ export async function showDefaultModelPicker(
   }
   await reply(rootId, buildDefaultModelPickerCard(appId, data.models, current.config.model, loc, selectionKey,
     { cliId: current.config.cliId, effort: current.config.reasoningEffort }, data.load, data.customModelsOnly,
-    cliConfigDir), 'interactive');
+    cliConfigDir, data.replaceBuiltIn), 'interactive');
 }

@@ -133,4 +133,34 @@ describe('Claude settings 缓存边界（R4）', () => {
       rmSync(snapRoot, { recursive: true, force: true });
     }
   });
+
+  it('R13: replaceBuiltInOptions=true 时严格标记与声明模型列表同源返回', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }, { model: 'other-custom' }] },
+    }));
+    try {
+      const catalog = createModelCatalog();
+      const detected = await catalog.detectModelCatalog('claude-code', { probeConfigDir: root });
+      expect(detected?.models).toEqual(['custom-model', 'other-custom']);
+      expect(detected?.claudePickerReplace).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R13: append 语义（replace 缺省/false）不携带严格标记，列表仍含合并结果', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: false, options: [{ model: 'custom-model' }] },
+    }));
+    try {
+      const catalog = createModelCatalog();
+      const detected = await catalog.detectModelCatalog('claude-code', { probeConfigDir: root });
+      expect(detected?.models).toContain('custom-model');
+      expect(detected?.claudePickerReplace).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

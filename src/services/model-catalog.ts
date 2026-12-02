@@ -83,6 +83,13 @@ export interface DetectModelsOptions {
 export interface DetectedModelCatalog {
   readonly models: readonly string[];
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
+  /**
+   * Claude settings `modelPicker.replaceBuiltInOptions === true` 的同源标记：
+   * 此时 `models` 就是声明的权威 options（探测器已短路，不合并静态/端点目录），
+   * 消费方不得再把 configured/active/pinned/静态内置回灌为可选项。
+   * 标记与 models 来自同一次 settings 快照与同一条缓存条目，不会跨代际错配。
+   */
+  readonly claudePickerReplace?: boolean;
 }
 
 export interface PersistedBotRuntimeSelection {
@@ -139,6 +146,7 @@ interface DetectCacheEntry {
   readonly at: number;
   readonly models: readonly string[];
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
+  readonly claudePickerReplace?: boolean;
 }
 
 async function runtimeCacheIdentity(
@@ -214,6 +222,13 @@ async function detectModelCatalogWith(
         : opt.cliId === 'claude-code'
           ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
           : '';
+    // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
+    // ANTHROPIC_BASE_URL（网关场景）会禁用 picker；只有同源快照里
+    // replaceBuiltInOptions=true 时，返回的 models 才是独占的声明目录。
+    const claudePickerReplace = opt.cliId === 'claude-code'
+      && Boolean(claudeSnapshot?.picker?.replaceBuiltInOptions)
+      && !Boolean(opts?.probeEnv?.ANTHROPIC_BASE_URL?.trim()
+        || opts?.probeSettingsEnv?.ANTHROPIC_BASE_URL?.trim());
     const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
@@ -247,7 +262,11 @@ async function detectModelCatalogWith(
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${cacheConfigIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
-          return { models: cached.models, ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}) };
+          return {
+            models: cached.models,
+            ...(cached.modelCapabilities ? { modelCapabilities: cached.modelCapabilities } : {}),
+            ...(cached.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
+          };
         }
 
         // Aliases that resolve to the same executable still share the final
@@ -287,6 +306,7 @@ async function detectModelCatalogWith(
               ...((!opt.wrapperCli || opts?.capabilitiesDetector) && capabilities && capabilities.length > 0
                 ? { modelCapabilities: capabilities }
                 : {}),
+              ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
             };
             cache.set(cacheKey, { at: now(), ...detected });
             return detected;
@@ -328,6 +348,17 @@ export function detectModels(
   opts?: DetectModelsOptions,
 ): Promise<readonly string[] | null> {
   return detectModelCatalogWith(key, opts, singletonCache, singletonInFlight).then(detected => detected?.models ?? null);
+}
+
+/**
+ * 与 {@link detectModels} 共用进程级单例缓存与 in-flight 去重，但返回完整目录
+ * 元数据（目前用于 Claude `modelPicker.replaceBuiltInOptions` 严格标记）。
+ */
+export function detectModelCatalog(
+  key: string,
+  opts?: DetectModelsOptions,
+): Promise<DetectedModelCatalog | null> {
+  return detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
 }
 
 /**

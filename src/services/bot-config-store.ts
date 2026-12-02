@@ -491,6 +491,13 @@ export interface ConfigSelectionPrecondition {
   actorOpenId?: string;
   /** Card-rendered cliConfigDir generation; mismatch rejects as config_selection_changed. */
   cliConfigDir?: string;
+  /**
+   * R13：点击时按当前 Claude settings replaceBuiltInOptions 解析出的严格允许
+   * 名单（声明 options）。非空时，模型写入值必须在名单内——用于拦住 replace
+   * 开启前发出的旧卡片里的内置模型选项；名单外拒绝为 config_selection_changed。
+   * null/缺省表示无严格目录条件（如 append 语义或非 Claude CLI）。
+   */
+  strictPickerModels?: readonly string[];
 }
 
 function supportsConfiguredModelChoices(config: Pick<BotConfig, 'cliId' | 'backendType' | 'wrapperCli'>): boolean {
@@ -704,6 +711,13 @@ async function applyConfigFieldInternal(
       })
       && !normalizeCustomModels(entry.customModels)?.includes(nextModel)) {
       return { write: false, result: 'model_not_in_custom_picker' };
+    }
+    // R13：Claude replaceBuiltInOptions 严格目录的写锁内二次校验。卡片点击
+    // 处理方已按当前代际解析名单并做过一次前置拒绝；锁内再比一次，覆盖解析
+    // 与落盘之间的目录代际交错。清除模型（nextModel 为空）不受限。
+    if (spec.configKey === 'model' && precondition?.strictPickerModels?.length && nextModel
+      && !precondition.strictPickerModels.includes(nextModel)) {
+      return { write: false, result: 'config_selection_changed' };
     }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
       ? entry.reasoningEffort
