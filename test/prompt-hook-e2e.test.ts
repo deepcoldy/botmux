@@ -311,8 +311,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(sid => (sid === sessionId ? liveDs : undefined));
 
     const claudeTypedOpening = sanitizeClaudeInput(generation.prompt);
+    // Opening success claim stays on the source/dist CLI entry so the cli.ts
+    // dispatch wiring (not only the standalone leaf branch) is regression-covered.
     const openingHookRes = await runUserPromptHook({
-      entry: STANDALONE_ENTRY,
       homeDir,
       dataDir,
       sessionId,
@@ -330,7 +331,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(workerMessages.some(m => (m as { type?: string }).type === 'prompt_submitted')).toBe(true);
 
     // Second claim for the same turn is a clean fail-open no-op (sidecar unlinked on first claim).
+    // Route the replay through the standalone entry to cover its empty-output miss path.
     const replayHookRes = await runUserPromptHook({
+      entry: STANDALONE_ENTRY,
       homeDir,
       dataDir,
       sessionId,
