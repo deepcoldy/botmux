@@ -472,20 +472,13 @@ describe('createAddBotsReconciler — overlapping-batch snapshot reconciliation'
     expect(serverX.chats.find(c => c.chatId === 'oc_y')!.memberBots[0].inChat).toBe(false);
   });
 
-  it('mergeReconciledChat keeps base rows/bots when the source lacks the chat row, but adopts source coverage', () => {
+  it('mergeReconciledChat returns base unchanged when the source lacks the chat row', () => {
     const base = {
       bots: [{ larkAppId: 'cli_a' }],
       chats: [{ chatId: 'oc_x', name: 'X', memberBots: [{ larkAppId: 'cli_a', inChat: true }] }],
-      unavailableBotIds: ['cli_beta'],
     };
-    // Fresh source has no row for oc_x yet AND reports all reads recovered (no field).
     const source = { bots: [{ larkAppId: 'cli_a' }], chats: [] };
-    const merged = mergeReconciledChat(base as any, 'oc_x', source as any);
-    // The per-chat safety valve still keeps base's chat rows and bots by reference.
-    expect(merged.chats).toBe(base.chats);
-    expect(merged.bots).toBe(base.bots);
-    // Global coverage metadata comes from the newer source: stale warning must clear.
-    expect(merged.unavailableBotIds).toBeUndefined();
+    expect(mergeReconciledChat(base, 'oc_x', source)).toBe(base);
   });
 
   it('mixed React batch: a stale queued snapshot update cannot clobber committer ref/state', () => {
@@ -715,8 +708,10 @@ describe('summarizeGroupProfileMatches — group role/profile status', () => {
 
 describe('unavailableBotIds coverage metadata — survives snapshot transforms', () => {
   // The partial-roster warning is global coverage state carried on the snapshot.
-  // Optimistic add-bots/create transforms must preserve it; reconciliation merges
-  // must adopt the freshest source value, including its omission after recovery.
+  // Optimistic add-bots/create transforms preserve it synchronously; the per-chat
+  // reconciler merge must keep the LIVE base coverage (it never adopts a possibly
+  // stale async source), because coverage is owned by the generation-guarded full
+  // refresh path.
   function snapshotWithCoverage() {
     return {
       bots: [
@@ -765,50 +760,118 @@ describe('unavailableBotIds coverage metadata — survives snapshot transforms',
     expect(next.unavailableBotIds).toBeUndefined();
   });
 
-  it('mergeReconciledChat adopts the fresh source coverage while merging the target row', () => {
-    const live = snapshotWithCoverage(); // base still flags Beta
-    const source = {
+  it('mergeReconciledChat keeps base coverage when a stale source carries an old failure', () => {
+    // Live base is the newer full refresh (already recovered); the late reconciler
+    // source still records Beta as unreadable. Coverage is global state owned by the
+    // ordered full-refresh path, so the per-chat merge must not revive the warning.
+    const live = snapshotWithCoverage();
+    delete (live as any).unavailableBotIds; // newer full snapshot: recovered
+    const staleSource = {
       bots: live.bots,
       chats: [{
         chatId: 'oc_one',
         name: 'One',
         memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
       }],
-      unavailableBotIds: ['cli_beta'],
+      unavailableBotIds: ['cli_beta'], // older reconciler poll: still failing
     };
-    const merged = mergeReconciledChat(live as any, 'oc_one', source as any);
-    expect(merged.unavailableBotIds).toEqual(['cli_beta']);
-    expect(merged.chats.find(c => c.chatId === 'oc_one')).toBe(source.chats[0]);
+    const merged = mergeReconciledChat(live as any, 'oc_one', staleSource as any);
+    expect(merged.unavailableBotIds).toBeUndefined();
+    expect(merged.chats.find(c => c.chatId === 'oc_one')).toBe(staleSource.chats[0]);
   });
 
-  it('mergeReconciledChat clears stale base coverage when the fresh source reports recovery', () => {
-    const live = snapshotWithCoverage(); // base still flags Beta
-    const recoveredSource = {
+  it('mergeReconciledChat keeps base coverage when a stale source reports recovery', () => {
+    // Live base is the newer full refresh (Beta still failing); the late reconciler
+    // source is an older healthy-window response without coverage. It must not clear
+    // the newer failure warning.
+    const live = snapshotWithCoverage(); // newer full snapshot: Beta failing
+    const staleRecovered = {
       bots: live.bots,
       chats: [{
         chatId: 'oc_one',
         name: 'One',
         memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
       }],
-      // No unavailableBotIds → every read succeeded again.
     };
-    const merged = mergeReconciledChat(live as any, 'oc_one', recoveredSource as any);
-    expect(merged.unavailableBotIds).toBeUndefined();
-  });
-
-  it('mergeReconciledChat adopts source coverage even when the source lacks the target row', () => {
-    const base = snapshotWithCoverage();
-    const source = { bots: base.bots, chats: [], unavailableBotIds: ['cli_beta'] };
-    const merged = mergeReconciledChat(base as any, 'oc_missing', source as any);
-    expect(merged.chats).toBe(base.chats); // per-chat safety valve untouched
+    const merged = mergeReconciledChat(live as any, 'oc_one', staleRecovered as any);
     expect(merged.unavailableBotIds).toEqual(['cli_beta']);
   });
 
-  it('mergeReconciledChat clears stale base coverage on a row-less recovered source', () => {
-    const base = snapshotWithCoverage();
-    const source = { bots: base.bots, chats: [] };
-    const merged = mergeReconciledChat(base as any, 'oc_missing', source as any);
-    expect(merged.chats).toBe(base.chats);
-    expect(merged.unavailableBotIds).toBeUndefined();
+  // Out-of-order commit regression through the REAL reconciler + committer wiring.
+  // The pure merge function alone cannot express request ordering: a reconciler poll
+  // whose fetch is still pending when a newer full refresh commits must not roll
+  // coverage back when its stale response finally reaches the committer.
+  async function runStaleReconcilerCommit(opts: {
+    newerCoverage: string[] | undefined;
+    olderCoverage: string[] | undefined;
+  }): Promise<unknown> {
+    const bots = [
+      { larkAppId: 'cli_alpha', botName: 'Alpha' },
+      { larkAppId: 'cli_beta', botName: 'Beta' },
+    ];
+    const targetRow = () => ({
+      chatId: 'oc_one',
+      name: 'One',
+      memberBots: [{ larkAppId: 'cli_alpha', botName: 'Alpha', inChat: true }],
+    });
+    const fullRefresh: any = {
+      bots,
+      chats: [targetRow()],
+      ...(opts.newerCoverage ? { unavailableBotIds: opts.newerCoverage } : {}),
+    };
+    // The live snapshot starts at the newer full refresh — the page's shared
+    // setSnapshot entry updates the synchronous ref first, exactly like this.
+    let live: any = fullRefresh;
+    const commit = createReconciledChatCommitter({
+      getSnapshot: () => live,
+      applySnapshot: (merged: any) => { live = merged; },
+    });
+    // Manual clock for the reconciler delay; a deferred fetch holds the stale poll.
+    const waiters: Array<() => void> = [];
+    const clock = {
+      delay: () => new Promise<void>(resolve => { waiters.push(resolve); }),
+      async tick() {
+        const pending = waiters.splice(0, waiters.length);
+        for (const resolve of pending) resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      },
+    };
+    let resolveOldFetch!: (s: unknown) => void;
+    const oldFetch = new Promise(resolve => { resolveOldFetch = resolve; });
+    const reconciler = createAddBotsReconciler({
+      fetchSnapshot: () => oldFetch as any,
+      delay: clock.delay,
+      isMounted: () => true,
+      commit,
+      delays: [1],
+    });
+    void reconciler.reconcile('oc_one', ['cli_alpha']);
+    await clock.tick(); // pass the delay; the reconciler now awaits the deferred fetch
+    expect(live).toBe(fullRefresh); // nothing committed before the stale fetch resolves
+    const staleSource: any = {
+      bots,
+      chats: [targetRow()],
+      ...(opts.olderCoverage ? { unavailableBotIds: opts.olderCoverage } : {}),
+    };
+    resolveOldFetch(staleSource);
+    await new Promise(resolve => setTimeout(resolve, 20)); // flush continuation + commit
+    return live.unavailableBotIds;
+  }
+
+  it('late reconciler failure response must not revive coverage cleared by a newer full refresh', async () => {
+    const coverage = await runStaleReconcilerCommit({
+      newerCoverage: undefined,
+      olderCoverage: ['cli_beta'],
+    });
+    expect(coverage).toBeUndefined();
+  });
+
+  it('late reconciler recovery response must not clear coverage from a newer full refresh', async () => {
+    const coverage = await runStaleReconcilerCommit({
+      newerCoverage: ['cli_beta'],
+      olderCoverage: undefined,
+    });
+    expect(coverage).toEqual(['cli_beta']);
   });
 });

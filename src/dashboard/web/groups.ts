@@ -378,6 +378,12 @@ export interface AddBotsReconcilerDeps {
  * keeps Y optimistic until its own poll converges. The available-bot roster is refreshed from
  * `source` (it carries no per-chat membership, so it cannot cause a rollback). If `source` has
  * no row for `chatId`, `base` is returned unchanged.
+ *
+ * Global coverage (`unavailableBotIds`) is deliberately NOT merged from `source`:
+ * reconciler polls and manual full refreshes are independent requests, and a late
+ * reconciler response can predate a newer full refresh. Coverage stays on the live
+ * `base` snapshot and is updated only by the monotonic-generation-guarded full
+ * refresh commit path.
  */
 export function mergeReconciledChat(
   base: GroupsSnapshot,
@@ -385,18 +391,18 @@ export function mergeReconciledChat(
   source: GroupsSnapshot,
 ): GroupsSnapshot {
   const sourceRow = (source.chats ?? []).find(chat => chat.chatId === chatId);
-  // Coverage metadata is global (not per chat) and the fresh `source` is newer
-  // than the live optimistic `base`, so it always wins — including omission when
-  // every read has recovered. The per-chat row safety valve below is unchanged.
-  if (!sourceRow) {
-    const merged: GroupsSnapshot = { ...base };
-    if (source.unavailableBotIds) merged.unavailableBotIds = source.unavailableBotIds;
-    else delete merged.unavailableBotIds;
-    return merged;
-  }
+  if (!sourceRow) return base;
   return {
     bots: source.bots ?? base.bots,
-    ...(source.unavailableBotIds ? { unavailableBotIds: source.unavailableBotIds } : {}),
+    // `unavailableBotIds` is a GLOBAL aggregate owned by the generation-guarded
+    // full-snapshot refresh entry (reloadGroups / refreshUntilSeen). This per-chat
+    // reconciliation merge keeps the live `base` coverage instead of adopting
+    // `source`: a reconciler poll can be an older in-flight response than a newer
+    // full refresh, and adopting its coverage would roll the warning backward in
+    // either direction (a stale failure revives a cleared warning; a stale
+    // recovery clears a newer failure). Optimistic transforms carry coverage
+    // forward synchronously; the next full refresh updates it from the latest matrix.
+    ...(base.unavailableBotIds ? { unavailableBotIds: base.unavailableBotIds } : {}),
     chats: (base.chats ?? []).map(chat => (chat.chatId === chatId ? sourceRow : chat)),
   };
 }
