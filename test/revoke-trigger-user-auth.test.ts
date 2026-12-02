@@ -16,7 +16,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -71,7 +71,7 @@ const BOB = 'ou_bobauth000000000002';
 const ALICE_SECRET = 'SECRET_ALICE_TOKEN';
 const BOB_SECRET = 'SECRET_BOB_TOKEN';
 
-function token(openId: string, access: string, expired = false) {
+function token(openId: string, access: string, expired = false, appId = APP, brand = 'feishu') {
   return JSON.stringify({
     access_token: access,
     refresh_token: `rt-${access}`,
@@ -79,8 +79,8 @@ function token(openId: string, access: string, expired = false) {
     expires_at: new Date(Date.now() + (expired ? -120_000 : 3_600_000)).toISOString(),
     refresh_expires_at: new Date(Date.now() + 86_400_000).toISOString(),
     scope: 'offline_access',
-    appId: APP,
-    brand: 'feishu',
+    appId,
+    brand,
     openId,
   });
 }
@@ -106,7 +106,8 @@ async function loadRevoke() {
   const identity = await import('../src/core/cli-identity.js');
   const lark = await import('../src/services/lark-cli-auth.js');
   const epoch = await import('../src/services/cli-auth-epoch.js');
-  return { revoke, byted, tokens, identity, lark, epoch };
+  const directory = await import('../src/services/person-directory.js');
+  return { revoke, byted, tokens, identity, lark, epoch, directory };
 }
 
 function dataDir() {
@@ -754,6 +755,190 @@ describe('published identities', () => {
     expect(again.ok).toBe(true);
     if (!again.ok) return;
     expect(identity.recallProvenIdentityContent(sessionDataDir, 'sess-bob', 'turn-b', 'bytedcli')).toContain(BOB);
+  });
+
+  it('proven recall observes the union tombstone before the open_id epoch moves', async () => {
+    const m = await loadRevoke();
+    const appB = 'cli_siblingb0001';
+    const person = 'on_union_recall_window';
+    m.directory.recordPerson(appB, BOB, person);
+    const sessionDataDir = join(homeDir, 'sessions');
+    mkdirSync(sessionDataDir, { recursive: true });
+    m.identity.writeSessionIdentity(sessionDataDir, 'sess-union-window', {
+      tool: 'bytedcli', cloudJwt: 'jwt-union-window', openId: BOB, turnId: 'turn-union-window',
+    }, 'proven');
+    expect(m.identity.recallProvenIdentityContent(sessionDataDir, 'sess-union-window', 'turn-union-window', 'bytedcli')).toContain('jwt-union-window');
+
+    m.epoch.bumpCliAuthEpoch(person);
+    expect(m.epoch.readCliAuthEpoch(BOB)).toBe(0);
+    expect(m.identity.recallProvenIdentityContent(sessionDataDir, 'sess-union-window', 'turn-union-window', 'bytedcli')).toBeUndefined();
+  });
+
+  it('a sibling daemon refuses its proven identity after another daemon bumps the shared epoch', async () => {
+    const daemonB = await loadRevoke();
+    const appA = 'cli_sibling_a';
+    const appB = 'cli_sibling_b';
+    const person = 'on_sibling_alice';
+    daemonB.directory.recordPerson(appA, ALICE, person);
+    daemonB.directory.recordPerson(appB, BOB, person);
+    const sessionDataDir = join(homeDir, 'sessions');
+    mkdirSync(sessionDataDir, { recursive: true });
+    daemonB.identity.writeSessionIdentity(sessionDataDir, 'sess-b', {
+      tool: 'bytedcli', cloudJwt: 'jwt-b-still-live', openId: BOB, turnId: 'turn-b',
+    }, 'proven');
+    expect(daemonB.identity.recallProvenIdentityContent(sessionDataDir, 'sess-b', 'turn-b', 'bytedcli')).toContain('jwt-b-still-live');
+
+    // Fresh module registries model the fleet's one-bot-per-daemon processes:
+    // A cannot reach B's in-memory map, only the shared filesystem epoch.
+    vi.resetModules();
+    const daemonA = await loadRevoke();
+    await daemonA.revoke.revokeAllTriggerUserAuth({
+      openId: ALICE, appId: appA, brand: 'feishu', sessionDataDir,
+      brandOf: () => 'feishu',
+    });
+
+    expect(daemonB.epoch.readCliAuthEpoch(BOB)).toBe(1);
+    expect(daemonB.identity.recallProvenIdentityContent(sessionDataDir, 'sess-b', 'turn-b', 'bytedcli')).toBeUndefined();
+  });
+});
+
+describe('person-wide revocation of legacy mappings not known yet', () => {
+  const appA = 'cli_siblinga0001';
+  const appB = 'cli_siblingb0001';
+  const person = 'on_legacy_alice';
+
+  async function globalLogoutWithOnlyARecorded() {
+    const m = await loadRevoke();
+    m.directory.recordPerson(appA, ALICE, person);
+    const result = await m.revoke.revokeAllTriggerUserAuth({
+      openId: ALICE, appId: appA, brand: 'feishu', sessionDataDir: join(homeDir, 'sessions'), brandOf: () => 'lark',
+    });
+    expect(result.ok).toBe(true);
+    return m;
+  }
+
+  it('revokes an old sibling token and lark-cli HOME when its mapping first arrives', async () => {
+    const m = await globalLogoutWithOnlyARecorded();
+    const tokenPath = join(dataDir(), `user-token-${appB}-${BOB}.json`);
+    writeFileSync(tokenPath, token(BOB, 'legacy-b-token', false, appB, 'lark'));
+    const larkHome = m.lark.larkCliHomeFor(BOB);
+    mkdirSync(join(larkHome, '.lark-cli'), { recursive: true });
+    mkdirSync(join(larkHome, '.local', 'share', 'lark-cli'), { recursive: true });
+    writeFileSync(join(larkHome, '.lark-cli', 'config.json'), JSON.stringify({ apps: [{ appId: appB }] }));
+    writeFileSync(join(larkHome, '.local', 'share', 'lark-cli', `${appB}_${BOB}.enc`), 'legacy-cli-token');
+    // Backdate the completed legacy state behind the person-wide tombstone.
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(tokenPath, old, old);
+    utimesSync(join(larkHome, '.local', 'share', 'lark-cli', `${appB}_${BOB}.enc`), old, old);
+    utimesSync(join(larkHome, '.lark-cli', 'config.json'), old, old);
+    // Later directory activity is not a new login; the old credential files
+    // still have to lose to the person-wide tombstone.
+    mkdirSync(join(larkHome, '.config', 'post-logout-touch'), { recursive: true });
+    expect(m.tokens.userTokenAuthState(appB, 'lark', BOB).state).toBe('authorized');
+    expect(m.lark.hasLarkCliHome(BOB)).toBe(true);
+
+    const platform = await import('../src/core/platform-credential-source.js');
+    platform.noteSenderUnionId(appB, BOB, person);
+
+    expect(m.directory.personOf(BOB)?.unionId).toBe(person);
+    expect(existsSync(tokenPath)).toBe(false);
+    expect(m.tokens.userTokenAuthState(appB, 'lark', BOB).state).toBe('needs-login');
+    expect(m.lark.hasLarkCliHome(BOB)).toBe(false);
+    expect(m.epoch.readCliAuthEpoch(BOB)).toBe(1);
+  });
+
+  it('revokes a pre-logout device flow that completes after the tombstone', async () => {
+    const m = await loadRevoke();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let tokenPollStarted = false;
+    vi.stubGlobal('fetch', (async (url: string | URL | Request) => {
+      const value = String(url);
+      if (value.includes('/oauth/v1/device_authorization')) {
+        return { ok: true, json: async () => ({
+          device_code: 'pre-logout-device', verification_uri_complete: 'https://example.invalid/pre-logout', expires_in: 300, interval: 1,
+        }) } as Response;
+      }
+      if (value.includes('/user_info')) {
+        return { ok: true, json: async () => ({ code: 0, data: { open_id: BOB, name: 'Legacy User' } }) } as Response;
+      }
+      if (value.includes('/oauth/token')) {
+        tokenPollStarted = true;
+        await gate;
+        return { ok: true, json: async () => ({
+          access_token: 'PRE_LOGOUT_FLOW_COMPLETED_AFTER_REVOKE', refresh_token: 'RT_OLD_FLOW', token_type: 'Bearer',
+          expires_in: 7200, refresh_token_expires_in: 604800, scope: 'im:message:readonly offline_access',
+        }) } as Response;
+      }
+      throw new Error(`unexpected fetch ${value}`);
+    }) as typeof fetch);
+
+    const started = await m.tokens.requestUserAuthorization(appB, 'secret', 'feishu', [], BOB, () => true);
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    const polling = started.poll();
+    for (let i = 0; i < 1000 && !tokenPollStarted; i++) await new Promise(resolve => setImmediate(resolve));
+    if (!tokenPollStarted) throw new Error('token poll did not start');
+
+    m.directory.recordPerson(appA, ALICE, person);
+    await m.revoke.revokeAllTriggerUserAuth({
+      openId: ALICE, appId: appA, brand: 'feishu', sessionDataDir: join(homeDir, 'sessions'), brandOf: () => 'feishu',
+    });
+    release();
+    expect(await polling).toEqual({ status: 'ready', token: 'PRE_LOGOUT_FLOW_COMPLETED_AFTER_REVOKE' });
+    const tokenPath = join(dataDir(), `user-token-${appB}-${BOB}.json`);
+    expect(m.tokens.userTokenAuthState(appB, 'feishu', BOB).state).toBe('authorized');
+
+    const platform = await import('../src/core/platform-credential-source.js');
+    platform.noteSenderUnionId(appB, BOB, person);
+    expect(existsSync(tokenPath)).toBe(false);
+    expect(m.tokens.userTokenAuthState(appB, 'feishu', BOB).state).toBe('needs-login');
+    expect(m.epoch.readCliAuthEpoch(BOB)).toBe(1);
+  });
+
+  it('preserves a sibling token explicitly created after logout all', async () => {
+    const m = await globalLogoutWithOnlyARecorded();
+    const tokenPath = join(dataDir(), `user-token-${appB}-${BOB}.json`);
+    const postLogout = JSON.parse(token(BOB, 'post-logout-login', false, appB, 'lark'));
+    postLogout.authorizationStartedAt = Date.now() + 10_000;
+    writeFileSync(tokenPath, JSON.stringify(postLogout));
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(tokenPath, future, future);
+
+    const platform = await import('../src/core/platform-credential-source.js');
+    platform.noteSenderUnionId(appB, BOB, person);
+
+    expect(m.directory.personOf(BOB)?.unionId).toBe(person);
+    expect(readFileSync(tokenPath, 'utf8')).toContain('post-logout-login');
+    expect(m.tokens.userTokenAuthState(appB, 'lark', BOB).state).toBe('authorized');
+    expect(m.epoch.readCliAuthEpoch(BOB)).toBe(0);
+  });
+
+  it('also revokes a legacy per-person Feishu token that predates appId stamping', async () => {
+    const m = await globalLogoutWithOnlyARecorded();
+    const tokenPath = join(dataDir(), `user-token-${appB}-${BOB}.json`);
+    const legacy = JSON.parse(token(BOB, 'unstamped-legacy-token', false, appB, 'feishu'));
+    delete legacy.appId;
+    writeFileSync(tokenPath, JSON.stringify(legacy));
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(tokenPath, old, old);
+    expect(m.tokens.userTokenAuthState(appB, 'feishu', BOB).state).toBe('authorized');
+
+    const platform = await import('../src/core/platform-credential-source.js');
+    platform.noteSenderUnionId(appB, BOB, person);
+    expect(existsSync(tokenPath)).toBe(false);
+    expect(m.tokens.userTokenAuthState(appB, 'feishu', BOB).state).toBe('needs-login');
+  });
+
+  it('fails the global preflight without touching a person whose union is unresolved', async () => {
+    const m = await loadRevoke();
+    mkdirSync(dataDir(), { recursive: true });
+    const tokenPath = join(dataDir(), `user-token-${appA}-${ALICE}.json`);
+    writeFileSync(tokenPath, token(ALICE, 'current-a-token', false, appA));
+    const result = await m.revoke.revokeAllTriggerUserAuth({
+      openId: ALICE, appId: appA, brand: 'feishu', sessionDataDir: join(homeDir, 'sessions'), brandOf: () => 'feishu',
+    });
+    expect(result).toEqual({ ok: false, error: 'person_unresolved' });
+    expect(existsSync(tokenPath)).toBe(true);
   });
 });
 

@@ -65,11 +65,13 @@ function selectedIdFromHash(): string {
   return decodeURIComponent((location.hash.match(/^#\/whiteboards\/([^/]+)/)?.[1] ?? '').trim());
 }
 
-async function loadSelectedBoard(id: string, rows: WhiteboardRow[]): Promise<SelectedBoard | undefined> {
+async function loadSelectedBoard(id: string, rows: WhiteboardRow[]): Promise<SelectedBoard> {
   const sr = await fetch(`/api/whiteboards/${encodeURIComponent(id)}`);
   const sb = await sr.json().catch(() => ({}));
-  if (!sr.ok) return undefined;
-  return { id, content: String(sb.content ?? ''), row: rows.find(r => r.id === id) };
+  if (!sr.ok || typeof sb?.content !== 'string' || (sb.id != null && sb.id !== id)) {
+    throw new Error('whiteboard_unavailable');
+  }
+  return { id, content: sb.content, row: rows.find(r => r.id === id) };
 }
 
 async function loadGroupNames(res: Response | null): Promise<GroupNameMap> {
@@ -216,6 +218,7 @@ function WhiteboardsPage() {
   const [rows, setRows] = useState<WhiteboardRow[]>([]);
   const [groupNames, setGroupNames] = useState<GroupNameMap>(() => new Map());
   const [selected, setSelected] = useState<SelectedBoard | undefined>();
+  const [selection, setSelection] = useState<{ id: string; loading: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SelectedBoard | null>(null);
@@ -238,13 +241,11 @@ function WhiteboardsPage() {
         if (!whiteboardsRes.ok) throw new Error(body?.error ?? `HTTP ${whiteboardsRes.status}`);
         const nextGroupNames = await loadGroupNames(groupsRes);
         const nextRows: WhiteboardRow[] = Array.isArray(body.whiteboards) ? body.whiteboards : [];
-        let nextSelected: SelectedBoard | undefined;
-        if (initialSelectedId) nextSelected = await loadSelectedBoard(initialSelectedId, nextRows);
         if (!mountedRef.current) return;
         setEnabled(body.enabled === true);
         setRows(nextRows);
         setGroupNames(nextGroupNames);
-        setSelected(nextSelected);
+        if (initialSelectedId) void selectBoard(initialSelectedId, nextRows);
         setError(null);
       } catch (err) {
         if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
@@ -260,13 +261,20 @@ function WhiteboardsPage() {
     };
   }, []);
 
-  async function selectBoard(id: string): Promise<void> {
-    const seq = selectionSeqRef.current + 1;
-    selectionSeqRef.current = seq;
-    const next = await loadSelectedBoard(id, rows);
-    if (!mountedRef.current || selectionSeqRef.current !== seq || !next) return;
-    setSelected(next);
+  async function selectBoard(id: string, knownRows = rows): Promise<void> {
+    const seq = ++selectionSeqRef.current;
+    setSelected(undefined);
+    setSelection({ id, loading: true });
     window.history.replaceState(null, '', `#/whiteboards/${encodeURIComponent(id)}`);
+    try {
+      const next = await loadSelectedBoard(id, knownRows);
+      if (mountedRef.current && selectionSeqRef.current === seq) {
+        setSelected(next);
+        setSelection(null);
+      }
+    } catch {
+      if (mountedRef.current && selectionSeqRef.current === seq) setSelection({ id, loading: false });
+    }
   }
 
   async function deleteBoard(): Promise<void> {
@@ -331,7 +339,7 @@ function WhiteboardsPage() {
                 </summary>
                 <div className="wb-group-items">
                   {g.rows.map(r => (
-                    <BoardItem key={r.id} row={r} active={selected?.id === r.id} onSelect={id => void selectBoard(id)} />
+                    <BoardItem key={r.id} row={r} active={(selection?.id ?? selected?.id) === r.id} onSelect={id => void selectBoard(id)} />
                   ))}
                 </div>
               </details>
@@ -340,7 +348,12 @@ function WhiteboardsPage() {
         </section>
         <section className="overview-block wb-detail-block">
           <div className="wb-detail-panel" id="whiteboard-detail">
-            <Detail selected={selected} groupNames={groupNames} onDelete={() => { if (selected) setDeleteTarget(selected); }} />
+            {selection ? selection.loading ? <LoadingState label={tr('common.loading')} /> : (
+              <div className="wb-detail-error" role="alert">
+                <p>{tr('whiteboard.detailUnreadable', { title: rows.find(row => row.id === selection.id)?.title || selection.id })}</p>
+                <button type="button" onClick={() => void selectBoard(selection.id)}>{tr('whiteboard.retryDetail')}</button>
+              </div>
+            ) : <Detail selected={selected} groupNames={groupNames} onDelete={() => { if (selected) setDeleteTarget(selected); }} />}
           </div>
         </section>
       </div>

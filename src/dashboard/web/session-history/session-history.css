@@ -1164,6 +1164,12 @@
   font-size: 12px;
 }
 
+.fh-card-input-box.has-value {
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .fh-card-note {
   display: flex;
   flex-wrap: wrap;
