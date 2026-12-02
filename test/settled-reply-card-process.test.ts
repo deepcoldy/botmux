@@ -238,8 +238,12 @@ describe('TurnReplyCardStore.settleProcess', () => {
     await finishWithAnswerInCard();
     vi.mocked(io.patch).mockClear();
     const result = await store.settleProcess(key, 'recall', { ...settleIo(), scheduledFor: 'recall', delayMs: 3_600_000 });
+    // 先取局部变量再断言：该用例要同时过 Vitest 与 Bun 测试运行器，
+    // 不在 toMatchObject 的非对称匹配之后直接对内联表达式做数值比较（Bun+vitest-expect 互操作下会误报类型错误）。
+    const deferMs = (result as { deferMs?: number }).deferMs;
+    expect(typeof deferMs).toBe('number');
+    expect(deferMs!).toBeGreaterThan(0);
     expect(result).toMatchObject({ deferMs: expect.any(Number) });
-    expect((result as { deferMs: number }).deferMs).toBeGreaterThan(0);
     expect(io.patch).not.toHaveBeenCalled(); expect(recall).not.toHaveBeenCalled();
     expect(store.read(key)!.processSettled).toBeUndefined();
     // 普通延迟也已到期：照常收起。
