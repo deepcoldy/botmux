@@ -130,6 +130,21 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 const encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
 /**
  * 用到的 xterm 内部服务（`terminal._core`）。xterm 自己的 WebGL 插件也这样取内部对象；
  * 这两处都做了缺失时的退路。
@@ -163,6 +178,7 @@ export class HostTerminalView {
   private fit = new FitAddon();
   private webgl: WebglAddon | null = null;
   private ws: WebSocket | null = null;
+  private jsonFrames = false;
   private opened = false;
   private active = false;
   private disposed = false;
@@ -526,6 +542,7 @@ export class HostTerminalView {
     const ws = new WebSocket(wsUrl(this.info.id));
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    this.jsonFrames = false;
     const thisGen = ++this.connGen;
     // 解析进度走到这条新连接的数据时才切代次；旧连接给的主控身份也到此作废，等新 role。
     this.term.write(EMPTY_BYTES, () => {
@@ -550,12 +567,15 @@ export class HostTerminalView {
         const msg = parseServerControl(ev.data);
         if (msg?.t === 'hello') {
           this.info = msg.terminal;
+          this.jsonFrames = msg.frameEncoding === 'json';
           // 重放内容是在 PTY 当前网格上产生的（含绝对光标定位），先按这个网格解析；前台
           // 标签等重放解析完再接管尺寸（tmux 新 attach 的客户端也是这样）。
           this.serverSize = { cols: msg.terminal.cols, rows: msg.terminal.rows };
           this.queueGrid(msg.terminal.cols, msg.terminal.rows);
           this.claimAfterReplay = true;
           this.onChange();
+        } else if (msg?.t === 'data') {
+          this.writeTerminalOutput(msg.d.length > 0 ? base64ToBytes(msg.d) : EMPTY_BYTES);
         } else if (msg?.t === 'size') {
           // PTY 尺寸变了（不论哪端发起的，含本端——服务端会回给发起者）：排在已收输出之后、
           // 按到达顺序逐个生效。之前的输出是在旧网格上产生的，xterm 的 write 又是异步解析，
@@ -574,22 +594,7 @@ export class HostTerminalView {
         }
         return;
       }
-      const bytes = new Uint8Array(ev.data as ArrayBuffer);
-      const n = bytes.length;
-      const gen = this.connGen;
-      const replay = this.replayNext;
-      this.replayNext = false;
-      const claimAfter = replay && this.claimAfterReplay;
-      if (replay) this.claimAfterReplay = false;
-      // 只在解析重放帧本身时屏蔽应答：前面可能还排着正常输出（服务端重同步前会先冲掉
-      // 待发帧），它们里的实时查询照常要应答。空写的回调在之前的数据都解析完后才触发，
-      // 正好卡在重放帧开始解析之前。
-      if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
-      this.term.write(bytes, () => {
-        if (replay) this.replaying--;
-        if (gen === this.connGen) this.onProcessed(n);
-        if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
-      });
+      this.writeTerminalOutput(new Uint8Array(ev.data as ArrayBuffer));
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -638,8 +643,31 @@ export class HostTerminalView {
     this.onChange();
   }
 
+  private writeTerminalOutput(bytes: Uint8Array): void {
+    const n = bytes.length;
+    const gen = this.connGen;
+    const replay = this.replayNext;
+    this.replayNext = false;
+    const claimAfter = replay && this.claimAfterReplay;
+    if (replay) this.claimAfterReplay = false;
+    // 只在解析重放帧本身时屏蔽应答：前面可能还排着正常输出（服务端重同步前会先冲掉
+    // 待发帧），它们里的实时查询照常要应答。空写的回调在之前的数据都解析完后才触发，
+    // 正好卡在重放帧开始解析之前。
+    if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
+    this.term.write(bytes, () => {
+      if (replay) this.replaying--;
+      if (gen === this.connGen) this.onProcessed(n);
+      if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
+    });
+  }
+
   private sendBytes(bytes: Uint8Array<ArrayBuffer>): void {
-    if (this.ws?.readyState === WebSocket.OPEN && bytes.length) this.ws.send(bytes);
+    if (this.ws?.readyState !== WebSocket.OPEN || !bytes.length) return;
+    if (this.jsonFrames) {
+      this.sendControl({ t: 'in', d: bytesToBase64(bytes) });
+      return;
+    }
+    this.ws.send(bytes);
   }
 
   private sendControl(msg: HostTerminalClientControl): void {
