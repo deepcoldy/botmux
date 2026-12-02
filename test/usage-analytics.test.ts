@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -52,7 +52,7 @@ describe('usage ledger analytics', () => {
     const result = await queryUsageLedger({ ...query, bot: 'bot-a', model: 'model-a' }, { ledgerDir: dir });
     expect(result.summary.records).toBe(2);
     expect(result.trend.map(r => [r.id, r.totalTokens])).toEqual([['2026-11-10', 100], ['2026-11-11', 100]]);
-    expect(result.options).toEqual({ bots: ['bot-a', 'bot-b'], models: ['model-a', 'model-b'] });
+    expect(result.options).toEqual({ bots: ['bot-a', 'bot-b'], clis: [], providers: [], models: ['model-a', 'model-b'] });
     expect(result.coverage.firstRecordAt).toBe(query.from);
     expect(result.coverage.lastRecordAt).toBe('2026-11-10T16:00:00.000Z');
   });
@@ -189,5 +189,175 @@ describe('usage ledger analytics', () => {
     ledger('2026-11-10', [record({ inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, costCny: 1e308 })]);
     const result = await queryUsageLedger(query, { ledgerDir: dir });
     expect(result.metrics.costPerMillionTokens).toBeNull();
+  });
+
+  it('groups and filters by cliId, provider, and bot × cli × provider while keeping options independent', async () => {
+    ledger('2026-11-10', [
+      record({ recordId: 'r-codex-plan', larkAppId: 'bot-a', cliId: 'codex', provider: 'agent-plan', model: 'gpt-6.2-sol', inputTokens: 40, outputTokens: 60, cacheReadTokens: 0, cacheCreateTokens: 0, costCny: 1.5 }),
+      record({ recordId: 'r-codex-ark', larkAppId: 'bot-a', cliId: 'codex', provider: 'ark-official', model: 'ep-1', inputTokens: 100, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0, costCny: 2.0 }),
+      record({ recordId: 'r-agy-mesh', larkAppId: 'bot-b', cliId: 'antigravity', provider: 'custom-gateway', model: 'gemini-4', inputTokens: 200, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Legacy record without cliId or provider remains valid under unattributed buckets.
+      record({ recordId: 'r-legacy', larkAppId: 'bot-c', model: 'legacy-m', inputTokens: 10, outputTokens: 15, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+    ]);
+    const all = await queryUsageLedger(query, { ledgerDir: dir });
+    expect(all.coverage.invalidRecords).toBe(0);
+    expect(all.options).toEqual({
+      bots: ['bot-a', 'bot-b', 'bot-c'],
+      clis: ['antigravity', 'codex'],
+      providers: ['agent-plan', 'ark-official', 'custom-gateway'],
+      models: ['ep-1', 'gemini-4', 'gpt-6.2-sol', 'legacy-m'],
+    });
+    expect(all.clis.map(r => [r.id, r.totalTokens])).toEqual([['antigravity', 300], ['codex', 300], ['', 25]]);
+    expect(all.providers.map(r => [r.id, r.totalTokens])).toEqual([['custom-gateway', 300], ['ark-official', 200], ['agent-plan', 100], ['', 25]]);
+    expect(all.botProviders.map(r => [r.bot, r.cliId, r.provider, r.totalTokens])).toEqual([
+      ['bot-b', 'antigravity', 'custom-gateway', 300],
+      ['bot-a', 'codex', 'ark-official', 200],
+      ['bot-a', 'codex', 'agent-plan', 100],
+      ['bot-c', '', '', 25],
+    ]);
+
+    const byProvider = await queryUsageLedger({ ...query, provider: 'ark-official' }, { ledgerDir: dir });
+    expect(byProvider.summary.totalTokens).toBe(200);
+    expect(byProvider.summary.records).toBe(1);
+    expect(byProvider.providers.map(r => r.id)).toEqual(['ark-official']);
+    expect(byProvider.options.providers).toEqual(['agent-plan', 'ark-official', 'custom-gateway']);
+
+    const byCli = await queryUsageLedger({ ...query, cliId: 'codex' }, { ledgerDir: dir });
+    expect(byCli.summary.totalTokens).toBe(300);
+    expect(byCli.providers.map(r => [r.id, r.totalTokens])).toEqual([['ark-official', 200], ['agent-plan', 100]]);
+  });
+
+  it('handles multi-model turns across same and different providers without inflating records or diluting cost', async () => {
+    ledger('2026-11-10', [
+      // One turn with two models on the same provider (one priced, one unpriced) and one model on another provider.
+      record({
+        recordId: 'r-mixed',
+        larkAppId: 'bot-a',
+        cliId: 'codex',
+        model: '',
+        inputTokens: 60,
+        outputTokens: 30,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+        models: [
+          { model: 'ep-1', provider: 'ark-official', inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheCreateTokens: 0, costCny: 0.5 },
+          { model: 'ep-2', provider: 'ark-official', inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheCreateTokens: 0 },
+          { model: 'gpt-6.2-sol', provider: 'agent-plan', inputTokens: 30, outputTokens: 15, cacheReadTokens: 0, cacheCreateTokens: 0, costCny: 1.2 },
+        ],
+      }),
+    ]);
+
+    const all = await queryUsageLedger(query, { ledgerDir: dir });
+    const ark = all.providers.find(p => p.id === 'ark-official')!;
+    const plan = all.providers.find(p => p.id === 'agent-plan')!;
+    expect(ark.totalTokens).toBe(45);
+    expect(ark.records).toBe(1);
+    // ep-2 is unpriced -> combined ark-official slice stays fail-closed (null cost) instead of diluting unit cost.
+    expect(ark.costCny).toBeNull();
+    expect(plan.totalTokens).toBe(45);
+    expect(plan.records).toBe(1);
+    expect(plan.costCny).toBeCloseTo(1.2);
+
+    const onlyArk = await queryUsageLedger({ ...query, provider: 'ark-official' }, { ledgerDir: dir });
+    expect(onlyArk.summary.totalTokens).toBe(45);
+    expect(onlyArk.summary.records).toBe(1);
+    expect(onlyArk.summary.costCny).toBeNull();
+    expect(onlyArk.models.map(m => [m.id, m.totalTokens])).toEqual([['ep-2', 30], ['ep-1', 15]]);
+
+    const onlyPlan = await queryUsageLedger({ ...query, provider: 'agent-plan' }, { ledgerDir: dir });
+    expect(onlyPlan.summary.totalTokens).toBe(45);
+    expect(onlyPlan.summary.records).toBe(1);
+    expect(onlyPlan.summary.costCny).toBeCloseTo(1.2);
+  });
+
+  it('rejects malformed or control-character cliId/provider fields as invalid records', async () => {
+    ledger('2026-11-10', [
+      record({ recordId: 'ok', provider: 'ark-official' }),
+      record({ recordId: 'bad-provider-type', provider: 123 }),
+      record({ recordId: 'bad-cli-type', cliId: { name: 'codex' } }),
+      record({ recordId: 'long-provider', provider: 'p'.repeat(257) }),
+      record({ recordId: 'ctrl-provider', provider: 'ark\n\x1b[31mred' }),
+      record({
+        recordId: 'bad-part-provider',
+        inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheCreateTokens: 40,
+        models: [{ model: 'm1', provider: 42, inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheCreateTokens: 40 }],
+      }),
+    ]);
+    const result = await queryUsageLedger(query, { ledgerDir: dir });
+    expect(result.summary.records).toBe(1);
+    expect(result.coverage.invalidRecords).toBe(5);
+  });
+
+  it('keeps costCny consistent between unfiltered and sole-provider filtered views', async () => {
+    ledger('2026-11-10', [
+      record({
+        recordId: 'r-top-cost-only',
+        larkAppId: 'bot-a',
+        cliId: 'codex',
+        provider: 'ark-official',
+        model: 'ep-1',
+        inputTokens: 10, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0,
+        costCny: 1.5,
+        models: [{ model: 'ep-1', provider: 'ark-official', inputTokens: 10, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0 }],
+      }),
+    ]);
+    const unfiltered = await queryUsageLedger(query, { ledgerDir: dir });
+    const filtered = await queryUsageLedger({ ...query, provider: 'ark-official' }, { ledgerDir: dir });
+    expect(unfiltered.providers[0]!.costCny).toBeCloseTo(1.5);
+    expect(filtered.summary.costCny).toBeCloseTo(1.5);
+    expect(filtered.providers[0]!.costCny).toBeCloseTo(1.5);
+  });
+
+  it('aggregates multiple read-only ledger directories, preserves newest session title across dirs, deduplicates symlinks/records, and fails closed on unreadable dirs', async () => {
+    const slot1 = join(dir, 'slot1');
+    const slot2 = join(dir, 'slot2');
+    const slot2Link = join(dir, 'slot2-link');
+    const missing = join(dir, 'not-created-yet');
+    mkdirSync(slot1);
+    mkdirSync(slot2);
+    symlinkSync(slot2, slot2Link);
+
+    writeFileSync(
+      join(slot1, 'usage-2026-11-11.jsonl'),
+      [
+        record({ recordId: 's1-newer', ts: '2026-11-11T01:00:00Z', larkAppId: 'bot-a', sessionId: 'sess-shared', title: 'Newer Title', cliId: 'codex', provider: 'agent-plan' }),
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+    );
+    writeFileSync(
+      join(slot1, 'usage-2026-11-10.jsonl'),
+      [
+        record({ recordId: 'shared', larkAppId: 'bot-a', sessionId: 'sess-shared', title: 'Mid Title', cliId: 'codex', provider: 'agent-plan' }),
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+    );
+    writeFileSync(
+      join(slot2, 'usage-2026-11-10.jsonl'),
+      [
+        record({ recordId: 's2-older', ts: '2026-11-10T01:00:00Z', larkAppId: 'bot-a', sessionId: 'sess-shared', title: 'Older Title', cliId: 'codex', provider: 'agent-plan' }),
+        record({ recordId: 's2-r1', larkAppId: 'bot-b', cliId: 'antigravity', provider: 'custom-gateway' }),
+        // Duplicate of slot1 record across dirs must be collapsed.
+        record({ recordId: 'shared', larkAppId: 'bot-a', sessionId: 'sess-shared', title: 'Mid Title', cliId: 'codex', provider: 'agent-plan' }),
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+    );
+
+    const merged = await queryUsageLedger(query, { ledgerDirs: [slot1, slot2, slot2Link, missing] });
+    expect(merged.coverage.ledgerMissing).toBe(false);
+    // slot2Link resolves to slot2, so only 3 files are read (not 4).
+    expect(merged.coverage.filesRead).toBe(3);
+    expect(merged.coverage.duplicateRecords).toBe(1);
+    expect(merged.summary.records).toBe(4);
+    expect(merged.summary.totalTokens).toBe(400);
+    expect(merged.sessions.find(s => s.id === 'sess-shared')?.title).toBe('Newer Title');
+    expect(merged.botProviders.map(r => [r.bot, r.cliId, r.provider, r.totalTokens])).toEqual([
+      ['bot-a', 'codex', 'agent-plan', 300],
+      ['bot-b', 'antigravity', 'custom-gateway', 100],
+    ]);
+
+    const allMissing = await queryUsageLedger(query, { ledgerDirs: [missing, join(dir, 'missing-2')] });
+    expect(allMissing.coverage.ledgerMissing).toBe(true);
+
+    const brokenFile = join(dir, 'not-a-dir');
+    writeFileSync(brokenFile, 'oops');
+    await expect(queryUsageLedger(query, { ledgerDirs: [slot1, brokenFile] }))
+      .rejects.toMatchObject({ code: 'usage_ledger_unavailable', status: 503 });
   });
 });

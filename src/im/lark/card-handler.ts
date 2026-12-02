@@ -3535,9 +3535,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const adoptBotEnv = botCfg.cliId === 'atomcode'
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
-      const resumable = await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
-      );
+      const resumable = botCfg.cliId === 'atomcode'
+        ? await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
+          )
+        : await discoverResumableSessionsForBot(
+            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+          );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
