@@ -19,6 +19,7 @@ import {
 } from './paths.js';
 import {
   getOrCreatePluginCardActionToken,
+  getOrCreatePluginImUserBridgeToken,
   getOrCreatePluginWebhookToken,
 } from './card-actions/auth.js';
 import {
@@ -26,6 +27,7 @@ import {
   PLUGIN_CARD_ACTION_TOKEN_ENV,
 } from './card-actions/protocol.js';
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
+import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
 import { changePluginService, readPluginProcesses, shutdownPluginSupervisor, type PluginProcessInfo } from './supervisor-client.js';
@@ -110,12 +112,13 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
   return parseValidTcpPort(definition.port) ?? parseValidTcpPort(definition.pm2.env?.PORT);
 }
 
-/** Card actions, Lark slash commands, and webhooks are host → plugin loopback
- * calls: they require a fixed port and receive the per-plugin bearer token. */
+/** Card actions, Lark slash commands, webhooks, and IM user bridges are host →
+ * plugin loopback calls: they require a fixed port and receive a per-plugin bearer token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
-  || !!record.contributions?.webhooks;
+  || !!record.contributions?.webhooks
+  || !!record.contributions?.imUserBridge;
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -128,7 +131,9 @@ const assertHostCallbackServicePort = (
       ? `plugin_card_actions_fixed_port_required:${record.id}`
       : record.contributions?.commands
         ? `plugin_commands_fixed_port_required:${record.id}`
-        : `plugin_webhooks_fixed_port_required:${record.id}`);
+        : record.contributions?.webhooks
+          ? `plugin_webhooks_fixed_port_required:${record.id}`
+          : `plugin_im_user_bridge_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
@@ -148,6 +153,7 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   // into public env / urls() or survive on non-HTTP services.
   delete env[PLUGIN_CARD_ACTION_TOKEN_ENV];
   delete env[PLUGIN_WEBHOOK_TOKEN_ENV];
+  delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
   if (process.env.SESSION_DATA_DIR?.trim()) {
     env.SESSION_DATA_DIR = dataDir;
   }
@@ -173,6 +179,9 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
     : { ...env };
   if (record.contributions?.webhooks) {
     out[PLUGIN_WEBHOOK_TOKEN_ENV] = getOrCreatePluginWebhookToken(record.id);
+  }
+  if (record.contributions?.imUserBridge) {
+    out[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV] = getOrCreatePluginImUserBridgeToken(record.id);
   }
   return out;
 };
