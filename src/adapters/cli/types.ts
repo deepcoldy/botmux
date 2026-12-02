@@ -713,6 +713,10 @@ export interface CliAdapter {
    *  support skills (or has a non-standard layout not yet integrated). */
   readonly skillsDir?: string;
 
+  /** Optional env-aware resolver for the CLI's global skills directory (e.g.
+   *  when the CLI honors a per-bot config-dir env var such as `QODER_CONFIG_DIR`). */
+  resolveSkillsDir?(env?: NodeJS.ProcessEnv, envUnset?: readonly string[]): string | undefined;
+
   /** Optional: absolute path (with ~ expansion handled by caller) to a Claude
    *  Code *plugin* root. When set, built-in skills are written into
    *  `{pluginDir}/skills/<name>/SKILL.md` alongside a `.claude-plugin/plugin.json`

@@ -8,7 +8,9 @@ import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
+import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
+import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import type { CliAdapter } from './types.js';
 
 function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -57,6 +59,15 @@ export function buildQoderSpawnEnv(
   };
 }
 
+/** Resolve Qoder CLI's global skills directory (`<QODER_CONFIG_DIR>/skills`). */
+export function resolveQoderSkillsDir(
+  env?: NodeJS.ProcessEnv,
+  envUnset?: readonly string[],
+): string {
+  const nativeEnv = effectiveQoderEnv(env, envUnset);
+  return join(canonicalizePath(qoderConfigDir(nativeEnv)), 'skills');
+}
+
 /** Long-lived framed runner reusing a session-scoped native `qodercli --acp`
  *  process across turns. Native ACP session IDs are persisted through the
  *  runner control channel and restored via `session/resume` after idle release
@@ -75,6 +86,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     },
     get skillsDir() {
       return join(dataDir, 'skills');
+    },
+    resolveSkillsDir(env, envUnset) {
+      return resolveQoderSkillsDir(env, envUnset);
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
@@ -117,6 +131,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       }
       const nativeEnv = effectiveQoderEnv(env, envUnset);
       const resolvedDir = qoderConfigDir(nativeEnv);
+      if (promptInjection === 'none') {
+        assertNoGlobalBotmuxSkills(join(canonicalizePath(resolvedDir), 'skills'));
+      }
       mkdirSync(resolvedDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical path ensures QODER_CONFIG_DIR resolves on symlinked homes.
@@ -145,7 +162,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           noTransport,
           triggerUserAuth,
           larkToolAppId,
-          replyDelivery,
+          // v3 workflow nodes settle via `botmux send`, so keep send wording even
+          // when the underlying bot defaults/configures `replyDelivery: 'transcript'`.
+          replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,
           solo,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,

@@ -60,6 +60,9 @@ export function prepareCliPluginGeneration(opts: {
   turnId?: string;
   replacesPriorGeneration: boolean;
   promptInjection?: 'default' | 'none';
+  /** Per-bot env overrides and removals used when resolving env-scoped skills dirs. */
+  env?: NodeJS.ProcessEnv;
+  envUnset?: readonly string[];
   /** Strict ByteCloud sessions admit audited reads and configured protected stdio. */
   hostMcpEnabled?: boolean;
   hostReadOnlyMcpTools?: import('./mcp/read-only-policy.js').HostReadOnlyMcpTools;
@@ -90,7 +93,10 @@ export function prepareCliPluginGeneration(opts: {
     now: opts.now,
   });
   if (opts.promptInjection === 'none') {
-    assertNoGlobalBotmuxSkills(opts.adapter.skillsDir);
+    const effectiveSkillsDir = opts.adapter.resolveSkillsDir
+      ? opts.adapter.resolveSkillsDir(opts.env, opts.envUnset)
+      : opts.adapter.skillsDir;
+    assertNoGlobalBotmuxSkills(effectiveSkillsDir);
     // Keep operational MCP/plugin state, but do not advertise or materialize
     // any skill catalog, including the replacement catalog on resume.
     prepareSessionSkillPrompt({ sessionId: opts.sessionId, cliId: opts.cliId,
