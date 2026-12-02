@@ -6819,7 +6819,8 @@ dialog.onboarding-dialog::backdrop {
   appearance: auto;
 }
 .bd-section-note[data-trigger-user-auth-token-advisory],
-.bd-section-note[data-trigger-user-auth-mcp-advisory] {
+.bd-section-note[data-trigger-user-auth-mcp-advisory],
+.bd-section-note[data-trigger-user-auth-missing-tools-advisory] {
   margin-top: 8px;
   padding: 7px 10px;
   border-radius: 9px;

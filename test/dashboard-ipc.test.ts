@@ -4001,6 +4001,66 @@ describe('PUT /api/bot-grant-prefs — scheduleCreateByTalkers (对话用户自�
   });
 });
 
+describe('PUT /api/bot-grant-prefs — workflowAutoApproveHumanGates (定时工作流自动审批)', () => {
+  it('surfaces it in the Bot Defaults payload, persists explicit on/off and drops non-booleans', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-scheduled-workflow-gates-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-scheduled-workflow-gates-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).workflowAutoApproveHumanGates).toBe(false);
+
+      const on = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: true }),
+      });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, workflowAutoApproveHumanGates: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].workflowAutoApproveHumanGates).toBe(true);
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).workflowAutoApproveHumanGates).toBe(true);
+      // The schedule routes read the live registry, so the write must land there too.
+      expect(getBot(appId).config.workflowAutoApproveHumanGates).toBe(true);
+
+      const off = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: false }),
+      });
+      expect(off.status).toBe(200);
+      expect(await off.json()).toMatchObject({ ok: true, workflowAutoApproveHumanGates: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].workflowAutoApproveHumanGates).toBeUndefined();
+      expect(getBot(appId).config.workflowAutoApproveHumanGates).toBeUndefined();
+
+      const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workflowAutoApproveHumanGates: 'yes' }),
+      });
+      expect(bogus.status).toBe(400);
+      expect(await bogus.json()).toMatchObject({ ok: false, error: 'no_valid_fields' });
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-grant-prefs — p2pOpen (私聊对话全开)', () => {
   it('surfaces it in the Bot Defaults payload and persists explicit on/off', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-p2p-open-'));
@@ -5247,6 +5307,32 @@ describe('IPC server shutdown after an abandoned request body', () => {
 });
 
 describe('POST /api/grants/chat', () => {
+  it('reads expiry from the addressed receiver even when a sibling grants the same member permanently', async () => {
+    const chatGrants = { oc_shared: ['ou_guest'] };
+    registerBot({
+      larkAppId: 'cli_expired', larkAppSecret: 'fixture', chatGrants,
+      grantExpiryState: { 'chat:oc_shared:ou_guest': { expiresAt: Date.now() - 1 } },
+    });
+    registerBot({ larkAppId: 'cli_permanent', larkAppSecret: 'fixture', chatGrants });
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const port = handle.port;
+    for (const [receiver, expectedActive] of [['cli_expired', false], ['cli_permanent', true]] as const) {
+      setLarkAppId(receiver);
+      const path = '/api/grants/chat';
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...tokenAuthHeaders(TEST_IPC_SECRET, cliAuthBind('POST', path, port)) },
+        body: JSON.stringify({ operation: 'readback', receiverLarkAppId: receiver, chatId: 'oc_shared', subjectOpenIds: ['ou_guest'] }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        receiverLarkAppId: receiver, grantsTalk: expectedActive, grantsOperate: false,
+        subjects: [{ subjectOpenId: 'ou_guest', changed: false, chatGrantActive: expectedActive }],
+      });
+    }
+  });
+
   it('requires loopback HMAC before invoking the permission service', async () => {
     const handler = vi.fn();
     setExactChatGrantHandler(handler as any);
@@ -5598,6 +5684,123 @@ describe('GET /api/sessions', () => {
       sessionStore.init('test-app');
       config.session.dataDir = prevConfigDataDir;
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns the same startup failure in the session list, detail and SSE replay without quarantining the row', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-'));
+    const previousDir = config.session.dataDir;
+    const registry = new Map<string, any>();
+    try {
+      config.session.dataDir = dir;
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore', 'om_restore', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const url = `http://127.0.0.1:${handle.port}/api`;
+      const list = await (await fetch(`${url}/sessions`)).json();
+      const detail = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      const replay = await readSseEvent(`${url}/events`, event =>
+        event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId);
+      for (const candidate of [list.sessions.find((s: any) => s.sessionId === row.sessionId), detail.session, replay?.body.session]) {
+        expect(candidate).toMatchObject({ status: 'idle', restoreFailed: true, quarantined: false });
+      }
+      expect(sessionStore.getSessionFresh(row.sessionId)).not.toHaveProperty('restoreQuarantinedAt');
+
+      delete row.codexAppDispatchLedger;
+      sessionStore.updateSession(row);
+      await restoreActiveSessions(registry);
+      const recovered = await (await fetch(`${url}/sessions/${row.sessionId}`)).json();
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      expect(recovered.session).not.toHaveProperty('restoreFailed');
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears the startup restore-failure marker on close then resume so the stale label cannot return', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-lifecycle-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const events: any[] = [];
+    const offEvents = dashboardEventBus.subscribe(event => events.push(event));
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    let handle: IpcServerHandle | undefined;
+    try {
+      config.session.dataDir = dir;
+      registerBot({
+        larkAppId: 'cli_restore_failure',
+        larkAppSecret: 'secret',
+        cliId: 'codex',
+        defaultWorkingDir: process.cwd(),
+        workingDir: process.cwd(),
+        workingDirs: [process.cwd()],
+      } as any);
+      setLarkAppId('cli_restore_failure');
+      sessionStore.init('cli_restore_failure');
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_restore_lifecycle', 'om_restore_lifecycle', 'Queued task', 'group');
+      Object.assign(row, { larkAppId: 'cli_restore_failure', cliId: 'codex-app', scope: 'thread', queued: true,
+        codexAppDispatchLedger: [{ dispatchId: 'dispatch', turnId: 'turn', state: 'prepared', content: 'hello', deliverySink: 'lark' }] });
+      sessionStore.updateSession(row);
+      const { restoreActiveSessions } = await import('../src/core/session-manager.js');
+      await restoreActiveSessions(registry);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}/api`;
+
+      // The close route's auth layer is covered by the close describe; here we
+      // drive the same production close core the route calls after auth so the
+      // lifecycle event/patch behaviour is what is under test.
+      await workerPool.closeSession(row.sessionId);
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('closed');
+      const closePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch);
+      expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+
+      const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(resumeRes.status).toBe(200);
+      expect(await resumeRes.json()).toMatchObject({ ok: true });
+
+      // The resume patches must explicitly drop the client-side marker: the
+      // browser store shallow-merges session.update patches, so omitting the
+      // key would leave restoreFailed:true and the label would reappear once
+      // status flips back to active.
+      const resumePatches = events
+        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
+        .map(event => event.body.patch)
+        .filter(patch => patch?.status === 'active');
+      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+
+      // After resume the session is registered as a live runtime row and the
+      // detail projection carries no failure marker.
+      expect(registry.get(sessionKey(row.rootMessageId, row.larkAppId!))?.session.sessionId).toBe(row.sessionId);
+      const detail = await (await fetch(`${base}/sessions/${row.sessionId}`)).json();
+      expect(detail.session).not.toHaveProperty('restoreFailed');
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('active');
+    } finally {
+      offEvents();
+      replySpy.mockRestore();
+      await handle?.close();
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

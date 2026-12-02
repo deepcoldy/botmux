@@ -237,6 +237,8 @@ export function bridgePostText(finalText: string, adoptMode: boolean): string {
 }
 
 export interface BridgeSendMarker {
+  attachmentsExpected?: number;
+  deliveryReceipt?: { status: 'delivered' | 'partial' | 'unknown'; messages: Array<{ messageId: string; kind: 'primary' | 'attachment' }> };
   sentAtMs: number;
   /** Owning worker session. Older markers omit this and remain window-gated. */
   sessionId?: string;
@@ -914,6 +916,68 @@ export function shouldEmitFailedBridgeFallback(
   return true;
 }
 
+/** Shared exact-identity predicate for a confirmed `responseKind === 'final'`
+ * delivery to the current thread. Used by both the experimental local
+ * structured-bridge gate (`shouldSuppressStructuredFallback`, with a bounded
+ * transcript window) and Remote Runner post-final failure suppression. */
+export function hasDeliveredFinalBridgeMarker(
+  turn: BridgeGateInput,
+  markers: readonly BridgeSendMarker[],
+  window?: { lowerMs: number; upperMs: number },
+): boolean {
+  if (!turn.turnId) return false;
+  return markers.some(marker => isFinalBridgeSendMarker(marker)
+    && markerMatchesExactTurn(turn, marker)
+    && markerCoversOwnThread(turn, marker)
+    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
+    && (window === undefined || (marker.sentAtMs >= window.lowerMs && marker.sentAtMs < window.upperMs))
+    && marker.terminalIndependent !== true
+    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final'));
+}
+
+/** Failure codes that mean a turn's outbound delivery itself did not settle or
+ * could not be verified, so an earlier final receipt does not prove the full
+ * intended output reached the user.
+ * Note: any new unconfirmed-delivery failure code must be added here so a
+ * turn with uncertain outbound delivery is never suppressed. */
+export const UNCONFIRMED_OUTBOUND_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'remote_host_delivery_unconfirmed',
+  'outbound_delivery_unknown',
+  'outbound_result_invalid',
+  'outbound_result_oversized',
+  'outbound_child_failed',
+]);
+
+const DIAGNOSTIC_CODE_RE = /(?:^|[\s`（(])([A-Za-z][A-Za-z0-9_.-]{2,63})(?:$|[\s`）)])/g;
+
+function diagnosticMentionsUnconfirmedCode(diagnosticMessage: string | undefined): boolean {
+  if (!diagnosticMessage) return false;
+  for (const match of diagnosticMessage.matchAll(DIAGNOSTIC_CODE_RE)) {
+    const token = match[1];
+    if (token && UNCONFIRMED_OUTBOUND_FAILURE_CODES.has(token)) return true;
+  }
+  return false;
+}
+
+export function isUnconfirmedOutboundDeliveryFailure(
+  code: string | undefined,
+  diagnosticMessage?: string,
+): boolean {
+  if (code && UNCONFIRMED_OUTBOUND_FAILURE_CODES.has(code)) return true;
+  return diagnosticMentionsUnconfirmedCode(diagnosticMessage);
+}
+
+export function shouldSuppressRemoteRunnerFailureNotice(input: {
+  status: 'failed' | 'ambiguous' | 'cancelled';
+  code?: string;
+  message?: string;
+  finalOutboundDelivered?: boolean;
+}): boolean {
+  if (input.status === 'cancelled') return false;
+  if (input.finalOutboundDelivered !== true) return false;
+  return !isUnconfirmedOutboundDeliveryFailure(input.code, input.message);
+}
+
 /** Failure fallbacks are terminal diagnostics, not another model answer. Do not
  * apply the ordinary length/preview heuristic to them. By default only the
  * adopt / isLocal / bare-sentinel gates apply. The experimental opt-in
@@ -943,15 +1007,10 @@ export function shouldSuppressStructuredFallback(
   if (adoptMode || turn.isLocal || isBridgeNothingToSendFinal(turn.finalText)) return true;
   if (suppressDeliveredFinalFailureNotice !== true) return false;
   if (!turn.turnId || turn.markTimeMs === undefined) return false;
-  const lower = turn.markTimeMs;
-  const upper = nextBoundaryMs ?? Number.POSITIVE_INFINITY;
-  return markers.some(marker => isFinalBridgeSendMarker(marker)
-    && markerMatchesExactTurn(turn, marker)
-    && markerCoversOwnThread(turn, marker)
-    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
-    && marker.sentAtMs >= lower && marker.sentAtMs < upper
-    && marker.terminalIndependent !== true
-    && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final'));
+  return hasDeliveredFinalBridgeMarker(turn, markers, {
+    lowerMs: turn.markTimeMs,
+    upperMs: nextBoundaryMs ?? Number.POSITIVE_INFINITY,
+  });
 }
 
 /** Compose a failed-turn diagnostic without replaying partial text that the
