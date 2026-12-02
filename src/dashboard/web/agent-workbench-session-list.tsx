@@ -306,7 +306,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     if (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight) return;
     node.scrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
     setScrollTop(node.scrollTop);
-  }, [collapsedGroups, groups, items, props.linkedSessionId, props.selectedSessionId, touchRows, viewportHeight, visible.positions]);
+  }, [collapsedGroups, groups, items, props.collapsed, props.linkedSessionId, props.selectedSessionId, touchRows, viewportHeight, visible.positions]);
 
   // 冷却和成功态都是时间推导出来的，需要一个心跳把它们重绘掉。心跳只在真的有
   // 冷却时存在：过期条目在这里被剪掉，Map 空了 effect 自然清掉定时器。

@@ -156,6 +156,25 @@ describe('links to older Workbench sessions', () => {
     expect(queries).toEqual(['?view=board', '?view=single&sessionId=unknown-session']);
   });
 
+  it('locates a linked row after expanding the initially collapsed desktop rail', async () => {
+    await page.addInitScript(() => localStorage.setItem('botmux.agent-workbench.rail.v1',
+      JSON.stringify({ version: 1, railWidth: 310, railCollapsed: true })));
+    await page.goto(`${origin}/#/agent-workbench/case-0`);
+    await page.locator('.wb-session-rail.is-collapsed').waitFor();
+    await page.locator('.wb-workspace-title').getByText('Earlier release investigation', { exact: true }).waitFor({ state: 'attached' });
+    expect(queries).toEqual(['?view=board', '?view=single&sessionId=case-0']);
+
+    await page.getByRole('button', { name: '展开会话列表' }).click();
+    const selected = page.locator('.wb-session-list .wb-session-row.is-selected')
+      .getByText('Earlier release investigation', { exact: true });
+    await selected.waitFor({ timeout: 3500 });
+    expect(await selected.evaluate(el => {
+      const row = el.getBoundingClientRect();
+      const list = el.closest('.wb-session-list')!.getBoundingClientRect();
+      return list.top <= row.top && row.bottom <= list.bottom;
+    })).toBe(true);
+  });
+
   it('shows the retry control with a collapsed desktop rail', async () => {
     failLookup = true;
     await page.addInitScript(() => localStorage.setItem('botmux.agent-workbench.rail.v1',
