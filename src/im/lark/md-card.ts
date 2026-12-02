@@ -1488,6 +1488,8 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  // Feishu displays Codex's private citation markers as literal text.
+  input = input.replace(/\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g, '');
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);
