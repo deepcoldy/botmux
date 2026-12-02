@@ -1,7 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { workerTestModules, useWorkerTestModulesCleanup } from './helpers/worker-test-modules.js';
@@ -233,9 +233,14 @@ setInterval(() => {
   });
   // Keep the inherited test fences, not the invoking bot's plugin/identity/
   // wrapper capabilities. The fixture owns only its disposable native home.
+  // BOTMUX_TMUX_SERVER_LOG is the tmux-fence reaper registry: its name has no
+  // TEST/FENCE substring, so the generic filter below would otherwise strip it
+  // and make cleanupPrivateTmuxRoot's settled reconciliation bypass (the CI
+  // shard3 inspection_unknown false-red root cause, run 46811771183).
   for (const key of Object.keys(env)) {
     if (key.startsWith('BOTMUX_') && key !== 'BOTMUX_SESSION_ID'
-      && key !== 'BOTMUX_FENCED_RUN' && !key.includes('TEST') && !key.includes('FENCE')) delete env[key];
+      && key !== 'BOTMUX_FENCED_RUN' && key !== 'BOTMUX_TMUX_SERVER_LOG'
+      && !key.includes('TEST') && !key.includes('FENCE')) delete env[key];
   }
   env.BOTMUX_WRAPPER_BIN = join(root, 'wrapper-bin');
   // Compress quiescence (2s -> 600ms), spinner guard (3s -> 900ms) and fast
@@ -375,7 +380,16 @@ process.send?.({ type: 'worker_ipc_ready' });
       try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
     }
     if (backendType === 'tmux') {
-      const tmuxErrors = cleanupPrivateTmuxRoot(root, env, [preferredManagedTmuxSocket(env) ?? 'default', 'default']);
+      // Pass the fence registry explicitly from the TEST process env: the
+      // scenario env above is filtered for fixture isolation, and the reaper's
+      // settled/reconcile path needs the registry root to clear transient
+      // inspection_unknown via socket probes.
+      const fenceRegistryRoot = process.env.BOTMUX_TMUX_SERVER_LOG
+        ? dirname(process.env.BOTMUX_TMUX_SERVER_LOG)
+        : undefined;
+      const tmuxErrors = cleanupPrivateTmuxRoot(root, env, [preferredManagedTmuxSocket(env) ?? 'default', 'default'], {
+        registryRoot: fenceRegistryRoot,
+      });
       if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
     } else {
       rmSync(root, { recursive: true, force: true });

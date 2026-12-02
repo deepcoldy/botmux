@@ -13,7 +13,7 @@ export interface PrivateTmuxKillResult {
 export type KillPrivateTmuxServerFn = (
   tmux: string,
   socket: string,
-  options?: { env?: NodeJS.ProcessEnv },
+  options?: { env?: NodeJS.ProcessEnv; registryRoot?: string },
 ) => PrivateTmuxKillResult;
 
 /**
@@ -39,6 +39,13 @@ export function cleanupPrivateTmuxRoot(
     killServer?: KillPrivateTmuxServerFn;
     exists?: (path: string) => boolean;
     removeDir?: (path: string) => void;
+    /**
+     * Fence registry root (dirname of BOTMUX_TMUX_SERVER_LOG). When the caller's
+     * env was filtered (e.g. integration fixtures strip BOTMUX_* keys), passing
+     * this keeps killPrivateTmuxServerSettled on its settled/reconcile path
+     * instead of returning after the first kill pass.
+     */
+    registryRoot?: string;
   } = {},
 ): string[] {
   const killServer = deps.killServer ?? killPrivateTmuxServerSettled;
@@ -52,7 +59,10 @@ export function cleanupPrivateTmuxRoot(
   for (const sockName of candidates) {
     const socket = join(tmuxRoot, `tmux-${uid}`, sockName);
     const existedBefore = exists(socket);
-    const result = killServer('tmux', socket, { env });
+    const result = killServer('tmux', socket, {
+      env,
+      ...(deps.registryRoot ? { registryRoot: deps.registryRoot } : {}),
+    });
     const unproven = result.tmuxFailed.length > 0 || (existedBefore && !result.ok);
     if (unproven) {
       failures.push(

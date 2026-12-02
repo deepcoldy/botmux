@@ -176,6 +176,31 @@ describe('cleanupPrivateTmuxRoot', () => {
     expect(failures[0]).toContain('startup_unsettled');
     expect(existsSync(root)).toBe(true);
   });
+
+  it('forwards an explicit registryRoot to the settled kill server for env-stripped callers', () => {
+    // Root cause of CI shard3 inspection_unknown false-red: the traex scenario
+    // strips BOTMUX_* env keys (including BOTMUX_TMUX_SERVER_LOG), so the
+    // settled reaper had no registry root and returned after the first kill
+    // pass without reconcile. Callers must be able to wire the fence registry
+    // explicitly; cleanupPrivateTmuxRoot forwards it into every kill call.
+    const root = mkdtempSync(join(tmpdir(), 'botmux-tmux-cleanup-'));
+    tempDirs.push(root);
+    const registryRoot = mkdtempSync(join(tmpdir(), 'botmux-tmux-registry-'));
+    tempDirs.push(registryRoot);
+    const seen: Array<{ socket: string; registryRoot?: string }> = [];
+
+    const failures = cleanupPrivateTmuxRoot(root, {}, ['botmux', 'default'], {
+      registryRoot,
+      killServer: (_tmux, socket, options) => {
+        seen.push({ socket, registryRoot: options?.registryRoot });
+        return { ok: true, killServerStatus: 0, tmuxFailed: [] };
+      },
+    });
+
+    expect(failures).toEqual([]);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const call of seen) expect(call.registryRoot).toBe(registryRoot);
+  });
 });
 
 describe('killChildAndWaitExit', () => {
