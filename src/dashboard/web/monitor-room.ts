@@ -309,7 +309,7 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       if (closing) return;
       closing = true;
       window.removeEventListener('keydown', onKeyDown);
-      backdrop.removeEventListener('pointerdown', onPointerDown);
+      backdrop.removeEventListener('click', onBackdropClick);
       backdrop.removeEventListener('focusout', onFocusOut);
       closeButton.removeEventListener('click', onCloseClick);
       backdrop.remove();
@@ -328,9 +328,11 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       event.preventDefault();
       close(true);
     };
-    const onPointerDown = (event: PointerEvent) => {
+    const onBackdropClick = (event: MouseEvent) => {
       if (panel.contains(event.target as Node)) return;
-      // 与关闭按钮、Escape 一致：点遮罩关闭后把焦点还给打开浮层的按钮。
+      // 走 click 而不是 pointerdown：真实鼠标的 mousedown 默认焦点行为发生在
+      // pointerdown 之后，若在 pointerdown 里先还焦会被覆盖到 body；click 在
+      // 事件序列末尾触发，此时关闭并把焦点还给触发按钮才稳定（与关闭按钮同路径）。
       close(true);
     };
     const onFocusOut = () => {
@@ -357,7 +359,7 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       frameWrap.innerHTML = terminalBodyHtml(current, 'monitor-room-popover-frame');
     };
     window.addEventListener('keydown', onKeyDown);
-    backdrop.addEventListener('pointerdown', onPointerDown);
+    backdrop.addEventListener('click', onBackdropClick);
     backdrop.addEventListener('focusout', onFocusOut);
     closeButton.addEventListener('click', onCloseClick);
     panel.focus();

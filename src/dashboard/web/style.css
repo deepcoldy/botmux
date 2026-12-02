@@ -5078,7 +5078,14 @@ table[hidden] { display: none !important; }
 }
 
 .monitor-room-popover-body { min-height: 0; }
-.monitor-room-popover-body > .monitor-room-placeholder { height: 100%; }
+.monitor-room-popover-body > .monitor-room-placeholder {
+  height: 100%;
+  /* 覆盖 .monitor-room-placeholder 的 min-height:260px：矮视口下占位不得
+     超出 grid 行被 .monitor-room-popover 的 overflow:hidden 裁切；极端
+     矮屏内容放不下时在占位内部滚动。 */
+  min-height: 0;
+  overflow: auto;
+}
 
 .monitor-room-popover-frame {
   display: block;

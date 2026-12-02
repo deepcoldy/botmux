@@ -47,6 +47,7 @@ describe('monitor room enlarged terminal while a session changes', () => {
         body: '<link rel="stylesheet" href="/style.css"><div id="root"></div><script defer src="/bundle.js"></script>',
       });
       if (url.pathname === '/bundle.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      // 非文本断言：把仓库生产 CSS（design-tokens.css / style.css）作为真实样式夹具交给 Chromium 渲染，本测试不断言其源码文本。
       if (url.pathname === '/style.css') return route.fulfill({
         contentType: 'text/css',
         body: ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n'),
@@ -108,12 +109,29 @@ describe('monitor room enlarged terminal while a session changes', () => {
     expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
   });
 
-  it('returns focus to the popout trigger when the backdrop is dismissed', async () => {
+  it('returns focus to the popout trigger when a real mouse click dismisses the backdrop', async () => {
     await openMonitor();
-    // 直接在遮罩上派发 pointerdown：点在面板外的遮罩区域走同一条关闭路径。
-    await page.locator('.monitor-room-popover-backdrop').dispatchEvent('pointerdown', { bubbles: true });
+    // 真实鼠标点击左上角遮罩空白处（面板之外）：pointerdown 处理里先还焦会被
+    // 随后 mousedown 的默认焦点行为覆盖，必须在 click 路径（事件序列末尾）关闭还焦。
+    await page.mouse.click(5, 5);
     await page.locator('.monitor-room-popover').waitFor({ state: 'hidden' });
     expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
+  });
+
+  it('keeps the unavailable placeholder inside the popover on a short viewport', async () => {
+    await page.setViewportSize({ width: 700, height: 300 });
+    await openMonitor();
+    await update({ webPort: null, status: 'dormant' });
+    const popout = page.locator('.monitor-room-popover');
+    await popout.locator('.monitor-room-placeholder').waitFor({ timeout: 3500 });
+    const geometry = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('.monitor-room-popover')!;
+      const placeholder = panel.querySelector<HTMLElement>('.monitor-room-placeholder')!;
+      const panelRect = panel.getBoundingClientRect();
+      const placeholderRect = placeholder.getBoundingClientRect();
+      return { panelBottom: panelRect.bottom, placeholderBottom: placeholderRect.bottom };
+    });
+    expect(geometry.placeholderBottom).toBeLessThanOrEqual(geometry.panelBottom + 1);
   });
 
   it('reattaches to the same HTTPS session proxy after terminal availability returns', async () => {
