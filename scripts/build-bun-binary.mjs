@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Build a self-contained botmux single-file executable with `bun build --compile`.
 // RUN WITH BUN (uses the programmatic Bun.build API + a build plugin):
-//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all]
+//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all] [--experimental-code-splitting]
 //
 // WHY: botmux ships on npm and needs a specific Node runtime on PATH. Users with
 // two Node versions installed end up with two competing global `botmux` installs
@@ -64,10 +64,11 @@ const RELEASE_TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const args = { target: undefined, out: undefined, all: false };
+  const args = { target: undefined, out: undefined, all: false, splitting: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') args.all = true;
+    else if (a === '--experimental-code-splitting') args.splitting = true;
     else if (a === '--target') args.target = argv[++i];
     else if (a === '--out') args.out = argv[++i];
     else throw new Error(`unknown arg: ${a}`);
@@ -241,7 +242,7 @@ function adhocResignDarwin(outfile) {
   console.log(`🔐 ad-hoc signed ${outfile}`);
 }
 
-async function buildOne({ target, out }) {
+async function buildOne({ target, out, splitting }) {
   const { platform, arch } = targetToPlatformArch(target);
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
   // resolveCanvasSkiaNative below may download a ~30 MB tarball for the target —
@@ -256,7 +257,8 @@ async function buildOne({ target, out }) {
   const { ptyNode, spawnHelper } = resolveNodePtyNative(platform, arch, libc);
   const skiaNode = await resolveCanvasSkiaNative(platform, arch, libc ?? (platform === 'linux' ? nativeLibc(ptyNode) : null));
 
-  const outfile = out ?? join(REPO_ROOT, 'dist-bin', target ? target.replace(/^bun-/, 'botmux-') : 'botmux');
+  const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
+  const outfile = out ?? join(outDir, target ? target.replace(/^bun-/, 'botmux-') : 'botmux');
   mkdirSync(dirname(outfile), { recursive: true });
 
   const baked = versionToBake();
@@ -266,6 +268,10 @@ async function buildOne({ target, out }) {
     entrypoints: [entry],
     compile: { outfile, ...(target ? { target } : {}) },
     minify: true,
+    // Keep the bulk of the CLI in deferred chunks so leaf commands such as
+    // statusline avoid parsing it on every invocation. Bun embeds the chunks
+    // in the executable. The default release still uses the flat bundle.
+    splitting,
     sourcemap: 'linked',
     // Substituted as a literal at compile time. The runtime reads it through
     // `bakedBinaryVersion()` (src/utils/install-info.ts), which is written so the
@@ -293,7 +299,7 @@ async function main() {
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
   if (args.all) {
-    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined });
+    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined, splitting: args.splitting });
   } else {
     await buildOne(args);
   }
