@@ -385,9 +385,11 @@ import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
-import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
+import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
+import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
+import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
-import { requestMeegoLogin } from '../services/meego-auth.js';
+import { confirmMeegoLoginLinkDelivery, requestMeegoLogin } from '../services/meego-auth.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, startBytedcliLogin } from '../services/bytedcli-auth.js';
 import { safeRequirementUrl } from './dispatch-task-tree.js';
@@ -774,7 +776,7 @@ import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl } f
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
-import { requestUnattendedAuthorization, noticeUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider } from './capability-authorization.js';
+import { requestUnattendedAuthorization, noticeUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider } from './capability-authorization.js';
 import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
 import { boundLarkPlatformPolicy, platformAuthRequestRedirect, resolveBoundLarkUserCredential } from './lark-tool-platform-credential.js';
 import type { ReplyStyleConfig } from '../im/lark/reply-card-style.js';
@@ -5890,6 +5892,7 @@ async function handleProviderAuthRequest(
       ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
       ...unattendedTask(ds.larkAppId, ds.session.sessionId, turnId, loc),
       sendDirect: privateNoticeSender(ds.larkAppId, ds),
+      sendCard: privateCardSender(ds.larkAppId, ds),
     });
     return jsonRes(res, 200, { ok: true, provider, status, message: status === 'undelivered' || status === 'platform_undelivered'
       ? unattendedRefusalText(status, provider === 'meego' ? 'meego' : capabilityOfTool(provider as TriggerUserAuthTool), loc)
@@ -6037,7 +6040,13 @@ async function handleProviderAuthRequest(
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
   }, {
-    requestMeegoLogin,
+    requestMeegoLogin: (person, meegoTenant) => requestMeegoLogin(person, meegoTenant, ds.larkAppId),
+    meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
+    sharedLoginConsent: {
+      granted: () => sharedLoginConsented(ds.larkAppId, openId),
+      declined: () => sharedLoginDeclined(ds.larkAppId, openId),
+      offer: sharedLoginConsentOffer(ds, openId, provider as AuthProvider, tenant as MeegoTenant | undefined),
+    },
     bytedcliAuthorized: async person => {
       const pending = pendingBytedcliChallenge(person);
       if (pending && (await completeBytedcliLogin(person, pending)).state === 'authorized') return true;
@@ -6147,6 +6156,35 @@ export function authLinkDeliverer(
       logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
       return 'dm_failed' as const;
     });
+  };
+}
+
+/** Sends the person the shared-login consent card privately and says in the conversation where it went. */
+function sharedLoginConsentOffer(
+  ds: DaemonSession, openId: string, provider: AuthProvider, tenant?: MeegoTenant, isCurrent?: () => boolean,
+): () => Promise<'dm' | 'ephemeral' | 'failed'> {
+  const loc = localeForBot(ds.larkAppId);
+  const vars = { provider: PROVIDER_LABEL[provider], command: meegoLoginCommand(tenant) };
+  const reply = (key: string) => replyInSession(ds, t(key, vars, loc), isCurrent).catch(() => undefined);
+  return async () => {
+    const card = sharedLoginConsentCard({ openId, provider: PROVIDER_LABEL[provider], locale: loc });
+    const group = ds.chatType !== 'p2p';
+    try {
+      await sendUserMessage(ds.larkAppId, openId, card, 'interactive');
+      if (group) await reply('auth_link.consent_sent_privately');
+      return 'dm';
+    } catch (error) {
+      logger.warn(`[shared-login-consent] consent card DM to ${openId} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (group) {
+      try {
+        await sendEphemeralCard(ds.larkAppId, ds.chatId, openId, card);
+        await reply('auth_link.consent_sent_ephemeral');
+        return 'ephemeral';
+      } catch { /* reported below */ }
+    }
+    await reply('auth_link.consent_failed');
+    return 'failed';
   };
 }
 

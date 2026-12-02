@@ -32,6 +32,8 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
   readCliAuthEpoch: () => authEpoch,
   bumpCliAuthEpoch: () => ++authEpoch,
   cliAuthEpochAllows: () => true,
+  cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
+  withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
   stampCliAuthEpoch: () => undefined,
 }));
 vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
