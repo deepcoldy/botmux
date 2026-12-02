@@ -21,6 +21,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // the sliced branch's scope and must be injected like the other free bindings.
   if (!('clearWebhookToolCredential' in scope)) scope.clearWebhookToolCredential = clearWebhookToolCredential;
   if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
+  // The turn_input_received/committed branches call setupWorkerHandlers'
+  // closure-local flushVisibleCliLaunchNotices (PR #4171 launch-notice
+  // delivery). Sliced clauses run outside that closure; reply-card fixtures
+  // do not model launch notices, so an inert no-op keeps the receipt/commit
+  // paths executable. The real flush is covered by the PR's lifecycle/integration
+  // tests against the full handler.
+  if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
