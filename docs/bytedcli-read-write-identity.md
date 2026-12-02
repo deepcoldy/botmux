@@ -66,6 +66,12 @@
 
 全局和 Bot 的每个匹配参数声明共同校验；显式 unknown > write > read，旧的仅身份规则不改变分类。使用完整叶子命令路径登记参数：祖先路径的封闭 schema 不会自动容许新增子命令。合法策略对象最多 32 KiB UTF-8，超限保存原子拒绝。宿主状态含 `commandDeclarationsSupported:true` 才开放参数和分类编辑。实际调用在权限查询前、执行器派发前重新校验，broker 返回该调用冻结的声明，客户端独立复核 ID、参数和 effect；响应丢失时仍按本地 unknown 保守处理，不自动重试。
 
+`byteconf conf get` 支持登记命令自身的 `--version` 配置版本参数。通过“读取命令参数”导入后，将它保留为可选的带值参数，再选择机器身份和固定读分类；已有规则需补上该参数，保存不会自动扩大原来的参数集合。调用使用 `bytedcli --json byteconf conf get --id 123 --version 7` 或 `--version=7`，版本参数必须放在完整命令路径之后。缺值、重复参数、路径之前或路径中间的 `--version` 均拒绝；根命令 `bytedcli --version` 仍只返回 CLI 安全版本信息。其他自定义命令不能借此声明全局 version 开关，`byteconf conf list` 的身份仍由它自己的规则决定。旧 Botmux 不支持该声明，切回旧版本前需从规则中移除局部 `--version`。
+
+![ByteConf 配置版本参数登记为机器身份读取，使用本地假数据](assets/bytedcli-read-write-identity/byteconf-version-1280.png)
+
+[手机登记表单](assets/bytedcli-read-write-identity/byteconf-version-390.png)
+
 例如，表单登记 `new-service inspect`，添加必填整数 `--id`（1–100）和布尔开关 `--check-only`，选择按参数分类：默认写，`--check-only=true` 时读。对应持久声明如下，可完全通过 Dashboard 编辑，无需手改 JSON：
 
 ```json

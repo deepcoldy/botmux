@@ -1,16 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { finalizeCotMessageMock, reactionAddMock, reactionRemoveMock, botState } = vi.hoisted(() => ({
-  finalizeCotMessageMock: vi.fn(),
-  reactionAddMock: vi.fn(async () => {}),
-  reactionRemoveMock: vi.fn(async () => {}),
-  botState: {
-    cliId: 'antigravity' as string,
-    env: undefined as Record<string, string> | undefined,
-    dshRuntime: undefined as 'official' | 'tui' | undefined,
-  },
-}));
+const finalizeCotMessageMock = vi.fn();
+const reactionAddMock = vi.fn(async () => {});
+const reactionRemoveMock = vi.fn(async () => {});
+const botState = {
+  cliId: 'antigravity' as string,
+  env: undefined as Record<string, string> | undefined,
+  dshRuntime: undefined as 'official' | 'tui' | undefined,
+};
 
 vi.mock('../src/im/lark/cot-message.js', () => ({
   handleCotThinkingUpdate: vi.fn(),
