@@ -270,22 +270,28 @@ describe('known-supported launch resolution', () => {
       if (msg.type === 'user_notify') {
         void handleCliLaunchNoticeReport({
           ds,
-          report: { ...msg.cliLaunchNotice, message: msg.message, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+          report: {
+            ...msg.cliLaunchNotice, message: msg.message, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            workerGeneration: 1, launchEpoch: msg.launchEpoch,
+          },
           auxUiSuppressed: true, hooks,
         });
       } else if (msg.type === 'cli_launch_notice_resolved') {
         resolveCliLaunchNoticeForSupportedLaunch({
           ds,
-          resolution: { ...msg.cliLaunchNotice, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+          resolution: {
+            ...msg.cliLaunchNotice, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            workerGeneration: 1, launchEpoch: msg.launchEpoch,
+          },
           hooks,
         });
       }
     };
-    const postNotice = loadWorkerFunction<(notice: any, reattaching?: boolean, attribution?: any) => void>('postCliLaunchNotice', scope);
-    const postResolution = loadWorkerFunction<(resolution: any, reattaching?: boolean, attribution?: any) => void>('postCliLaunchResolution', scope);
+    const postNotice = loadWorkerFunction<(notice: any, reattaching?: boolean, attribution?: any, launchEpoch?: number) => void>('postCliLaunchNotice', scope);
+    const postResolution = loadWorkerFunction<(resolution: any, reattaching?: boolean, attribution?: any, launchEpoch?: number) => void>('postCliLaunchResolution', scope);
 
     adapter.buildArgs({ sessionId: 'sess', resume: false, cliVersion: '1.17.11' });
-    postNotice(adapter.launchNotice?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 });
+    postNotice(adapter.launchNotice?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 }, 1);
     await Promise.resolve();
     expect(scope.cliLaunchNoticesPending.size).toBe(1);
     expect(ds.cliLaunchNoticePending?.size).toBe(1);
@@ -293,11 +299,11 @@ describe('known-supported launch resolution', () => {
     const supportedArgs = adapter.buildArgs({ sessionId: 'sess', resume: false, cliVersion: '1.17.12' });
     expect(supportedArgs).toContain('--auto');
     // A hot reattach is not a launch and must not withdraw the pending report.
-    postResolution(adapter.launchResolution?.(), true, { turnId: 'om_silent', dispatchAttempt: 1 });
+    postResolution(adapter.launchResolution?.(), true, { turnId: 'om_silent', dispatchAttempt: 1 }, 1);
     expect(scope.cliLaunchNoticesPending.size).toBe(1);
     expect(ds.cliLaunchNoticePending?.size).toBe(1);
 
-    postResolution(adapter.launchResolution?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 });
+    postResolution(adapter.launchResolution?.(), false, { turnId: 'om_silent', dispatchAttempt: 1 }, 2);
     await Promise.resolve();
     expect(scope.cliLaunchNoticesPending.size).toBe(0);
     expect(ds.cliLaunchNoticePending?.size ?? 0).toBe(0);
@@ -305,5 +311,24 @@ describe('known-supported launch resolution', () => {
 
     await flushCliLaunchNoticesForVisibleTurn({ ds, turnId: 'om_visible', hooks });
     expect(delivered).toEqual([]);
+
+    // The old pre-resolution IPC may arrive late: same old generation and epoch
+    // stays suppressed. A real downgrade in a replacement worker is a new fact.
+    await handleCliLaunchNoticeReport({
+      ds,
+      report: { ...makeReport('1.17.11'), workerGeneration: 1, launchEpoch: 1 },
+      auxUiSuppressed: true, hooks,
+    });
+    expect(ds.cliLaunchNoticePending?.size ?? 0).toBe(0);
+    expect(delivered).toEqual([]);
+
+    await handleCliLaunchNoticeReport({
+      ds,
+      report: { ...makeReport('1.17.11'), workerGeneration: 2, launchEpoch: 1 },
+      auxUiSuppressed: true, hooks,
+    });
+    expect(ds.cliLaunchNoticePending?.size).toBe(1);
+    await flushCliLaunchNoticesForVisibleTurn({ ds, turnId: 'om_visible', hooks });
+    expect(delivered).toEqual([expect.objectContaining({ version: '1.17.11', turnId: 'om_visible' })]);
   });
 });

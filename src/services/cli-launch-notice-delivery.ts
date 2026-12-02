@@ -22,6 +22,10 @@ export interface CliLaunchNoticeReport {
   message: string;
   turnId?: string;
   dispatchAttempt?: number;
+  /** Daemon-observed worker generation and worker-local spawn epoch distinguish
+   * a delayed pre-resolution report from a real later downgrade. */
+  workerGeneration?: number;
+  launchEpoch?: number;
 }
 
 export interface CliLaunchNoticeSessionState {
@@ -38,7 +42,12 @@ export interface CliLaunchNoticeSessionState {
   cliLaunchNoticeVisibleAttribution?: Map<string, { turnId?: string; dispatchAttempt?: number }>;
   /** Latest report seen for each kind/flag, including after its delivery. A
    * late older report is obsolete and can only receive a superseding ACK. */
-  cliLaunchNoticeLatest?: Map<string, { key: string; version: string }>;
+  cliLaunchNoticeLatest?: Map<string, {
+    key: string;
+    version: string;
+    workerGeneration?: number;
+    launchEpoch?: number;
+  }>;
 }
 
 export interface CliLaunchNoticeDeliveryHooks {
@@ -118,7 +127,16 @@ function coalescingIdentity(report: Pick<CliLaunchNoticeReport, 'kind' | 'flag' 
  * separately so equivalent spellings cannot produce a second visible notice. */
 function isOlderThanLatest(ds: CliLaunchNoticeSessionState, report: CliLaunchNoticeReport): boolean {
   const latest = ds.cliLaunchNoticeLatest?.get(groupOf(report));
-  return !!latest && latest.key !== report.key && compareVersions(report.version, latest.version) < 0;
+  if (!latest || latest.key === report.key) return false;
+  if (report.workerGeneration !== undefined && latest.workerGeneration !== undefined
+    && report.workerGeneration !== latest.workerGeneration) {
+    return report.workerGeneration < latest.workerGeneration;
+  }
+  if (report.launchEpoch !== undefined && latest.launchEpoch !== undefined
+    && report.launchEpoch !== latest.launchEpoch) {
+    return report.launchEpoch < latest.launchEpoch;
+  }
+  return compareVersions(report.version, latest.version) < 0;
 }
 
 function supersede(
@@ -242,8 +260,10 @@ export async function handleCliLaunchNoticeReport(input: {
   for (const [pendingKey, pending] of ds.cliLaunchNoticePending ?? []) {
     if (groupOf(pending) === group && pendingKey !== key) supersede(ds, pendingKey, hooks, 'replaced by a newer report');
   }
-  (ds.cliLaunchNoticeLatest ??= new Map<string, { key: string; version: string }>()).set(group, {
+  (ds.cliLaunchNoticeLatest ??= new Map<string, { key: string; version: string; workerGeneration?: number; launchEpoch?: number }>()).set(group, {
     key, version: report.version,
+    ...(report.workerGeneration !== undefined ? { workerGeneration: report.workerGeneration } : {}),
+    ...(report.launchEpoch !== undefined ? { launchEpoch: report.launchEpoch } : {}),
   });
 
   const firstUnresolvedReport = !ds.cliLaunchNoticePending?.has(key);
@@ -266,8 +286,10 @@ export function resolveCliLaunchNoticeForSupportedLaunch(input: {
 }): void {
   const { ds, resolution, hooks } = input;
   const group = groupOf(resolution);
-  (ds.cliLaunchNoticeLatest ??= new Map<string, { key: string; version: string }>()).set(group, {
+  (ds.cliLaunchNoticeLatest ??= new Map<string, { key: string; version: string; workerGeneration?: number; launchEpoch?: number }>()).set(group, {
     key: resolution.key, version: resolution.version,
+    ...(resolution.workerGeneration !== undefined ? { workerGeneration: resolution.workerGeneration } : {}),
+    ...(resolution.launchEpoch !== undefined ? { launchEpoch: resolution.launchEpoch } : {}),
   });
   hooks.log(`CLI launch option ${group} supported by ${resolution.version}; pending notices settled`);
   const keys = new Set<string>();

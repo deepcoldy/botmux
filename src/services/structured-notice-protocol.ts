@@ -19,6 +19,7 @@ export function isCliLaunchNoticeProtocolMessage(message: {
   type: string;
   message?: unknown;
   cliLaunchNotice?: unknown;
+  launchEpoch?: unknown;
 }): boolean {
   const report = message.type === 'user_notify' && typeof message.message === 'string';
   const resolution = message.type === 'cli_launch_notice_resolved';
@@ -34,6 +35,8 @@ export function isCliLaunchNoticeProtocolMessage(message: {
     && typeof flag === 'string' && flag.length > 0
     && typeof notice.version === 'string' && notice.version.length > 0
     && notice.key === `${kind}\0${flag}\0${notice.version}`
+    && (message.launchEpoch === undefined
+      || (Number.isSafeInteger(message.launchEpoch) && Number(message.launchEpoch) > 0))
     && pendingKeysValid;
 }
 

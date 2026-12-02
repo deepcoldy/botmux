@@ -5733,6 +5733,7 @@ function postCliLaunchNotice(
   notice: CliLaunchNotice | undefined,
   reattaching = false,
   attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
 ): void {
   if (!notice || reattaching) return;
   const key = `${notice.kind}\0${notice.flag}\0${notice.version}`;
@@ -5765,6 +5766,7 @@ function postCliLaunchNotice(
       ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
     } : {}),
     turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
   });
 }
 
@@ -5774,6 +5776,7 @@ function postCliLaunchResolution(
   resolution: CliLaunchResolution | undefined,
   reattaching = false,
   attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
 ): void {
   if (!resolution || reattaching) return;
   const noticeAttribution = attribution ?? captureLaunchNoticeAttribution();
@@ -5790,6 +5793,7 @@ function postCliLaunchResolution(
       pendingKeys,
     },
     turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
     ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
   });
 }
@@ -42203,8 +42207,8 @@ async function spawnCliBody(
   if (piInitialPromptAdditionalArgs.length > 0) {
     args.unshift(...piInitialPromptAdditionalArgs);
   }
-  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent, opts.launchNoticeAttribution);
-  postCliLaunchResolution(cliAdapter.launchResolution?.(), willReattachPersistent, opts.launchNoticeAttribution);
+  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
+  postCliLaunchResolution(cliAdapter.launchResolution?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
 
   // Extra args from env (CLI_DISABLE_DEFAULT_ARGS is removed — adapters own their defaults)
   if (cliAdapter.allowExtraArgs === false && (process.env.CLI_EXTRA_ARGS ?? '').trim()) {

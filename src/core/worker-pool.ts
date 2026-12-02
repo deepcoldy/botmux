@@ -31562,6 +31562,8 @@ function setupWorkerHandlers(
             pendingKeys: msg.cliLaunchNotice.pendingKeys ?? [],
             ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
             ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            workerGeneration,
+            ...(msg.launchEpoch !== undefined ? { launchEpoch: msg.launchEpoch } : {}),
           },
           hooks: cliLaunchNoticeHooks,
         });
@@ -31577,6 +31579,8 @@ function setupWorkerHandlers(
             message: msg.message,
             ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
             ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            workerGeneration,
+            ...(msg.launchEpoch !== undefined ? { launchEpoch: msg.launchEpoch } : {}),
           });
           await handleCliLaunchNoticeReport({
             ds, report,
