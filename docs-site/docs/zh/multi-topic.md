@@ -117,10 +117,45 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 | `botmux dispatch ... --kind review` | 在任务树里把这个子话题标成「审查」（默认是任务） |
 | `botmux dispatch ... --task-id <需求ID> --task-url <https 链接>` | 把需求 ID / 链接显示在任务树卡片头部 |
 | `botmux dispatch ... --model <模型> --reasoning-effort <强度>` | 为新子话题指定模型和推理强度（只支持单个 bot 的新话题，且目标 bot 的 CLI 要支持指定模型） |
-| `botmux dispatch tree` | 手动刷新任务树卡片，并打印文字版；功能没开时只提示开关位置 |
+| `botmux dispatch tree [--root <派发根消息ID>] [--json]` | 手动刷新任务树卡片，并打印文字版；`--json` 输出结构化任务树（节点、状态汇总、需求）；`--root` 只看一个子任务；功能没开时文字版只提示开关位置，`--json` 仍可只读查看任务树 |
 | `botmux report --status <状态> "<进展>"` | 子 bot 把进展发回主 bot；状态可选 `pending` `in_progress` `blocked` `completed` `failed` |
 
 完整参数用 `botmux dispatch --help` 查看。
+
+`botmux dispatch tree --json` 向 `stdout` 输出脚本可直接消费的结构化任务树：
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "title": "编排会话标题",
+  "requirement": { "id": "REQ-1", "url": "https://..." },
+  "summary": { "total": 2, "running": 1, "waiting": 0, "done": 1, "failed": 0, "dispatched": 0, "closed": 0 },
+  "nodes": [
+    { "dispatchRoot": "om_...", "title": "子任务", "kind": "task", "state": "running", "otherMachine": false, "lastLine": "已接单", "updatedAt": "2026-11-03T01:00:00.000Z", "targetChatId": "oc_...", "threadId": "omt_..." }
+  ],
+  "card": { "enabled": true, "posted": false, "messageId": null }
+}
+```
+
+`summary` 始终包含全部状态计数（没有的为 0）；`--root <om_...>` 只保留一个子任务并重算 `summary`。`requirement` 为可选字段；`nodes[]` 每项中的 `lastLine`、`updatedAt`、`targetChatId`、`threadId` 为可选字段。JSON 视图只读取任务树数据，不包含宿主机配置或凭据；任务树卡片开关关闭时也能读取，此时 `card.enabled` 为 `false`，若 daemon 返回提示则附带 `card.hint`，且不会发卡片或写卡片记录。
+
+连接旧版 daemon（忽略 `includeTree`、未返回 `tree`）时，`--json` 向 `stdout` 输出降级结果而不会伪造节点（传 `--root` 时则以 `errorCode: "tree_unavailable"` 非 0 退出）：
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "enabled": true,
+  "text": "...",
+  "nodes": [],
+  "nodeCount": 2,
+  "partial": true,
+  "reason": "tree_unavailable"
+}
+```
+
+降级结果中 `hint` 与 `text` 仅在 daemon 返回时出现，`nodes` 保持数组类型（`[]`），daemon 上报的节点数放在 `nodeCount`。失败时向 `stderr` 输出 `{ "success": false, "errorCode": "...", "detail": "..." }`（`stdout` 为空）并以非 0 退出。
 
 ## 进阶：派活时用谁的身份
 

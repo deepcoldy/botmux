@@ -1,8 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnTsScript } from './helpers/ts-runner.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import * as larkClient from '../src/im/lark/client.js';
 import {
   AbortDeadlineError,
   hasExactSafeJsonKeys,
@@ -96,6 +101,7 @@ describe('dispatch-tree IPC aperture', () => {
   const TURN_ID = 'om_dispatch_tree_live';
   const SESSION_ID = 'sess-dispatch-tree-aperture';
   const APP_ID = 'cli_dispatch_tree_test';
+  const SECRET = 'test-ipc-dispatch-tree-aperture-host-secret';
 
   let handle: IpcServerHandle | null = null;
   let tempDir: string;
@@ -123,11 +129,12 @@ describe('dispatch-tree IPC aperture', () => {
     });
     setActiveSessionsRegistry(activeSessions as never);
     setLarkAppId(APP_ID);
-    setIpcAuthSecret('test-ipc-dispatch-tree-aperture-host-secret');
+    setIpcAuthSecret(SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (handle) await handle.close();
     handle = null;
     setActiveSessionsRegistry(undefined);
@@ -149,7 +156,9 @@ describe('dispatch-tree IPC aperture', () => {
   it('an unsigned request reaches the handler, which refuses an unproven origin (403, never outer 401)', async () => {
     const cases: Array<[string, Record<string, unknown>]> = [
       [`/api/sessions/${SESSION_ID}/dispatch-tree`, { sessionId: SESSION_ID }],
+      [`/api/sessions/${SESSION_ID}/dispatch-tree`, { sessionId: SESSION_ID, includeTree: true }],
       [`/api/sessions/${SESSION_ID}/dispatch-tree`, { sessionId: SESSION_ID, originCapability: 'deadbeef'.repeat(8), originTurnId: TURN_ID }],
+      [`/api/sessions/${SESSION_ID}/dispatch-tree`, { sessionId: SESSION_ID, includeTree: true, originCapability: 'deadbeef'.repeat(8), originTurnId: TURN_ID }],
       ['/api/sessions/someone-else/dispatch-tree', { sessionId: 'someone-else', originCapability: CAP, originTurnId: TURN_ID }],
     ];
     for (const [path, body] of cases) {
@@ -187,6 +196,281 @@ describe('dispatch-tree IPC aperture', () => {
     expect(refreshRes.status).toBe(401);
     expect(await refreshRes.json()).toMatchObject({ ok: false, error: 'unauthorized' });
   });
+
+  it('includeTree reads the tree while the card switch is off, without writing card state', async () => {
+    const registryPath = join(tempDir, 'orchestrate-dispatch.json');
+    writeFileSync(registryPath, JSON.stringify({
+      om_root: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务', status: 'accepted', createdAt: '1' },
+    }));
+    const cardRecordPath = join(tempDir, 'dispatch-task-tree-cards.json');
+    const record = JSON.stringify({ [SESSION_ID]: { threadIds: { om_root: 'omt_root' } } });
+    writeFileSync(cardRecordPath, record);
+
+    const res = await post(`/api/sessions/${SESSION_ID}/dispatch-tree`, {
+      sessionId: SESSION_ID, originCapability: CAP, originTurnId: TURN_ID,
+      includeTree: true, dispatchRoot: 'om_root', kind: 'review',
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, enabled: false, posted: false, messageId: null, nodes: 1 });
+    expect(body.tree).toMatchObject({
+      orchSessionId: SESSION_ID,
+      title: '编排',
+      nodes: [{ dispatchRoot: 'om_root', title: '子任务', kind: 'task', state: 'running', threadId: 'omt_root' }],
+    });
+    expect(body.text).toContain('om_root');
+    // The read-only view must not post, patch, label or rewrite the card store.
+    expect(readFileSync(cardRecordPath, 'utf8')).toBe(record);
+    expect((JSON.parse(readFileSync(registryPath, 'utf8')).om_root as Record<string, unknown>).kind).toBeUndefined();
+  });
+
+  it('includeTree adds the tree to an enabled response and keeps the pre-tree fields', async () => {
+    process.env.BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED = 'true';
+    const plainRes = await post(`/api/sessions/${SESSION_ID}/dispatch-tree`, {
+      sessionId: SESSION_ID, originCapability: CAP, originTurnId: TURN_ID,
+    });
+    const plain = await plainRes.json();
+    expect(plain).toMatchObject({ ok: true, enabled: true, posted: false, nodes: 0 });
+    expect(plain).not.toHaveProperty('tree');
+
+    const treeRes = await post(`/api/sessions/${SESSION_ID}/dispatch-tree`, {
+      sessionId: SESSION_ID, originCapability: CAP, originTurnId: TURN_ID, includeTree: true,
+    });
+    const withTree = await treeRes.json();
+    expect(withTree).toMatchObject({ ok: true, enabled: true, posted: false, messageId: null, nodes: 0 });
+    expect(withTree.tree).toEqual({ orchSessionId: SESSION_ID, title: '编排', nodes: [] });
+    expect(typeof withTree.text).toBe('string');
+  });
+
+  function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawnTsScript(join(__dirname, '..', 'src', 'cli.ts'), args, {
+        env: { ...process.env, ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }) as ChildProcessWithoutNullStreams;
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', status => resolve({ status, stdout, stderr }));
+    });
+  }
+
+  function prepareCliFixture(): NodeJS.ProcessEnv {
+    const home = join(tempDir, 'cli-home');
+    mkdirSync(join(home, '.botmux'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, '.botmux', '.dashboard-secret'), SECRET, { mode: 0o600 });
+    const botsConfig = join(tempDir, 'bots.json');
+    writeFileSync(botsConfig, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'test', cliId: 'codex' }]));
+    seedPersistedSessionRows(tempDir, APP_ID, {
+      [SESSION_ID]: {
+        sessionId: SESSION_ID, chatId: 'oc_dispatch_tree_group', status: 'active', title: '编排',
+        larkAppId: APP_ID, scope: 'thread', rootMessageId: 'om_orch',
+      },
+    });
+    mkdirSync(join(tempDir, 'dashboard-daemons'), { recursive: true });
+    writeFileSync(join(tempDir, 'dashboard-daemons', `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, pid: process.pid, lastHeartbeat: Date.now(),
+    }));
+    return {
+      HOME: home,
+      SESSION_DATA_DIR: tempDir,
+      BOTS_CONFIG: botsConfig,
+      BOTMUX_LARK_APP_ID: APP_ID,
+      BOTMUX_SESSION_ID: undefined,
+      BOTMUX_TURN_ID: undefined,
+      BOTMUX_CHAT_ID: undefined,
+      BOTMUX_SEND_RELAY: undefined,
+      BOTMUX_ORIGIN_CHANNEL_ID: undefined,
+      BOTMUX_DAEMON_IPC_PORT: undefined,
+      BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: undefined,
+      BOTMUX_WORKFLOW: undefined,
+    };
+  }
+
+  it('the CLI --json prints the structured tree and filters with --root', async () => {
+    const env = prepareCliFixture();
+    writeFileSync(join(tempDir, 'orchestrate-dispatch.json'), JSON.stringify({
+      om_child_a: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务 A', status: 'accepted', createdAt: '2026-11-03T01:00:00.000Z' },
+      om_child_b: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务 B', status: 'failed', errorCode: 'X', createdAt: '2026-11-03T02:00:00.000Z' },
+    }));
+    writeFileSync(join(tempDir, 'dispatch-task-tree-cards.json'), JSON.stringify({
+      [SESSION_ID]: { requirement: { id: 'REQ-9' }, threadIds: { om_child_a: 'omt_a', om_child_b: 'omt_b' } },
+    }));
+
+    const full = await runCli(['dispatch', 'tree', '--json', '--session-id', SESSION_ID], env);
+    expect(full.status, full.stderr).toBe(0);
+    const body = JSON.parse(full.stdout);
+    expect(body).toMatchObject({
+      success: true,
+      sessionId: SESSION_ID,
+      title: '编排',
+      requirement: { id: 'REQ-9' },
+      summary: { total: 2, running: 1, waiting: 0, done: 0, failed: 1, dispatched: 0, closed: 0 },
+      card: { enabled: false, posted: false, messageId: null },
+    });
+    expect(body.nodes.map((node: { dispatchRoot: string }) => node.dispatchRoot)).toEqual(['om_child_a', 'om_child_b']);
+    expect(body.nodes[0]).toMatchObject({ state: 'running', threadId: 'omt_a' });
+    expect(JSON.stringify(body)).not.toContain('larkAppSecret');
+
+    const filtered = await runCli(['dispatch', 'tree', '--json', '--root', 'om_child_b', '--session-id', SESSION_ID], env);
+    expect(filtered.status, filtered.stderr).toBe(0);
+    expect(JSON.parse(filtered.stdout)).toMatchObject({
+      summary: { total: 1, running: 0, failed: 1 },
+      nodes: [{ dispatchRoot: 'om_child_b', state: 'failed' }],
+    });
+
+    const missing = await runCli(['dispatch', 'tree', '--json', '--root', 'om_missing', '--session-id', SESSION_ID], env);
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toBe('');
+    expect(JSON.parse(missing.stderr)).toMatchObject({ success: false, errorCode: 'dispatch_root_not_found' });
+
+    const invalid = await runCli(['dispatch', 'tree', '--json', '--root', 'not-a-root', '--session-id', SESSION_ID], env);
+    expect(invalid.status).toBe(2);
+    expect(JSON.parse(invalid.stderr)).toMatchObject({ success: false, errorCode: 'invalid_dispatch_root' });
+  }, 60_000);
+
+  it('the CLI --json reports an unavailable daemon as structured stderr and exits 1', async () => {
+    const env = prepareCliFixture();
+    // The session still resolves from the store, but there is no daemon to ask.
+    rmSync(join(tempDir, 'dashboard-daemons', `${APP_ID}.json`), { force: true });
+    const result = await runCli(['dispatch', 'tree', '--json', '--session-id', SESSION_ID], env);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    const body = JSON.parse(result.stderr);
+    expect(body).toMatchObject({ success: false, errorCode: 'dispatch_tree_failed' });
+    expect(body.detail).toContain('daemon');
+  }, 60_000);
+
+  it('the CLI text mode filters with --root when enabled and keeps the default-off hint when disabled', async () => {
+    const env = prepareCliFixture();
+    writeFileSync(join(tempDir, 'orchestrate-dispatch.json'), JSON.stringify({
+      om_child_a: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务 A', status: 'accepted', createdAt: '2026-11-03T01:00:00.000Z' },
+      om_child_b: { orchSessionId: SESSION_ID, targetChatId: 'oc_x', targetAppIds: [APP_ID], title: '子任务 B', status: 'failed', errorCode: 'X', createdAt: '2026-11-03T02:00:00.000Z' },
+    }));
+    writeFileSync(join(tempDir, 'dispatch-task-tree-cards.json'), JSON.stringify({
+      [SESSION_ID]: { messageId: 'om_card_existing', larkAppId: APP_ID, threadIds: { om_child_a: 'omt_a', om_child_b: 'omt_b' } },
+    }));
+    const updateSpy = vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
+
+    const disabled = await runCli(['dispatch', 'tree', '--root', 'om_child_b', '--session-id', SESSION_ID], env);
+    expect(disabled.status, disabled.stderr).toBe(0);
+    expect(disabled.stderr).toBe('');
+    expect(disabled.stdout).toContain('任务树卡片');
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    process.env.BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED = 'true';
+    const filtered = await runCli(['dispatch', 'tree', '--root', 'om_child_b', '--session-id', SESSION_ID], env);
+    expect(filtered.status, filtered.stderr).toBe(0);
+    expect(filtered.stderr).toBe('');
+    expect(filtered.stdout).toContain('om_child_b');
+    expect(filtered.stdout).toContain('子任务 B');
+    expect(filtered.stdout).toContain('共 1 项');
+    expect(filtered.stdout).toContain('卡片: om_card_existing');
+    expect(filtered.stdout).not.toContain('om_child_a');
+    expect(filtered.stdout).not.toContain('子任务 A');
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    const missing = await runCli(['dispatch', 'tree', '--root', 'om_missing', '--session-id', SESSION_ID], env);
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toBe('');
+    expect(missing.stderr).toContain('om_missing');
+  }, 60_000);
+
+  it('the CLI --json reports no-Feishu-transport turns as structured stderr (exit 2) while text mode stays plain text', async () => {
+    const env = prepareCliFixture();
+    seedPersistedSessionRows(tempDir, APP_ID, {
+      sess_http_async: {
+        sessionId: 'sess_http_async', chatId: 'http_async_tree_turn', status: 'active', title: 'HTTP 会话',
+        larkAppId: APP_ID, scope: 'chat',
+      },
+    });
+
+    const jsonVirtual = await runCli(['dispatch', 'tree', '--json'], {
+      ...env, BOTMUX_SESSION_ID: 'sess_http_async', BOTMUX_CHAT_ID: 'http_async_tree_turn',
+    });
+    expect(jsonVirtual.status).toBe(2);
+    expect(jsonVirtual.stdout).toBe('');
+    const virtualErr = JSON.parse(jsonVirtual.stderr);
+    expect(virtualErr).toMatchObject({ success: false, errorCode: 'no_feishu_transport' });
+    expect(virtualErr.detail).toMatch(/no Feishu transport|HTTP control-API/);
+
+    const textVirtual = await runCli(['dispatch', 'tree'], {
+      ...env, BOTMUX_SESSION_ID: 'sess_http_async', BOTMUX_CHAT_ID: 'http_async_tree_turn',
+    });
+    expect(textVirtual.status).toBe(2);
+    expect(textVirtual.stdout).toBe('');
+    expect(textVirtual.stderr).toMatch(/no Feishu transport|unavailable/);
+    expect(() => JSON.parse(textVirtual.stderr)).toThrow();
+
+    writeFileSync(join(env.HOME!, '.botmux', 'bots.json'), JSON.stringify([
+      { larkAppId: APP_ID, larkAppSecret: '', cliId: 'codex', apiOnly: true },
+    ]));
+    const jsonApiOnly = await runCli(['dispatch', 'tree', '--json'], {
+      ...env, BOTMUX_SESSION_ID: SESSION_ID,
+    });
+    expect(jsonApiOnly.status).toBe(2);
+    expect(jsonApiOnly.stdout).toBe('');
+    expect(JSON.parse(jsonApiOnly.stderr)).toMatchObject({ success: false, errorCode: 'no_feishu_transport' });
+  }, 60_000);
+
+  it('the CLI --json degrades with nodes: [] and nodeCount when talking to an older daemon without tree', async () => {
+    const env = prepareCliFixture();
+    const legacy = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true, enabled: true, text: 'legacy tree text', messageId: null, posted: false, nodes: 2,
+      }));
+    });
+    await new Promise<void>(resolve => legacy.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = legacy.address() as { port: number };
+      writeFileSync(join(tempDir, 'dashboard-daemons', `${APP_ID}.json`), JSON.stringify({
+        larkAppId: APP_ID, ipcPort: addr.port, pid: process.pid, lastHeartbeat: Date.now(),
+      }));
+
+      const degraded = await runCli(['dispatch', 'tree', '--json', '--session-id', SESSION_ID], env);
+      expect(degraded.status, degraded.stderr).toBe(0);
+      expect(degraded.stderr).toBe('');
+      expect(JSON.parse(degraded.stdout)).toEqual({
+        success: true,
+        sessionId: SESSION_ID,
+        enabled: true,
+        text: 'legacy tree text',
+        nodes: [],
+        nodeCount: 2,
+        partial: true,
+        reason: 'tree_unavailable',
+      });
+
+      const degradedRoot = await runCli(['dispatch', 'tree', '--json', '--root', 'om_child_a', '--session-id', SESSION_ID], env);
+      expect(degradedRoot.status).toBe(1);
+      expect(degradedRoot.stdout).toBe('');
+      expect(JSON.parse(degradedRoot.stderr)).toMatchObject({ success: false, errorCode: 'tree_unavailable' });
+    } finally {
+      await new Promise<void>(resolve => legacy.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it('the CLI --json reports daemon 404 session_not_active and unknown options as structured stderr', async () => {
+    const env = prepareCliFixture();
+
+    const unknown = await runCli(['dispatch', 'tree', '--json', '--bogus-option'], env);
+    expect(unknown.status).toBe(2);
+    expect(unknown.stdout).toBe('');
+    expect(JSON.parse(unknown.stderr)).toMatchObject({ success: false, errorCode: 'unknown_option' });
+
+    activeSessions.delete(SESSION_ID);
+    const inactive = await runCli(['dispatch', 'tree', '--json', '--session-id', SESSION_ID], {
+      ...env, BOTMUX_LARK_APP_ID: undefined,
+    });
+    expect(inactive.status).toBe(1);
+    expect(inactive.stdout).toBe('');
+    expect(JSON.parse(inactive.stderr)).toMatchObject({ success: false, errorCode: 'session_not_active' });
+  }, 60_000);
 });
 
 describe('x-botmux-expected-core-boot header', () => {

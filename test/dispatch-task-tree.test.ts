@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildDispatchTaskTree, safeRequirementUrl, taskTreeDisplayTitle, recordDispatchLastReport, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
 } from '../src/core/dispatch-task-tree.js';
+import {
+  buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree, summarizeDispatchTaskTree,
+} from '../src/core/dispatch-task-tree-json.js';
 import type { DispatchRegistry } from '../src/core/dispatch-registry.js';
 
 const ORCH = 'orch-session';
@@ -227,5 +230,78 @@ describe('renderDispatchTaskTreeCard', () => {
     const header = renderDispatchTaskTreeCard(named).header as { title: { content: string } };
     expect(header.title.content).toBe('主任务标题');
     expect(renderDispatchTaskTreeText(named).split('\n')[0]).toMatch(/^主任务标题（/);
+  });
+});
+
+describe('dispatch task-tree JSON view', () => {
+  it('summarizes every state, including zero counts', () => {
+    const t = tree({
+      om_done: entry({ lastReport: { status: 'completed', at: 'x' } }),
+      om_blocked: entry({ lastReport: { status: 'blocked', at: 'x' } }),
+      om_failed: entry({ status: 'failed', errorCode: 'X' }),
+      om_live: entry({ status: 'dispatched' }),
+      om_closed: entry({ status: 'dispatched' }),
+      om_sent: entry({ status: 'dispatched' }),
+    }, [
+      { sessionId: 'c1', larkAppId: 'cli_local', rootMessageId: 'om_live', status: 'active' },
+      { sessionId: 'c2', larkAppId: 'cli_local', rootMessageId: 'om_closed', status: 'closed' },
+    ]);
+    expect(summarizeDispatchTaskTree(t.nodes)).toEqual({
+      total: 6, running: 1, waiting: 1, done: 1, failed: 1, dispatched: 1, closed: 1,
+    });
+  });
+
+  it('represents an empty tree as a zero summary with no nodes', () => {
+    const empty = tree({});
+    expect(buildDispatchTaskTreeJsonView(empty)).toEqual({
+      sessionId: ORCH,
+      title: '主任务',
+      summary: { total: 0, running: 0, waiting: 0, done: 0, failed: 0, dispatched: 0, closed: 0 },
+      nodes: [],
+    });
+    expect(isDispatchTaskTree(empty)).toBe(true);
+    expect(isDispatchTaskTree({ ...empty, nodes: [{}] })).toBe(false);
+    expect(isDispatchTaskTree(null)).toBe(false);
+    expect(isDispatchTaskTree({ orchSessionId: ORCH, title: 'x', nodes: 'nope' })).toBe(false);
+  });
+
+  it('filters to one dispatch root and recomputes the summary, keeping the requirement', () => {
+    const t = buildDispatchTaskTree({
+      registry: {
+        om_a: entry({ title: 'A', createdAt: '2026-11-03T01:00:00.000Z' }),
+        om_b: entry({ title: 'B', createdAt: '2026-11-03T02:00:00.000Z' }),
+      },
+      orchSessionId: ORCH, title: '主任务', requirement: { id: 'REQ-1', url: 'https://example.com/1' },
+      sessions: [], localAppIds: LOCAL,
+    });
+    const onlyB = filterDispatchTaskTree(t, 'om_b');
+    expect(onlyB.nodes.map(n => n.dispatchRoot)).toEqual(['om_b']);
+    expect(onlyB.requirement).toEqual({ id: 'REQ-1', url: 'https://example.com/1' });
+    expect(buildDispatchTaskTreeJsonView(onlyB)).toMatchObject({
+      sessionId: ORCH,
+      requirement: { id: 'REQ-1', url: 'https://example.com/1' },
+      summary: { total: 1, running: 1, waiting: 0, done: 0, failed: 0, dispatched: 0, closed: 0 },
+      nodes: [{ dispatchRoot: 'om_b', title: 'B', state: 'running' }],
+    });
+    expect(filterDispatchTaskTree(t, 'om_missing').nodes).toEqual([]);
+  });
+
+  it('never echoes registry-only fields into the JSON view', () => {
+    const t = tree({
+      om_a: entry({
+        title: 'A', brief: 'TOP-SECRET-BRIEF', targetAppIds: ['cli_secret_app'],
+        errorCode: 'SECRET_CODE', projectAttachment: { state: 'active', sourceSessionId: 'secret-session' },
+        lastReport: { status: 'in_progress', line: '进展', at: '2026-11-03T03:00:00.000Z' },
+      }),
+    });
+    const view = buildDispatchTaskTreeJsonView(t);
+    const rendered = JSON.stringify(view);
+    for (const secret of ['TOP-SECRET-BRIEF', 'cli_secret_app', 'SECRET_CODE', 'secret-session']) {
+      expect(rendered).not.toContain(secret);
+    }
+    expect(Object.keys(view).sort()).toEqual(['nodes', 'sessionId', 'summary', 'title']);
+    expect(Object.keys(view.nodes[0]!).sort()).toEqual([
+      'dispatchRoot', 'kind', 'lastLine', 'otherMachine', 'state', 'targetChatId', 'title', 'updatedAt',
+    ]);
   });
 });

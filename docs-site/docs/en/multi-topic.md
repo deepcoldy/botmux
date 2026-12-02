@@ -117,10 +117,45 @@ These commands are mostly run by the bots themselves; you rarely type them. For 
 | `botmux dispatch ... --kind review` | Mark the child topic as a review in the task tree (default is task) |
 | `botmux dispatch ... --task-id <id> --task-url <https link>` | Show a requirement ID / link in the task-tree card header |
 | `botmux dispatch ... --model <model> --reasoning-effort <level>` | Pick the model and reasoning effort for a new child topic (single bot, new topic only, and the target bot's CLI must support choosing a model) |
-| `botmux dispatch tree` | Refresh the task-tree card manually and print a text version; if the feature is off, it just tells you where to enable it |
+| `botmux dispatch tree [--root <dispatch root message ID>] [--json]` | Refresh the task-tree card manually and print a text version; `--json` prints the structured tree (nodes, per-state summary, requirement); `--root` shows one child task; if the feature is off, the text version just tells you where to enable it while `--json` still reads the tree |
 | `botmux report --status <status> "<progress>"` | A child bot reports progress to the main bot; status is one of `pending` `in_progress` `blocked` `completed` `failed` |
 
 Run `botmux dispatch --help` for all options.
+
+`botmux dispatch tree --json` returns a structured task tree on `stdout` for scripts:
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "title": "orchestration title",
+  "requirement": { "id": "REQ-1", "url": "https://..." },
+  "summary": { "total": 2, "running": 1, "waiting": 0, "done": 1, "failed": 0, "dispatched": 0, "closed": 0 },
+  "nodes": [
+    { "dispatchRoot": "om_...", "title": "child task", "kind": "task", "state": "running", "otherMachine": false, "lastLine": "accepted", "updatedAt": "2026-11-03T01:00:00.000Z", "targetChatId": "oc_...", "threadId": "omt_..." }
+  ],
+  "card": { "enabled": true, "posted": false, "messageId": null }
+}
+```
+
+`summary` always carries every state count (zero when absent); `--root <om_...>` keeps one child task and recomputes `summary`. `requirement` is optional, and each item in `nodes[]` may include optional fields `lastLine`, `updatedAt`, `targetChatId`, and `threadId`. The JSON view reads task-tree data only — never host configuration or credentials — and works while the task-tree card switch is off; in that case `card.enabled` is `false`, `card.hint` carries the daemon's enablement hint when present, and no card is posted or card record written.
+
+When talking to an older daemon that ignores `includeTree`, `--json` degrades to a partial response on `stdout` instead of inventing nodes (while `--root` exits non-zero with `errorCode: "tree_unavailable"`):
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "enabled": true,
+  "text": "...",
+  "nodes": [],
+  "nodeCount": 2,
+  "partial": true,
+  "reason": "tree_unavailable"
+}
+```
+
+`hint` and `text` appear in the degraded shape only when returned by the daemon, and `nodes` stays an array (`[]`) while `nodeCount` holds the count reported by the daemon. Failures write `{ "success": false, "errorCode": "...", "detail": "..." }` to `stderr` (leaving `stdout` empty) and exit non-zero.
 
 ## Advanced: whose identity a dispatch carries
 
