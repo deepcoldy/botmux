@@ -36,6 +36,9 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   buildSessionCard: vi.fn(() => '{"type":"session"}'),
   buildTuiPromptCard: vi.fn(() => '{"type":"tui"}'),
   buildTuiPromptResolvedCard: vi.fn(() => '{"type":"tui-resolved"}'),
+  // terminal 回执用 sentinel 精确标识身份：断言只放行这张回执，不能按「interactive +
+  // 灰色文本」放行——普通回复卡也能带灰色页脚（R3 复审差分变异）。
+  buildTurnTerminalReceiptCard: vi.fn((kind: string) => `__TERMINAL_RECEIPT_SENTINEL__:${kind}`),
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
@@ -507,16 +510,15 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     await vi.waitFor(() => expect(h.ds.session.cliProgressNotices![0].settled).toBe(true));
     await advance(915_000);
     expect(h.ds.session.cliProgressNotices![0]).toMatchObject({ settled: true, claimed: 0, messages: [] });
-    // 本用例守护「turn_terminal 后不再发无进度提醒」。进度提醒走 suppressHook 通道
-    // （正向用例对 args[5].suppressHook === true 有钉死断言）；合并后的真实 IPC
-    // harness 还会 flush 出一张合法的 terminal 回执卡（灰色「本轮已结束」，无
-    // suppressHook；Bun 假时钟下可见、Vitest 下未 flush），所以不能用「完全无
-    // reply」一刀切。但任何 suppressHook 提醒、或不是 terminal 回执的普通回复都必须红
-    // （复审 R2 建议同修：原过滤断言只查 suppressHook 调用为空，会放过丢失标记的
-    // 普通提醒）。
+    // 本用例守护「turn_terminal 后不再发无进度提醒、也不泄漏普通回复」：
+    //  - 进度提醒走 suppressHook 通道（正向用例对 args[5].suppressHook === true 钉死）；
+    //  - 唯一允许的回复是 terminal 回执卡，其身份由 card-builder mock 的 sentinel
+    //    精确标识（kind=completed）。合并后的真实 IPC harness 在 Bun 假时钟下会
+    //    flush 出这张回执（Vitest 下未 flush，调用数为 0，every 对空数组成立）。
+    // 不能只按 interactive/灰色文本判断：普通回复卡同样可以带灰色页脚。
     const postTerminalReplies = h.reply.mock.calls as any[][];
     expect(postTerminalReplies.filter(call => call[5]?.suppressHook === true)).toEqual([]);
-    expect(postTerminalReplies.every(call => call[2] === 'interactive' && String(call[1]).includes("color='grey'"))).toBe(true);
+    expect(postTerminalReplies.every(call => call[1] === '__TERMINAL_RECEIPT_SENTINEL__:completed')).toBe(true);
   });
 
   it('exit drains a terminal card without waiting for the next 15 second tick', async () => {
