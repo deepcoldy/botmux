@@ -32,7 +32,7 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { join, dirname, basename, resolve } from 'node:path';
 import { homedir as osHomedir } from 'node:os';
-import { resolveLarkCliLinuxStoreDir } from '../cli/fs-policy.js';
+import { hostBytedcliCredentialMask, hostBytedcliNativeCarvesForDenyPaths, resolveLarkCliLinuxStoreDir, type HostBytedcliMaskOptions } from '../cli/fs-policy.js';
 import { BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT } from '../../services/bytedcli-home.js';
 
 export interface ScratchSecretInput {
@@ -52,6 +52,12 @@ export interface ScratchSecretInput {
    *  <sid>.<tool>.env/.bin/.turn files are returned as read-only carve paths
    *  (the governed CLI + `botmux send` need them). */
   sessionId?: string;
+  /** When triggerUserAuth governs bytecloud and/or meego, mask host owner's
+   *  bytedcli credential stores (e.g. `~/.local/share/bytedcli/data`). */
+  maskHostBytedcliCredentials?: boolean | HostBytedcliMaskOptions;
+  /** Worker-validated native files; only exact paths may be carved back out
+   *  below a ByteCloud data-root mask in scratch. */
+  hostBytedcliNativeReadOnlyPaths?: readonly string[];
 }
 
 export interface ScratchSecrets {
@@ -59,6 +65,9 @@ export interface ScratchSecrets {
   denyPaths: string[];
   /** Paths re-opened READ-ONLY inside an otherwise denied dir. */
   readOnlyCarvePaths: string[];
+  /** Native bytedcli paths re-opened from the merged COW view (NOT host-ro),
+   *  preserving scratch's isolated-write semantics below a data-root mask. */
+  nativeReadWriteCarvePaths?: string[];
 }
 
 // Trigger-user CLI identity lives in ONE per-session directory
@@ -100,6 +109,7 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
   // link into it, which the wrapper reads as "no shared login here".
   out.add(MEEGO_HOME_ROOT);
   const readOnlyCarve = new Set<string>();
+  const nativeReadWriteCarve = new Set<string>();
   const homeDir = input.homeDir || osHomedir();
   const addFile = (p: string | undefined): void => {
     if (p && isFileOrLink(p)) out.add(p);
@@ -140,6 +150,32 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
       }
     }
     return false;
+  };
+  // Unlike addDirectoryMask, bytedcli's split boundary contains individual
+  // files as well as directories. Both are masked whether present or absent;
+  // a symlink's target is included so an alias cannot expose the same secret.
+  const addCredentialMask = (p: string): void => {
+    let lst: ReturnType<typeof lstatSync>;
+    try {
+      lst = lstatSync(p);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        out.add(p);
+        return;
+      }
+      throw error;
+    }
+    out.add(p);
+    if (!lst.isSymbolicLink()) return;
+    try {
+      out.add(realpathSync(p));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        out.add(resolve(dirname(p), readlinkSync(p)));
+        return;
+      }
+      throw error;
+    }
   };
 
   for (const home of input.botmuxHomes) {
@@ -257,7 +293,33 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
     }
   }
 
-  return { denyPaths: [...out], readOnlyCarvePaths: [...readOnlyCarve] };
+  // Host bytedcli / ByteCloud / Meego credential stores. A ByteCloud data-root
+  // mask covers dynamic JWT names; only exact native-Meego paths may be carved
+  // back out. Meego-only governance masks files/directories individually so
+  // native ByteCloud keeps its previous read access.
+  const hostBytedcliMask = hostBytedcliCredentialMask(homeDir, input.maskHostBytedcliCredentials);
+  for (const p of hostBytedcliMask.denyPaths) addCredentialMask(p);
+  const nativeCandidates = new Set(hostBytedcliMask.nativeReadOnlyPaths);
+  const requestedNativePaths = (input.hostBytedcliNativeReadOnlyPaths ?? hostBytedcliMask.nativeReadOnlyPaths)
+    .filter(p => nativeCandidates.has(p));
+  const nativePaths = hostBytedcliNativeCarvesForDenyPaths(
+    requestedNativePaths,
+    hostBytedcliMask.denyPaths,
+    [...out],
+  );
+  for (const p of nativePaths) {
+    if (!existsSync(p)) continue;
+    // Without the worker's realpath validation, never follow a file-level link
+    // into an arbitrary secret. Parent/data-root symlink aliases are fine.
+    if (input.hostBytedcliNativeReadOnlyPaths === undefined && lstatSync(p).isSymbolicLink()) continue;
+    nativeReadWriteCarve.add(p);
+  }
+
+  return {
+    denyPaths: [...out],
+    readOnlyCarvePaths: [...readOnlyCarve],
+    ...(nativeReadWriteCarve.size ? { nativeReadWriteCarvePaths: [...nativeReadWriteCarve] } : {}),
+  };
 }
 
 /** Back-compat flat list (deny + ro-carve are all "secret-adjacent"); used by
