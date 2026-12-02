@@ -29,6 +29,7 @@ describe('synchronizing the host terminal tab list', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
+  // 非文本断言：把真实 Dashboard CSS 交给 Chromium 渲染，不断言其文本
   it.each([1, 2])('keeps a closed tab retired across %i pending inventories and imports other terminals', async pendingReads => {
     const page = await browser.newPage();
     const sockets: string[] = [];
