@@ -18,7 +18,11 @@
 import type { DaemonSession } from './types.js';
 import type { BotConfig } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
-import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import {
+  classifyStatuslineClaudeSession,
+  readStatuslineSnapshot,
+  type StatuslineClaudeSessionIdentity,
+} from '../services/statusline-snapshot.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import {
@@ -65,11 +69,31 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
   return undefined;
 }
 
-/** Context size from the Claude Code statusline snapshot; undefined when absent/stale. */
-export function statuslineContextTokens(dataDir: string, sessionId: string, now: number): number | undefined {
+/** Context size from the Claude Code statusline snapshot; undefined when absent/stale.
+ *  Returns 0 on an explicit empty/reset context (`contextEmpty` or a rotated `/clear` session
+ *  whose placeholder-zero frame no longer matches the previous native session) so callers like
+ *  idle auto-compact do not fall through to a stale pre-`/clear` transcript. */
+export function statuslineContextTokens(
+  dataDir: string,
+  sessionId: string,
+  now: number,
+  opts?: { claudeSession?: StatuslineClaudeSessionIdentity },
+): number | undefined {
   const snap = readStatuslineSnapshot(dataDir, sessionId, { now });
-  if (snap?.contextPercent === undefined || snap.contextWindowTokens === undefined) return undefined;
-  return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  if (!snap) return undefined;
+  if (snap.contextEmpty) return 0;
+  if (snap.contextUsedTokens !== undefined && snap.contextUsedTokens > 0) return snap.contextUsedTokens;
+  if (snap.contextPercent !== undefined && snap.contextWindowTokens !== undefined) {
+    return Math.round(snap.contextPercent * snap.contextWindowTokens / 100);
+  }
+  if (
+    snap.contextPlaceholderZero
+    && opts?.claudeSession
+    && classifyStatuslineClaudeSession(snap, opts.claudeSession) === 'mismatch'
+  ) {
+    return 0;
+  }
+  return undefined;
 }
 
 export interface PromptCacheKeepaliveSweepOptions {
@@ -104,9 +128,10 @@ export function runPromptCacheKeepaliveSweep(
     });
     if (!verdict.due) continue;
     const text = buildPromptCacheKeepalivePrompt(ds.initConfig?.locale);
+    const workerGeneration = ds.workerGeneration;
     if (!opts.send(ds, text)) continue;
     const state = ds.promptCacheKeepalive ?? { pings: 0, idleSinceAt: ds.idleSinceAt! };
-    ds.promptCacheKeepalive = { ...state, inFlightSince: now };
+    ds.promptCacheKeepalive = { ...state, inFlightSince: now, inFlightWorkerGeneration: workerGeneration };
     sent += 1;
     opts.log(
       `[prompt-cache] keep-alive ${state.pings + 1}/${policy.keepalive.maxPings} → ${sessionId.slice(0, 8)} `
@@ -131,8 +156,25 @@ export function notePromptCacheKeepaliveResult(ds: DaemonSession, injected: bool
 
 /** A keep-alive prompt was typed and its busy period has not ended yet. */
 export function promptCacheKeepaliveInFlight(ds: DaemonSession, now = Date.now()): boolean {
-  const since = ds.promptCacheKeepalive?.inFlightSince;
-  return since !== undefined && now - since < KEEPALIVE_IN_FLIGHT_STALE_MS;
+  const state = ds.promptCacheKeepalive;
+  // The sweep still observes its cooldown if delivery was never acknowledged.
+  // Only the receiving worker can attribute a busy screen to that ping.
+  return state?.inFlightSince !== undefined && state.inFlightWorkerGeneration === ds.workerGeneration
+    && now - state.inFlightSince < KEEPALIVE_IN_FLIGHT_STALE_MS;
+}
+
+/** A replacement worker proved it reattached the same persistent CLI, so the
+ *  keep-alive that CLI is still running belongs to this worker generation too.
+ *  Without this evidence the generation fence stays in force: a cold-spawned
+ *  CLI's real work must not inherit the previous CLI's in-flight marker. */
+export function notePromptCacheKeepalivePersistentReattach(
+  ds: DaemonSession,
+  persistentReattach: boolean | undefined,
+): void {
+  if (!persistentReattach) return;
+  const state = ds.promptCacheKeepalive;
+  if (!state || state.inFlightSince === undefined || state.inFlightWorkerGeneration === ds.workerGeneration) return;
+  ds.promptCacheKeepalive = { ...state, inFlightWorkerGeneration: ds.workerGeneration };
 }
 
 /**

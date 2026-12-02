@@ -24,7 +24,8 @@ import { withFileLockSync } from '../utils/file-lock.js';
 export const MAX_SCHEDULE_RUN_LOG_ENTRIES = 100;
 export const MAX_SCHEDULE_RUN_LOG_ERROR_BYTES = 2 * 1024;
 
-export type ScheduleRunTrigger = 'scheduler' | 'dashboard';
+/** `message`: fired by a bot message matching the task's messageTrigger. */
+export type ScheduleRunTrigger = 'scheduler' | 'dashboard' | 'message';
 export type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 export type ScheduleRunPrecondition = 'not_checked' | 'none' | 'disabled' | 'passed' | 'skipped' | 'error';
 /** Per-target dispatch fact. `deferred` means this target's input was held
@@ -54,6 +55,8 @@ export interface ScheduleRunLogEntry {
   error?: string;
   /** Per-chat dispatch results for multi-chat tasks. Absent on legacy records. */
   targetResults?: ScheduleRunTargetResult[];
+  /** `trigger: 'message'` only: the Lark message id that fired this run. */
+  triggerMessageId?: string;
   /** Preserve dispatch facts while late delivery observations correct the row. */
   deliveryFailureBaseline?: {
     outcome: ScheduleRunOutcome;
@@ -76,7 +79,7 @@ export interface ScheduleRunLogPage {
   hasMore: boolean;
 }
 
-const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard']);
+const TRIGGERS = new Set<ScheduleRunTrigger>(['scheduler', 'dashboard', 'message']);
 const OUTCOMES = new Set<ScheduleRunOutcome>([
   'model_dispatched',
   'precondition_skipped',
@@ -234,6 +237,8 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
     typeof raw.additionalPrompt !== 'boolean' ||
     (raw.errorCode !== undefined && typeof raw.errorCode !== 'string') ||
     (raw.error !== undefined && typeof raw.error !== 'string') ||
+    (raw.triggerMessageId !== undefined
+      && (typeof raw.triggerMessageId !== 'string' || !/^om_[A-Za-z0-9_-]{1,128}$/.test(raw.triggerMessageId))) ||
     targetResults === null || (baseline && (!OUTCOMES.has(baseline.outcome)
       || (baseline.errorCode !== undefined && typeof baseline.errorCode !== 'string')
       || (baseline.error !== undefined && typeof baseline.error !== 'string') || baselineTargets === null))
@@ -257,6 +262,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
       ? { error: truncateUtf8(raw.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) }
       : {}),
     ...(targetResults !== undefined ? { targetResults } : {}),
+    ...(typeof raw.triggerMessageId === 'string' ? { triggerMessageId: raw.triggerMessageId } : {}),
     ...(baseline ? { deliveryFailureBaseline: { outcome: baseline.outcome,
       ...(baseline.errorCode !== undefined ? { errorCode: baseline.errorCode } : {}),
       ...(baseline.error !== undefined ? { error: truncateUtf8(baseline.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) } : {}),
