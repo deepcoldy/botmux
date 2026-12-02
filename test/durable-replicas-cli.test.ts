@@ -1,0 +1,214 @@
+import { describe, expect, it } from 'vitest';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
+import {
+  executeDurableReplicasCommand,
+  parseDurableReplicasArgs,
+  runDurableReplicasCommand,
+} from '../src/cli/durable-replicas.js';
+
+describe('botmux replicas CLI', () => {
+  it('parses list, drain, and resume arguments with strict validation', () => {
+    expect(parseDurableReplicasArgs(['list', '--bot', 'cli_abc123', '--json'])).toEqual({
+      action: 'list',
+      larkAppId: 'cli_abc123',
+      json: true,
+    });
+    expect(parseDurableReplicasArgs([
+      'drain', 'pod-a', '--reason', 'rolling upgrade', '--actor', 'ci-bot',
+      '--wait', '--timeout', '90', '--poll-ms', '250', '--json',
+    ])).toEqual({
+      action: 'drain',
+      replicaId: 'pod-a',
+      reason: 'rolling upgrade',
+      actor: 'ci-bot',
+      wait: true,
+      timeoutSec: 90,
+      pollMs: 250,
+      json: true,
+    });
+    expect(parseDurableReplicasArgs(['resume', 'pod-a'])).toEqual({
+      action: 'resume',
+      replicaId: 'pod-a',
+      json: false,
+    });
+
+    expect(() => parseDurableReplicasArgs([])).toThrow(/usage:/);
+    expect(() => parseDurableReplicasArgs(['list', '--wait'])).toThrow(/only valid for drain/);
+    expect(() => parseDurableReplicasArgs(['resume', 'pod-a', '--timeout', '10'])).toThrow(/only valid for drain/);
+    expect(() => parseDurableReplicasArgs(['drain'])).toThrow(/exactly one/);
+    expect(() => parseDurableReplicasArgs(['drain', 'bad::id'])).toThrow(/replicaId/);
+    expect(() => parseDurableReplicasArgs(['list', '--bot', 'not_a_lark_app'])).toThrow(/Lark app id/);
+  });
+
+  it('lists replicas as table or JSON and executes drain/resume mutations', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'seed', now: () => now, ttlMs: 30_000 });
+    await reg.publishBotNode({
+      replicaId: 'pod-1',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 4,
+      activeTurns: 1,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await reg.publishBotNode({
+      replicaId: 'pod-2',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      maxSessions: 10,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    const listText = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['list']),
+      { store, now: () => now },
+    );
+    expect(listText.exitCode).toBe(0);
+    expect(listText.output).toContain('Replicas: 2/2 online');
+    expect(listText.output).toContain('Recommended target: pod-2');
+    expect(listText.output).toContain('pod-2 *');
+
+    const listJson = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['list', '--json']),
+      { store, now: () => now },
+    );
+    expect(JSON.parse(listJson.output)).toMatchObject({
+      ok: true,
+      recommendedTarget: 'pod-2',
+      summary: { total: 2, online: 2 },
+    });
+
+    const drainRes = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-1', '--reason', 'deploy', '--actor', 'ci', '--json']),
+      { store, now: () => now },
+    );
+    expect(drainRes.exitCode).toBe(0);
+    expect(JSON.parse(drainRes.output)).toMatchObject({
+      ok: true,
+      replicaId: 'pod-1',
+      control: { mode: 'draining', generation: 1, reason: 'deploy', requestedBy: 'ci' },
+    });
+
+    const resumeRes = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['resume', 'pod-1', '--json']),
+      { store, now: () => now },
+    );
+    expect(resumeRes.exitCode).toBe(0);
+    expect(JSON.parse(resumeRes.output)).toMatchObject({
+      ok: true,
+      control: { mode: 'serving', generation: 2 },
+    });
+    await store.close();
+  });
+
+  it('waits until target replica confirms drain and clears work, or fails cleanly on supersede/timeout', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const daemon = createDurableReplicaPoolRegistry({ store, ownerId: 'daemon', now: () => now, ttlMs: 60_000 });
+    const otherOp = createDurableReplicaPoolRegistry({ store, ownerId: 'other-op', now: () => now, ttlMs: 60_000 });
+
+    await daemon.publishBotNode({
+      replicaId: 'pod-w',
+      larkAppId: 'cli_w',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 2,
+      activeTurns: 1,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    // 1. Successful --wait: replica confirms gen 1 and drains on poll #2.
+    let polls = 0;
+    const waited = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-w', '--wait', '--timeout', '30', '--poll-ms', '500', '--json']),
+      {
+        store,
+        now: () => now,
+        sleep: async ms => {
+          now += ms;
+          polls += 1;
+          if (polls === 1) {
+            await daemon.publishBotNode({
+              replicaId: 'pod-w',
+              larkAppId: 'cli_w',
+              status: 'draining',
+              claimPausedReason: 'operator_drain',
+              activeSessions: 1,
+              activeTurns: 0,
+              startedAt: 1_000,
+              appliedControlGeneration: 1,
+            });
+          } else if (polls === 2) {
+            await daemon.publishBotNode({
+              replicaId: 'pod-w',
+              larkAppId: 'cli_w',
+              status: 'draining',
+              claimPausedReason: 'operator_drain',
+              activeSessions: 0,
+              activeTurns: 0,
+              startedAt: 1_000,
+              appliedControlGeneration: 1,
+            });
+          }
+        },
+      },
+    );
+    expect(waited.exitCode).toBe(0);
+    expect(JSON.parse(waited.output)).toMatchObject({ ok: true, drained: true, replicaId: 'pod-w' });
+
+    // 2. Superseded by concurrent resume -> immediate failure with drain_superseded.
+    await daemon.publishBotNode({
+      replicaId: 'pod-w',
+      larkAppId: 'cli_w',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 2,
+      activeTurns: 1,
+      startedAt: 1_000,
+      appliedControlGeneration: 1,
+    });
+    const superseded = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-w', '--wait', '--timeout', '30', '--poll-ms', '500', '--json']),
+      {
+        store,
+        now: () => now,
+        sleep: async ms => {
+          now += ms;
+          await otherOp.setControlMode({ replicaId: 'pod-w', mode: 'serving', reason: 'abort deploy' });
+        },
+      },
+    );
+    expect(superseded.exitCode).toBe(1);
+    expect(JSON.parse(superseded.output)).toMatchObject({ ok: false, error: 'drain_superseded' });
+
+    // 3. Timeout when work never finishes.
+    const timedOut = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-w', '--wait', '--timeout', '2', '--poll-ms', '1000', '--json']),
+      {
+        store,
+        now: () => now,
+        sleep: async ms => { now += ms; },
+      },
+    );
+    expect(timedOut.exitCode).toBe(1);
+    expect(JSON.parse(timedOut.output)).toMatchObject({ ok: false, error: 'drain_timeout' });
+    await store.close();
+  });
+
+  it('blocks session-scoped execution and requires primary coordination mode', async () => {
+    await expect(runDurableReplicasCommand(['list'], { isBlockedInSession: true }))
+      .rejects.toThrow(/trusted host shell/);
+    await expect(runDurableReplicasCommand(['list'], { env: {} }))
+      .rejects.toThrow(/BOTMUX_COORDINATION_MODE=primary/);
+  });
+});
