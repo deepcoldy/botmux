@@ -15,6 +15,9 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
+  /** Unframed bytes in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing; control bytes are caller-owned. */
+  sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
@@ -335,9 +338,6 @@ export interface CliAdapter {
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
-    /** BotConfig.hideLocalAddresses when the worker was forked: adapters that
-     *  build the Botmux system prompt add the full local-address rule. */
-    hideLocalAddresses?: boolean;
     /** UI / response language for prompts injected into the CLI (e.g. zh / en). */
     locale?: import('../../i18n/index.js').Locale;
     /** Optional model name from BotConfig.model. Adapters whose CLI accepts a

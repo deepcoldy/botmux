@@ -443,6 +443,15 @@ import { parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
+import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+  DURABLE_REPLICA_TTL_DEFAULT_MS,
+  durableReplicaPoolEnvConfig,
+  resolveReplicaIdFromEnv,
+} from './services/durable-replica-pool.js';
+import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -456,6 +465,7 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
@@ -997,6 +1007,45 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
     })
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
+const dashboardStartedAt = Date.now();
+const replicaPoolConfig = dashboardCoordinationRuntime?.mode === 'primary'
+  ? durableReplicaPoolEnvConfig(process.env, 'dashboard')
+  : {
+      // Non-primary mode never starts the pool or consumes its tuning knobs.
+      // Resolve only the display/routing identity; invalid pool tuning must not
+      // prevent an otherwise standalone Dashboard from starting.
+      enabled: false,
+      replicaId: resolveReplicaIdFromEnv(process.env, 'dashboard'),
+      heartbeatMs: DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+      ttlMs: DURABLE_REPLICA_TTL_DEFAULT_MS,
+    };
+const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableReplicaPoolRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
+  ? startDurableHostReplicaHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-host:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      versionTag: readBotmuxVersion(),
+      sampleHostMetrics: () => {
+        const host = resourceMonitor.current().host;
+        if (!host) return {};
+        return {
+          cpuPercent: host.cpuPct,
+          memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+          memoryLimitBytes: host.memTotalBytes,
+        };
+      },
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })
+  : undefined;
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
@@ -5188,6 +5237,47 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleReplicaPoolApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAdminAuthorized: () => Boolean(requestIdentity?.canManageHost),
+      enforceControlCsrf: (r, s) => Boolean(requestIdentity && enforceControlCsrf(r, s, requestIdentity)),
+      resolveActor: () => requestIdentity?.userId ?? (legacyAuthed ? 'legacy-admin' : undefined),
+      readJsonBody,
+      isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
+      jsonRes,
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })) {
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
@@ -7253,6 +7343,15 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleDashboardImUserBridgeHttp(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      ownerOf: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      statusDeps: { forbiddenPorts: pluginProxyForbiddenPorts },
+    })) {
+      return;
+    }
     // 单会话元信息（状态/标题/cli/工作目录等）。dashboard 之前只代理了
     // GET /api/sessions（列表），没有单会话 :id 路由，编程式调用方（如任务
     // 编排器的「任务详情」面板）走 getMeta 会落到最底的 404 not_found_yet。
@@ -9355,6 +9454,7 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
+  await hostReplicaHeartbeat?.stop(1_500);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();

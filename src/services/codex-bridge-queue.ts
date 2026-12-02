@@ -1859,11 +1859,11 @@ export class CodexBridgeQueue {
 
   /** Pop FIFO any leading turn that is started AND observed a terminal edge.
    *  Empty final text closes a durable turn without producing final_output. */
-  drainEmittable(): CodexPendingTurn[] {
+  drainEmittable(accept?: (turn: CodexPendingTurn) => boolean): CodexPendingTurn[] {
     const out: CodexPendingTurn[] = [];
     while (this.queue.length > 0) {
       const head = this.queue[0];
-      if (!head.started || head.finalText === undefined) break;
+      if (!head.started || head.finalText === undefined || (accept && !accept(head))) break;
       this.queue.shift();
       if (this.collecting === head) this.collecting = null;
       out.push(head);
