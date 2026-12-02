@@ -140,6 +140,7 @@ describe('dashboard-feedback-partial-read', () => {
     const alert = page.getByRole('alert');
     await alert.first().waitFor();
     expect(await alert.count()).toBe(1);
-    expect(await alert.first().textContent()).toMatch(/没有权限读取反馈数据|not allowed to read feedback data/i);
+    // 中英文备选都要与 i18n.ts 的实际文案一致（R3 nit）；夹具浏览器当前渲染中文。
+    expect(await alert.first().textContent()).toMatch(/没有权限读取反馈数据|do not have permission to read feedback data/i);
   });
 });
