@@ -42,6 +42,7 @@ describe('workbench-row-keys', () => {
     await page.route(origin + '/**', route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/module.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+      // 非文本断言：CSS 仅作为浏览器夹具加载，不断言其文本。
       if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body:
         ['design-tokens.css', 'style.css'].map(name => readFileSync('src/dashboard/web/' + name, 'utf8')).join('\n') });
       return route.fulfill({ contentType: 'text/html; charset=utf-8',
