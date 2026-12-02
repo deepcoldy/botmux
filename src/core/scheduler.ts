@@ -51,6 +51,7 @@ import {
   type MessageTriggerFireResult,
   type MessageTriggerPayload,
 } from './schedule-message-trigger.js';
+import type { DurableScheduleGate } from '../services/durable-schedule-coordinator.js';
 
 export interface ScheduleExecutionContext {
   runId: string;
@@ -87,6 +88,14 @@ let ownerAppId: string | null = null;
 let ownerIsPrimary = false;
 let authorityStore: ScheduleAuthorityStore | null = null;
 let authorityUnavailable: string | null = null;
+let durableScheduleGate: DurableScheduleGate | null = null;
+let tickInFlight: Promise<void> | null = null;
+
+/** Installed only in `BOTMUX_COORDINATION_MODE=primary` daemons to deduplicate
+ *  automatic scheduled task firings across replicas and yield while draining. */
+export function setDurableScheduleGate(gate: DurableScheduleGate | null): void {
+  durableScheduleGate = gate;
+}
 
 /** Installed only in daemon processes. CLI processes keep using the JSON
  * projection for display, but all daemon execution/mutation uses SQLite. */
@@ -1882,6 +1891,7 @@ async function tick(): Promise<void> {
     // An until-done task past its deadline gets its closing run now, whatever
     // its regular schedule says (see schedule-until-done.ts).
     const deadlineDue = untilDoneDeadlineDue(task, now);
+    let effectiveNextRunAt = task.nextRunAt;
     if (!deadlineDue) {
       // A failed closing run owns its retry window: while it is open the
       // regular cadence must not claim — even when some writer (a resume, a
@@ -1898,6 +1908,7 @@ async function tick(): Promise<void> {
         nextRunAt = recovered;
         mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt }));
       }
+      effectiveNextRunAt = nextRunAt;
 
       const nextMs = new Date(nextRunAt).getTime();
       if (nextMs > now) continue;
@@ -1932,6 +1943,43 @@ async function tick(): Promise<void> {
     }
 
     const executionContext = createExecutionContext('scheduler');
+    if (durableScheduleGate && !task.manualRunRequested) {
+      if (task.lastStatus === 'running') continue;
+      const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+      if (!gateAppId) continue;
+      const claimRes = await durableScheduleGate.claimOccurrence({
+        task,
+        larkAppId: gateAppId,
+        deadlineDue,
+        nextRunAt: effectiveNextRunAt,
+        runId: executionContext.runId,
+      });
+      if (claimRes.kind === 'yielded') {
+        logger.debug(`[scheduler] Task "${task.name}" (${task.id}) yielded for replica pool (${claimRes.reason})`);
+        continue;
+      }
+      if (claimRes.kind === 'unavailable') {
+        logger.warn(`[scheduler] Task "${task.name}" (${task.id}) skipped fail-closed (${claimRes.reason})`);
+        continue;
+      }
+      if (claimRes.kind === 'already_claimed') {
+        const winnerIso = new Date(claimRes.record.claimedAt).toISOString();
+        const alignedNext = computeNextRun(task.parsed, winnerIso);
+        mutateRuntimeTask(task.id, current => {
+          if (current.lastStatus === 'running' || current.manualRunRequested) return;
+          const updated: ScheduledTask = {
+            ...current,
+            lastRunAt: winnerIso,
+            nextRunAt: alignedNext ?? undefined,
+          };
+          return deadlineDue ? markUntilDoneFinalRun(updated, claimRes.record.runId) : updated;
+        });
+        logger.debug(
+          `[scheduler] Task "${task.name}" (${task.id}) already claimed by replica ${claimRes.record.ownerReplicaId}`,
+        );
+        continue;
+      }
+    }
     // Claim every due run before dispatch. Recurring tasks advance to their next
     // occurrence; one-shots persist lastRunAt and clear nextRunAt, so another
     // scheduler tick (or a daemon restart) cannot dispatch the same run while
@@ -2093,6 +2141,15 @@ function applyCronRealign(updates: Array<{ id: string; nextRunAt: string }>): vo
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
+export function runSchedulerTickNow(): Promise<void> {
+  if (tickInFlight) return tickInFlight;
+  const run = tick().finally(() => {
+    if (tickInFlight === run) tickInFlight = null;
+  });
+  tickInFlight = run;
+  return run;
+}
+
 export function startScheduler(): void {
   const startupTasks = runtimeTasks();
   for (const task of startupTasks) {
@@ -2160,9 +2217,9 @@ export function startScheduler(): void {
   lastTickTz = scheduleTimeZone();
 
   // Run first tick shortly after startup, then on interval
-  setTimeout(() => { tick().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
+  setTimeout(() => { runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
   tickTimer = setInterval(() => {
-    tick().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
+    runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
   }, TICK_INTERVAL_MS);
 }
 

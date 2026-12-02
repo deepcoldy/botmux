@@ -300,6 +300,7 @@ import {
   startDurableReplicaPoolRuntime,
   type DurableReplicaPoolRuntime,
 } from './services/durable-replica-pool-runtime.js';
+import { createDurableScheduleCoordinator } from './services/durable-schedule-coordinator.js';
 import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
@@ -39443,6 +39444,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         onWarn: message => logger.warn(`[replica-pool] ${message}`),
       });
     }
+    const scheduleReplicaId = replicaPoolConfig?.replicaId
+      ?? durableReplicaPoolEnvConfig(process.env, 'daemon').replicaId;
+    const durableScheduleCoordinator = createDurableScheduleCoordinator({
+      store: durableCoordinationRuntime.store,
+      replicaId: scheduleReplicaId,
+      ownerId: `schedule-daemon:${scheduleReplicaId}:${cfg.larkAppId}:${getDaemonBootId()}`,
+      shouldYield: () => {
+        if (daemonShuttingDown) return { yield: true, reason: 'shutdown' };
+        if (durableReplicaPoolRuntime?.shouldPauseClaims()) {
+          return { yield: true, reason: durableReplicaPoolRuntime.currentDecision().reason };
+        }
+        return { yield: false };
+      },
+      onWarn: message => logger.warn(`[durable-schedule] ${message}`),
+    });
+    scheduler.setDurableScheduleGate(durableScheduleCoordinator.gate);
   } else {
     useOrdinaryOutputDelivery();
   }
@@ -41252,6 +41269,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setDurableSessionSendHandler(null);
     setDurableSessionLifecycleHandler(null);
     setDurableSessionListHandler(null);
+    scheduler.setDurableScheduleGate(null);
     for (const watcher of durableConfigReloadWatchers) {
       await watcher.stop().catch(() => watcher.terminate());
     }
