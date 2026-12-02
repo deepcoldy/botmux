@@ -188,17 +188,17 @@ export function traeMigrationDoneMarkers(env: NodeJS.ProcessEnv = process.env): 
 const TRAEX_QUEUE_STATIC_ARMS = [
   'Queued for capacity',
   'Queued for next turn',
+  'Queued[ \\t]*[·•][ \\t]*lower priority',
   'esc to interrupt',
-  "Too many requests right now\\. You're in the queue",
+  "Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue|Your queue position is)",
 ];
-
 
 export function traexCapacityQueuePosition(screen: string): number | undefined {
   if (!traexCapacityQueueVisible(screen)) return undefined;
   const match = traexCurrentActivityRows(screen).join('\n').match(
-    /^[ \t]*(?:[└├│][ \t]*)?Too many requests right now\. You're in the queue at position[ \t]+(\d+)\.[ \t]*$/im,
+    /^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\. (?:You're in the queue at position[ \t]+(\d+)|Your queue position is[ \t]+(\d+))\.?[ \t]*$/im,
   );
-  const position = match ? Number(match[1]) : undefined;
+  const position = match ? Number(match[1] ?? match[2]) : undefined;
   return Number.isSafeInteger(position) && position! >= 0 ? position : undefined;
 }
 

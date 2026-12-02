@@ -346,6 +346,54 @@ function makeActivePersistentSession(rootMessageId: string, backendType: 'tmux' 
 }
 
 describe('restoreActiveSessions — recovery persistence isolation', () => {
+  it.each([false, true])('exposes an unregistered queued row without changing the ledger or its healthy neighbor (shared anchor %s)', async sharedAnchor => {
+    const broken = makeActivePersistentSession('om_restore_broken');
+    const healthy = makeActivePersistentSession(sharedAnchor ? broken.rootMessageId : 'om_restore_healthy');
+    const ledger = [{ dispatchId: 'dispatch-pending', turnId: 'turn-pending', state: 'prepared',
+      content: 'pending prompt', deliverySink: 'lark' }];
+    mutatePersistedSessionRow(tempDir, 'app_test', broken.sessionId, row => {
+      Object.assign(row, { cliId: 'codex-app', queued: true, codexAppDispatchLedger: ledger });
+    });
+    sessionStore.init('app_test');
+    const before = sessionStore.getSessionFresh(broken.sessionId);
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    const events: unknown[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
+    try {
+      await restoreActiveSessions(map);
+    } finally { off(); }
+
+    expect(map.get(sessionKey(healthy.rootMessageId, 'app_test'))?.session.sessionId).toBe(healthy.sessionId);
+    expect([...map.values()].some(ds => ds.session.sessionId === broken.sessionId)).toBe(false);
+    const durable = sessionStore.getSessionFresh(broken.sessionId);
+    expect(durable).toMatchObject({ status: 'active', queued: true, codexAppDispatchLedger: ledger });
+    expect(durable).not.toHaveProperty('restoreQuarantinedAt');
+    expect(durable).toEqual(before);
+    expect(events).toContainEqual({ type: 'session.spawned', body: {
+      session: expect.objectContaining({ sessionId: broken.sessionId, status: 'idle', restoreFailed: true, quarantined: false }),
+    } });
+    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === broken.sessionId)).toBe(false);
+    expect(events).not.toContainEqual(expect.objectContaining({ body: { session: expect.objectContaining({ sessionId: healthy.sessionId, restoreFailed: true }) } }));
+  });
+
+  it.each(['registered', 'closed'] as const)('does not report an unregistered restore failure if the row is now %s', async outcome => {
+    const original = makeActivePersistentSession('om_restore_race');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(setActiveSessionSafe).mockImplementationOnce(async (registry, key, ds) => {
+      if (outcome === 'registered') registry.set(key, ds);
+      else sessionStore.closeSession(original.sessionId);
+      throw new Error('injected failure after owner decision');
+    });
+    const events: any[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
+    try { await restoreActiveSessions(map); } finally { off(); }
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('injected failure'));
+    expect(events.some(event => event.body?.session?.restoreFailed)).toBe(false);
+    expect(sessionStore.getSessionFresh(original.sessionId)?.status).toBe(outcome === 'closed' ? 'closed' : 'active');
+  });
+
   it.each(['ordinary', 'readonly'] as const)('isolates a %s recovery attach failure and restores later sessions', async kind => {
     const broken = makeActivePersistentSession('om_recovery_broken');
     const healthy = makeActivePersistentSession('om_recovery_healthy');
