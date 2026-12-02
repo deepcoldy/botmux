@@ -43,9 +43,17 @@ describe('dispatch result delivery CLI guards', () => {
     const result = run(['--bot-app', 'cli_worker', '--standby', '--repo', '/tmp', '--result-delivery', 'publish']);
     expect(result.status).toBe(1); expect(result.stderr).toContain('--bot-app 仅自动建立 talk-only chatGrant');
   });
-  it('rejects publication to a zero-prompt target', () => {
+  it('emits a structured retryable receipt for publication to a zero-prompt target', () => {
     const result = run(['--bot-app', 'cli_worker', '--result-delivery', 'publish'], true);
-    expect(result.status).toBe(1); expect(result.stderr).toContain('零注入模式使用自动回传');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('零注入模式使用自动回传');
+    const receipt = JSON.parse(result.stderr.trim().split('\n').filter(Boolean).at(-1)!) as Record<string, unknown>;
+    expect(receipt).toMatchObject({
+      success: false,
+      errorCode: 'RESULT_DELIVERY_TARGET_UNSUPPORTED',
+      transportState: 'failed',
+    });
+    expect(String(receipt.detail)).toContain('零注入模式使用自动回传');
   });
   it.each([
     { extra: ['--into', 'om_existing'], error: 'reply' },
