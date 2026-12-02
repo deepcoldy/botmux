@@ -28,6 +28,8 @@ describe('dashboard-feedback-partial-read', () => {
     await page.route(origin + '/**', route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: bundle });
+      // 非文本断言：下面读取 src 下两份 CSS 仅作为浏览器夹具的样式内容喂给真实页面，
+      // 不断言源码文本；页面行为由 Chromium 内的 DOM 与角色断言验证。
       if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body:
         ['design-tokens.css', 'style.css'].map(file => readFileSync('src/dashboard/web/' + file, 'utf8')).join('\n') });
       if (path === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8',
@@ -120,6 +122,24 @@ describe('dashboard-feedback-partial-read', () => {
     await page.goto(origin);
     const notice = page.getByText(/机器人列表加载失败|Could not load the bot list/);
     await notice.waitFor();
-    expect(await page.locator('.feedback-kpis strong').first().textContent()).toBe('7');
+    // 花名册通知与统计请求并行结算，不能用通知出现的时刻推断 KPI 已渲染。
+    await expect.poll(() => page.locator('.feedback-kpis strong').first().allTextContents()).toEqual(['7']);
+  });
+
+  it('shows a localized message when load-more is denied with an empty body', async () => {
+    await page.route('**/analytics/deliveries?**', route => {
+      const cursor = new URL(route.request().url()).searchParams.get('cursor');
+      if (!cursor) {
+        return route.fulfill({ json: { items: [{ deliveryId: 'delivery-A', createdAt: '2026-11-20' }], nextCursor: 'page-2' } });
+      }
+      return route.fulfill({ status: 403, body: '' });
+    });
+    await page.goto(origin);
+    await page.locator('.feedback-more').waitFor();
+    await page.locator('.feedback-more').click();
+    const alert = page.getByRole('alert');
+    await alert.first().waitFor();
+    expect(await alert.count()).toBe(1);
+    expect(await alert.first().textContent()).toMatch(/没有权限读取反馈数据|not allowed to read feedback data/i);
   });
 });

@@ -103,8 +103,12 @@ export function FeedbackPage(): React.JSX.Element {
       }
     } catch (e) {
       if (!controller.signal.aborted) {
-        if (e instanceof FeedbackReadError && (e.status === 401 || e.status === 403)) { setData(undefined); setUnavailable([]); }
-        setError(e instanceof Error ? e.message : String(e));
+        const authFailure = e instanceof FeedbackReadError && (e.status === 401 || e.status === 403);
+        if (authFailure) { setData(undefined); setUnavailable([]); }
+        const message = e instanceof Error ? e.message : String(e);
+        // 鉴权层/网关可能返回空正文的 401/403（或其他空体错误）；message 为空时
+        // 错误横幅不渲染，会出现报告被清空却无任何提示，这里用本地化兜底文案。
+        setError(message || t(authFailure ? 'feedback.authDenied' : 'feedback.requestFailed'));
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
