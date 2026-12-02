@@ -1820,7 +1820,7 @@ function InsightsPage() {
         resetDetailState();
       }
       setSummaryReadFailed(true);
-      setStatusText(`${tr('insights.unavailable')}: ${String(e)}`);
+      setStatusText(`${tr('insights.unavailable')}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       if (read === summaryRead.current) setRefreshing(false);
     }
