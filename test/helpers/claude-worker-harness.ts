@@ -28,7 +28,9 @@ import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
 import { readJsonLines } from './read-json-lines.js';
 import { killProcessTree } from './process-tree.js';
-import { spawnNodeTsScript } from './ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './worker-test-modules.js';
+
+useWorkerTestModulesCleanup();
 
 export const claudeHarnessRunnable = process.platform === 'linux' && probeTmuxFunctional().ok;
 
@@ -644,7 +646,10 @@ child.on('exit', code => process.exit(code ?? 1));
       };
       const child = process.env.BOTMUX_TEST_WORKER_BINARY
         ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-        : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+        : (() => {
+            const modules = workerTestModules();
+            return modules.spawn(modules.path('worker.ts'), [], spawnOptions);
+          })();
       child.on('message', m => {
         messages.push(m as WorkerToDaemon);
         if ((m as WorkerToDaemon).type === 'prompt_ready') readyAt.push(Date.now());

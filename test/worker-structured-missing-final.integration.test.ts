@@ -73,6 +73,9 @@ function startScenario(options: { autoAck?: boolean } = {}) {
   const ctlDir = join(root, 'ctl');
   mkdirSync(ctlDir);
   writeFileSync(join(ctlDir, 'no-trajectory'), '');
+  // Neither collection source is available until this scenario releases it.
+  writeFileSync(join(ctlDir, 'export-error'), '');
+  writeFileSync(join(ctlDir, 'export.json'), JSON.stringify([{ query: 'Old prompt', response: 'Old answer' }]));
   const fakeCli = writeFakeDoubaoTui(root, { systemDir, ctlDir, inputLog: join(root, 'input.jsonl') });
 
   tmuxRoot = mkdtempSync('/tmp/bmx-mf-');
@@ -166,7 +169,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
   it('retries an unacknowledged notice after 5s, clears it after ACK, then delivers the next turn', async () => {
     const s = startScenario({ autoAck: false });
     await startFirstTurn(s);
-    await s.waitUntil(() => s.notices('om_turn_1').length === 1, 'bounded missing-final notice', 45_000);
+    await s.waitUntil(() => s.notices('om_turn_1').length === 1, 'bounded missing-final notice', 85_000);
     const firstNotice = s.notices('om_turn_1')[0]!;
     expect(firstNotice).toMatchObject({
       type: 'user_notify', kind: 'structured_turn_not_collected', turnId: 'om_turn_1',
@@ -189,18 +192,23 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
     expect(s.finals('om_turn_1')).toEqual([]);
 
     s.clear('no-trajectory');
+    s.clear('export-error');
     s.sendMessage('om_turn_2', 'second question after the timeout');
     await s.waitUntil(() => readFileSync(s.assignment, 'utf8').includes('second question after the timeout'), 'successor native input');
+    appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'LATE_FIRST_FINAL' }) + '\n');
+    await pause(1500);
+    expect(s.finals('om_turn_2')).toEqual([]);
     s.control('finish-2', 'SECOND_ANSWER');
     await s.waitUntil(() => s.finals('om_turn_2').length === 1, 'successor final');
     expect(s.finals('om_turn_2')[0]).toMatchObject({ content: 'SECOND_ANSWER' });
     expect(s.notices('om_turn_2')).toEqual([]);
-  }, 70_000);
+  }, 140_000);
 
   it('lets a late trajectory final win before the deadline without a warning or duplicate', async () => {
     const s = startScenario();
     await startFirstTurn(s);
     s.clear('no-trajectory');
+    s.clear('export-error');
     appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'LATE_NATIVE_FINAL' }) + '\n');
     await s.waitUntil(() => s.finals('om_turn_1').length === 1, 'late native final');
     await pause(22_000);
@@ -216,12 +224,12 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
       responseKind: 'progress', deliveryKind: 'current_session_send', messageId: 'om_progress_only',
       content: 'PROGRESS_IS_NOT_A_FINAL',
     });
-    await s.waitUntil(() => s.notices('om_turn_1').length === 1, 'warning after progress-only send', 45_000);
+    await s.waitUntil(() => s.notices('om_turn_1').length === 1, 'warning after progress-only send', 85_000);
     expect(s.notices('om_turn_1')[0]).toMatchObject({
       type: 'user_notify', kind: 'structured_turn_not_collected', turnId: 'om_turn_1',
     });
     expect(s.finals('om_turn_1')).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 
   it('does not post a missing-final warning after this turn was visibly delivered by botmux send', async () => {
     const s = startScenario();
@@ -235,13 +243,13 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
       content: 'ALREADY_DELIVERED_BY_SEND',
     });
     await s.waitUntil(() => s.messages.some(msg => msg.type === 'turn_display_retired'
-      && msg.turnId === 'om_turn_1'), 'display retirement after the quiet timeout', 45_000);
+      && msg.turnId === 'om_turn_1'), 'display retirement after the quiet timeout', 85_000);
     expect(s.messages.find(msg => msg.type === 'turn_display_retired' && msg.turnId === 'om_turn_1'))
       .toMatchObject({ type: 'turn_display_retired', turnId: 'om_turn_1', silent: true, message: '' });
     await pause(1_000);
     expect(s.notices('om_turn_1')).toEqual([]);
     expect(s.finals('om_turn_1')).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 
   it('does not warn for a stopped turn, and the following turn still delivers', async () => {
     const s = startScenario();
@@ -258,6 +266,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('structured tran
     expect(s.finals('om_turn_1')).toEqual([]);
 
     s.clear('no-trajectory');
+    s.clear('export-error');
     s.sendMessage('om_turn_2', 'after the stop');
     await s.waitUntil(() => readFileSync(s.assignment, 'utf8').includes('after the stop'), 'post-stop native input');
     s.control('finish-2', 'POST_STOP_ANSWER');

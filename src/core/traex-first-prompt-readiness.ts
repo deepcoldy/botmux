@@ -13,6 +13,7 @@ import type { ITerminalAddon } from '@xterm/headless';
 import * as unicode11 from '@xterm/addon-unicode11';
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { TerminalRenderer, readViewportText } from '../utils/terminal-renderer.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 
 type Unicode11Module = typeof import('@xterm/addon-unicode11');
 const { Unicode11Addon } = ((unicode11 as Partial<Unicode11Module>).Unicode11Addon
@@ -145,7 +146,7 @@ const DEFAULT_TIMER_CLOCK: TimerClock = {
  *  90s warning deadline, then drop to low-frequency 5s observation afterward. */
 export function nextTraexFirstPromptPollDelayMs(nowMs: number, alertDeadlineAtMs: number): number {
   return nowMs < alertDeadlineAtMs
-    ? TRAEX_FIRST_PROMPT_FAST_POLL_MS
+    ? (parseTestMsEnv('BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS') ?? TRAEX_FIRST_PROMPT_FAST_POLL_MS)
     : TRAEX_FIRST_PROMPT_SLOW_POLL_MS;
 }
 
