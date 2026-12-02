@@ -1649,6 +1649,9 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     lastInitConfig: { chatId: 'oc_chat', rootMessageId: 'om_root' },
     inputDeliveryEvidence: { writeStartedAtMs: () => 0 },
     readSendMarkers: () => (marker ? [marker] : []),
+    // The restored NOTICE suppression keeps the broad activity selector; the
+    // state gate under test uses the strict marker predicate above.
+    submitActivityEvidenceSince: () => 'botmux-send',
     notifyUncollectedStructuredTurns: notifySpy,
     uncollectedStructuredTurnNotice: () => 'uncollected',
     redriveRejectedStructuredReady: vi.fn(),
@@ -1714,6 +1717,9 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       ['auxiliary', strictFinalMarker(turnId, { responseKind: 'auxiliary' })],
       ['detoured-final-other-chat', strictFinalMarker(turnId, {
         deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetRootMessageId: 'om_other',
+      })],
+      ['current-session-send-other-root', strictFinalMarker(turnId, {
+        deliveryKind: 'current_session_send', targetChatId: 'oc_chat', targetRootMessageId: 'om_other',
       })],
     ];
     try {

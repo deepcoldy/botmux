@@ -24165,7 +24165,14 @@ function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
       turnId: turn.turnId,
       dispatchAttempt: turn.dispatchAttempt,
     }, { sessionId, sinceMs })
-    && finalBridgeSendMarkerCoversOwnThread(ownThread, marker),
+    && finalBridgeSendMarkerCoversOwnThread(ownThread, marker)
+    // The shared own-thread helper gives `current_session_send` credit on the
+    // same chat without comparing roots; for the per-topic state projection an
+    // explicit marker root must also be THIS topic's root. Target-less legacy
+    // markers and chat-scope sessions (no current root) keep their credit.
+    && (!ownThread.rootMessageId
+      || !marker.targetRootMessageId
+      || marker.targetRootMessageId === ownThread.rootMessageId),
   );
 }
 
@@ -24271,6 +24278,11 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   log(`${source}: expired ${dropped.length} structured head(s) without transcript start (${dropped.map(turn => turn.turnId).join(', ')})`);
   const turnsNeedingNotice = uncollectedTurnsNeedingNotice(dropped, {
     settledByTerminal,
+    // NOTE: the notice suppression intentionally keeps the BROAD activity
+    // selector (progress/auxiliary/any send activity counts as "the turn was
+    // already noticed/answered enough to skip the uncollected warning"). The
+    // stricter final-only/own-thread predicate `structuredTurnHasFinalSendEvidence`
+    // is used only for the new `finalSendDelivered` state-projection gate.
     hasOwnNotice: turn => structuredTurnsWithSubmitNotice.delete(turn.turnId)
       || submitFailureChains.has({
         turnId: turn.turnId,
@@ -24279,7 +24291,11 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
       })
       // A missing transcript head is not an undelivered reply when this exact
       // input already sent one, including during the adapter's receipt wait.
-      || structuredTurnHasFinalSendEvidence(turn),
+      || submitActivityEvidenceSince(inputDeliveryEvidence.writeStartedAtMs({
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        cliGeneration: cliSpawnGeneration,
+      }) ?? Date.now(), turn) === 'botmux-send',
   });
   notifyUncollectedStructuredTurns(turnsNeedingNotice);
   // The notice handler already retires its reply card. Only emit a separate

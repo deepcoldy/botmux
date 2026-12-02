@@ -180,7 +180,10 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
   for (const [name, raw] of Object.entries(env)) {
     if (count >= ENV_NEEDLE_MAX_COUNT) break;
     if (typeof raw !== 'string') continue;
-    const value = raw.trim();
+    // Normalize line endings exactly like the captured text in Step 1
+    // (CRLF/CR -> LF), otherwise a CRLF env needle cannot match the
+    // LF-normalized capture and leaks its second line.
+    const value = raw.trim().replace(/\r\n?/g, '\n');
     const sensitive = SENSITIVE_NAME_RE.test(name);
     if (!sensitive && STRUCTURAL_ENV_NAMES.has(name)) continue;
     const minLen = sensitive ? ENV_NEEDLE_SENSITIVE_MIN_LEN : ENV_NEEDLE_GENERIC_MIN_LEN;
@@ -292,7 +295,25 @@ export function sanitizeObserveTerminalTail(
       // Normalize CRLF / lone CR to LF.
       .replace(/\r\n?/g, '\n');
 
-    // ── Step 2: mask secrets on the FULL text (before any clipping) ─────────
+    // ── Step 1b: mask caller-supplied env secrets FIRST, as exact literals ──
+    // These are known values (the worker passes the session env as needles), so
+    // they must be replaced whole before the heuristic shape rules below can
+    // partially rewrite a long value (e.g. a Bearer-shaped prefix) and make
+    // the full needle mismatch and leak its tail. Full/long literals cover
+    // internal spaces and normalized newlines; the prefix loop is a backstop
+    // for captures that truncate a long value mid-secret.
+    const needles = envNeedles(opts?.env);
+    for (const needle of needles.exact) {
+      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    }
+    for (const needle of needles.long) {
+      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
+    }
+    for (const prefix of needles.prefix) {
+      clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
+    }
+
+    // ── Step 2: mask heuristic secret shapes on the FULL text (before clipping)
     clean = clean
       .replace(PEM_BLOCK_RE, REDACTED_PEM)
       .replace(PEM_UNCLOSED_RE, REDACTED_PEM);
@@ -303,22 +324,6 @@ export function sanitizeObserveTerminalTail(
     clean = clean
       .replace(CREDENTIAL_ASSIGNMENT_RE, `$1${REDACTED}`)
       .replace(URL_USERINFO_RE, `$1${REDACTED}`);
-    const needles = envNeedles(opts?.env);
-    for (const needle of needles.exact) {
-      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
-    }
-    // Complete over-cap values are matched as full literals first: the value
-    // may contain spaces or embedded newlines, and the prefix+`\S*` backstop
-    // below stops at the first whitespace and would leak the remainder.
-    for (const needle of needles.long) {
-      clean = clean.replace(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
-    }
-    for (const prefix of needles.prefix) {
-      // Truncated-capture backstop: extend over the rest of the
-      // whitespace-delimited token. Complete long values were already masked
-      // by the full-literal loop above; `\S*` adds no backtracking.
-      clean = clean.replace(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
-    }
     // A hard line break inside an env secret defeats literal needle matching;
     // reconstruct it from split-point fragments before any clipping.
     clean = maskWrappedEnvNeedles(clean, needles.exact);

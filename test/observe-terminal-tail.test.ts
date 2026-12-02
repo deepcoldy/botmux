@@ -244,6 +244,31 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(out).not.toContain('b'.repeat(128));
   });
 
+  it('masks a long env secret whose prefix matches a token shape before heuristic rules run', () => {
+    // R3 P2 ordering: the Bearer shape rule used to partially rewrite the long
+    // value first, so the full env needle mismatched and the tail leaked.
+    // Caller-supplied env needles must be masked as whole literals first.
+    const secret = `${'a'.repeat(1024)} Bearer abcdefgh tail-secret`;
+    const out = sanitizeObserveTerminalTail(`prefix ${secret} suffix`, 5, {
+      env: { API_KEY: secret },
+    }).join('\n');
+    expect(out).not.toContain('tail-secret');
+    expect(out).not.toContain('abcdefgh');
+    expect(out).not.toContain('a'.repeat(128));
+  });
+
+  it('normalizes CRLF in env needles so a CRLF long secret is fully masked', () => {
+    // The capture normalizes CRLF to LF in Step 1; the env needle must apply
+    // the same normalization or its CRLF full literal cannot match.
+    const secret = `${'c'.repeat(1024)}\r\nline two secret`;
+    const rows = sanitizeObserveTerminalTail(`prefix ${secret} suffix`, 5, {
+      env: { API_KEY: secret },
+    });
+    const out = rows.join('\n');
+    expect(out).not.toContain('line two secret');
+    expect(out).not.toContain('c'.repeat(128));
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');
