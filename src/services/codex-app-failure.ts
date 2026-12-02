@@ -3,6 +3,7 @@ import {
   CODEX_CAPACITY_ERROR_CODE,
   CODEX_CONNECTION_ERROR_CODE,
   CODEX_UPSTREAM_ERROR_CODE,
+  codexTaskFailureCode,
   isCodexCapacityError,
 } from './codex-transcript.js';
 
@@ -63,7 +64,16 @@ export function codexAppTurnFailureCode(turn: { status?: unknown; error?: unknow
   // uncaught TypeError that kills the runner. Mirrors codex-rpc-engine's
   // `turn.error ? rpcTurnErrorCode(turn.error) : ''` guard.
   if (!turn.error) return 'codex_app_turn_failed';
-  return isCodexCapacityError(turn.error) ? CODEX_CAPACITY_ERROR_CODE : 'codex_app_turn_failed';
+  // Capacity keeps its own discriminator first: the explicit server_overloaded
+  // codex_error_info / capacity message must stay the capacity code even though
+  // the shared classifier's generic upstream regex also mentions "overloaded".
+  if (isCodexCapacityError(turn.error)) return CODEX_CAPACITY_ERROR_CODE;
+  // Preserve the gateway-5xx / dropped-connection codes through the App native
+  // classification so codexTransientRecovery can reach the coordinator. Every
+  // other native failure (auth, rate limit, invalid request, payload size,
+  // unknown) keeps the generic App code and its existing settlement/UI path.
+  const classified = codexTaskFailureCode(turn.error);
+  return isCodexTransientErrorCode(classified) ? classified : 'codex_app_turn_failed';
 }
 
 /** Resolve only the acceptance-time human for this exact logical IM turn.
