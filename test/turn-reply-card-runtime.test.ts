@@ -102,6 +102,20 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(record?.finalText).toBe(raw);
   });
 
+  it('binds the bot modelDisplayNames map into unified reply-card runtime segments', async () => {
+    bot.config.modelDisplayNames = { 'gpt-5.6-sol': 'Readable Model' };
+    const ds = session({ activeModel: 'gpt-5.6-sol' });
+    const send = vi.fn(async (_body: string) => 'om_mapped');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'done', source: 'bridge' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, send);
+    const cards = [...send.mock.calls.map(call => call[0]), ...vi.mocked(updateMessage).mock.calls.map(call => call[2])];
+    const normalized = cards.map(body => body.replace(/ /g, ' '));
+    expect(normalized.some(body => body.includes('**Readable Model**'))).toBe(true);
+    // The raw runtime ID must not survive inside the runtime identity segment.
+    expect(normalized.some(body => body.includes('**gpt-5.6-sol**'))).toBe(false);
+  });
+
   it.each(['bridge', 'explicit'] as const)('removes local addresses from a %s reply that fits in the card', async source => {
     const ds = session({ workingDir: '/custom/project' });
     const send = vi.fn(async (_body: string) => 'om_inline');

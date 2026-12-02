@@ -914,6 +914,26 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/** Format the effort token for the runtime identity segment and apply the
+ *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
+ *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
+ *  the token (xhigh → XHigh); the raw branch keeps the executor's casing. */
+function runtimeEffortLabel(
+  reasoningEffort: string | undefined,
+  source: CardUsageSnapshot['reasoningEffortSource'],
+  locale: Locale | undefined,
+  capitalize: boolean,
+): string {
+  const compact = compactRuntimeLabel(reasoningEffort, 10);
+  if (!compact) return '';
+  const effort = capitalize
+    ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
+    : compact;
+  if (source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
+  if (source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
+  return effort;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -930,12 +950,9 @@ export function cardUsageRuntimeSegment(
   const model = mappedName || compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
   if (!model) return null;
   if (mappedName) {
-    const rawEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
-    const effort = rawEffort === 'xhigh' ? 'XHigh'
-      : rawEffort ? rawEffort.charAt(0).toUpperCase() + rawEffort.slice(1) : '';
-    const label = effort && usage.reasoningEffortSource === 'selected'
-      ? t('card.usage.effort_selected', { effort }, locale) : effort;
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
+    // The effort-source qualifier is preserved exactly as on the raw-ID path.
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true);
     return `**${model}**${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
@@ -943,11 +960,7 @@ export function cardUsageRuntimeSegment(
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const reasoningEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
-  const effortLabel = reasoningEffort && usage.reasoningEffortSource === 'selected'
-    ? t('card.usage.effort_selected', { effort: reasoningEffort }, locale)
-    : reasoningEffort && usage.reasoningEffortSource === 'last-execution'
-      ? t('card.usage.effort_last_execution', { effort: reasoningEffort }, locale) : reasoningEffort;
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false);
   const tail = [variant, effortLabel].filter(Boolean);
   return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }

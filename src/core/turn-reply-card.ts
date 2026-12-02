@@ -15,6 +15,7 @@ import { getSessionUsageSnapshot } from './cost-calculator.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
 import { resolvePricingConfig } from '../services/model-pricing.js';
+import { withModelDisplayName } from '../services/model-display-name.js';
 import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
 import { localAddressContextForBot, replayVettedBody } from '../im/lark/local-address-context.js';
@@ -249,7 +250,12 @@ export async function updateTurnReplyCard(
     } catch { /* missing native usage is omitted */ }
   }
   const transport = {
-    usage: withCardRuntimeIdentity(ds, usage ?? { context: null, tokens: null }, ds.session.cliId ?? cfg.cliId),
+    // The unified reply card is its own snapshot exit: bind the bot's display
+    // map here too, otherwise working/progress cards keep the raw runtime ID.
+    usage: withModelDisplayName(
+      withCardRuntimeIdentity(ds, usage ?? { context: null, tokens: null }, ds.session.cliId ?? cfg.cliId),
+      cfg.modelDisplayNames,
+    ),
     beforeEffect,
     beforeCreate: () => prepareReplyCardNativeThinking(ds, turnId, options.dispatchAttempt, options.owns),
     nativeThinkingLive: () => cotMessageCarriesTurn(ds, { turnId, dispatchAttempt: options.dispatchAttempt ?? replyCardDispatchAttempt(ds, turnId) }),

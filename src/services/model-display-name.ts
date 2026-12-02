@@ -2,20 +2,27 @@ import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 
 export type ModelDisplayNames = Readonly<Record<string, string>>;
 
+/** Control characters that must never ride a configured label or exact model
+ *  key into card Markdown: C0 (0x00–0x1F), DEL (0x7F), C1 (0x80–0x9F, e.g.
+ *  U+0085 NEL) and the Unicode line separators U+2028/U+2029. */
+export const MODEL_DISPLAY_UNSAFE_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
 function displayName(value: unknown): string | undefined {
-  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  if (typeof value !== 'string' || MODEL_DISPLAY_UNSAFE_CONTROL.test(value)) return undefined;
   const name = value.trim();
   return name && name.length <= 128 ? name : undefined;
 }
 
-/** Presentation metadata only: keys remain exact executor-reported model IDs. */
+/** Presentation metadata only: keys remain exact executor-reported model IDs.
+ *  The 200-entry bound applies to ACCEPTED entries: slicing the raw entries
+ *  first would let 200 invalid rows starve a later valid mapping. */
 export function normalizeModelDisplayNames(value: unknown): ModelDisplayNames | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const entries = Object.entries(value).slice(0, 200).flatMap(([model, label]) => {
+  const entries = Object.entries(value).flatMap(([model, label]) => {
     const name = displayName(label);
     return model && model === model.trim() && model.length <= 256
-      && !/[\u0000-\u001f\u007f]/.test(model) && name ? [[model, name]] : [];
-  });
+      && !MODEL_DISPLAY_UNSAFE_CONTROL.test(model) && name ? [[model, name] as const] : [];
+  }).slice(0, 200);
   return entries.length ? Object.fromEntries(entries) : undefined;
 }
 

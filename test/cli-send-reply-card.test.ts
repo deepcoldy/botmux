@@ -426,6 +426,38 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('applies modelDisplayNames on the no-daemon send fallback footer', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
+    const dataDir = join(root, 'data');
+    try {
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'codex',
+        modelDisplayNames: { 'selected-model': 'Readable Model' },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'codex', cliSessionId: 'native_reply',
+        model: 'selected-model', reasoningEffort: 'high',
+        larkAppId: key.larkAppId, chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const result = spawnSyncTsScript(fixture, ['send', '--no-mention', '--response-kind', 'final', 'Answer with a mapped model label'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        encoding: 'utf8', timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const captured = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(captured).toHaveLength(1);
+      const card = JSON.parse(captured[0].body.content);
+      const footer = card.body.elements.find((e: any) => e.element_id === 'botmux_reply_footer');
+      expect(footer, 'reply footer should be rendered with the default footer policy').toBeDefined();
+      const footerText = String(footer.content).replace(/ /g, ' ');
+      expect(footerText).toContain('**Readable Model**');
+      expect(footerText).not.toContain('**selected-model**');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+
   it.each<{
     cliId: string; args: string[]; senderIsBot: boolean | undefined; merged: boolean;
     sandbox?: boolean; sandboxEnv?: NodeJS.ProcessEnv; reserveCard?: boolean; oncall?: boolean;

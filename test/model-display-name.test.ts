@@ -106,6 +106,43 @@ describe('model display names', () => {
     const mapped = withModelDisplayName(usage(), { 'ep-alpha': '**Wrong**' });
     expect(cardUsageRuntimeSegment(mapped)).toContain('\\*\\*Wrong\\*\\*');
   });
+
+  it('keeps selected/last-execution effort provenance on mapped labels', () => {
+    const last = withModelDisplayName(
+      { ...usage(), reasoningEffort: 'high', reasoningEffortSource: 'last-execution' }, MODEL_DISPLAY_NAMES);
+    expect(cardUsageRuntimeSegment(last, 'zh')).toBe('**Provider Alpha** (High（最近执行）)');
+    expect(cardUsageRuntimeSegment(last, 'en')).toBe('**Provider Alpha** (High (last run))');
+    const selected = withModelDisplayName(
+      { ...usage(), reasoningEffort: 'xhigh', reasoningEffortSource: 'selected' }, MODEL_DISPLAY_NAMES);
+    expect(cardUsageRuntimeSegment(selected, 'zh')).toBe('**Provider Alpha** (XHigh（已选）)');
+    expect(cardUsageRuntimeSegment(selected, 'en')).toBe('**Provider Alpha** (XHigh (selected))');
+    // The raw-ID branch keeps the same provenance wording.
+    const rawLast = { ...usage(), reasoningEffort: 'high', reasoningEffortSource: 'last-execution' as const };
+    expect(cardUsageRuntimeSegment(rawLast, 'zh')).toContain('high（最近执行）');
+  });
+
+  it('rejects C1 controls and Unicode line separators in keys and labels', () => {
+    expect(normalizeModelDisplayNames({ 'ep-alpha': 'Bad\u0085Name' })).toBeUndefined();
+    expect(normalizeModelDisplayNames({ 'ep-alpha': 'Bad\u2028Name' })).toBeUndefined();
+    expect(normalizeModelDisplayNames({ 'ep\u009balpha': 'Ok' })).toBeUndefined();
+    const ipc = normalizeCardUsageSnapshot(
+      { ...usage(), modelDisplayName: 'Bad\u0085Name', modelDisplayNameModel: 'ep-alpha' })!;
+    expect(ipc.modelDisplayName).toBeUndefined();
+  });
+
+  it('caps accepted entries at 200 after filtering invalid rows', () => {
+    const starved: Record<string, string> = {};
+    for (let i = 0; i < 200; i += 1) starved[`bad${i}`] = 'bad\nlabel';
+    starved['ep-alpha'] = 'Provider Alpha';
+    expect(normalizeModelDisplayNames(starved)).toEqual({ 'ep-alpha': 'Provider Alpha' });
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 205; i += 1) many[`ep-${i}`] = `Name ${i}`;
+    const normalized = normalizeModelDisplayNames(many)!;
+    expect(Object.keys(normalized)).toHaveLength(200);
+    expect(normalized['ep-0']).toBe('Name 0');
+    expect(normalized['ep-199']).toBe('Name 199');
+    expect(normalized['ep-204']).toBeUndefined();
+  });
 });
 
 describe('model display IPC and daemon paths', () => {
@@ -129,7 +166,10 @@ describe('model display IPC and daemon paths', () => {
       const current = getter(ds, 'traex');
       expect(current.model).toBe('ep-alpha');
       expect(current.reasoningEffort).toBe('xhigh');
-      expect(cardUsageRuntimeSegment(current)).toBe('**Provider Alpha** (XHigh)');
+      // traex without a live observation carries the last-execution source;
+      // the mapped branch must preserve that provenance wording.
+      expect(cardUsageRuntimeSegment(current, 'zh')).toBe('**Provider Alpha** (XHigh（最近执行）)');
+      expect(cardUsageRuntimeSegment(current, 'en')).toBe('**Provider Alpha** (XHigh (last run))');
     }
     expect(ds.session.model).toBe('old-launch-model');
   });
@@ -142,7 +182,8 @@ describe('model display IPC and daemon paths', () => {
   it('resolves the final executor override instead of reusing the live model label', () => {
     const snapshot = getDaemonReplyCardRenderSnapshot(session(), { replyModel: 'ep-beta', replyReasoningEffort: 'high' }, 'traex');
     expect(snapshot.usage.model).toBe('ep-beta');
-    expect(cardUsageRuntimeSegment(snapshot.usage)).toBe('**Provider Beta** (High)');
+    expect(snapshot.usage.reasoningEffortSource).toBe('last-execution');
+    expect(cardUsageRuntimeSegment(snapshot.usage, 'zh')).toBe('**Provider Beta** (High（最近执行）)');
     const unknown = getDaemonReplyCardRenderSnapshot(session(), { replyModel: 'unknown-model' }, 'traex');
     expect(unknown.usage.modelDisplayName).toBeUndefined();
   });

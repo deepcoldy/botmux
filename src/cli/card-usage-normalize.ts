@@ -10,6 +10,7 @@
  */
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import { MAX_SEGMENTS, MAX_SEGMENT_CHARS } from '../services/card-footer-extension.js';
+import { MODEL_DISPLAY_UNSAFE_CONTROL } from '../services/model-display-name.js';
 import type { StatuslineQuota } from '../services/statusline-snapshot.js';
 
 function nonNegativeFinite(v: unknown): v is number {
@@ -107,7 +108,7 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   }
   if (identity.model && raw.modelDisplayNameModel === identity.model
     && typeof raw.modelDisplayName === 'string' && raw.modelDisplayName.trim()
-    && raw.modelDisplayName.length <= 128 && !/[\u0000-\u001f\u007f]/.test(raw.modelDisplayName)) {
+    && raw.modelDisplayName.length <= 128 && !MODEL_DISPLAY_UNSAFE_CONTROL.test(raw.modelDisplayName)) {
     identity.modelDisplayName = raw.modelDisplayName.trim();
     identity.modelDisplayNameModel = identity.model;
   }
