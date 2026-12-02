@@ -64,6 +64,7 @@ import type { GroupJoinAnchorMode } from './core/auto-start.js';
 import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
+import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
@@ -1694,6 +1695,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Opt-in Codex model-capacity continuation. Missing/false is off. Each
    * admitted task may inject up to two recovery inputs into native history. */
   codexCapacityRecovery?: boolean;
+  /** Opt-in Codex continuation after a model-gateway/upstream 5xx (e.g. 503)
+   * or a dropped connection. Missing/false is off. Each admitted task may
+   * inject up to five recovery inputs into native history. */
+  codexTransientRecovery?: boolean;
   /** Experimental, off by default. When true, a structured-bridge failure
    * notice is not posted if this exact turn/attempt already delivered an
    * acknowledged explicit final. It trusts that final and does not compare it
@@ -2773,6 +2778,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * model price table. See services/model-pricing.ts.
    */
   pricing?: PricingOverrides;
+  /**
+   * Explicit upstream provider attribution for usage ledger records (either a
+   * single provider label string or `{ default?, models? }` rules). Absent =
+   * unattributed (never guessed from model names). See services/usage-provider.ts.
+   */
+  usageProvider?: UsageProviderConfig;
   /**
    * Custom text segments appended to the card usage line, produced by an
    * external command the daemon runs on a timer (shared by all of this bot's
@@ -4847,6 +4858,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     // 非法项丢弃，全空返回 undefined。
     const pricing = normalizePricingOverrides(entry.pricing);
 
+    // usageProvider：per-bot / per-model 上游 Provider 归属配置（显式声明，
+    // 非法项丢弃，全空返回 undefined，绝不按模型名猜渠道）。
+    const usageProvider = normalizeUsageProviderConfig(entry.usageProvider);
+
     // cardFooterExtension：卡片用量段的外部命令扩展；command 缺失 / 非法 ⇒ undefined。
     const cardFooterExtension = normalizeCardFooterExtension(entry.cardFooterExtension);
 
@@ -4885,6 +4900,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         }
       })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
+      codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
       noProgressNotify: entry.noProgressNotify === undefined ? undefined : normalizeNoProgressNotifyPolicy(entry.noProgressNotify),
       promptCache: (() => {
@@ -5326,6 +5342,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       contentTriggers,
       voice,
       pricing,
+      usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
     };
