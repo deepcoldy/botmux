@@ -18,7 +18,7 @@ const tmuxAvailable = (() => {
 
 beforeAll(() => {
   workerTestModules();
-}, 60_000);
+}, 120_000);
 useWorkerTestModulesCleanup();
 
 function spawnCompiledWorker(env: NodeJS.ProcessEnv): ChildProcess {

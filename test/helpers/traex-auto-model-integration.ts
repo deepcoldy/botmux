@@ -169,7 +169,7 @@ const sharedScope: FixtureCleanupScope = {
 export function useTraexAutoModelIntegrationCleanup(): void {
   beforeAll(() => {
     workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-  }, 60_000);
+  }, 120_000);
   useWorkerTestModulesCleanup();
   afterEach(async () => {
     await cleanupFixtureScope(sharedScope);

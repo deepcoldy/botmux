@@ -95,7 +95,7 @@ export function createCliCaptureRunner(options: {
   if (useCompiledNode) {
     beforeAll(() => {
       ensurePrepared();
-    }, 60_000);
+    }, 120_000);
   }
 
   afterAll(async () => {

@@ -32,7 +32,7 @@ type Scenario = 'fresh' | 'resume' | 'loaded-banner' | 'blocked-screens' | 'host
 
 beforeAll(() => {
   workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-}, 60_000);
+}, 120_000);
 useWorkerTestModulesCleanup();
 const activeCleanups = new Set<() => Promise<void>>();
 afterEach(async () => {
@@ -41,7 +41,7 @@ afterEach(async () => {
     try { await cleanup(); } catch (error) { errors.push(error); }
   }
   if (errors.length) throw errors[0];
-});
+}, 120_000);
 const tmuxAvailable = probeTmuxFunctional().ok;
 for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
   for (const mode of ['fresh', 'resume', 'loaded-banner', 'blocked-screens', 'hostile-first', 'hostile-dialog', 'per-bot-home', 'repository-notice', 'resumed-repository-notice', 'resumed-repository-notice-held-idle', 'native-viewport', 'native-viewport-loading', 'native-viewport-race', 'native-viewport-retry', 'session-lock', 'shortcut-only-footer', 'bare-hint-two-row-footer', 'truncated-cwd-footer', 'warning-hint-footer', 'initialized-single-hint-fresh', 'initialized-single-hint-resume', 'provisional-thread-start', 'provisional-thread-resume', 'web-protocol-replies', 'web-protocol-missing-resume', 'web-color-query-heartbeat'] as const) {

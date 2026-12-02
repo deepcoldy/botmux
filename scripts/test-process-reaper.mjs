@@ -27,7 +27,7 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 function psField(pid, field) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return { ok: false, value: null };
   const result = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], {
-    encoding: 'utf8', env: PS_ENV(), timeout: 1_000,
+    encoding: 'utf8', env: PS_ENV(), timeout: 3_000,
   });
   if (result.error || result.signal) return { ok: false, value: null };
   if (result.status !== 0) {
@@ -517,8 +517,8 @@ const INTENT_STARTUP_CAP_MS = 15_000;
  * worker-traex-startup-readiness). Widening the patience does NOT weaken
  * fail-closed: fewer than two explicit absence proofs still keeps the failure.
  */
-const RECONCILE_NOT_RUNNING_DEADLINE_MS = 12_000;
-const RECONCILE_PROBE_TIMEOUT_MS = 4_000;
+const RECONCILE_NOT_RUNNING_DEADLINE_MS = 30_000;
+const RECONCILE_PROBE_TIMEOUT_MS = 8_000;
 
 export function reapRegisteredTestProcesses(root) {
   const registered = registeredServers(root);

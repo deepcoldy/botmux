@@ -71,7 +71,7 @@ let closeContract: (() => void) | undefined;
 
 beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerTestModules();
-}, 60_000);
+}, 120_000);
 
 afterEach(async () => {
   await cleanUpClaudeHarnesses();

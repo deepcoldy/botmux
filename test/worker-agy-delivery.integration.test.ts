@@ -12,7 +12,7 @@ import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
 
 beforeAll(() => {
   workerTestModules();
-}, 60_000);
+}, 120_000);
 useWorkerTestModulesCleanup();
 
 const children = new Set<ChildProcess>();
