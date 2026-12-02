@@ -1,5 +1,6 @@
 import { prepareRecoveryOutcome, recoveryOutcomeStore } from './recovery-outcome.js';
 import { randomUUID } from 'node:crypto';
+import { recoveryReplyCardHandoff } from './reply-card-turn-start.js';
 import type { FailedTurnRecord, TrustedCaller, CliTurnPayload, Session } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey } from './types.js';
@@ -328,8 +329,8 @@ export function recordFailedTurnTerminal(
     originalTurnId,
   });
   // Where its answer was to go is known only now (HTTP and suppression state
-  // is dropped once the terminal settles): freeze it for the rewind decision.
-  if (record?.directFailure && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
+  // is dropped once the terminal settles): freeze it for rewind and visible retries.
+  if (record && !context.silent && turnAnswersInChat(ds, terminal.turnId)) record.answersInChat = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) { ds.session.lastFailedTurn = record; store.updateSession(ds.session); }
 }
@@ -545,15 +546,31 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         const dispatchInput: CliTurnPayload = replayed
           ? { ...input, content: replayed.content, ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}) }
           : input;
+        // Silent and non-chat recoveries leave the latest visible card in place.
+        const handoff = record.answersInChat === true && turnAnswersInChat(target, turnId)
+          ? recoveryReplyCardHandoff(target, turnId) : undefined;
         let rejected = false;
+        let deferred = false;
         ipcAttempted = true;
         const accepted = willUseLiveWorker
-          ? sendWorkerInput(target, dispatchInput, turnId, { trustedCaller: recoveredCaller, atMostOnce: true })
+          ? sendWorkerInput(target, dispatchInput, turnId, {
+            trustedCaller: recoveredCaller, atMostOnce: true,
+            onDeferred: () => { deferred = true; handoff?.deferred(); },
+          })
           : forkWorker(target, dispatchInput, { resume: request.mode === 'retry' && target.hasHistory,
             turnId, trustedCaller: recoveredCaller, atMostOnce: true }, {
-            onAdmission: admission => { rejected = admission === 'rejected'; },
+            onAdmission: admission => {
+              rejected = admission === 'rejected';
+              if (admission === 'accepted') handoff?.accepted();
+              else if (admission === 'deferred') { deferred = true; handoff?.deferred(); }
+              else handoff?.rejected();
+            },
           });
-        if (!accepted || rejected) return setState('dispatch_unknown');
+        if (!accepted || rejected) {
+          if (!deferred) handoff?.rejected();
+          return setState('dispatch_unknown');
+        }
+        if (willUseLiveWorker && !deferred) handoff?.accepted();
         rememberLastCliInput(target, record.userPrompt, dispatchInput, turnId);
         if (target.streamCardPending) advancePendingStreamingCardTurn(target);
         store.updateSession(target.session);
