@@ -38,7 +38,7 @@ const plan = consumeProgramStatusRelayPlan(planDigestArg, planPathArg);
 // bot- or workdir-configured preload runs in this unconfined process. Restore
 // that launch context only for the authorized CLI wrapper.
 const child = relayChildLaunch(process.env, process.cwd());
-tryExecNativeStatusRelay(plan, child);
+tryExecNativeStatusRelay(plan, child, planDigestArg, planPathArg);
 const { env: childEnv, cwd: childCwd } = child;
 const pty = await import('./utils/pty.js');
 const stdin = process.stdin;

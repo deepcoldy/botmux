@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isStandaloneBinary, resolveEntrySpawn } from './self-spawn.js';
 
@@ -35,6 +35,29 @@ const RELAY_SCRIPT = 'program-status-relay.js';
 const RELAY_SOURCE = 'program-status-relay.ts';
 const PLAN_FILE = 'plan.json';
 const PLAN_DIR_PREFIX = 'botmux-psr-';
+const NATIVE_RELAY_ARGV0_PREFIX = 'botmux-program-status-relay-native-v';
+export const NATIVE_RELAY_ARGV0 = `${NATIVE_RELAY_ARGV0_PREFIX}1`;
+
+/** A reserved name is a witness, even for a malformed or future-version
+ * invocation. It must never inherit the legacy argv-only relay proof. */
+export function isNativeRelayWitnessArgv(argv: readonly string[]): boolean {
+  return basename(argv[0] ?? '').startsWith(NATIVE_RELAY_ARGV0_PREFIX);
+}
+
+/** Keep the old relay tuple so a pre-native worker can still unwrap an
+ * existing pane on rollback. The plan file has already been consumed. */
+export function nativeRelayArgv(digest: string | undefined, planPath: string | undefined): string[] | undefined {
+  if (!digest || !planPath || !isAbsolute(planPath) || planPath.includes('\0')
+    || !/^[0-9a-f]{64}$/.test(digest) || basename(planPath) !== PLAN_FILE
+    || !basename(dirname(planPath)).startsWith(PLAN_DIR_PREFIX)) return undefined;
+  const argv = [NATIVE_RELAY_ARGV0, RELAY_TOKEN, digest, planPath];
+  return isProgramStatusRelayArgv(argv) ? argv : undefined;
+}
+
+export function isCurrentNativeRelayArgv(argv: readonly string[]): boolean {
+  return argv.length === 4 && argv[0] === NATIVE_RELAY_ARGV0 && argv[1] === RELAY_TOKEN
+    && nativeRelayArgv(argv[2], argv[3]) !== undefined;
+}
 
 /** The relay runs OUTSIDE any sandbox/credential wrapper, so nothing the bot
  *  or its working directory configures may execute code in it:

@@ -312,7 +312,8 @@ static void begin_shutdown(pid_t child, int master, int sig, int64_t *kill_at) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || strcmp(argv[1], "__botmux_native_psr") != 0) return 126;
+    if (argc != 4 || strcmp(argv[0], "botmux-program-status-relay-native-v1") != 0
+        || strcmp(argv[1], "__program-status-relay") != 0) return 126;
     Launch launch = {0};
     struct stat stream;
     bool have_plan = fstat(STDERR_FILENO, &stream) == 0 && S_ISSOCK(stream.st_mode) && read_launch(STDERR_FILENO, &launch);

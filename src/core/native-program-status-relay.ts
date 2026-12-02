@@ -3,12 +3,10 @@ import { closeSync, existsSync, fchmodSync, fstatSync, openSync, readFileSync, r
 import { createRequire } from 'node:module';
 import { isatty } from 'node:tty';
 import { procStatStartTime } from '../utils/proc-stat.js';
-import type { ProgramStatusRelayPlan } from './program-status-relay-launch.js';
+import { isCurrentNativeRelayArgv, nativeRelayArgv, NATIVE_RELAY_ARGV0, type ProgramStatusRelayPlan } from './program-status-relay-launch.js';
 import { nativeStatusRelayAsset } from './program-status-native-asset.js';
 import { isStandaloneBinary } from './self-spawn.js';
 
-const nativeImageName = 'botmux-program-status-relay';
-const nativeArgv = Buffer.from(`${nativeImageName}\0__botmux_native_psr\0`);
 const maxHandoffBytes = 256 * 1024;
 const maxImageBytes = 256 * 1024;
 const loaderKey = /^(?:NODE_OPTIONS$|NODE_PATH$|BUN_OPTIONS$|GLIBC_TUNABLES$|LD_|DYLD_)/;
@@ -92,15 +90,22 @@ function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export function nativeStatusRelayAvailable(): boolean {
+  return nativeStatusRelayAsset !== undefined && process.platform === 'linux' && isStandaloneBinary();
+}
+
 /** Replace only the validated JS relay with the baked helper. A successfully
  * executed process never returns. Before that point any ordinary failure
  * stays on the JS path with the same validated launch plan and TTY. */
-export function tryExecNativeStatusRelay(plan: ProgramStatusRelayPlan, child: { env: NodeJS.ProcessEnv; cwd: string }): void {
+export function tryExecNativeStatusRelay(plan: ProgramStatusRelayPlan, child: { env: NodeJS.ProcessEnv; cwd: string },
+  digest: string | undefined, planPath: string | undefined): void {
   const asset = nativeStatusRelayAsset;
   const execve = (process as NodeJS.Process & {
     execve?: (path: string, argv: string[], env: NodeJS.ProcessEnv) => never;
   }).execve;
-  if (!asset || !execve || process.platform !== 'linux' || !isStandaloneBinary()) return;
+  if (!asset || !execve || !nativeStatusRelayAvailable()) return;
+  const argv = nativeRelayArgv(digest, planPath);
+  if (!argv) return;
 
   let imageFd = -1;
   let readFd = -1;
@@ -128,7 +133,7 @@ export function tryExecNativeStatusRelay(plan: ProgramStatusRelayPlan, child: { 
 
     // Execute the sealed anonymous inode. A same-user session may replace a
     // filename in a temp/cache directory; it cannot replace this descriptor.
-    imageFd = symbols.memfd_create(ptr(Buffer.from(`${nativeImageName}\0`)), MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    imageFd = symbols.memfd_create(ptr(Buffer.from(`${NATIVE_RELAY_ARGV0}\0`)), MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (imageFd <= 2) return;
     for (let offset = 0; offset < image.length;) {
       const written = writeSync(imageFd, image, offset, image.length - offset, offset);
@@ -154,7 +159,7 @@ export function tryExecNativeStatusRelay(plan: ProgramStatusRelayPlan, child: { 
     savedStderr = symbols.dup(2);
     if (savedStderr < 0 || symbols.dup2(readFd, 2) < 0) return;
     rewired = true;
-    execve.call(process, `/proc/self/fd/${imageFd}`, [nativeImageName, '__botmux_native_psr'], env);
+    execve.call(process, `/proc/self/fd/${imageFd}`, argv, env);
   } catch {
     // Unsupported libc/kernel/stdio, an oversized handoff, or a failed exec
     // is an unavailable optimization. Continue using the validated JS plan.
@@ -178,10 +183,11 @@ export function isNativeStatusRelayProcess(pid: number): boolean {
   const readBirth = () => procStatStartTime(readFileSync(`${proc}/stat`, 'utf8'));
   let fd = -1;
   try {
-    if (!readFileSync(`${proc}/cmdline`).equals(nativeArgv)) return false;
     const start = readBirth();
+    const cmdline = readFileSync(`${proc}/cmdline`);
+    if (cmdline.at(-1) !== 0 || !isCurrentNativeRelayArgv(cmdline.subarray(0, -1).toString('utf8').split('\0'))) return false;
     const exe = `${proc}/exe`;
-    const link = `/memfd:${nativeImageName} (deleted)`;
+    const link = `/memfd:${NATIVE_RELAY_ARGV0} (deleted)`;
     if (!start || readlinkSync(exe) !== link) return false;
     fd = openSync(exe, 'r');
     const loaded = fstatSync(fd, { bigint: true });
@@ -189,7 +195,7 @@ export function isNativeStatusRelayProcess(pid: number): boolean {
     if (sha256(readFileSync(fd)) !== asset.sha256) return false;
     const current = statSync(exe, { bigint: true });
     return current.dev === loaded.dev && current.ino === loaded.ino && readlinkSync(exe) === link
-      && readFileSync(`${proc}/cmdline`).equals(nativeArgv) && readBirth() === start;
+      && readFileSync(`${proc}/cmdline`).equals(cmdline) && readBirth() === start;
   } catch { return false; }
   finally { if (fd >= 0) closeSync(fd); }
 }

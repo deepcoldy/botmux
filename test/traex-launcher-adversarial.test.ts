@@ -115,8 +115,17 @@ function makeWorkerFixture(options: {
     cfg: { cliId: 'traex', wrapperCli: '', workingDir: WORK_DIR },
     backend: originalBackend,
     cliPid: options.late ? null : ROOT,
+    launchPanePid: options.late ? null : ROOT,
+    initialLaunchLayers: undefined,
     bridgeCliPid: ROOT,
     cliSpawnGeneration: 1,
+    spawnGeneration: 1,
+    deferredNativeRelayOwnership: undefined,
+    relayMayFrontPane: false,
+    launchedLayerCount: 0,
+    expectsNativeRelay: false,
+    deferInitialRelayOwnership: () => false,
+    writeStartupPidMarker: vi.fn(),
     claudeDataDir: undefined,
     sandboxRequested: false,
     credentialOnlyBwrap: false,
@@ -182,6 +191,7 @@ function makeWorkerFixture(options: {
     setTimeout: timers.schedule,
     log: vi.fn(),
   };
+  scope.unwrapLaunchLayers = (pid: number) => scope.unwrapBotmuxLaunchLayers(pid, { relay: false });
   // Use the existing worker-function harness for the worker's real named leaf
   // functions rather than substitute implementations, even though this fixture
   // selects TRAE and should not enter the Codex branch.

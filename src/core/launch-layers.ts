@@ -1,4 +1,4 @@
-import { isProgramStatusRelayArgv } from './program-status-relay-launch.js';
+import { isCurrentNativeRelayArgv, isNativeRelayWitnessArgv, isProgramStatusRelayArgv } from './program-status-relay-launch.js';
 import { isNativeStatusRelayProcess } from './native-program-status-relay.js';
 import { getChildPids, readCmdline, readComm } from './session-discovery.js';
 import { isZombieProcess, sessionScopePayloadPid } from './session-scope.js';
@@ -35,6 +35,13 @@ export interface UnwrappedLaunchLayers {
   layers: BotmuxLaunchLayer[];
   /** Every pid from the pane down to `pid`, inclusive. */
   chain: number[];
+  /** The reserved native argv was observed. Unverified panes may not supply a CLI PID. */
+  nativeRelay?: 'verified' | 'unverified';
+}
+
+export function canBindDeferredRelayPayload(resolved: UnwrappedLaunchLayers, sawNative: boolean, expectedLayers: number): boolean {
+  return resolved.nativeRelay !== 'unverified' && (!sawNative || resolved.nativeRelay === 'verified')
+    && resolved.layers.includes('program-status-relay') && resolved.layers.length >= expectedLayers;
 }
 
 /**
@@ -63,12 +70,18 @@ export function unwrapBotmuxLaunchLayers(
   const layers: BotmuxLaunchLayer[] = [];
   const chain = [panePid];
   let pid = panePid;
-  if (opts.relay && (isProgramStatusRelayArgv(probes.readCmdline(pid)) || probes.isNativeStatusRelay(pid))) {
+  const argv = opts.relay ? probes.readCmdline(pid) : [];
+  const native = isNativeRelayWitnessArgv(argv);
+  if (native && (!isCurrentNativeRelayArgv(argv) || !probes.isNativeStatusRelay(pid))) {
+    return { pid, layers, chain, nativeRelay: 'unverified' };
+  }
+  const nativeEvidence = native ? { nativeRelay: 'verified' as const } : {};
+  if (native || (opts.relay && isProgramStatusRelayArgv(argv))) {
     // An unreaped zombie is no payload: the pane's login shell may have left
     // one (a backgrounded rc hook) before it exec'd into the relay.
     const children = probes.childrenOf(pid)
       .filter(child => probes.commOf(child) !== 'stty' && !probes.isZombie(child));
-    if (children.length !== 1) return { pid, layers, chain };
+    if (children.length !== 1) return { pid, layers, chain, ...nativeEvidence };
     pid = children[0];
     layers.push('program-status-relay');
     chain.push(pid);
@@ -79,5 +92,5 @@ export function unwrapBotmuxLaunchLayers(
     layers.push('session-scope');
     chain.push(pid);
   }
-  return { pid, layers, chain };
+  return { pid, layers, chain, ...nativeEvidence };
 }
