@@ -711,24 +711,28 @@ describe('Adopt card actions', () => {
       try {
         const targetId = 'acp-768dcd96-0438-470a-a4f8-557d90bf450b';
         const observedHomes: Array<string | undefined> = [];
-        resumeStore.list = vi.fn(async (opts: { limit: number; exclude?: ReadonlySet<string>; env?: NodeJS.ProcessEnv }) => {
+        const observedTargets: Array<string | undefined> = [];
+        resumeStore.list = vi.fn(async (opts: { limit: number; exclude?: ReadonlySet<string>; env?: NodeJS.ProcessEnv; targetId?: string }) => {
           observedHomes.push(opts.env?.ATOMCODE_HOME);
+          observedTargets.push(opts.targetId);
           return [{ cliSessionId: targetId, cwd: '/work/demo', title: 'AtomCode External', lastActivityAt: 12345 }];
         }) as any;
         const { ds, deps } = setup();
 
-        // Cache-miss adopt_page re-collection must pass per-bot ATOMCODE_HOME
+        // Cache-miss adopt_page re-collection must pass per-bot ATOMCODE_HOME without targetId
         await handleCardAction({
           action: { value: { action: 'adopt_page', page: 0, root_id: ROOT_ID, search: '' } },
           operator: { open_id: 'ou_user' },
           context: { open_message_id: 'om_card_msg' },
         }, deps, APP_ID);
         expect(observedHomes.at(-1)).toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBeUndefined();
 
-        // adopt_confirm re-query must pass per-bot ATOMCODE_HOME
+        // adopt_confirm re-query must pass per-bot ATOMCODE_HOME AND exact targetId (skipping full scan)
         await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${targetId}`), deps, APP_ID);
         await flush();
         expect(observedHomes.at(-1)).toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBe(targetId);
         expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
         expect(ds.session.cliSessionId).toBe(targetId);
 
@@ -738,6 +742,7 @@ describe('Adopt card actions', () => {
         await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${targetId}`), depsSnap, APP_ID);
         await flush();
         expect(observedHomes.at(-1)).not.toBe('/tmp/atomcode-card-confirm-home');
+        expect(observedTargets.at(-1)).toBe(targetId);
       } finally {
         if (prevGetBot) vi.mocked(getBot).mockImplementation(prevGetBot);
         else vi.mocked(getBot).mockReset();

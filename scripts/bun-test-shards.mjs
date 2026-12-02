@@ -1,10 +1,35 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
+
+const EXCLUDED_TEST_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
+
+/**
+ * Mirror vitest's unit include/exclude exactly: recursive test/spec TypeScript
+ * files, minus browser-e2e and explicit e2e files. The runner and the Vitest-only
+ * allowlist guard both use this collector so a new nested directory cannot be
+ * visible to one and invisible to the other.
+ */
+export function collectBunTestFiles(dir = 'test') {
+  const found = [];
+  const walk = current => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (EXCLUDED_TEST_DIRS.has(entry.name)) continue;
+        walk(full);
+      } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
+        found.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return found.map(file => file.split(sep).join('/')).sort();
+}
 
 /** Per-case results do not prove the file's remaining tests have finished. */
 export function createBunPostResultIdleMonitor(now = Date.now) {
@@ -89,6 +114,37 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
   selected.sort();
   skipped.sort();
   return { selected, skipped };
+}
+
+/**
+ * Compare the REAL content-deferred set (files the Bun leg cannot execute,
+ * produced by the bun-leg-selectors source scan) with the checked-in
+ * Vitest-only allowlist. The two must be exactly equal: the allowlist is the
+ * contract for the allowlist-only Vitest leg, so every deferred file must be
+ * listed and every listed file must still be deferred.
+ *
+ * This lives in the runner's selection path so the invariant is enforced by
+ * the Bun runner itself — it cannot be bypassed when the guard suite file
+ * `test/vitest-only-allowlist.test.ts` is deleted OR itself becomes deferred
+ * (e.g. a future edit adds a `vi.hoisted` call to the guard).
+ *
+ * @param {readonly string[]} deferredPaths paths the selector flagged deferred
+ * @param {readonly string[]} allowlistPaths contents of test/vitest-only-allowlist.json
+ * @returns {{ extraDeferred: string[], missingDeferred: string[], duplicateAllowlist: string[] }}
+ */
+export function diffDeferredAllowlist(deferredPaths, allowlistPaths) {
+  const deferred = new Set(deferredPaths);
+  const allowlist = Array.isArray(allowlistPaths) ? [...allowlistPaths] : [];
+  const seen = new Set();
+  const duplicateAllowlist = [];
+  for (const path of allowlist) {
+    if (seen.has(path)) duplicateAllowlist.push(path);
+    seen.add(path);
+  }
+  const allowSet = new Set(allowlist);
+  const extraDeferred = [...deferred].filter((file) => !allowSet.has(file)).sort();
+  const missingDeferred = allowlist.filter((file) => !deferred.has(file)).sort();
+  return { extraDeferred, missingDeferred, duplicateAllowlist };
 }
 
 /** Bootstrap with Node estimates until a complete Bun run supplies its own table. */
