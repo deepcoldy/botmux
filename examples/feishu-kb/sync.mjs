@@ -224,7 +224,9 @@ export async function syncKnowledgePacks(rawCfg, {
     for (const child of nodes) {
       const tok = String(child.node_token || '');
       const objType = String(child.obj_type || '');
-      const title = String(child.title || tok);
+      // Node titles are remote content too: redact PII/secrets before they
+      // reach frontmatter, manifest.json and INDEX.md.
+      const title = sanitizeMarkdown(String(child.title || tok)).trim() || tok;
       if (!NODE_TOKEN_RE.test(tok)) continue;
       if (objType !== 'docx') {
         skipped.push({ node_token: tok, title, reason: `excluded_obj_type:${objType || 'unknown'}` });
@@ -255,14 +257,14 @@ export async function syncKnowledgePacks(rawCfg, {
   const rawDocs = [];
   for (const item of targets) {
     try {
-      const res = runLarkJson(cfg, ['docs', '+fetch', '--doc', item.url || item.node_token], {
+      const res = runLarkJson(cfg, ['docs', '+fetch', '--doc', item.url || item.node_token, '--doc-format', 'markdown'], {
         profile: item.lark_profile,
         runner,
         env,
       });
       const payload = res.data || {};
       const doc = payload.document && typeof payload.document === 'object' ? payload.document : payload;
-      const title = String(doc.title || payload.title || item.title).trim() || item.title;
+      const title = sanitizeMarkdown(String(doc.title || payload.title || item.title).trim()) || item.title;
       const markdown = sanitizeMarkdown(doc.markdown || doc.content || payload.markdown || payload.content || '').trim();
       const rev = doc.revision_id ?? payload.revision_id;
       const updated = formatTimestampIso(doc.obj_edit_time || doc.update_time || payload.obj_edit_time) || item.updated_at || '';

@@ -90,6 +90,8 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
     normalizeConfig(rawCfg);
 
+    const fetchArgLog = [];
+    const visionBodies = [];
     const fakeRunner = (cmd, args) => {
       if (args.includes('+node-list')) {
         return {
@@ -99,8 +101,8 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
             data: {
               has_more: false,
               nodes: [
-                { node_token: 'ChildDocx000001', obj_type: 'docx', title: '2026-12-01 Rate Limit Postmortem', has_child: false, obj_edit_time: '1796100000' },
-                { node_token: 'SkipSheet000001', obj_type: 'sheet', title: 'Customer Contacts', has_child: false },
+                { node_token: 'ChildDocx000001', obj_type: 'docx', title: '2026-12-01 Rate Limit Postmortem (contact 13812345678 / child-oncall@example.com)', has_child: false, obj_edit_time: '1796100000' },
+                { node_token: 'SkipSheet000001', obj_type: 'sheet', title: 'Customer Contacts 13812345678', has_child: false },
                 { node_token: 'SkipBitable0001', obj_type: 'bitable', title: 'Allowlist Table', has_child: false },
               ],
             },
@@ -109,6 +111,7 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
         };
       }
       if (args.includes('+fetch')) {
+        fetchArgLog.push(args.slice());
         const docRef = args[args.indexOf('--doc') + 1];
         if (docRef.includes('ManualToken0001')) {
           return {
@@ -117,7 +120,7 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
               ok: true,
               data: {
                 document: {
-                  title: 'User Guide',
+                  title: 'User Guide hotline 13900001111',
                   revision_id: 9,
                   obj_edit_time: '1796150000',
                   content: '## Execution Mode\n<img src="ImgToken0000001" mime="image/png" alt="Toggle screenshot" />\nSwitch to Manual Confirm.',
@@ -127,13 +130,16 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
             stderr: '',
           };
         }
+        // Real lark-cli +fetch envelopes carry the title inside content (<title>),
+        // not as data.document.title; omitting it here mirrors that contract so the
+        // wiki node-list title is the effective document title.
         return {
           status: 0,
           stdout: JSON.stringify({
             ok: true,
             data: {
               document: {
-                title: 'Postmortem',
+                revision_id: 3,
                 content: 'Contact oncall@example.com when upstream rate limit spikes.\n<img src="ImgToken0000002" mime="image/jpeg" alt="Metrics chart" />',
               },
             },
@@ -150,8 +156,9 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     };
 
     const seenUrls = [];
-    const fakeFetch = async url => {
+    const fakeFetch = async (url, init) => {
       seenUrls.push(url);
+      visionBodies.push(JSON.parse(init?.body || '{}'));
       return {
         ok: true,
         async json() {
@@ -167,9 +174,46 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     assert.equal(syncRes.media.understood, 2);
     assert.ok(seenUrls.every(u => u.endsWith('/responses')));
 
+    // Every document fetch must ask for Markdown (the parser/image extractor and
+    // the snapshot contract are Markdown-oriented; lark-cli defaults to xml).
+    assert.ok(fetchArgLog.length === 3);
+    assert.ok(fetchArgLog.every(a => {
+      const i = a.indexOf('--doc-format');
+      return i !== -1 && a[i + 1] === 'markdown';
+    }), 'docs +fetch must pass --doc-format markdown');
+
+    // The Responses API takes input_image.image_url as a data-URL string, unlike
+    // Chat Completions which nests it under image_url.url.
+    assert.equal(visionBodies.length, 2);
+    for (const body of visionBodies) {
+      const imgPart = body?.input?.[0]?.content?.find?.(p => p.type === 'input_image');
+      assert.equal(typeof imgPart?.image_url, 'string');
+      assert.ok(String(imgPart.image_url).startsWith('data:image/'));
+    }
+
     const syncedManual = readFileSync(join(snapRoot, 'current/feishu/product_manual/ManualToken0001.md'), 'utf8');
     assert.ok(syncedManual.includes('[KB Image token=ImgToken0000001] Toolbar toggle showing Manual Confirm vs Auto Generate.'));
     assert.ok(syncedManual.includes('revision_id: 9'));
+    // Document titles are remote content and must be redacted like bodies.
+    assert.equal(syncedManual.includes('13900001111'), false);
+    assert.ok(syncedManual.includes('[REDACTED_PHONE]'));
+
+    const syncedChild = readFileSync(join(snapRoot, 'current/feishu/incidents/ChildDocx000001.md'), 'utf8');
+    assert.equal(syncedChild.includes('13812345678'), false);
+    assert.equal(syncedChild.includes('child-oncall@example.com'), false);
+    assert.ok(syncedChild.includes('[REDACTED_PHONE]'));
+    assert.ok(syncedChild.includes('[REDACTED_EMAIL]'));
+
+    // Excluded (non-docx) node titles are recorded in skipped[] and the
+    // snapshot INDEX "Skipped Nodes" section; they must be redacted too.
+    const snapshotIndex = readFileSync(join(snapRoot, 'current/feishu/INDEX.md'), 'utf8');
+    assert.equal(snapshotIndex.includes('13812345678'), false);
+    assert.ok(snapshotIndex.includes('[REDACTED_PHONE]'));
+    const snapshotManifest = JSON.parse(readFileSync(join(snapRoot, 'current/manifest.json'), 'utf8'));
+    const sheetSkip = snapshotManifest.skipped.find(s => s.node_token === 'SkipSheet000001');
+    assert.ok(sheetSkip, 'sheet node should be recorded as skipped');
+    assert.equal(sheetSkip.title.includes('13812345678'), false);
+    assert.ok(sheetSkip.title.includes('[REDACTED_PHONE]'));
 
     // Second run hits cached vision summaries and returns unchanged
     const syncRes2 = await syncKnowledgePacks(rawCfg, { runner: fakeRunner, fetchImpl: () => { throw new Error('should not re-call vision'); } });
@@ -195,10 +239,14 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
     assert.ok(alertIndex.includes('Historical incidents only; verify live telemetry first.'));
     assert.ok(alertIndex.includes('ChildDocx000001'));
     assert.equal(alertIndex.includes('ManualToken0001'), false);
+    assert.equal(alertIndex.includes('13812345678'), false);
+    assert.equal(alertIndex.includes('child-oncall@example.com'), false);
+    assert.ok(alertIndex.includes('[REDACTED_PHONE]'));
 
-    // Local bounded search
+    // Local bounded search. Three matching lines: the rate-limit body line in
+    // each incidents doc, plus the rate-limit phrase in ChildDocx's (redacted) title.
     const searchRes = searchMountedKnowledge({ kbDir: alertMountDir, query: 'rate limit' });
-    assert.equal(searchRes.count, 2);
+    assert.equal(searchRes.count, 3);
     assert.ok(searchRes.matches[0].snippet.includes('[REDACTED_EMAIL]'));
 
     // Also verify chat_completions API style works cleanly
@@ -218,10 +266,12 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
         packs: [rawCfg.packs[0]],
       };
       const chatUrls = [];
+      const chatBodies = [];
       const chatRes = await syncKnowledgePacks(chatCfg, {
         runner: fakeRunner,
-        fetchImpl: async url => {
+        fetchImpl: async (url, init) => {
           chatUrls.push(url);
+          chatBodies.push(JSON.parse(init?.body || '{}'));
           return {
             ok: true,
             async json() {
@@ -232,6 +282,9 @@ test('init, add, sync (responses + chat_completions vision), profile-scoped moun
       });
       assert.equal(chatRes.media.understood, 1);
       assert.ok(chatUrls[0].endsWith('/chat/completions'));
+      const chatImgPart = chatBodies[0]?.messages?.[0]?.content?.find?.(p => p.type === 'image_url');
+      assert.equal(typeof chatImgPart?.image_url?.url, 'string');
+      assert.ok(String(chatImgPart.image_url.url).startsWith('data:image/'));
     } finally {
       rmSync(chatDir, { recursive: true, force: true });
     }
