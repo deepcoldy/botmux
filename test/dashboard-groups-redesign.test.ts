@@ -21,7 +21,7 @@ import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const pageMount = vi.hoisted(() => ({ node: null as unknown }));
+const pageMount = { node: null as unknown };
 vi.mock('../src/dashboard/web/react-mount.js', () => ({
   mountReactPage: (_root: HTMLElement, node: unknown) => { pageMount.node = node; return () => undefined; },
 }));
