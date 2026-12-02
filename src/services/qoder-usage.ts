@@ -17,6 +17,12 @@ import type {
   SessionUsageSnapshot,
 } from '../core/cost-calculator.js';
 import type { ModelTokenUsage } from './model-token-usage.js';
+import {
+  isClaudeUserInterruptEvent,
+  isPureToolResultUserEvent,
+  isSyntheticUserPrefixEvent,
+  type TranscriptEvent,
+} from './claude-transcript.js';
 
 /** Hard byte ceiling for reading one Qoder session JSONL file (matches cost-calculator). */
 export const MAX_QODER_JSONL_BYTES = 64 * 1024 * 1024;
@@ -95,19 +101,24 @@ function addSafe(a: number, b: number): number | null {
   return Number.isSafeInteger(sum) ? sum : null;
 }
 
-function expandHomePath(raw: string): string {
-  if (raw === '~') return homedir();
+function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+}
+
+function expandHomePath(raw: string, homeDir: string = homedir()): string {
+  if (raw === '~') return homeDir;
   if (raw.startsWith('~/') || raw.startsWith('~\\')) {
-    return join(homedir(), raw.slice(2));
+    return join(homeDir, raw.slice(2));
   }
   return raw;
 }
 
 /** Resolve the active Qoder config directory (`QODER_CONFIG_DIR` or `~/.qoder`). */
 export function defaultQoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const homeDir = resolveHomeDir(env);
   const override = env.QODER_CONFIG_DIR?.trim();
-  if (override) return resolve(expandHomePath(override));
-  return join(homedir(), '.qoder');
+  if (override) return resolve(expandHomePath(override, homeDir));
+  return join(homeDir, '.qoder');
 }
 
 /** Validate and normalize a Qoder session ID fail-closed. Rejects path
@@ -249,15 +260,10 @@ function listProjectDirNamesCached(
   return dirNames;
 }
 
-function scanProjectDirsForSession(
-  projectsRoot: string,
-  dirNames: readonly string[],
-  filename: string,
-): string | null {
+function selectNewestSafeJsonl(candidates: readonly string[]): string | null {
   let bestPath: string | null = null;
   let bestMtimeNs = -1n;
-  for (const dirName of dirNames) {
-    const candidate = join(projectsRoot, dirName, filename);
+  for (const candidate of candidates) {
     const st = statSafeRegularJsonl(candidate);
     if (!st) continue;
     if (bestPath === null || st.mtimeNs > bestMtimeNs || (st.mtimeNs === bestMtimeNs && candidate < bestPath)) {
@@ -266,6 +272,14 @@ function scanProjectDirsForSession(
     }
   }
   return bestPath;
+}
+
+function scanProjectDirsForSession(
+  projectsRoot: string,
+  dirNames: readonly string[],
+  filename: string,
+): string | null {
+  return selectNewestSafeJsonl(dirNames.map(dirName => join(projectsRoot, dirName, filename)));
 }
 
 /** Locate `<configDir>/projects/<slug>/<sessionId>.jsonl` for a Qoder session.
@@ -290,73 +304,138 @@ export function findQoderSessionJsonlPath(
   const cacheKey = `${projectsRoot}\0${id}`;
   const now = Date.now();
 
-  // 1. Direct lookup via cwd slug(s) (realpath + lexical fallback).
+  // 1. Direct lookup via cwd slug(s) (realpath + lexical fallback). Both slugs
+  //    can retain a copy of the same session, so use the same newest-mtime rule
+  //    as fallback discovery instead of pinning the first existing candidate.
   if (cwd?.trim()) {
-    for (const slug of candidateProjectSlugs(cwd)) {
-      const candidate = join(projectsRoot, slug, filename);
-      if (statSafeRegularJsonl(candidate)) {
-        evictOldestIfFull(sessionPathCache, SESSION_PATH_CACHE_MAX_ENTRIES, cacheKey);
-        sessionPathCache.set(cacheKey, { path: candidate, checkedAtMs: now, projectsSig });
-        return candidate;
-      }
+    const candidate = selectNewestSafeJsonl(
+      candidateProjectSlugs(cwd).map(slug => join(projectsRoot, slug, filename)),
+    );
+    if (candidate) {
+      evictOldestIfFull(sessionPathCache, SESSION_PATH_CACHE_MAX_ENTRIES, cacheKey);
+      sessionPathCache.set(cacheKey, { path: candidate, checkedAtMs: now, projectsSig });
+      return candidate;
     }
   }
 
-  // 2. Check cached discovery result before scanning all project dirs.
+  // 2. Ordinary lookups can retain a verified positive hit. A fresh lookup must
+  //    recompare every duplicate: another project copy may have become active
+  //    since the path was cached even when `projects/` itself did not change.
   const cached = sessionPathCache.get(cacheKey);
   if (cached) {
-    if (cached.path !== null) {
+    if (cached.path !== null && !opts?.fresh) {
       if (statSafeRegularJsonl(cached.path)) {
         touchCacheEntry(sessionPathCache, cacheKey, cached);
         return cached.path;
       }
       sessionPathCache.delete(cacheKey);
-    } else if (
-      !opts?.fresh
-      && sameDirSignature(cached.projectsSig, projectsSig)
-      && now - cached.checkedAtMs < PATH_MISS_TTL_MS
-    ) {
-      touchCacheEntry(sessionPathCache, cacheKey, cached);
-      return null;
-    }
-  }
-
-  // 3. Fallback scan across `<configDir>/projects/*/<sessionId>.jsonl` with
-  //    directory-mtime caching on `projects/`.
-  const dirNames = listProjectDirNamesCached(projectsRoot, projectsSt, false);
-  let found = dirNames ? scanProjectDirsForSession(projectsRoot, dirNames, filename) : null;
-
-  // On a fresh miss, re-read `projects/` once in case a new project directory
-  // was created within the same coarse filesystem timestamp tick.
-  if (!found && opts?.fresh) {
-    const refreshedSt = lstatBigInt(projectsRoot);
-    if (refreshedSt && refreshedSt.isDirectory()) {
-      const refreshedDirs = listProjectDirNamesCached(projectsRoot, refreshedSt, true);
-      if (refreshedDirs) {
-        found = scanProjectDirsForSession(projectsRoot, refreshedDirs, filename);
+    } else if (cached.path === null) {
+      if (
+        !opts?.fresh
+        && sameDirSignature(cached.projectsSig, projectsSig)
+        && now - cached.checkedAtMs < PATH_MISS_TTL_MS
+      ) {
+        touchCacheEntry(sessionPathCache, cacheKey, cached);
+        return null;
       }
     }
   }
+
+  // 3. Fallback scan across `<configDir>/projects/*/<sessionId>.jsonl`. Fresh
+  //    lookups also refresh the directory list so a same-timestamp new project
+  //    cannot remain hidden behind either directory or positive-path caches.
+  const dirNames = listProjectDirNamesCached(projectsRoot, projectsSt, opts?.fresh === true);
+  const found = dirNames ? scanProjectDirsForSession(projectsRoot, dirNames, filename) : null;
 
   evictOldestIfFull(sessionPathCache, SESSION_PATH_CACHE_MAX_ENTRIES, cacheKey);
   sessionPathCache.set(cacheKey, { path: found, checkedAtMs: now, projectsSig });
   return found;
 }
 
+// Darwin's O_NOFOLLOW covers only the leaf; O_NOFOLLOW_ANY atomically rejects
+// symlinks in every component. Do not combine the two flags (Darwin returns
+// EINVAL). Keep in sync with the platform value used by core/skills/snapshot.
+const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
+
+interface QoderJsonlOpenPlan {
+  /** Canonical parent above the security boundary, plus the non-followed root. */
+  authorityRoot: string;
+  /** Project directory below `projects/`, when the path has that shape. */
+  projectDir?: string;
+  leafName: string;
+}
+
+function qoderJsonlOpenPlan(jsonlPath: string): QoderJsonlOpenPlan {
+  const parentDir = dirname(jsonlPath);
+  const projectsDir = dirname(parentDir);
+  const underProjects = basename(projectsDir) === 'projects';
+  const authorityRoot = underProjects ? projectsDir : parentDir;
+  // Only ancestors ABOVE `projects/` (or above the direct parent for a generic
+  // JSONL path) are canonicalized. This preserves the supported symlinked-HOME
+  // layout while leaving the security-critical directory itself to O_NOFOLLOW.
+  const canonicalAuthorityParent = realpathSync(dirname(authorityRoot));
+  return {
+    authorityRoot: join(canonicalAuthorityParent, basename(authorityRoot)),
+    ...(underProjects ? { projectDir: basename(parentDir) } : {}),
+    leafName: basename(jsonlPath),
+  };
+}
+
+/** Open a JSONL leaf without a check-then-open window on its protected parents.
+ *  Linux holds directory capabilities and opens through /proc/self/fd, so later
+ *  renames/symlink swaps cannot redirect the leaf. Darwin checks every path
+ *  component atomically with O_NOFOLLOW_ANY. Other platforms fail closed rather
+ *  than claiming a symlink boundary that their path-based open cannot enforce. */
+function openQoderJsonlNoSymlinks(jsonlPath: string): number {
+  const plan = qoderJsonlOpenPlan(jsonlPath);
+  const parentPath = plan.projectDir
+    ? join(plan.authorityRoot, plan.projectDir)
+    : plan.authorityRoot;
+  if (process.platform === 'darwin') {
+    return openSync(
+      join(parentPath, plan.leafName),
+      constants.O_RDONLY | constants.O_NONBLOCK | O_NOFOLLOW_ANY_DARWIN,
+    );
+  }
+  if (process.platform !== 'linux') {
+    throw new Error(`unsupported secure Qoder JSONL platform: ${process.platform}`);
+  }
+
+  let authorityFd: number | undefined;
+  let projectFd: number | undefined;
+  try {
+    authorityFd = openSync(
+      plan.authorityRoot,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    const leafParentFd = plan.projectDir
+      ? (projectFd = openSync(
+        `/proc/self/fd/${authorityFd}/${plan.projectDir}`,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      ))
+      : authorityFd;
+    return openSync(
+      `/proc/self/fd/${leafParentFd}/${plan.leafName}`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } finally {
+    if (projectFd !== undefined) {
+      try { closeSync(projectFd); } catch { /* best effort */ }
+    }
+    if (authorityFd !== undefined) {
+      try { closeSync(authorityFd); } catch { /* best effort */ }
+    }
+  }
+}
+
 /** Open and read a regular JSONL file strictly bounded to `MAX_QODER_JSONL_BYTES`
- *  without following a leaf symlink or stalling on a FIFO. */
+ *  without following protected-parent/leaf symlinks or stalling on a FIFO. */
 function readRegularJsonlBounded(
   jsonlPath: string,
 ): { content: string; stat: BigIntStats } | null {
   let fd: number | undefined;
   try {
-    if (!isSafeParentDirs(jsonlPath)) return null;
-    // O_NOFOLLOW blocks leaf symlink swaps; O_NONBLOCK prevents an agent-planted
-    // FIFO from stalling openSync before fstatSync runs.
-    fd = openSync(
-      jsonlPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
+    fd = openQoderJsonlNoSymlinks(jsonlPath);
     const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile() || stat.size > BigInt(MAX_QODER_JSONL_BYTES)) return null;
     if (stat.size === 0n) return { content: '', stat };
@@ -385,24 +464,38 @@ function readRegularJsonlBounded(
   }
 }
 
+interface QoderContextRatio {
+  value: number;
+  /** Context-relevant token total captured on the SAME JSONL line as ratio. */
+  usedTokens: number;
+  order: number;
+}
+
 interface AssistantUsageRecord {
+  aliases: Set<string>;
   turnIndex: number;
+  createdOrder: number;
   order: number;
   model: string;
+  modelOrder: number;
+  fallbackModel?: string;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreateTokens: number;
   credits?: number;
-  contextUsageRatio?: number;
+  /** Last positive assignment OR explicit non-billable clear. */
+  creditsOrder: number;
+  billable?: boolean;
+  billableOrder: number;
+  contextRatio?: QoderContextRatio;
   contextWindow?: number;
+  contextWindowOrder: number;
 }
 
-const QODER_SYNTHETIC_USER_WRAPPER_RE = /^\s*<(?:command-message|command-name|local-command-caveat|local-command-stdout)\b/;
-
-function isPureToolResultContent(content: unknown): boolean {
-  if (!Array.isArray(content) || content.length === 0) return false;
-  return content.every(block => isRecord(block) && block.type === 'tool_result');
+function contextRelevantTokens(rec: AssistantUsageRecord): number | null {
+  const used = rec.inputTokens + rec.cacheReadTokens + rec.cacheCreateTokens;
+  return Number.isSafeInteger(used) ? used : null;
 }
 
 function isMeaningfulQoderUserEvent(ev: Record<string, unknown>): boolean {
@@ -411,15 +504,24 @@ function isMeaningfulQoderUserEvent(ev: Record<string, unknown>): boolean {
   }
   const msg = isRecord(ev.message) ? ev.message : undefined;
   if (!msg) return false;
+  const transcriptEvent = ev as TranscriptEvent;
+  if (isClaudeUserInterruptEvent(transcriptEvent)) return false;
   const content = msg.content;
   if (typeof content === 'string') {
-    const trimmed = content.trim();
-    if (!trimmed || QODER_SYNTHETIC_USER_WRAPPER_RE.test(trimmed)) return false;
-    return true;
+    return content.trim().length > 0 && !isSyntheticUserPrefixEvent(transcriptEvent);
   }
   if (Array.isArray(content)) {
-    if (content.length === 0 || isPureToolResultContent(content)) return false;
-    return true;
+    if (content.length === 0 || isPureToolResultUserEvent(content)) return false;
+    // Tool results are intra-turn transport. Classify the remaining text blocks
+    // with Claude's complete synthetic-prefix list rather than treating every
+    // mixed array as a fresh human prompt.
+    const nonToolContent = content.filter(block => !(isRecord(block) && block.type === 'tool_result'));
+    if (nonToolContent.length === 0) return false;
+    const nonToolEvent = {
+      ...ev,
+      message: { ...msg, content: nonToolContent },
+    } as TranscriptEvent;
+    return !isSyntheticUserPrefixEvent(nonToolEvent);
   }
   return false;
 }
@@ -430,6 +532,56 @@ function clampPercentFromRatio(ratio: number): number {
 
 function roundCredits(value: number): number {
   return Math.round(value * 1e6) / 1e6;
+}
+
+/** Merge two records when a later line proves that independently-seen message
+ *  and request aliases identify the same assistant message. Every "last value"
+ *  field carries its own order so merging cannot depend on which alias happened
+ *  to be encountered first. Moving the smaller alias set keeps repeated unions
+ *  bounded rather than repeatedly rewriting one large alias namespace. */
+function mergeQoderUsageRecords(
+  a: AssistantUsageRecord,
+  b: AssistantUsageRecord,
+  recordByAlias: Map<string, AssistantUsageRecord>,
+  records: Set<AssistantUsageRecord>,
+): AssistantUsageRecord {
+  const [target, source] = a.aliases.size >= b.aliases.size ? [a, b] : [b, a];
+  const earliest = a.createdOrder <= b.createdOrder ? a : b;
+  target.turnIndex = earliest.turnIndex;
+  target.createdOrder = earliest.createdOrder;
+  target.fallbackModel = earliest.fallbackModel;
+  target.order = Math.max(a.order, b.order);
+
+  const latestModel = a.modelOrder >= b.modelOrder ? a : b;
+  target.model = latestModel.model;
+  target.modelOrder = latestModel.modelOrder;
+
+  target.inputTokens = Math.max(a.inputTokens, b.inputTokens);
+  target.outputTokens = Math.max(a.outputTokens, b.outputTokens);
+  target.cacheReadTokens = Math.max(a.cacheReadTokens, b.cacheReadTokens);
+  target.cacheCreateTokens = Math.max(a.cacheCreateTokens, b.cacheCreateTokens);
+
+  const latestCredits = a.creditsOrder >= b.creditsOrder ? a : b;
+  target.credits = latestCredits.credits;
+  target.creditsOrder = latestCredits.creditsOrder;
+  const latestBillable = a.billableOrder >= b.billableOrder ? a : b;
+  target.billable = latestBillable.billable;
+  target.billableOrder = latestBillable.billableOrder;
+
+  const latestRatio = (a.contextRatio?.order ?? -1) >= (b.contextRatio?.order ?? -1) ? a : b;
+  target.contextRatio = latestRatio.contextRatio;
+  const latestWindow = a.contextWindowOrder >= b.contextWindowOrder ? a : b;
+  target.contextWindow = latestWindow.contextWindow;
+  target.contextWindowOrder = latestWindow.contextWindowOrder;
+
+  for (const alias of source.aliases) {
+    recordByAlias.set(alias, target);
+    target.aliases.add(alias);
+  }
+  source.aliases.clear();
+  records.delete(source);
+  records.add(target);
+  return target;
 }
 
 /** Parse raw Qoder JSONL content into a normalized `SessionUsageSnapshot`.
@@ -444,8 +596,8 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
   let runtimeContextWindow: number | undefined;
   let currentTurnIndex = 0;
 
-  const recordsByKey = new Map<string, AssistantUsageRecord>();
-  const requestIdToKey = new Map<string, string>();
+  const recordByAlias = new Map<string, AssistantUsageRecord>();
+  const records = new Set<AssistantUsageRecord>();
 
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
@@ -495,44 +647,53 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
       ?? trimLabel(parsed.requestId)
       ?? trimLabel(parsed.request_id);
 
-    let key: string;
-    if (messageId && recordsByKey.has(`mid:${messageId}`)) {
-      key = `mid:${messageId}`;
-    } else if (requestId && requestIdToKey.has(requestId)) {
-      key = requestIdToKey.get(requestId)!;
-    } else if (messageId) {
-      key = `mid:${messageId}`;
-    } else if (requestId) {
-      key = `rid:${requestId}`;
-    } else {
-      key = `line:${i}`;
-    }
-
-    if (requestId) requestIdToKey.set(requestId, key);
-
-    let rec = recordsByKey.get(key);
+    const aliasKeys = [
+      ...(messageId ? [`mid:${messageId}`] : []),
+      ...(requestId ? [`rid:${requestId}`] : []),
+    ];
+    const linked = [...new Set(
+      aliasKeys
+        .map(alias => recordByAlias.get(alias))
+        .filter((record): record is AssistantUsageRecord => record !== undefined),
+    )];
+    let rec = linked[0];
     if (!rec) {
       rec = {
+        aliases: new Set(),
         turnIndex: currentTurnIndex,
+        createdOrder: i,
         order: i,
         model: '',
+        modelOrder: -1,
+        ...(runtimeModel !== undefined ? { fallbackModel: runtimeModel } : {}),
         inputTokens: 0,
         outputTokens: 0,
         cacheReadTokens: 0,
         cacheCreateTokens: 0,
-        ...(runtimeContextWindow !== undefined ? { contextWindow: runtimeContextWindow } : {}),
+        creditsOrder: -1,
+        billableOrder: -1,
+        contextWindowOrder: -1,
       };
-      recordsByKey.set(key, rec);
     } else {
-      rec.order = i;
-      if (runtimeContextWindow !== undefined) {
-        rec.contextWindow = runtimeContextWindow;
+      for (let j = 1; j < linked.length; j++) {
+        rec = mergeQoderUsageRecords(rec, linked[j]!, recordByAlias, records);
       }
+    }
+    records.add(rec);
+    rec.order = i;
+    for (const alias of aliasKeys) {
+      recordByAlias.set(alias, rec);
+      rec.aliases.add(alias);
+    }
+    if (runtimeContextWindow !== undefined) {
+      rec.contextWindow = runtimeContextWindow;
+      rec.contextWindowOrder = i;
     }
 
     const msgModel = trimLabel(msg.model);
     if (msgModel && msgModel !== '<synthetic>') {
       rec.model = msgModel;
+      rec.modelOrder = i;
     }
 
     if (isNonNegativeInt(usage.input_tokens)) {
@@ -549,17 +710,35 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
     }
 
     if (usage.billable === false) {
+      rec.billable = false;
+      rec.billableOrder = i;
       rec.credits = undefined;
-    } else if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
-      rec.credits = usage.credits;
+      rec.creditsOrder = i;
+    } else {
+      if (usage.billable === true) {
+        rec.billable = true;
+        rec.billableOrder = i;
+      }
+      if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
+        rec.credits = usage.credits;
+        rec.creditsOrder = i;
+      }
     }
 
     if (isNonNegativeFinite(usage.context_usage_ratio)) {
-      rec.contextUsageRatio = usage.context_usage_ratio;
+      const usedTokens = contextRelevantTokens(rec);
+      // A native ratio is valid only with the token measurement on this line.
+      // Later token-only blocks may advance the maxima; final rendering then
+      // recomputes from a known window or omits the now-stale percentage.
+      rec.contextRatio = usedTokens === null ? undefined : {
+        value: usage.context_usage_ratio,
+        usedTokens,
+        order: i,
+      };
     }
   }
 
-  const orderedRecords = [...recordsByKey.values()].sort((a, b) => a.order - b.order);
+  const orderedRecords = [...records].sort((a, b) => a.order - b.order);
 
   let inputTokens = 0;
   let outputTokens = 0;
@@ -575,7 +754,7 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
 
   for (const rec of orderedRecords) {
     if (rec.model) latestAssistantModel = rec.model;
-    if (rec.credits !== undefined && rec.credits > 0) {
+    if (rec.billable !== false && rec.credits !== undefined && rec.credits > 0) {
       totalCredits += rec.credits;
     }
 
@@ -610,7 +789,7 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
       turnOutputTokens = nextTurnOut;
     }
 
-    const modelKey = rec.model || runtimeModel || '';
+    const modelKey = rec.model || rec.fallbackModel || '';
     const existing = byModel.get(modelKey);
     if (existing) {
       const mIn = addSafe(existing.inputTokens, rec.inputTokens);
@@ -665,25 +844,28 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
   // records without erasing the last valid context measurement.
   for (let i = orderedRecords.length - 1; i >= 0; i--) {
     const rec = orderedRecords[i]!;
-    const usedTokens = rec.inputTokens + rec.cacheReadTokens + rec.cacheCreateTokens;
-    if (usedTokens > 0 && Number.isSafeInteger(usedTokens)) {
+    const usedTokens = contextRelevantTokens(rec);
+    // Known-positive but unsafe arithmetic is not a ratio-only measurement.
+    // Fail closed instead of displaying 0% or reviving an older context value.
+    if (usedTokens === null) break;
+    if (usedTokens > 0) {
       const windowTokens = rec.contextWindow ?? runtimeContextWindow;
       const context: SessionContextUsage = { usedTokens };
       if (windowTokens !== undefined) {
         context.windowTokens = windowTokens;
       }
-      if (rec.contextUsageRatio !== undefined) {
-        context.percentUsed = clampPercentFromRatio(rec.contextUsageRatio);
+      if (rec.contextRatio?.usedTokens === usedTokens) {
+        context.percentUsed = clampPercentFromRatio(rec.contextRatio.value);
       } else if (windowTokens !== undefined) {
         context.percentUsed = clampPercentFromRatio(usedTokens / windowTokens);
       }
       snapshot.context = context;
       break;
     }
-    if (rec.contextUsageRatio !== undefined) {
+    if (rec.contextRatio?.usedTokens === 0) {
       snapshot.context = {
         usedTokens: 0,
-        percentUsed: clampPercentFromRatio(rec.contextUsageRatio),
+        percentUsed: clampPercentFromRatio(rec.contextRatio.value),
       };
       break;
     }

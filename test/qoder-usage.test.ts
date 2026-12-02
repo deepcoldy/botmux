@@ -887,3 +887,262 @@ describe('qoder-usage: red-team fidelity, edge cases, and cache bounds', () => {
     expect(sizes.sessionPath).toBeLessThanOrEqual(256);
   });
 });
+
+describe('qoder-usage: adversarial state and discovery regressions', () => {
+  it('unions message/request aliases in either discovery order without double-counting', () => {
+    const event = (
+      messageId: string | undefined,
+      requestId: string | undefined,
+    ) => ({
+      type: 'assistant',
+      message: {
+        ...(messageId ? { id: messageId } : {}),
+        model: 'hosted',
+        usage: {
+          ...(requestId ? { request_id: requestId } : {}),
+          input_tokens: 100,
+          output_tokens: 10,
+          credits: 0.2,
+          context_usage_ratio: 0.1,
+        },
+      },
+    });
+    const orders = [
+      [
+        event(undefined, 'r1'),
+        event('m1', 'r1'),
+        event('m1', undefined),
+      ],
+      [
+        event('m1', undefined),
+        event(undefined, 'r1'),
+        event('m1', 'r1'),
+      ],
+    ];
+
+    for (const events of orders) {
+      const snap = parseQoderUsageJsonl(events.map(line => JSON.stringify(line)).join('\n'));
+      expect(snap.credits).toBe(0.2);
+      expect(snap.tokens).toMatchObject({
+        inputTokens: 100,
+        outputTokens: 10,
+        in: 100,
+        out: 10,
+        turns: 1,
+      });
+      expect(snap.turnTokens).toEqual({ in: 100, out: 10 });
+      expect(snap.context).toEqual({ usedTokens: 100, percentUsed: 10 });
+    }
+  });
+
+  it('keeps an explicitly non-billable message excluded until an explicit true', () => {
+    const event = (id: string, billable: boolean | undefined) => ({
+      type: 'assistant',
+      message: {
+        id,
+        model: 'hosted',
+        usage: {
+          credits: 0.99,
+          ...(billable === undefined ? {} : { billable }),
+        },
+      },
+    });
+    const snap = parseQoderUsageJsonl([
+      event('free', false),
+      event('free', undefined),
+      event('reclassified', false),
+      event('reclassified', true),
+    ].map(line => JSON.stringify(line)).join('\n'));
+
+    expect(snap.credits).toBe(0.99);
+  });
+
+  it('attributes model-less records to the runtime model active at their creation', () => {
+    const snap = parseQoderUsageJsonl([
+      { type: 'runtime-config', model: 'model-a', contextWindow: 1000 },
+      { type: 'user', message: { role: 'user', content: 'first' } },
+      {
+        type: 'assistant',
+        message: { id: 'a', usage: { input_tokens: 100, output_tokens: 10 } },
+      },
+      { type: 'runtime-config', model: 'model-b', contextWindow: 1000 },
+      { type: 'user', message: { role: 'user', content: 'second' } },
+      {
+        type: 'assistant',
+        message: { id: 'b', usage: { input_tokens: 200, output_tokens: 20 } },
+      },
+    ].map(line => JSON.stringify(line)).join('\n'));
+
+    expect(snap.tokens?.models).toEqual([
+      {
+        model: 'model-a',
+        inputTokens: 100,
+        outputTokens: 10,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+      },
+      {
+        model: 'model-b',
+        inputTokens: 200,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+      },
+    ]);
+    expect(snap.tokens?.model).toBe('model-b');
+    expect(snap.turnTokens).toEqual({ in: 200, out: 20 });
+  });
+
+  it('does not pair a stale native ratio with later token maxima', () => {
+    const event = (inputTokens: number, ratio?: number) => ({
+      type: 'assistant',
+      message: {
+        id: 'm1',
+        model: 'byok',
+        usage: {
+          input_tokens: inputTokens,
+          ...(ratio === undefined ? {} : { context_usage_ratio: ratio }),
+        },
+      },
+    });
+    const withWindow = parseQoderUsageJsonl([
+      { type: 'runtime-config', model: 'byok', contextWindow: 1000 },
+      event(100, 0.1),
+      event(200),
+    ].map(line => JSON.stringify(line)).join('\n'));
+    expect(withWindow.context).toEqual({
+      usedTokens: 200,
+      windowTokens: 1000,
+      percentUsed: 20,
+    });
+
+    const withoutWindow = parseQoderUsageJsonl([
+      event(100, 0.1),
+      event(200),
+    ].map(line => JSON.stringify(line)).join('\n'));
+    expect(withoutWindow.context).toEqual({ usedTokens: 200 });
+
+    const unsafeTokens = parseQoderUsageJsonl(JSON.stringify({
+      type: 'assistant',
+      message: {
+        id: 'overflow',
+        usage: {
+          input_tokens: Number.MAX_SAFE_INTEGER,
+          cache_read_input_tokens: 1,
+          context_usage_ratio: 0.5,
+        },
+      },
+    }));
+    expect(unsafeTokens.context).toBeNull();
+  });
+
+  it('ignores synthetic local-command, notification, and mixed interrupt user events', () => {
+    const variants: Array<Record<string, unknown>> = [
+      { content: '<local-command-stderr>failed</local-command-stderr>' },
+      { content: '<command-args>fast</command-args>' },
+      { content: '<task-notification>done</task-notification>' },
+      {
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+          { type: 'text', text: '[Request interrupted by user for tool use]' },
+        ],
+      },
+      {
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+          { type: 'text', text: '<local-command-stderr>failed</local-command-stderr>' },
+        ],
+      },
+      // Positive control: an actual human follow-up is a new turn.
+      { content: 'next question', meaningful: true },
+    ];
+
+    for (const variant of variants) {
+      const snap = parseQoderUsageJsonl([
+        { type: 'user', message: { role: 'user', content: 'real prompt' } },
+        {
+          type: 'assistant',
+          message: {
+            id: 'm1',
+            model: 'byok',
+            usage: { input_tokens: 100, output_tokens: 10 },
+          },
+        },
+        { type: 'user', message: { role: 'user', content: variant.content } },
+      ].map(line => JSON.stringify(line)).join('\n'));
+      expect(snap.turnTokens).toEqual(
+        variant.meaningful ? null : { in: 100, out: 10 },
+      );
+      expect(snap.tokens?.inputTokens).toBe(100);
+    }
+  });
+
+  it('uses the supplied environment HOME for default and tilde config paths', () => {
+    const isolatedHome = join(root, 'isolated-home');
+    expect(defaultQoderConfigDir({ HOME: isolatedHome }))
+      .toBe(join(isolatedHome, '.qoder'));
+    expect(defaultQoderConfigDir({
+      HOME: isolatedHome,
+      QODER_CONFIG_DIR: '~/.qoder-alt',
+    })).toBe(join(isolatedHome, '.qoder-alt'));
+    expect(defaultQoderConfigDir({
+      HOME: '   ',
+      USERPROFILE: isolatedHome,
+      QODER_CONFIG_DIR: '~',
+    })).toBe(isolatedHome);
+  });
+
+  it('chooses the newest of realpath and lexical direct candidates on every lookup', () => {
+    const realWorkDir = join(root, 'real-workspace');
+    const linkWorkDir = join(root, 'link-workspace');
+    mkdirSync(realWorkDir, { recursive: true });
+    symlinkSync(realWorkDir, linkWorkDir);
+    const configDir = join(root, 'qoder-direct-duplicates');
+    const realSlug = qoderProjectSlug(realWorkDir);
+    const lexicalSlug = linkWorkDir.replace(/[^a-zA-Z0-9-]/g, '-');
+    const realFile = writeJsonl(
+      [{ type: 'runtime-config', model: 'real' }],
+      { configDir, slug: realSlug },
+    );
+    const lexicalFile = writeJsonl(
+      [{ type: 'runtime-config', model: 'lexical' }],
+      { configDir, slug: lexicalSlug },
+    );
+    utimesSync(realFile, new Date('2026-01-01'), new Date('2026-01-01'));
+    utimesSync(lexicalFile, new Date('2026-06-01'), new Date('2026-06-01'));
+
+    expect(findQoderSessionJsonlPath(configDir, SESSION_ID, linkWorkDir, { fresh: true }))
+      .toBe(lexicalFile);
+
+    utimesSync(realFile, new Date('2026-09-01'), new Date('2026-09-01'));
+    expect(findQoderSessionJsonlPath(configDir, SESSION_ID, linkWorkDir, { fresh: true }))
+      .toBe(realFile);
+  });
+
+  it('fresh discovery compares a cached positive path after a duplicate becomes newer', () => {
+    const configDir = join(root, 'qoder-fresh-duplicates');
+    const older = writeJsonl(
+      [{ type: 'assistant', message: { id: 'old', usage: { credits: 0.1 } } }],
+      { configDir, slug: 'real' },
+    );
+    const initiallyNewer = writeJsonl(
+      [{ type: 'assistant', message: { id: 'new', usage: { credits: 0.2 } } }],
+      { configDir, slug: 'lexical' },
+    );
+    utimesSync(older, new Date('2026-01-01'), new Date('2026-01-01'));
+    utimesSync(initiallyNewer, new Date('2026-06-01'), new Date('2026-06-01'));
+    expect(findQoderSessionJsonlPath(configDir, SESSION_ID)).toBe(initiallyNewer);
+
+    writeFileSync(older, JSON.stringify({
+      type: 'assistant',
+      message: { id: 'active', usage: { credits: 0.9 } },
+    }) + '\n');
+    utimesSync(older, new Date('2026-09-01'), new Date('2026-09-01'));
+    // Non-fresh callers may keep the verified path; an exact fresh snapshot must not.
+    expect(findQoderSessionJsonlPath(configDir, SESSION_ID)).toBe(initiallyNewer);
+    expect(findQoderSessionJsonlPath(configDir, SESSION_ID, undefined, { fresh: true }))
+      .toBe(older);
+    expect(readQoderSessionUsage({ configDir, sessionId: SESSION_ID, fresh: true })?.credits)
+      .toBe(0.9);
+  });
+});
