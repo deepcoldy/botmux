@@ -15,19 +15,24 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/bot-config-store.js';
+import * as sessionManager from '../src/core/session-manager.js';
+
 let dir: string;
 let configPath: string;
 
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   dir = mkdtempSync(join(tmpdir(), 'decision-board-config-'));
   configPath = join(dir, 'bots.json');
-  process.env.BOTS_CONFIG = configPath;
-  process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'config.json');
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'config.json'));
 });
 
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
-  delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,11 +43,8 @@ function writeBots(entries: Array<Record<string, unknown>>) {
 }
 
 async function loaded(entries: Array<Record<string, unknown>>) {
+  registry.__testOnly_resetBotRegistry();
   writeBots(entries);
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/bot-config-store.js');
-  const sessionManager = await import('../src/core/session-manager.js');
   registry.loadBotConfigs().forEach((c: any) => registry.registerBot(c));
   return { registry, store, sessionManager };
 }

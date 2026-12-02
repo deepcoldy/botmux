@@ -25,26 +25,6 @@ let tempDir: string;
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
-// Mock config so dataDir points to our temp directory. `tempDir` acts as the
-// botmux home root: dataDir = <tempDir>/data, so the per-bot store lands at
-// <tempDir>/bots/<appId>/schedules.json (inside the cleaned-up temp tree).
-// We update tempDir in beforeEach; the getter ensures the latest value is used.
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
-const TEST_APP = 'cli_testapp0000000001';
-/** The per-bot store file for the bound test bot. */
-function storeFp(appId: string = TEST_APP): string {
-  return join(tempDir, 'bots', appId, 'schedules.json');
-}
-
 // Suppress log output during tests.
 vi.mock('../src/utils/logger.js', () => ({
   logger: {
@@ -54,6 +34,14 @@ vi.mock('../src/utils/logger.js', () => ({
     debug: vi.fn(),
   },
 }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
+
+const TEST_APP = 'cli_testapp0000000001';
+/** The per-bot store file for the bound test bot. */
+function storeFp(appId: string = TEST_APP): string {
+  return join(tempDir, 'bots', appId, 'schedules.json');
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -68,25 +56,30 @@ const TASK_PARAMS = {
 };
 
 /**
- * Dynamically import a fresh copy of schedule-store.
- * Each call resets the module registry so the module-level `loaded` flag
- * and `tasks` Map start from scratch — simulating a process restart.
+ * Reset schedule-store's in-memory file snapshots and scope — simulating a
+ * process restart without vi.resetModules().
  */
 async function freshImport() {
-  vi.resetModules();
-  const mod = await import('../src/services/schedule-store.js');
-  mod.setScheduleScope(TEST_APP);
-  return mod;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return scheduleStore;
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────
 
+let cleanupDir: string;
+
 beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  cleanupDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  tempDir = cleanupDir;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 
 afterEach(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
+  rmSync(cleanupDir, { recursive: true, force: true });
 });
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BotConfig } from '../src/bot-registry.js';
 
-const state = vi.hoisted(() => ({ configs: [] as BotConfig[], configError: false }));
+const state = { configs: [] as BotConfig[], configError: false };
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: () => {
     if (state.configError) throw new Error('config unavailable');

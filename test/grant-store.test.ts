@@ -14,16 +14,17 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/grant-store.js';
+import * as grantStateStore from '../src/services/grant-state-store.js';
+
 let configPath: string;
 let dataDir: string;
 let backend: 'bots-json' | 'sqlite';
-let grantStateStore: typeof import('../src/services/grant-state-store.js');
 
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/grant-store.js');
-  grantStateStore = await import('../src/services/grant-state-store.js');
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
   if (backend === 'sqlite') await grantStateStore.initGrantStateForDaemon({ larkAppId: 'a1', dataDir });
   return { registry, store };
@@ -44,13 +45,20 @@ function readGrants(): any {
 }
 
 beforeEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
   const dir = mkdtempSync(join(tmpdir(), 'botmux-grant-store-'));
   configPath = join(dir, 'bots.json');
   dataDir = dir;
-  process.env.BOTS_CONFIG = configPath;
-  process.env.SESSION_DATA_DIR = dir; // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('SESSION_DATA_DIR', dir); // isolate allowedUsers sidecar (revokeGrant writes it) + grants.sqlite
 });
-afterEach(() => { delete process.env.BOTS_CONFIG; delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+afterEach(() => {
+  grantStateStore.__resetGrantStateForTest();
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 describe.each(['bots-json', 'sqlite'] as const)('grant-store [%s]', (kind) => {
   beforeEach(() => { backend = kind; });
