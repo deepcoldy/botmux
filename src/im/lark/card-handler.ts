@@ -2866,10 +2866,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const reRender = async () => {
       if (defaultPicker) {
         const refreshKey = defaultModelSelectionKey(larkAppId);
-        const { models, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
+        const { models, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = await defaultModelPickerData(larkAppId);
         const current = getBot(larkAppId);
         if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
           || !current.resolvedAllowedUsers.includes(operatorOpenId)) return {};
+        // 数据代际与当前配置目录不一致（加载返回后目录又被切换）时不重渲染卡片，
+        // 避免旧目录选项盖上新目录的 cli_config_dir。
+        if (dataCliConfigDir !== (current.config.cliConfigDir ?? '')) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
           current.config.cliConfigDir ?? '')) } };
@@ -3035,10 +3038,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (defaultPicker) {
       const pickerNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
       const refreshKey = defaultModelSelectionKey(larkAppId);
-      const { models: choices, load, customModelsOnly } = await defaultModelPickerData(larkAppId);
+      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir } = await defaultModelPickerData(larkAppId);
       const current = getBot(larkAppId);
       if (defaultModelSelectionKey(larkAppId) !== refreshKey || !botAcceptsLaunchModel(current.config)
-        || !current.resolvedAllowedUsers.includes(operatorOpenId)) {
+        || !current.resolvedAllowedUsers.includes(operatorOpenId)
+        || dataCliConfigDir !== (current.config.cliConfigDir ?? '')) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText} · ${t('card.models.changed', undefined, loc)}${pickerNote}` } };
       }
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },

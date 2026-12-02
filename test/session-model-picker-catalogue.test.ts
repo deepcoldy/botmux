@@ -250,14 +250,22 @@ it('探测 pending 期间管理员切换 cliConfigDir 时，默认卡片不串�
   bot.customModels = undefined;
   bot.model = undefined;
 
-  // 可控 deferred：第一次（也是本次卡片加载唯一一次）探测在 A 目录上挂起。
+  // 第一次探测在 A 目录上挂起（由测试控制返回旧模型）；目录切换会触发
+  // defaultModelPickerData 的代际重试，后续探测立即返回安全静态候选。
   let resolveProbe: (models: string[]) => void = () => {};
   let markProbeStarted: () => void = () => {};
   const probeStarted = new Promise<void>(resolve => { markProbeStarted = resolve; });
-  detectModelsMock.mockImplementation(() => new Promise<string[]>(resolve => {
-    resolveProbe = resolve;
-    markProbeStarted();
-  }));
+  let probeCalls = 0;
+  detectModelsMock.mockImplementation(() => {
+    probeCalls += 1;
+    if (probeCalls === 1) {
+      return new Promise<string[]>(resolve => {
+        resolveProbe = resolve;
+        markProbeStarted();
+      });
+    }
+    return Promise.resolve(['static-model']);
+  });
 
   const reply = vi.fn(async (_rootId: string, _content: string, _type?: string) => 'om_card');
   const cardPromise = showDefaultModelPicker(app, 'root', 'ou_owner', reply, 'zh');
@@ -318,4 +326,35 @@ it('默认模型卡片的 action 值携带渲染时的 cliConfigDir 代际', () 
     .find((action: any) => action.value?.action === 'models_default_effort_pick');
   // 无 reasoning 控制时 effort 选择器不渲染；若渲染则同样携带代际。
   if (effortSelect) expect(effortSelect.value.cli_config_dir).toBe('/profiles/team-claude');
+});
+
+it('defaultModelPickerData 在加载期间 cliConfigDir 变化时按新代际重试，不返回旧目录模型', async () => {
+  bot.cliId = 'claude-code';
+  bot.cliConfigDir = '/profiles/a';
+  bot.customModels = undefined;
+  bot.model = undefined;
+
+  let resolveFirst!: (models: string[]) => void;
+  let markFirstStarted!: () => void;
+  const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+  let call = 0;
+  detectModelsMock.mockImplementation(() => {
+    call += 1;
+    if (call === 1) {
+      markFirstStarted();
+      return new Promise<string[]>(resolve => { resolveFirst = resolve; });
+    }
+    return Promise.resolve(['b-only-model']);
+  });
+
+  const pending = defaultModelPickerData(app);
+  await firstStarted;
+  // 加载在途切换配置目录 A→B（getBot mock 返回同一个 bot 对象）。
+  bot.cliConfigDir = '/profiles/b';
+  resolveFirst(['a-only-model']);
+
+  const data = await pending;
+  expect(data.cliConfigDir).toBe('/profiles/b');
+  expect(data.models).toEqual(['b-only-model']);
+  expect(detectModelsMock).toHaveBeenCalledTimes(2);
 });

@@ -38,6 +38,7 @@ import { rmwBotEntry } from './config-store.js';
 import { resolveAllowedUsersWithMap } from '../im/lark/client.js';
 import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
+import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { dropConfiguredCliRuntime } from '../adapters/cli/runtime.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { resolveTeamRoleFile } from '../core/role-resolver.js';
@@ -656,10 +657,19 @@ async function applyConfigFieldInternal(
       }
       // 卡片渲染后管理员可能切换了 cliConfigDir（模型候选来自旧账户目录）；
       // 写锁内比对卡片携带的配置目录代际，不一致则拒绝落盘，避免旧 profile 的
-      // 模型写进新目录对应的 Bot 配置。
-      if (precondition.cliConfigDir !== undefined) {
-        const currentCliConfigDir = typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '';
-        if (currentCliConfigDir !== precondition.cliConfigDir) {
+      // 模型写进新目录对应的 Bot 配置。持久化值可能带尾斜杠（registry 归一化
+      // 会去掉），两侧都经 normalizeCliConfigDir 比较；该字段仅 claude-code 生效。
+      if (precondition.cliConfigDir !== undefined && cliSupportsConfigDir(currentCliId)) {
+        let currentDir = '';
+        let cardDir = '';
+        try {
+          currentDir = normalizeCliConfigDir(typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '') ?? '';
+          cardDir = normalizeCliConfigDir(precondition.cliConfigDir) ?? '';
+        } catch {
+          currentDir = typeof entry.cliConfigDir === 'string' ? entry.cliConfigDir : '';
+          cardDir = precondition.cliConfigDir ?? '';
+        }
+        if (currentDir !== cardDir) {
           return { write: false, result: 'config_selection_changed' };
         }
       }

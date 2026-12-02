@@ -191,6 +191,31 @@ describe('bot-config store', () => {
     expect(readConfig().model).toBe('b-model');
   });
 
+  it('normalizes a trailing-slash persisted cliConfigDir before the write-lock generation compare', async () => {
+    const { store } = await loaded({ model: 'opus', cliConfigDir: '/profiles/team/' });
+    const model = store.findConfigField('model')!;
+    // 卡片携带 registry 归一化后的无尾斜杠路径；锁内原始 entry 带尾斜杠。
+    const r = await store.applyConfigField('app_default', model, 'team-model', {
+      selectionKey: 'claude-code',
+      cliConfigDir: '/profiles/team',
+      requirePickerModelChoice: true,
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('team-model');
+  });
+
+  it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
+    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    const model = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', model, 'gpt-5', {
+      selectionKey: 'codex',
+      cliConfigDir: '/profiles/whatever',
+      requirePickerModelChoice: true,
+    });
+    expect(r).toMatchObject({ ok: true });
+    expect(readConfig().model).toBe('gpt-5');
+  });
+
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {
     const { store } = await loaded({
       backendType: 'riff', model: 'opus', customModelsOnly: true, customModels: ['gateway/model'],

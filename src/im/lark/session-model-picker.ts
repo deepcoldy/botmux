@@ -381,17 +381,23 @@ export async function defaultModelPickerData(appId: string) {
     const cfg = getBot(appId).config;
     const key = defaultModelSelectionKey(appId);
     const pickerSnapshot = JSON.stringify([
-      cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels,
+      cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true), cfg.customModels, cfg.cliConfigDir ?? '',
     ]);
     const [models, load] = await Promise.all([
       defaultModelChoices(appId), pickerLoad(key, cfg),
     ]);
     const current = getBot(appId).config;
     const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    // A strict-to-append flip may have skipped the runtime probe on the first
-    // pass. Never pair choices from one picker configuration with another.
-    if (pickerSnapshot !== JSON.stringify([customModelsOnly, current.customModels])) continue;
-    return { models: customModelsOnly ? current.customModels ?? [] : models, load, customModelsOnly };
+    // A strict-to-append flip or a cliConfigDir switch during the load may pair
+    // choices from one profile generation with another; retry until the picker
+    // configuration (including the config-dir generation) is stable.
+    if (pickerSnapshot !== JSON.stringify([customModelsOnly, current.customModels, current.cliConfigDir ?? ''])) continue;
+    return {
+      models: customModelsOnly ? current.customModels ?? [] : models,
+      load,
+      customModelsOnly,
+      cliConfigDir: current.cliConfigDir ?? '',
+    };
   }
 }
 
@@ -461,9 +467,15 @@ export async function showDefaultModelPicker(
     return;
   }
   const selectionKey = defaultModelSelectionKey(appId);
-  const { models, load, customModelsOnly } = await defaultModelPickerData(appId);
+  let data = await defaultModelPickerData(appId);
   // Reading the catalogue can yield; re-read defaults and permission for display.
-  const current = getBot(appId);
+  let current = getBot(appId);
+  // 数据代际（加载时已稳定的 cliConfigDir）与渲染前当前目录不一致，说明加载
+  // 返回后目录又被切换；重取一次，避免旧目录选项被盖上新目录的 cli_config_dir。
+  if (data.cliConfigDir !== (current.config.cliConfigDir ?? '')) {
+    data = await defaultModelPickerData(appId);
+    current = getBot(appId);
+  }
   if (!current.resolvedAllowedUsers.includes(operatorOpenId)) {
     await reply(rootId, t('cmd.config.not_admin', undefined, loc));
     return;
@@ -472,7 +484,7 @@ export async function showDefaultModelPicker(
     await reply(rootId, t('card.models.changed', undefined, loc));
     return;
   }
-  await reply(rootId, buildDefaultModelPickerCard(appId, models, current.config.model, loc, selectionKey,
-    { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
+  await reply(rootId, buildDefaultModelPickerCard(appId, data.models, current.config.model, loc, selectionKey,
+    { cliId: current.config.cliId, effort: current.config.reasoningEffort }, data.load, data.customModelsOnly,
     current.config.cliConfigDir ?? ''), 'interactive');
 }
