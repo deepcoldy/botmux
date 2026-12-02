@@ -6,6 +6,7 @@ import { localeForBot } from '../i18n/index.js';
 import { getAskSnapshot } from './ask-broker.js';
 import type { AskResult, CreateAskInput, PendingAsk } from './ask-types.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
+import { isHookPermissionAskWithAutoApprove } from './ask-hook/types.js';
 import type { DaemonSession } from './types.js';
 import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
@@ -31,6 +32,9 @@ export function replyCardAskTarget(
   origin: { originTurnId?: unknown; originDispatchAttempt?: unknown },
 ): CreateAskInput['replyCardTarget'] {
   if (input.originKind === NATIVE_STANDALONE_ASK_ORIGIN) return undefined;
+  // 含「以后本 Bot 自动允许」的权限确认卡在终态需要原地保留「关闭自动允许」按钮，
+  // 不能嵌进会折叠进执行过程面板的回复卡，走独立确认卡。
+  if (isHookPermissionAskWithAutoApprove(input)) return undefined;
   const sameAnchor = ds && ((ds.scope ?? ds.session.scope) === 'chat'
     ? input.rootMessageId === null || input.rootMessageId === ds.chatId
     : input.rootMessageId === ds.session.rootMessageId);
