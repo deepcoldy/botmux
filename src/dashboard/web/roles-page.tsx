@@ -91,7 +91,7 @@ type ApplyStatus =
 export type ListenerPreviewStatus =
   | { kind: 'idle' }
   | { kind: 'loading'; mode: 'preview' | 'run' }
-  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run' }
+  | { kind: 'result'; response: MessageListenerPreviewResponse; mode: 'preview' | 'run'; retryStatus?: () => void }
   | { kind: 'error'; text: string };
 
 const DEFAULT_LISTENER: MessageListenerData = {
@@ -1641,6 +1641,12 @@ function ListenerPreviewResult(props: { status: ListenerPreviewStatus; tr: Trans
             })
           : tr('roles.listenerPreviewSummary', { count: matches.length })}
       </div>
+      {status.retryStatus ? (
+        <div className="roles-listener-preview-error" role="status">
+          {tr('roles.listenerRunStatusUnread')}{' '}
+          <button type="button" onClick={status.retryStatus}>{tr('roles.listenerRunStatusRetry')}</button>
+        </div>
+      ) : null}
       {matches.length === 0 ? (
         <div className="roles-listener-preview-empty">{tr('roles.listenerPreviewNoMatches')}</div>
       ) : (

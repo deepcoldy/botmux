@@ -381,6 +381,7 @@ export function enqueueXpiSharedCwdTurn(args: {
   cliInput: CliTurnPayload;
   resume: boolean;
   createdAt: string;
+  explicitMention?: boolean;
 }): { record: XpiSharedCwdQueuedTurn; inserted: boolean } {
   const id = xpiSharedCwdQueuedTurnId(args.session.sessionId, args.turnId);
   const queue = args.session.xpiSharedCwdQueuedTurns
@@ -399,6 +400,7 @@ export function enqueueXpiSharedCwdTurn(args: {
     cliInput: structuredClone(args.cliInput),
     resume: args.resume,
     createdAt: args.createdAt,
+    ...(args.explicitMention !== undefined ? { explicitMention: args.explicitMention } : {}),
     dispatchState: 'queued',
   };
   queue.push(record);

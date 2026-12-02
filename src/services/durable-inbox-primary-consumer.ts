@@ -78,6 +78,12 @@ export interface DurableInboxPrimaryConsumer {
   /** Start no new claims while in-flight ones run their course, so live peers
    * take the rows this process would have claimed (shutdown began). */
   pauseClaims(): void;
+  /** Pause synchronously, then resolve only after every already-issued claim
+   * call and every claim admitted by this consumer has settled. A claim that
+   * returns after the pause is requeued, never dispatched by this consumer. */
+  pauseClaimsAndDrain(): Promise<void>;
+  /** Provider claim calls plus admitted rows not yet settled by this consumer. */
+  inFlightClaims(): number;
   /** Undo {@link pauseClaims} when the shutdown was refused and the process stays online. */
   resumeClaims(): void;
   stop(timeoutMs?: number): Promise<DurableInboxPrimaryStopResult>;
@@ -112,6 +118,9 @@ export interface DurableInboxPrimaryConsumerOptions {
   concurrency?: number;
   batchSize?: number;
   shutdownMs?: number;
+  /** Start with the claim gate closed. The first successful external control
+   * reconciliation may resume it; the initial ready tick cannot claim. */
+  initiallyPaused?: boolean;
   now?: () => number;
   onCommitted?: (commit: DurableInboxPrimaryCommit) => void;
   /** Runs only after the claim is durably returned to queued. Failures are
@@ -222,7 +231,10 @@ export function startDurableInboxPrimaryConsumer(
   const slots: Slot[] = Array.from({ length: concurrency }, (_, index) => ({ index }));
   const controllers = new Set<AbortController>();
   let stopped = false;
-  let claimsPaused = false;
+  let claimsPaused = options.initiallyPaused === true;
+  let claimGateEpoch = 0;
+  let pendingClaimCalls = 0;
+  const admissionQuiescenceWaiters = new Set<() => void>();
   // Consecutive dispatch failures per event on this process. `claim.attempts`
   // also counts every explicit retry (busy Session, peer owner, pending
   // receipt), so only consecutive failures spend the retry budget; any explicit
@@ -246,6 +258,12 @@ export function startDurableInboxPrimaryConsumer(
   // bring the other slots in the moment it finds work.
   const claimedWaiters = new Set<() => void>();
   let slotsHoldingRows = 0;
+  const inFlightClaims = (): number => pendingClaimCalls + slotsHoldingRows;
+  const notifyAdmissionQuiesced = (): void => {
+    if (inFlightClaims() !== 0) return;
+    for (const resolve of [...admissionQuiescenceWaiters]) resolve();
+    admissionQuiescenceWaiters.clear();
+  };
   const notifyClaimed = (): void => {
     for (const resolve of [...claimedWaiters]) resolve();
   };
@@ -549,7 +567,9 @@ export function startDurableInboxPrimaryConsumer(
     const slotWorkerId = `${workerId}:${slot.index}`;
     for (let index = 0; index < batchSize && !stopped; index++) {
       if (claimsPaused) return;
+      const gateEpochAtIssue = claimGateEpoch;
       let claim: InboxClaim | undefined;
+      pendingClaimCalls++;
       try {
         claim = await options.store.claimNextInbox({
           workerId: slotWorkerId,
@@ -559,21 +579,48 @@ export function startDurableInboxPrimaryConsumer(
         });
       } catch (error) {
         reportError(error);
+      } finally {
+        pendingClaimCalls--;
+      }
+      if (!claim) {
+        notifyAdmissionQuiesced();
         return;
       }
-      if (!claim) return;
-      notifyClaimed();
-      if (claim.workerId !== slotWorkerId) {
-        reportError(new Error(
-          `durable inbox provider returned a claim owned by ${claim.workerId}`,
-        ));
-        return;
-      }
+      // Transfer the provider-call count before either count can observe zero.
+      // This row remains admitted until requeue/dispatch has fully settled.
       slotsHoldingRows++;
+      notifyAdmissionQuiesced();
+      notifyClaimed();
       try {
+        if (claim.workerId !== slotWorkerId) {
+          reportError(new Error(
+            `durable inbox provider returned a claim owned by ${claim.workerId}`,
+          ));
+          return;
+        }
+        if (claimsPaused || stopped || gateEpochAtIssue !== claimGateEpoch) {
+          // A provider request issued before pause may return afterwards, even
+          // if a newer resume has already reopened the gate. The issuance epoch
+          // makes that old claim ineligible for local dispatch permanently.
+          try {
+            const requeued = await options.store.retryInboxClaim({
+              claim,
+              visibleAt: now(),
+            });
+            if (requeued.kind === 'stale') {
+              reportError(new Error(
+                `durable inbox paused requeue lost claim ${claim.event.eventId}; lease recovery remains available`,
+              ));
+            }
+          } catch (error) {
+            reportError(error);
+          }
+          return;
+        }
         await processClaim(claim);
       } finally {
         slotsHoldingRows--;
+        notifyAdmissionQuiesced();
       }
     }
   };
@@ -627,11 +674,22 @@ export function startDurableInboxPrimaryConsumer(
     }
   };
 
+  const pauseClaims = (): void => {
+    if (!claimsPaused) claimGateEpoch += 1;
+    claimsPaused = true;
+  };
+
   return {
     workerId,
     ready,
     wake,
-    pauseClaims: () => { claimsPaused = true; },
+    pauseClaims,
+    pauseClaimsAndDrain: () => {
+      pauseClaims();
+      if (inFlightClaims() === 0) return Promise.resolve();
+      return new Promise<void>(resolve => { admissionQuiescenceWaiters.add(resolve); });
+    },
+    inFlightClaims,
     resumeClaims: () => {
       if (!claimsPaused) return;
       claimsPaused = false;
