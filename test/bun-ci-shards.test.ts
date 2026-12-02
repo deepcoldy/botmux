@@ -2,11 +2,57 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
-import { bunSuiteHash, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles } from '../scripts/bun-test-shards.mjs';
+import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles } from '../scripts/bun-test-shards.mjs';
 import { mergeBunShardReports } from '../scripts/merge-bun-test-timings.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 
 const names = Array.from({ length: 97 }, (_, i) => `test/file-${i}.test.ts`);
+
+describe('Bun idle cleanup waits for the whole file to finish', () => {
+  it('does not kill a silent long test after an earlier case passed', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('(pass) quick case [2ms]\n');
+    now = 250;
+    expect(monitor.timedOut(180)).toBe(false);
+    monitor.noteOutput('Ran 3 tests across 1 file. [250.00s]\n');
+    now += 179;
+    expect(monitor.timedOut(180)).toBe(false);
+    now += 1;
+    expect(monitor.timedOut(180)).toBe(true);
+  });
+
+  it('recognizes a fragmented final summary and still resets idle on later output', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('(fail) one case\nRa');
+    now += 200;
+    expect(monitor.timedOut(180)).toBe(false);
+    monitor.noteOutput('n 2 tests across 1 file. [1.00s]\n');
+    now += 180;
+    expect(monitor.timedOut(180)).toBe(true);
+    monitor.noteOutput('cleanup in progress\n');
+    expect(monitor.timedOut(180)).toBe(false);
+  });
+
+  it('keeps the final summary even when the same chunk contains a long cleanup log', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('Ran 1 test across 1 file. [1.00s]\n' + 'cleanup detail\n'.repeat(100));
+    now = 180;
+    expect(monitor.timedOut(180)).toBe(true);
+  });
+
+  it('does not mistake embedded summary text for a line start after truncating a long log', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    const summary = 'Ran 1 test across 1 file.';
+    monitor.noteOutput('diagnostic prefix: ' + summary + 'x'.repeat(128 - summary.length));
+    monitor.noteOutput(' still running\n');
+    now = 250;
+    expect(monitor.timedOut(180)).toBe(false);
+  });
+});
 
 function reportsFor(files = names, count = 4) {
   return Array.from({ length: count }, (_, i) => {

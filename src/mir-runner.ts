@@ -149,9 +149,8 @@ function runtimeSystemPrompt(): string {
   if (!args.noTransport) {
     const locale = args.locale === 'en' ? 'en' : 'zh';
     lines.push(`Response formatting: ${t('ai.followup.feishu_safe_emphasis', undefined, locale)}`);
-    if (process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1') {
-      lines.push(t('ai.routing.no_local_addresses', undefined, locale));
-    }
+    // #4068: the conditional no_local_addresses instruction line was removed
+    // with the prompt rule; address safety is owned by deterministic sanitization.
   }
   const larkPrompt = larkToolPromptFromEnv(args.locale);
   if (larkPrompt) lines.push(larkPrompt);
