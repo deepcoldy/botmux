@@ -144,7 +144,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, compileToSeatbelt, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -325,8 +325,17 @@ import {
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
+import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
+import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
 import { sendRemoteRunnerOutboundMessage } from './services/remote-runner-outbound-send.js';
+import {
+  RemoteFinalLinkLedger,
+  dedupeRemoteFinalLinks,
+  outboundLinksReachedRequester,
+} from './services/remote-final-link-dedupe.js';
 import { runRemoteRunnerSessionTool } from './services/remote-runner-session-tool.js';
+import { shouldSuppressRemoteRunnerFailureNotice } from './services/bridge-fallback-gate.js';
+import type { ActiveTurnInterruptResult } from './adapters/backend/types.js';
 import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
@@ -519,7 +528,7 @@ import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
 import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
-import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
+import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
 import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation } from './services/codex-model-selection.js';
@@ -704,6 +713,8 @@ import {
   isNonInteractiveCodexArgv,
   isClaudeMetadataProbeArgv,
   cliIdForComm,
+  managedCodexLeafExecutable,
+  captureConfiguredCodexExecutable,
   isBareShellComm,
   bareShellLaunchKind,
   bareShellLaunchGuidance,
@@ -2739,7 +2750,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     : msg.type === 'restart_result' ? workerSessionEventScope.liveProcessOrigin() : undefined;
   // Runtime identity follows the physical observer's binding. A submitted
   // turn may still name the previous runtime after an in-process rebind.
-  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' ? workerSessionEventScope.capture()
+  const captured = explicitOrigin ?? liveProcessOrigin ?? (msg.type === 'cli_session_id' || msg.type === 'turn_interrupt_result' ? workerSessionEventScope.capture()
     : workerSessionEventScope.origin('turnId' in msg ? msg.turnId : undefined, 'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined)) ?? operationOrigin;
   const context = workerSessionEventScope.envelope(captured);
   if (!context.scope.execution && 'turnId' in msg) {
@@ -2904,7 +2915,9 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
 async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string): Promise<void> {
   if (!workerSessionEventScope || workerSessionEventScope.currentBinding() !== binding) return;
   const observed = runtimeIdentityForContract(binding);
-  const identity = nativeSessionId ? { ...observed, nativeSessionId } : observed;
+  const identity = { ...observed,
+    ...(binding.configuredExecutable ? { configuredExecutable: binding.configuredExecutable } : {}),
+    ...(nativeSessionId ? { nativeSessionId } : {}) };
   const previous = binding.identity;
   // A planned Auto continuation may bind only the actual native CLI, not a
   // launcher/opaque startup observation whose process proof is still pending.
@@ -2919,7 +2932,10 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
     const scope = workerSessionEventScope;
     continuesBindingId = binding.bindingId;
     const continuation = binding.continuation;
+    const authorizationPending = binding.authorizationPending;
     binding = scope.beginRuntime(binding.operationId, binding.physicalId);
+    binding.configuredExecutable = identity.configuredExecutable;
+    binding.authorizationPending = authorizationPending;
     binding.continuation = continuation;
     scope.enterRuntime(binding);
     send({ type: 'runtime_binding_started', bindingId: binding.bindingId, ...(binding.operationId ? { operationId: binding.operationId } : {}) });
@@ -8263,6 +8279,22 @@ function settlePendingLocalPassthroughTurns(): void {
 }
 
 async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' }>, requeueAtHead = false): Promise<void> {
+  if (effectiveBackendType === 'remote-runner') {
+    const cmd = msg.content.trim().split(/\s+/)[0] || msg.content.trim();
+    log(`Refused raw_input on remote-runner session: ${cmd}`);
+    send({
+      type: 'user_notify',
+      turnId: msg.turnId,
+      message: t(remoteRunnerPassthroughReplyKey(cmd), { cmd }),
+    });
+    if (msg.turnId) emitTurnTerminal(msg.turnId, 'completed', undefined, undefined, 'nothing_to_send');
+    return;
+  }
+  if (workerSessionEventScope?.currentBinding()?.authorizationPending) {
+    if (requeueAtHead) freshnessInputQueue.prependRaw(msg);
+    else freshnessInputQueue.enqueueRaw(msg);
+    return;
+  }
   // A literal write is only a keystroke boundary, not command execution. Keep
   // later local commands queued until the previous one reaches its prompt-ready
   // settlement; otherwise a bare /model or /effort picker can consume the next
@@ -8571,6 +8603,8 @@ const inflightInputs = new InflightInputTracker();
 /** Alternate submit-confirmation signals. Some CLIs can consume PTY input and
  *  start work before their history/transcript submit marker is observable. */
 let lastPtyActivityAtMs = 0;
+// A TRAE color query proves the process is alive, even while its screen is blocked.
+let lastPtyProgressAtMs = 0;
 let currentBotmuxTurnId: string | undefined;
 let currentBotmuxDispatchAttempt: number | undefined;
 let currentBotmuxLinkRefMode: 'observe' | 'enabled' | undefined;
@@ -10127,7 +10161,7 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   };
 }
 
-function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boolean {
+function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
   const policyCapability = sandboxPolicyCapability ?? randomBytes(32).toString('hex');
   const activeIdentity = { ...activeTurnAuthority.identity(), speakers: activeTurnAuthority.speakers() };
@@ -10232,7 +10266,7 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean } = {}): boo
         ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
         : undefined;
       publishedOriginContractScope = explicitOrigin && execution
-        ? { ...explicitOrigin, executionId: execution.executionId }
+        ? { ...explicitOrigin, executionId: execution.executionId, contractGranted: opts.contractGranted === true }
         : undefined;
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
@@ -10282,7 +10316,7 @@ function unlinkManagedOriginCapabilityFiles(): void {
   }
 }
 
-let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string }) | undefined;
+let publishedOriginContractScope: (Partial<CapturedSessionOrigin> & { bindingId: string; executionId?: string; contractGranted?: boolean }) | undefined;
 let pendingManagedTurnOriginScope: CapturedSessionOrigin | undefined;
 
 function completeManagedTurnOriginRevocation(
@@ -12836,7 +12870,7 @@ function structuredRateLimitAuthoritative(): boolean {
 const USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS = 15_000;
 
 function isOutputActivelyProgressing(): boolean {
-  return Date.now() - lastPtyActivityAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
+  return Date.now() - lastPtyProgressAtMs < USAGE_LIMIT_OUTPUT_ACTIVE_WINDOW_MS;
 }
 
 // Per-turn usage-limit state machine (extracted to utils/usage-limit-tracker
@@ -16190,12 +16224,59 @@ function retiredMojoTurnEndsLate(turnId: string): boolean {
  */
 let mojoRetiredBoundaryPending = false;
 
+/** Remote Runner finals waiting for the daemon to persist them before
+ * acknowledging `final_ack` to the provider. An unanswered request simply
+ * leaves the provider's copy in place for the next attach. */
+const FINAL_PERSIST_ACK_TIMEOUT_MS = 5 * 60_000;
+const finalPersistAcks = new Map<string, {
+  resolve: (ok: boolean) => void;
+  timer: NodeJS.Timeout;
+}>();
+
+function awaitFinalPersisted(requestId: string, onPersisted: (ok: boolean) => void): void {
+  const timer = setTimeout(() => {
+    if (!finalPersistAcks.delete(requestId)) return;
+    log(`Final persistence not confirmed within ${FINAL_PERSIST_ACK_TIMEOUT_MS / 1000}s; provider keeps its copy`);
+    onPersisted(false);
+  }, FINAL_PERSIST_ACK_TIMEOUT_MS);
+  timer.unref?.();
+  finalPersistAcks.set(requestId, { resolve: onPersisted, timer });
+}
+
+function acknowledgeRemoteFinalWhenPersisted(
+  finalBackend: SessionBackend,
+  turnId: string,
+  reportToDaemon = false,
+): (ok: boolean) => void {
+  return ok => {
+    if (!ok) return;
+    const report = (acknowledged: boolean) => {
+      if (reportToDaemon) send({ type: 'remote_final_acknowledged', turnId, ok: acknowledged });
+    };
+    if (!finalBackend.acknowledgeFinal) { report(false); return; }
+    void finalBackend.acknowledgeFinal(turnId).then(acknowledged => {
+      if (!acknowledged) log(`Provider did not record final acknowledgement for turn ${turnId.substring(0, 12)}`);
+      report(acknowledged);
+    });
+  };
+}
+
+// Links a remote turn already delivered to the requester via an @-mentioning
+// (`--mention-back`) progress/auxiliary send, so its final answer does not post
+// the same link a second time.
+const remoteFinalLinkLedger = new RemoteFinalLinkLedger();
+
 function deliverRemoteTurnFinal(
   text: string,
   exactTurnId?: string,
   linkRefMode?: 'observe' | 'enabled',
+  onPersisted?: (ok: boolean) => void,
+  pendingFinalRedelivery = false,
 ): void {
-  if (!text.trim()) return;
+  if (!text.trim()) {
+    onPersisted?.(true);
+    return;
+  }
   // A mark from an EARLIER turn must not gate this one: its window opened
   // before the previous turn's sends, which would suppress this answer for the
   // wrong reason. Falling back to an unmarked window degrades to "always
@@ -16209,6 +16290,7 @@ function deliverRemoteTurnFinal(
   // belongs to no Lark turn.
   if (!turnId) {
     log('Remote final bridge skipped: no turn id for this answer');
+    onPersisted?.(true);
     return;
   }
   const dispatchAttempt = mark?.dispatchAttempt
@@ -16232,15 +16314,30 @@ function deliverRemoteTurnFinal(
       `Remote final bridge suppressed for turn ${turnId.substring(0, 12)} `
       + `(${isBridgeNothingToSendFinal(text) ? 'nothing-to-send sentinel' : 'model already called botmux send'})`,
     );
+    remoteFinalLinkLedger.clear(turnId, dispatchAttempt);
     // Same as the structured bridge: an explicit send IS this turn's reply, so
     // tell observers rather than leaving them waiting on a final that the gate
     // deliberately swallowed.
+    onPersisted?.(true);
     return;
   }
   // Strip a trailing sentinel line: "prose + sentinel" with no send is the
   // "did the work, forgot to send" shape — post the prose, never the token.
-  const postContent = bridgePostText(text, adoptMode);
-  if (!postContent.trim()) return;
+  const postContent = dedupeRemoteFinalLinks(
+    bridgePostText(text, adoptMode),
+    remoteFinalLinkLedger.deliveredUrls(turnId, dispatchAttempt),
+    {
+      bare: t('worker.remote_final.link_sent_above'),
+      labeled: label => t('worker.remote_final.link_sent_above_labeled', { label }),
+    },
+  );
+  remoteFinalLinkLedger.clear(turnId, dispatchAttempt);
+  if (!postContent.trim()) {
+    onPersisted?.(true);
+    return;
+  }
+  const persistAckRequestId = onPersisted ? `final-persist:${randomUUID()}` : undefined;
+  if (persistAckRequestId && onPersisted) awaitFinalPersisted(persistAckRequestId, onPersisted);
   send({
     type: 'final_output',
     content: postContent,
@@ -16250,8 +16347,10 @@ function deliverRemoteTurnFinal(
     turnId,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(linkRefMode ? { linkRefMode } : {}),
+    ...(persistAckRequestId ? { persistAckRequestId } : {}),
+    ...(pendingFinalRedelivery ? { pendingFinalRedelivery: true } : {}),
   });
-  log(`Remote final bridge delivered ${postContent.length} chars for turn ${turnId.substring(0, 12)}`);
+  log(`Remote final bridge handed off ${postContent.length} chars for turn ${turnId.substring(0, 12)}`);
 }
 
 async function deliverRemoteRunnerOutboundMessage(
@@ -16289,19 +16388,23 @@ async function deliverRemoteRunnerOutboundMessage(
   if (pinnedConfig) env.BOTS_CONFIG = pinnedConfig;
   else delete env.BOTS_CONFIG;
 
-  return sendRemoteRunnerOutboundMessage(message, {
+  const dispatchAttempt = currentBotmuxDispatchAttempt;
+  const result = await sendRemoteRunnerOutboundMessage(message, {
     sessionId,
     turnId: message.turnId,
-    ...(currentBotmuxDispatchAttempt !== undefined
-      ? { dispatchAttempt: currentBotmuxDispatchAttempt }
-      : {}),
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(linkRefMode ? { linkRefMode } : {}),
     env,
   });
+  if (outboundLinksReachedRequester(message, result)) {
+    remoteFinalLinkLedger.record(message.turnId, dispatchAttempt, message.content);
+  }
+  return result;
 }
 
 async function deliverRemoteRunnerSessionTool(
   operation: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolOperation,
+  attachmentTransfer?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
 ): Promise<import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolResult> {
   const authority = activeTurnAuthority.identity();
   if (!sessionId || !lastInitConfig
@@ -16349,6 +16452,7 @@ async function deliverRemoteRunnerSessionTool(
     ...(currentBotmuxDispatchAttempt !== undefined
       ? { dispatchAttempt: currentBotmuxDispatchAttempt }
       : {}),
+    ...(attachmentTransfer ? { attachmentTransfer } : {}),
     env,
   });
 }
@@ -21785,7 +21889,12 @@ function cursorBridgeAttach(path: string, mode: CursorAttachMode = 'baseline-exi
   ensureCursorCotReader(chatId);
   if (mode === 'baseline-existing' && existsSync(path)) {
     try {
-      const full = drainCursorTranscript(path, 0);
+      // cursorBridgeAttach is only reached from adopt branches (the
+      // botmux-spawned Cursor path uses codexBridgeAttach). This full-history
+      // preamble therefore runs under the adopt sentinel contract: pass
+      // adoptMode so rule 1 does not delete post-sentinel content that the
+      // adopt delivery path preserves verbatim.
+      const full = drainCursorTranscript(path, 0, { adoptMode: true });
       maybeEmitCodexAdoptPreamble(full.events);
     } catch (err: any) {
       log(`Cursor bridge preamble drain failed: ${err.message}`);
@@ -22815,10 +22924,16 @@ function codexBridgeIngest(opts: {
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
   }
-  // TRAE's structured assistant_final is authoritative. Emit immediately so
-  // result delivery never depends on the remote TUI composer being recognized
-  // as ready after ANSI/CUP redraws.
-  if (structuredBridgeIs('traex') && hasAssistantFinal) emitReadyCodexTurns();
+  // TRAE's terminal and Pi's completed answer can precede an idle viewport.
+  // A Pi run may continue with queued work; deliver its ready FIFO prefix
+  // without releasing input or settling a held provider failure.
+  if (hasAssistantFinal) {
+    if (structuredBridgeIs('traex')) emitReadyCodexTurns();
+    if (structuredBridgeIs('pi')) {
+      const answers = codexBridgeQueue.drainEmittable(piAnswerCanPublishWhileBusy);
+      if (answers.length) emitReadyCodexTurns(answers);
+    }
+  }
   // Transcript-driven idle: a normal `assistant_final` or no-output
   // `turn_aborted` is Codex declaring end-of-turn, far more reliable than the screen-pattern heuristic
   // (CoCo's status bar varies by --yolo flag, version, theme; codex has
@@ -24140,8 +24255,8 @@ function drainReliableTerminalBeforeInterrupt(): void {
 /** Restored structured turns waiting for the host's historical observer grant. */
 const restoredObserverGrantWait = new RestoredObserverGrantWait();
 
-function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
-  let ready = settledQuotaTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
+function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
+  let ready = selectedTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
   if (workerSessionEventScope) {
     const scope = workerSessionEventScope;
     // A stale journal can contain an already-settled predecessor that cannot
@@ -24169,7 +24284,10 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
   // gate against — every assistant turn (Lark-driven OR locally typed)
   // should reach the thread. Skip marker IO entirely.
   const markers = terminalAdoptMode || ready.length === 0 ? [] : readSendMarkers();
-  if (!settledQuotaTurns
+  // PR #4161 renamed this parameter to `selectedTurns` (pre-selected FIFO
+  // prefix from the Pi busy-screen path); #4133's Antigravity deferral gate
+  // below keys off "a pre-selected turn array was passed", so follow the rename.
+  if (!selectedTurns
     && ready.length > 0
     && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
     && shouldDeferAntigravitySupersededHostEmit({
@@ -26656,8 +26774,8 @@ function startStuckDetector(): void {
       // Anti-false-positive: if the PTY produced output recently the CLI is
       // still actively working (model streaming, tool output, spinner) — not
       // stuck. Require quiescence before firing.
-      const sincePty = Date.now() - lastPtyActivityAtMs;
-      if (sincePty < 15_000) return false;
+      const sinceProgress = Date.now() - lastPtyProgressAtMs;
+      if (sinceProgress < 15_000) return false;
       // Do NOT gate on durableTurnInFlight: the original hook-review incident
       // ran on a non-durable (ordinary IM) turn, and a durable turn's 20s
       // submit-recheck failure clears durableTurnInFlight before the 45s
@@ -27304,6 +27422,39 @@ function submitCursorParkedFollowUpAfterStop(target: SessionBackend, lifetime: n
   cursorParkedFollowUpTimer?.unref?.();
 }
 
+const REMOTE_RUNNER_STOP_DEADLINE_MS = 10_000;
+
+function stopRemoteRunnerTurn(
+  target: SessionBackend,
+  deadline: number,
+  issuedAt?: number,
+): Promise<ActiveTurnInterruptResult> | null {
+  if (!target.interruptActiveTurn) return null;
+  const expectedTurnId = currentBotmuxTurnId;
+  return target.interruptActiveTurn(deadline, {
+    ...(expectedTurnId ? { expectedTurnId } : {}),
+    ...(issuedAt !== undefined ? { issuedAtMs: issuedAt } : {}),
+  });
+}
+
+async function handleStopActiveTurn(requestId: string, deadline: number, issuedAt?: number): Promise<void> {
+  const stopping = effectiveBackendType === 'remote-runner' && backend
+    ? stopRemoteRunnerTurn(backend, deadline, issuedAt)
+    : null;
+  if (!stopping) {
+    send({ type: 'stop_active_turn_result', requestId, outcome: 'unknown' });
+    return;
+  }
+  const result = await stopping;
+  log(`Remote Runner stop ${result.outcome}${result.turnId ? ` turn=${result.turnId.substring(0, 12)}` : ''}`);
+  send({
+    type: 'stop_active_turn_result',
+    requestId,
+    outcome: result.outcome,
+    ...(result.turnId ? { turnId: result.turnId } : {}),
+  });
+}
+
 async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   if (isCriticalInterruptKey(requestedKey) && activeTranscriptImagePurge?.cancel()) return;
   if (nativeSessionForkPending()) return;
@@ -27319,9 +27470,32 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   if (key !== requestedKey) {
     log(`term_action '${requestedKey}' normalized to '${key}' (${cliAdapter?.id} interruptKey)`);
   }
-  // 远端后端：没有终端可驱动——把控制字符 write 进 riff/mojo 会变成一个内容为
-  // ANSI 序列的 follow-up turn（^C 也不会 cancel 远端执行），必须整体拒绝。
+  // Remote Runner may explicitly negotiate a structured terminal_input channel
+  // for Ctrl-C. Other remote backends treat writes as model follow-ups, so keep
+  // rejecting every terminal action there.
   if (isRemoteBackendType(effectiveBackendType)) {
+    if (effectiveBackendType === 'remote-runner' && key === 'ctrlc' && backend) {
+      const target = backend;
+      const turnId = currentBotmuxTurnId;
+      const dispatchAttempt = currentBotmuxDispatchAttempt;
+      const stopping = stopRemoteRunnerTurn(target, Date.now() + REMOTE_RUNNER_STOP_DEADLINE_MS);
+      if (!stopping) {
+        const delivered = target.write('\x03') !== false;
+        log(`Remote Runner Ctrl-C ${delivered ? 'submitted' : 'rejected'}`);
+        return;
+      }
+      const result = await stopping;
+      log(`Remote Runner Ctrl-C ${result.outcome}${result.turnId ? ` turn=${result.turnId.substring(0, 12)}` : ''}`);
+      if (backend === target && (result.outcome === 'not_ready' || result.outcome === 'unknown')) {
+        send({
+          type: 'user_notify',
+          turnId,
+          dispatchAttempt,
+          message: t(result.outcome === 'not_ready' ? 'cmd.stop.not_ready' : 'cmd.stop.unknown'),
+        });
+      }
+      return;
+    }
     log(`term_action '${key}' ignored — ${effectiveBackendType} backend has no local terminal to drive`);
     return;
   }
@@ -31280,6 +31454,7 @@ function onPtyData(data: string, isLiveStream = true): void {
   for (const part of parts) {
     if (part.type === 'probe') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (isLiveStream) {
         log('[program-status] probe received; replying with OSC 7501 handshake');
         try {
@@ -31290,6 +31465,7 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
     } else if (part.type === 'status') {
       lastPtyActivityAtMs = Date.now();
+      lastPtyProgressAtMs = lastPtyActivityAtMs;
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
@@ -31341,6 +31517,7 @@ function handlePtyDataChunk(data: string): void {
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
+  if (!colorQueryOnly) lastPtyProgressAtMs = lastPtyActivityAtMs;
   maybeReportDeferredTopicMaterialization(data);
   maybeCaptureKiroSessionId(data);
   maybeReportPiInstallChange(data);
@@ -31455,6 +31632,7 @@ async function onBackendScreenResync(snapshot: string): Promise<void> {
   const observedScreenBackend = backend;
   const now = Date.now();
   lastPtyActivityAtMs = now;
+  lastPtyProgressAtMs = now;
   lastPtyOutputAtMs = now;
   ptyOutputSeenThisSpawn = true;
   maybeReportDeferredTopicMaterialization(snapshot);
@@ -34299,6 +34477,7 @@ async function flushPending(): Promise<void> {
   if (fatalWorkerErrorPending) return;
   // Settlement is bookkeeping, not a CLI write; dirty must not strand it.
   settleFailedTurnRewindOffQueue('left the queue before it reached the CLI', false);
+  if (workerSessionEventScope?.currentBinding()?.authorizationPending) return;
   if (webTerminalInputWireDirty()) return;
   const guardTraexFirstAdmission = traexFirstInputAdmissionPending || traexNativeStartupInputPending;
   const firstAdmissionWebInputGeneration = webTerminalInputGeneration;
@@ -34348,7 +34527,26 @@ async function flushPending(): Promise<void> {
     ambiguousSubmissionRecoveryHold = null;
   }
   if (ambiguousSubmissionRecoveryHold?.backend === backend) return;
-  if (remoteRunnerRecoveredTurnInFlight) {
+  while (pendingMessages[0]?.activeTurnSteer === true && effectiveBackendType === 'remote-runner') {
+    const readiness = backend.activeTurnSteerReadiness?.();
+    if (readiness === 'ready') break;
+    if (readiness === 'pending') {
+      // Opening turn has not received its busy ACK yet; onActiveTurnAccepted
+      // will re-trigger flushPending once it lands.
+      return;
+    }
+    const staleSteer = pendingMessages.shift()!;
+    if (staleSteer.turnId) {
+      send({
+        type: 'turn_input_rejected',
+        turnId: staleSteer.turnId,
+        ...(staleSteer.dispatchAttempt !== undefined ? { dispatchAttempt: staleSteer.dispatchAttempt } : {}),
+        reason: 'active_turn_steer_target_ended',
+        rejectedBeforeAdmission: true,
+      });
+    }
+  }
+  if (remoteRunnerRecoveredTurnInFlight && pendingMessages[0]?.activeTurnSteer !== true) {
     // A resumed provider can report ready while it still owns the recovered
     // turn. That readiness only completes the transport handshake; it does not
     // make the provider's serial turn channel available. Keep every successor
@@ -34397,7 +34595,7 @@ async function flushPending(): Promise<void> {
   // idle while the logical delivery is unresolved, so no following IM or
   // meeting turn may cross this boundary until an explicit terminal releases
   // the active attempt.
-  if (!pendingInputMayFlush(durableTurnInFlight)) return;
+  if (!pendingInputMayFlush(durableTurnInFlight, pendingMessages[0])) return;
   // A no-native or locally-unregistered RPC delivery is deliberately
   // fail-closed: its exact execution state is unknown. Codex normally permits
   // type-ahead/steer, but admitting a successor here could merge it into the
@@ -35147,7 +35345,7 @@ async function flushPending(): Promise<void> {
       applyMojoLivePatch(item.mojoLivePatch);
       // Type-ahead can drain several items in one flush. Each logical submit
       // starts its own readiness generation before transcript marking/writing.
-      beginCliWriteCycle();
+      if (!item.activeTurnSteer) beginCliWriteCycle();
       const writeGeneration = cliSpawnGeneration;
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
@@ -35168,6 +35366,7 @@ async function flushPending(): Promise<void> {
       let submittedText = item.codexAppInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
+      let steerHandedBack = false;
       let lateScheduledHold: 'reject' | 'retain' | undefined;
       const recordScheduledHold = (decision: 'reject' | 'retain') => { lateScheduledHold = decision; };
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
@@ -35630,6 +35829,40 @@ async function flushPending(): Promise<void> {
               submitted: false,
               failureReason: 'remote-runner requires an authenticated BotMux turn id',
             };
+          } else if (item.activeTurnSteer) {
+            // A steer is an acknowledged subordinate ingress, not a second
+            // final-owning turn. Preserve the active capture/authority tuple
+            // and make this exact write non-replayable outside the provider's
+            // own pending-steer fence.
+            item.noReplay = true;
+            inflightInputs.onWrite(item);
+            itemsWrittenInThisFlush++;
+            log(
+              `Steering active Remote Runner turn with input `
+              + `${item.turnId.substring(0, 12)} (${msg.length} chars)`,
+            );
+            result = await writeBackend.submitTurn({
+              sessionOrigin: workerSessionEventScope?.origin(item.turnId, item.dispatchAttempt),
+              content: msg,
+              turnId: item.turnId,
+              activeTurnSteer: true,
+              ...(item.replyTurnId ? { replyTurnId: item.replyTurnId } : {}),
+              ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+              ...(item.linkRefMode ? { linkRefMode: item.linkRefMode } : {}),
+              ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
+              ...(item.steerSenderOpenId ? { steerSenderOpenId: item.steerSenderOpenId } : {}),
+            });
+            if (result.submitted === false && result.submissionDisposition === 'untouched') {
+              steerHandedBack = true;
+              inflightInputs.retire(item);
+              send({
+                type: 'turn_input_rejected',
+                turnId: item.turnId,
+                ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+                reason: 'active_turn_steer_target_ended',
+                rejectedBeforeAdmission: true,
+              });
+            }
           } else {
             result = await runScheduledCliInputWrite(item, scheduledWriteIsCurrent, prepareNormalWrite,
               () => writeBackend.submitTurn!({
@@ -36347,7 +36580,13 @@ async function flushPending(): Promise<void> {
           item.turnId,
           item.dispatchAttempt,
           item.durablePrimaryInbox,
+          item.activeTurnSteer,
         );
+      }
+      if (item.activeTurnSteer && result?.submitted === true) {
+        // Provider acknowledgement is the complete host lifecycle for this
+        // subordinate input. The original active turn still owns final/terminal.
+        inflightInputs.retire(item);
       }
       const queuedPostSubmitNativeTitle = result?.submitted !== false
         ? maybeQueuePostSubmitNativeSessionTitle(item)
@@ -36412,7 +36651,7 @@ async function flushPending(): Promise<void> {
         recordStructuredInput(item.turnId, submittedText,
           item.structuredSourceTurnIds, result?.cliSessionId);
       }
-      if (result && result.submitted === false) {
+      if (!steerHandedBack && result && result.submitted === false) {
         codexAppPromptReplay.cancelSubmission(
           codexAppTurnLiveness,
           codexAppReadyAuthority,
@@ -36687,9 +36926,10 @@ async function flushPending(): Promise<void> {
         acknowledgeQueuedActivation(item);
       }
       // Remote Runner ACKs admission before its final. Its structured turn lane
-      // is serial, so a second item in this drain must wait for onTaskDone to
-      // re-arm readiness; batching here would reject and lose the FIFO tail.
-      if (serialRemoteTurns && result?.submitted !== false) break;
+      // is serial, so a second ordinary item in this drain must wait for
+      // onTaskDone to re-arm readiness — except a steered follow-up targeting
+      // the active turn, which can drain immediately.
+      if (serialRemoteTurns && result?.submitted !== false && pendingMessages[0]?.activeTurnSteer !== true) break;
       if (queuedPostSubmitNativeTitle) break;
       // All structured bridges now drain every pending message in one flush:
       // Claude's BridgeTurnQueue handles `attachment(queued_command)` events
@@ -36886,6 +37126,8 @@ function sendToPty(
     linkRefMode?: 'observe' | 'enabled';
     codexAppDispatchId?: string;
     codexAppSteerable?: true;
+    activeTurnSteer?: true;
+    steerSenderOpenId?: string;
     queuedActivationToken?: string;
     replyTurnId?: string;
     trustedCaller?: import('./types.js').TrustedCaller;
@@ -36931,6 +37173,8 @@ function sendToPty(
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
     ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+    ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
+    ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.queuedActivationToken ? { queuedActivationToken: opts.queuedActivationToken } : {}),
     ...(opts.mojoLivePatch ? { mojoLivePatch: opts.mojoLivePatch } : {}),
     ...(opts.codexAppInput ? { codexAppInput: opts.codexAppInput } : {}),
@@ -37040,6 +37284,10 @@ function sendToPty(
   // TUI has booted. First-ready or positive initialization evidence proves
   // this; keep that evidence available to messages arriving after the startup
   // observer's one-time queue flush, even if resyncs prevent ordinary idle.
+  if (next.activeTurnSteer === true && effectiveBackendType === 'remote-runner') {
+    if (!isFlushing) flushPending();
+    return true;
+  }
   if (!recoverSessionRenameAfterPersistentReattach(next) && !sessionRenameInFlight() && commandLineWritesPending === 0 && shouldWriteNow({
     isPromptReady,
     isFlushing,
@@ -42305,7 +42553,7 @@ async function spawnCliBody(
     childIdentityModel === 'proven'
       ? { appId: cfg.larkAppId, ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) }
       : undefined,
-    { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback });
+    { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH });
   if (boundLark) prepareLarkToolEnv({ env: childEnv, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, dataDir: process.env.SESSION_DATA_DIR!,
     sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, canonicalPaths: sandboxRequested, userNative: larkUserNative(cfg.triggerUserAuth) });
   if (cfg.triggerUserAuth?.enabled && process.env.SESSION_DATA_DIR) {
@@ -42636,6 +42884,11 @@ async function spawnCliBody(
     perBotInjectEnv.BOTMUX_LARK_TOOL_BINDING = childEnv.BOTMUX_LARK_TOOL_BINDING!;
     perBotInjectEnv.ZDOTDIR = join(dir, 'shell');
     perBotInjectEnv.BASH_ENV = join(dir, 'shell', 'bash_env.sh');
+  } else if (childEnv.BOTMUX_IDENTITY_BIN && perBotInjectEnv.PATH !== undefined) {
+    // Keep trigger-user wrappers ahead of a per-bot custom PATH even when
+    // managed lark-cli binding is off (e.g. larkToolBinding: false).
+    const dir = childEnv.BOTMUX_IDENTITY_BIN;
+    perBotInjectEnv.PATH = [dir, ...perBotInjectEnv.PATH.split(':').filter(p => p !== dir)].join(':');
   }
   const perBotInjectKeys = Object.keys(perBotInjectEnv);
   if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
@@ -43282,6 +43535,34 @@ async function spawnCliBody(
       log(`[file-sandbox] could not list untracked files of ${botmuxInstallRoot} (${installRootMasks.fallbackReason}); `
         + `masking the well-known credential names only`);
     }
+    const sandboxHostBytedcliMask: HostBytedcliMaskOptions | undefined = (() => {
+      if (!cfg.triggerUserAuth?.enabled) return undefined;
+      const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
+      const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
+      if (!bytecloud && !meego) return undefined;
+      const envPath = (key: 'BYTEDCLI_HOME' | 'BYTEDCLI_CONFIG_DIR'): string | undefined => {
+        const raw = process.env[key]?.trim();
+        const clean = raw ? cleanPosixAbsPath(raw) : null;
+        return clean ? canonicalNearestAncestor(clean) : undefined;
+      };
+      const homePath = envPath('BYTEDCLI_HOME');
+      const configPath = envPath('BYTEDCLI_CONFIG_DIR');
+      return {
+        bytecloud,
+        meego,
+        extraPaths: [canonicalNearestAncestor(join(sandboxHome, '.local', 'share', 'bytedcli', 'data'))],
+        ...(homePath ? { homePaths: [homePath] } : {}),
+        ...(configPath ? { configPaths: [configPath] } : {}),
+      };
+    })();
+    const sandboxHostBytedcliNativePaths = existingHostBytedcliNativeReadOnlyPaths(
+      sandboxHome,
+      sandboxHostBytedcliMask,
+      {
+        canonicalRoot: canonicalNearestAncestor,
+        existingRealpath: p => { try { return realpathSync(p); } catch { return undefined; } },
+      },
+    );
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -43348,6 +43629,10 @@ async function spawnCliBody(
       // process.env, and sandbox.ts pins the child to the SAME cleaned resolution
       // (--setenv/--unsetenv) so policy == CLI by construction. Ignored on darwin.
       larkCliLinuxStore: canonicalNearestAncestor(resolveLarkCliLinuxStoreDir(process.env.LARKSUITE_CLI_DATA_DIR, lexicalHome)),
+      // Prevent wrapper bypasses from reading host credentials without hiding
+      // the exact files needed by an explicitly native sibling capability.
+      maskHostBytedcliCredentials: sandboxHostBytedcliMask,
+      hostBytedcliNativeReadOnlyPaths: sandboxHostBytedcliNativePaths,
       redirectedCliData: willRedirectCliData,
       cliDataPaths: willRedirectCliData ? undefined : keepExisting([
         cliAdapter.claudeDataDir,
@@ -43699,6 +43984,34 @@ async function spawnCliBody(
     // keys, external BOTS_CONFIG and the shared lark-cli keystore from the
     // on-disk layout — a hand-built list once drifted and left bots.json
     // readable inside scratch (PR #1513 review).
+    const scratchBytedcliMask: HostBytedcliMaskOptions | undefined = (() => {
+      if (!cfg.triggerUserAuth?.enabled) return undefined;
+      const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
+      const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
+      if (!bytecloud && !meego) return undefined;
+      const envPath = (key: 'BYTEDCLI_HOME' | 'BYTEDCLI_CONFIG_DIR'): string | undefined => {
+        const raw = process.env[key]?.trim();
+        const clean = raw ? cleanPosixAbsPath(raw) : null;
+        return clean ? canonicalPathNearest(clean) : undefined;
+      };
+      const homePath = envPath('BYTEDCLI_HOME');
+      const configPath = envPath('BYTEDCLI_CONFIG_DIR');
+      return {
+        bytecloud,
+        meego,
+        extraPaths: [canonicalPathNearest(join(scratchHome, '.local', 'share', 'bytedcli', 'data'))],
+        ...(homePath ? { homePaths: [homePath] } : {}),
+        ...(configPath ? { configPaths: [configPath] } : {}),
+      };
+    })();
+    const scratchBytedcliNativePaths = cfg.bytedcliContainment ? [] : existingHostBytedcliNativeReadOnlyPaths(
+      scratchHome,
+      scratchBytedcliMask,
+      {
+        canonicalRoot: canonicalPathNearest,
+        existingRealpath: p => { try { return realpathSync(p); } catch { return undefined; } },
+      },
+    );
     const scratchSecrets = enumerateScratchSecretPaths({
       botmuxHomes: [...new Set([defaultBotmuxHome, configuredBotmuxHome])].map(scratchCanonical),
       // The per-person token stores (user-token-*, bytedcli-home, lark-cli
@@ -43707,6 +44020,12 @@ async function spawnCliBody(
       botsConfigPath: cfg.loadedBotsConfigPath ? scratchCanonical(cfg.loadedBotsConfigPath) : undefined,
       homeDir: scratchHome,
       sessionId: cfg.sessionId,
+      // On Linux scratch, overlay masks apply per-path without sealing ~/.local.
+      // On macOS scratch, nested home subpaths go through subpathDenyPaths below.
+      ...(process.platform !== 'darwin' && scratchBytedcliMask ? {
+        maskHostBytedcliCredentials: scratchBytedcliMask,
+        hostBytedcliNativeReadOnlyPaths: scratchBytedcliNativePaths,
+      } : {}),
     });
     const scratchHostAuthorityDataDirs = [...new Set([
       scratchCanonical(scratchDataDir),
@@ -43723,9 +44042,24 @@ async function spawnCliBody(
         .filter((p): p is string => typeof p === 'string' && !!p)
         .map(p => scratchCanonical(p.replace(/^~(?=\/|$)/, scratchHome))),
     ])];
+    const scratchBytedcliDenyPaths = hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask).map(scratchCanonical);
+    const scratchNativeCandidates = scratchBytedcliNativePaths.map(scratchCanonical);
+    const scratchBytedcliNativeCarves = hostBytedcliNativeCarvesForDenyPaths(
+      scratchNativeCandidates,
+      scratchBytedcliDenyPaths,
+      scratchDeny,
+    );
+    const scratchNativeCandidateSet = new Set(scratchNativeCandidates);
+    const scratchNativeCarveSet = new Set(scratchBytedcliNativeCarves);
     // This session's own trigger-user identity files (under the sealed
     // cli-identity dir) must stay readable for the governed CLI / relay.
-    const scratchReadOnlyCarves = scratchSecrets.readOnlyCarvePaths.map(scratchCanonical);
+    // Native bytedcli files additionally respect every non-bytedcli deny,
+    // including operator scratchDenyPaths and botmux authority roots.
+    const scratchReadOnlyCarves = scratchSecrets.readOnlyCarvePaths.map(scratchCanonical)
+      .filter(p => !scratchNativeCandidateSet.has(p) || scratchNativeCarveSet.has(p));
+    const scratchNativeCowCarves = (scratchSecrets.nativeReadWriteCarvePaths ?? [])
+      .map(scratchCanonical)
+      .filter(p => scratchNativeCarveSet.has(p));
 
     scratchNativeCodexHome = nativeCodexHome;
     scratchNativeTraeHome = nativeTraeHome;
@@ -43786,6 +44120,8 @@ async function spawnCliBody(
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         denyPaths: scratchDeny,
+        subpathDenyPaths: scratchBytedcliDenyPaths,
+        subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
         readOnlyPaths: traexSpawnLeaseContext?.lease.snapshot.snapshot ? [traexSpawnLeaseContext.lease.snapshot.dir] : [],
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
@@ -43840,6 +44176,7 @@ async function spawnCliBody(
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         childEnvForce: { CODEX_HOME: nativeCodexHome, TRAE_HOME: nativeTraeHome },
         readOnlyCarvePaths: scratchReadOnlyCarves,
+        readWriteCarvePaths: scratchNativeCowCarves,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
       });
       if (!prepared.ok) {
@@ -44657,6 +44994,11 @@ async function spawnCliBody(
     }
     const spawnBackend = backend;
     const spawnCliBin = cliAdapter.resolvedBin;
+    if (cfg.cliId === 'codex' && !cfg.adoptMode && !cfg.codexRpcInput
+      && !cfg.existingAppServerEndpoint && !willReattachPersistent) {
+      const binding = workerSessionEventScope?.contextBinding();
+      if (binding) binding.configuredExecutable = captureConfiguredCodexExecutable(cfg.cliRuntime, spawnCliBin);
+    }
     if (spawnGeneration !== cliSpawnGeneration) {
       // The reservation belongs to a superseded generation; drop it before it
       // can exec anything, then let the caller treat this as a normal abort.
@@ -45504,10 +45846,12 @@ async function spawnCliBody(
   lastSpawnCodexLauncherActive = codexLauncherActive;
   lastSpawnCodexLauncherPid = undefined;
   codexOwnershipAttestationPending = false;
-  // Only an explicitly configured Codex-compatible runtime narrows the comm
-  // match to a renamed binary; official/legacy shapes keep the static map.
-  const codexFilterExecutable = cfg.cliId === 'codex' && cfg.cliRuntime?.source === 'configured'
-    ? cfg.cliRuntime.executable
+  // Node launch scripts use the native Codex leaf in this spawn's tree;
+  // renamed configured binaries retain their exact leaf match.
+  const codexFilterExecutable = cfg.cliId === 'codex'
+    ? managedCodexLeafExecutable(cfg.cliRuntime && {
+        ...cfg.cliRuntime, executable: cliAdapter?.resolvedBin ?? cfg.cliRuntime.executable,
+      })
     : undefined;
   lastSpawnCodexExecutable = codexFilterExecutable;
   const startTraexLauncherPidResolve = (launcherPid: number): void => {
@@ -46292,7 +46636,14 @@ async function spawnCliBody(
       mojoRetiredBoundaryPending = true;
     }
     try {
-      deliverRemoteTurnFinal(text, turnId, hostContext?.linkRefMode);
+      deliverRemoteTurnFinal(
+        text,
+        turnId,
+        hostContext?.linkRefMode,
+        turnId && observedBackend.acknowledgeFinal
+          ? acknowledgeRemoteFinalWhenPersisted(observedBackend, turnId)
+          : undefined,
+      );
     } catch (err) {
       log(`Remote final bridge failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -46306,6 +46657,21 @@ async function spawnCliBody(
       );
     }
   }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
+  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
+    if (fatalWorkerErrorPending || backend !== observedBackend) return;
+    log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
+    try {
+      deliverRemoteTurnFinal(
+        final.content,
+        final.turnId,
+        undefined,
+        acknowledgeRemoteFinalWhenPersisted(observedBackend, final.turnId, true),
+        true,
+      );
+    } catch (err) {
+      log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }));
   backend.onOutboundMessage?.(bindSessionExecutionEvent(async (message, hostContext) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) {
       return {
@@ -46324,7 +46690,7 @@ async function spawnCliBody(
         message: 'The backend generation that requested this session tool is no longer active.',
       };
     }
-    return deliverRemoteRunnerSessionTool(operation);
+    return deliverRemoteRunnerSessionTool(operation, hostContext?.attachmentTransfer);
   }, args => ({ turnId: args[0].turnId, origin: args[1]?.sessionOrigin })));
   backend.onTurnRecovered?.(bindSessionExecutionEvent(async (turn) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) return;
@@ -46359,10 +46725,11 @@ async function spawnCliBody(
       // Publish the recovery identity before the first await so a cancellation
       // during host-context restoration fails closed instead of reporting a
       // merely queued opening.
-      remoteRunnerRecoveredTurnIdentity = {
+      const recoveredIdentity = {
         turnId: turn.turnId,
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
       };
+      remoteRunnerRecoveredTurnIdentity = recoveredIdentity;
       const restoredLinkRefMode = await restoreLinkRefModeThroughHost({
         turnId: turn.turnId,
         ...(turn.dispatchAttempt !== undefined
@@ -46374,53 +46741,69 @@ async function spawnCliBody(
         log(`Ignored recovered remote turn cancelled during host restore ${turn.turnId.substring(0, 12)}`);
         return;
       }
+      let recoveredContextInstalled = false;
+      const installRecoveredTurnState = (): void => {
+        recoveredContextInstalled = true;
+        currentBotmuxLinkRefMode = restoredLinkRefMode;
+        rememberTurnLinkRefMode(turn.turnId, turn.dispatchAttempt, restoredLinkRefMode);
+        // Only receiver attempts participate in the durable HOL protocol. An
+        // ordinary primary Lark turn has no dispatchAttempt; its recovered-turn
+        // fence below still blocks startup readiness until the provider settles,
+        // but must not arm a latch that only an attempt-bearing terminal can
+        // release.
+        currentTurnSteerPromoted = false;
+        markActiveTurnStarted({
+          turnId: turn.turnId,
+          dispatchAttempt: turn.dispatchAttempt,
+          trustedCaller: turn.trustedCaller,
+        });
+        if (typeof turn.startedAtMs === 'number' && Number.isFinite(turn.startedAtMs) && turn.startedAtMs >= 0) {
+          const clampedStartedAtMs = Math.min(turn.startedAtMs, Date.now());
+          turnExecutionClock.start(turn.turnId, turn.dispatchAttempt, clampedStartedAtMs);
+          send({
+            type: 'turn_execution_started',
+            turnId: turn.turnId,
+            ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+            startedAtMs: clampedStartedAtMs,
+          });
+        }
+        acknowledgeTurnInputCommitted(
+          turn.turnId,
+          turn.dispatchAttempt,
+          turn.dispatchAttempt !== undefined && turn.turnId.startsWith('om_')
+            ? true
+            : undefined,
+          undefined,
+          true,
+          turn.startedAtMs,
+        );
+        workerSessionEventScope?.recordSubmission(turn.turnId, turn.dispatchAttempt);
+        const recoveredQueue = reconcileRemoteRecoveredTurnQueue(
+          pendingMessages,
+          recoveredIdentity,
+          lastInitConfig,
+        );
+        if (recoveredQueue.remaining.length !== pendingMessages.length) {
+          pendingMessages.splice(0, pendingMessages.length, ...recoveredQueue.remaining);
+        }
+        for (const token of recoveredQueue.matchedTokens) {
+          if (recoveredQueue.matchedInitTurn
+            && !initPromptMaterialized
+            && token === lastInitConfig?.queuedActivationToken) {
+            continue;
+          }
+          acknowledgeQueuedActivationToken(token, sessionId);
+        }
+        publishSandboxRelayCapability();
+      };
       if (!observedBackend.setRecoveredTurnHostContext?.(
         turn.turnId,
         { ...(restoredLinkRefMode ? { linkRefMode: restoredLinkRefMode } : {}), sessionOrigin: workerSessionEventScope?.origin(turn.turnId, turn.dispatchAttempt) },
+        installRecoveredTurnState,
       )) {
         throw new Error('recovered turn host context is no longer installable');
       }
-      currentBotmuxLinkRefMode = restoredLinkRefMode;
-      rememberTurnLinkRefMode(turn.turnId, turn.dispatchAttempt, restoredLinkRefMode);
-      // Only receiver attempts participate in the durable HOL protocol. An
-      // ordinary primary Lark turn has no dispatchAttempt; its recovered-turn
-      // fence below still blocks startup readiness until the provider settles,
-      // but must not arm a latch that only an attempt-bearing terminal can
-      // release.
-      currentTurnSteerPromoted = false;
-      markActiveTurnStarted({
-        turnId: turn.turnId,
-        dispatchAttempt: turn.dispatchAttempt,
-        trustedCaller: turn.trustedCaller,
-      });
-      acknowledgeTurnInputCommitted(
-        turn.turnId,
-        turn.dispatchAttempt,
-        turn.dispatchAttempt !== undefined && turn.turnId.startsWith('om_')
-          ? true
-          : undefined,
-      );
-      workerSessionEventScope?.recordSubmission(turn.turnId, turn.dispatchAttempt);
-      const recoveredQueue = reconcileRemoteRecoveredTurnQueue(
-        pendingMessages,
-        remoteRunnerRecoveredTurnIdentity,
-        lastInitConfig,
-      );
-      if (recoveredQueue.remaining.length !== pendingMessages.length) {
-        pendingMessages.splice(0, pendingMessages.length, ...recoveredQueue.remaining);
-      }
-      for (const token of recoveredQueue.matchedTokens) {
-        // When matching the in-progress init turn before init finishes ready +
-        // publishRuntimeContract, let case 'init' emit the ACK post-ready so
-        // tail promotion never races the runtime binding.
-        if (recoveredQueue.matchedInitTurn
-          && !initPromptMaterialized
-          && token === lastInitConfig?.queuedActivationToken) {
-          continue;
-        }
-        acknowledgeQueuedActivationToken(token, sessionId);
-      }
-      publishSandboxRelayCapability();
+      if (!recoveredContextInstalled) installRecoveredTurnState();
       log(
         `Recovered provider-owned remote turn ${turn.turnId.substring(0, 12)} `
         + `generation=${turn.generation} attempt=${turn.dispatchAttempt ?? '-'}`,
@@ -46461,14 +46844,27 @@ async function spawnCliBody(
       mojoRetiredBoundaryPending = true;
     }
     const dispatchAttempt = turnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined;
-    send({
-      type: 'final_output',
-      content: failure.message,
-      lastUuid: turnId,
-      turnId,
-      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-      turnFailed: true,
-    });
+    const isRecoveredTurn = remoteRunnerRecoveredTurnInFlight && turnId === currentBotmuxTurnId;
+    const suppressFailureNotice = effectiveBackendType === 'remote-runner'
+      && shouldSuppressRemoteRunnerFailureNotice(failure);
+    // `cancelled` is a lifecycle terminal, not an assistant answer or failure.
+    // A failed/ambiguous terminal after a confirmed explicit final outbound
+    // delivery also suppresses the duplicate failure card.
+    if (failure.status !== 'cancelled' && !suppressFailureNotice) {
+      send({
+        type: 'final_output',
+        content: failure.message,
+        lastUuid: turnId,
+        turnId,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+        turnFailed: true,
+      });
+    } else if (suppressFailureNotice) {
+      log(
+        `Suppressed failure notice for turn ${turnId.substring(0, 12)} after confirmed final outbound `
+        + `${failure.finalOutboundMessageId ?? '-'}: ${failure.code}`,
+      );
+    }
     emitTurnTerminal(
       turnId,
       failure.status,
@@ -46476,6 +46872,16 @@ async function spawnCliBody(
       dispatchAttempt,
       undefined,
       failure.retryable,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        ...(isRecoveredTurn ? { recoveredRemoteTurn: true as const } : {}),
+        ...(suppressFailureNotice ? { failureAfterFinalDelivered: true as const } : {}),
+      },
     );
   }, args => ({ turnId: args[0].turnId, origin: args[0].sessionOrigin })));
   backend.onBackendState?.(bindSessionRuntimeCallback((state) => {
@@ -46484,13 +46890,71 @@ async function spawnCliBody(
     if (binding) void publishRuntimeContract(binding);
     send({ type: 'remote_backend_state', state });
   }));
+  backend.onOrphanReconciliationVerdict?.(bindSessionRuntimeCallback((verdict) => {
+    if (backend !== observedBackend) return;
+    send({ type: 'remote_orphan_verdict', verdict });
+  }));
   backend.onUsageSnapshot?.(bindSessionRuntimeCallback((usage) => {
     if (backend !== observedBackend) return;
     send({ type: 'remote_usage', usage });
   }));
+  backend.onStartupProgress?.(bindSessionRuntimeCallback((stage) => {
+    if (backend !== observedBackend) return;
+    send({
+      type: 'remote_startup_progress',
+      stage,
+      ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+    });
+  }));
+  backend.onActiveTurnAccepted?.(bindSessionRuntimeCallback(() => {
+    if (backend !== observedBackend) return;
+    if (backend.reportsStartupProgress?.() && !remoteRunnerRecoveredTurnInFlight) {
+      send({
+        type: 'remote_startup_progress',
+        stage: null,
+        ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
+        ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      });
+    }
+    if (pendingMessages[0]?.activeTurnSteer === true && !isFlushing) {
+      void flushPending();
+    }
+  }));
+  backend.onTurnNotice?.(bindSessionRuntimeCallback((notice) => {
+    if (backend !== observedBackend) return;
+    if (notice !== 'model_slow' && notice !== 'model_retrying') return;
+    send({
+      type: 'remote_turn_notice',
+      ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
+      notice,
+    });
+  }));
+  backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
+    if (backend !== observedBackend) return;
+    send({
+      type: 'remote_turn_activity',
+      ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
+      kind,
+    });
+  }));
+  backend.onTurnTodos?.(bindSessionRuntimeCallback((todos) => {
+    if (backend !== observedBackend) return;
+    send({
+      type: 'remote_turn_todos',
+      ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
+      todos,
+    });
+  }));
   backend.onReady?.(bindSessionRuntimeCallback(() => {
     if (backend !== observedBackend || fatalWorkerErrorPending) return;
     if (effectiveBackendType === 'remote-runner') {
+      const controls = backend.activeTurnControls?.();
+      send({
+        type: 'active_turn_controls',
+        steer: controls?.steer === true,
+        interrupt: controls?.interrupt === true,
+      });
       if (remoteRunnerRecoveredTurnInFlight && currentBotmuxTurnId) {
         log(`Remote runner ready with recovered turn ${currentBotmuxTurnId.substring(0, 12)} still active`);
         return;
@@ -51288,6 +51752,10 @@ function emitTurnTerminal(
     absorbedCoverage?: AbsorbedTurnCoverage;
     supersededFinalDelivered?: true;
   },
+  remoteMeta?: {
+    recoveredRemoteTurn?: true;
+    failureAfterFinalDelivered?: true;
+  },
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
@@ -51397,6 +51865,8 @@ function emitTurnTerminal(
       ...(mergedTurnMeta.absorbedCoverage ? { absorbedCoverage: mergedTurnMeta.absorbedCoverage } : {}),
     } : {}),
     ...(mergedTurnMeta?.supersededFinalDelivered ? { supersededFinalDelivered: true as const } : {}),
+    ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
+    ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };
   const scope = workerSessionEventScope;
   if (continuationFailure && scope) {
@@ -51578,6 +52048,9 @@ function acknowledgeTurnInputCommitted(
   turnId?: string,
   dispatchAttempt?: number,
   durablePrimaryInbox?: true,
+  activeTurnSteer?: true,
+  recoveredTurn?: true,
+  startedAtMs?: number,
 ): void {
   if (!turnId) return;
   if (universalOutputHandoff && lastInitConfig?.finalOutputHandoff?.admitNew && !lastInitConfig.finalOutputHandoff.frozenImOnly && lastInitConfig.larkAppId && process.env.SESSION_DATA_DIR) new TurnSendLedger(process.env.SESSION_DATA_DIR).enableHandoffFence({ larkAppId: lastInitConfig.larkAppId, sessionId: sessionId!, turnId, dispatchAttempt });
@@ -51587,6 +52060,11 @@ function acknowledgeTurnInputCommitted(
     turnId,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
+    ...(activeTurnSteer ? { activeTurnSteer: true } : {}),
+    ...(recoveredTurn ? { recoveredTurn: true } : {}),
+    ...(recoveredTurn && typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs >= 0
+      ? { startedAtMs }
+      : {}),
   });
 }
 
@@ -52501,6 +52979,14 @@ function publishLocalProcessAttestation(
     expectedCliProcStart?: string;
   } = {},
 ): boolean {
+  const scope = workerSessionEventScope;
+  const live = scope?.currentBinding(); const observer = scope?.contextBinding();
+  if (lastInitConfig?.cliId === 'codex' && lastInitConfig.cliRuntime?.source === 'configured'
+    && !lastInitConfig.adoptMode && !lastInitConfig.codexRpcInput && !lastInitConfig.existingAppServerEndpoint
+    && enginePid === undefined && scope && live && observer && observer !== live
+    && scope.bindingSharesCurrentProcess(observer.bindingId)) {
+    return scope.run(live, () => publishLocalProcessAttestation(cliPid, enginePid, opts));
+  }
   const previousCliAttestation = localAttestedCliProcess;
   const cliProcStart = cliPid ? readAttestedProcessStartIdentity(cliPid) : undefined;
   // Within one attested lifecycle, a changed live birth is a replacement, not
@@ -52854,11 +53340,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   // A promoted durable tail may bypass sendWorkerInput's explicit serial flag.
   // Normalize before the authority precheck so continuation inputs queue rather
   // than being rejected or adopted into the active turn on either IPC path.
-  const msg = received.type === 'message'
-    && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
-    && !received.queueAfterActiveTurn
-    ? { ...received, queueAfterActiveTurn: true as const }
-    : received;
+  // Dedicated physical bindings reuse the gated branch below. Older workers
+  // ignore the new type instead of mistaking an optional flag for full access.
+  const msg = received.type === 'runtime_contract_physical_assigned'
+    ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
+    : received.type === 'message'
+      && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
+      && !received.queueAfterActiveTurn
+      ? { ...received, queueAfterActiveTurn: true as const }
+      : received;
 
   switch (msg.type) {
     case 'request_next_step': {
@@ -53491,6 +53981,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             replyTurnId: msg.replyTurnId,
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,
+            ...(msg.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             linkRefMode: msg.linkRefMode,
             codexAppDispatchId: msg.codexAppDispatchId,
             queuedActivationToken: msg.queuedActivationToken,
@@ -53787,6 +54278,16 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'final_output_persisted': {
+      const pending = finalPersistAcks.get(msg.requestId);
+      if (!pending) break;
+      finalPersistAcks.delete(msg.requestId);
+      clearTimeout(pending.timer);
+      if (!msg.ok) log('Daemon did not persist the remote final; provider keeps its copy');
+      pending.resolve(msg.ok);
+      break;
+    }
+
     case 'codex_app_dispatch_persisted': {
       const pending = codexAppPendingDaemonAcks.get(msg.requestId);
       if (!pending) break;
@@ -53827,6 +54328,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (scope && !scope.bindingSharesCurrentProcess(msg.bindingId)) break;
       scope?.assign(msg.bindingId, msg.runtime);
       const assignedBinding = scope?.bindingById(msg.bindingId) ?? scope?.currentBinding();
+      const authorizationWasPending = assignedBinding?.authorizationPending === true;
+      if (assignedBinding) assignedBinding.authorizationPending = msg.physicalOnly === true;
+      if (msg.physicalOnly) {
+        holdDeferredSessionReadyForAuthorization();
+        break;
+      }
       const continuation = msg.continuation;
       if (continuation?.status === 'approved') {
         const state = msg.admissionStates?.find(value => value.ref.executionId === continuation.execution.executionId
@@ -53872,6 +54379,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ? (msg.admissionStates ?? []).find(state => state.ref.executionId === resumedExecution.executionId)
           : undefined;
         const alreadyPublishedForExecution = !!resumedExecution
+          && publishedOriginContractScope?.contractGranted === true
           && publishedOriginContractScope?.bindingId === assignedBinding.bindingId
           && (publishedOriginContractScope.executionId ?? publishedOriginContractScope.execution?.executionId) === resumedExecution.executionId;
         const resumedTerminal = !!resumedState && ['succeeded', 'failed', 'cancelled'].includes(resumedState.phase);
@@ -53893,7 +54401,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const republishOrigin = !!resumedExecution && hasLiveTurnCapability && !alreadyPublishedForExecution;
         if (resumedExecution && !resumedTerminal && (replayExecutionStart || republishOrigin)) {
           scope.run(assignedBinding, () => {
-            if (republishOrigin) publishSandboxRelayCapability();
+            if (republishOrigin) publishSandboxRelayCapability({ contractGranted: true });
             if (replayExecutionStart && deferredStart) {
               pendingTurnExecutionStart = undefined;
               // Screen timers started during init have no captured binding. The
@@ -53926,7 +54434,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         stopBridgeWatcher(); stopScreenshotLoop(); killCli();
         if (processesStopped) await settleTraexLeasesForShutdown();
         if (!closeUnderWay) armRetiredRuntimeExit(msg.bindingId);
-      } else if (continuation) void flushPending();
+      } else if (continuation || authorizationWasPending) void flushPending();
       // The host decided which restored executions this binding may observe;
       // release the ones it did not grant instead of waiting for the deadline.
       const observerDecided = msg.observerDecision === true && (!scope || scope.currentBinding()?.bindingId === msg.bindingId)
@@ -54232,6 +54740,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             linkRefMode: msg.linkRefMode,
             codexAppDispatchId: msg.codexAppDispatchId,
             ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
+            ...(msg.activeTurnSteer ? { activeTurnSteer: true } : {}),
+            ...(msg.steerSenderOpenId ? { steerSenderOpenId: msg.steerSenderOpenId } : {}),
             ...(msg.atMostOnce ? { atMostOnce: true } : {}),
             queuedActivationToken: msg.queuedActivationToken,
             replyTurnId: msg.replyTurnId,
@@ -54451,6 +54961,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'raw_input': {
+      if (workerSessionEventScope?.currentBinding()?.authorizationPending) {
+        freshnessInputQueue.enqueueRaw(msg);
+        break;
+      }
       const rawSubmissionGate = workerSessionEventScope?.inspectSubmissionGate?.(
         msg.turnId,
         undefined,
@@ -55311,6 +55825,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'stop_active_turn': {
+      await handleStopActiveTurn(msg.requestId, msg.deadline, msg.issuedAt);
+      break;
+    }
+
     case 'refresh_screen': {
       // The daemon only offers manual refresh on a screenshot-mode card, so
       // landing here in another mode means the display-mode re-sync was lost —
@@ -55496,6 +56015,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       log('Transfer detach requested');
       cancelRetiredRuntimeExit();
       stopScreenshotLoop();
+      // Ask an idle Remote Runner to detach cleanly before SIGTERM teardown so
+      // provider-side cleanup runs; a busy runner refuses immediately and falls
+      // through to normal killCli().
+      const runnerDetach = await detachIdleRemoteRunnerForTransfer(effectiveBackendType, backend);
+      if (runnerDetach.kind !== 'skipped') {
+        log(`Transfer runner detach: ${runnerDetach.kind}${
+          runnerDetach.kind === 'refused' ? ` (${runnerDetach.error})` : ''}`);
+      }
       // Transfer keeps the logical session alive. The daemon starts its
       // replacement on the new routing anchor only after this worker ACKs the
       // observer detach and exits. `killCli()` deliberately calls backend.kill()
@@ -55563,7 +56090,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         shutdownDetachRequestId = msg.requestId;
         shutdownDetachPhase = 'preparing';
         try {
-          result = await backend?.prepareShutdownDetach?.(msg.drainTimeoutMs)
+          result = await backend?.prepareShutdownDetach?.(msg.drainTimeoutMs, msg.operationTimeoutMs)
             ?? { ok: false, taskId: null, error: 'shutdown_detach_unsupported' };
         } catch (err) {
           result = {
@@ -55621,7 +56148,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       log(`Remote shutdown detach aborted (${msg.requestId})`);
       let result: SessionShutdownDetachResult;
       try {
-        result = await backend?.abortShutdownDetach?.()
+        result = await backend?.abortShutdownDetach?.(msg.operationTimeoutMs)
           ?? { ok: false, taskId: null, error: 'shutdown_abort_unsupported' };
       } catch (err) {
         result = {
@@ -55790,7 +56317,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 type DeferredSessionReady = {
   msg: Extract<DaemonToWorker, { type: 'session_ready' }>;
   handle: unknown;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 };
 const deferredSessionReady: DeferredSessionReady[] = [];
 
@@ -55815,9 +56342,23 @@ function deferSessionReadyUntilRuntimeAssigned(msg: DeferredSessionReady['msg'],
   const entry: DeferredSessionReady = { msg, handle, timer: setTimeout(() => {
     if (takeDeferredSessionReady(entry)) log('Dropped deferred session_ready: runtime contract assignment timed out');
   }, 5_000) };
-  entry.timer.unref?.();
+  entry.timer?.unref?.();
   deferredSessionReady.push(entry);
+  holdDeferredSessionReadyForAuthorization();
   log(`Deferred session_ready until runtime contract assignment (runtime=${msg.sessionCommand?.runtime?.runtimeId.slice(0, 8) ?? '?'})`);
+}
+
+function holdDeferredSessionReadyForAuthorization(): void {
+  const scope = workerSessionEventScope;
+  const current = scope?.currentBinding();
+  if (!scope || !current?.authorizationPending) return;
+  for (const entry of deferredSessionReady) {
+    const runtime = entry.msg.sessionCommand?.runtime;
+    const previous = runtime && scope.bindingForRuntime(runtime);
+    if (!previous || previous.physicalId !== current.physicalId) continue;
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+  }
 }
 
 /** Re-evaluate a deferred hook only against the LIVE binding. The host judged
@@ -55826,11 +56367,14 @@ function deferSessionReadyUntilRuntimeAssigned(msg: DeferredSessionReady['msg'],
 function replayDeferredSessionReady(): void {
   const scope = workerSessionEventScope;
   const current = scope?.currentBinding();
-  if (!scope || !current?.runtime) return;
+  if (!scope || !current?.runtime || current.authorizationPending) return;
   for (const entry of [...deferredSessionReady]) {
     const context = entry.msg.sessionCommand;
     const previous = context?.runtime ? scope.bindingForRuntime(context.runtime) : undefined;
-    if (!context?.runtime || !previous || previous.physicalId !== current.physicalId) continue;
+    if (!context?.runtime || !previous || previous.physicalId !== current.physicalId) {
+      if (entry.timer === undefined) takeDeferredSessionReady(entry);
+      continue;
+    }
     const sessionCommand = { ...context, runtime: current.runtime };
     if (!admitSessionCommand('session_ready', sessionCommand, current.runtime).allowed) continue;
     if (takeDeferredSessionReady(entry)) dispatchDaemonMessage({ ...entry.msg, sessionCommand }, entry.handle);
@@ -55845,6 +56389,10 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   const msg = raw as DaemonToWorker;
   if (!msg || typeof msg !== 'object') return;
   const binding = workerSessionEventScope?.currentBinding();
+  if (msg.type === 'session_ready' && binding?.authorizationPending) {
+    deferSessionReadyUntilRuntimeAssigned(msg, handle);
+    return;
+  }
   if (workerSessionEventScope && msg.type !== 'init') {
     const admission = admitSessionCommand(msg.type, msg.sessionCommand, binding?.runtime ?? binding?.proposedRuntime, msg.type === 'restart' ? msg.attemptId : undefined);
     if (!admission.allowed) {
