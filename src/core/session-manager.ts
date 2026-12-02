@@ -72,7 +72,7 @@ import {
   probePersistentBackendTarget,
   probePersistentBackendTargets,
   persistentBackendTargetKey,
-  killPersistentBackendTarget,
+  killOwnedPersistentBackendTarget,
   isRemoteBackendType,
   type PersistentBackendType,
 } from './persistent-backend.js';
@@ -546,7 +546,7 @@ async function closeActiveSessionIfCliMismatch(ds: DaemonSession): Promise<CliMi
     const target = persistentBackendTargetForSession(ds)!;
     logger.warn(`[${tag}] CLI mismatch (session=${mismatch.sessionCli}, bot=${mismatch.botCli}), closing active session and killing ${backendType} ${target.sessionName}${target.backendType === 'herdr' && target.agentName ? `/${target.agentName}` : ''}`);
     try {
-      killPersistentBackendTarget(target, ds.session.sessionId);
+      killOwnedPersistentBackendTarget(target, ds.session);
     } catch (err) {
       // ZMX and hc destruction is deliberately identity-verified and can fail on
       // an inconclusive probe or a generation change. Never close the persisted
@@ -4072,7 +4072,7 @@ export async function restoreActiveSessions(
         const backendType = getSessionPersistentBackendType(ds);
         if (backendType) {
           try {
-            killPersistentBackendTarget(persistentBackendTargetForSession(ds)!, session.sessionId);
+            killOwnedPersistentBackendTarget(persistentBackendTargetForSession(ds)!, session);
           } catch (err) {
             // Keep the row active when destruction cannot be proved. Closing it
             // would strand a possibly-live hidden run with no ownership record;

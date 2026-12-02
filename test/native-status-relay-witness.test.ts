@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 import { isCurrentNativeStatusRelayImage, readNativeStatusRelayImageIdentity } from '../src/core/native-program-status-relay.js';
+import { killOwnedPersistentBackendTarget } from '../src/core/persistent-backend.js';
+import { EXACT_TMUX_PANE_ACCEPTED, EXACT_TMUX_PANE_REFUSED } from '../src/adapters/backend/tmux-exact-pane-guard.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import {
   captureNativeStatusRelayWitness,
@@ -116,5 +118,60 @@ describe('native relay witness', () => {
     expect(verifyNativeStatusRelayWitness({ ...witness, bootId: '11110000-0000-0000-0000-000000000000' }, owner)).toBe(false);
     vi.mocked(readProcessStartIdentity).mockReturnValue('29292');
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+  });
+});
+
+function missingTmuxSession(): never {
+  throw Object.assign(new Error('tmux has-session failed'), {
+    status: 1, stderr: "can't find session: =bmx-fixture",
+  });
+}
+
+describe('workerless native relay teardown', () => {
+  it('kills only the witnessed session on the absolute socket after the in-queue pane proof', () => {
+    const witness = durable();
+    vi.mocked(execFileSync)
+      .mockReturnValueOnce(answer(witness))
+      .mockReturnValueOnce(`${EXACT_TMUX_PANE_ACCEPTED}\n`)
+      .mockImplementationOnce(missingTmuxSession);
+    killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness });
+    expect(execFileSync).toHaveBeenNthCalledWith(2, 'tmux', [
+      '-S', witness.route.socketPath, '-N', 'if-shell', '-F', '-t', '%7',
+      expect.stringContaining('#{==:#{pane_pid},114}'), expect.stringContaining('"kill-session" "-t" "\\0445"'),
+      expect.stringContaining(EXACT_TMUX_PANE_REFUSED),
+    ], expect.any(Object));
+    expect(execFileSync).toHaveBeenNthCalledWith(3, 'tmux', [
+      '-u', '-S', witness.route.socketPath, 'has-session', '-t', '=bmx-fixture',
+    ], expect.any(Object));
+  });
+
+  it('rejects a replaced pane in the same tmux queue without falling back to a name-only kill', () => {
+    const witness = durable();
+    vi.mocked(execFileSync).mockReturnValueOnce(answer(witness)).mockReturnValueOnce(`${EXACT_TMUX_PANE_REFUSED}\n`);
+    expect(() => killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness }))
+      .toThrow('Could not confirm guarded native tmux teardown');
+    expect(execFileSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts an old checkpoint only if its relay is gone and the exact session is absent', () => {
+    const witness = durable();
+    vi.mocked(readLinuxBootIdentity).mockReturnValue('12340000-0000-0000-0000-000000000000');
+    vi.mocked(execFileSync).mockImplementationOnce(missingTmuxSession);
+    killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness });
+    expect(execFileSync).toHaveBeenCalledExactlyOnceWith('tmux', [
+      '-u', '-S', witness.route.socketPath, 'has-session', '-t', '=bmx-fixture',
+    ], expect.any(Object));
+    // A replacement using the same name has no teardown authority.
+    expect(() => killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness }))
+      .toThrow('Could not verify the recorded native tmux pane for teardown');
+    expect(execFileSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses teardown when the recorded relay birth is still alive in a different session', () => {
+    const witness = durable();
+    vi.mocked(execFileSync).mockReturnValueOnce(answer(witness, [0, 114, '%7', 112, '$9', 'moved-session']));
+    expect(() => killOwnedPersistentBackendTarget(owner.target, { ...owner, nativeStatusRelayWitness: witness }))
+      .toThrow('Could not verify the recorded native tmux pane for teardown');
+    expect(execFileSync).toHaveBeenCalledTimes(1);
   });
 });
