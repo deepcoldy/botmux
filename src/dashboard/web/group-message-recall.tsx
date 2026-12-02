@@ -69,7 +69,9 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
     const origin = topicOrigin.current;
     const returning = returnToOrigin.current && !threadRootId && available && origin?.chatId === props.chatId && origin.appId === appId;
     returnToOrigin.current = false;
-    if (!available || !threadRootId) topicOrigin.current = null;
+    // tab 切换只通过 hidden 隐藏面板、不卸载组件，active 变 false 时不能丢掉返回游标；
+    // 只有真正离开话题视图（threadRootId 清空）后才清理 origin。
+    if (!threadRootId) topicOrigin.current = null;
     void load(false, returning ? origin.token : '', returning ? origin.messageId : '');
     return () => { generation.current++; request.current?.abort(); };
   }, [props.chatId, appId, threadRootId, props.active, props.disabled, botAvailable, refresh]);

@@ -156,3 +156,34 @@ it('keeps a removed root absent after returning and ignores its former selection
   expect(other.props.checked).toBe(false);
   expect(recallButton().props.disabled).toBe(true);
 });
+
+it('keeps the origin page cursor across tab hide/show while the thread view stays open', async () => {
+  const path = '/api/groups/oc_group/messages/cli_bot?';
+  const root = { ...message('root_2'), hasThread: true };
+  const page = (rows: GroupRecallMessage[], pageToken = '') =>
+    response({ ok: true, messages: rows, hasMore: !!pageToken, pageToken });
+  fetchMock
+    .mockResolvedValueOnce(page([message('recent')], 'p2+/='))
+    .mockResolvedValueOnce(page([root], 'p3'))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([root], 'p3'));
+  await render();
+  const click = async (key: string) => {
+    const button = renderer.root.findAllByType('button').find(node => node.children.join('') === tr(key))!;
+    await act(async () => button.props.onClick());
+  };
+  await click('groups.recallMore');
+  await click('groups.recallThread');
+  // 父页面用 hidden 属性切换群管理 tab，面板不卸载，只把 active 置 false 再置回 true。
+  await act(async () => renderer.update(React.createElement(GroupMessageRecall, { ...props, active: false })));
+  await act(async () => renderer.update(React.createElement(GroupMessageRecall, { ...props, active: true })));
+  await click('groups.recallBack');
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    path,
+    path + 'pageToken=p2%2B%2F%3D',
+    path + 'threadRootId=root_2',
+    path + 'threadRootId=root_2',
+    path + 'pageToken=p2%2B%2F%3D',
+  ]);
+});

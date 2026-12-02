@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 
+// 非文本断言：读取 src/dashboard/web/design-tokens.css 与 style.css 作为真实样式夹具交给 Chromium 渲染，用例不断言 CSS 文本。
 it('returns keyboard focus to the same topic, clears selection and never shares its cursor with another bot', async () => {
   const compiled = await build({
     stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
