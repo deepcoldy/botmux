@@ -7,7 +7,8 @@ import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import {
   createDurableScheduleCoordinator,
-  scheduleOccurrenceKey,
+  durableUntilDoneTerminalKey,
+  durableScheduleFireKey,
 } from '../src/services/durable-schedule-coordinator.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -396,6 +397,120 @@ describe('durable schedule lifecycle settlement', () => {
     }
   });
 
+  it('keeps a manual pause when an in-flight repeat cursor responds', async () => {
+    installBoth(task({ repeat: { times: 2, completed: 0 } }));
+    vi.setSystemTime(START + 60_000);
+    const plannedNext = new Date(START + 120_000).toISOString();
+    let release!: () => void;
+    let claimCalls = 0;
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    useReplica('a');
+    scheduler.setDurableScheduleGate({
+      claimOccurrence: async () => {
+        claimCalls += 1;
+        markEntered();
+        await held;
+        return {
+          kind: 'repeat_state',
+          state: {
+            version: 1, type: 'botmux.schedule-repeat-state', larkAppId: APP, taskId: 'task-lifecycle',
+            completed: 1, exhausted: false, settledAt: START + 60_000, plannedNextRunAt: plannedNext,
+          },
+        };
+      },
+      settleOccurrence: input => coords.a.settleOccurrence(input),
+    });
+    const ticking = scheduler.runSchedulerTickNow();
+    await entered;
+    expect(scheduler.disableTask('task-lifecycle')).toBe(true);
+    release();
+    await ticking;
+    expect(claimCalls).toBe(1);
+    expect(local('a')).toMatchObject({
+      enabled: false,
+      disabledReason: 'manual',
+      repeat: { completed: 1 },
+      nextRunAt: plannedNext,
+    });
+    vi.setSystemTime(plannedNext);
+    await tick('a');
+    expect(local('a')).toMatchObject({ enabled: false, disabledReason: 'manual' });
+  });
+
+  it('publishes a newer operator done behind an in-flight expired write', async () => {
+    const expired = task({
+      enabled: false,
+      disabledReason: 'once_completed',
+      nextRunAt: undefined,
+      untilDone: {
+        status: 'expired', attempts: 1, deadline: new Date(START - 5_000).toISOString(),
+        expiredAt: new Date(START).toISOString(),
+      },
+    });
+    installBoth(expired);
+    let calls = 0;
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    useReplica('a');
+    scheduler.setDurableScheduleGate({
+      claimOccurrence: input => coords.a.claimOccurrence(input),
+      settleOccurrence: input => coords.a.settleOccurrence(input),
+      publishUntilDoneTerminal: async input => {
+        calls += 1;
+        if (calls === 1) { markStarted(); await held; }
+        return coords.a.publishUntilDoneTerminal(input);
+      },
+    });
+    scheduler.startScheduler();
+    await started;
+    scheduler.stopScheduler();
+    expect(scheduler.completeTask('task-lifecycle', 'newer operator completion')).toEqual({ ok: true, replay: false });
+    release();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    expect(calls).toBe(2);
+    const terminal = await store.readAuxiliaryState(durableUntilDoneTerminalKey(APP, 'task-lifecycle'));
+    expect(terminal?.value.untilDone).toMatchObject({ status: 'done', doneNote: 'newer operator completion' });
+  });
+
+  it('recovers a released closing compensation after admission response loss and restart', async () => {
+    const value = task({
+      nextRunAt: new Date(START - 2_000).toISOString(),
+      untilDone: { status: 'open', attempts: 1, deadline: new Date(START - 5_000).toISOString() },
+    });
+    installBoth(value);
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    let occurrenceKey = '';
+    useReplica('a');
+    scheduler.setDurableScheduleGate({
+      claimOccurrence: input => coords.a.claimOccurrence(input),
+      admitOccurrence: async input => {
+        occurrenceKey = input.occurrenceKey;
+        await coords.a.admitOccurrence(input); // committed, but the response is lost
+        return { kind: 'unavailable', reason: 'injected_response_loss' };
+      },
+      settleOccurrence: async () => ({ kind: 'unavailable', reason: 'injected_settlement_failure' }),
+    });
+    await scheduler.runSchedulerTickNow();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    expect(local('a')).toMatchObject({ lastStatus: 'skipped', untilDone: { status: 'open' } });
+    const admittedRecord = await store.readAuxiliaryState(durableScheduleFireKey(APP, 'task-lifecycle', occurrenceKey));
+    expect(admittedRecord?.value.admittedAt).toBeDefined();
+
+    scheduler.setDurableScheduleGate(null);
+    useReplica('a');
+    scheduler.startScheduler();
+    scheduler.stopScheduler();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    await tick('b');
+    expect(executions).toEqual(['b']);
+    expect(local('b')).toMatchObject({ enabled: false, untilDone: { status: 'expired' } });
+  });
+
   it('rolls back an unadmitted local running row during restart recovery without consuming repeat', async () => {
     const value = task({ repeat: { times: 2, completed: 0 } });
     installBoth(value);
@@ -492,7 +607,7 @@ describe('durable schedule lifecycle settlement', () => {
     }
   });
 
-  it('compensates a shared claim when local admission disappears before dispatch', async () => {
+  it('compensates a legacy claim paused between shared and local admission', async () => {
     installBoth(task({ repeat: { times: 1, completed: 0 } }));
     vi.setSystemTime(START + 60_000);
     const executions: Side[] = [];
@@ -513,7 +628,7 @@ describe('durable schedule lifecycle settlement', () => {
     });
     const ticking = scheduler.runSchedulerTickNow();
     await claimed;
-    scheduleStore.removeTask('task-lifecycle', APP);
+    expect(scheduler.disableTask('task-lifecycle')).toBe(true);
     release();
     await ticking;
     await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });

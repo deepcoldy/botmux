@@ -40,7 +40,7 @@
        - `conflict` → 读回赢家记录按 `already_claimed` 处理；
        - `occupied` / `stale_lease` / 存储异常 → **fail-closed** 返回 `unavailable`，不执行也不推进 `nextRunAt`，下一 tick 重试。
 3. **准入栅栏（`admitOccurrence`）**：生命周期赢家在本地 `claimRun` 后、任何 calendar/precondition/model dispatch 前写入 `admittedAt`。共享 claim 成功但本地准入因 pause/delete 等失败时发布未执行补偿（repeat 不计数、closing 释放重开）；准入写失败同样回滚为 skipped，绝不 dispatch。未准入记录超过 60s 才可被同行以 revision CAS 接管；已准入长 run 不按超时抢重。重启按 runId + plannedNext（一次性 untilDone 重建 deadline key）检查原记录：已准入才按中断 run 结算，未准入/已被 successor 取代则无计数回滚并重新观察。
-4. **原子结算（`settleOccurrence`）**：生命周期赢家在本地终态写入后，以原 occurrence key（重启时按 runId 分页找回）、同 key 短租约、`expectedRevision=已读 revision` 发布结算；记录 runId 不匹配时拒绝覆盖。repeat 先更新任务级游标，untilDone 终态同时写任务级终态 key。本地写成功而共享写失败会保留 pending，下个 tick 在新认领前等待重试，daemon 关闭前执行 best-effort flush；重启对终态做幂等补发。只有存储明确写成功或确认旧 run 已永久不适用才清除 pending。durable gate 下 legacy repeat 达次保留 disabled tombstone，避免本地删除后重启无法补发。
+4. **原子结算（`settleOccurrence`）**：生命周期赢家在本地终态写入后，以原 occurrence key（重启时按 runId 分页找回）、同 key 短租约、`expectedRevision=已读 revision` 发布结算；记录 runId 不匹配时拒绝覆盖。repeat 先更新任务级游标，untilDone 终态同时写任务级终态 key。本地写成功而共享写失败会保留 pending，下个 tick 在新认领前等待重试，daemon 关闭前执行 best-effort flush；重启对终态做幂等补发，released open + skipped 的 closing 补偿也在恢复范围内。只有存储明确写成功或确认旧 run 已永久不适用才清除 pending。同一任务的终态发布总是先记录最新输入，in-flight 旧写结束后立即续发新代，operator done 不被较早 expired 覆盖。durable gate 下 legacy repeat 达次保留 disabled tombstone，避免本地删除后重启无法补发。
 5. **人工强制触发（`manualRunRequested`）**：保留在收到请求的宿主本地执行语义，不与自动周期键冲突。
 6. **低频过期记录清理**：记录自带 `expiresAt`（默认 7 天保留期）；当协调存储提供可选 `deleteAuxiliaryState`（与 #4316 衔接）时，`claimOccurrence` 按 `gcIntervalMs`（默认 1 小时）机会式触发一次由 `auxiliary::schedule-fire::gc-lease` 串行保护的后台 `pruneExpiredClaims`，边扫描边按租约 + 重读 revision CAS 安全回收过期 claim；`lifecycle` 记录在未结算时一律不删，避免长期收尾 run 的 occurrence 被重新首写。
 

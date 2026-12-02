@@ -154,12 +154,14 @@ function startDurableTerminalPublication(
   if (!publish) return;
   const pendingKey = `${input.larkAppId}:${input.task.id}`;
   const publishingKey = `terminal:${pendingKey}`;
-  if (publishingDurableSettlements.has(publishingKey)) return;
+  // Always record the newest generation before checking the in-flight marker.
   pendingDurableTerminals.set(pendingKey, { gate, input });
+  if (publishingDurableSettlements.has(publishingKey)) return;
   publishingDurableSettlements.add(publishingKey);
   const publication = (async () => {
     const result = await publish.call(gate, input);
-    if (result.kind === 'published' || result.reason === 'terminal_mismatch') {
+    if ((result.kind === 'published' || result.reason === 'terminal_mismatch')
+      && pendingDurableTerminals.get(pendingKey)?.input === input) {
       pendingDurableTerminals.delete(pendingKey);
     }
   })().catch(error => {
@@ -167,6 +169,10 @@ function startDurableTerminalPublication(
   }).finally(() => {
     publishingDurableSettlements.delete(publishingKey);
     inFlightDurableSettlements.delete(publication);
+    const newest = pendingDurableTerminals.get(pendingKey);
+    if (newest && newest.input !== input) {
+      startDurableTerminalPublication(newest.gate, newest.input);
+    }
   });
   inFlightDurableSettlements.add(publication);
 }
@@ -202,7 +208,9 @@ export async function flushDurableScheduleSettlements(
 ): Promise<void> {
   if (options.awaitAdmissions) await Promise.all([...inFlightScheduleAdmissions]);
   retryPendingDurableSettlements();
-  await Promise.all([...inFlightDurableSettlements]);
+  while (inFlightDurableSettlements.size > 0) {
+    await Promise.all([...inFlightDurableSettlements]);
+  }
 }
 
 function finiteRepeatTimes(task: ScheduledTask): number | undefined {
@@ -224,7 +232,8 @@ function publishDurableSettlement(
   const recoveryDeadline = recoveryState?.deadline ? Date.parse(recoveryState.deadline) : Number.NaN;
   const recoveryLastRun = before.lastRunAt ? Date.parse(before.lastRunAt) : Number.NaN;
   const recoveryUntilDone = !!options.recovery && !!recoveryState
-    && (recoveryState.status !== 'open' || !!recoveryState.finalRetryAt)
+    && (recoveryState.status !== 'open' || !!recoveryState.finalRetryAt
+      || (before.lastStatus === 'skipped' && !recoveryState.finalRunId))
     && Number.isFinite(recoveryDeadline) && Number.isFinite(recoveryLastRun)
     && recoveryLastRun >= recoveryDeadline;
   if (!finalBefore && !repeatTimes && !recoveryUntilDone) return;
@@ -2231,13 +2240,13 @@ async function tick(): Promise<void> {
       }
       if (claimRes.kind === 'repeat_state') {
         mutateRuntimeTask(task.id, current => {
-          if (!finiteRepeatTimes(current)) return;
+          if (!finiteRepeatTimes(current) || current.lastStatus === 'running' || current.manualRunRequested) return;
+          if (current.lastRunAt && Date.parse(current.lastRunAt) > claimRes.state.settledAt) return;
           const completed = Math.max(current.repeat?.completed ?? 0, claimRes.state.completed);
           const exhausted = claimRes.state.exhausted || completed >= finiteRepeatTimes(current)!;
           return {
             ...current,
-            enabled: !exhausted,
-            disabledReason: exhausted ? 'once_completed' : current.disabledReason,
+            ...(exhausted ? { enabled: false, disabledReason: 'once_completed' as const } : {}),
             lastRunAt: new Date(claimRes.state.settledAt).toISOString(),
             nextRunAt: exhausted ? undefined : claimRes.state.plannedNextRunAt ?? current.nextRunAt,
             repeat: { ...current.repeat!, completed },
@@ -3329,7 +3338,7 @@ export function runNow(id: string): { ok: boolean; error?: string } {
     lastRunAt: executionContext.startedAt,
     nextRunAt: next ?? undefined,
     lastRunId: executionContext.runId,
-  }) : undefined;
+  }, undefined, { allowDisabled: true }) : undefined;
   const claimedTask = legacyClaim
     ? (legacyClaim.ok ? legacyClaim.task : undefined)
     : mutateRuntimeTask(id, current => current.lastStatus === 'running'
