@@ -61,6 +61,7 @@ import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
+import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
@@ -469,6 +470,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'WebTerminalInputController') return WebTerminalInputController;
+    if (key === 'TmuxPipeBackend') return TmuxPipeBackend;
     if (key === 'WebTerminalInputWireState') return WebTerminalInputWireState;
     if (key === 'webTerminalInputControllers' || key === 'webTerminalAttachInputs') {
       if (!dependencies.has(key)) dependencies.set(key, new Set());
