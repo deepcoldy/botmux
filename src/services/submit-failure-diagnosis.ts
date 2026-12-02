@@ -12,6 +12,7 @@ import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from './claude-transcript.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 
 export type SubmitFailureDiagnosisReason =
   | 'logged_out'        // 登录/鉴权门
@@ -261,10 +262,16 @@ export function decideSessionStartGatedSubmitWarning(state: {
       ? { warn: true, reason: 'session-start-never-reported' }
       : { warn: false, reason: 'session-start-pending' };
   }
-  if (state.nowMs - state.sessionStartAtMs < (state.graceMs ?? SUBMIT_POST_SESSION_START_GRACE_MS)) {
+  const graceMs = state.graceMs
+    ?? parseTestMsEnv('BOTMUX_TEST_SUBMIT_POST_SESSION_START_GRACE_MS')
+    ?? SUBMIT_POST_SESSION_START_GRACE_MS;
+  const minWaitMs = state.minWaitMs
+    ?? parseTestMsEnv('BOTMUX_TEST_SUBMIT_GATED_MIN_WAIT_MS')
+    ?? SUBMIT_GATED_MIN_WAIT_MS;
+  if (state.nowMs - state.sessionStartAtMs < graceMs) {
     return { warn: false, reason: 'post-session-start-grace' };
   }
-  if (waitedMs < (state.minWaitMs ?? SUBMIT_GATED_MIN_WAIT_MS)) return { warn: false, reason: 'min-wait' };
+  if (waitedMs < minWaitMs) return { warn: false, reason: 'min-wait' };
   return { warn: true, reason: 'record-missing-after-session-start' };
 }
 

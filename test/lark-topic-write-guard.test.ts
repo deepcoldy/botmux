@@ -251,3 +251,88 @@ describe('stop policy at the actual Lark write boundary', () => {
     expect(mocks.request.mock.calls.every(([input]) => input.method === 'GET')).toBe(true);
   });
 });
+
+describe('reply rejection callbacks at the SDK boundary', () => {
+  it('reports each SDK 429 before the next real gate attempt and does not report the successful reply', async () => {
+    const onReplyRejected = vi.fn();
+    const errors = ['first', 'second'].map(label => Object.assign(new Error(label), {
+      isAxiosError: true, response: { status: 429 },
+    }));
+    errors.forEach((error, index) => mocks.reply.mockImplementationOnce(async () => {
+      expect(onReplyRejected).toHaveBeenCalledTimes(index);
+      throw error;
+    }));
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .resolves.toBe('om_sent');
+    expect(mocks.reply).toHaveBeenCalledTimes(3);
+    expect(onReplyRejected.mock.calls).toEqual(errors.map(error => [error]));
+    expect(mocks.hook).toHaveBeenCalledOnce();
+  });
+
+  it('does not report beforeWrite refusals as SDK rejections', async () => {
+    const onReplyRejected = vi.fn();
+    const error = new Error('origin revoked');
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, {
+      beforeWrite: () => { throw error; }, onReplyRejected,
+    })).rejects.toBe(error);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it('does not report topic guard refusals as SDK rejections', async () => {
+    const onReplyRejected = vi.fn();
+    rootDeleted = true;
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toMatchObject({ code: 'TOPIC_SEND_BLOCKED' });
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it('does not report successful SDK replies', async () => {
+    const onReplyRejected = vi.fn();
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .resolves.toBe('om_sent');
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it.each(['SDK throw', 'business response'] as const)('preserves business 230049 for caller-side unknown classification after %s', async source => {
+    vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+    const onReplyRejected = vi.fn();
+    const sdkError = Object.assign(new Error('message being sent'), {
+      isAxiosError: true, response: { status: 400, data: { code: 230049 } },
+    });
+    if (source === 'SDK throw') mocks.reply.mockRejectedValueOnce(sdkError);
+    else mocks.reply.mockResolvedValueOnce({ code: 230049, msg: 'message being sent' });
+    const error = await replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected })
+      .then(() => undefined, error => error);
+    expect(error).toBeDefined();
+    expect(onReplyRejected).toHaveBeenCalledExactlyOnceWith(error);
+    if (source === 'SDK throw') expect(error).toBe(sdkError);
+    else expect(error).toMatchObject({ code: 230049 });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.hook).not.toHaveBeenCalled();
+  });
+
+  it('preserves an SDK 503 without classifying it as definitely not sent', async () => {
+    vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+    const onReplyRejected = vi.fn();
+    const error = Object.assign(new Error('unavailable'), { isAxiosError: true, response: { status: 503 } });
+    mocks.reply.mockRejectedValueOnce(error);
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toBe(error);
+    expect(onReplyRejected).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
+  it.each(['ordinary', 'retryable'] as const)('propagates a %s callback failure without making another SDK attempt', async kind => {
+    const callbackError = kind === 'ordinary' ? new Error('callback failed')
+      : Object.assign(new Error('callback failed'), { isAxiosError: true, response: { status: 429 } });
+    const onReplyRejected = vi.fn(() => { throw callbackError; });
+    mocks.reply.mockRejectedValueOnce({ isAxiosError: true, response: { status: 429 } });
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toBe(callbackError);
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(onReplyRejected).toHaveBeenCalledOnce();
+    expect(mocks.hook).not.toHaveBeenCalled();
+  });
+});

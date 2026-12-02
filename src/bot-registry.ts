@@ -1,5 +1,6 @@
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
+import type { WorkflowHumanGatePolicy } from './types.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -1492,7 +1493,7 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
-export interface BotConfig {
+export interface BotConfig extends WorkflowHumanGatePolicy {
   larkAppId: string;
   larkAppSecret: string;
   /**
@@ -1633,6 +1634,8 @@ export interface BotConfig {
   model?: string;
   /** Up to 50 extra model IDs for this bot’s configured CLI or gateway. */
   customModels?: string[];
+  /** Limit Feishu's model pickers for the configured runtime to customModels. */
+  customModelsOnly?: boolean;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
    * The first entry is the core model; later entries are capacity fallbacks.
    * Missing keeps the feature off. */
@@ -1691,6 +1694,10 @@ export interface BotConfig {
   /** Opt-in Codex model-capacity continuation. Missing/false is off. Each
    * admitted task may inject up to two recovery inputs into native history. */
   codexCapacityRecovery?: boolean;
+  /** Opt-in Codex continuation after a model-gateway/upstream 5xx (e.g. 503)
+   * or a dropped connection. Missing/false is off. Each admitted task may
+   * inject up to five recovery inputs into native history. */
+  codexTransientRecovery?: boolean;
   /** Experimental, off by default. When true, a structured-bridge failure
    * notice is not posted if this exact turn/attempt already delivered an
    * acknowledged explicit final. It trusts that final and does not compare it
@@ -2642,12 +2649,6 @@ export interface BotConfig {
    */
   chatManagerSharedTopic?: boolean;
   /**
-   * 群秘书（`/secretary on`）总开关。仅当显式为 true 时，群里才能用 `/secretary on|takeover`
-   * 把本 bot 设为群秘书，后台旁听与巡检才运行。默认（undefined/false）= 关闭，老用户行为不变；
-   * `/secretary off|status` 不被此开关阻断。
-   */
-  groupSecretaryEnabled?: boolean;
-  /**
    * 管家（决策看板）配置。仅 `enabled === true` 时本 bot 是管家：它的会话能用
    * `botmux board` 写看板，owner 在 Dashboard 提交的批次送进 `chatId` 群的 chat 级会话，
    * 该群里常驻一行 `<botmux_steward>` 提示。缺省 = 关，老用户行为不变。
@@ -3133,6 +3134,67 @@ export function getBot(larkAppId: string): BotState {
     throw new Error(`Bot not registered: ${larkAppId}`);
   }
   return state;
+}
+
+function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
+  return current.larkAppId === next.larkAppId
+    && current.larkAppSecret === next.larkAppSecret
+    && normalizeBrand(current.brand) === normalizeBrand(next.brand)
+    && (current.apiOnly === true) === (next.apiOnly === true);
+}
+
+/**
+ * Replace the registered config generation without replacing the object.
+ *
+ * Long-lived daemon closures retain the original `BotConfig` reference, so a
+ * sibling-replica CAS watcher must mutate that exact object in place. Feishu
+ * transport identity is deliberately immutable here: changing credentials,
+ * brand or apiOnly requires a daemon restart and may never be smuggled through
+ * a runtime config refresh.
+ */
+export function hotReloadBotConfigSnapshot(
+  larkAppId: string,
+  next: BotConfig,
+): { changedKeys: string[] } {
+  const state = getBot(larkAppId);
+  const current = state.config;
+  if (next.larkAppId !== larkAppId || !sameHotReloadIdentity(current, next)) {
+    throw new Error('bot_config_reload_identity_changed');
+  }
+  const parsedStatus = parsedNativeSubagentRuntimeStatus.get(next);
+  let normalizedRuntimeValue: NativeSubagentRuntimePolicy | undefined;
+  let runtimeNormalizationFailed = false;
+  if (next.cliId === 'traex') {
+    const normalizedRuntime = normalizeNativeSubagentRuntimePolicy(next.nativeSubagentRuntime);
+    if (normalizedRuntime.ok) normalizedRuntimeValue = normalizedRuntime.value;
+    else runtimeNormalizationFailed = true;
+  }
+  const nextRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
+    parsedStatus === 'invalid' && next.nativeSubagentRuntime === undefined
+      ? 'invalid'
+      : runtimeNormalizationFailed
+        ? 'invalid'
+        : normalizedRuntimeValue
+          ? 'valid'
+          : 'absent';
+  next.nativeSubagentRuntime = nextRuntimeStatus === 'valid'
+    ? normalizedRuntimeValue
+    : undefined;
+  const changedKeys = [...new Set([...Object.keys(current), ...Object.keys(next)])]
+    .filter(key => key !== 'larkAppSecret')
+    .filter(key => JSON.stringify((current as any)[key]) !== JSON.stringify((next as any)[key]))
+    .sort();
+  for (const key of Object.keys(current)) delete (current as any)[key];
+  Object.assign(current, JSON.parse(JSON.stringify(next)) as BotConfig);
+  parsedNativeSubagentRuntimeStatus.set(current, nextRuntimeStatus);
+  state.nativeSubagentRuntimeState = nextRuntimeStatus === 'valid'
+    ? { status: 'valid', policy: current.nativeSubagentRuntime! }
+    : { status: nextRuntimeStatus };
+  registerCodexInstanceBot(current);
+  if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
+    getTurnResultRuntime()?.clearBot(current.larkAppId);
+  }
+  return { changedKeys };
 }
 
 export function getBotClient(larkAppId: string): Lark.Client {
@@ -4824,6 +4886,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         }
       })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
+      codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
       noProgressNotify: entry.noProgressNotify === undefined ? undefined : normalizeNoProgressNotifyPolicy(entry.noProgressNotify),
       promptCache: (() => {
@@ -4883,6 +4946,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       model,
       customModels: normalizeCustomModels(entry.customModels),
+      customModelsOnly: entry.customModelsOnly === true || undefined,
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
       groupSerialInput: normalizeGroupSerialInput(entry.groupSerialInput),
@@ -5028,6 +5092,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
       p2pOpen: entry.p2pOpen === true || undefined,
       scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true || undefined,
+      workflowAutoApproveHumanGates: entry.workflowAutoApproveHumanGates === true || undefined,
       scheduleTalkerMaxTasks: typeof entry.scheduleTalkerMaxTasks === 'number'
         && Number.isInteger(entry.scheduleTalkerMaxTasks)
         && entry.scheduleTalkerMaxTasks >= 1 && entry.scheduleTalkerMaxTasks <= 100
@@ -5198,7 +5263,6 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,
       chatManagerSharedTopic: entry.chatManagerSharedTopic === true || undefined,
-      groupSecretaryEnabled: entry.groupSecretaryEnabled === true || undefined,
       // 非法的 steward 配置按关处理（不阻断 bot 启动）；Dashboard / /config 写入时已校验。
       steward: (() => {
         const parsed = normalizeStewardConfig(entry.steward);

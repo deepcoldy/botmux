@@ -1,13 +1,15 @@
 import type { PendingAsk, AskResult } from '../../core/ask-types.js';
 import { t, type Locale } from '../../i18n/index.js';
 import {
-  askEyebrow, askFooter, askForm, buildAskSettledBody, deadlineLine, optionControls, questionBlock, questionHeading,
+  askEyebrow, askFooter, askForm, buildAskSettledBody, deadlineLine, escapeQuestion, optionControls, questionBlock, questionHeading,
   submitButton, submittedByLine, type AskDensity,
 } from './ask-card-look.js';
 
 // Shared by standalone and inline cards. Choice changes stay client-side inside
 // ONE Card 2.0 form: no toggle callback/repaint may discard an unfinished input.
 const safe = (s: string) => s.replace(/[\\`*_[\]<>!~&]/g, c => `\\${c}`);
+// Standalone forms can be sent as new cards: preserve web links without activating Lark/HTML tags.
+const escapeFormPrompt = (text: string) => escapeQuestion(text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const plain = (content: string) => ({ tag: 'plain_text', content });
 
 export interface AskFormOptions {
@@ -16,6 +18,8 @@ export interface AskFormOptions {
   /** Limits each option description (the standalone card's byte budget). */
   descriptionCap?: number;
   density?: AskDensity;
+  /** Formats question prompt text (defaults to preserving web links with every tag inert). */
+  prompt?: (text: string) => string;
 }
 
 /**
@@ -27,6 +31,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   extras: AskFormOptions = {}): { elements: Array<Record<string, any>>; descriptionsTruncated: boolean } {
   const en = locale === 'en';
   const descriptionCap = extras.descriptionCap ?? Infinity;
+  const formatPrompt = extras.prompt ?? escapeFormPrompt;
   const total = ask.questions.length;
   const approvalDisclaimer = ask.answererOpenId ? ''
     : en ? 'Answering does not grant business approval.' : '作答不代表具备业务批准权。';
@@ -34,7 +39,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     const detail = result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
       : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
         : undefined;
-    const body = buildAskSettledBody(ask, result, { locale, prompt: safe, descriptionCap, valueCap, detail, density: extras.density });
+    const body = buildAskSettledBody(ask, result, { locale, prompt: formatPrompt, descriptionCap, valueCap, detail, density: extras.density });
     return { descriptionsTruncated: body.descriptionsTruncated, elements: [...body.elements, askFooter(result.kind === 'answered'
       ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale),
     result.kind === 'answered' ? [] : [approvalDisclaimer])] };
@@ -45,7 +50,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     const children: Array<Record<string, any>> = [];
     if (q.input) {
       children.push(askEyebrow(q, locale, q.input.required === false ? 'card.ask.how.optional' : 'card.ask.how.required'));
-      children.push(...questionHeading(safe(q.prompt), i, total));
+      children.push(...questionHeading(formatPrompt(q.prompt), i, total));
       // number uses text transport intentionally: validate decimals server-side
       // without coercion/precision loss or inventing a platform-specific widget.
       children.push({ tag: 'input', name: `q${i}`, input_type: q.input.type === 'number' ? 'text' : 'multiline_text',
@@ -53,7 +58,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
         placeholder: plain(q.input.placeholder ?? (q.input.type === 'number' ? (en ? 'Enter a number' : '请输入数值') : (en ? 'Enter your answer' : '请输入内容'))) });
     } else {
       children.push(askEyebrow(q, locale, q.multiSelect ? 'card.ask.how.multi' : 'card.ask.how.single'));
-      children.push(...questionHeading(safe(q.prompt), i, total));
+      children.push(...questionHeading(formatPrompt(q.prompt), i, total));
       const selected = new Set(ask.selections?.[i] ?? q.defaultSelectedKeys ?? []);
       const controls = optionControls(q, i, selected, locale, density, descriptionCap);
       descriptionsTruncated ||= controls.truncated;

@@ -38,5 +38,11 @@ describe('unknown business operations', () => {
     ['xpa', '--region', 'cn', 'auth', 'get-token'],
     ['codebase', 'mr', 'close', '1', '--repo', 'org/repo', '--profile', 'other'],
     ['codebase', 'mr', 'close', '1', '--repo', 'org/repo', '--unknown'],
+    // Region selectors stay closed on unregistered commands: the audit region
+    // is fixed to cn, so these cannot be carried (spaced and equals forms).
+    ['new-business', 'inspect', '--vregion', 'Mordor'],
+    ['new-business', 'inspect', '--vregion=Mordor'],
+    ['new-business', 'inspect', '--cloud-site', 'other'],
+    ['new-business', 'inspect', '--cloud-site=other'],
   ])('rejects controls or invalid registered parameters: %j', (...argv) => { expect(() => parse(argv as string[])).toThrow(); });
 });

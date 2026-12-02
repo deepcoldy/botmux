@@ -65,6 +65,19 @@ describe('private bounded CLI processes', () => {
     expect(cli.protectedPaths).not.toContain(targetB);
     expect(cli.stillCurrent()).toBe(true);
   });
+  it('ignores absent bun-run ancestor bin entries without adding them to the trusted child PATH', async () => {
+    const root = setup(), install = join(root, 'install'); mkdirSync(install);
+    const entry = join(install, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")');
+    const home = join(root, 'home'), cwd = join(root, 'cwd'); mkdirSync(home); mkdirSync(cwd);
+    const node = copyTrustedNodeExecutable(root), missing = join(root, 'unrelated-workspace', 'node_modules', '.bin');
+    const cli = await discoverBytedcliTrustedCli({candidates:[entry], installationRoots:[install], runtimeExecutable:node,
+      path:`${missing}:/usr/bin:/bin`, probeHome:home, probeCwd:cwd, signal:new AbortController().signal});
+    expect(cli.path.split(':')).not.toContain(missing);
+    expect(cli.prefixArgs).toEqual([entry]);
+    mkdirSync(missing, {recursive:true}); writeFileSync(join(missing, 'git'), 'untrusted helper');
+    expect(cli.stillCurrent()).toBe(true);
+    writeFileSync(entry, 'console.log("0.200.0")'); expect(cli.stillCurrent()).toBe(false);
+  });
   it('refuses a runtime with a global module search path outside the frozen installation closure before invoking the CLI', async () => {
     const root = setup(); const entry = join(root, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")');
     const node = copyTrustedNodeExecutable(root); let cliRan = false;

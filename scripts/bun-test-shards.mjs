@@ -1,21 +1,65 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
 
+const EXCLUDED_TEST_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
+
+/**
+ * Mirror vitest's unit include/exclude exactly: recursive test/spec TypeScript
+ * files, minus browser-e2e and explicit e2e files. The runner and the Vitest-only
+ * allowlist guard both use this collector so a new nested directory cannot be
+ * visible to one and invisible to the other.
+ */
+export function collectBunTestFiles(dir = 'test') {
+  const found = [];
+  const walk = current => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (EXCLUDED_TEST_DIRS.has(entry.name)) continue;
+        walk(full);
+      } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
+        found.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return found.map(file => file.split(sep).join('/')).sort();
+}
+
+/** Per-case results do not prove the file's remaining tests have finished. */
+export function createBunPostResultIdleMonitor(now = Date.now) {
+  let lastOutputAt = now();
+  let summarySeen = false;
+  let tail = '\n';
+  return {
+    noteOutput(text) {
+      lastOutputAt = now();
+      if (summarySeen) return;
+      const buffered = tail + text;
+      summarySeen = /\nRan \d+ tests? across \d+ files?\./.test(buffered);
+      tail = buffered.slice(-128);
+    },
+    timedOut(idleMs) {
+      return summarySeen && now() - lastOutputAt >= idleMs;
+    },
+  };
+}
+
 /** Runner flags must never reach `bun test`, whose sharding semantics differ. */
 export function parseBunRunnerArgs(argv) {
-  const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, extraArgs: [] };
+  const options = { selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: undefined, extraArgs: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-check') {
       options.selfCheck = true;
       continue;
     }
-    const flag = ['--shard', '--timings-output'].find(name => arg === name || arg.startsWith(`${name}=`));
+    const flag = ['--shard', '--timings-output', '--files-from'].find(name => arg === name || arg.startsWith(`${name}=`));
     if (!flag) {
       options.extraArgs.push(arg);
       continue;
@@ -25,6 +69,9 @@ export function parseBunRunnerArgs(argv) {
     if (flag === '--timings-output') {
       if (options.timingsOutput) throw new Error('duplicate --timings-output');
       options.timingsOutput = value;
+    } else if (flag === '--files-from') {
+      if (options.filesFrom) throw new Error('duplicate --files-from');
+      options.filesFrom = value;
     } else {
       if (options.shard) throw new Error('duplicate --shard');
       const match = /^(\d+)\/(\d+)$/.exec(value);
@@ -36,10 +83,37 @@ export function parseBunRunnerArgs(argv) {
       options.shard = { index, count };
     }
   }
-  if (options.selfCheck && (options.shard || options.timingsOutput)) {
-    throw new Error('--self-check cannot produce suite timings or select a shard');
+  if (options.selfCheck && (options.shard || options.timingsOutput || options.filesFrom)) {
+    throw new Error('--self-check cannot produce suite timings, select a shard, or use --files-from');
+  }
+  if (options.filesFrom && (options.shard || options.timingsOutput)) {
+    throw new Error('--files-from cannot be combined with --shard or --timings-output');
   }
   return options;
+}
+
+/**
+ * Filter a requested list of repo-relative test paths against the current
+ * runnable set (preserving deterministic sorted order and reporting skipped entries).
+ */
+export function selectBunTargetFiles(allRunnable, requestedFiles) {
+  const runnableSet = new Set(allRunnable);
+  const selected = [];
+  const skipped = [];
+  const seen = new Set();
+  for (const raw of requestedFiles) {
+    const normalized = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!normalized || normalized.startsWith('#') || seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (runnableSet.has(normalized)) {
+      selected.push(normalized);
+    } else {
+      skipped.push(normalized);
+    }
+  }
+  selected.sort();
+  skipped.sort();
+  return { selected, skipped };
 }
 
 /** Bootstrap with Node estimates until a complete Bun run supplies its own table. */

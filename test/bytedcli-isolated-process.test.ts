@@ -99,8 +99,12 @@ input:input&&input!=='--site'?fs.readFileSync(input).toString('base64'):null,hom
       worker: { pid: process.pid, killed: false }, localProcessAttestation: { backendType: 'pty', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
       managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'turn', identityTurnId: 'turn', trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_actor' }, preexistingProcessIdentities: [`${process.pid}:${start}`] } };
     let wire: any, lookups = 0;
+    // Model the registry's stable reference: config writes replace the object,
+    // repeated reads return the same one (authority recheck compares identity).
+    const triggerUserAuth = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor',
+      credentialSource: 'local', ...(botPolicy ? { bytedcliOperationPolicy: botPolicy } : {}) };
     const broker = new BytedcliBroker({ authority: (sessionId, peer, op, context) => resolveBytedcliAuthority({ daemonBootId: 'boot', dataDir: root,
-      findSession: id => id === 'session' ? ds : undefined, policy: () => ({ enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor', credentialSource: 'local', bytedcliOperationPolicy: botPolicy }),
+      findSession: id => id === 'session' ? ds : undefined, policy: () => triggerUserAuth,
       contains: () => true, canTalk: () => true, identity: async (_app, id) => { lookups++; return { openId: id, type: 'user', email: 'actor@example.test' }; }, unionIdentity: async () => undefined,
       schedule: () => undefined, authEpoch: () => 0, bindingKey: () => undefined }, sessionId, peer, op, context),
       executor: { execute: async request => wire = await executor.execute(request), retireSession: async id => executor.retireSession(id), close: async () => executor.close() } });

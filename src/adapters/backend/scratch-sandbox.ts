@@ -567,6 +567,9 @@ export interface PrepareScratchOpts {
    *  under a denied directory (e.g. this session's own trigger-user identity
    *  files under the otherwise-sealed cli-identity/ dir). Bound READ-ONLY. */
   readOnlyCarvePaths?: readonly string[];
+  /** Native files/dirs rebound from the MERGED overlay read+write, preserving
+   *  COW isolation below a denied parent (never a writable host passthrough). */
+  readWriteCarvePaths?: readonly string[];
   /** Host paths that must be READ+WRITABLE inside even under a denied dir
    *  (the outbox is handled internally; reserved for future carve-outs). */
   writableCarvePaths?: readonly string[];
@@ -987,20 +990,32 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
     if (!roCarveByDir.has(dir)) roCarveByDir.set(dir, []);
     roCarveByDir.get(dir)!.push(p);
   }
-  // Emit tmpfs for each masked parent dir that needs ro carves. These must
-  // land AFTER the deny masks (later mount wins) — they do, this block runs
-  // after the deny-mask loop above.
+  const carveTmpfs = new Set<string>();
+  const mountCarveParent = (dir: string): void => {
+    if (carveTmpfs.has(dir) || !denies.some(d => d === dir)) return;
+    args.push('--tmpfs', dir);
+    remountRo.push(dir);
+    carveTmpfs.add(dir);
+  };
   for (const [dir, files] of roCarveByDir) {
-    // Only when the dir itself (or an ancestor) is denied does the tmpfs
-    // replacement make sense; otherwise a plain ro-bind works.
-    const denied = denies.some(d => d === dir);
-    if (denied) {
-      args.push('--tmpfs', dir);
-      remountRo.push(dir);
-    }
-    for (const f of files) {
-      args.push('--ro-bind', f, f);
-    }
+    mountCarveParent(dir);
+    for (const f of files) args.push('--ro-bind', f, f);
+  }
+  // Native bytedcli files are different from identity snapshots: scratch must
+  // preserve their ordinary writes, but those writes belong in the overlay.
+  // Bind the MERGED source (never the real host file) read+write. The parent is
+  // re-sealed below while the child mount remains writable COW.
+  const rwCarveByDir = new Map<string, string[]>();
+  for (const raw of opts.readWriteCarvePaths ?? []) {
+    const p = canonical(raw);
+    if (!isAbsolute(p) || !existsSync(join(merged, p))) continue;
+    const dir = dirname(p);
+    if (!rwCarveByDir.has(dir)) rwCarveByDir.set(dir, []);
+    rwCarveByDir.get(dir)!.push(p);
+  }
+  for (const [dir, files] of rwCarveByDir) {
+    mountCarveParent(dir);
+    for (const f of files) args.push('--bind', join(merged, f), f);
   }
 
   // fnm/nvm/volta bin farms under /run get masked by the fresh /run tmpfs.

@@ -1,4 +1,5 @@
 import { useProviderRoster } from './provider-roster.js';
+import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
@@ -65,7 +66,6 @@ import {
   type SessionRowFilters,
   fetchPickerBots,
   formatTokenCount,
-  historySenderKey,
   isUnknownChatSession,
   lockActionLabel,
   openWriteLink,
@@ -86,6 +86,8 @@ import {
 } from './sessions.js';
 import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.js';
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
+import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
 import {
   filterMentionBots,
@@ -106,8 +108,7 @@ import {
   ui,
 } from './ui.js';
 import { isOffBoardKanbanRow, type SessionKanbanColumn } from './kanban-model.js';
-import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
-import { sessionTaskStatusText, statusFilterLabel, taskTone } from './session-task-view.js';
+import { sessionTaskStatusText, statusFilterLabel, sessionTaskTone } from './session-task-view.js';
 import {
   SessionsKanbanView,
   type SessionsKanbanIcons,
@@ -118,26 +119,256 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import {
+  appendOptimisticHistoryMessage,
+  mergeOptimisticHistoryMessages,
+  UserBridgeComposer,
+  type UserBridgeOptimisticMessage,
+} from './session-history/UserBridgeComposer.js';
 
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
 
 type FiltersState = SessionRowFilters;
 
 type ChatFilterOption = { value: string; label: string };
+type SessionLinkState = { id: string; state: 'loading' | 'unavailable' | 'failed' };
 
 function initialFilters(q: string, showUnknownChats: boolean): FiltersState {
   return { q, status: '', adopt: '', bot: '', chat: '', cli: '', showUnknownChats };
 }
 
-type HistoryState = {
-  sessionId: string;
-  loading: boolean;
-  messages: any[];
-  ownerOpenId?: string;
-  error?: string;
-  staleHint?: { running: string; disk: string };
-};
+/**
+ * Shared state controller for `HistoryModal`. A single monotonic generation ref
+ * guards initial loads, earlier-page pagination, reaction hydration, post-send
+ * background refreshes, and modal close so an older slow response can never
+ * overwrite newer messages or a reopened modal.
+ */
+export function useSessionHistoryState() {
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const historyStateRef = useRef<HistoryState | null>(null);
+  historyStateRef.current = historyState;
+  const requestGenRef = useRef(0);
+  const loadedOlderRef = useRef(false);
 
+  const hydrateHistoryReactions = useCallback((sessionId: string, messages: readonly HistoryMessageItem[], seq: number): void => {
+    const ids = messages
+      .filter(m => !m.deleted && m.reactions === undefined && typeof m.messageId === 'string' && m.messageId.startsWith('om_'))
+      .map(m => m.messageId!);
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history/reactions?messageIds=${encodeURIComponent(ids.join(','))}`,
+        );
+        if (!res.ok || requestGenRef.current !== seq) return;
+        const body = await res.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        const byId = body?.reactionsByMessageId as Record<string, HistoryReaction[]> | undefined;
+        if (!byId || typeof byId !== 'object') return;
+        setHistoryState(prev => {
+          if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map(m => (
+              m.messageId && Array.isArray(byId[m.messageId])
+                ? { ...m, reactions: byId[m.messageId] }
+                : m
+            )),
+          };
+        });
+      } catch { /* graceful degradation */ }
+    })();
+  }, []);
+
+  const closeHistoryModal = useCallback((): void => {
+    requestGenRef.current += 1;
+    loadedOlderRef.current = false;
+    setHistoryState(null);
+  }, []);
+
+  const openHistoryModal = useCallback((row: any): void => {
+    if (!sessionSupports(row, 'history')) return;
+    const seq = ++requestGenRef.current;
+    loadedOlderRef.current = false;
+    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
+    void (async () => {
+      try {
+        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false) {
+          const errCode = String(body?.error ?? r.status);
+          let staleHint: HistoryState['staleHint'];
+          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
+            try {
+              // `diskVersion` is absent when the server cannot tell what is on
+              // disk (compiled binary): then no stale hint, never an inverted one.
+              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
+                diskVersion?: string;
+                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
+              };
+              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
+              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
+                staleHint = {
+                  running: stripBotmuxVersionPrefix(running!),
+                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
+                };
+              }
+            } catch { /* raw not_found only */ }
+          }
+          if (requestGenRef.current !== seq) return;
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev,
+            sessionId: row.sessionId,
+            loading: false,
+            messages: prev.messages,
+            error: errCode,
+            staleHint,
+          } : prev);
+          return;
+        }
+        const messages: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        const scope = body.scope === 'chat' ? 'chat' : 'thread';
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          sessionId: row.sessionId,
+          loading: false,
+          messages: mergeOptimisticHistoryMessages(messages, prev.messages),
+          ownerOpenId: body.ownerOpenId,
+          scope,
+          hasMore: Boolean(body.hasMore && body.pageToken),
+          pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+        } : prev);
+        hydrateHistoryReactions(row.sessionId, messages, seq);
+      } catch (e) {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+          ...prev,
+          sessionId: row.sessionId,
+          loading: false,
+          messages: prev.messages,
+          error: String(e),
+        } : prev);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const loadMoreSessionHistory = useCallback((): void => {
+    const current = historyStateRef.current;
+    if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
+    const { sessionId, pageToken } = current;
+    const seq = requestGenRef.current;
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true } : prev);
+    void (async () => {
+      try {
+        const r = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&pageToken=${encodeURIComponent(pageToken)}`,
+        );
+        if (requestGenRef.current !== seq) return;
+        const body = await r.json().catch(() => ({}));
+        if (requestGenRef.current !== seq) return;
+        if (!r.ok || body?.ok === false) {
+          setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+          return;
+        }
+        const older: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        loadedOlderRef.current = true;
+        setHistoryState(curr => {
+          if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
+          const seen = new Set(curr.messages.map(m => m.messageId).filter(Boolean));
+          const uniqueOlder = older.filter(m => !m.messageId || !seen.has(m.messageId));
+          return {
+            ...curr,
+            loadingMore: false,
+            messages: [...uniqueOlder, ...curr.messages],
+            hasMore: Boolean(body.hasMore && body.pageToken),
+            pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+          };
+        });
+        hydrateHistoryReactions(sessionId, older, seq);
+      } catch {
+        if (requestGenRef.current !== seq) return;
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+      }
+    })();
+  }, [hydrateHistoryReactions]);
+
+  const appendHistoryOptimisticMessage = useCallback((sessionId: string, message: UserBridgeOptimisticMessage): void => {
+    setHistoryState(prev => {
+      if (!prev || prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        loading: false,
+        error: undefined,
+        messages: appendOptimisticHistoryMessage(prev.messages, message),
+      };
+    });
+  }, []);
+
+  const refreshHistoryModal = useCallback(async (sessionId: string): Promise<void> => {
+    const seq = ++requestGenRef.current;
+    // Bumping `requestGenRef` supersedes any in-flight `loadMoreSessionHistory`
+    // from an earlier generation (which will early-return without resetting
+    // `loadingMore`). Clear any stale `loadingMore` flag immediately so a
+    // failed refresh can never leave pagination stuck disabled.
+    setHistoryState(prev => (
+      prev && prev.sessionId === sessionId && prev.loadingMore
+        ? { ...prev, loadingMore: false }
+        : prev
+    ));
+    try {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/history?limit=80`, { cache: 'no-store' });
+      if (requestGenRef.current !== seq) return;
+      const body = await r.json().catch(() => ({}));
+      if (requestGenRef.current !== seq) return;
+      if (!r.ok || body?.ok === false || !Array.isArray(body.messages)) return;
+      const latest: HistoryMessageItem[] = body.messages;
+      setHistoryState(prev => {
+        if (!prev || prev.sessionId !== sessionId || requestGenRef.current !== seq) return prev;
+        const latestIds = new Set(latest.map(m => m.messageId).filter(Boolean));
+        const earliestLatestTime = latest[0]?.createTime;
+        const seenOlderIds = new Set<string>();
+        const preservedOlder = loadedOlderRef.current && typeof earliestLatestTime === 'number'
+          ? prev.messages.filter(m => {
+            if ((m as { _optimistic?: boolean })._optimistic) return false;
+            if (typeof m.createTime !== 'number' || m.createTime > earliestLatestTime) return false;
+            if (m.messageId) {
+              if (latestIds.has(m.messageId) || seenOlderIds.has(m.messageId)) return false;
+              seenOlderIds.add(m.messageId);
+            }
+            return true;
+          })
+          : [];
+        const mergedLatest = mergeOptimisticHistoryMessages(latest, prev.messages);
+        return {
+          ...prev,
+          loading: false,
+          loadingMore: false,
+          error: undefined,
+          ownerOpenId: body.ownerOpenId ?? prev.ownerOpenId,
+          scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
+          messages: preservedOlder.length > 0 ? [...preservedOlder, ...mergedLatest] : mergedLatest,
+          ...(loadedOlderRef.current
+            ? {}
+            : {
+                hasMore: Boolean(body.hasMore && body.pageToken),
+                pageToken: typeof body.pageToken === 'string' ? body.pageToken : undefined,
+              }),
+        };
+      });
+      hydrateHistoryReactions(sessionId, latest, seq);
+    } catch { /* silent background refresh */ }
+  }, [hydrateHistoryReactions]);
+
+  return {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  };
+}
 type TerminalState = {
   sessionId: string;
   url: string | null;
@@ -202,8 +433,17 @@ function windowStorage(): Storage | undefined {
 }
 
 function StatusBadge(props: { row: any }): React.JSX.Element {
-  const tone = taskTone(deriveSessionTaskStatus(props.row));
-  return <span className={`status status-task-${tone}`}>{sessionTaskStatusText(props.row)}</span>;
+  const { row } = props;
+  const waitingNow = useSessionWaitingNow(row.status !== 'closed' && row.waiting != null);
+  const tone = sessionTaskTone(row);
+  return (
+    <span
+      className={`status status-task-${tone}`}
+      data-restore-failed={row.restoreFailed === true && row.status !== 'closed' ? 'true' : undefined}
+    >
+      {sessionTaskStatusText(row, waitingNow)}
+    </span>
+  );
 }
 
 /** 任务态徽标：机器可能空闲，但 transcript 里还有未完成的 TODO。挂在卡片上让人
@@ -413,13 +653,6 @@ function compareRows(a: any, b: any, sortKey: string, sortDir: 'asc' | 'desc'): 
   else cmp = String(av).localeCompare(String(bv));
   if (cmp === 0) cmp = Number(a.lastMessageAt ?? 0) - Number(b.lastMessageAt ?? 0);
   return sortDir === 'asc' ? cmp : -cmp;
-}
-
-function historyTime(v: unknown): string {
-  if (v === undefined || v === null || v === '') return '';
-  const n = Number(v);
-  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date(String(v));
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
 }
 
 function insightDur(ms?: number): string {
@@ -979,39 +1212,52 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
-function HistoryBubble(props: { message: any; ownerOpenId?: string; groupStart: boolean }): React.JSX.Element {
-  const m = props.message;
-  const human = m.senderType === 'user';
-  const botSender = m.senderType === 'app' || m.senderType === 'bot';
-  const name = human
-    ? (m.senderName || (props.ownerOpenId && m.senderId === props.ownerOpenId ? t('sessions.history.owner') : t('sessions.history.user')))
-    : (m.senderName || String(m.senderId ?? '').slice(0, 16) || t(botSender ? 'sessions.history.bot' : 'sessions.history.system'));
-  const content = String(m.content ?? '').trim() || `[${m.msgType ?? 'message'}]`;
-  return (
-    <div className={`history-msg${props.groupStart ? ' group-start' : ' continuation'}`}>
-      {props.groupStart ? (human ? (
-        m.senderAvatar ? (
-          <img className="history-avatar-img" src={String(m.senderAvatar)} alt="" decoding="async" referrerPolicy="no-referrer" />
-        ) : <span className="history-avatar-user" aria-hidden="true">{String(name).slice(0, 1)}</span>
-      ) : <span className="history-avatar-bot" dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name, larkAppId: m.senderBotAppId, avatarUrl: m.senderAvatar, size: 'sm' }))} />) : <span className="history-avatar-spacer" aria-hidden="true" />}
-      <div className="history-msg-main">
-        {props.groupStart ? <div className="history-msg-meta"><span>{name}</span><time>{historyTime(m.createTime)}</time></div> : null}
-        <div className="history-bubble">{content}</div>
-      </div>
-    </div>
-  );
-}
-
-function HistoryModal(props: { state: HistoryState | null; onClose: () => void }): React.JSX.Element {
+export function HistoryModal(props: {
+  state: HistoryState | null;
+  onClose: () => void;
+  onLoadMore?: () => void;
+  footer?: React.ReactNode;
+}): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const loaded = !!props.state && !props.state.loading && !props.state.error && props.state.messages.length > 0;
-  // Open pinned to the newest message (old imperative code did scrollTop = scrollHeight).
+  const pinnedSessionRef = useRef<string | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; count: number } | null>(null);
+  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
+  const count = props.state?.messages.length ?? 0;
+  const loadingMore = Boolean(props.state?.loadingMore);
+  const currentSessionId = props.state?.sessionId ?? null;
+
   useEffect(() => {
-    if (!loaded) return;
+    if (!currentSessionId) {
+      pinnedSessionRef.current = null;
+    }
+    prependAnchorRef.current = null;
+  }, [currentSessionId]);
+
+  // Initial open pins to the newest message; prepending older messages keeps the
+  // current reading position stable and clears stale anchors on empty/failed pages.
+  useLayoutEffect(() => {
     const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [loaded, props.state?.sessionId, props.state?.messages.length]);
+    if (!el || !props.state) return;
+    if (prependAnchorRef.current && !loadingMore) {
+      if (loaded && count > prependAnchorRef.current.count) {
+        el.scrollTop += el.scrollHeight - prependAnchorRef.current.scrollHeight;
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
+      el.scrollTop = el.scrollHeight;
+      pinnedSessionRef.current = props.state.sessionId;
+    }
+  }, [loaded, props.state?.sessionId, count, loadingMore]);
+
+  const handleLoadMore = useCallback(() => {
+    const el = bodyRef.current;
+    if (el) prependAnchorRef.current = { scrollHeight: el.scrollHeight, count };
+    props.onLoadMore?.();
+  }, [count, props.onLoadMore]);
+
   return (
     <ModalDialog
       id="history-modal"
@@ -1042,21 +1288,36 @@ function HistoryModal(props: { state: HistoryState | null; onClose: () => void }
               </div>
             ) : null}
             {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
-              <div className="history-error">{t('sessions.history.empty')}</div>
-            ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length > 0 ? (
-              <div className="history-list">
-                {props.state.messages.map((message, index, messages) => (
-                  <HistoryBubble
-                    key={message.messageId ?? index}
-                    message={message}
-                    ownerOpenId={props.state?.ownerOpenId}
-                    groupStart={index === 0 || historySenderKey(messages[index - 1]) !== historySenderKey(message)}
-                  />
-                ))}
+              <div className="history-error">
+                {props.state.hasMore && props.onLoadMore ? (
+                  <div className="fh-load-more-bar">
+                    <button
+                      type="button"
+                      className="fh-load-more-btn"
+                      disabled={props.state.loadingMore}
+                      onClick={handleLoadMore}
+                    >
+                      {props.state.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
+                    </button>
+                  </div>
+                ) : null}
+                <div>{t('sessions.history.empty')}</div>
               </div>
             ) : null}
+            {!props.state.loading && props.state.messages.length > 0 ? (
+              <FeishuHistoryView
+                sessionId={props.state.sessionId}
+                messages={props.state.messages}
+                ownerOpenId={props.state.ownerOpenId}
+                scope={props.state.scope}
+                hasMore={props.state.hasMore}
+                loadingMore={props.state.loadingMore}
+                onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                scrollContainerRef={bodyRef}
+              />
+            ) : null}
           </div>
+          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -1522,6 +1783,10 @@ function CreateSessionDialog(props: {
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
+  // The same portal hosts each opening. A previous write can complete after
+  // dismissal, including while another draft is being submitted.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [state]);
   useEffect(() => {
     const dialog = props.dialog;
     return () => {
@@ -1734,6 +1999,9 @@ function CreateSessionDialog(props: {
     if (checkedIds.length === 0) { toast(t('sessions.create.errNoBot'), { kind: 'warning' }); return; }
     const leadLarkAppId = lead || checkedIds[0] || '';
     if (mode === 'lead' && (!leadLarkAppId || !checkedIds.includes(leadLarkAppId))) { toast(t('sessions.create.errLead'), { kind: 'warning' }); return; }
+    const submittedOpening = opening.current;
+    const submittedTitle = name.trim() || text.split(/\r?\n/, 1)[0].slice(0, 48);
+    const feedback = (message: string) => submittedOpening === opening.current ? message : `${submittedTitle} · ${message}`;
     setSubmitting(true);
     setKeptSuccess(null);
     try {
@@ -1760,6 +2028,12 @@ function CreateSessionDialog(props: {
       });
       const body = await r.json().catch(() => null);
       if (r.ok && body?.ok) {
+        if (submittedOpening !== opening.current) {
+          const failed = Array.isArray(body.failed) ? body.failed.length : 0;
+          const detail = failed ? ' · ' + t('sessions.create.partialFail', { n: String(failed) }) : '';
+          toast(feedback(t('sessions.create.doneTitle') + detail), { kind: failed ? 'warning' : 'success' });
+          return;
+        }
         if (keepOpen) {
           // 连续创建：不切成功页、不关弹窗，保留机器人勾选等配置，清空内容/群名继续下一条
           setKeptSuccess(body);
@@ -1770,11 +2044,11 @@ function CreateSessionDialog(props: {
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
     } catch (e) {
-      toast(`${t('sessions.create.failed')}: ${e}`, { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
     } finally {
-      setSubmitting(false);
+      if (opening.current === submittedOpening) setSubmitting(false);
     }
   };
 
@@ -2046,11 +2320,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
-  useEffect(() => {
-    if (bootstrapped && drawerSessionId) {
-      void store.ensureSession(drawerSessionId).catch(() => toast(t('sessions.historyLoadError')));
-    }
-  }, [bootstrapped, drawerSessionId, sessionSnapshotVersion]);
+  const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
+  const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
   /** Load another history page without changing the active-session snapshot. */
   const loadMoreHistory = async (): Promise<void> => {
@@ -2059,7 +2330,14 @@ export function SessionsPage(): React.JSX.Element {
     catch { toast(t('sessions.historyLoadError')); }
     finally { setHistoryLoading(false); }
   };
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const {
+    historyState,
+    openHistoryModal,
+    closeHistoryModal,
+    loadMoreSessionHistory,
+    appendHistoryOptimisticMessage,
+    refreshHistoryModal,
+  } = useSessionHistoryState();
   const [termState, setTermState] = useState<TerminalState | null>(null);
   const [kanbanHost, setKanbanHost] = useState<HTMLElement | null>(null);
   const [createDialogEl, setCreateDialogEl] = useState<HTMLDialogElement | null>(null);
@@ -2153,6 +2431,32 @@ export function SessionsPage(): React.JSX.Element {
   }, [filters, sortDir, sortKey]);
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
+  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const drawerResolved = drawerRow !== null;
+  useEffect(() => {
+    if (!drawerSessionId || drawerResolved) {
+      setSessionLink(null);
+      return;
+    }
+    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (!bootstrapped) return;
+
+    let active = true;
+    void store.ensureSession(drawerSessionId).then(() => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+      }
+    }, () => {
+      if (active && !store.sessions.has(drawerSessionId)) {
+        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      }
+    });
+    return () => { active = false; };
+  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  const closeDetails = useCallback(() => {
+    setDrawerSessionId(null);
+    clearHashQueryParam('session');
+  }, []);
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2450,43 +2754,6 @@ export function SessionsPage(): React.JSX.Element {
       if (button) button.disabled = false;
     }
   }, []);
-  const openHistoryModal = useCallback((row: any): void => {
-    if (!sessionSupports(row, 'history')) return;
-    setHistoryState({ sessionId: row.sessionId, loading: true, messages: [] });
-    void (async () => {
-      try {
-        const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/history?limit=80`);
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok || body?.ok === false) {
-          const errCode = String(body?.error ?? r.status);
-          let staleHint: HistoryState['staleHint'];
-          if ((errCode === 'not_found_yet' || errCode === 'not_found') && row.larkAppId) {
-            try {
-              // `diskVersion` is absent when the server cannot tell what is on
-              // disk (compiled binary): then no stale hint, never an inverted one.
-              const status = await fetch('/api/update/status', { cache: 'no-store' }).then(res => res.json()) as {
-                diskVersion?: string;
-                runningDaemons?: Array<{ larkAppId: string; version?: string }>;
-              };
-              const running = status.runningDaemons?.find(d => d.larkAppId === row.larkAppId)?.version;
-              if (daemonVersionDiffersFromDisk(running, status.diskVersion)) {
-                staleHint = {
-                  running: stripBotmuxVersionPrefix(running!),
-                  disk: stripBotmuxVersionPrefix(status.diskVersion!),
-                };
-              }
-            } catch { /* raw not_found only */ }
-          }
-          setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: errCode, staleHint } : prev);
-          return;
-        }
-        const messages = Array.isArray(body.messages) ? body.messages : [];
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages, ownerOpenId: body.ownerOpenId } : prev);
-      } catch (e) {
-        setHistoryState(prev => prev?.sessionId === row.sessionId ? { sessionId: row.sessionId, loading: false, messages: [], error: String(e) } : prev);
-      }
-    })();
-  }, []);
 
   const openTerminalModal = useCallback((row: any): void => {
     if (!dashboardShellAllowsWebTerminal()) return;
@@ -2765,7 +3032,6 @@ export function SessionsPage(): React.JSX.Element {
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
-  const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
     setCreateLoading(false);
@@ -2834,6 +3100,18 @@ export function SessionsPage(): React.JSX.Element {
       </div>
 
       <DocCommentFailures />
+
+      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+        <div className="sessions-link-feedback">
+          <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
+          {sessionLink.state !== 'loading' ? (
+            <button type="button" onClick={() => setSessionLinkAttempt(attempt => attempt + 1)}>
+              {t('sessions.link.retry')}
+            </button>
+          ) : null}
+          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+        </div>
+      ) : null}
 
       <div className="session-runtime-stats" aria-live="polite">
         <span><b>{runtimeCounts.logical}</b>{t('sessions.runtime.logical')}</span>
@@ -2952,10 +3230,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <SessionDetailsDrawer
         row={drawerRow}
-        onClose={() => {
-          setDrawerSessionId(null);
-          clearHashQueryParam('session');
-        }}
+        onClose={closeDetails}
         locateSession={locateSession}
         openHistory={openHistoryModal}
         resumeSession={resumeSession}
@@ -2969,7 +3244,20 @@ export function SessionsPage(): React.JSX.Element {
         suspendSession={suspendSession}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
-      <HistoryModal state={historyState} onClose={() => setHistoryState(null)} />
+      <HistoryModal
+        state={historyState}
+        onClose={closeHistoryModal}
+        onLoadMore={loadMoreSessionHistory}
+        footer={historyState ? (
+          <UserBridgeComposer
+            sessionId={historyState.sessionId}
+            open={!!historyState}
+            onNavigatePlugin={closeHistoryModal}
+            onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
+            onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
+          />
+        ) : undefined}
+      />
       {createDialogEl ? createPortal(
         <CreateSessionDialog
           dialog={createDialogEl}

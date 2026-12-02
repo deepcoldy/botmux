@@ -17,7 +17,7 @@
  * provable process-birth source, the lease + `kill(pid, 0)` policy is used and
  * an unprovable record keeps occupying the domain.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -143,6 +143,11 @@ type ReadResult =
   | { kind: 'corrupt'; detail: string }
   | { kind: 'unreadable'; detail: string };
 
+type SeedResult =
+  | { kind: 'ok' }
+  | { kind: 'corrupt'; detail: string }
+  | { kind: 'unreadable'; detail: string };
+
 function emptyRegistry(): TraexRuntimeRegistryFile {
   return { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: [] };
 }
@@ -217,6 +222,76 @@ function writeRegistry(domain: TraexRuntimeDomain, registry: TraexRuntimeRegistr
     durable: true,
     followTargetSymlink: false,
   });
+}
+
+/** Remove the pre-relocation files inside the skills tree. Best effort: a
+ *  failure (or an old-version process recreating them during a rolling
+ *  upgrade) must never block a start. */
+function cleanupLegacyMetadata(domain: TraexRuntimeDomain): void {
+  for (const path of [domain.legacyRegistryPath, domain.legacyLockPath]) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // ENOENT / permission / in-use: leave it for a later attempt.
+    }
+  }
+}
+
+/**
+ * Seed the relocated registry from the legacy in-skills file.
+ *
+ * MUST run inside the new domain's flock and BEFORE `readRegistry`, so the
+ * seeded occupants are visible to the same critical section. A copy outside
+ * the lock is a real clobber: two workers resolve with the new file absent,
+ * worker A copies, then A registers occupant X, then B's copy lands and
+ * overwrites the new file with the legacy content — X disappears, the domain
+ * looks free, and an incompatible runtime may start. Re-checking absence
+ * under the lock closes that window.
+ *
+ * The legacy file is copied raw only after it parses as a version-1 registry
+ * with an `occupants` array. Any existing legacy file that cannot be read,
+ * parsed, validated or copied makes the acquisition fail closed and is left
+ * untouched for a later retry. Continuing after such a failure would treat the
+ * absent relocated file as an empty registry and could discard live blockers.
+ */
+function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
+  if (existsSync(domain.registryPath)) {
+    // Already seeded (or actively used). Only the stale in-skills files remain.
+    cleanupLegacyMetadata(domain);
+    return { kind: 'ok' };
+  }
+  if (!existsSync(domain.legacyRegistryPath)) {
+    cleanupLegacyMetadata(domain);
+    return { kind: 'ok' };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(domain.legacyRegistryPath, 'utf8');
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry: ${errorText(err)}` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return { kind: 'corrupt', detail: `legacy registry: ${errorText(err)}` };
+  }
+  if (!parsed || typeof parsed !== 'object'
+    || (parsed as { version?: unknown }).version !== TRAEX_RUNTIME_REGISTRY_VERSION
+    || !Array.isArray((parsed as { occupants?: unknown }).occupants)) {
+    return { kind: 'corrupt', detail: 'legacy registry is not a version-1 object with an occupants array' };
+  }
+  try {
+    atomicWriteFileSync(domain.registryPath, raw, {
+      mode: 0o600,
+      durable: true,
+      followTargetSymlink: false,
+    });
+  } catch (err) {
+    return { kind: 'unreadable', detail: `legacy registry copy failed: ${errorText(err)}` };
+  }
+  cleanupLegacyMetadata(domain);
+  return { kind: 'ok' };
 }
 
 export type OccupantLiveness = 'alive' | 'dead' | 'unknown';
@@ -326,11 +401,11 @@ export function occupantLiveness(occupant: TraexRuntimeOccupant, now = Date.now(
     const cli = traexCliLiveness(occupant);
     if (cli !== 'dead') return cli;
     // The leaf is gone, but a launcher/helper from the same snapshot can still
-    // be alive and writing the shared cache. `undefined` means the platform
-    // cannot answer (macOS); fall back to the CLI verdict rather than blocking
-    // the domain forever.
+    // be alive and writing the shared cache. On supported scanner platforms,
+    // incomplete evidence is NOT proof that the last writer exited.
     if (occupant.snapshotDir) {
       const writers = findProcessesRunningUnder(occupant.snapshotDir, processOwnershipFor(occupant));
+      if (writers === undefined && (process.platform === 'linux' || process.platform === 'darwin')) return 'unknown';
       if (writers !== undefined && writers.length > 0) return 'alive';
     }
     return 'dead';
@@ -349,7 +424,8 @@ export function occupantLiveness(occupant: TraexRuntimeOccupant, now = Date.now(
  * liveness path can release it once it exits. When the scan is DEFINITELY empty
  * and the grace has passed, the reservation is released: the worker can no
  * longer exec (it is dead) and nothing is writing from the recorded path. An
- * unanswered scan (`undefined`, e.g. macOS) keeps the record; a forked launcher
+ * unanswered scan (permissions, changing evidence or unsupported layout) keeps
+ * the record; a forked launcher
  * may still appear, so "cannot tell" is never "gone".
  *
  * Occupancy-only records have no snapshot; their conservative scan path is the
@@ -472,11 +548,27 @@ export function contentCompatible(a: string, b: string): boolean {
 }
 
 export function describeTraexRuntimeBlockers(blockers: readonly TraexRuntimeBlocker[]): string {
-  return blockers.map((blocker) => {
+  // One process may have several owner handles after persistent reattachment.
+  // Group diagnostics only; never remove occupancy or collapse distinct
+  // content claims in the registry to make a start look safe.
+  const groups = new Map<string, { blocker: TraexRuntimeBlocker; count: number }>();
+  for (const blocker of blockers) {
+    const key = blocker.pid !== undefined
+      ? `${blocker.pid}:${blocker.comboKey}:${blocker.fixedPath}`
+      : blocker.occupantId;
+    const group = groups.get(key);
+    if (!group) groups.set(key, { blocker, count: 1 });
+    else {
+      group.count += 1;
+      if (blocker.phase === 'running') group.blocker = blocker;
+    }
+  }
+  return [...groups.values()].map(({ blocker, count }) => {
     const version = blocker.comboKey ? `content ${blocker.comboKey.slice(0, 12)}` : 'unknown content';
     const pid = blocker.pid !== undefined ? `, pid ${blocker.pid}` : '';
-    const pinned = blocker.fixedPath ? ', pinned old executable' : '';
-    return `${version} (${blocker.phase}${pid}${pinned})`;
+    const pinned = blocker.fixedPath ? ', pinned executable' : '';
+    const aliases = count > 1 ? `, ${count} registrations` : '';
+    return `${version} (${blocker.phase}${pid}${pinned}${aliases})`;
   }).join('; ');
 }
 
@@ -493,6 +585,11 @@ export async function acquireTraexRuntimeStart(
 ): Promise<TraexGateDecision> {
   const now = request.now ?? Date.now();
   const locked = await withExclusiveFileLock(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, () => {
+    // Seed the relocated registry before the first read. Inside the flock and
+    // before `readRegistry`, so a concurrent seeder cannot overwrite an
+    // occupant this critical section is about to observe/register.
+    const seed = seedRegistryFromLegacy(domain);
+    if (seed.kind !== 'ok') return { kind: 'read-failed', read: seed } as const;
     const read = readRegistry(domain);
     if (read.kind !== 'ok') return { kind: 'read-failed', read } as const;
     const reconciled = reconcileStartingOrphans(read.registry.occupants, now);
@@ -606,11 +703,28 @@ function withoutStaleCliBirth(
 export async function markTraexRuntimeRunning(
   domain: TraexRuntimeDomain,
   occupantId: string,
-  detail: { cliPid: number; cliStart?: string; snapshotDir?: string; comboKey?: string; installSignature?: string; now?: number },
+  detail: {
+    cliPid: number; cliStart?: string; snapshotDir?: string; comboKey?: string; installSignature?: string; now?: number;
+    /** Fresh mapped-image proof, rechecked inside the lock. Only this proof
+     * permits repairing old unknown reattach aliases; pid+birth is not enough. */
+    validateContent?: () => boolean;
+  },
 ): Promise<boolean> {
-  return mutateOccupant(domain, occupantId, (occupant, now) => {
+  const locked = await withExclusiveFileLock(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, () => {
+    const read = readRegistry(domain);
+    if (read.kind !== 'ok') return false;
+    const occupant = read.registry.occupants.find(row => row.occupantId === occupantId);
+    if (!occupant) return false;
+    const proven = !!detail.comboKey && detail.validateContent?.() === true;
+    const invalidProof = !!detail.validateContent && !proven;
+    const now = detail.now ?? Date.now();
     const current = withoutStaleCliBirth(occupant, detail);
-    return {
+    // A PID can exec again without changing its birth tuple. Acquisition may
+    // have inherited a historical key, but fresh image proof that contradicts
+    // it must never leave that key authorizing an overlap with the old bytes.
+    // Do not relabel the old writer tree: downgrade this handle to unknown.
+    const contentConflict = proven && current.comboKey !== '' && current.comboKey !== detail.comboKey;
+    const updated: TraexRuntimeOccupant = {
       ...current,
       phase: 'running',
       cliPid: detail.cliPid,
@@ -623,7 +737,36 @@ export async function markTraexRuntimeRunning(
       heartbeatAt: now,
       leaseUntil: now + TRAEX_RUNTIME_LEASE_MS,
     };
+    // Invalid proof must still attach the observed PID/birth atomically. A
+    // late-PID reservation left untouched here would be impossible to release
+    // after CLI death while its worker remains alive. Revoke only this handle's
+    // content authority; the !proven guard below keeps every alias unchanged.
+    if (contentConflict || invalidProof) {
+      updated.comboKey = '';
+      delete updated.installSignature;
+    }
+    const occupants = read.registry.occupants.map(row => {
+      if (row.occupantId === occupantId) return updated;
+      // A reconnect often learns its PID only AFTER reserving. Older workers
+      // left unknown aliases of that very leaf, which otherwise block forever
+      // even after this worker has proven its content. Preserve owner handles,
+      // phases and helper/group holds; do not infer proof for another process
+      // or overwrite a previously proven (possibly conflicting) identity.
+      if (!proven || updated.comboKey !== detail.comboKey || !detail.cliStart
+        || row.comboKey !== '' || row.occupancyOnly !== true || row.snapshotDir || row.deathUnproven
+        || row.cliPid !== detail.cliPid || row.cliStart !== detail.cliStart) return row;
+      const { installSignature: _oldSignature, ...rest } = row;
+      void _oldSignature;
+      return {
+        ...rest,
+        comboKey: detail.comboKey!,
+        ...(detail.installSignature ? { installSignature: detail.installSignature } : {}),
+      };
+    });
+    writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants });
+    return !contentConflict && !invalidProof;
   });
+  return locked.acquired && locked.value;
 }
 
 /**
@@ -725,14 +868,15 @@ export async function releaseTraexRuntime(
       //
       // The CLI leaf alone is not the whole writer tree: a launcher/helper of
       // the same private snapshot can outlive it. On Linux, scan `/proc/*/exe`
-      // for any process still running from the recorded snapshot. `undefined`
-      // means the platform cannot answer (macOS); fall back to the CLI verdict
-      // rather than blocking forever, matching `occupantLiveness`.
+      // for any process still running from the recorded snapshot. A failed
+      // supported-platform scan keeps the lease, matching occupantLiveness.
       const cli = target.deathUnproven === true ? occupantLiveness(target) : traexCliLiveness(target);
       const writers = target.snapshotDir
         ? findProcessesRunningUnder(target.snapshotDir, processOwnershipFor(target))
         : undefined;
-      const writersGone = writers === undefined || writers.length === 0;
+      const supportedScan = process.platform === 'linux' || process.platform === 'darwin';
+      const writersGone = !target.snapshotDir || (writers !== undefined
+        ? writers.length === 0 : !supportedScan);
       if (cli !== 'dead' || !writersGone) {
         if (target.phase !== 'draining') {
           const now = options.now ?? Date.now();

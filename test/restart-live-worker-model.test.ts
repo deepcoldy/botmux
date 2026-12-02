@@ -326,6 +326,37 @@ describe('topic pin across launch channels', () => {
     requestSessionRestart(ds, observer()); updateSessionMock.mockClear();
     expect(() => writeSessionModelPin(ds, undefined)).toThrow(); expect(updateSessionMock).not.toHaveBeenCalled();
   });
+  it.each([undefined, 'trigger-model'])('explicit pin clears only the capacity override and restores trigger %s', trigger => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'default' } });
+    const { ds, send } = makeDs({}, { spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra', previousSpawnModelOverride: trigger } });
+    writeSessionModelPin(ds, pin);
+    expect(ds.spawnModelOverride).toBe(trigger);
+    expect(ds.codexCapacityOverride).toBeUndefined();
+    requestSessionRestart(ds, observer());
+    expect(send.mock.calls[0][0].model).toBe(trigger ?? pin.model);
+  });
+  it('does not erase a newer trigger override using stale capacity ownership', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex' } });
+    const { ds } = makeDs({}, { spawnModelOverride: 'new-trigger',
+      codexCapacityOverride: { model: 'gpt-6-astra', previousSpawnModelOverride: 'old-trigger' } });
+    writeSessionModelPin(ds, pin);
+    expect(ds.spawnModelOverride).toBe('new-trigger');
+    expect(ds.codexCapacityOverride).toBeUndefined();
+  });
+  it('keeps capacity ownership on failed persistence and clears it on retry', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex' } });
+    const { ds } = makeDs({}, { spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra' } });
+    updateSessionMock.mockImplementationOnce(() => { throw new Error('disk'); });
+    expect(() => writeSessionModelPin(ds, pin)).toThrow('disk');
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(ds.spawnModelOverride).toBe('gpt-6-astra');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-6-astra' });
+    writeSessionModelPin(ds, pin);
+    expect(latestModelForRespawn(ds)).toBe(pin.model);
+    expect(ds.codexCapacityOverride).toBeUndefined();
+  });
   it('does not publish a successful mutation if persistence fails', () => {
     getBotMock.mockReturnValue({ config: { cliId: 'codex' } });
     const { ds } = makeDs({ modelPin: pin });

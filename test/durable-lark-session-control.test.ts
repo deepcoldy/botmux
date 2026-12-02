@@ -88,7 +88,7 @@ describe('durable Lark session control envelope', () => {
       expect(parseDurableSessionControlClaim(claim(event))).toMatchObject({
         source,
         operationId: `${source}.session-control:cli_test:om_command`,
-        partitionKey: 'lark-session-control:cli_test:session-1',
+        partitionKey: 'lark-session-control:cli_test:interactive:session-1',
         action: 'close',
         sessionId: 'session-1',
         rootId: 'om_root',

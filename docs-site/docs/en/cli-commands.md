@@ -150,6 +150,8 @@ botmux list --plain  # Plain-text table for scripts / pipes
 botmux list --json   # JSON output
 ```
 
+When a relevant bot still has a legacy JSON store awaiting SQLite migration, `--json` includes `partial: true` and `reason: "unmigrated_store"`. Readable active sessions stay in `sessions`. If none are visible, this incomplete result exits with code 1.
+
 Keys in the interactive list:
 
 | Key | Action |
