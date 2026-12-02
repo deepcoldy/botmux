@@ -422,6 +422,63 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     expect(rows[0]).toHaveLength(OBSERVE_TAIL_MAX_LINE_CHARS);
   });
 
+  it('pairs nested PEM markers by type and stack so an outer block tail is not leaked', () => {
+    // R11 P2 (review 6150315643 #1): an outer `BEGIN RSA` followed by a full
+    // inner OPENSSH block (its own BEGIN + END) used to be closed by the
+    // non-greedy BEGIN→first-END regex at the inner END; the outer tail and the
+    // outer END then survived (`outer-tail.with-punctuation`,
+    // `-----END RSA PRIVATE KEY-----`). The stack/label parser pairs each END
+    // with its own BEGIN and the merged span covers the whole outer region.
+    const raw = [
+      'before',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'outer-body',
+      '-----BEGIN OPENSSH PRIVATE KEY-----',
+      'nested-body',
+      '-----END OPENSSH PRIVATE KEY-----',
+      'outer-tail.with-punctuation',
+      '-----END RSA PRIVATE KEY-----',
+      'visible-after',
+    ].join('\n');
+    const rows = sanitizeObserveTerminalTail(raw, 20);
+    expect(rows).toEqual(['before', '[REDACTED-PEM]', 'visible-after']);
+    const out = rows.join('\n');
+    expect(out).not.toContain('outer-tail');
+    expect(out).not.toContain('outer-body');
+    expect(out).not.toContain('nested-body');
+    expect(out).not.toContain('END RSA');
+    expect(out).not.toContain('BEGIN');
+  });
+
+  it('stays linear on dot-separated runs where the leading word boundary matches every start', () => {
+    // R11 P2 (review 6150315643 #2): in `'a.'.repeat(n)` every `a` follows a
+    // non-word dot, so `\b` holds at nearly every candidate start; the scheme
+    // class also contains `.` and can consume the whole run, keeping O(n^2)
+    // backtracking (~6.8s at n=100k even after the R10 `\b`). The linear
+    // `://` scanner has no start-point enumeration. Version/dot-separated
+    // prose is the same shape.
+    for (const text of ['a.'.repeat(100_000), '1.2.3.4.5.6.7.8 '.repeat(10_000)]) {
+      const start = Date.now();
+      const rows = sanitizeObserveTerminalTail(text, 1);
+      expect(Date.now() - start, `input length ${text.length}`).toBeLessThan(5_000);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveLength(OBSERVE_TAIL_MAX_LINE_CHARS);
+    }
+  });
+
+  it('masks URL userinfo passwords with the linear scanner while keeping the scheme/user prefix', () => {
+    // R11: the dedicated scanner replaces the catastrophic regex but keeps the
+    // same secret-group contract (password only; `scheme://user:` visible).
+    const out = sanitizeObserveTerminalTail(
+      'see https://user:hunter2-secret@example.com/path now', 5,
+    ).join('\n');
+    expect(out).not.toContain('hunter2-secret');
+    expect(out).toContain('example.com');
+    // The observe span uses [REDACTED]; the downstream failure sanitizer may
+    // re-render the placeholder as its ‹hidden› marker.
+    expect(out).toMatch(/https:\/\/user:(?:\[REDACTED\]|‹hidden›)@example\.com/);
+  });
+
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {
     const raw = ['row above', 'token ghp_0123456789abcd', 'efGHJKL99887766zz', 'row below'].join('\n');
     const out = sanitizeObserveTerminalTail(raw, 10).join('\n');

@@ -106,18 +106,18 @@ const TOKEN_SHAPES: readonly RegExp[] = [
 const CREDENTIAL_ASSIGNMENT_RE =
   /(\b(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi;
 
-/** URL userinfo (`scheme://user:secret@host`). Keeps scheme/user, hides the
- *  password component. The leading `\b` is load-bearing for linearity: without
- *  it the scheme class `[A-Za-z][A-Za-z0-9+.-]*` can start at every letter of
- *  a long unbroken run, greedily consume to EOF and backtrack O(n) lengths at
- *  each start — an O(n^2) stall measured at ~14s on 200k `a`. A real URL is
- *  always preceded by a non-word boundary (space, quote, `(`, `>`, start). */
-const URL_USERINFO_RE = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g;
+// URL userinfo masking is a dedicated linear scan (collectUrlUserinfoSpans)
+// rather than a regex with an unbounded scheme class: such a regex
+// backtracks O(n^2) on long dot/letter runs even with a leading `\b`, because
+// `.` is a scheme character and every letter after a dot is a word boundary.
 
-/** A complete PEM private-key block. `BLOCK` covers PGP's `PRIVATE KEY BLOCK`
- *  marker, which the failure sanitizer also accepts. */
-const PEM_BLOCK_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
+/**
+ * Every PEM marker line (BEGIN/END of a private-key block, including PGP's
+ * `PRIVATE KEY BLOCK`). Group 1 is `BEGIN`/`END`; group 2 is the key-type
+ * label used to pair markers by type and nesting (e.g. `RSA PRIVATE KEY`,
+ * `OPENSSH PRIVATE KEY BLOCK`). PEM marker text is uppercase by convention.
+ */
+const PEM_MARKER_RE = /-----(BEGIN|END) ([A-Z0-9][A-Z0-9 ]*?)-----/g;
 
 export interface SanitizeObserveTailOptions {
   /**
@@ -221,24 +221,106 @@ interface EnvNeedles {
 }
 
 /**
- * Return the closed PEM span containing `pos`, if any. Closed PEM matches are
- * disjoint and emitted by `matchAll` in ascending start order, so the last
- * span whose `start <= pos` is the only candidate that can contain `pos`.
- * Interval containment (rather than a Set of block-start positions) is required
- * for a BEGIN marker nested inside an already-closed block: a start-only lookup
- * treats the nested BEGIN as a genuine unclosed block and spans to EOF,
- * deleting diagnostic text after the outer block.
+ * Parse PEM markers in document order with a nesting stack and pair each END
+ * with the open BEGIN carrying the same key-type label. Well-formed blocks
+ * (including sequential blocks of different types) yield one span per block
+ * from its BEGIN to its matching END. Nested or mismatched markers are
+ * fail-closed: an END that does not pair with the open top covers the whole
+ * region from the outermost open BEGIN through that END and resets the stack;
+ * BEGINs still open at EOF span from the outermost BEGIN to EOF. A stray END
+ * with no open BEGIN (the block's BEGIN was cut above the capture window) is
+ * left for the downstream failure sanitizer's END-based body backfill.
+ *
+ * The previous single non-greedy `BEGIN … first END` regex paired an outer
+ * `BEGIN RSA` with an inner `END OPENSSH`, so the outer block's tail and its
+ * own END stayed unmasked (review 6150315643 P2-1). `addSpan` returning
+ * false means the global span budget is exhausted; stop scanning at once.
  */
-function findClosedPemContaining(pos: number, closed: readonly RedactionSpan[]): RedactionSpan | undefined {
-  let lo = 0;
-  let hi = closed.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (closed[mid]!.start <= pos) lo = mid + 1;
-    else hi = mid;
+function collectPemSpans(
+  text: string,
+  addSpan: (span: RedactionSpan) => boolean,
+): boolean {
+  const stack: Array<{ start: number; label: string }> = [];
+  PEM_MARKER_RE.lastIndex = 0;
+  for (const match of text.matchAll(PEM_MARKER_RE)) {
+    const kind = match[1];
+    const label = match[2] ?? '';
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (kind === 'BEGIN') {
+      stack.push({ start, label });
+      continue;
+    }
+    const top = stack[stack.length - 1];
+    if (top !== undefined && top.label === label) {
+      stack.pop();
+      if (!addSpan({ start: top.start, end, marker: REDACTED_PEM })) return false;
+    } else if (top !== undefined) {
+      // Mismatched/nested END: the pairing is ambiguous; fail closed over the
+      // entire open region instead of leaving outer content uncovered.
+      const outerStart = stack[0]!.start;
+      stack.length = 0;
+      if (!addSpan({ start: outerStart, end, marker: REDACTED_PEM })) return false;
+    }
+    // Stray END with an empty stack: no BEGIN in this capture; the downstream
+    // maskFailureText PEM pass backfills the base64 rows above it.
   }
-  const candidate = closed[lo - 1];
-  return candidate !== undefined && pos < candidate.end ? candidate : undefined;
+  if (stack.length > 0) {
+    if (!addSpan({ start: stack[0]!.start, end: text.length, marker: REDACTED_PEM })) return false;
+  }
+  return true;
+}
+
+/** RFC 3986 scheme character: ALPHA / DIGIT / `+` / `-` / `.`. */
+function isUrlSchemeChar(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+    || ch === '+' || ch === '-' || ch === '.';
+}
+
+/**
+ * Linear scan for URL userinfo (`scheme://user:password@host`), emitting a
+ * span over the password component only — the `scheme://user:` prefix stays
+ * visible, matching the old regex's secret-group contract. `://` delimiters
+ * are located with indexOf and each scheme start is derived by a backward walk
+ * over scheme characters, so there is no regex start-point enumeration and no
+ * catastrophic backtracking on dot/letter runs: a regex with an unbounded
+ * scheme class stayed O(n^2) on `'a.'.repeat(n)` even after a leading `\b`,
+ * because `.` is a scheme character and every letter after a dot is a word
+ * boundary (review 6150315643 P2-2).
+ */
+function collectUrlUserinfoSpans(
+  text: string,
+  addSpan: (span: RedactionSpan) => boolean,
+): boolean {
+  let from = 0;
+  for (;;) {
+    const delim = text.indexOf('://', from);
+    if (delim === -1) break;
+    // Derive the maximal scheme run ending at the ':' of '://'.
+    let schemeStart = delim;
+    while (schemeStart > 0 && isUrlSchemeChar(text[schemeStart - 1]!)) schemeStart -= 1;
+    const first = text[schemeStart] ?? '';
+    const schemeOk = schemeStart < delim
+      && ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z'))
+      && (schemeStart === 0 || !/[A-Za-z0-9_]/.test(text[schemeStart - 1]!));
+    if (schemeOk) {
+      let p = delim + 3; // position after '://'
+      const userStart = p;
+      // User component: one or more chars excluding whitespace, '/', '@', ':'.
+      while (p < text.length && !/[\s/@:]/.test(text[p]!)) p += 1;
+      if (p > userStart && p < text.length && text[p] === ':') {
+        const pwStart = p + 1;
+        let q = pwStart;
+        // Password component: chars excluding whitespace, '/', '@' (':' allowed).
+        while (q < text.length && !/[\s/@]/.test(text[q]!)) q += 1;
+        if (q > pwStart && q < text.length && text[q] === '@') {
+          if (!addSpan({ start: pwStart, end: q, marker: REDACTED })) return false;
+        }
+      }
+    }
+    from = delim + 3;
+  }
+  return true;
 }
 
 /** Build the bounded list of env-value mask needles. Pure and deterministic. */
@@ -459,42 +541,17 @@ export function sanitizeObserveTerminalTail(
       }
     };
 
-    // PEM spans are collected on the same original text. Closed blocks define
-    // complete PEM regions; a BEGIN marker nested inside a closed block is part
-    // of that region and must not start a greedy-to-EOF unclosed span.
-    const pemClosedSpans: RedactionSpan[] = [];
-    PEM_BLOCK_RE.lastIndex = 0;
-    for (const match of clean.matchAll(PEM_BLOCK_RE)) {
-      if (budgetExceeded) break;
-      const base = match.index ?? 0;
-      const span: RedactionSpan = { start: base, end: base + match[0].length, marker: REDACTED_PEM };
-      pemClosedSpans.push(span);
-      addSpan(span);
-    }
-    // Scan every PEM begin marker; skip those contained in a closed span
-    // (including the closed block's own BEGIN at its start and any nested
-    // BEGIN). Cover from the first genuinely unclosed begin to EOF. This is
-    // equivalent to the old sequential PEM_UNCLOSED pass after closed blocks
-    // were masked, but in original coordinates so the span merger can
-    // coordinate with env needles.
-    let firstUnclosedPemStart = -1;
+    // PEM markers are paired by key-type label with a nesting stack (see
+    // collectPemSpans): nested blocks that each carry their own END must not
+    // close the outer block early, and mismatched nesting fails closed.
     if (!budgetExceeded) {
-      const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
-      pemBeginRe.lastIndex = 0;
-      for (const match of clean.matchAll(pemBeginRe)) {
-        const base = match.index ?? 0;
-        if (findClosedPemContaining(base, pemClosedSpans) !== undefined) continue;
-        if (firstUnclosedPemStart === -1) firstUnclosedPemStart = base;
-      }
-    }
-    if (firstUnclosedPemStart !== -1) {
-      addSpan({ start: firstUnclosedPemStart, end: clean.length, marker: REDACTED_PEM });
+      collectPemSpans(clean, addSpan);
     }
 
     if (!budgetExceeded) {
       for (const shape of TOKEN_SHAPES) addRegexSpans(shape, REDACTED);
       addRegexSpans(CREDENTIAL_ASSIGNMENT_RE, REDACTED, 1);
-      addRegexSpans(URL_USERINFO_RE, REDACTED, 1);
+      collectUrlUserinfoSpans(clean, addSpan);
       for (const needle of needles.exact) {
         if (budgetExceeded) break;
         addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
