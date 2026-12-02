@@ -20,10 +20,18 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
+const liveRegistry = vi.hoisted(() => ({ sessions: [] as unknown[] }));
+vi.mock('../src/core/worker-pool.js', () => ({
+  listActiveSessions: () => liveRegistry.sessions,
+  setActiveSessionsRegistry: (registry?: Map<string, unknown>) => {
+    liveRegistry.sessions = registry ? [...registry.values()] : [];
+  },
+}));
 vi.mock('../src/services/frozen-card-store.js', () => ({ deleteFrozenCards: vi.fn() }));
 
 import { createDispatchTaskTreeCards } from '../src/services/dispatch-task-tree-card.js';
 import { listDispatchTreeSessionRows } from '../src/services/dispatch-task-tree-sessions.js';
+import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 const ORCH_APP = 'cli_orch';
@@ -46,7 +54,10 @@ beforeEach(() => {
   writeRegistry();
 });
 
-afterEach(() => { for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true }); });
+afterEach(() => {
+  setActiveSessionsRegistry(undefined);
+  for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true });
+});
 
 function cards() {
   return createDispatchTaskTreeCards({
@@ -110,5 +121,33 @@ describe('task-tree refresh keeps closed child rows via the real seam', () => {
     });
     const result = await cards().refresh(ORCH);
     expect(result.tree.nodes[0]!.state).toBe('running');
+  });
+
+  it('overlays live runtime facts on the indexed row and maps a delivered idle child to waiting', async () => {
+    const at = Date.parse('2026-11-03T01:00:00.000Z');
+    const persisted = {
+      sessionId: 'childActive', chatId: 'oc_x', larkAppId: CHILD_APP,
+      rootMessageId: 'om_child', status: 'active', title: '子任务',
+      lastMessageAt: new Date(at - 1).toISOString(),
+      lastTurn: { turnId: 'turn-1', outcome: 'delivered', at, summary: '已完成一轮' },
+    };
+    seedPersistedSessionRows(tempDir, CHILD_APP, { childActive: persisted });
+    setActiveSessionsRegistry(new Map([['child-key', {
+      session: persisted,
+      larkAppId: CHILD_APP,
+      worker: { killed: false },
+      workerReady: true,
+      lastScreenStatus: 'idle',
+      pendingRepo: false,
+      busySinceAt: at - 60_000,
+    } as never]]));
+
+    const rows = listDispatchTreeSessionRows(new Set(['om_child']), tempDir);
+    expect(rows[0]?.taskFacts).toMatchObject({
+      status: 'idle', lastMessageAt: at - 1, busySinceAt: at - 60_000,
+      lastTurn: { outcome: 'delivered', at },
+    });
+    const result = await cards().refresh(ORCH);
+    expect(result.tree.nodes[0]!.state).toBe('waiting');
   });
 });
