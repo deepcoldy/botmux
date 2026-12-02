@@ -142,10 +142,40 @@ describe('real Bun runner shard execution', () => {
   });
 
   it('marks a batch-only failure red even when every isolated retry passes', async () => {
+    // The batch-only verdict needs a batch that fails while every one-file
+    // retry passes. An env write at the second file's module top level is a
+    // scheduling race: under a loaded CI shard Bun ran the first file's test
+    // before evaluating the second file's side effect, so the batch went green
+    // and this assertion saw exit 0 (CI run 46841795291, job 143324027432).
+    // Binding the SAME loopback port from both files is order-independent: the
+    // kernel grants the bind to exactly one listener, so the other file's claim
+    // rejects with EADDRINUSE inside the shared batch; each file alone binds
+    // cleanly in its isolated retry (the batch process has exited and released
+    // the port). A random port per fixture keeps unrelated CI listeners out.
+    const port = 41000 + Math.floor(Math.random() * 10000);
+    const portHelper = `import { createServer } from 'node:net';
+const held: unknown[] = [];
+export function claimSharedPort(port: number): Promise<'claimed'> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      held.push(server);
+      resolve('claimed');
+    });
+  });
+}
+`;
+    const claimTest = (label: string) => `import { test, expect } from 'bun:test';
+import { claimSharedPort } from './helpers/port-claim';
+test(${JSON.stringify(label)}, async () => {
+  expect(await claimSharedPort(${port})).toBe('claimed');
+});
+`;
     const dir = fixture({
-      'test/helpers/state.ts': 'export const setValue = next => { process.env.BUN_BATCH_FIXTURE = next; }; export const getValue = () => process.env.BUN_BATCH_FIXTURE ?? "clean";',
-      'test/a.test.ts': `import { test, expect } from 'bun:test'; import { getValue } from './helpers/state'; test('needs a fresh process', () => expect(getValue()).toBe('clean'));`,
-      'test/b.test.ts': `import { test, expect } from 'bun:test'; import { setValue } from './helpers/state'; setValue('polluted'); test('polluter passes alone', () => expect(1).toBe(1));`,
+      'test/helpers/port-claim.ts': portHelper,
+      'test/a.test.ts': claimTest('co-batch shared-port claim A'),
+      'test/b.test.ts': claimTest('co-batch shared-port claim B'),
     });
     const output = join(dir, 'bun-shard-1.json');
     const result = await launch(dir, [`--timings-output=${output}`]).completed;
