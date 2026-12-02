@@ -7,6 +7,14 @@ import { killProcessTree } from './helpers/process-tree.js';
 
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
+async function waitFor(check: () => boolean, timeoutMs = 8_000, intervalMs = 100): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`waitFor condition not met within ${timeoutMs}ms`);
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+}
+
 /** Real worker.ts -> atomcode-runner.ts -> fake-atomcode-acp.mjs end-to-end:
  *  verifies OSC 7501 Program Status eliminates the 2-3.2s IdleDetector
  *  quiescence/spinner-guard wait after every turn while strictly preserving
@@ -37,7 +45,13 @@ describe('AtomCode worker OSC 7501 fast idle transitions', () => {
       `import { spawn } from 'node:child_process';
 const child = spawn(${JSON.stringify(prefix.command)}, [${prefix.prefixArgs.map(a => JSON.stringify(a)).join(', ')}, ${JSON.stringify(resolve('src/atomcode-runner.ts'))}, ...process.argv.slice(2)], { cwd: ${JSON.stringify(resolve('.'))}, stdio: 'inherit', env: process.env });
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => child.kill(sig));
-child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); else process.exit(code ?? 0); });
+child.on('exit', (code, signal) => {
+  // Drop our own signal handlers before self-signalling: otherwise the signal
+  // re-enters the handler and re-kills the already-exited child while this shim
+  // stays alive instead of mirroring the child's exit.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(sig);
+  if (signal) process.kill(process.pid, signal); else process.exit(code ?? 0);
+});
 `,
     );
 
@@ -78,6 +92,9 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
       let tTurn2Idle = 0;
       const finals: Array<{ turnId?: string; content?: string }> = [];
       const timeline: string[] = [];
+      // Every idle screen snapshot the worker publishes, with the phase at
+      // arrival; used to assert the renderer had drained the turn's final text.
+      const idleScreens: Array<{ phase: number; turnId?: string; content: string }> = [];
 
       const done = new Promise<void>((resolveDone, rejectDone) => {
         const timer = setTimeout(() => {
@@ -130,6 +147,7 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
             return;
           }
           if (msg.type === 'screen_update' && msg.status === 'idle') {
+            idleScreens.push({ phase, turnId: msg.turnId, content: String(msg.content ?? '') });
             const activeTurnId = phase === 2 ? 'turn-fast-1' : phase === 4 ? 'turn-fast-2' : undefined;
             if (activeTurnId && msg.turnId === activeTurnId) {
               fail(`premature screen_update:idle for active turn ${activeTurnId} before final_output/turn_terminal`);
@@ -159,9 +177,31 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
       expect(finals[0]?.content).toContain('echo:fast-1');
       expect(finals[1]?.content).toContain('echo:fast-2');
 
+      // Logs (worker stdout) and the IPC channel are separate transports: after
+      // the last prompt_ready IPC the matching idle log line may still be in
+      // flight, so wait for the log drain instead of counting immediately.
+      await waitFor(
+        () => (logs.match(/Prompt detected \(idle\) source=program-status/g) ?? []).length >= 3,
+        8_000,
+      );
       // Deterministic proof: all 3 idle edges (boot + turn 1 + turn 2) came from OSC 7501 program-status.
       const programStatusIdles = logs.match(/Prompt detected \(idle\) source=program-status/g) ?? [];
       expect(programStatusIdles.length).toBeGreaterThanOrEqual(3);
+
+      // R2 finding 2: the idle screen snapshot for each turn must already contain
+      // that turn's streamed final text. Without the renderer writeAndFlush
+      // barrier the fast idle edge snapshots the pre-final `[AtomCode] running…`
+      // frame (xterm-headless applies renderer.write() asynchronously).
+      await waitFor(
+        () => idleScreens.some(s => s.turnId === 'turn-fast-1' && s.content.includes('echo:fast-1')),
+        8_000,
+      );
+      expect(idleScreens.some(s => s.turnId === 'turn-fast-1' && s.content.includes('echo:fast-1'))).toBe(true);
+      await waitFor(
+        () => idleScreens.some(s => s.turnId === 'turn-fast-2' && s.content.includes('echo:fast-2')),
+        8_000,
+      );
+      expect(idleScreens.some(s => s.turnId === 'turn-fast-2' && s.content.includes('echo:fast-2'))).toBe(true);
 
       // Strict wire ordering: boot prompt_ready -> final_output -> turn_terminal -> prompt_ready -> turn 2 -> prompt_ready.
       expect(timeline).toEqual([
@@ -183,4 +223,142 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('recovers a lost turn-end OSC 7501 idle via the trusted final plus rendered prompt bounded recovery', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-recovery-'));
+    const dataDir = join(root, 'data');
+    const home = join(root, 'home');
+    const atomcodeHome = join(root, 'atomcode-home');
+    const workDir = join(root, 'work');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(atomcodeHome, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const fakeBin = join(root, 'atomcode-bin');
+    writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+
+    // Fault runner: boot idle plus per-turn working/final/prompt, but NEVER the
+    // turn-end OSC 7501 idle — simulates a lost terminal status frame after the
+    // trusted final. The worker's bounded recovery must still release the hold.
+    const faultRunner = join(root, 'fault-runner.mjs');
+    writeFileSync(
+      faultRunner,
+      `import { createInterface } from 'node:readline';
+const BEL = '\\x07';
+const ESC = '\\x1b';
+const osc7501 = (state) => ESC + ']7501;state=' + state + ':app=atomcode' + BEL;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+process.stdout.write('AtomCode runner ready (fault).\\n');
+process.stdout.write('›\\n');
+process.stdout.write(osc7501('idle'));
+let turn = 0;
+const rl = createInterface({ input: process.stdin });
+rl.on('line', async (line) => {
+  const prefix = '::botmux-atomcode:';
+  if (!line.startsWith(prefix)) return;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(line.slice(prefix.length), 'base64').toString('utf8')); } catch { return; }
+  if (!payload || payload.type !== 'message' || typeof payload.content !== 'string') return;
+  turn += 1;
+  const turnId = typeof payload.replyTurnId === 'string' ? payload.replyTurnId : 'fault-turn-' + turn;
+  await sleep(50);
+  process.stdout.write(osc7501('working'));
+  process.stdout.write('[AtomCode] running…\\n');
+  await sleep(50);
+  const finalPayload = JSON.stringify({ content: 'echo:recovery-' + turn, turnId, ...(payload.replyDispatchAttempt !== undefined ? { dispatchAttempt: payload.replyDispatchAttempt } : {}) });
+  process.stdout.write(ESC + ']777;botmux:final:' + Buffer.from(finalPayload, 'utf8').toString('base64') + BEL);
+  process.stdout.write('│ echo:recovery-' + turn + '\\n');
+  process.stdout.write('›\\n');
+});
+`,
+    );
+
+    const sessionId = 'atomcode-osc7501-recovery';
+    let logs = '';
+    let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
+    try {
+      worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: sessionId,
+          HOME: home,
+          USERPROFILE: home,
+          BOTMUX_HOME: join(home, '.botmux'),
+          ATOMCODE_HOME: atomcodeHome,
+          BOTMUX_NO_CLAIM: '1',
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: faultRunner,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      const timeline: string[] = [];
+      const done = new Promise<void>((resolveDone, rejectDone) => {
+        const timer = setTimeout(() => {
+          rejectDone(new Error(`recovery timed out timeline=${JSON.stringify(timeline)}\nlogs=${logs.slice(-1500)}`));
+        }, 30_000);
+        worker!.on('error', err => { clearTimeout(timer); rejectDone(err); });
+        worker!.on('message', (msg: any) => {
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'error') {
+            clearTimeout(timer);
+            rejectDone(new Error(`worker error: ${msg.message}`));
+            return;
+          }
+          if (msg.type === 'final_output') timeline.push(`final:${msg.turnId}`);
+          if (msg.type === 'turn_terminal') timeline.push(`terminal:${msg.turnId}`);
+          if (msg.type === 'prompt_ready') {
+            timeline.push('ready');
+            const readyCount = timeline.filter(t => t === 'ready').length;
+            if (readyCount === 1) {
+              worker!.send({ type: 'message', content: 'rec-1', turnId: 'turn-rec-1', dispatchAttempt: 1 });
+            } else if (readyCount === 2) {
+              worker!.send({ type: 'message', content: 'rec-2', turnId: 'turn-rec-2', dispatchAttempt: 1 });
+            } else if (readyCount === 3) {
+              clearTimeout(timer);
+              resolveDone();
+            }
+          }
+        });
+      });
+
+      worker.send({
+        type: 'init',
+        sessionId,
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: fakeBin,
+        backendType: 'pty',
+        prompt: '',
+        larkAppId: 'app_test',
+        larkAppSecret: 'test',
+        env: { ATOMCODE_HOME: atomcodeHome },
+      });
+
+      await done;
+
+      // Both turns lost their terminal idle but were recovered by the bounded path.
+      await waitFor(() => (logs.match(/bounded recovery released the held working/g) ?? []).length >= 2, 8_000);
+      expect((logs.match(/bounded recovery released the held working/g) ?? []).length).toBeGreaterThanOrEqual(2);
+      expect(timeline).toEqual([
+        'ready',
+        'final:turn-rec-1',
+        'terminal:turn-rec-1',
+        'ready',
+        'final:turn-rec-2',
+        'terminal:turn-rec-2',
+        'ready',
+      ]);
+    } finally {
+      if (worker) await killProcessTree(worker);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

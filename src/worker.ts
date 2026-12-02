@@ -931,6 +931,12 @@ import {
   staleProgramStatusVerdict,
 } from './utils/stale-program-status.js';
 import {
+  RUNNER_PROGRAM_STATUS_RECOVERY_MS,
+  RUNNER_PROGRAM_STATUS_RECOVERY_RECHECK_MS,
+  RUNNER_PROGRAM_STATUS_RECOVERY_MAX_MS,
+  runnerIdleRecoveryShouldRelease,
+} from './utils/runner-program-status-recovery.js';
+import {
   inspectPostTerminalComposer,
   isTypeAheadBlockedByBypass,
   resolvePtyInputPolicy,
@@ -8669,7 +8675,10 @@ function setCaptureIdentity(
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
   }
-  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')) minimaxFinalReceiver.reset();
+  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')) {
+    minimaxFinalReceiver.reset();
+    clearAtomcodeRunnerIdleRecovery();
+  }
   currentBotmuxTurnId = turnId;
   currentBotmuxDispatchAttempt = dispatchAttempt;
   currentBotmuxCallerOpenId = callerOpenId;
@@ -29797,7 +29806,12 @@ function handleVisibleStartupInteraction(data: string): boolean {
 // Unix-socket channel is independent of terminal/backend rendering.
 const appRunnerControlDecoder = new RunnerControlDecoder();
 const minimaxFinalReceiver = new MinimaxFinalReceiver(
-  payload => { void handleTrustedCodexAppMarker('final', payload); },
+  payload => {
+    void handleTrustedCodexAppMarker('final', payload);
+    // AtomCode only: arm the bounded lost-idle recovery anchored on this
+    // trusted final (no-op for minimax and for chunked duplicates).
+    armAtomcodeRunnerIdleRecovery(payload);
+  },
   message => log(`${cliName()} ${message}`),
   () => cliName(),
 );
@@ -38404,6 +38418,73 @@ function checkStaleProgramStatus(): void {
     + '— treating the lost terminal report as idle');
 }
 
+/**
+ * Bounded recovery for AtomCode's self-hosted runner when its OSC 7501
+ * terminal `idle` frame is lost. AtomCode has no Claude/TraeX transcript
+ * anchor for `checkStaleProgramStatus`, and `viewportShowsIdlePrompt()` needs
+ * `cliAdapter.busyPattern` while AtomCode only declares `staticBusyPattern`.
+ * The trusted runner `final` marker (delivered through MinimaxFinalReceiver)
+ * arms this episode; the pure decision in runner-program-status-recovery.ts
+ * agrees with the rendered prompt before `releaseStaleProgramStatus()`.
+ */
+let atomcodeRunnerIdleRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let atomcodeRunnerIdleRecoveryArmedAtMs = 0;
+
+function clearAtomcodeRunnerIdleRecovery(): void {
+  if (atomcodeRunnerIdleRecoveryTimer) {
+    clearTimeout(atomcodeRunnerIdleRecoveryTimer);
+    atomcodeRunnerIdleRecoveryTimer = null;
+  }
+}
+
+function armAtomcodeRunnerIdleRecovery(payload: Record<string, unknown>): void {
+  if (lastInitConfig?.cliId !== 'atomcode') return;
+  clearAtomcodeRunnerIdleRecovery();
+  atomcodeRunnerIdleRecoveryArmedAtMs = Date.now();
+  const turnId = typeof payload.turnId === 'string' ? payload.turnId : undefined;
+  atomcodeRunnerIdleRecoveryTimer = setTimeout(() => {
+    atomcodeRunnerIdleRecoveryTimer = null;
+    checkAtomcodeRunnerIdleRecovery(turnId);
+  }, RUNNER_PROGRAM_STATUS_RECOVERY_MS);
+  atomcodeRunnerIdleRecoveryTimer.unref?.();
+}
+
+function checkAtomcodeRunnerIdleRecovery(turnId?: string): void {
+  const detector = idleDetector;
+  const be = backend;
+  if (!detector || !be || lastInitConfig?.cliId !== 'atomcode') return;
+  // The happy-path idle already published the edge and cleared the working hold.
+  if (!detector.programStatusHeldWorking()) return;
+  if (Date.now() - atomcodeRunnerIdleRecoveryArmedAtMs > RUNNER_PROGRAM_STATUS_RECOVERY_MAX_MS) {
+    log(`[program-status] atomcode runner recovery episode exceeded ${RUNNER_PROGRAM_STATUS_RECOVERY_MAX_MS}ms without a prompt; stopping rechecks (process/restart paths own a dead runner)`);
+    return;
+  }
+  let screenText = '';
+  try {
+    screenText = stripAnsiScreenText(captureBackendScreen(be) ?? '');
+  } catch (err: any) {
+    log(`[program-status] atomcode runner recovery screen capture failed: ${err?.message ?? err}`);
+  }
+  const shouldRelease = runnerIdleRecoveryShouldRelease({
+    heldWorking: true,
+    sinceFinalMs: Date.now() - atomcodeRunnerIdleRecoveryArmedAtMs,
+    screenText,
+    readyPattern: cliAdapter?.readyPattern ?? /^›\r?$/m,
+    busyPattern: cliAdapter?.staticBusyPattern,
+  });
+  if (!shouldRelease) {
+    // Render lag or a queued successor's busy line is newest: recheck shortly.
+    atomcodeRunnerIdleRecoveryTimer = setTimeout(() => {
+      atomcodeRunnerIdleRecoveryTimer = null;
+      checkAtomcodeRunnerIdleRecovery(turnId);
+    }, RUNNER_PROGRAM_STATUS_RECOVERY_RECHECK_MS);
+    atomcodeRunnerIdleRecoveryTimer.unref?.();
+    return;
+  }
+  if (!detector.releaseStaleProgramStatus()) return;
+  log(`[program-status] atomcode runner final${turnId ? ` turn=${turnId.slice(0, 12)}` : ''} settled but no idle report arrived within ${RUNNER_PROGRAM_STATUS_RECOVERY_MS}ms and the prompt is rendered — bounded recovery released the held working`);
+}
+
 /** Screen fallback only: the authoritative viewport shows the CLI's idle
  *  prompt and none of its busy markers. */
 function viewportShowsIdlePrompt(be: SessionBackend): boolean {
@@ -46513,6 +46594,18 @@ async function spawnCliBody(
         }
         return;
       }
+      // OSC 7501 idle is parsed from the same byte burst that carries the
+      // turn's final output and prompt; xterm-headless applies renderer.write()
+      // asynchronously. Drain the render queue before the ready path snapshots
+      // the screen for screen_update, so the fast idle edge does not publish the
+      // pre-final running frame (PR #4278 R2 finding).
+      if (evidenceSource === 'program-status' && renderer) {
+        try {
+          await renderer.writeAndFlush('');
+        } catch (err: any) {
+          log(`program-status idle renderer flush failed: ${err?.message ?? err}`);
+        }
+      }
       ptyIdleSettle.request(() => {
         if (backend !== observedBackend) return;
         drainBridgesThenMarkReady(evidenceSource);
@@ -46996,7 +47089,10 @@ async function spawnCliBody(
       log(`Ignored stale backend exit (code: ${code}, signal: ${signal})`);
       return;
     }
-    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') {
+      minimaxFinalReceiver.reset();
+      clearAtomcodeRunnerIdleRecovery();
+    }
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
@@ -47608,7 +47704,10 @@ function killCli(opts: {
    * record of the turn it is executing) for the worker that reattaches it. */
   preserveCliPidMarker?: boolean;
 } = {}): void {
-  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') {
+    minimaxFinalReceiver.reset();
+    clearAtomcodeRunnerIdleRecovery();
+  }
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
