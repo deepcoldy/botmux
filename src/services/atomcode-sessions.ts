@@ -599,10 +599,19 @@ export async function discoverAtomcodeSessions(opts: {
    *  id). When set, the Phase-1 sweep only collects that id's `.index` across
    *  buckets, so the display `limit` cap cannot hide an older target; the usual
    *  ambiguity/origin/cwd/event validation still applies. An unparseable id
-   *  yields `[]` instead of falling back to a full scan. */
+   *  yields `[]` instead of falling back to a full scan. An ambiguous argument
+   *  that is both a valid wire id after one `acp-` strip and a valid literal
+   *  native id (a bare native id itself starting with `acp-`) is tried
+   *  wire-first, then retried as the literal bare id when the first sweep has
+   *  no index. */
   targetId?: string;
 }): Promise<ResumableSession[]> {
-  if (!Number.isFinite(opts.limit) || opts.limit <= 0) return [];
+  // All scan budgets, batch sizes and the final slice assume an integer cap.
+  // A fractional `limit` (e.g. 20.000000000000004 from a probe) would make
+  // the batch remainder a sub-integer and let `cursor` advance by tiny steps
+  // without ever reaching the cap; production callers always pass an integer.
+  const limit = Math.floor(opts.limit);
+  if (!Number.isFinite(limit) || limit <= 0) return [];
   const targetNativeId = opts.targetId !== undefined ? normalizeAdoptTargetId(opts.targetId) : null;
   if (opts.targetId !== undefined && !targetNativeId) return [];
   if (targetNativeId && (opts.exclude?.has(`acp-${targetNativeId}`) || opts.exclude?.has(targetNativeId))) {
@@ -630,10 +639,16 @@ export async function discoverAtomcodeSessions(opts: {
   const rawByNativeId = new Map<string, RawIndexEntry[]>();
   const validBuckets = bucketDirents.filter(b => b.isDirectory() && isValidBucketName(b.name));
 
-  if (targetNativeId) {
-    const targetWireId = `acp-${targetNativeId}`;
-    const targetIndexName = `${targetNativeId}.index`;
-    const targetEventsName = `${targetNativeId}.events`;
+  // Direct-ID sweep for one normalized native id: lstat `<bucket>/<nativeId>.index`
+  // in every valid bucket (no per-bucket readdir), keeping the symlink/FIFO/size
+  // guards and multi-bucket grouping. `applyExclude` is only used by the
+  // literal-bare fallback; the primary target already passed the exclude
+  // short-circuit at the top of this function.
+  const sweepTargetNative = async (nativeId: string, applyExclude: boolean): Promise<void> => {
+    const targetWireId = `acp-${nativeId}`;
+    if (applyExclude && (opts.exclude?.has(targetWireId) || opts.exclude?.has(nativeId))) return;
+    const targetIndexName = `${nativeId}.index`;
+    const targetEventsName = `${nativeId}.events`;
     await Promise.all(validBuckets.map(async (bucket) => {
       const bucketDir = join(sessionsRoot, bucket.name);
       const indexPath = join(bucketDir, targetIndexName);
@@ -647,17 +662,35 @@ export async function discoverAtomcodeSessions(opts: {
         return;
       }
       const entry: RawIndexEntry = {
-        nativeId: targetNativeId,
+        nativeId,
         wireId: targetWireId,
         bucketDir,
         indexPath,
         eventsPath: join(bucketDir, targetEventsName),
         mtimeMs: indexStat.mtimeMs,
       };
-      const group = rawByNativeId.get(targetNativeId);
+      const group = rawByNativeId.get(nativeId);
       if (group) group.push(entry);
-      else rawByNativeId.set(targetNativeId, [entry]);
+      else rawByNativeId.set(nativeId, [entry]);
     }));
+  };
+
+  if (targetNativeId) {
+    await sweepTargetNative(targetNativeId, false);
+    // Ambiguous argument: a bare native id may itself start with the "acp-"
+    // wire prefix (native "acp-demo" -> wire "acp-acp-demo"). Wire-first
+    // normalization turns "acp-demo" into native "demo", so the primary sweep
+    // looks for "demo.index" and misses the real "acp-demo.index". When the
+    // primary interpretation has no on-disk index, retry with the whole
+    // trimmed argument as a literal bare native id. Wire-first priority is
+    // unchanged: ordinary wire ids and card confirmations hit the primary
+    // sweep and never run this retry.
+    if (rawByNativeId.size === 0) {
+      const literalNative = opts.targetId?.trim() ?? '';
+      if (NATIVE_SESSION_ID_RE.test(literalNative) && literalNative !== targetNativeId) {
+        await sweepTargetNative(literalNative, true);
+      }
+    }
   } else {
     await Promise.all(validBuckets.map(async (bucket) => {
       const bucketDir = join(sessionsRoot, bucket.name);
@@ -719,9 +752,9 @@ export async function discoverAtomcodeSessions(opts: {
   // `.index` files never starve valid external sessions) and a tighter cap
   // specifically on `.events` stream reads. Processing batches strictly in
   // `orderedGroups` order preserves exact deterministic caps and results.
-  const targetPool = Math.max(opts.limit * 3, 30);
-  const maxIndexInspected = Math.max(opts.limit * 50, 1_000);
-  const maxEventsInspected = Math.max(opts.limit * 10, 100);
+  const targetPool = Math.max(limit * 3, 30);
+  const maxIndexInspected = Math.max(limit * 50, 1_000);
+  const maxEventsInspected = Math.max(limit * 10, 100);
   const PHASE2_BATCH_SIZE = 12;
   const verifiedBuckets = new Map<string, Promise<boolean>>();
   const workingDirExists = new Map<string, Promise<boolean>>();
@@ -825,5 +858,5 @@ export async function discoverAtomcodeSessions(opts: {
     .sort((a, b) =>
       b.lastActivityAt - a.lastActivityAt
       || (a.cliSessionId < b.cliSessionId ? -1 : a.cliSessionId > b.cliSessionId ? 1 : 0))
-    .slice(0, opts.limit);
+    .slice(0, limit);
 }

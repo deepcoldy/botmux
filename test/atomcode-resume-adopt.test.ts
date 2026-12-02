@@ -888,4 +888,51 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
     );
     expect(forwardedTarget).toBe('acp-direct-hit');
   });
+
+  it('targeted lookup resolves a bare native id that itself starts with "acp-" via the literal-bare fallback', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // A native id "acp-demo" has wire id "acp-acp-demo". Wire-first
+    // normalization of the user-typed "acp-demo" would strip one prefix and
+    // look for "demo.index", missing the real "acp-demo.index".
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-acp-prefix',
+      nativeId: 'acp-demo',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['Double prefix native session'],
+    });
+    const hit = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'acp-demo' });
+    expect(hit.map(r => ({ id: r.cliSessionId, title: r.title }))).toEqual([
+      { id: 'acp-acp-demo', title: 'Double prefix native session' },
+    ]);
+
+    // A normal wire id keeps wire-first priority and must not be broken by the
+    // added literal-bare fallback.
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-normal',
+      nativeId: NATIVE_ID,
+      indexOverrides: { updated_at: 60_000 },
+      userMessages: ['Normal uuid session'],
+    });
+    const wire = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: WIRE_ID });
+    expect(wire.map(r => r.cliSessionId)).toEqual([WIRE_ID]);
+  });
+
+  it('terminates for a fractional limit whose cap carries a tiny float remainder', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    // 1002 groups with a present but unparseable .index: each counts as an
+    // inspected group but yields no session. limit=20.000000000000004 makes
+    // maxIndexInspected carry a ~1e-13 fractional tail; without integer
+    // normalization the batch cursor advances by sub-integer steps and the
+    // loop never reaches the cap (observed as a probe timeout).
+    const garbageBucket = 'bucket-garbage';
+    const bucketDir = join(home, 'sessions', garbageBucket);
+    mkdirSync(bucketDir, { recursive: true });
+    for (let i = 0; i < 1002; i++) {
+      writeFileSync(join(bucketDir, `garbage-${String(i).padStart(4, '0')}.index`), 'not-json');
+    }
+    const out = await discoverAtomcodeSessions({ limit: 20.000000000000004, dataDir: home });
+    expect(out).toEqual([]);
+  }, 20_000);
 });
