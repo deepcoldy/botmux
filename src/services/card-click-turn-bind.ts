@@ -31,6 +31,7 @@ import { sessionPromptInjection } from '../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../core/opening-backend.js';
 import { markSessionActivity } from '../core/session-activity.js';
 import { normalizeLastTurn } from '../core/session-task-status.js';
+import { currentReplyCardTurnId } from '../core/reply-card-turn-ownership.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, rememberLastCliInput } from '../core/session-manager.js';
 import { forkWorker, getCurrentCliVersion, sendWorkerInput, withActiveSessionKeyLock } from '../core/worker-pool.js';
 import { ensureQueue } from './message-queue.js';
@@ -209,9 +210,10 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
 
   function nextStepCurrent(session: CardClickBoundSession, turnId: string): boolean {
     const ds = liveSession(session);
+    const currentTurnId = currentReplyCardTurnId(ds);
     if (deps.activeSessions.get(activeSessionKey(ds)) !== ds
       || ds.session.status !== 'active'
-      || (ds.currentTurnId !== undefined && ds.currentTurnId !== turnId)
+      || (currentTurnId !== undefined && currentTurnId !== turnId)
       || getBot(ds.larkAppId).config.replyCardNextStep !== true) return false;
     const delivered = normalizeLastTurn(ds.session.lastTurn);
     const inputLineage = [ds.lastCliInputTurnId, ds.session.lastCliInputTurnId];
@@ -228,7 +230,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const terminalKnown = ds.lastTurnTerminalTurnId !== undefined || ds.lastTurnTerminalStatus !== undefined;
     const terminalCompleted = ds.lastTurnTerminalTurnId === turnId && ds.lastTurnTerminalStatus === 'completed';
     if (terminalKnown && !terminalCompleted) return false;
-    if (terminalCompleted && ds.currentTurnId === turnId) return true;
+    if (terminalCompleted && currentTurnId === turnId) return true;
     // After a restart, a late matching terminal may arrive before currentTurnId
     // is rebuilt. The durable result must include its dispatch timestamp so an
     // outcome that settled after newer input cannot authorize the old button.
@@ -314,7 +316,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const mayRollback = () => args.responseToTurnId === undefined
       || (deps.activeSessions.get(activeSessionKey(ds)) === ds
         && ds.session.status === 'active'
-        && (ds.currentTurnId === undefined || ds.currentTurnId === args.responseToTurnId));
+        && (currentReplyCardTurnId(ds) === undefined || currentReplyCardTurnId(ds) === args.responseToTurnId));
     try {
       await deps.noteTurnReceived(ds, turnId, args.prompt, sender, turnId);
     } catch (err) {

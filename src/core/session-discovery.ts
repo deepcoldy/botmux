@@ -10,7 +10,7 @@ import { homedir, platform } from 'node:os';
 import { basename, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
-import { executableBasename } from '../adapters/cli/runtime.js';
+import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
 import { isZombieProcess } from './session-scope.js';
@@ -18,6 +18,7 @@ import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid, readTraexThreadTitle } from '../services/traex-transcript.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import { herdrExecutable } from '../utils/herdr-executable.js';
+import { defaultWrapperFsIo } from './sandbox-wrapper-launch.js';
 import { herdrPaneGrid } from '../utils/herdr-pane-grid.js';
 import { cleanLiveAdoptTitle } from '../utils/live-title.js';
 import { LSOF_EXEC_OPTIONS } from '../utils/process-open-files.js';
@@ -207,6 +208,33 @@ export function bareShellLaunchGuidance(leafComm: string, expectedShell: string)
   };
 }
 
+/** Node launch scripts can own a native Codex leaf with a different name.
+ * Adopt discovery and renamed native binaries keep their exact filters. */
+export function managedCodexLeafExecutable(
+  runtime?: Pick<CliRuntimeSnapshot, 'source' | 'executable'>,
+  readHead = defaultWrapperFsIo(() => undefined).readHead,
+): string | undefined {
+  if (runtime?.source !== 'configured') return undefined;
+  const head = readHead(runtime.executable);
+  const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
+  const interpreter = basename(argv[0] ?? '');
+  const command = basename((interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter) ?? '');
+  if (command === 'node' || command === 'nodejs') return undefined;
+  return runtime.executable;
+}
+
+export function captureConfiguredCodexExecutable(
+  runtime: Pick<CliRuntimeSnapshot, 'source' | 'executable'> | undefined,
+  resolvedExecutable: string,
+): import('../services/session-contract.js').RuntimeIdentity['configuredExecutable'] {
+  if (runtime?.source !== 'configured') return undefined;
+  try {
+    const resolved = realpathSync(resolvedExecutable);
+    if (managedCodexLeafExecutable({ ...runtime, executable: resolved }) !== undefined) return undefined;
+    return { entry: runtime.executable, resolved };
+  } catch { return undefined; }
+}
+
 /** A configured Codex-compatible runtime opts discovery into an exact binary
  * identity. Without one, callers stay on the legacy static comm map. */
 function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: string): string | undefined {
@@ -233,7 +261,7 @@ function customCodexExecutableName(filterCliId?: CliId, filterExecutable?: strin
  * Options that take a separate value may make the script slot ambiguous. In
  * that case this conservative parser can produce a false negative, which is the
  * required fail-closed direction for adopt discovery. */
-function launcherExecutableSlots(argv: string[]): string[] {
+function launcherExecutableSlots(argv: string[], node = false): string[] {
   if (argv.length === 0) return [];
   const slots = [argv[0]!];
   for (let index = 1; index < argv.length; index++) {
@@ -248,7 +276,7 @@ function launcherExecutableSlots(argv: string[]): string[] {
       // value as the script would recreate the arbitrary-argv false positive.
       // `--foo=value` carries its own value. Keep this allow-list deliberately
       // tiny and grow it only with a verified launcher shape.
-      if (arg.includes('=') || arg === '--enable-source-maps') continue;
+      if (arg.includes('=') || arg === '--enable-source-maps' || (node && arg === '--no-warnings')) continue;
       break;
     }
     slots.push(arg);
@@ -285,7 +313,9 @@ export function processExecutableArgvSlots(
   comm: string | undefined,
   argv: string[],
 ): string[] {
-  return isGenericLauncherComm(comm) ? launcherExecutableSlots(argv) : argv.slice(0, 1);
+  return isGenericLauncherComm(comm)
+    ? launcherExecutableSlots(argv, comm === 'node' || comm === 'nodejs' || comm === 'node.exe')
+    : argv.slice(0, 1);
 }
 
 /** Cursor's descendant BFS normally trusts comm only, because a wrapper's

@@ -966,7 +966,7 @@ describe('continued launcher-to-leaf turn continuity across daemon restart', () 
       stopScreenshotLoop: () => {},
       killCli: () => {},
       armRetiredRuntimeExit: () => {},
-      publishSandboxRelayCapability: () => {
+      publishSandboxRelayCapability: (opts: { contractGranted?: true } = {}) => {
         const ctxBinding = scope.contextBinding() ?? scope.currentBinding();
         const exec = scope.executionForTurn(turnId, 1);
         publishedContexts.push({ bindingId: ctxBinding?.bindingId, executionId: exec?.executionId });
@@ -976,7 +976,7 @@ describe('continued launcher-to-leaf turn continuity across daemon restart', () 
           dispatchAttempt: 1,
         };
         workerGlobals.publishedOriginContractScope = ctxBinding && exec
-          ? { bindingId: ctxBinding.bindingId, executionId: exec.executionId }
+          ? { bindingId: ctxBinding.bindingId, executionId: exec.executionId, contractGranted: opts.contractGranted === true }
           : undefined;
         return true;
       },

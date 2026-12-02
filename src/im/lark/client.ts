@@ -262,8 +262,10 @@ const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number 
  * retries inside this call cannot post the message twice.
  */
 export interface OutboundMessageOptions {
+  singleAttempt?: boolean;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
+  onReplyRejected?: (error: unknown) => void;
   /** Exact native author, supplied only for model-authored public content. */
   groupContextAuthorOrigin?: GroupContextDeliveryBinding;
   /** The provider request is reconciling an already-attempted stable UUID.
@@ -448,7 +450,7 @@ export async function sendMessage(
         content,
       });
     return messageId;
-  });
+  }, { singleAttempt: options?.singleAttempt });
 }
 
 /**
@@ -471,6 +473,14 @@ export async function replyMessage(
   assertLarkTransport(larkAppId, 'replyMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   const wireUuid = dedupeUuid(uuid);
+  let callbackFailure: { error: unknown } | undefined;
+  const onReplyRejected = (error: unknown): void => {
+    try { options?.onReplyRejected?.(error); }
+    catch (error) {
+      callbackFailure = { error };
+      throw new Error('reply rejection callback failed', { cause: error });
+    }
+  };
   return executeWithLarkGate(larkAppId, 'replyMessage', async () => {
     options?.onAttemptStart?.();
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
@@ -496,6 +506,7 @@ export async function replyMessage(
         },
       });
     } catch (err: any) {
+      onReplyRejected(err);
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
       }
@@ -503,8 +514,10 @@ export async function replyMessage(
     }
 
     if (res.code !== 0) {
+      const error = larkApiError('reply message', res);
+      onReplyRejected(error);
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
-      throw larkApiError('reply message', res);
+      throw error;
     }
 
     const replyId = res.data?.message_id;
@@ -530,6 +543,8 @@ export async function replyMessage(
         content,
       });
     return replyId;
+  }, { singleAttempt: options?.singleAttempt }).catch(error => {
+    throw callbackFailure ? callbackFailure.error : error;
   });
 }
 
@@ -608,19 +623,33 @@ export async function forwardMessage(
   chatId: string,
   uuid?: string,
 ): Promise<string> {
+  return (await forwardMessageReceipt(larkAppId, messageId, { type: 'chat_id', id: chatId }, uuid)).messageId;
+}
+
+export async function forwardMessageReceipt(
+  larkAppId: string, messageId: string, receiver: { type: 'open_id' | 'chat_id'; id: string }, uuid?: string,
+  options?: LarkRequestOptions & Pick<OutboundMessageOptions, 'beforeWrite'>,
+): Promise<{
+  messageId: string;
+  chatId?: string;
+  messageType?: string;
+  content?: string;
+  mentions?: Array<{ key: string; name: string; id: string; id_type: string }>;
+}> {
   assertLarkTransport(larkAppId, 'forwardMessage');
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(larkAppId, 'forwardMessage', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
+    await options?.beforeWrite?.();
     const c = getBotClient(larkAppId);
     let res: any;
     try {
-      res = await (c as any).im.v1.message.forward({
-        path: { message_id: messageId },
-        // NOTE: forward takes `uuid` in params (not data) — unlike create/reply.
-        params: { receive_id_type: 'chat_id', uuid: wireUuid },
-        data: { receive_id: chatId },
-      });
+      const params = { receive_id_type: receiver.type, uuid: wireUuid };
+      const data = { receive_id: receiver.id };
+      res = options
+        ? await c.request({ method: 'POST', url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/forward`,
+          params, data, ...larkRequestDeadline(options) })
+        : await c.im.v1.message.forward({ path: { message_id: messageId }, params, data });
     } catch (err: any) {
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
@@ -635,9 +664,10 @@ export async function forwardMessage(
 
     const forwardedId = res.data?.message_id;
     if (!forwardedId) throw new Error('No message_id in forward response');
-    logger.info(`Forwarded message ${messageId} to chat ${chatId} as ${forwardedId}`);
-    return forwardedId;
-  });
+    logger.info(`Forwarded message ${messageId} to ${receiver.type} as ${forwardedId}`);
+    return { messageId: forwardedId, chatId: res.data.chat_id, messageType: res.data.msg_type,
+      content: res.data.body?.content, mentions: res.data.mentions };
+  }, options?.signal ? { signal: options.signal } : undefined);
 }
 
 export async function addReaction(larkAppId: string, messageId: string, emojiType: string): Promise<string> {
@@ -833,6 +863,7 @@ export async function getUserProfileStrict(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
 ): Promise<UserProfileLookup> {
   const key = `${larkAppId}:${idType}:${userId}`;
   const hit = userProfileCache.get(key);
@@ -842,7 +873,7 @@ export async function getUserProfileStrict(
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(userId)}`, {
       user_id_type: idType,
-    });
+    }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
       out = { status: 'ok', profile: { name: String(u.name), avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined } };
@@ -878,8 +909,9 @@ export async function getUserProfile(
   larkAppId: string,
   userId: string,
   idType: 'open_id' | 'union_id' = 'open_id',
+  requestOptions?: LarkRequestOptions,
 ): Promise<{ name: string; avatarUrl?: string } | null> {
-  const r = await getUserProfileStrict(larkAppId, userId, idType);
+  const r = await getUserProfileStrict(larkAppId, userId, idType, requestOptions);
   return r.status === 'ok' ? r.profile : null;
 }
 
@@ -921,6 +953,18 @@ export async function sendUserMessage(
   requestOptions?: LarkRequestOptions,
   options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
 ): Promise<string> {
+  return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
+}
+
+export async function sendUserMessageReceipt(
+  larkAppId: string,
+  openId: string,
+  content: string,
+  msgType = 'text',
+  uuid?: string,
+  requestOptions?: LarkRequestOptions,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   const wireUuid = dedupeUuid(uuid);
@@ -969,7 +1013,7 @@ export async function sendUserMessage(
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
       logger.info(`Sent DM ${messageId} to user ${openId}`);
-      return messageId;
+      return { messageId, chatId: res.data?.chat_id };
     },
     requestOptions?.signal ? { signal: requestOptions.signal } : undefined,
   );
@@ -4232,10 +4276,13 @@ export async function getChatInviteLink(larkAppId: string, chatId: string): Prom
   return response.data.share_link;
 }
 
-export async function isCurrentBotInChat(larkAppId: string, chatId: string): Promise<boolean> {
-  const response: any = await larkGet(getBotClient(larkAppId),
-    `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
+async function probeBotInChat(client: unknown, chatId: string): Promise<boolean> {
+  const response: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
   if (response.code !== 0 && response.code !== undefined) throw larkApiError('check bot chat membership', response);
   if (typeof response.data?.is_in_chat !== 'boolean') throw new Error('chat_membership_unknown');
   return response.data.is_in_chat;
+}
+
+export async function isCurrentBotInChat(larkAppId: string, chatId: string): Promise<boolean> {
+  return probeBotInChat(getBotClient(larkAppId), chatId);
 }

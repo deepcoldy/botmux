@@ -217,6 +217,8 @@ export interface NativeGatewayAskTurnOrigin {
  *
  *  v0.1.8 变更：`options`/`prompt` 字段替换为 `questions: ReadonlyArray<AskQuestion>`。 */
 export interface CreateAskInput {
+  /** Host-only exact-intent presentation: literal text, no shortened card or attachment fallback. Never parsed from CLI JSON. */
+  literalPrompt?: true;
   /** Daemon-bound for a native gateway core: the ask is shown to, and answered
    *  through, the gateway only while this exact execution is live. Never
    *  written to the ask store — neither the HTTP turn nor the worker
@@ -279,6 +281,7 @@ export interface CreateAskInput {
  *
  *  v0.1.8 变更：`options`/`prompt` 替换为 `questions`。 */
 export interface PendingAsk {
+  literalPrompt?: true;
   nativeGatewayOrigin?: NativeGatewayAskTurnOrigin;
   deliveryTarget?: AskDeliveryTarget;
   replyCardTarget?: CreateAskInput['replyCardTarget'];

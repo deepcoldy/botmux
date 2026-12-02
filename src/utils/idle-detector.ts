@@ -158,6 +158,8 @@ export class IdleDetector {
   private awaitingCycleBusy = false;
   /** The latest root report this process sent, whether or not it was acted on. */
   private lastRootReport: ProgramStatusEvent | undefined;
+  private rootDoneAvailableForWrite = false;
+  private previousClaudeDone?: { report: ProgramStatusEvent; defer: () => boolean };
 
   constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
@@ -378,6 +380,7 @@ export class IdleDetector {
    *  phase of `programStatusFollowsInputCycle`. */
   reset(opts: { inputCycle?: boolean } = {}): void {
     if (opts.inputCycle) {
+      this.previousClaudeDone = undefined;
       this.inputCycleStarted = true;
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -493,8 +496,25 @@ export class IdleDetector {
     ) {
       return;
     }
-    if (event.id === undefined) this.lastRootReport = event;
     const busyReport = event.state === 'working' || event.state === 'blocked';
+    const previous = this.previousClaudeDone;
+    if (event.id === undefined) {
+      // A changed summary can re-publish the previous turn's root done.
+      // The owning write decides synchronously whether it is still pending.
+      if (previous && event.state === 'done' && event.app === previous.report.app
+        && event.kind === previous.report.kind && event.progress === previous.report.progress
+        && event.msg && event.msg !== previous.report.msg) {
+        // The transcript drain can also settle this write and start another
+        // one. The old observation must not publish idle on the new cycle.
+        if (previous.defer() || this.previousClaudeDone !== previous) return;
+      }
+      this.lastRootReport = event;
+      this.rootDoneAvailableForWrite = event.state === 'done';
+      this.previousClaudeDone = undefined;
+    } else if (busyReport) {
+      this.rootDoneAvailableForWrite = false;
+      this.previousClaudeDone = undefined;
+    }
     if (this.followsInputCycle) {
       // Before the first write the screen gates own readiness: Codex reports
       // idle on its provisional composer (#3289), both CLIs report working
@@ -553,6 +573,15 @@ export class IdleDetector {
 
   programStatusActive(): boolean {
     return this.programStatusAuthority;
+  }
+
+  /** Called at the literal write of a managed Claude PTY turn. A root done
+   * with live children does not describe a completed CLI. */
+  noteClaudePtyWrite(defer?: () => boolean): void {
+    this.previousClaudeDone = defer && this.rootDoneAvailableForWrite && this.programStatusAuthority
+      && this.lastRootReport?.state === 'done' && !this.hasBusyProgramStatus()
+      ? { report: this.lastRootReport, defer } : undefined;
+    this.rootDoneAvailableForWrite = false;
   }
 
   /** The latest root state this CLI process reported, including reports the
