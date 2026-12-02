@@ -1,0 +1,491 @@
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
+import { isDeferredFromBunLeg } from './helpers/bun-leg-selectors.js';
+import { evaluateExpression } from './helpers/github-expression.js';
+
+const REPO_ROOT = resolve(import.meta.dirname, '..');
+const CI_YML_PATH = join(REPO_ROOT, '.github/workflows/ci.yml');
+const SETUP_BUN_ACTION_PATH = join(REPO_ROOT, '.github/actions/setup-bun/action.yml');
+const BWRAP_SCRIPT_PATH = join(REPO_ROOT, 'scripts/ci-enable-bwrap.sh');
+const SELF_FILE_PATH = resolve(import.meta.dirname, 'ci-runner-routing.test.ts');
+
+const SELF_HOSTED_LABELS = ['self-hosted', 'Linux', 'X64', 'botmux-ci'] as const;
+const SELF_HOSTED_ELIGIBLE_JOBS = ['bun-test-shards', 'test'] as const;
+const HOSTED_ONLY_LINUX_JOBS = ['build', 'test-ok', 'bun-test', 'bun-binary', 'bun-binary-musl'] as const;
+const HOSTED_ONLY_DARWIN_JOBS = ['bun-binary-darwin'] as const;
+
+interface WorkflowJob {
+  name?: string;
+  'runs-on': string | string[];
+}
+
+interface WorkflowDoc {
+  jobs: Record<string, WorkflowJob>;
+}
+
+interface ActionDoc {
+  runs: {
+    using: string;
+    steps: Array<{
+      uses?: string;
+      shell?: string;
+      with?: Record<string, unknown>;
+      run?: string;
+    }>;
+  };
+}
+
+const CI = parseYaml(readFileSync(CI_YML_PATH, 'utf8')) as WorkflowDoc;
+
+function fromJSON(raw: unknown): unknown {
+  if (typeof raw !== 'string') {
+    throw new Error(`fromJSON() in runs-on expects a JSON string, got ${typeof raw}: ${String(raw)}`);
+  }
+  return JSON.parse(raw);
+}
+
+/**
+ * Resolve a job's `runs-on` field under a given GitHub Actions context, matching
+ * how GitHub evaluates `${{ ... }}` expressions on `jobs.<id>.runs-on`.
+ */
+function resolveRunsOn(
+  rawRunsOn: string | string[],
+  context: {
+    vars: Record<string, unknown>;
+    github: Record<string, unknown>;
+  },
+): string | string[] {
+  if (Array.isArray(rawRunsOn)) return rawRunsOn;
+  const trimmed = rawRunsOn.trim();
+  const match = /^\$\{\{([\s\S]*)\}\}$/.exec(trimmed);
+  if (!match) return rawRunsOn;
+  const evaluated = evaluateExpression(match[1]!, context, { fromjson: fromJSON });
+  if (typeof evaluated === 'string' && evaluated.length > 0) return evaluated;
+  if (Array.isArray(evaluated) && evaluated.length > 0 && evaluated.every((item): item is string => typeof item === 'string' && item.length > 0)) {
+    return evaluated;
+  }
+  throw new Error(`runs-on evaluated to invalid value: ${JSON.stringify(evaluated)}`);
+}
+
+function makeMasterPushContext(overrides: {
+  vars?: Record<string, unknown>;
+  ref?: string;
+  actor?: string;
+  repository?: string;
+  eventName?: string;
+} = {}) {
+  return {
+    vars: overrides.vars ?? { SELF_HOSTED_TEST_RUNNERS: 'true' },
+    github: {
+      event_name: overrides.eventName ?? 'push',
+      ref: overrides.ref ?? 'refs/heads/master',
+      repository: overrides.repository ?? 'deepcoldy/botmux',
+      actor: overrides.actor ?? 'deepcoldy',
+      event: {},
+    },
+  };
+}
+
+function makePrContext(overrides: {
+  vars?: Record<string, unknown>;
+  headRepoFullName?: string | null;
+  omitHeadRepo?: boolean;
+  omitPullRequest?: boolean;
+  repository?: string;
+  actor?: string;
+  eventName?: string;
+} = {}) {
+  const repository = overrides.repository ?? 'deepcoldy/botmux';
+  const headRepo = overrides.omitHeadRepo
+    ? null
+    : { full_name: overrides.headRepoFullName === undefined ? repository : overrides.headRepoFullName };
+  return {
+    vars: overrides.vars ?? { SELF_HOSTED_TEST_RUNNERS: 'true' },
+    github: {
+      event_name: overrides.eventName ?? 'pull_request',
+      ref: 'refs/pull/9999/merge',
+      repository,
+      actor: overrides.actor ?? 'deepcoldy',
+      event: overrides.omitPullRequest ? {} : { pull_request: { head: { repo: headRepo } } },
+    },
+  };
+}
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeExecutable(filePath: string, content: string): void {
+  writeFileSync(filePath, content, 'utf8');
+  chmodSync(filePath, 0o755);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('ci.yml self-hosted runner routing and trust boundary', () => {
+  it('keeps this test file Bun-compatible (never enters Vitest-only allowlist)', () => {
+    expect(isDeferredFromBunLeg(readFileSync(SELF_FILE_PATH, 'utf8'))).toBe(false);
+  });
+
+  it('accounts for every job in ci.yml with explicit dual-pool placement', () => {
+    const allExpected = [
+      ...SELF_HOSTED_ELIGIBLE_JOBS,
+      ...HOSTED_ONLY_LINUX_JOBS,
+      ...HOSTED_ONLY_DARWIN_JOBS,
+    ].sort();
+    expect(Object.keys(CI.jobs).sort()).toEqual(allExpected);
+  });
+
+  it('routes heavy test legs (test, bun-test-shards) to self-hosted botmux-ci pool on trusted triggers when enabled', () => {
+    const trustedContexts = [
+      makeMasterPushContext({ actor: 'deepcoldy' }),
+      makeMasterPushContext({ actor: 'release-maintainer' }),
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+    ];
+
+    for (const ctx of trustedContexts) {
+      for (const jobId of SELF_HOSTED_ELIGIBLE_JOBS) {
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toEqual([...SELF_HOSTED_LABELS]);
+      }
+    }
+  });
+
+  it('always routes external fork PRs to ubuntu-latest even when enabled and even if triggered/re-run by deepcoldy', () => {
+    const forkContexts = [
+      makePrContext({ headRepoFullName: 'external-user/botmux', actor: 'external-user' }),
+      makePrContext({ headRepoFullName: 'external-user/botmux', actor: 'deepcoldy' }),
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux-fork', actor: 'deepcoldy' }),
+      makePrContext({ headRepoFullName: null, actor: 'deepcoldy' }),
+      makePrContext({ omitHeadRepo: true, actor: 'deepcoldy' }),
+      makePrContext({ omitPullRequest: true, actor: 'deepcoldy' }),
+    ];
+
+    for (const ctx of forkContexts) {
+      for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
+      }
+      for (const jobId of HOSTED_ONLY_DARWIN_JOBS) {
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('macos-15');
+      }
+    }
+  });
+
+  it('keeps untrusted same-repo actors, non-master pushes, and unknown events on ubuntu-latest', () => {
+    const untrustedContexts = [
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'other-collaborator' }),
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'dependabot[bot]' }),
+      makeMasterPushContext({ ref: 'refs/heads/feature/test', actor: 'deepcoldy' }),
+      makeMasterPushContext({ ref: 'refs/tags/v1.0.0', actor: 'deepcoldy' }),
+      makePrContext({ eventName: 'pull_request_target', headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+      makeMasterPushContext({ eventName: 'workflow_dispatch', ref: 'refs/heads/master', actor: 'deepcoldy' }),
+      makeMasterPushContext({ eventName: 'schedule', ref: 'refs/heads/master', actor: 'deepcoldy' }),
+      makeMasterPushContext({ eventName: 'merge_group', ref: 'refs/heads/master', actor: 'deepcoldy' }),
+    ];
+
+    for (const ctx of untrustedContexts) {
+      for (const jobId of SELF_HOSTED_ELIGIBLE_JOBS) {
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
+      }
+    }
+  });
+
+  it('falls back ALL jobs to GitHub-hosted runners whenever vars.SELF_HOSTED_TEST_RUNNERS != "true"', () => {
+    const disabledVarsList: Array<Record<string, unknown>> = [
+      {},
+      { SELF_HOSTED_TEST_RUNNERS: '' },
+      { SELF_HOSTED_TEST_RUNNERS: 'false' },
+      { SELF_HOSTED_TEST_RUNNERS: '0' },
+      { SELF_HOSTED_TEST_RUNNERS: '1' },
+      { SELF_HOSTED_TEST_RUNNERS: 'yes' },
+    ];
+
+    for (const vars of disabledVarsList) {
+      for (const ctx of [
+        makeMasterPushContext({ vars }),
+        makePrContext({ vars, headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+      ]) {
+        for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
+          expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
+        }
+        for (const jobId of HOSTED_ONLY_DARWIN_JOBS) {
+          expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('macos-15');
+        }
+      }
+    }
+  });
+
+  it('keeps build, aggregators, and bun-binary* strictly on GitHub-hosted runners even when self-hosted pool is active', () => {
+    const activeContexts = [
+      makeMasterPushContext(),
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+    ];
+
+    for (const ctx of activeContexts) {
+      for (const jobId of HOSTED_ONLY_LINUX_JOBS) {
+        expect(CI.jobs[jobId]!['runs-on']).toBe('ubuntu-latest');
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
+      }
+      for (const jobId of HOSTED_ONLY_DARWIN_JOBS) {
+        expect(CI.jobs[jobId]!['runs-on']).toBe('macos-15');
+        expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('macos-15');
+      }
+    }
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-sudo self-hosted runner behavior', () => {
+  it('exits 0 quickly without invoking sudo when single and nested bwrap already work', () => {
+    const sandbox = makeTempDir('botmux-bwrap-fastpath-');
+    const fakeBin = join(sandbox, 'bin');
+    const sudoLog = join(sandbox, 'sudo.log');
+    mkdirSync(fakeBin);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 1000\n');
+    writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\nexit 0\n');
+    writeExecutable(
+      join(fakeBin, 'sudo'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sudoLog}'\necho "unexpected sudo call" >&2\nexit 99\n`,
+    );
+
+    const started = Date.now();
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      timeout: 10_000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(existsSync(sudoLog)).toBe(false);
+    expect(res.stdout).toContain('bwrap userns OK');
+    expect(res.stdout).toContain('nested bwrap OK');
+    expect(res.stdout + res.stderr).not.toContain('::warning');
+  });
+
+  it('uses non-interactive sudo -n and exits 0 quickly with warning when bwrap is unavailable without passwordless sudo', () => {
+    const sandbox = makeTempDir('botmux-bwrap-nosudo-');
+    const fakeBin = join(sandbox, 'bin');
+    const sudoLog = join(sandbox, 'sudo.log');
+    mkdirSync(fakeBin);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 1000\n');
+    writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\necho "userns denied" >&2\nexit 1\n');
+    writeExecutable(
+      join(fakeBin, 'sudo'),
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$*" >> '${sudoLog}'`,
+        'if [ "$1" != "-n" ]; then echo "missing -n flag" >&2; exit 88; fi',
+        'echo "sudo: a password is required" >&2',
+        'exit 1',
+      ].join('\n') + '\n',
+    );
+
+    const started = Date.now();
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      timeout: 10_000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(existsSync(sudoLog)).toBe(true);
+    const sudoCalls = readFileSync(sudoLog, 'utf8').trim().split('\n');
+    expect(sudoCalls.length).toBeGreaterThan(0);
+    for (const call of sudoCalls) {
+      expect(call.startsWith('-n ')).toBe(true);
+    }
+    expect(res.stdout).toContain('::warning title=bwrap unavailable::');
+  });
+
+  it('still runs privileged setup via sudo -n when single-level passes but nested bwrap initially fails', () => {
+    const sandbox = makeTempDir('botmux-bwrap-nested-fix-');
+    const fakeBin = join(sandbox, 'bin');
+    const fixedFlag = join(sandbox, 'fixed');
+    mkdirSync(fakeBin);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 1000\n');
+    writeExecutable(
+      join(fakeBin, 'bwrap'),
+      [
+        '#!/bin/sh',
+        'case " $* " in',
+        '  *" bwrap "*)',
+        `    if [ -f '${fixedFlag}' ]; then exit 0; fi`,
+        '    echo "nested denied" >&2',
+        '    exit 1',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n') + '\n',
+    );
+    writeExecutable(
+      join(fakeBin, 'sudo'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" != "-n" ]; then exit 88; fi',
+        `touch '${fixedFlag}'`,
+        'exit 0',
+      ].join('\n') + '\n',
+    );
+
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      timeout: 10_000,
+    });
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(existsSync(fixedFlag)).toBe(true);
+    expect(res.stdout).toContain('bwrap userns OK');
+    expect(res.stdout).toContain('nested bwrap OK');
+    expect(res.stdout + res.stderr).not.toContain('::warning');
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('.github/actions/setup-bun/action.yml self-hosted isolation', () => {
+  const action = parseYaml(readFileSync(SETUP_BUN_ACTION_PATH, 'utf8')) as ActionDoc;
+  const cacheStep = action.runs.steps.find(step => step.uses?.startsWith('actions/cache@'));
+  const installStep = action.runs.steps.find(step => step.shell === 'bash' && typeof step.run === 'string');
+
+  it('caches inside user HOME (~/.bun/bin/bun) so per-slot HOME isolation applies', () => {
+    expect(cacheStep?.with?.path).toBe('~/.bun/bin/bun');
+    expect(installStep?.run).toBeTruthy();
+  });
+
+  it('reuses a matching pre-existing $HOME/.bun/bin/bun without invoking node/npm', () => {
+    const sandbox = makeTempDir('botmux-setup-bun-reuse-');
+    const fakeHome = join(sandbox, 'home');
+    const fakeRunnerTemp = join(sandbox, 'runner-temp');
+    const fakeBin = join(sandbox, 'bin');
+    const githubPathFile = join(sandbox, 'github-path');
+    mkdirSync(join(fakeHome, '.bun', 'bin'), { recursive: true });
+    mkdirSync(fakeRunnerTemp, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(githubPathFile, '', 'utf8');
+
+    writeExecutable(
+      join(fakeHome, '.bun', 'bin', 'bun'),
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; else echo "1.4.4+test"; fi\n',
+    );
+    writeExecutable(join(fakeBin, 'node'), '#!/bin/sh\necho "should not download" >&2\nexit 99\n');
+
+    const res = spawnSync('bash', ['-c', installStep!.run!], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: fakeHome,
+        RUNNER_TEMP: fakeRunnerTemp,
+        RUNNER_OS: 'Linux',
+        RUNNER_ARCH: 'X64',
+        BUN_VERSION: '1.4.4',
+        GITHUB_ACTION_PATH: join(REPO_ROOT, '.github/actions/setup-bun'),
+        GITHUB_PATH: githubPathFile,
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      timeout: 10_000,
+    });
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(readFileSync(githubPathFile, 'utf8').trim()).toBe(join(fakeHome, '.bun', 'bin'));
+    expect(lstatSync(join(fakeHome, '.bun', 'bin', 'bunx')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(fakeHome, '.bun', 'bin', 'bunx'))).toBe('bun');
+    expect(readdirSync(fakeRunnerTemp)).toEqual([]);
+  });
+
+  it('stages downloads and npm cache inside $RUNNER_TEMP, installs atomically into $HOME, and leaves zero temp residue', () => {
+    const sandbox = makeTempDir('botmux-setup-bun-install-');
+    const fakeHome = join(sandbox, 'home');
+    const fakeRunnerTemp = join(sandbox, 'runner-temp');
+    const fakeBin = join(sandbox, 'bin');
+    const githubPathFile = join(sandbox, 'github-path');
+    const packRecordFile = join(sandbox, 'pack-record.json');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeRunnerTemp, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(githubPathFile, '', 'utf8');
+
+    // Fake `node` intercepting `ci-net-retry.mjs npm pack @oven/<pkg>@1.4.4 --pack-destination <dir>`
+    const realNode = process.execPath;
+    writeExecutable(
+      join(fakeBin, 'node'),
+      `#!${realNode}\n` + [
+        "const { execFileSync } = require('node:child_process');",
+        "const { chmodSync, mkdirSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        'const args = process.argv.slice(2);',
+        "const pkgSpec = args[args.indexOf('pack') + 1];",
+        "const dest = args[args.indexOf('--pack-destination') + 1];",
+        `writeFileSync(${JSON.stringify(packRecordFile)}, JSON.stringify({ pkgSpec, dest, npmCache: process.env.npm_config_cache ?? null }));`,
+        'const match = /^@oven\\/([^@]+)@(.+)$/.exec(pkgSpec);',
+        'if (!match) process.exit(2);',
+        "const stage = join(dest, 'build-tgz');",
+        "mkdirSync(join(stage, 'package', 'bin'), { recursive: true });",
+        "const fakeBun = join(stage, 'package', 'bin', 'bun');",
+        "writeFileSync(fakeBun, '#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo \"' + match[2] + '\"; else echo \"' + match[2] + '+packed\"; fi\\n');",
+        'chmodSync(fakeBun, 0o755);',
+        "execFileSync('tar', ['-czf', join(dest, 'oven-' + match[1] + '-' + match[2] + '.tgz'), '-C', stage, 'package']);",
+      ].join('\n') + '\n',
+    );
+
+    const res = spawnSync('bash', ['-c', installStep!.run!], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: fakeHome,
+        RUNNER_TEMP: fakeRunnerTemp,
+        RUNNER_OS: 'Linux',
+        RUNNER_ARCH: 'X64',
+        BUN_VERSION: '1.4.4',
+        GITHUB_ACTION_PATH: join(REPO_ROOT, '.github/actions/setup-bun'),
+        GITHUB_PATH: githubPathFile,
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      timeout: 15_000,
+    });
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+
+    const record = JSON.parse(readFileSync(packRecordFile, 'utf8')) as {
+      pkgSpec: string;
+      dest: string;
+      npmCache: string | null;
+    };
+    expect(record.dest.startsWith(fakeRunnerTemp + '/')).toBe(true);
+    expect(record.npmCache?.startsWith(fakeRunnerTemp + '/')).toBe(true);
+    expect(existsSync(join(fakeHome, '.npm'))).toBe(false);
+    expect(readdirSync(fakeRunnerTemp)).toEqual([]);
+    expect(readdirSync(join(fakeHome, '.bun', 'bin')).sort()).toEqual(['bun', 'bunx']);
+    expect(readFileSync(githubPathFile, 'utf8').trim()).toBe(join(fakeHome, '.bun', 'bin'));
+  });
+});

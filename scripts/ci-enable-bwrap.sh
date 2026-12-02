@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # CI only (.github/workflows/ci.yml, jobs `test` and `bun-test`): let the
-# sandbox / namespace integration tests really run bwrap on a GitHub-hosted
-# Ubuntu runner.
+# sandbox / namespace integration tests really run bwrap on Linux CI runners
+# (both GitHub-hosted Ubuntu runners and pre-configured self-hosted runners).
 #
 # Best-effort by design: this script never fails the job. Every test that needs
 # bwrap has a runtime gate and skips loudly when the host cannot do it. The job
 # of this script is to make sure that does NOT happen on CI, and to raise a
 # ::warning:: annotation when it does anyway.
 #
-# Host settings, each one measured on the runner image that needed it:
+# Fast-path for pre-configured runners (e.g. non-root self-hosted runners
+# without passwordless sudo): probe single-level and nested bwrap FIRST. When
+# both already work, exit 0 immediately without invoking sudo/sysctl/apt.
+#
+# Host settings (only attempted when the initial probe fails), each one measured
+# on the runner image that needed it:
 #  1. Ubuntu >= 23.10 sets kernel.apparmor_restrict_unprivileged_userns=1. An
 #     unconfined bwrap then fails at once with "setting up uid map: Permission
 #     denied".
@@ -29,22 +34,43 @@
 #     throwaway runner; product code is untouched.
 set -u
 
-# A healthy runner finishes the privileged part in about 10s. A hung sudo/apt
-# prints nothing and would otherwise burn the whole job timeout, and `|| true`
-# does not help while it hangs, so the whole block is capped at 90s.
-timeout -k 15s 90s bash -c '
-  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-  command -v bwrap >/dev/null || (sudo apt-get update && sudo apt-get install -y bubblewrap) || true
-  if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-    sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict \
-      && echo "unloaded AppArmor profile bwrap-userns-restrict (bwrap, unpriv_bwrap)" || true
-  fi
-' || echo "bwrap setup timed out — continuing without a confirmed sandbox"
-
 # Probe what the tests actually run, with the namespace set from
 # test/linux-isolation.test.ts. The old one-level probe (`bwrap --bind / /
 # --unshare-user`) printed "OK" on ubuntu-26.04 while every nested case failed.
 ns=(--ro-bind / / --unshare-user --unshare-pid --unshare-net --proc /proc --dev /dev --)
+
+if command -v bwrap >/dev/null 2>&1 \
+  && bwrap "${ns[@]}" /bin/true >/dev/null 2>&1 \
+  && bwrap "${ns[@]}" bwrap "${ns[@]}" /bin/true >/dev/null 2>&1; then
+  echo "bwrap userns OK — sandbox integration tests will run for real"
+  echo "nested bwrap OK — nested-namespace cases will run for real"
+  exit 0
+fi
+
+# Initial probe failed: try host-level setup. GitHub-hosted Ubuntu runners have
+# passwordless sudo; non-root self-hosted runners without sudo fail fast via
+# `sudo -n` instead of blocking on a password prompt.
+#
+# A healthy runner finishes the privileged part in about 10s. A hung sudo/apt
+# prints nothing and would otherwise burn the whole job timeout, and `|| true`
+# does not help while it hangs, so the whole block is capped at 90s.
+if [ "$(id -u)" -eq 0 ] || command -v sudo >/dev/null 2>&1; then
+  timeout -k 15s 90s bash -c '
+    if [ "$(id -u)" -eq 0 ]; then
+      run_priv() { "$@"; }
+    else
+      run_priv() { sudo -n "$@" </dev/null; }
+    fi
+    run_priv sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+    command -v bwrap >/dev/null 2>&1 || (run_priv apt-get update && run_priv apt-get install -y bubblewrap) || true
+    if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+      run_priv apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict \
+        && echo "unloaded AppArmor profile bwrap-userns-restrict (bwrap, unpriv_bwrap)" || true
+    fi
+  ' || echo "bwrap setup timed out — continuing without a confirmed sandbox"
+else
+  echo "bwrap probe failed and sudo is unavailable — skipping privileged host setup"
+fi
 
 if err=$(bwrap "${ns[@]}" /bin/true 2>&1); then
   echo "bwrap userns OK — sandbox integration tests will run for real"

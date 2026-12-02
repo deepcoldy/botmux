@@ -172,7 +172,7 @@ jobs:
   #     or any diff/classifier uncertainty): all 3 shards run 100% full suite.
   test:
     name: test (${{ matrix.shard }}/3)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy')) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 55
     strategy:
       fail-fast: false
@@ -346,9 +346,16 @@ jobs:
   # Two independent duration-balanced shards keep per-PR concurrency low while
   # holding each shard at ~35–41 min (timeout-minutes: 55) with refreshed
   # test/bun-shard-timings.json so heaviest files launch first on separate shards.
+  # Dual-pool runner routing (shared by `test` and `bun-test-shards`; all other
+  # jobs — `build`, aggregators, `bun-binary*` — stay on GitHub-hosted runners):
+  # Route heavy unit legs to the self-hosted `botmux-ci` pool ONLY when the repo
+  # kill-switch `vars.SELF_HOSTED_TEST_RUNNERS == 'true'` AND the trigger is
+  # strictly trusted (a `master` push, or a same-repo PR authored/triggered by
+  # `deepcoldy`). Every external fork PR (`head.repo.full_name != github.repository`)
+  # and any untrusted actor/event fails closed to `ubuntu-latest`.
   bun-test-shards:
     name: bun-test (${{ matrix.shard }}/2)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy')) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 55
     strategy:
       fail-fast: false
