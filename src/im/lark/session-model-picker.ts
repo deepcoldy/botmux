@@ -449,6 +449,29 @@ export function buildDefaultModelPickerCard(
   ] });
 }
 
+/**
+ * 渲染前有界地重取默认卡片数据，直到数据代际（`defaultModelPickerData`
+ * 返回的 cliConfigDir）与当前配置目录一致。`defaultModelPickerData` 内部已对
+ * 加载期间的目录切换重试稳定，但 data 返回后、建卡前目录仍可能再次切换
+ * （A→B→C 交错）；这里用注入的读取器做最终收敛，耗尽返回 null，由调用方
+ * 提示卡片已变更，绝不渲染代际不一致的卡片。
+ */
+export async function resolveConsistentDefaultPickerData(
+  appId: string,
+  fetchData: () => Promise<Awaited<ReturnType<typeof defaultModelPickerData>>> = () => defaultModelPickerData(appId),
+  readDir: () => string = () => getBot(appId).config.cliConfigDir ?? '',
+  maxAttempts = 3,
+): Promise<{ data: Awaited<ReturnType<typeof defaultModelPickerData>>; cliConfigDir: string } | null> {
+  let data = await fetchData();
+  let dir = readDir();
+  for (let attempt = 1; attempt < maxAttempts && data.cliConfigDir !== dir; attempt++) {
+    data = await fetchData();
+    dir = readDir();
+  }
+  if (data.cliConfigDir !== dir) return null;
+  return { data, cliConfigDir: dir };
+}
+
 /** Bot defaults use the same strict admin gate as /botconfig, not chat grants. */
 export async function showDefaultModelPicker(
   appId: string,
@@ -467,24 +490,24 @@ export async function showDefaultModelPicker(
     return;
   }
   const selectionKey = defaultModelSelectionKey(appId);
-  let data = await defaultModelPickerData(appId);
-  // Reading the catalogue can yield; re-read defaults and permission for display.
-  let current = getBot(appId);
-  // 数据代际（加载时已稳定的 cliConfigDir）与渲染前当前目录不一致，说明加载
-  // 返回后目录又被切换；重取一次，避免旧目录选项被盖上新目录的 cli_config_dir。
-  if (data.cliConfigDir !== (current.config.cliConfigDir ?? '')) {
-    data = await defaultModelPickerData(appId);
-    current = getBot(appId);
+  // 渲染前最终代际校验 + 有界重取（覆盖 data 返回后、建卡前目录再次切换）。
+  const resolved = await resolveConsistentDefaultPickerData(appId);
+  if (!resolved) {
+    await reply(rootId, t('card.models.changed', undefined, loc), 'text');
+    return;
   }
+  const { data, cliConfigDir } = resolved;
+  // Reading the catalogue can yield; re-read defaults and permission for display.
+  const current = getBot(appId);
   if (!current.resolvedAllowedUsers.includes(operatorOpenId)) {
     await reply(rootId, t('cmd.config.not_admin', undefined, loc));
     return;
   }
   if (defaultModelSelectionKey(appId) !== selectionKey || !botAcceptsLaunchModel(current.config)) {
-    await reply(rootId, t('card.models.changed', undefined, loc));
+    await reply(rootId, t('card.models.changed', undefined, loc), 'text');
     return;
   }
   await reply(rootId, buildDefaultModelPickerCard(appId, data.models, current.config.model, loc, selectionKey,
     { cliId: current.config.cliId, effort: current.config.reasoningEffort }, data.load, data.customModelsOnly,
-    current.config.cliConfigDir ?? ''), 'interactive');
+    cliConfigDir), 'interactive');
 }

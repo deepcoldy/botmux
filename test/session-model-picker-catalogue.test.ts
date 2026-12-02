@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -357,4 +357,38 @@ it('defaultModelPickerData 在加载期间 cliConfigDir 变化时按新代际重
   expect(data.cliConfigDir).toBe('/profiles/b');
   expect(data.models).toEqual(['b-only-model']);
   expect(detectModelsMock).toHaveBeenCalledTimes(2);
+});
+
+describe('resolveConsistentDefaultPickerData 渲染前代际收敛', () => {
+  const fakeData = (cliConfigDir: string, models: string[] = ['m']) => ({
+    models, load: null, customModelsOnly: false, cliConfigDir,
+  } as any);
+
+  it('首次不一致时有界重取并收敛到新代际', async () => {
+    const fetchData = vi.fn()
+      .mockResolvedValueOnce(fakeData('B', ['b-only']))
+      .mockResolvedValueOnce(fakeData('C', ['c-only']));
+    const readDir = vi.fn().mockReturnValueOnce('C').mockReturnValue('C');
+    const r = await resolveConsistentDefaultPickerData('app', fetchData, readDir, 3);
+    expect(r).not.toBeNull();
+    expect(r!.cliConfigDir).toBe('C');
+    expect(r!.data.models).toEqual(['c-only']);
+    expect(fetchData).toHaveBeenCalledTimes(2);
+  });
+
+  it('持续不一致时耗尽重试并返回 null（调用方提示卡片变更）', async () => {
+    const fetchData = vi.fn().mockResolvedValue(fakeData('B'));
+    const readDir = vi.fn().mockReturnValue('C');
+    const r = await resolveConsistentDefaultPickerData('app', fetchData, readDir, 2);
+    expect(r).toBeNull();
+    expect(fetchData).toHaveBeenCalledTimes(2);
+  });
+
+  it('首次即一致时不重取', async () => {
+    const fetchData = vi.fn().mockResolvedValue(fakeData('A'));
+    const readDir = vi.fn().mockReturnValue('A');
+    const r = await resolveConsistentDefaultPickerData('app', fetchData, readDir);
+    expect(r!.cliConfigDir).toBe('A');
+    expect(fetchData).toHaveBeenCalledTimes(1);
+  });
 });
