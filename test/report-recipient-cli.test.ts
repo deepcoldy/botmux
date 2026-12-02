@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -41,19 +41,40 @@ beforeAll(() => {
   }
 }, 60_000);
 
-const MAX_REPORT_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeReports = 0;
-const reportWaiters: Array<() => void> = [];
-async function withReportPermit<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeReports >= MAX_REPORT_CONCURRENCY) {
-    await new Promise<void>(done => reportWaiters.push(done));
-  }
-  activeReports++;
-  try { return await fn(); }
-  finally {
-    activeReports--;
-    reportWaiters.shift()?.();
-  }
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+}
+function describeBatched(title: string, batchSize: number, body: (test: BatchedIt) => void): void {
+  const queue: Array<() => void> = [];
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      queue.push(() => { it.concurrent(name, fn as () => Promise<void> | void, timeout); });
+    },
+    {
+      each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+        for (const row of rows) {
+          queue.push(() => {
+            it.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          });
+        }
+      },
+    },
+  );
+  body(batchedIt);
+  describe(title, () => {
+    for (let i = 0; i < queue.length; i += batchSize) {
+      const slice = queue.slice(i, i + batchSize);
+      describe(`batch ${Math.floor(i / batchSize) + 1}`, () => {
+        afterAll(() => {});
+        for (const register of slice) register();
+      });
+    }
+  });
 }
 
 const liveRoots = new Set<string>();
@@ -226,7 +247,7 @@ async function runReport(options: {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('BOTMUX_') && !['BOTS_CONFIG', 'SESSION_DATA_DIR'].includes(key)));
   try {
-    const result = await withReportPermit(() => new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
+    const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
       const spawnOpts = {
         env: {
           ...env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data, BOTS_CONFIG: config,
@@ -245,7 +266,7 @@ async function runReport(options: {
       child.stderr!.on('data', chunk => { stderr += chunk; });
       child.once('error', err => { liveChildren.delete(child); reject(err); });
       child.once('close', status => { liveChildren.delete(child); done({ status, stdout, stderr }); });
-    }));
+    });
     const outputLine = result.stdout.split('\n').find(line => line.startsWith('{"success":'));
     const markerPath = join(data, 'turn-sends', `${options.chatScope ? source.sessionId : current.sessionId}.jsonl`);
     return {
@@ -274,7 +295,7 @@ function expectRecipient(result: Awaited<ReturnType<typeof runReport>>, openId: 
     .toEqual([{ tag: 'at', user_id: openId }]);
 }
 
-describe.concurrent('report CLI recipient root and authenticated relay', () => {
+describeBatched('report CLI recipient root and authenticated relay', 2, it => {
   it.each(['thread', 'chat'] as const)('publishes through the daemon with an accurate %s receipt', async publishTo => {
     const publicationTarget = publishTo === 'chat'
       ? { mode: 'top-level', chatId: CHAT }
@@ -565,7 +586,7 @@ describe.concurrent('report CLI recipient root and authenticated relay', () => {
 });
 
 
-describe.concurrent('report source topic preservation', () => {
+describeBatched('report source topic preservation', 2, it => {
   it('refuses top-level publication when the thread source message identity is missing', async () => {
     const result = await runReport({ args: ['--top-level'], current: { rootMessageId: '' }, topicPolicy: 'stop' });
     expect(result.status).toBe(1);
@@ -635,7 +656,7 @@ describe.concurrent('report source topic preservation', () => {
 });
 
 
-describe.concurrent('report issue notice source', () => {
+describeBatched('report issue notice source', 2, it => {
   it('records an exact visible-reply marker only after the issue card reaches Lark', async () => {
     const result = await runReport({
       issueInReview: true,
@@ -710,7 +731,7 @@ describe.concurrent('report issue notice source', () => {
   });
 });
 
-describe.concurrent('report CLI relay fallback (#2262)', () => {
+describeBatched('report CLI relay fallback (#2262)', 2, it => {
   const failureLine = (stderr: string) => {
     const line = stderr.split('\n').find(entry => entry.startsWith('{"success":false'));
     return line ? JSON.parse(line) : undefined;

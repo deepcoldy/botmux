@@ -38,17 +38,20 @@ afterAll(cleanUpClaudeHarnesses);
 
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 
-const MAX_CONCURRENT_HARNESSES = 2;
-let activeHarnesses = 0;
-const harnessWaiters: Array<() => void> = [];
+// Run at most 2 harnesses per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
+}
+
 async function withHarness<T>(
   opts: Parameters<typeof setup>[0],
   body: (h: Harness, track: (g: Generation) => Generation) => Promise<T>,
 ): Promise<T> {
-  if (activeHarnesses >= MAX_CONCURRENT_HARNESSES) {
-    await new Promise<void>(resolve => harnessWaiters.push(resolve));
-  }
-  activeHarnesses++;
   const h = setup(opts);
   // Keep this test's private managed tmux server alive across crashCli() so a
   // dead pane reads as missing immediately rather than waiting a 9s server-exit
@@ -69,8 +72,6 @@ async function withHarness<T>(
     }
     try { h.killCli(); } catch { /* exited */ }
     rmSync(h.root, { recursive: true, force: true });
-    activeHarnesses--;
-    harnessWaiters.shift()?.();
   }
 }
 
@@ -147,98 +148,104 @@ const settledTurn = (g: Generation, turnId: string) => g.messages.some(m =>
   (m.type === 'turn_terminal' || m.type === 'final_output') && m.turnId === turnId);
 
 describe.skipIf(!runnable)('daemon restart stale-turn and mid-tool reattach (#2727)', () => {
-  it.concurrent('re-attaching the relaunched pane neither fails the old turn nor re-sends answers', () =>
-    withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
-      const g = track(h.startWorker());
-      await crashMidTurnThenAnswerAnother(h, g);
+  concurrentBatch('batch 1: restart after in-worker CLI relaunch', () => {
+    it.concurrent('re-attaching the relaunched pane neither fails the old turn nor re-sends answers', () =>
+      withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
+        const g = track(h.startWorker());
+        await crashMidTurnThenAnswerAnother(h, g);
 
-      const next = await sigtermRestart(h, g, track);
-      await next.waitFor(() => promptReadyCount(next) > 0, 'the re-attached CLI to be ready');
-      // Cross multiple 1s bridge poll ticks and the quiet-emit window.
-      await sleep(3_500);
-      expect(failedTurns(next), next.logs.join('')).toEqual([]);
-      expect(next.finals().filter(text => text.includes('reply: second question')), next.logs.join('')).toEqual([]);
-    }), 180_000);
+        const next = await sigtermRestart(h, g, track);
+        await next.waitFor(() => promptReadyCount(next) > 0, 'the re-attached CLI to be ready');
+        // Cross multiple 1s bridge poll ticks and the quiet-emit window.
+        await sleep(3_500);
+        expect(failedTurns(next), next.logs.join('')).toEqual([]);
+        expect(next.finals().filter(text => text.includes('reply: second question')), next.logs.join('')).toEqual([]);
+      }), 180_000);
 
-  it.concurrent('a cold start after it (worker and CLI both gone) neither fails the old turn nor re-sends answers', () =>
-    withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
-      const g = track(h.startWorker());
-      await crashMidTurnThenAnswerAnother(h, g);
+    it.concurrent('a cold start after it (worker and CLI both gone) neither fails the old turn nor re-sends answers', () =>
+      withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
+        const g = track(h.startWorker());
+        await crashMidTurnThenAnswerAnother(h, g);
 
-      await g.kill();
-      h.killCli();
-      const next = track(h.startWorker({ resume: true }));
-      await next.waitFor(() => promptReadyCount(next) > 0, 'the relaunched CLI to be ready');
-      await sleep(3_500);
-      expect(failedTurns(next), next.logs.join('')).toEqual([]);
-      expect(next.finals().filter(text => text.includes('reply: second question')), next.logs.join('')).toEqual([]);
-    }), 180_000);
+        await g.kill();
+        h.killCli();
+        const next = track(h.startWorker({ resume: true }));
+        await next.waitFor(() => promptReadyCount(next) > 0, 'the relaunched CLI to be ready');
+        await sleep(3_500);
+        expect(failedTurns(next), next.logs.join('')).toEqual([]);
+        expect(next.finals().filter(text => text.includes('reply: second question')), next.logs.join('')).toEqual([]);
+      }), 180_000);
+  });
 
-  it.concurrent('an entry a pre-fix build left behind, older than the live CLI, is not restored on re-attach', () =>
-    withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
-      const beforeLaunch = Date.now();
-      const g = track(h.startWorker());
-      await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');
-      send(g, { type: 'message', content: 'first question', turnId: 'om_first' });
-      await g.waitFor(() => g.finals().some(text => text.includes('reply: first question')), 'the first answer');
-      // What an older build left on disk: the entry of a turn written into an
-      // earlier CLI generation, never removed. Its prompt is in the transcript.
-      const journal = join(h.root, 'data', 'turn-marks', `${h.sessionId}.json`);
-      mkdirSync(join(h.root, 'data', 'turn-marks'), { recursive: true });
-      const normalized = normaliseForFingerprint('first question');
-      writeFileSync(journal, `${JSON.stringify({ version: 1, pending: [{
-        turnId: 'om_orphan',
-        markTimeMs: beforeLaunch - 10 * 60_000,
-        jsonlPath: h.transcript(h.sessionId),
-        offsetAtMark: 0,
-        fingerprint: makeFingerprint(normalized),
-        contentNormalized: normalized,
-      }] })}\n`);
+  concurrentBatch('batch 2: restart while relaunch is starting', () => {
+    it.concurrent('re-attaching the still-starting pane settles the carried-over turn', () =>
+      withHarness({ turnMs: 150, programStatus: true, resumeReadyDelayMs: 6_000 }, async (h, track) => {
+        const g = track(h.startWorker());
+        await sigtermBeforeRelaunchWrites(h, g);
+        const next = track(h.startWorker({ resume: true }));
+        await next.waitFor(() => settledTurn(next, 'om_interrupted'), 'the interrupted turn to be settled', 60_000);
+      }), 180_000);
 
-      const next = await sigtermRestart(h, g, track);
-      await next.waitFor(() => promptReadyCount(next) > 0, 'the re-attached CLI to be ready');
-      await sleep(3_500);
-      expect(failedTurns(next), next.logs.join('')).toEqual([]);
-      expect(next.finals().filter(text => text.includes('reply: first question')), next.logs.join('')).toEqual([]);
-    }), 180_000);
+    it.concurrent('a cold start settles the carried-over turn', () =>
+      withHarness({ turnMs: 150, programStatus: true, resumeReadyDelayMs: 6_000 }, async (h, track) => {
+        const g = track(h.startWorker());
+        await sigtermBeforeRelaunchWrites(h, g);
+        h.killCli();
+        const next = track(h.startWorker({ resume: true }));
+        await next.waitFor(() => settledTurn(next, 'om_interrupted'), 'the interrupted turn to be settled', 60_000);
+      }), 180_000);
+  });
 
-  it.concurrent('re-attaching the still-starting pane settles the carried-over turn', () =>
-    withHarness({ turnMs: 150, programStatus: true, resumeReadyDelayMs: 6_000 }, async (h, track) => {
-      const g = track(h.startWorker());
-      await sigtermBeforeRelaunchWrites(h, g);
-      const next = track(h.startWorker({ resume: true }));
-      await next.waitFor(() => settledTurn(next, 'om_interrupted'), 'the interrupted turn to be settled', 60_000);
-    }), 180_000);
+  concurrentBatch('batch 3: pre-fix orphan entry and mid-tool reattach', () => {
+    it.concurrent('an entry a pre-fix build left behind, older than the live CLI, is not restored on re-attach', () =>
+      withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
+        const beforeLaunch = Date.now();
+        const g = track(h.startWorker());
+        await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');
+        send(g, { type: 'message', content: 'first question', turnId: 'om_first' });
+        await g.waitFor(() => g.finals().some(text => text.includes('reply: first question')), 'the first answer');
+        // What an older build left on disk: the entry of a turn written into an
+        // earlier CLI generation, never removed. Its prompt is in the transcript.
+        const journal = join(h.root, 'data', 'turn-marks', `${h.sessionId}.json`);
+        mkdirSync(join(h.root, 'data', 'turn-marks'), { recursive: true });
+        const normalized = normaliseForFingerprint('first question');
+        writeFileSync(journal, `${JSON.stringify({ version: 1, pending: [{
+          turnId: 'om_orphan',
+          markTimeMs: beforeLaunch - 10 * 60_000,
+          jsonlPath: h.transcript(h.sessionId),
+          offsetAtMark: 0,
+          fingerprint: makeFingerprint(normalized),
+          contentNormalized: normalized,
+        }] })}\n`);
 
-  it.concurrent('a cold start settles the carried-over turn', () =>
-    withHarness({ turnMs: 150, programStatus: true, resumeReadyDelayMs: 6_000 }, async (h, track) => {
-      const g = track(h.startWorker());
-      await sigtermBeforeRelaunchWrites(h, g);
-      h.killCli();
-      const next = track(h.startWorker({ resume: true }));
-      await next.waitFor(() => settledTurn(next, 'om_interrupted'), 'the interrupted turn to be settled', 60_000);
-    }), 180_000);
+        const next = await sigtermRestart(h, g, track);
+        await next.waitFor(() => promptReadyCount(next) > 0, 'the re-attached CLI to be ready');
+        await sleep(3_500);
+        expect(failedTurns(next), next.logs.join('')).toEqual([]);
+        expect(next.finals().filter(text => text.includes('reply: first question')), next.logs.join('')).toEqual([]);
+      }), 180_000);
 
-  it.concurrent('a running foreground tool is not taken for an idle prompt; the turn ends where it belongs', () =>
-    withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
-      const g = track(h.startWorker());
-      await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');
-      // Outlives sigtermRestart + multiple 3.5s reattach idle probes.
-      const prompt = 'LONGTOOL 12000 build the site';
-      send(g, { type: 'message', content: prompt, turnId: 'om_long' });
-      await g.waitFor(() => h.toolStartedAt(prompt) !== undefined, 'the tool to start');
+    it.concurrent('a running foreground tool is not taken for an idle prompt; the turn ends where it belongs', () =>
+      withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
+        const g = track(h.startWorker());
+        await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');
+        // Outlives sigtermRestart + multiple 3.5s reattach idle probes.
+        const prompt = 'LONGTOOL 12000 build the site';
+        send(g, { type: 'message', content: prompt, turnId: 'om_long' });
+        await g.waitFor(() => h.toolStartedAt(prompt) !== undefined, 'the tool to start');
 
-      const next = await sigtermRestart(h, g, track);
-      await next.waitFor(() => h.doneAt('turn', `reply: ${prompt}`) !== undefined, 'the tool and its turn to finish', 60_000);
-      const doneAt = h.doneAt('turn', `reply: ${prompt}`)!;
-      expect(next.logs.join('')).toContain('busy marker absent but the transcript turn is still open');
-      expect(next.readyAt.filter(at => at < doneAt), next.logs.join('')).toEqual([]);
-      await next.waitFor(() => promptReadyCount(next) > 0, 'the prompt once the turn ended');
-      await next.waitFor(() => next.finals().some(text => text.includes(`reply: ${prompt}`)), 'the answer');
-      expect(failedTurns(next), next.logs.join('')).toEqual([]);
-    }), 180_000);
+        const next = await sigtermRestart(h, g, track);
+        await next.waitFor(() => h.doneAt('turn', `reply: ${prompt}`) !== undefined, 'the tool and its turn to finish', 60_000);
+        const doneAt = h.doneAt('turn', `reply: ${prompt}`)!;
+        expect(next.logs.join('')).toContain('busy marker absent but the transcript turn is still open');
+        expect(next.readyAt.filter(at => at < doneAt), next.logs.join('')).toEqual([]);
+        await next.waitFor(() => promptReadyCount(next) > 0, 'the prompt once the turn ended');
+        await next.waitFor(() => next.finals().some(text => text.includes(`reply: ${prompt}`)), 'the answer');
+        expect(failedTurns(next), next.logs.join('')).toEqual([]);
+      }), 180_000);
+  });
 
-  it.concurrent('a turn cancelled before the restart (no closing record, pane at its prompt) still becomes ready', () =>
+  it('a turn cancelled before the restart (no closing record, pane at its prompt) still becomes ready', () =>
     withHarness({ turnMs: 150, programStatus: true }, async (h, track) => {
       const g = track(h.startWorker());
       await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready');

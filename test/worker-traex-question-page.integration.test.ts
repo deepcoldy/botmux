@@ -3,9 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
@@ -24,21 +23,14 @@ beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
 }, 60_000);
 
-// Cap concurrent worker+tmux scenarios so 2-core/4-core CI stays contention-free
-// while overlapping the two 30s quiet-page waits with the shorter scenarios.
-const MAX_SCENARIO_CONCURRENCY = Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeScenarios = 0;
-const scenarioWaiters: Array<() => void> = [];
-async function withScenarioSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeScenarios >= MAX_SCENARIO_CONCURRENCY) {
-    await new Promise<void>(resolveSlot => scenarioWaiters.push(resolveSlot));
-  }
-  activeScenarios++;
-  try { return await fn(); }
-  finally {
-    activeScenarios--;
-    scenarioWaiters.shift()?.();
-  }
+// Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
 }
 
 // Real worker + a fake traecli that draws the question page exactly as a real
@@ -61,48 +53,71 @@ const workingFrame = (text: string) => [...BANNER, '', `▍ ${text}`, '', '◆ W
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 const traexBackends = process.env.BOTMUX_TEST_WORKER_BINARY ? (['tmux'] as const) : (['pty', 'tmux'] as const);
-describe.concurrent('TraeX question page worker integration', () => {
-  // Start both 30s quiet-screen waits first so neither becomes a late tail on 2-lane CI.
-  for (const backendType of traexBackends) {
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType} without OSC 7501: a quiet question page with text in its notes field does not end the turn`,
-      () => withScenarioSlot(() => runQuietScenario(backendType)),
-      120_000,
-    );
-  }
-  for (const backendType of traexBackends) {
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType}: the question page becomes a card, a message sent meanwhile is held off its notes field, and the card's choice is entered`,
-      () => withScenarioSlot(() => runCardScenario(backendType)),
-      90_000,
-    );
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType} without OSC 7501: the screen alone raises the card and its choice is entered`,
-      () => withScenarioSlot(() => runScreenOnlyScenario(backendType)),
-      90_000,
-    );
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType}: the submit's late receipt is read before any retry Enter, which would answer the page`,
-      () => withScenarioSlot(() => runLateReceiptScenario(backendType)),
-      90_000,
-    );
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType}: a message queued behind a write still awaiting its receipt is held off a page that came up meanwhile`,
-      () => withScenarioSlot(() => runDrainLoopScenario(backendType)),
-      90_000,
-    );
-    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
-      `TraeX ${backendType}: a page coming up between a typed-ahead paste and its Enter gets no Enter`,
-      () => withScenarioSlot(() => runTypeAheadRaceScenario(backendType)),
-      90_000,
-    );
-    // tmux: finding the pipe-pane relay reads /proc.
-    it.skipIf(backendType === 'tmux' && (!tmuxAvailable || process.platform !== 'linux'))(
-      `TraeX ${backendType}: a message arriving while the page is drawn but the worker has not read it yet is held off it`,
-      () => withScenarioSlot(() => runStalledStreamScenario(backendType)),
-      90_000,
-    );
-  }
+describe('TraeX question page worker integration', () => {
+  concurrentBatch('batch 1: quiet question page', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType} without OSC 7501: a quiet question page with text in its notes field does not end the turn`,
+        () => runQuietScenario(backendType),
+        120_000,
+      );
+    }
+  });
+  concurrentBatch('batch 2: question card and held message', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: the question page becomes a card, a message sent meanwhile is held off its notes field, and the card's choice is entered`,
+        () => runCardScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 3: screen-only card without OSC 7501', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType} without OSC 7501: the screen alone raises the card and its choice is entered`,
+        () => runScreenOnlyScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 4: late receipt before retry Enter', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: the submit's late receipt is read before any retry Enter, which would answer the page`,
+        () => runLateReceiptScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 5: drain loop hold', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: a message queued behind a write still awaiting its receipt is held off a page that came up meanwhile`,
+        () => runDrainLoopScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 6: type-ahead paste vs question race', () => {
+    for (const backendType of traexBackends) {
+      it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
+        `TraeX ${backendType}: a page coming up between a typed-ahead paste and its Enter gets no Enter`,
+        () => runTypeAheadRaceScenario(backendType),
+        90_000,
+      );
+    }
+  });
+  concurrentBatch('batch 7: stalled stream hold', () => {
+    for (const backendType of traexBackends) {
+      // tmux: finding the pipe-pane relay reads /proc.
+      it.skipIf(backendType === 'tmux' && (!tmuxAvailable || process.platform !== 'linux')).concurrent(
+        `TraeX ${backendType}: a message arriving while the page is drawn but the worker has not read it yet is held off it`,
+        () => runStalledStreamScenario(backendType),
+        90_000,
+      );
+    }
+  });
 });
 
 interface Ask { body: { questions: Array<{ prompt: string; multiSelect: boolean; options: Array<{ key: string; label: string; description?: string }> }>; originKind?: string; originTurnId?: string }; closed: boolean; respond: (result: AskResult) => void }

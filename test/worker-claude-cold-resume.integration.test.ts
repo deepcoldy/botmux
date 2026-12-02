@@ -31,17 +31,17 @@ import {
 // concurrent tests never tear down each other's harnesses.
 afterAll(cleanUpClaudeHarnesses);
 
-const MAX_CONCURRENT_HARNESSES = 2;
-let activeHarnesses = 0;
-const harnessWaiters: Array<() => void> = [];
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
+}
+
 async function withHarness<T>(
   opts: Parameters<typeof setup>[0],
   body: (h: Harness, track: (g: Generation) => Generation) => Promise<T>,
 ): Promise<T> {
-  if (activeHarnesses >= MAX_CONCURRENT_HARNESSES) {
-    await new Promise<void>(resolve => harnessWaiters.push(resolve));
-  }
-  activeHarnesses++;
   const h = setup(opts);
   const gens: Generation[] = [];
   const track = (g: Generation): Generation => { gens.push(g); return g; };
@@ -53,8 +53,6 @@ async function withHarness<T>(
     }
     try { h.killCli(); } catch { /* exited */ }
     rmSync(h.root, { recursive: true, force: true });
-    activeHarnesses--;
-    harnessWaiters.shift()?.();
   }
 }
 
@@ -100,66 +98,78 @@ async function fastPassthrough(
 }
 
 describe.skipIf(!runnable)('Which conversation a cold start resumes after the CLI moved to another', () => {
-  it.concurrent.each([
-    { command: '/clear', backend: 'tmux' },
-    { command: '/clear', backend: 'pty' },
-    { command: '/resume', backend: 'tmux' },
-    { command: '/compact', backend: 'tmux' },
-  ] as const)('$command followed by local turns only: a $backend cold start resumes the conversation the CLI is in', ({ command, backend }) => {
-    const olderSid = randomUUID();
-    return withHarness({ turnMs: 200, history: { sid: olderSid, reply: 'OLD reply from an hour ago' } }, async (h, track) => {
-      const current = { '/clear': h.clearSid, '/resume': olderSid, '/compact': h.sessionId }[command];
-      const first = track(h.startWorker({ backendType: backend }));
-      await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
-      await backgroundTurn(h, first, 'R1 before the switch');
-      await fastPassthrough(
-        h,
-        first,
-        command === '/resume' ? `/resume ${olderSid}` : command,
-        command === '/compact' ? undefined : current,
-      );
-      await backgroundTurn(h, first, 'R2 after the switch');
-      expect(readFileSync(h.transcript(current), 'utf8')).toContain('R2 after the switch');
+  const switchCases = [
+    [
+      { command: '/clear', backend: 'tmux' },
+      { command: '/clear', backend: 'pty' },
+    ],
+    [
+      { command: '/resume', backend: 'tmux' },
+      { command: '/compact', backend: 'tmux' },
+    ],
+  ] as const;
 
-      const restarted = await coldRestartTracked(h, first, { backendType: backend, cliSessionId: recordedCliSessionId(first) }, track);
-      expect(h.launches().at(-1)?.sid, first.logs.join('')).toBe(current);
-      await backgroundTurn(h, restarted, 'R3 after the restart');
-      expect(readFileSync(h.transcript(current), 'utf8')).toContain('R3 after the restart');
-      expect(restarted.finals().filter(text => /R[12] |OLD/.test(text)), restarted.logs.join('')).toEqual([]);
+  for (const [idx, batch] of switchCases.entries()) {
+    concurrentBatch(`batch ${idx + 1}: local turns after switch`, () => {
+      it.concurrent.each(batch)('$command followed by local turns only: a $backend cold start resumes the conversation the CLI is in', ({ command, backend }) => {
+        const olderSid = randomUUID();
+        return withHarness({ turnMs: 200, history: { sid: olderSid, reply: 'OLD reply from an hour ago' } }, async (h, track) => {
+          const current = { '/clear': h.clearSid, '/resume': olderSid, '/compact': h.sessionId }[command];
+          const first = track(h.startWorker({ backendType: backend }));
+          await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
+          await backgroundTurn(h, first, 'R1 before the switch');
+          await fastPassthrough(
+            h,
+            first,
+            command === '/resume' ? `/resume ${olderSid}` : command,
+            command === '/compact' ? undefined : current,
+          );
+          await backgroundTurn(h, first, 'R2 after the switch');
+          expect(readFileSync(h.transcript(current), 'utf8')).toContain('R2 after the switch');
+
+          const restarted = await coldRestartTracked(h, first, { backendType: backend, cliSessionId: recordedCliSessionId(first) }, track);
+          expect(h.launches().at(-1)?.sid, first.logs.join('')).toBe(current);
+          await backgroundTurn(h, restarted, 'R3 after the restart');
+          expect(readFileSync(h.transcript(current), 'utf8')).toContain('R3 after the restart');
+          expect(restarted.finals().filter(text => /R[12] |OLD/.test(text)), restarted.logs.join('')).toEqual([]);
+        });
+      }, 150_000);
     });
-  }, 150_000);
+  }
 
-  it.concurrent('a record from before the upgrade, its pane gone, resumes the conversation it names, as it always did', () =>
-    withHarness({ turnMs: 200 }, async (h, track) => {
-      const first = track(h.startWorker());
-      await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
-      await backgroundTurn(h, first, 'R1 before the clear');
-      await fastPassthrough(h, first, '/clear', h.clearSid);
+  concurrentBatch('batch 3: pre-upgrade records', () => {
+    it.concurrent('a record from before the upgrade, its pane gone, resumes the conversation it names, as it always did', () =>
+      withHarness({ turnMs: 200 }, async (h, track) => {
+        const first = track(h.startWorker());
+        await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
+        await backgroundTurn(h, first, 'R1 before the clear');
+        await fastPassthrough(h, first, '/clear', h.clearSid);
 
-      // The worker that ran the /clear reported nothing: no CLI session id on record.
-      const restarted = await coldRestartTracked(h, first, {}, track);
-      expect(h.launches().at(-1)?.sid).toBe(h.sessionId);
-      await backgroundTurn(h, restarted, 'R2 after the restart');
-      expect(readFileSync(h.transcript(h.sessionId), 'utf8')).toContain('R2 after the restart');
-      expect(restarted.notices(), restarted.logs.join('')).toEqual([]);
-    }), 150_000);
+        // The worker that ran the /clear reported nothing: no CLI session id on record.
+        const restarted = await coldRestartTracked(h, first, {}, track);
+        expect(h.launches().at(-1)?.sid).toBe(h.sessionId);
+        await backgroundTurn(h, restarted, 'R2 after the restart');
+        expect(readFileSync(h.transcript(h.sessionId), 'utf8')).toContain('R2 after the restart');
+        expect(restarted.notices(), restarted.logs.join('')).toEqual([]);
+      }), 150_000);
 
-  it.concurrent('a record from before the upgrade, its pane alive, is brought up to date by the re-attached worker', () =>
-    withHarness({ turnMs: 200 }, async (h, track) => {
-      const first = track(h.startWorker());
-      await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
-      await backgroundTurn(h, first, 'R1 before the clear');
-      await fastPassthrough(h, first, '/clear', h.clearSid);
-      await backgroundTurn(h, first, 'R2 after the clear');
+    it.concurrent('a record from before the upgrade, its pane alive, is brought up to date by the re-attached worker', () =>
+      withHarness({ turnMs: 200 }, async (h, track) => {
+        const first = track(h.startWorker());
+        await first.waitFor(() => promptReadyCount(first) > 0, 'the CLI to be ready');
+        await backgroundTurn(h, first, 'R1 before the clear');
+        await fastPassthrough(h, first, '/clear', h.clearSid);
+        await backgroundTurn(h, first, 'R2 after the clear');
 
-      // Re-attached to the live pane by a daemon whose record predates the /clear.
-      const reattached = await restartTracked(h, first, track);
-      await backgroundTurn(h, reattached, 'R3 after the upgrade');
-      await coldRestartTracked(h, reattached, { cliSessionId: recordedCliSessionId(reattached) }, track);
-      expect(h.launches().at(-1)?.sid, reattached.logs.join('')).toBe(h.clearSid);
-    }), 150_000);
+        // Re-attached to the live pane by a daemon whose record predates the /clear.
+        const reattached = await restartTracked(h, first, track);
+        await backgroundTurn(h, reattached, 'R3 after the upgrade');
+        await coldRestartTracked(h, reattached, { cliSessionId: recordedCliSessionId(reattached) }, track);
+        expect(h.launches().at(-1)?.sid, reattached.logs.join('')).toBe(h.clearSid);
+      }), 150_000);
+  });
 
-  it.concurrent('a forked session is put on record once its transcript holds the conversation; a restart before that forks again', () => {
+  it('a forked session is put on record once its transcript holds the conversation; a restart before that forks again', () => {
     const parentSid = randomUUID();
     return withHarness({ turnMs: 200, history: { sid: parentSid, reply: 'PARENT reply' } }, async (h, track) => {
       // The daemon keeps asking for the fork until the child reports its own id.

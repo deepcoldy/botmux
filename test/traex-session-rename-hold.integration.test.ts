@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readJsonLines } from './helpers/read-json-lines.js';
@@ -25,19 +25,14 @@ beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
 }, 60_000);
 
-const MAX_SCENARIO_CONCURRENCY = Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeScenarios = 0;
-const scenarioWaiters: Array<() => void> = [];
-async function withScenarioSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeScenarios >= MAX_SCENARIO_CONCURRENCY) {
-    await new Promise<void>(resolveSlot => scenarioWaiters.push(resolveSlot));
-  }
-  activeScenarios++;
-  try { return await fn(); }
-  finally {
-    activeScenarios--;
-    scenarioWaiters.shift()?.();
-  }
+// Run at most 2 scenarios per batch behind a lifecycle hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// timeouts while earlier scenarios are still running.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
 }
 
 const liveChildren = new Set<ChildProcess>();
@@ -356,135 +351,159 @@ setInterval(() => {
   };
 }
 
-function withWorker(
+async function withWorker(
   swallowedRenameEnters: number,
   options: Parameters<typeof startWorker>[1],
   body: (h: Harness) => Promise<void>,
 ): Promise<void> {
-  return withScenarioSlot(async () => {
-    const h = await startWorker(swallowedRenameEnters, options);
-    try { await body(h); }
-    finally { await h.dispose(); }
-  });
+  const h = await startWorker(swallowedRenameEnters, options);
+  try { await body(h); }
+  finally { await h.dispose(); }
 }
 
 function send(child: ChildProcess, message: DaemonToWorker): Promise<void> {
   return new Promise((done, fail) => child.send(message, error => error ? fail(error) : done()));
 }
 
-describe.concurrent('TRAE native rename left in the composer', () => {
-  // Start the 60s rename-receipt recovery timeout first so it overlaps with the
-  // shorter scenarios across the concurrent slots.
-  it('restarts an idle CLI with a different saved title and delivers every held follow-up once', () =>
-    withWorker(0, { mismatchedRenameReceipt: true }, async h => {
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename not confirmed (settled)')),
-        h.logs, 'missing exact-title receipt', 30_000);
-      expect(h.submissions()).toEqual([]);
-      await waitFor(h.child, () => h.logs.some(line => line.includes('Restart requested (native session rename receipt timeout)')),
-        h.logs, 'bounded rename recovery', 80_000);
-      // Input arriving during teardown belongs to the replacement too.
-      await send(h.child, { type: 'message', content: 'another follow-up', turnId: 'om_second' });
-      await waitFor(h.child, () => h.submissions().includes('another follow-up'), h.logs, 'held inputs after recovery', 40_000);
-      expect(h.submissions()).toEqual([FOLLOW_UP, 'another follow-up']);
-      expect(h.renames()).toEqual([TITLE + ' (normalised)']);
-      expect(h.logs.filter(line => line.includes('Restart requested (native session rename receipt timeout)'))).toHaveLength(1);
-    }), 150_000);
+describe('TRAE native rename left in the composer', () => {
+  concurrentBatch('batch 1', () => {
+    it.concurrent('restarts an idle CLI with a different saved title and delivers every held follow-up once', () =>
+      withWorker(0, { mismatchedRenameReceipt: true }, async h => {
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename not confirmed (settled)')),
+          h.logs, 'missing exact-title receipt', 30_000);
+        expect(h.submissions()).toEqual([]);
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Restart requested (native session rename receipt timeout)')),
+          h.logs, 'bounded rename recovery', 80_000);
+        // Input arriving during teardown belongs to the replacement too.
+        await send(h.child, { type: 'message', content: 'another follow-up', turnId: 'om_second' });
+        await waitFor(h.child, () => h.submissions().includes('another follow-up'), h.logs, 'held inputs after recovery', 40_000);
+        expect(h.submissions()).toEqual([FOLLOW_UP, 'another follow-up']);
+        expect(h.renames()).toEqual([TITLE + ' (normalised)']);
+        expect(h.logs.filter(line => line.includes('Restart requested (native session rename receipt timeout)'))).toHaveLength(1);
+      }), 150_000);
 
-  it.each(['fresh', 'resume'] as const)('delivers one follow-up after a slow automatic rename on %s startup', automaticRename =>
-    withWorker(1, { automaticRename, forceTmux: automaticRename === 'resume' }, async h => {
-      await waitFor(h.child, () => h.submissions().includes('first question'), h.logs, 'initial task');
-      // The fake stopped reading as it completed the initial task. The rename
-      // and its Enter will reach the CLI together when we release it.
-      await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename command sent')), h.logs, 'automatic rename write');
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.messages.some(m => m.type === 'user_notify' && m.turnId === 'om_follow'), h.logs, 'rename hold after the bounded wait', 30_000);
-      expect(h.renames()).toEqual([]);
-      expect(h.submissions()).toEqual(['first question']);
-      h.resumeReading();
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up task', 30_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual(['first question', FOLLOW_UP]);
-      expect(h.renameAttempts()).toBe(1);
-    }), 90_000);
+    it.concurrent('ignores unrelated output and another thread\'s same-title receipt while the TUI has not read the rename', () =>
+      withWorker(1, { outputWhileStalled: true }, async h => {
+        // The screen stays at the pre-rename empty composer while cursor-only
+        // frames keep advancing the worker's global PTY output generation.
+        await h.stallReading(6_500);
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename command sent')), h.logs, 'rename write');
+        h.recordNativeRename('another-thread', TITLE);
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 40_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+      }), 90_000);
+  });
 
-  it('holds a follow-up arriving after the rename wait, completes the rename once, then delivers it as its own turn', () =>
-    withWorker(1, {}, async h => {
-      await send(h.child, { type: 'message', content: 'first question', turnId: 'om_first' });
-      await waitFor(h.child, () => h.submissions().includes('first question'), h.logs, 'first turn');
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      // Past the 5s bounded wait that used to release input into the composer.
-      await sleep(5_500);
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 30_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual(['first question', FOLLOW_UP]);
-    }), 90_000);
+  concurrentBatch('batch 2', () => {
+    it.concurrent.each(['fresh', 'resume'] as const)('delivers one follow-up after a slow automatic rename on %s startup', automaticRename =>
+      withWorker(1, { automaticRename, forceTmux: automaticRename === 'resume' }, async h => {
+        await waitFor(h.child, () => h.submissions().includes('first question'), h.logs, 'initial task');
+        // The fake stopped reading as it completed the initial task. The rename
+        // and its Enter will reach the CLI together when we release it.
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename command sent')), h.logs, 'automatic rename write');
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.messages.some(m => m.type === 'user_notify' && m.turnId === 'om_follow'), h.logs, 'rename hold after the bounded wait', 30_000);
+        expect(h.renames()).toEqual([]);
+        expect(h.submissions()).toEqual(['first question']);
+        h.resumeReading();
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up task', 30_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual(['first question', FOLLOW_UP]);
+        expect(h.renameAttempts()).toBe(1);
+      }), 90_000);
+  });
 
-  it('after resume, holds a follow-up sent right behind the rename until the rename completes', () =>
-    withWorker(1, {}, async h => {
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 30_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-    }), 90_000);
+  concurrentBatch('batch 3', () => {
+    it.concurrent('holds a follow-up arriving after the rename wait, completes the rename once, then delivers it as its own turn', () =>
+      withWorker(1, {}, async h => {
+        await send(h.child, { type: 'message', content: 'first question', turnId: 'om_first' });
+        await waitFor(h.child, () => h.submissions().includes('first question'), h.logs, 'first turn');
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        // Past the 5s bounded wait that used to release input into the composer.
+        await sleep(5_500);
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 30_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual(['first question', FOLLOW_UP]);
+      }), 90_000);
 
-  it('accepts this thread\'s valid rename receipt after a persistent worker replacement', () =>
-    withWorker(0, { forceTmux: true }, async h => {
-      await h.restartWorker();
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after warm reattach', 40_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-    }), 90_000);
+    it.concurrent('after resume, holds a follow-up sent right behind the rename until the rename completes', () =>
+      withWorker(1, {}, async h => {
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 30_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+      }), 90_000);
+  });
 
-  it('completes a surviving unsubmitted rename before restored input after worker replacement', () =>
-    withWorker(2, { forceTmux: true }, async h => {
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await waitFor(h.child, () => h.logs.some(line => line.includes('pressed Enter once')), h.logs, 'recovery Enter before replacement');
-      expect(h.renames()).toEqual([]);
-      await h.restartWorker();
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'restored follow-up after surviving rename', 40_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-    }), 90_000);
+  concurrentBatch('batch 4', () => {
+    it.concurrent('accepts this thread\'s valid rename receipt after a persistent worker replacement', () =>
+      withWorker(0, { forceTmux: true }, async h => {
+        await h.restartWorker();
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after warm reattach', 40_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+      }), 90_000);
 
-  it('holds restored input on unknown surviving evidence and recovers after the user completes the rename', () =>
-    withWorker(1, { forceTmux: true, unknownFooterWhileUnsubmitted: true }, async h => {
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename not confirmed (unknown)')), h.logs, 'unknown surviving surface');
-      await h.restartWorker();
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      const notices = () => h.messages.filter(message => message.type === 'user_notify' && message.turnId === 'om_follow');
-      await waitFor(h.child, () => notices().length > 0, h.logs, 'held-input notice after unknown surface', 30_000);
-      await sleep(3_500);
-      expect(h.renames()).toEqual([]);
-      expect(h.submissions()).toEqual([]);
-      expect(notices()).toHaveLength(1);
-      h.userPressesEnter();
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after unknown surface settles', 40_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-      expect(notices()).toHaveLength(1);
-    }), 90_000);
+    it.concurrent('completes a surviving unsubmitted rename before restored input after worker replacement', () =>
+      withWorker(2, { forceTmux: true }, async h => {
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await waitFor(h.child, () => h.logs.some(line => line.includes('pressed Enter once')), h.logs, 'recovery Enter before replacement');
+        expect(h.renames()).toEqual([]);
+        await h.restartWorker();
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'restored follow-up after surviving rename', 40_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+      }), 90_000);
+  });
 
-  it('ignores unrelated output and another thread\'s same-title receipt while the TUI has not read the rename', () =>
-    withWorker(1, { outputWhileStalled: true }, async h => {
-      // The screen stays at the pre-rename empty composer while cursor-only
-      // frames keep advancing the worker's global PTY output generation.
-      await h.stallReading(6_500);
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename command sent')), h.logs, 'rename write');
-      h.recordNativeRename('another-thread', TITLE);
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up turn', 40_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-    }), 90_000);
+  concurrentBatch('batch 5', () => {
+    it.concurrent('holds restored input on unknown surviving evidence and recovers after the user completes the rename', () =>
+      withWorker(1, { forceTmux: true, unknownFooterWhileUnsubmitted: true }, async h => {
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename not confirmed (unknown)')), h.logs, 'unknown surviving surface');
+        await h.restartWorker();
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        const notices = () => h.messages.filter(message => message.type === 'user_notify' && message.turnId === 'om_follow');
+        await waitFor(h.child, () => notices().length > 0, h.logs, 'held-input notice after unknown surface', 30_000);
+        await sleep(3_500);
+        expect(h.renames()).toEqual([]);
+        expect(h.submissions()).toEqual([]);
+        expect(notices()).toHaveLength(1);
+        h.userPressesEnter();
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after unknown surface settles', 40_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+        expect(notices()).toHaveLength(1);
+      }), 90_000);
+
+    it.concurrent('keeps holding with one notice when the extra Enter does not land either, and resumes once the user finishes the rename', () =>
+      withWorker(2, {}, async h => {
+        await send(h.child, { type: 'rename_session', title: TITLE });
+        await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
+        const notices = () => h.messages.filter(m => m.type === 'user_notify' && m.turnId === 'om_follow');
+        await waitFor(h.child, () => notices().length > 0, h.logs, 'held-input notice', 30_000);
+        // Several re-reads later the message is still queued, not typed anywhere.
+        await sleep(3_500);
+        expect(h.submissions()).toEqual([]);
+        expect(h.renames()).toEqual([]);
+        expect(notices()).toHaveLength(1);
+        h.userPressesEnter();
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after the user finished the rename', 30_000);
+        expect(h.renames()).toEqual([TITLE]);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+        expect(notices()).toHaveLength(1);
+      }), 90_000);
+  });
 
   it('releases on the CLI\'s own record of the rename when its screen layout is not recognised', () =>
     withWorker(0, { unknownFooterAfterRename: true }, async h => {
@@ -494,23 +513,5 @@ describe.concurrent('TRAE native rename left in the composer', () => {
       expect(h.renames()).toEqual([TITLE]);
       expect(h.submissions()).toEqual([FOLLOW_UP]);
       expect(h.messages.filter(m => m.type === 'user_notify' && m.turnId === 'om_follow')).toEqual([]);
-    }), 90_000);
-
-  it('keeps holding with one notice when the extra Enter does not land either, and resumes once the user finishes the rename', () =>
-    withWorker(2, {}, async h => {
-      await send(h.child, { type: 'rename_session', title: TITLE });
-      await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-      const notices = () => h.messages.filter(m => m.type === 'user_notify' && m.turnId === 'om_follow');
-      await waitFor(h.child, () => notices().length > 0, h.logs, 'held-input notice', 30_000);
-      // Several re-reads later the message is still queued, not typed anywhere.
-      await sleep(3_500);
-      expect(h.submissions()).toEqual([]);
-      expect(h.renames()).toEqual([]);
-      expect(notices()).toHaveLength(1);
-      h.userPressesEnter();
-      await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'follow-up after the user finished the rename', 30_000);
-      expect(h.renames()).toEqual([TITLE]);
-      expect(h.submissions()).toEqual([FOLLOW_UP]);
-      expect(notices()).toHaveLength(1);
     }), 90_000);
 });

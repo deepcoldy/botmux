@@ -20,14 +20,13 @@
  * sandbox mechanism is gated on a runtime probe of the exact primitive the
  * worker will use.
  */
-import { beforeAll, describe, it, expect, vi } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
-import { availableParallelism } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
@@ -69,42 +68,64 @@ beforeAll(() => {
   nodeExecutable = resolveNodeExecutable();
 }, 60_000);
 
-// Cap concurrent non-scratch bwrap/tmux labs so 2-core/4-core CI stays free of
-// contention. Scratch labs mount a host full-root overlayfs under /tmp that
-// Linux bwrap cannot recursively remount from a sibling lab, so any scratch lab
-// holds an exclusive slot until its overlay is unmounted.
-const MAX_LAB_CONCURRENCY = Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeSharedLabs = 0;
-let activeExclusiveLab = false;
-const labQueue: Array<{ exclusive: boolean; grant: () => void }> = [];
-function pumpLabQueue(): void {
-  if (activeExclusiveLab) return;
-  // Drain shared labs first when shared slots are available (no convoy stall
-  // behind an interleaved exclusive scratch lab).
-  for (let i = 0; i < labQueue.length && activeSharedLabs < MAX_LAB_CONCURRENCY;) {
-    const item = labQueue[i]!;
-    if (item.exclusive) { i++; continue; }
-    labQueue.splice(i, 1);
-    activeSharedLabs++;
-    item.grant();
-  }
-  if (activeSharedLabs === 0 && labQueue.length > 0 && labQueue[0]!.exclusive) {
-    const next = labQueue.shift()!;
-    activeExclusiveLab = true;
-    next.grant();
-  }
+// Batch concurrent non-scratch tests into pairs behind an afterAll hook barrier
+// so bare `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+// Scratch tests mount a host full-root overlayfs under /tmp that Linux bwrap
+// cannot recursively remount from a sibling lab, so scratch suites run
+// sequentially (batchSize = 1) with the same afterAll barrier.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
 }
-async function withLabSlot<T>(exclusive: boolean, fn: () => Promise<T>): Promise<T> {
-  await new Promise<void>(grant => {
-    labQueue.push({ exclusive, grant });
-    pumpLabQueue();
+function describeBatched(title: string, batchSize: number, body: (test: BatchedIt) => void): void {
+  const queue: Array<() => void> = [];
+  const concurrent = batchSize > 1;
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        queue.push(() => {
+          const base = skip ? it.skipIf(true) : it;
+          const target = concurrent ? base.concurrent : base;
+          target.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      queue.push(() => {
+        if (concurrent) it.concurrent(name, fn as () => Promise<void> | void, timeout);
+        else it(name, fn as () => Promise<void> | void, timeout);
+      });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          queue.push(() => {
+            if (concurrent) it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout);
+            else it.skipIf(condition)(name, fn as () => Promise<void> | void, timeout);
+          });
+        },
+        { each: makeEach(condition) },
+      ),
+    },
+  );
+  body(batchedIt);
+  describe(title, () => {
+    for (let i = 0; i < queue.length; i += batchSize) {
+      const slice = queue.slice(i, i + batchSize);
+      describe(`batch ${Math.floor(i / batchSize) + 1}`, () => {
+        afterAll(() => {});
+        for (const register of slice) register();
+      });
+    }
   });
-  try { return await fn(); }
-  finally {
-    if (exclusive) activeExclusiveLab = false;
-    else activeSharedLabs--;
-    pumpLabQueue();
-  }
 }
 
 const isRoot = process.getuid?.() === 0;
@@ -563,15 +584,12 @@ exec '${realTmux}' -S '${socket}' "$@"
 type Lab = ReturnType<typeof createLab>;
 
 async function withLab(
-  opts: { flavour: SandboxFlavour; backend: Backend; exclusive?: boolean },
+  opts: { flavour: SandboxFlavour; backend: Backend },
   body: (lab: Lab) => Promise<void>,
 ): Promise<void> {
-  const exclusive = opts.exclusive ?? opts.flavour === 'scratch';
-  await withLabSlot(exclusive, async () => {
-    const lab = createLab(opts);
-    try { await body(lab); }
-    finally { await lab.dispose(); }
-  });
+  const lab = createLab(opts);
+  try { await body(lab); }
+  finally { await lab.dispose(); }
 }
 
 /** A request typed inside the pane is consumed by the host watcher, authorized
@@ -615,7 +633,8 @@ async function workerExit(started: { worker: ChildProcess; logs: () => string })
 // without repeatedly draining the queue for interleaved exclusive scratch labs.
 const sandboxed: SandboxFlavour[] = ['oncall', 'credential-only', 'scratch'];
 
-describe.concurrent.each(sandboxed)('%s sandbox tree across a real worker lifecycle', (flavour) => {
+for (const flavour of sandboxed) {
+describeBatched(`${flavour} sandbox tree across a real worker lifecycle`, flavour === 'scratch' ? 1 : 2, it => {
   const runtime = runtimeAvailable(flavour);
 
   it.skipIf(!realTmux || !runtime).each(['restore', 'transfer'] as Detach[])(
@@ -904,8 +923,9 @@ describe.concurrent.each(sandboxed)('%s sandbox tree across a real worker lifecy
       await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
   }), 120_000);
 });
+}
 
-describe.concurrent('unsandboxed session across a real worker lifecycle', () => {
+describeBatched('unsandboxed session across a real worker lifecycle', 2, it => {
   it.skipIf(!realTmux)('tmux × restore: reattaches the pane and never creates a sandbox tree', () => withLab({ flavour: 'off', backend: 'tmux' }, async (lab) => {
       const first = lab.start('boot-1');
       await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
@@ -978,7 +998,7 @@ const flavourSwitches: Array<[SandboxFlavour, SandboxFlavour]> = [
   ['credential-only', 'oncall'],
 ];
 
-describe.concurrent('sandbox flavour switch across a daemon restart', () => {
+describe('sandbox flavour switch across a daemon restart', () => {
   const switchRuns = (from: SandboxFlavour, to: SandboxFlavour): boolean =>
     !!realTmux && runtimeAvailable(from) && runtimeAvailable(to);
   // Combinations this host cannot run are reported as skipped, never as passed.
@@ -987,13 +1007,17 @@ describe.concurrent('sandbox flavour switch across a daemon restart', () => {
   // transient injected: the new pane must still cold-spawn, not be refused.
   // Probe 1 is the migration's own confirmation, probe 2 the tree
   // reconciliation's check of the same (by then gone) pane.
-  for (const [from, to, exitingProbes] of [
+  const allSwitches = [
     ...flavourSwitches.map(([from, to]) => [from, to, [] as number[]] as const),
     ['oncall', 'credential-only', [1]] as const,
     ['oncall', 'credential-only', [2]] as const,
-  ]) {
+  ] as const;
+  const nonScratchSwitches = allSwitches.filter(([from, to]) => from !== 'scratch' && to !== 'scratch');
+  const scratchSwitches = allSwitches.filter(([from, to]) => from === 'scratch' || to === 'scratch');
+
+  const registerSwitch = (testIt: BatchedIt, [from, to, exitingProbes]: (typeof allSwitches)[number]) => {
     const variant = exitingProbes.length ? ` (post-kill probe ${exitingProbes.join(' & ')} meets the exiting tmux server)` : '';
-    it.skipIf(!switchRuns(from, to))(`tmux ${from} -> ${to}${variant}: retires the old pane, tears its tree down first, then builds the new one`, () => withLab({ flavour: from, backend: 'tmux', exclusive: from === 'scratch' || to === 'scratch' }, async (lab) => {
+    testIt.skipIf(!switchRuns(from, to))(`tmux ${from} -> ${to}${variant}: retires the old pane, tears its tree down first, then builds the new one`, () => withLab({ flavour: from, backend: 'tmux' }, async (lab) => {
         const first = lab.start('boot-1');
         await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
         await vi.waitFor(() => expect(readFileSync(isolationPaneMarkerPath(lab.dataDir, lab.sessionId), 'utf8'), first.logs())
@@ -1030,7 +1054,14 @@ describe.concurrent('sandbox flavour switch across a daemon restart', () => {
         await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
         expect(mountsAtOrUnder(dirname(lab.dataDir))).toEqual([]);
     }), 240_000);
-  }
+  };
+
+  describeBatched('non-scratch switches', 2, testIt => {
+    for (const entry of nonScratchSwitches) registerSwitch(testIt, entry);
+  });
+  describeBatched('scratch switches', 1, testIt => {
+    for (const entry of scratchSwitches) registerSwitch(testIt, entry);
+  });
 });
 
 // A persistent pane from a generation without the configured strict
@@ -1038,7 +1069,7 @@ describe.concurrent('sandbox flavour switch across a daemon restart', () => {
 // unstamped generation). The kill takes the private server's last session, so
 // its post-kill probe can meet that server mid-exit ('unknown' once, or twice
 // in a row): that transient must not refuse the start.
-describe.concurrent('persistent pane retired for a changed environment policy', () => {
+describeBatched('persistent pane retired for a changed environment policy', 2, it => {
   it.skipIf(!realTmux).each([
     { variant: '', exitingProbes: [] as number[] },
     { variant: ' (post-kill probe 1 meets the exiting tmux server)', exitingProbes: [1] },

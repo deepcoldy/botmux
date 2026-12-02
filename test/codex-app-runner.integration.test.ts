@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -124,31 +124,93 @@ async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: nu
   return cachedCompiledFakeServerPromise;
 }
 
-// Cap concurrent runner processes inside the file so 2-core CI never thrashes
-// even when Bun runs without --max-concurrency=2.
-const MAX_RUNNER_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeRunners = 0;
-const runnerWaiters: Array<() => void> = [];
-async function acquireRunnerSlot(): Promise<void> {
-  if (activeRunners >= MAX_RUNNER_CONCURRENCY) {
-    await new Promise<void>(resolveSlot => runnerWaiters.push(resolveSlot));
-  }
-  activeRunners++;
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+  sequential: {
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
 }
-function releaseRunnerSlot(): void {
-  activeRunners = Math.max(0, activeRunners - 1);
-  runnerWaiters.shift()?.();
-}
-
-// Serialize only the ask-broker singleton tests against each other.
-let askBrokerTail: Promise<void> = Promise.resolve();
-async function withAskBrokerLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = askBrokerTail;
-  let release!: () => void;
-  askBrokerTail = new Promise<void>(r => { release = r; });
-  await prev;
-  try { return await fn(); }
-  finally { release(); }
+function describeBatched(
+  title: string,
+  batchSize: number,
+  body: (test: BatchedIt) => void,
+  options?: { timeout?: number; retry?: number },
+): void {
+  const entries: Array<{ kind: 'concurrent' | 'sequential'; add: () => void }> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        entries.push({
+          kind: 'concurrent',
+          add: () => {
+            const target = skip ? it.skipIf(true) : it;
+            target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          },
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      entries.push({ kind: 'concurrent', add: () => { it.concurrent(name, fn as () => Promise<void> | void, timeout); } });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          entries.push({ kind: 'concurrent', add: () => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); } });
+        },
+        { each: makeEach(condition) },
+      ),
+      sequential: {
+        each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+          entries.push({
+            kind: 'sequential',
+            add: () => { it.each(rows)(name, fn as (...args: any[]) => unknown, timeout); },
+          });
+        },
+      },
+    },
+  );
+  body(batchedIt);
+  const register = () => {
+    let pending: Array<() => void> = [];
+    let batchNum = 0;
+    const flushPending = () => {
+      for (let i = 0; i < pending.length; i += batchSize) {
+        const slice = pending.slice(i, i + batchSize);
+        const num = ++batchNum;
+        describe(`batch ${num}`, () => {
+          afterAll(() => {});
+          for (const add of slice) add();
+        });
+      }
+      pending = [];
+    };
+    for (const entry of entries) {
+      if (entry.kind === 'sequential') {
+        flushPending();
+        const num = ++batchNum;
+        describe(`sequential ${num}`, () => {
+          afterAll(() => {});
+          entry.add();
+        });
+      } else {
+        pending.push(entry.add);
+      }
+    }
+    flushPending();
+  };
+  if (options) describe(title, options, register);
+  else describe(title, register);
 }
 
 class ControlCollector {
@@ -173,7 +235,6 @@ class ControlCollector {
   private omittedFinalChunk = false;
   private disconnectedFinalEndAck = false;
   private readonly socketDirectory: string;
-  private hasRunnerSlot = false;
 
   constructor(
     readonly directory: string,
@@ -203,26 +264,14 @@ class ControlCollector {
     })}\n`);
   }
 
-  async listen(): Promise<void> {
-    if (!this.hasRunnerSlot) {
-      await acquireRunnerSlot();
-      this.hasRunnerSlot = true;
-    }
-    try {
-      await new Promise<void>((resolvePromise, rejectPromise) => {
-        this.server.once('error', rejectPromise);
-        this.server.listen(this.socketPath, () => {
-          this.server.off('error', rejectPromise);
-          resolvePromise();
-        });
+  listen(): Promise<void> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      this.server.once('error', rejectPromise);
+      this.server.listen(this.socketPath, () => {
+        this.server.off('error', rejectPromise);
+        resolvePromise();
       });
-    } catch (error) {
-      if (this.hasRunnerSlot) {
-        this.hasRunnerSlot = false;
-        releaseRunnerSlot();
-      }
-      throw error;
-    }
+    });
   }
 
   releaseAcceptance(): void {
@@ -253,10 +302,6 @@ class ControlCollector {
     }
     liveCollectors.delete(this);
     rmSync(this.socketDirectory, { recursive: true, force: true });
-    if (this.hasRunnerSlot) {
-      this.hasRunnerSlot = false;
-      releaseRunnerSlot();
-    }
   }
 
   private accept(socket: Socket): void {
@@ -778,7 +823,7 @@ afterAll(async () => {
   cachedCompiledFakeServerPromise = undefined;
 });
 
-describe.concurrent('codex-app-runner native thread titles', { timeout: 60_000 }, () => {
+describeBatched('codex-app-runner native thread titles', 2, it => {
   it.each([
     { scenario: 'structured input wins over the legacy wrapper' },
     { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
@@ -992,7 +1037,7 @@ Headless request received from the local Botmux CLI.
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 60_000 });
 
 // Per-test budget matches the widened waitFor budget: a test performs several
 // sequential progress waits, so the vitest cap must not undercut them and
@@ -1004,7 +1049,7 @@ Headless request received from the local Botmux CLI.
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe.concurrent('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describeBatched('codex-app-runner app-server protocol integration', 2, it => {
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');
@@ -1115,8 +1160,8 @@ describe.concurrent('codex-app-runner app-server protocol integration', { timeou
     }
   });
 
-  it.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
-    'routes async messages without blocking the turn, through the real runner: %s', outcome => withAskBrokerLock(async () => {
+  it.sequential.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
+    'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
       resetAskBroker();
       setCanTalkChecker(() => true);
       const dir = mkdtempSync(join(tmpdir(), 'botmux-async-user-input-'));
@@ -1282,7 +1327,7 @@ describe.concurrent('codex-app-runner app-server protocol integration', { timeou
         http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
         rmSync(dir, { recursive: true, force: true });
       }
-    }),
+    },
   );
 
   it.each(['selected', 'string', 'custom', 'text', 'timedOut', 'refused', 'interrupt-error', 'cancelled', 'cancelled-nested', 'exit', 'unsupported', 'workflow'] as const)(
@@ -4101,9 +4146,9 @@ describe.concurrent('codex-app-runner app-server protocol integration', { timeou
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 120_000, retry: 2 });
 
-describe.concurrent('Codex App native stop', () => {
+describeBatched('Codex App native stop', 2, it => {
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -4246,7 +4291,7 @@ describe.concurrent('Codex App native stop', () => {
   }, 60_000);
 });
 
-describe.concurrent('Codex App live reasoning effort', () => {
+describeBatched('Codex App live reasoning effort', 2, it => {
   it.each([
     ['effort-live', 'ultra', 'applied', true],
     ['effort-paginated', 'high', 'applied', true],

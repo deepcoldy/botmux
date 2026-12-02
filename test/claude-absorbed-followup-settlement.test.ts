@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
@@ -87,19 +87,14 @@ afterAll(() => {
   compiledFixtures.clear();
 });
 
-const MAX_SEND_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeSendRuns = 0;
-const sendWaiters: Array<() => void> = [];
-async function withSendPermit<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeSendRuns >= MAX_SEND_CONCURRENCY) {
-    await new Promise<void>(resolvePermit => sendWaiters.push(resolvePermit));
-  }
-  activeSendRuns++;
-  try { return await fn(); }
-  finally {
-    activeSendRuns--;
-    sendWaiters.shift()?.();
-  }
+// Run at most 2 concurrent tests per batch with a lifecycle hook barrier so
+// bare `bun test` (default --max-concurrency=20) finishes each batch before
+// starting the next batch's per-test timeouts — zero semaphore queueing.
+function concurrentBatch(name: string, register: () => void): void {
+  describe(name, () => {
+    afterAll(() => {});
+    register();
+  });
 }
 
 function runFixtureScript(
@@ -108,7 +103,7 @@ function runFixtureScript(
   env: NodeJS.ProcessEnv,
   timeoutMs = 30_000,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return withSendPermit(() => new Promise((resolveRun, rejectRun) => {
+  return new Promise((resolveRun, rejectRun) => {
     const compiled = compiledFixtures.get(script);
     const child = compiled && nodeExecutable
       ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -125,7 +120,7 @@ function runFixtureScript(
     const done = () => { clearTimeout(timer); liveChildren.delete(child); };
     child.once('error', err => { done(); rejectRun(err); });
     child.once('close', status => { done(); resolveRun({ status, stdout, stderr }); });
-  }));
+  });
 }
 
 function makeTempDir(prefix: string): string {
@@ -679,8 +674,9 @@ describe('buildAbsorbedTurnSettlementGate & selectReplyMessageId invariants', ()
   });
 });
 
-describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send end-to-end', () => {
-  it('① mid-turn absorbed B settles with A final, emits after_success_hint (no steer_advanced), blocks duplicate final, and allows auxiliary & replay', async () => {
+describe('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send end-to-end', () => {
+  concurrentBatch('batch 1', () => {
+  it.concurrent('① mid-turn absorbed B settles with A final, emits after_success_hint (no steer_advanced), blocks duplicate final, and allows auxiliary & replay', async () => {
     const dataDir = makeTempDir('claude-absorbed-e2e-worker-');
     let f: ReturnType<typeof setupSendFixture> | undefined;
     try {
@@ -754,7 +750,7 @@ describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> bo
     }
   });
 
-  it('①b transcript delivery mode emits no steer-advance notice when absorbed B settles with A final', async () => {
+  it.concurrent('①b transcript delivery mode emits no steer-advance notice when absorbed B settles with A final', async () => {
     const f = setupSendFixture({
       replyDelivery: 'transcript',
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
@@ -767,8 +763,10 @@ describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> bo
       expect(f.marker().turnId).toBe('om_A');
     } finally { f.dispose(); }
   });
+  });
 
-  it('② unconsumed B (not yet absorbed) still advances to B and requires a separate final', async () => {
+  concurrentBatch('batch 2', () => {
+  it.concurrent('② unconsumed B (not yet absorbed) still advances to B and requires a separate final', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B' }],
     });
@@ -785,7 +783,7 @@ describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> bo
     } finally { f.dispose(); }
   });
 
-  it('③ [B(absorbedInto: A), C(unconsumed)] settles B and advances directly to C', async () => {
+  it.concurrent('③ [B(absorbedInto: A), C(unconsumed)] settles B and advances directly to C', async () => {
     const f = setupSendFixture({
       turns: [
         { id: 'om_A', root: 'om_root', sender: 'ou_user_a' },
@@ -810,6 +808,7 @@ describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> bo
       expect(second.status, String(second.stderr)).toBe(0);
       expect(second.writes).toHaveLength(1);
     } finally { f.dispose(); }
+  });
   });
 
   it('④ chat-scope: default final addresses B and settles B (and keeps B on replay/aux), while --reply-to om_A advances to B', async () => {
@@ -1465,8 +1464,9 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     expect(h.readMarker()).toMatchObject({ turnId: 'om_A', dispatchAttempt: 2 });
   });
 
-  describe.concurrent('subprocess delivery, lock-timeout and crash recovery', () => {
-  it('primary final lock timeout keeps delivery successful and exact retry converges marker and queue', async () => {
+  describe('subprocess delivery, lock-timeout and crash recovery', () => {
+  concurrentBatch('batch 1', () => {
+  it.concurrent('primary final lock timeout keeps delivery successful and exact retry converges marker and queue', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
@@ -1496,7 +1496,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   }, 30_000);
 
-  it('normal primary winner and replay loser share one exact final marker', async () => {
+  it.concurrent('normal primary winner and replay loser share one exact final marker', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
@@ -1511,8 +1511,10 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
     } finally { f.dispose(); }
   });
+  });
 
-  it('startup catch-up restores the old host final marker before advancing to unconsumed B', async () => {
+  concurrentBatch('batch 2', () => {
+  it.concurrent('startup catch-up restores the old host final marker before advancing to unconsumed B', async () => {
     const f = setupSendFixture({ queuedTurns: [{ turnId: 'om_B' }] });
     try {
       const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
@@ -1529,7 +1531,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   }, 30_000);
 
-  it('catch-up restores the original final kind, visible content and route after a later auxiliary detour', async () => {
+  it.concurrent('catch-up restores the original final kind, visible content and route after a later auxiliary detour', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
@@ -1570,6 +1572,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       expect(restored.previewText).not.toContain('new auxiliary body');
     } finally { f.dispose(); }
   }, 60_000);
+  });
 
   it('restores a missing final marker without a queued successor and preserves legacy detour routing', async () => {
     await Promise.all([
@@ -1622,7 +1625,8 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     ]);
   }, 60_000);
 
-  it('explicit old-target lock retry replays A on every subsequent command instead of minting B final to A', async () => {
+  concurrentBatch('batch 3', () => {
+  it.concurrent('explicit old-target lock retry replays A on every subsequent command instead of minting B final to A', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -1657,7 +1661,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   }, 30_000);
 
-  it('concurrent replay after winner crash restores the missing final marker and ledger-authorized queue state', async () => {
+  it.concurrent('concurrent replay after winner crash restores the missing final marker and ledger-authorized queue state', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
@@ -1674,6 +1678,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       expect(markers).toHaveLength(1);
       expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
     } finally { f.dispose(); }
+  });
   });
 
   it('voice and doc final lock failures preserve delivery and converge on exact replay', async () => {
@@ -1745,7 +1750,8 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     }));
   }, 60_000);
 
-  it('same-topic new B final with different content is not blocked by the old-host replay guard', async () => {
+  concurrentBatch('batch 4', () => {
+  it.concurrent('same-topic new B final with different content is not blocked by the old-host replay guard', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -1771,7 +1777,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   });
 
-  it('voice explicit old-target lock retry also replays A without another TTS or B-to-A marker', async () => {
+  it.concurrent('voice explicit old-target lock retry also replays A without another TTS or B-to-A marker', async () => {
     const root = makeTempDir('voice-old-target-lock-replay-');
     try {
       const dataDir = join(root, 'data');
@@ -1839,8 +1845,10 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       });
     } finally { disposeTempDir(root); }
   }, 45_000);
+  });
 
-  it('crash recovery: TurnSendLedger records settledAbsorbedTurnIds so pre-send catch-up settles B instead of promoting it', async () => {
+  concurrentBatch('batch 5', () => {
+  it.concurrent('crash recovery: TurnSendLedger records settledAbsorbedTurnIds so pre-send catch-up settles B instead of promoting it', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
@@ -1882,7 +1890,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   }, 30_000);
 
-  it('chat-scope multi-destination absorbed turns [B1(topic_1), B2(plain)] settle B2 on send 1 and deliver B1 to topic_1 on send 2 without hijack', async () => {
+  it.concurrent('chat-scope multi-destination absorbed turns [B1(topic_1), B2(plain)] settle B2 on send 1 and deliver B1 to topic_1 on send 2 without hijack', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -1926,8 +1934,10 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       })).toBe('om_B1');
     } finally { f.dispose(); }
   }, 30_000);
+  });
 
-  it('privateReply with crossChatOrigin host mismatch (DM sent only to Alice) refuses to settle Bob absorbed turn', async () => {
+  concurrentBatch('batch 6', () => {
+  it.concurrent('privateReply with crossChatOrigin host mismatch (DM sent only to Alice) refuses to settle Bob absorbed turn', async () => {
     const f = setupSendFixture({
       scope: 'thread',
       turns: [
@@ -1950,7 +1960,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     } finally { f.dispose(); }
   });
 
-  it('unified reply card progress -> final in main chat persists deliveredTarget and settles absorbed B', async () => {
+  it.concurrent('unified reply card progress -> final in main chat persists deliveredTarget and settles absorbed B', async () => {
     const home = makeTempDir('unified-progress-final-');
     try {
       const data = join(home, 'data');
@@ -2012,6 +2022,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       expect(markerAfter.turnId).toBe('om_A');
       expect(markerAfter.settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
     } finally { disposeTempDir(home); }
+  });
   });
 
   it('unified card already created by daemon without deliveredTarget fails closed and promotes absorbed B', async () => {

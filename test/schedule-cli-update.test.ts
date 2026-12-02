@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -30,21 +30,53 @@ beforeAll(() => {
   if (!isBunRuntime()) compiledModules = workerTestModules();
 }, 60_000);
 
-// Cap concurrent CLI subprocesses so 2-core CI stays free of CPU contention
-// even when Bun runs without --max-concurrency=2.
-const MAX_CLI_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
-let activeCliRuns = 0;
-const cliWaiters: Array<() => void> = [];
-async function withCliPermit<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeCliRuns >= MAX_CLI_CONCURRENCY) {
-    await new Promise<void>(resolve => cliWaiters.push(resolve));
-  }
-  activeCliRuns++;
-  try { return await fn(); }
-  finally {
-    activeCliRuns--;
-    cliWaiters.shift()?.();
-  }
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(title: string, batchSize: number, body: (test: BatchedIt) => void): void {
+  const queue: Array<() => void> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        queue.push(() => {
+          const target = skip ? it.skipIf(true) : it;
+          target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      queue.push(() => { it.concurrent(name, fn as () => Promise<void> | void, timeout); });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          queue.push(() => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); });
+        },
+        { each: makeEach(condition) },
+      ),
+    },
+  );
+  body(batchedIt);
+  describe(title, () => {
+    for (let i = 0; i < queue.length; i += batchSize) {
+      const slice = queue.slice(i, i + batchSize);
+      describe(`batch ${Math.floor(i / batchSize) + 1}`, () => {
+        afterAll(() => {});
+        for (const register of slice) register();
+      });
+    }
+  });
 }
 
 const liveRoots = new Set<string>();
@@ -83,7 +115,7 @@ function createFixture() {
   writeFileSync(path, JSON.stringify({ [task.id]: task }));
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
     BOTMUX_LARK_APP_ID: app, NO_COLOR: '1' };
-  const run = (args: string[]) => withCliPermit(() => {
+  const run = (args: string[]) => {
     const child = compiledModules
       ? compiledModules.spawn(compiledModules.path('cli.ts'), ['schedule', ...args], {
           cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'],
@@ -101,7 +133,7 @@ function createFixture() {
       child.on('error', err => { cleanup(); reject(err); });
       child.on('close', code => { cleanup(); resolve({ code, output }); });
     });
-  });
+  };
   const registerServer = (server: Server) => { ownedServers.push(server); liveServers.add(server); };
   const dispose = async () => {
     for (const child of ownedChildren) {
@@ -276,7 +308,7 @@ async function hostDaemon(f: Fixture, observed: Array<Record<string, unknown>>) 
   f.env.BOTMUX_DAEMON_IPC_PORT = String((server.address() as { port: number }).port);
 }
 
-describe.concurrent('schedule CLI prompt updates', () => {
+describeBatched('schedule CLI prompt updates', 2, it => {
   it.each([
     ['add', 'schedule_working_dir_forbidden', '当前工作目录'],
     ['add', 'schedule_direct_task_limit', '已达上限'],
@@ -404,7 +436,10 @@ describe.concurrent('schedule CLI prompt updates', () => {
       ['update', f.task.id, '--prompt', 'new', '--typo', 'x'],
       ['update', 'deadbeef', '--prompt', 'new'],
     ];
-    const results = await Promise.all(invalidCases.map(args => f.run(args)));
+    const results: Array<{ code: number | null; output: string }> = [];
+    for (let i = 0; i < invalidCases.length; i += 2) {
+      results.push(...await Promise.all(invalidCases.slice(i, i + 2).map(args => f.run(args))));
+    }
     for (const result of results) {
       expect(result.code, result.output).not.toBe(0);
       expect(readFileSync(f.path, 'utf8')).toBe(before);
@@ -691,7 +726,7 @@ describe.concurrent('schedule CLI prompt updates', () => {
 const STACK_FRAME = /^\s+at /m;
 const rootIgnoresWritePermissionBits = process.geteuid?.() === 0;
 
-describe.concurrent('schedule CLI in an assistant-mode sandbox', () => {
+describeBatched('schedule CLI in an assistant-mode sandbox', 2, it => {
   /** Assistant mode denies the confined CLI the per-bot session store; the
    *  only source of the session's location is the daemon's attestation proof. */
   async function assistantSession(
@@ -793,7 +828,7 @@ describe.concurrent('schedule CLI in an assistant-mode sandbox', () => {
   }));
 });
 
-describe.concurrent('schedule CLI frequency updates', () => {
+describeBatched('schedule CLI frequency updates', 2, it => {
   it('sends the new frequency with the prompt and prints the new rule and next run', () => withFixture(async f => {
     writeFileSync(f.path, JSON.stringify({ [f.task.id]: { ...f.task, enabled: true, disabledReason: undefined } }));
     const observed: Array<Record<string, unknown>> = [];
@@ -922,7 +957,7 @@ describe.concurrent('schedule CLI frequency updates', () => {
   }));
 });
 
-describe.concurrent('schedule CLI pause/remove admission', () => {
+describeBatched('schedule CLI pause/remove admission', 2, it => {
   // A bot turn cannot prove a current human operator, yet it may be cleaning
   // up a bot-policy task in that task's original topic. Only the owning daemon
   // can tell, so pause/remove must reach it instead of stopping at the CLI's
@@ -939,7 +974,7 @@ describe.concurrent('schedule CLI pause/remove admission', () => {
   }), 60_000);
 });
 
-describe.concurrent('work calendar CLI configuration and persisted manual intent', () => {
+describeBatched('work calendar CLI configuration and persisted manual intent', 2, it => {
   it('lists the bundled CN region, coverage and official source without a local calendar file', () => withFixture(async f => {
     await managed(f);
     const listed = await f.run(['calendars']);
