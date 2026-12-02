@@ -122,8 +122,10 @@ pending/unknown 表示发送结果尚不能确认，不是允许重试的错误�
 受保护沙盒的 history/quoted 默认经 outbox 在宿主执行；凭据可读不再降级成直连。
 worker 在授权 outbox origin 后重新解析当前真人并解析其绑定凭据，短生命周期宿主
 读取臂重新拉取原消息、复核 exact 对象的本人权限，并以宿主私有 rotating capability
-作为同步撤权锚点。capability 发布与撤销共用文件锁，撤销仅在 token/turn/dispatchAttempt
-仍精确匹配时删除旧文件，旧 worker 不得删除 successor 的新 capability。proof 不序列化给
+作为同步撤权锚点。共享 capability 的发布与撤销共用文件锁，撤销仅在
+token/turn/dispatchAttempt 仍精确匹配时删除旧文件；受保护读取另使用按 token 隔离的
+authority 文件，先删除该独立文件，共享锁超时也不能放行读取，unlink 失败时写入无效
+tombstone。旧 worker 不得删除 successor 的不同 token 文件。proof 不序列化给
 sandbox 或模型。与此同时，仅含元数据的
 protected-results-v1 目录以只读目录绑定暴露给 protectedResults 会话；即使 pane 删除
 可写的 relay marker 或绕开 relay 直连，Store 仍能遮蔽正文和附件，不能修改或伪造索引。

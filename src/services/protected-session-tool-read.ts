@@ -1,6 +1,6 @@
 import { getBot, getBotClient } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
-import { readManagedOriginCapability } from '../core/managed-origin-capability.js';
+import { readManagedOriginScopedCapability } from '../core/managed-origin-capability.js';
 import {
   hasExplicitProtectedResultReadIntent,
   type ProtectedResultReadBinding,
@@ -96,7 +96,7 @@ export async function runProtectedHostSessionToolRead<T>(input: {
   const binding: ProtectedResultReadBinding = { appId: input.appId, userUnionId,
     sessionId: input.sessionId, taskId: turnId, chatId: input.chatId };
   const current = () => {
-    const claim = readManagedOriginCapability(dataDir, input.sessionId, undefined, channelId);
+    const claim = readManagedOriginScopedCapability(dataDir, input.sessionId, channelId, capability);
     return claim?.capability === capability && claim.turnId === turnId
       && claim.dispatchAttempt === expectedAttempt && claim.larkAppId === input.appId;
   };

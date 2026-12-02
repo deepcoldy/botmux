@@ -1087,11 +1087,13 @@ import {
   managedOriginAttestationDirectory,
   managedOriginCapabilityDirectory,
   managedOriginCapabilityPath,
+  managedOriginScopedCapabilityPath,
   managedOriginRootLocatorPath,
   readManagedOriginAuthorityFile,
   RELAY_ORIGIN_CAPABILITY_BASENAME,
   replaceManagedOriginCapabilityFile,
   revokeManagedOriginCapabilityFile,
+  revokeManagedOriginScopedCapabilityFile,
   sweepManagedOriginAttestationProofs,
 } from './core/managed-origin-capability.js';
 import { isLinuxIsolationLauncher } from './core/linux-isolation.js';
@@ -10235,6 +10237,15 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
         }]
       : []),
   ];
+  if (readIsolationOriginChannelId) {
+    const hostAuthority = files.at(-1)!;
+    files.push({
+      path: managedOriginScopedCapabilityPath(
+        process.env.SESSION_DATA_DIR ?? config.session.dataDir, sessionId!, readIsolationOriginChannelId, capability.token,
+      ),
+      body: hostAuthority.body,
+    });
+  }
   let publishError: unknown;
   for (const file of files) {
     try {
@@ -10323,8 +10334,15 @@ function unlinkManagedOriginCapabilityFiles(revoked: typeof sandboxRelayCapabili
     try { unlinkSync(file); } catch { /* absent or teardown racing */ }
   }
   if (revoked && sessionId && readIsolationOriginChannelId) {
+    const dataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+    // Protected reads use a per-token file. Revoke it BEFORE touching the
+    // legacy shared file: even a shared-lock timeout cannot leave an in-flight
+    // host read authorized, and a successor's different token is untouched.
+    revokeManagedOriginScopedCapabilityFile(managedOriginScopedCapabilityPath(
+      dataDir, sessionId, readIsolationOriginChannelId, revoked.token,
+    ));
     revokeManagedOriginCapabilityFile(managedOriginCapabilityPath(
-      process.env.SESSION_DATA_DIR ?? config.session.dataDir, sessionId, readIsolationOriginChannelId,
+      dataDir, sessionId, readIsolationOriginChannelId,
     ), { sessionId, channelId: readIsolationOriginChannelId, capability: revoked.token,
       ...(revoked.turnId ? { turnId: revoked.turnId } : {}),
       ...(revoked.dispatchAttempt !== undefined ? { dispatchAttempt: revoked.dispatchAttempt } : {}) });

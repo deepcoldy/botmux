@@ -87,6 +87,17 @@ export function managedOriginCapabilityDirectory(
   return join(dataDir, 'read-isolation', `origin-${digest}`);
 }
 
+export function managedOriginScopedCapabilityPath(
+  dataDir: string,
+  sessionId: string,
+  channelId: string,
+  capability: string,
+): string {
+  if (!/^[a-f0-9]{32,128}$/i.test(capability)) throw new Error('invalid managed origin capability');
+  return join(managedOriginCapabilityDirectory(dataDir, sessionId, channelId),
+    `.botmux-origin-capability-${capability}.json`);
+}
+
 /** Host-written, child-read-only proof directory for live daemon attestation. */
 export function managedOriginAttestationDirectory(
   dataDir: string,
@@ -608,6 +619,18 @@ export function revokeManagedOriginCapabilityFile(filePath: string, expected: {
   });
 }
 
+/** Revoke a per-token protected-read file. The caller derives the path only
+ * from the retired token, never from live worker state, so a lock timeout on
+ * the legacy shared file cannot leave host reads authorized. If unlink itself
+ * fails, an invalid tombstone provides the same fail-closed result. */
+export function revokeManagedOriginScopedCapabilityFile(filePath: string, unlink: typeof unlinkSync = unlinkSync): boolean {
+  try { unlink(filePath); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    replaceManagedOriginCapabilityFile(filePath, JSON.stringify({ revoked: true }));
+  }
+  return true;
+}
+
 /** Prepare a stable capability pathname without ever overwriting a successor
  * generation's regular file. Unsafe leaf types are removed by directory-entry
  * unlink (no follow); a regular leaf is left untouched for the daemon-owned
@@ -646,6 +669,29 @@ export function readManagedOriginCapability(
   const path = relay
     ? join(relayDir!, RELAY_ORIGIN_CAPABILITY_BASENAME)
     : managedOriginCapabilityPath(dataDir, sessionId, channelId!);
+  return readManagedOriginCapabilityAtPath(path, sessionId, channelId, relay);
+}
+
+/** Read the per-token authority used by protected host reads. Revocation can
+ * remove this exact file without touching a successor's different token file. */
+export function readManagedOriginScopedCapability(
+  dataDir: string,
+  sessionId: string | undefined,
+  channelId: string,
+  capability: string,
+): ManagedOriginCapabilityClaim | null {
+  if (!sessionId) return null;
+  return readManagedOriginCapabilityAtPath(
+    managedOriginScopedCapabilityPath(dataDir, sessionId, channelId, capability), sessionId, channelId, false,
+  );
+}
+
+function readManagedOriginCapabilityAtPath(
+  path: string,
+  sessionId: string,
+  channelId: string | undefined,
+  relay: boolean,
+): ManagedOriginCapabilityClaim | null {
   try {
     const body = readManagedOriginAuthorityFile(path, 8 * 1024);
     if (!body) return null;

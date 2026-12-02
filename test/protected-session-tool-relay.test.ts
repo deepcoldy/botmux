@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { once } from 'node:events';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,10 +11,13 @@ import { runRemoteRunnerSessionTool } from '../src/services/remote-runner-sessio
 import { protectedSessionToolRelayOptions } from '../src/services/protected-session-tool-read.js';
 import { prepareDirectSandbox, startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
 import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
-import { managedOriginCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
+import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { revokeProtectedTurnForTest } from './helpers/protected-turn-revocation.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { withFileLockSync } from '../src/utils/file-lock.js';
 import type { RemoteRunnerSessionToolRequest } from '../src/adapters/backend/remote-runner-protocol.js';
 
 const APP = 'cli_protected_test';
@@ -28,12 +33,16 @@ const fixture = join(repoRoot, 'test/fixtures/protected-session-tool-cli.mjs');
 let root: string;
 let dataDir: string;
 let authorityFile: string;
+let scopedAuthorityFile: string;
 let stopWatcher: (() => void) | undefined;
 let sandboxPlan: ReturnType<typeof prepareDirectSandbox>;
+let previousDataDirEnv: string | undefined;
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'protected-session-tool-relay-')));
   dataDir = join(root, 'data');
+  previousDataDirEnv = process.env.SESSION_DATA_DIR;
+  process.env.SESSION_DATA_DIR = dataDir;
   const bots = join(root, 'bots.json');
   const botHome = join(root, 'bots', APP);
   mkdirSync(botHome, { recursive: true });
@@ -56,15 +65,20 @@ beforeEach(() => {
   mkdirSync(dirname(authorityFile), { recursive: true, mode: 0o700 });
   replaceManagedOriginCapabilityFile(authorityFile, JSON.stringify({ sessionId: SID, channelId: CHANNEL,
     capability: CAPABILITY, larkAppId: APP, turnId: TURN, dispatchAttempt: 1 }));
+  scopedAuthorityFile = managedOriginScopedCapabilityPath(dataDir, SID, CHANNEL, CAPABILITY);
+  replaceManagedOriginCapabilityFile(scopedAuthorityFile, JSON.stringify({ sessionId: SID, channelId: CHANNEL,
+    capability: CAPABILITY, larkAppId: APP, turnId: TURN, dispatchAttempt: 1 }));
 });
 afterEach(() => {
   stopWatcher?.(); stopWatcher = undefined;
   sandboxPlan?.cleanup(); sandboxPlan = null;
+  if (previousDataDirEnv === undefined) delete process.env.SESSION_DATA_DIR;
+  else process.env.SESSION_DATA_DIR = previousDataDirEnv;
   rmSandboxScratch(root);
 });
 
 async function run(request: RemoteRunnerSessionToolRequest, options: {
-  protected?: boolean; turnId?: string; targetType?: string; revoke?: boolean; capability?: string;
+  protected?: boolean; turnId?: string; targetType?: string; revoke?: boolean; capability?: string; unlinkFailure?: boolean;
 } = {}) {
   const attachments = join(root, 'host-attachments'); mkdirSync(attachments, { recursive: true });
   const turnId = options.turnId ?? TURN;
@@ -74,7 +88,8 @@ async function run(request: RemoteRunnerSessionToolRequest, options: {
     env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
       BOTMUX_LARK_APP_ID: APP, BOTMUX_ATTACHMENTS_ROOT: attachments, BOTMUX_TEST_CAPTURE_HTTP: '1',
       BOTMUX_TEST_TARGET_TYPE: options.targetType ?? 'text', BOTMUX_TEST_AUTHORITY_FILE: authorityFile,
-      ...(options.revoke ? { BOTMUX_TEST_REVOKE_ON_PERMISSION: '1' } : {}) },
+      ...(options.revoke ? { BOTMUX_TEST_REVOKE_ON_PERMISSION: '1' } : {}),
+      ...(options.unlinkFailure ? { BOTMUX_TEST_UNLINK_FAILURE: '1' } : {}) },
     ...(options.protected === false ? {} : { protectedRead: { callerOpenId: 'ou_requester', userUnionId: 'on_requester',
       credential: 'synthetic-user-token', channelId: CHANNEL, capability: options.capability ?? CAPABILITY } }),
   });
@@ -175,6 +190,30 @@ describe('protected host relay through the real session-tool CLI', () => {
     }
   });
 
+  it('publishes the same exact turn into shared and per-token authority files', () => {
+    const sandboxRelayOutbox = join(root, 'publish-outbox'); mkdirSync(sandboxRelayOutbox, { recursive: true });
+    const scope: Record<string, unknown> = {
+      sandboxPolicyCapability: undefined, sandboxRelayCapability: null, sandboxRelayOutbox,
+      activeTurnAuthority: { identity: () => ({ turnId: TURN, dispatchAttempt: 1 }), speakers: () => [] },
+      currentBotmuxTurnId: TURN, currentBotmuxDispatchAttempt: 1, currentBotmuxLinkRefMode: undefined,
+      retiredTurnIds: new Set(), lastInitConfig: { larkAppId: APP },
+      sessionId: SID, readIsolationOriginChannelId: CHANNEL, workerSessionEventScope: undefined,
+      publishedOriginContractScope: undefined, pendingManagedTurnOriginScope: undefined,
+      parseDaemonIpcPort: () => undefined, writeCliPidMarker: () => undefined, send: () => undefined,
+      completeManagedTurnOriginRevocation: () => undefined,
+      join, randomBytes, managedOriginCapabilityPath, managedOriginScopedCapabilityPath, replaceManagedOriginCapabilityFile,
+      RELAY_ORIGIN_CAPABILITY_BASENAME,
+    };
+    const publish = loadWorkerFunction('publishSandboxRelayCapability', scope);
+    expect(publish({ failClosed: true })).toBe(true);
+    const capability = (scope.sandboxRelayCapability as { token: string }).token;
+    const scoped = managedOriginScopedCapabilityPath(dataDir, SID, CHANNEL, capability);
+    expect(JSON.parse(readFileSync(scoped, 'utf8'))).toMatchObject({ sessionId: SID, channelId: CHANNEL,
+      capability, turnId: TURN, dispatchAttempt: 1 });
+    expect(JSON.parse(readFileSync(join(sandboxRelayOutbox, RELAY_ORIGIN_CAPABILITY_BASENAME), 'utf8')))
+      .toMatchObject({ token: capability, turnId: TURN, dispatchAttempt: 1 });
+  });
+
   it.each(['text', 'file'])('fails closed when production revocation fires during a %s read', async targetType => {
     const result = completed(await run({ tool: 'quoted', messageId: 'om_protected' }, { revoke: true, targetType }));
     expect(result.exitCode).not.toBe(0);
@@ -182,17 +221,50 @@ describe('protected host relay through the real session-tool CLI', () => {
     expect(`${result.stdout}${result.stderr}`).not.toContain('SYNTHETIC_PROTECTED_ATTACHMENT');
   });
 
+  it.each(['text', 'file'])('revokes a %s read even when the legacy capability lock times out', async targetType => {
+    const locker = spawnTsEvalWithRepoImports(`
+      import { withFileLockSync } from './src/utils/file-lock.js';
+      withFileLockSync(process.env.LOCK_TARGET, () => {
+        console.log('locked');
+        setInterval(() => {}, 1000);
+      });
+    `, { env: { ...process.env, LOCK_TARGET: authorityFile } });
+    await once(locker.stdout, 'data');
+    try {
+      const result = completed(await run({ tool: 'quoted', messageId: 'om_protected' }, { revoke: true, targetType }));
+      expect(result.exitCode).not.toBe(0);
+      expect(`${result.stdout}${result.stderr}`).not.toContain(SECRET);
+      expect(`${result.stdout}${result.stderr}`).not.toContain('SYNTHETIC_PROTECTED_ATTACHMENT');
+    } finally {
+      locker.kill('SIGTERM'); await once(locker, 'exit');
+    }
+  }, 25_000);
+
+  it.each(['text', 'file'])('falls back to a revocation tombstone when scoped unlink fails during a %s read', async targetType => {
+    const result = completed(await run({ tool: 'quoted', messageId: 'om_protected' },
+      { revoke: true, targetType, unlinkFailure: true }));
+    expect(result.exitCode).not.toBe(0);
+    expect(`${result.stdout}${result.stderr}`).not.toContain(SECRET);
+    expect(`${result.stdout}${result.stderr}`).not.toContain('SYNTHETIC_PROTECTED_ATTACHMENT');
+    expect(JSON.parse(readFileSync(scopedAuthorityFile, 'utf8'))).toEqual({ revoked: true });
+  });
+
   it('does not let an old worker revoke the successor capability file', () => {
     revokeProtectedTurnForTest({ dataDir, sessionId: SID, channelId: CHANNEL,
       token: CAPABILITY, turnId: TURN, dispatchAttempt: 1 });
     expect(existsSync(authorityFile)).toBe(false);
+    expect(existsSync(scopedAuthorityFile)).toBe(false);
     const successor = 'f'.repeat(64);
     replaceManagedOriginCapabilityFile(authorityFile, JSON.stringify({ sessionId: SID, channelId: CHANNEL,
+      capability: successor, larkAppId: APP, turnId: 'om_successor_turn', dispatchAttempt: 1 }));
+    const scopedSuccessorFile = managedOriginScopedCapabilityPath(dataDir, SID, CHANNEL, successor);
+    replaceManagedOriginCapabilityFile(scopedSuccessorFile, JSON.stringify({ sessionId: SID, channelId: CHANNEL,
       capability: successor, larkAppId: APP, turnId: 'om_successor_turn', dispatchAttempt: 1 }));
     revokeProtectedTurnForTest({ dataDir, sessionId: SID, channelId: CHANNEL,
       token: CAPABILITY, turnId: TURN, dispatchAttempt: 1 });
     expect(existsSync(authorityFile)).toBe(true);
     expect(JSON.parse(readFileSync(authorityFile, 'utf8')).capability).toBe(successor);
+    expect(JSON.parse(readFileSync(scopedSuccessorFile, 'utf8')).capability).toBe(successor);
   });
 });
 
