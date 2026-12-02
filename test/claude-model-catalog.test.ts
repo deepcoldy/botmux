@@ -6,7 +6,7 @@
  * 以及任何坏输入都 fail-soft 回 null（调用方回退静态快照）。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -732,5 +732,24 @@ describe('detectClaudeModels — settings.json modelPicker 探测与隔离', () 
     const future = new Date(Date.now() + 60_000);
     utimesSync(fileA, future, future);
     expect(claudeConfigIdentity({}, rootA)).not.toBe(firstA);
+  });
+
+  it('claudeConfigIdentity 对同长内容替换且恢复 mtime 的修改仍能区分（内容哈希）', () => {
+    const root = tempRoot();
+    const file = join(root, 'settings.json');
+    // 固定秒级时间戳：两次写入后 size 相同、mtimeMs 完全相同，模拟保留时间戳的复制/部署。
+    const fixedTime = 1_700_000_000;
+    writeFileSync(file, JSON.stringify({ modelPicker: { options: [{ model: 'model-a' }] } }));
+    utimesSync(file, fixedTime, fixedTime);
+    const sizeBefore = statSync(file).size;
+    const identityBefore = claudeConfigIdentity({}, root);
+
+    writeFileSync(file, JSON.stringify({ modelPicker: { options: [{ model: 'model-b' }] } }));
+    utimesSync(file, fixedTime, fixedTime);
+    expect(statSync(file).size).toBe(sizeBefore);
+    expect(statSync(file).mtimeMs).toBe(fixedTime * 1000);
+
+    // 仅 root:size:mtimeMs 的指纹会保持不变；内容哈希必须让身份变化以触发缓存失效。
+    expect(claudeConfigIdentity({}, root)).not.toBe(identityBefore);
   });
 });

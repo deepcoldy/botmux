@@ -295,6 +295,55 @@ describe('detectModels（live 探测，fail-soft）', () => {
     }
   });
 
+  it('在途探测期间 settings 内容变更时，并发请求不共享旧配置的 in-flight operation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-inflight-'));
+    const settingsPath = join(root, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'model-a' }] },
+    }));
+    try {
+      let resolveFirst!: (models: string[] | null) => void;
+      let markFirstStarted!: () => void;
+      const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+      let probeCalls = 0;
+      const adapterFactory = () => ({
+        detectModels: () => {
+          probeCalls += 1;
+          if (probeCalls === 1) {
+            markFirstStarted();
+            return new Promise<string[] | null>(resolve => { resolveFirst = resolve; });
+          }
+          return Promise.resolve(['replacement-b']);
+        },
+      }) as any;
+      const opts = {
+        now: () => 1_700_000_000_000,
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory,
+      };
+      const catalog = createModelCatalog();
+      const first = catalog.detectModels('claude-code', opts);
+      await firstStarted;
+
+      // 第一次探测仍在途时修改 settings（配置身份变化），随后发起第二次请求。
+      writeFileSync(settingsPath, JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'replacement-b' }] },
+      }));
+      const second = catalog.detectModels('claude-code', opts);
+
+      resolveFirst(['model-a']);
+      const [firstModels, secondModels] = await Promise.all([first, second]);
+      expect(firstModels).toEqual(['model-a']);
+      // 第二次请求必须按新配置独立探测，而不是加入第一次的旧 operation 共享 model-a。
+      expect(secondModels).toEqual(['replacement-b']);
+      expect(probeCalls).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('未知 key → null', async () => {
     expect(await detectModels('does-not-exist')).toBeNull();
   });

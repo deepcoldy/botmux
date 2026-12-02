@@ -191,7 +191,15 @@ async function detectModelCatalogWith(
       : '';
     const executable = opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
-    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}${isolated ? '\0isolated' : ''}`;
+    // 配置文件身份在建立早期 operation 去重键前计算一次，缓存键与在途去重共用。
+    // 否则探测在途时 settings/config 被修改，后到的请求会命中同一个 pendingOperation，
+    // 拿到变更前配置的结果——配置指纹原本只保护完成后的 cache lookup。
+    const configIdentity = isCodexReasoningCliId(opt.cliId)
+      ? codexConfigIdentity(probeEnv ?? process.env)
+      : opt.cliId === 'claude-code'
+        ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+        : '';
+    const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
 
@@ -215,13 +223,7 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // Codex reads its catalogue under CODEX_HOME/config.toml; Claude reads
-        // settings.json (modelPicker / env) under its effective config root.
-        const configIdentity = isCodexReasoningCliId(opt.cliId)
-          ? codexConfigIdentity(probeEnv ?? process.env)
-          : opt.cliId === 'claude-code'
-            ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-            : '';
+        // configIdentity 已在 operation 建立前计算（见 operationKey），此处复用同一值。
         const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {

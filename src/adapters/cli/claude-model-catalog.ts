@@ -26,6 +26,7 @@
  * 而过期列表仍比静态快照更贴近本机。
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expandHomePath } from '../../utils/working-dir.js';
@@ -250,9 +251,13 @@ export function claudeConfigIdentity(
   try {
     const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
     if (!root) return 'no-root';
+    const settingsPath = join(root, 'settings.json');
     try {
-      const stat = statSync(join(root, 'settings.json'));
-      return `${root}:${stat.size}:${stat.mtimeMs}`;
+      const stat = statSync(settingsPath);
+      // 内容哈希是主身份：同长改写并恢复 mtime 的替换（保留时间戳的复制/部署
+      // 工具会制造这种形态）也必须改变指纹，否则上层目录缓存会在 TTL 内继续用旧列表。
+      const contentHash = createHash('sha256').update(readFileSync(settingsPath)).digest('hex');
+      return `${root}:${stat.size}:${stat.mtimeMs}:${contentHash}`;
     } catch {
       return `${root}:absent`;
     }
