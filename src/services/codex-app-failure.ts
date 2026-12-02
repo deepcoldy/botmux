@@ -1,8 +1,56 @@
 import type { Session, TrustedCaller } from '../types.js';
-import { CODEX_CAPACITY_ERROR_CODE, isCodexCapacityError } from './codex-transcript.js';
+import {
+  CODEX_CAPACITY_ERROR_CODE,
+  CODEX_CONNECTION_ERROR_CODE,
+  CODEX_UPSTREAM_ERROR_CODE,
+  isCodexCapacityError,
+} from './codex-transcript.js';
 
 export function codexCapacityRecoveryCli(cliId: string | undefined): boolean {
   return cliId === 'codex' || cliId === 'codex-app';
+}
+
+/** The two independent per-bot Codex recovery opt-ins. */
+export interface CodexRecoverySwitches {
+  /** Explicit model-capacity refusal (`server_overloaded`). */
+  codexCapacityRecovery?: boolean;
+  /** Model-gateway/upstream 5xx (e.g. 503) and dropped connections. */
+  codexTransientRecovery?: boolean;
+}
+
+const CODEX_CAPACITY_RECOVERY_BACKOFF_MS: readonly number[] = [15_000, 45_000];
+/** One continuation per step: up to five retries (~7.75 min) before the card. */
+const CODEX_TRANSIENT_RECOVERY_BACKOFF_MS: readonly number[] = [15_000, 30_000, 60_000, 120_000, 240_000];
+const CODEX_TRANSIENT_ERROR_CODES: readonly string[] = [CODEX_UPSTREAM_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE];
+
+export function codexRecoveryEnabled(cfg: CodexRecoverySwitches): boolean {
+  return cfg.codexCapacityRecovery === true || cfg.codexTransientRecovery === true;
+}
+
+/** Failure codes the enabled switches continue. Auth, invalid request, payload
+ *  size and quota/rate limits are never continued. */
+export function codexRecoverableErrorCodes(cfg: CodexRecoverySwitches): readonly string[] {
+  return [
+    ...(cfg.codexCapacityRecovery === true ? [CODEX_CAPACITY_ERROR_CODE] : []),
+    ...(cfg.codexTransientRecovery === true ? CODEX_TRANSIENT_ERROR_CODES : []),
+  ];
+}
+
+export function isCodexTransientErrorCode(code: string | undefined): boolean {
+  return CODEX_TRANSIENT_ERROR_CODES.includes(code ?? '');
+}
+
+/** Any code some Codex switch can continue; whether this session continues it
+ *  is decided by the recovery coordinator from the live configuration. */
+export function isCodexRecoverableErrorCode(code: string | undefined): boolean {
+  return code === CODEX_CAPACITY_ERROR_CODE || isCodexTransientErrorCode(code);
+}
+
+/** The transient ladder is longer; with both switches on, capacity uses it too. */
+export function codexRecoveryBackoffMs(cfg: CodexRecoverySwitches): readonly number[] {
+  return cfg.codexTransientRecovery === true
+    ? CODEX_TRANSIENT_RECOVERY_BACKOFF_MS
+    : CODEX_CAPACITY_RECOVERY_BACKOFF_MS;
 }
 
 /** Only a proven native terminal may supply recovery authority. Text in an
