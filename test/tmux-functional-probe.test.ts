@@ -173,6 +173,34 @@ describe.skipIf(process.getuid === undefined)('selected live tmux server evidenc
     expect(probeLiveTmuxServerVersion('selected')).toBeNull();
     expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
+
+  it('bails on a relative TMUX_TMPDIR even when the relative root resolves and holds a socket', async () => {
+    // The pane launch resolves a relative TMUX_TMPDIR against its own cwd, which
+    // can differ from the worker cwd this probe runs in. The early relative-root
+    // guard must fire before any socket lookup; otherwise the probe could read a
+    // sibling server that the launch will not use.
+    const fakeCwd = realpathSync(mkdtempSync(join(tmpdir(), 'bp-cwd-')));
+    const relRoot = 'rel-root';
+    const relSocketDir = join(fakeCwd, relRoot, `tmux-${process.getuid!()}`);
+    mkdirSync(relSocketDir, { recursive: true });
+    const relSocket = join(relSocketDir, 'selected');
+    const relListener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      relListener.once('error', reject);
+      relListener.listen(relSocket, resolve);
+    });
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(fakeCwd);
+    vi.stubEnv('TMUX_TMPDIR', relRoot);
+    mockedExecFileSync.mockReturnValue('3.5a\n');
+    try {
+      expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    } finally {
+      cwdSpy.mockRestore();
+      await new Promise<void>(resolve => relListener.close(() => resolve()));
+      rmSync(fakeCwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('classifyTmuxProbeFailure', () => {
