@@ -3249,8 +3249,12 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
   return backendType !== 'pty';
 }
 
-const RECOVERY_FORK_BATCH_SIZE = config.daemon.recoveryForkBatchSize ?? 5;
-const RECOVERY_FORK_DELAY_MS = config.daemon.recoveryForkDelayMs ?? 250;
+// Optional chaining: some unit tests mock ../config.js with a minimal config
+// (e.g. test/assistant-spawn.test.ts only provides session.dataDir), and this
+// module-level constant is evaluated at import time. Production config always
+// provides the daemon section; the ?? defaults below are the real fallback.
+const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
+const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
