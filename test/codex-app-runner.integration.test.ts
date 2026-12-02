@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,8 +14,9 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
@@ -83,6 +84,134 @@ interface RunResult {
 const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 const liveCollectors = new Set<ControlCollector>();
 const liveLocatorCollectors = new Set<LocatorControlCollector>();
+
+// Precompile src/ once under Node (Vitest) so ~148 runner spawns skip cold
+// `node --import tsx` transforms; Bun runs src/codex-app-runner.ts natively.
+let runnerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+let cachedCompiledFakeServerDir: string | undefined;
+let cachedCompiledFakeServerPromise: Promise<{ outFile: string; status: number | null; stderr: string }> | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime() && !process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY) {
+    runnerModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, 60_000);
+
+async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: number | null; stderr: string }> {
+  if (!cachedCompiledFakeServerPromise) {
+    cachedCompiledFakeServerPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-fake-codex-bin-'));
+      cachedCompiledFakeServerDir = dir;
+      const outFile = join(dir, 'codex');
+      return new Promise<{ outFile: string; status: number | null; stderr: string }>((resolveBuild, rejectBuild) => {
+        const child = spawn(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', outFile], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); rejectBuild(new Error('bun build --compile timed out')); }, 60_000);
+        child.once('error', err => { clearTimeout(timer); rejectBuild(err); });
+        child.once('close', status => {
+          clearTimeout(timer);
+          resolveBuild({ outFile, status, stderr });
+        });
+      });
+    })();
+  }
+  return cachedCompiledFakeServerPromise;
+}
+
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+  sequential: {
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(
+  title: string,
+  batchSize: number,
+  body: (test: BatchedIt) => void,
+  options?: { timeout?: number; retry?: number },
+): void {
+  const entries: Array<{ kind: 'concurrent' | 'sequential'; add: () => void }> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        entries.push({
+          kind: 'concurrent',
+          add: () => {
+            const target = skip ? it.skipIf(true) : it;
+            target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          },
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      entries.push({ kind: 'concurrent', add: () => { it.concurrent(name, fn as () => Promise<void> | void, timeout); } });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          entries.push({ kind: 'concurrent', add: () => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); } });
+        },
+        { each: makeEach(condition) },
+      ),
+      sequential: {
+        each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+          entries.push({
+            kind: 'sequential',
+            add: () => { it.each(rows)(name, fn as (...args: any[]) => unknown, timeout); },
+          });
+        },
+      },
+    },
+  );
+  body(batchedIt);
+  const register = () => {
+    let pending: Array<() => void> = [];
+    let batchNum = 0;
+    const flushPending = () => {
+      for (let i = 0; i < pending.length; i += batchSize) {
+        const slice = pending.slice(i, i + batchSize);
+        const num = ++batchNum;
+        describe(`batch ${num}`, () => {
+          afterAll(() => {});
+          for (const add of slice) add();
+        });
+      }
+      pending = [];
+    };
+    for (const entry of entries) {
+      if (entry.kind === 'sequential') {
+        flushPending();
+        const num = ++batchNum;
+        describe(`sequential ${num}`, () => {
+          afterAll(() => {});
+          entry.add();
+        });
+      } else {
+        pending.push(entry.add);
+      }
+    }
+    flushPending();
+  };
+  if (options) describe(title, options, register);
+  else describe(title, register);
+}
 
 class ControlCollector {
   readonly bootstrap;
@@ -515,9 +644,12 @@ function startRunner(
   const compiledRunner = process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY;
   const { command: runnerCommand, prefixArgs } = compiledRunner
     ? { command: compiledRunner, prefixArgs: ['__codex-app-runner'] }
-    : tsRunnerPrefix();
+    : runnerModules && nodeExecutable
+      ? { command: nodeExecutable, prefixArgs: [] }
+      : tsRunnerPrefix();
+  const runnerEntry = runnerModules ? runnerModules.path('codex-app-runner.ts') : RUNNER_PATH;
   const runnerArgs = [
-    ...prefixArgs, ...(compiledRunner ? [] : [RUNNER_PATH]),
+    ...prefixArgs, ...(compiledRunner ? [] : [runnerEntry]),
     '--session-id', SESSION_ID,
     '--codex-bin', fakeCodex,
     '--cwd', cwd,
@@ -680,13 +812,18 @@ async function exerciseRunner(opts: {
   }
 }
 
-afterEach(async () => {
+afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
   await Promise.all([...liveCollectors].map(collector => collector.close()));
   await Promise.all([...liveLocatorCollectors].map(collector => collector.close()));
+  if (cachedCompiledFakeServerDir) {
+    rmSync(cachedCompiledFakeServerDir, { recursive: true, force: true });
+    cachedCompiledFakeServerDir = undefined;
+  }
+  cachedCompiledFakeServerPromise = undefined;
 });
 
-describe('codex-app-runner native thread titles', { timeout: 20_000 }, () => {
+describeBatched('codex-app-runner native thread titles', 2, it => {
   it.each([
     { scenario: 'structured input wins over the legacy wrapper' },
     { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
@@ -900,7 +1037,7 @@ Headless request received from the local Botmux CLI.
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 60_000 });
 
 // Per-test budget matches the widened waitFor budget: a test performs several
 // sequential progress waits, so the vitest cap must not undercut them and
@@ -912,7 +1049,7 @@ Headless request received from the local Botmux CLI.
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describeBatched('codex-app-runner app-server protocol integration', 2, it => {
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');
@@ -1023,7 +1160,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
+  it.sequential.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
     'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
       resetAskBroker();
       setCanTalkChecker(() => true);
@@ -2367,10 +2504,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     const finishGate = join(dir, 'finish-gate');
     writeFileSync(finishGate, 'ready');
     // A Node script cannot reach process attestation (/proc/exe is node).
-    // Compile to an actual codex executable; do not mock the kernel proof.
-    const build = spawnSync(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', fakeCodex],
-      { encoding: 'utf8', timeout: 60_000 });
+    // Compile to an actual codex executable once and copy per case; do not mock the kernel proof.
+    const build = await ensureCompiledFakeServer();
     expect(build.status, build.stderr).toBe(0);
+    copyFileSync(build.outFile, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
     let codexBin = fakeCodex;
     if (launchMode === 'node-launcher') {
       codexBin = join(dir, 'codex-launcher.mjs');
@@ -4008,9 +4146,9 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 120_000, retry: 2 });
 
-describe('Codex App native stop', () => {
+describeBatched('Codex App native stop', 2, it => {
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -4153,7 +4291,7 @@ describe('Codex App native stop', () => {
   }, 60_000);
 });
 
-describe('Codex App live reasoning effort', () => {
+describeBatched('Codex App live reasoning effort', 2, it => {
   it.each([
     ['effort-live', 'ultra', 'applied', true],
     ['effort-paginated', 'high', 'applied', true],

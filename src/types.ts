@@ -2041,6 +2041,12 @@ export interface ScheduledTaskDeferredRun {
   context?: ScheduledTaskDeferredContext;
 }
 
+/** Bot-level opt-in for human gates of authenticated chat or scheduled Saved Workflows. */
+export interface WorkflowHumanGatePolicy {
+  /** Absent/false preserves interactive approval. Does not authorize tool credentials. */
+  workflowAutoApproveHumanGates?: boolean;
+}
+
 /** `schedule update --on-message-from`: fire the task when one of the listed
  *  bots @-mentions this bot in `chatId`, instead of opening an ordinary turn
  *  for that bot message. The fire runs as the task's run-as identity (its
