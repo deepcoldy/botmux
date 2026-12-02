@@ -1568,27 +1568,42 @@ export function SchedulesPage() {
         body: JSON.stringify(payload),
       });
       const receipt = await readScheduleMutationReceipt(r);
-      if (generation !== formGeneration.current) return;
+      // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
+      // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
+      const isCurrentGeneration = generation === formGeneration.current;
       if (receipt.kind === 'unconfirmed') {
-        setFormError(tr('schedules.form.saveUnconfirmed'));
+        if (isCurrentGeneration) {
+          setFormError(tr('schedules.form.saveUnconfirmed'));
+        } else {
+          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        }
         return;
       }
       if (receipt.kind === 'rejected') {
         const error = receipt.error;
-        setFormError(error === 'too_many_target_chats'
+        const formMessage = error === 'too_many_target_chats'
           ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
           : error === 'multiple_chats_task_unsupported'
             ? tr('schedulePos.webTaskMultiChatUnsupported')
-            : scheduleWorkingDirErrorText(error, tr) ?? error);
+            : scheduleWorkingDirErrorText(error, tr) ?? error;
+        if (isCurrentGeneration) {
+          setFormError(formMessage);
+        } else {
+          toast(formMessage, { kind: 'error' });
+        }
         return;
       }
-      closeForm();
+      if (isCurrentGeneration) closeForm();
       toast(
         editing ? tr('schedules.saved') : tr('schedules.createDone'),
         { kind: 'success' },
       );
     } catch {
-      if (generation === formGeneration.current) setFormError(tr('schedules.form.saveUnconfirmed'));
+      if (generation === formGeneration.current) {
+        setFormError(tr('schedules.form.saveUnconfirmed'));
+      } else {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+      }
     } finally {
       savesInFlight.current.delete(saveKey);
       setSavingScheduleIds(new Set(savesInFlight.current));

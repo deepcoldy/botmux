@@ -141,6 +141,50 @@ describe('Dashboard schedule mutation receipts', () => {
     }
   });
 
+  it('still reports a confirmed save that settles after the form was cancelled', async () => {
+    let finishSave!: () => void;
+    pendingSave = new Promise(resolve => { finishSave = resolve; });
+    reply = 'confirmed';
+    try {
+      await page.locator('.schedule-edit-button').click();
+      const dialog = page.locator('.schedule-form-dialog[open]');
+      await dialog.getByRole('textbox', { name: /执行内容/ }).fill('Save before the late confirmation');
+      await dialog.getByRole('button', { name: '保存', exact: true }).click();
+      await expect.poll(() => mutations.length).toBe(1);
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      finishSave();
+      await page.locator('.toast-item-success').filter({ hasText: '已保存' }).waitFor({ timeout: 3500 });
+      expect(mutations).toHaveLength(1);
+    } finally {
+      finishSave();
+    }
+  });
+
+  it('reports the old save result after closing and reopening another form without touching the new draft', async () => {
+    let finishSave!: () => void;
+    pendingSave = new Promise(resolve => { finishSave = resolve; });
+    reply = 'confirmed';
+    try {
+      await page.locator('.schedule-edit-button').click();
+      const dialog = page.locator('.schedule-form-dialog[open]');
+      await dialog.getByRole('textbox', { name: /执行内容/ }).fill('Old edit draft that is still submitting');
+      await dialog.getByRole('button', { name: '保存', exact: true }).click();
+      await expect.poll(() => mutations.length).toBe(1);
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await page.locator('[data-action="create-schedule"]').click();
+      const newPrompt = dialog.getByRole('textbox', { name: /执行内容/ });
+      await newPrompt.fill('Separate new create draft');
+      finishSave();
+      await page.locator('.toast-item-success').filter({ hasText: '已保存' }).waitFor({ timeout: 3500 });
+      expect(await newPrompt.inputValue()).toBe('Separate new create draft');
+      expect(await dialog.getByText(/保存结果未确认/).count()).toBe(0);
+      expect(mutations).toHaveLength(1);
+    } finally {
+      finishSave();
+    }
+  });
+
   it.each(['transport', 'rejected'] as const)('keeps the draft and distinguishes %s from a confirmed save', async failure => {
     reply = failure;
     await page.locator('.schedule-edit-button').click();
