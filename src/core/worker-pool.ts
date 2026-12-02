@@ -1,3 +1,4 @@
+import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { dutyTurnInProgress, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
@@ -36677,6 +36678,16 @@ function deliverFinalOutput(
         // explicitly specifying 'final' here is an intentional forward-compatible
         // contract to preserve deliberate intent when legacy worker semantics
         // are eventually decoupled.
+        if (ds.session.dutyPrivateTranscript && messageId.startsWith('om_')) {
+          // Native bridge finals can reach Feishu without passing through the CLI send ledger.
+          try {
+            recordSessionTurnReplies(config.session.dataDir, ds.session.sessionId, msg.turnId, [
+              { messageId, responseKind: 'final', at: Date.now() },
+            ]);
+          } catch (error) {
+            logger.warn(`[${t}] Could not record delivered history reply: ${error}`);
+          }
+        }
         recordTurnTerminalCarrier(ds, msg.turnId, {
           messageId,
           kind: sendReplyFile ? 'non_patchable' : 'standard_reply_card',

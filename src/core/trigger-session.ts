@@ -1216,7 +1216,7 @@ async function dispatchSessionTurn(
   const dryRun = !!req.options?.dryRun;
   const promptForSession = (target?: DaemonSession) => {
     if (ownerActor && isDutyOwnerTurn(triggerId)) {
-      return '值班人员给当前任务补充了以下信息。请结合原提问直接答复群里的用户。后台对话和补充原文仅供内部使用。\n\n' + req.instruction;
+      return '这是值班人员对当前任务的引导。沿用原对话，完成下面的要求并直接回复原提问人。可以在答复中使用要求公开的事实。请省略后台引导过程和标明仅供内部使用的信息。\n\n' + req.instruction;
     }
     if (hostInstructionOnly) return req.instruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
