@@ -52,7 +52,10 @@ import { sessionContractPrimary } from './session-contract-primary.js';
 import { resolveSessionModelPinView } from './session-model.js';
 import { isWorkflowNodeSessionMarker } from './workflow-node-session.js';
 import { stageOrdinaryTurnRecoveryTerminal, reconcileOrdinaryTurnRecoveryTerminalReceipt } from '../services/ordinary-turn-recovery.js';
-import { codexAppRecoveryCaller, codexCapacityRecoveryCli } from '../services/codex-app-failure.js';
+import {
+  codexAppRecoveryCaller, codexCapacityRecoveryCli, codexRecoverableErrorCodes, codexRecoveryBackoffMs,
+  codexRecoveryEnabled, isCodexRecoverableErrorCode, isCodexTransientErrorCode,
+} from '../services/codex-app-failure.js';
 import { codexAppSettlementOutcome } from '../services/runner-final-outcome.js';
 import { turnFailureDiagnostics } from '../services/turn-failure-diagnostics.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
@@ -3602,7 +3605,7 @@ function ordinaryTurnRecoveryEligible(
   const cliId = sessionCliId(ds, botCfg);
   // Claude's turns are always tracked; whether a failure is continued is the
   // separate, opt-in `providerRecovery` switch (read live by the coordinator).
-  return (cliId === 'claude-code' || (codexCapacityRecoveryCli(cliId) && botCfg.codexCapacityRecovery === true && !ds.adoptedFrom && !ds.session.adoptedFrom))
+  return (cliId === 'claude-code' || (codexCapacityRecoveryCli(cliId) && codexRecoveryEnabled(botCfg) && !ds.adoptedFrom && !ds.session.adoptedFrom))
     && ds.session.status === 'active'
     && !isSharedAdoptSession(ds)
     && !ds.session.vcMeetingReceiver
@@ -3650,7 +3653,10 @@ function ordinaryTurnRecoveryWarning(
   cliName = 'Claude',
   cliId: CliId = 'claude-code',
 ): string {
-  if (codexCapacityRecoveryCli(cliId) && state.status === 'exhausted') {
+  // Only a capacity refusal suggests another model; gateway 5xx / dropped
+  // connections fall through to the generic "continued N times" notice.
+  if (codexCapacityRecoveryCli(cliId) && state.status === 'exhausted'
+    && state.lastErrorCode === CODEX_CAPACITY_ERROR_CODE) {
     return tr('worker.codex_capacity_recovery_stopped', { cliName }, locale);
   }
   if (state.status === 'exhausted' && state.stopReason) {
@@ -3667,7 +3673,9 @@ function ordinaryTurnRecoveryWarning(
     return tr('worker.ordinary_recovery_exhausted', { cliName, count: String(state.continuationsStarted) }, locale);
   }
   if (state.lastErrorCode === 'recovery_disabled') {
-    return tr(codexCapacityRecoveryCli(cliId) ? 'worker.ordinary_recovery_disabled' : 'worker.ordinary_recovery_disabled_auto',
+    // Codex: the capacity text unless a transient failure is known to be the cause.
+    return tr(codexCapacityRecoveryCli(cliId) && !isCodexTransientErrorCode(state.causeErrorCode)
+      ? 'worker.ordinary_recovery_disabled' : 'worker.ordinary_recovery_disabled_auto',
       { cliName }, locale);
   }
   if (state.lastErrorCode === 'recovery_off') {
@@ -4288,19 +4296,22 @@ export function updateOrdinaryRecoveryNotice(
 function disposeIneligibleOrdinaryTurnRecovery(
   ds: DaemonSession,
   botCfg = getBot(ds.larkAppId).config,
-  failedCapacityTurnId?: string,
+  failedOwnedTurnId?: string,
+  failedErrorCode?: string,
 ): void {
   try {
     const current = ds.session.ordinaryTurnRecovery;
-    if (codexCapacityRecoveryCli(sessionCliId(ds, botCfg)) && botCfg.codexCapacityRecovery !== true
+    if (codexCapacityRecoveryCli(sessionCliId(ds, botCfg)) && !codexRecoveryEnabled(botCfg)
       && ordinaryTurnRecoveryEligible(ds, { ...botCfg, codexCapacityRecovery: true })
       && ordinaryTurnRecoveryStillOwnsSession(ds)
       && current && (['backoff', 'dispatching'].includes(current.status)
-        || (current.status === 'running' && current.currentTurnId === failedCapacityTurnId))) {
+        || (current.status === 'running' && current.currentTurnId === failedOwnedTurnId))) {
       cancelOrdinaryRecoveryForUserInput(ds.session, 'recovery_disabled');
       const cancelled = {
         ...current, status: 'cancelled' as const, nextAttemptAt: undefined,
         cancelledByTurnId: 'recovery_disabled', lastErrorCode: 'recovery_disabled',
+        // Picks the opt-out notice's wording (capacity vs transient).
+        ...(current.causeErrorCode ?? failedErrorCode ? { causeErrorCode: current.causeErrorCode ?? failedErrorCode } : {}),
         alertSentAt: current.alertSentAt ?? Date.now(), warningDispatched: true,
         failureNoticeOwed: true as const,
       };
@@ -4313,8 +4324,19 @@ function disposeIneligibleOrdinaryTurnRecovery(
       if (!current.warningDispatched) notifyOrdinaryTurnRecoveryFailure(ds, cancelled, botCfg);
     }
   } finally {
+    ds.codexRecoveryOwnedCodes = undefined;
     disposeOrdinaryTurnRecovery(ds.session);
   }
+}
+
+/** Codes the attached Codex recovery owns for the current logical turn (see
+ * `DaemonSession.codexRecoveryOwnedCodes`; taken from the live switches when no
+ * admission recorded them, e.g. after a restart); capacity when none was on,
+ * as before the transient switch existed. */
+function codexSessionOwnedErrorCodes(ds: DaemonSession): readonly string[] {
+  const owned = ds.codexRecoveryOwnedCodes
+    ??= new Set(codexRecoverableErrorCodes(getBot(ds.larkAppId).config));
+  return owned.size > 0 ? [...owned] : [CODEX_CAPACITY_ERROR_CODE];
 }
 
 /** Attach the crash-safe timer owner for one eligible ordinary Claude/Lark
@@ -4365,10 +4387,20 @@ export function ensureOrdinaryTurnRecoveryAttached(
   attachOrdinaryTurnRecovery(ds.session, {
     onError: onRecoveryError,
     ...(codexCapacityRecoveryCli(sessionCliId(ds, botCfg)) ? {
-      recoverableErrorCodes: [CODEX_CAPACITY_ERROR_CODE],
+      // Both Codex switches apply immediately (`/botconfig`), and attach is
+      // idempotent: read the live bot config at every decision.
+      recoverableErrorCodes: () => codexSessionOwnedErrorCodes(ds),
+      backoffMs: () => codexRecoveryBackoffMs(getBot(ds.larkAppId).config),
+      // An owned failure whose own switch is now off (the other still on) is
+      // not continued and settles with one notice, at once or when its wait
+      // comes due. All-off keeps the existing opt-out (dispose) path.
+      continuationsEnabled: errorCode => {
+        const live = getBot(ds.larkAppId).config;
+        return errorCode === undefined || !codexRecoveryEnabled(live)
+          || codexRecoverableErrorCodes(live).includes(errorCode);
+      },
       supersedeOnUserInput: true,
       resumeRecoveryOnRestore: false,
-      backoffMs: [15_000, 45_000],
     } : {
       // Window-paced: wait for the provider's own retry time when its error
       // names one, otherwise back off up to minutes; stop once the prompt
@@ -20349,6 +20381,10 @@ function recordAdmittedOrdinaryUserTurn(
         });
         recoveryBookkeepingSucceeded = state?.logicalTurnId === turnId
           && state.currentTurnId === turnId;
+        // A new logical turn owns exactly the Codex codes enabled now.
+        if (recoveryBookkeepingSucceeded && codexCapacityRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))) {
+          ds.codexRecoveryOwnedCodes = new Set(codexRecoverableErrorCodes(getBot(ds.larkAppId).config));
+        }
         if (supersededWait && recoveryBookkeepingSucceeded) {
           try {
             enqueueOrdinaryRecoveryNotice(ds, {
@@ -32795,8 +32831,12 @@ function setupWorkerHandlers(
           catch (err) { logger.error(`[${t}] Failed to cancel HTTP recovery: ${err instanceof Error ? err.message : String(err)}`); }
         }
         if (!ordinaryTurnRecoveryEligible(ds)) {
+          // A failure of a code this turn's recovery owned settles with the
+          // opt-out notice (its diagnostic may already have been held back).
+          const ownedFailure = msg.status === 'failed' && codexCapacityRecoveryCli(sessionCliId(ds, botCfg))
+            && codexSessionOwnedErrorCodes(ds).includes(msg.errorCode ?? '');
           disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config,
-            msg.status === 'failed' && msg.errorCode === CODEX_CAPACITY_ERROR_CODE ? msg.turnId : undefined);
+            ownedFailure ? msg.turnId : undefined, msg.errorCode);
         }
         // Ordinary recovery tracks every Claude turn, so its registry claims
         // each of their terminals, completed ones included. Only a failure is
@@ -33040,7 +33080,7 @@ function setupWorkerHandlers(
           && (ds.session.backendType === 'remote-runner' || ds.session.cliId === 'remote-runner');
         const structuredFailedOwnsNotice = remoteRunnerFailureOwnsNotice
           || (!isClaudeProviderFailure && msg.status === 'failed'
-            && !(msg.errorCode === CODEX_CAPACITY_ERROR_CODE && recoveryOwnsTerminal && !recoveryHandled));
+            && !(isCodexRecoverableErrorCode(msg.errorCode) && recoveryOwnsTerminal && !recoveryHandled));
         const shouldPostFailureCard = shouldNotifyTurnFailure({
           status: msg.status,
           ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
@@ -36470,13 +36510,13 @@ function deliverFinalOutput(
     // only the diagnostic for a live, exact capacity-recovery owner; HTTP,
     // adopted, superseded and unrelated failure paths keep their normal UI.
     const capacityDiagnostic = codexCapacityRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))
-      && msg.turnFailureCode === CODEX_CAPACITY_ERROR_CODE;
+      && isCodexRecoverableErrorCode(msg.turnFailureCode);
     const terminal = { turnId: msg.turnId, status: 'failed' as const, errorCode: msg.turnFailureCode };
     if (capacityDiagnostic && !ordinaryTurnRecoveryEligible(ds)
       && ordinaryTurnRecoveryHandlesTerminal(ds.session, terminal)) {
       // A diagnostic can reach this path before the backoff timer observes
       // opt-out. Settle through the same one-notice path and cancel that timer.
-      disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config, msg.turnId);
+      disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config, msg.turnId, msg.turnFailureCode);
     }
     const recovery = ds.session.ordinaryTurnRecovery;
     const predecessor = recovery && recovery.continuationsStarted > 0 && recovery.logicalTurnId === msg.turnId;
