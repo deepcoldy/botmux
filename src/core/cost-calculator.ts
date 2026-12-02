@@ -1276,7 +1276,13 @@ function readCodexTokenAggregateCached(
   return { agg: previewAgg, result };
 }
 
-function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }): UsageReadResult | null {
+function sameFileGrew(before: Stats, after: Stats | null): boolean {
+  return !!after && after.isFile() && before.dev === after.dev && before.ino === after.ino && after.size > before.size;
+}
+
+function readSessionTokenAggregateCached(
+  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }, retryAfter?: Stats,
+): UsageReadResult | null {
   const key = `${kind}:${path}`;
   let st: Stats | null = null;
   try {
@@ -1284,6 +1290,7 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   } catch {
     st = null;
   }
+  if (retryAfter && !sameFileGrew(retryAfter, st)) return null;
 
   if (!st) {
     usageFileCache.delete(key);
@@ -1371,6 +1378,12 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   if (!scanned) {
     if (scanError) logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
     if (!oversizedClaude) usageFileCache.delete(key);
+    if (oversizedClaude && !scanError && incremental) {
+      if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
+      try {
+        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+      } catch { return null; }
+    }
     return null;
   }
   const completeBytes = scanned.newOffset - baseOffset;

@@ -48,6 +48,9 @@ import {
 } from '../src/core/cost-calculator.js';
 import { logger } from '../src/utils/logger.js';
 import { findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
+import * as transcriptResolver from '../src/services/transcript-resolver.js';
+import { recordUsageForDaemonSession } from '../src/services/usage-ledger.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 const TEST_FRONTIER_BYTES = 64;
 
@@ -1571,13 +1574,16 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
   });
 
-  it('retries an oversized Claude scan changed mid-read without folding an uncommitted record twice', () => {
+  it('records the final Claude ledger flush exactly once when the oversized transcript grows mid-read', () => {
     const path = join(dir, 'claude-growing-during-read.jsonl');
     const first = `${claudeLine('msg_first', 100, 10)}\n`;
     writeSparsePrefix(path, MAX_USAGE_TRANSCRIPT_BYTES - Buffer.byteLength(first), '\n');
     appendFileSync(path, first);
     expect(readSessionTokenUsageFile(path, 'claude')).toMatchObject({ inputTokens: 100 });
-    appendFileSync(path, `${claudeLine(null, 200, 20)}\n`);
+    appendFileSync(path, `${claudeLine('msg_second', 200, 20)}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+    const session = { session: { sessionId: 'final-flush', cliSessionId: 'final-flush', cliId: 'claude-code' } } as DaemonSession;
+    const ledgerDir = join(dir, 'ledger');
 
     const realRead = vi.mocked(readSync).getMockImplementation()!;
     vi.mocked(readSync).mockImplementationOnce((...args) => {
@@ -1586,9 +1592,36 @@ describe('readSessionTokenUsageFile caching', () => {
       return bytes;
     });
 
-    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBeNull();
+    expect(recordUsageForDaemonSession(session, { ledgerDir })).toMatchObject({ inputTokens: 600, outputTokens: 60 });
     expect(readSessionTokenUsageFile(path, 'claude', { fresh: true }))
       .toMatchObject({ inputTokens: 600, outputTokens: 60, turns: 3 });
+    expect(recordUsageForDaemonSession(session, { ledgerDir })).toBeNull();
+  });
+
+  it('bounds repeated Claude append races and preserves the last verified totals', () => {
+    const path = join(dir, 'claude-continuous-append.jsonl');
+    const first = `${claudeLine('msg_first', 100, 10)}\n`;
+    writeSparsePrefix(path, MAX_USAGE_TRANSCRIPT_BYTES - Buffer.byteLength(first), '\n');
+    appendFileSync(path, first);
+    const verified = readSessionTokenUsageFile(path, 'claude');
+    expect(verified).toMatchObject({ turns: 1 });
+    appendFileSync(path, `${claudeLine('msg_second', 200, 20)}\n`);
+
+    const reader = vi.mocked(readSync);
+    const realRead = reader.getMockImplementation()!;
+    reader.mockClear();
+    for (const id of ['msg_third', 'msg_fourth']) {
+      reader.mockImplementationOnce((...args) => {
+        const bytes = realRead(...args);
+        appendFileSync(path, `${claudeLine(id, 10, 1)}\n`);
+        return bytes;
+      });
+    }
+
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toBe(verified);
+    expect(reader).toHaveBeenCalledTimes(2);
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true }))
+      .toMatchObject({ turns: 4, inputTokens: 320, outputTokens: 32 });
   });
 
   it('warns once per oversized transcript even as it keeps growing', () => {
