@@ -441,6 +441,8 @@ export interface RemoteRunnerUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   modelBackendVariant?: string;
+  /** Cumulative provider credit consumption (e.g. hosted subscription models). */
+  credits?: number;
 }
 
 /** Generation fence plus the latest provider-native usage snapshot. */
@@ -1236,6 +1238,14 @@ export function normalizeRemoteRunnerUsageReport(
     return undefined;
   }
 
+  const credits = snapshotRaw.credits;
+  if (credits !== undefined
+      && (typeof credits !== 'number'
+        || !Number.isFinite(credits)
+        || credits < 0)) {
+    return undefined;
+  }
+
   return {
     generation,
     snapshot: {
@@ -1245,6 +1255,7 @@ export function normalizeRemoteRunnerUsageReport(
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(modelBackendVariant ? { modelBackendVariant } : {}),
+      ...(credits !== undefined && credits > 0 ? { credits } : {}),
     },
   };
 }
