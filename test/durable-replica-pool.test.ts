@@ -651,4 +651,103 @@ describe('durable replica pool', () => {
     });
     await store.close();
   });
+
+  it('keeps offline nodes inside the retention grace and controls of live replicas past control retention', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-guard', now: () => now, ttlMs: 10_000 });
+
+    // pod-recent-dead: last heartbeat at 10_000 with TTL 10_000 -> expiresAt 20_000.
+    await reg.publishBotNode({
+      replicaId: 'pod-recent-dead',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    // An old draining control whose requestedAt is already past controlRetention.
+    await reg.setControlMode({ replicaId: 'pod-live-drain', mode: 'draining', reason: 'long drain' });
+    // Refresh pod-live-drain's node at t=25_000 so it is online during the first pass.
+    now = 25_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-live-drain',
+      larkAppId: 'cli_a',
+      status: 'draining',
+      claimPausedReason: 'operator_drain',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 24_000,
+      appliedControlGeneration: 1,
+    });
+
+    // At t=25_000 with nodeRetention=60_000 the recent-dead cutoff is 80_000 > now,
+    // so its node stays. The control is time-eligible (requestedAt 10_000 + 10_000 <= 25_000)
+    // but its replica has an online node, so the retained-replica coupling keeps it.
+    const pass1 = await reg.pruneStaleRecords({
+      nodeRetentionMs: 60_000,
+      controlRetentionMs: 10_000,
+    });
+    expect(pass1).toMatchObject({ supported: true, deletedNodes: 0, deletedControls: 0, skippedConflict: 0 });
+    const snap1 = await reg.listClusterSnapshot();
+    expect(snap1.replicas.find(r => r.replicaId === 'pod-recent-dead')).toMatchObject({ liveness: 'offline' });
+    expect(await reg.readControl('pod-live-drain')).toMatchObject({ mode: 'draining', requestedAt: 10_000 });
+
+    // Far past both windows: the recent-dead node becomes eligible, while the
+    // live-drain control is still protected by its freshly refreshed online node.
+    now = 100_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-live-drain',
+      larkAppId: 'cli_a',
+      status: 'draining',
+      claimPausedReason: 'operator_drain',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 24_000,
+      appliedControlGeneration: 1,
+    });
+    const pass2 = await reg.pruneStaleRecords({
+      nodeRetentionMs: 60_000,
+      controlRetentionMs: 10_000,
+    });
+    expect(pass2).toMatchObject({ supported: true, deletedNodes: 1, deletedControls: 0 });
+    expect(await reg.readControl('pod-live-drain')).toMatchObject({ mode: 'draining' });
+    expect((await reg.listClusterSnapshot()).replicas.map(r => r.replicaId)).not.toContain('pod-recent-dead');
+    await store.close();
+  });
+
+  it('serializes concurrent GC passes through the cluster gc-lease', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const seeder = createDurableReplicaPoolRegistry({ store, ownerId: 'seeder', now: () => now, ttlMs: 10_000 });
+    for (let i = 0; i < 12; i += 1) {
+      await seeder.publishBotNode({
+        replicaId: `pod-conc-${String(i).padStart(2, '0')}`,
+        larkAppId: 'cli_a',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: 1_000,
+        appliedControlGeneration: 0,
+      });
+    }
+    now = 100_000;
+    const regA = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-conc-a', now: () => now, ttlMs: 10_000 });
+    const regB = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-conc-b', now: () => now, ttlMs: 10_000 });
+    const [ra, rb] = await Promise.all([
+      regA.pruneStaleRecords({ nodeRetentionMs: 10_000, controlRetentionMs: 10_000 }),
+      regB.pruneStaleRecords({ nodeRetentionMs: 10_000, controlRetentionMs: 10_000 }),
+    ]);
+    const deleting = [ra, rb].filter(r => r.skippedReason === undefined);
+    const occupied = [ra, rb].filter(r => r.skippedReason === 'occupied');
+    expect(deleting).toHaveLength(1);
+    expect(occupied).toHaveLength(1);
+    expect(deleting[0]).toMatchObject({ supported: true, deletedNodes: 12, deletedControls: 0 });
+    expect(occupied[0]).toMatchObject({ supported: true, scannedNodes: 0 });
+    expect((await seeder.listClusterSnapshot()).replicas.map(r => r.replicaId)).toEqual([]);
+    await store.close();
+  });
 });
