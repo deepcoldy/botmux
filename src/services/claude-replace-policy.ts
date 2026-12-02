@@ -18,6 +18,11 @@ export function freshClaudeStrictModels(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): readonly string[] | null {
   try {
+    // R21：Bot 级 customModelsOnly 是更高优先级的独占轴（Bot customModels
+    // 名单由 bots.json 写入路径的 custom-only 锁内校验把关）；群默认/会话等
+    // 复用本 helper 的路径也必须一致地不再叠加 Claude settings replace 名单，
+    // 否则 custom 名单内的合法值会被另一套名单误拒。
+    if (botConfig?.customModelsOnly === true) return null;
     const probe = modelCatalogProbeContext(selectionKey, botConfig, baseEnv);
     if (!probe.canProbe) return null;
     const strict = readClaudeReplaceCatalogue({

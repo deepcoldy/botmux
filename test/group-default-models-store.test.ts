@@ -91,3 +91,47 @@ it('R20: 群默认 Claude 模型写入复用 settings replace 名单，名单外
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
+
+it('R21: 群默认写入在 Bot customModelsOnly 独占时不被 settings replace 名单误拒', async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'botmux-group-custom-only-'));
+  writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+    modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+  }));
+  const customConfig = join(dir, 'bots-custom-only.json');
+  writeFileSync(customConfig, JSON.stringify([
+    {
+      larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code',
+      cliConfigDir: profileDir, customModelsOnly: true, customModels: ['team-model'],
+    },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+  const saved = {
+    base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+  };
+  delete process.env.ANTHROPIC_BASE_URL;
+  delete process.env.ANTHROPIC_AUTH_TOKEN;
+  delete process.env.BOTMUX_SANDBOX;
+  try {
+    // Bot custom 名单内的 team-model 必须放行（R20 时此处被 settings 名单误拒）。
+    await expect(setGroupDefaultModels('app-b', 'oc_g', { 'claude-code': { model: 'team-model' } }))
+      .resolves.toMatchObject({ ok: true });
+    const disk = JSON.parse(readFileSync(customConfig, 'utf8'));
+    expect(disk[0].groupDefaultModels.oc_g['claude-code'].model).toBe('team-model');
+
+    // 对照：customModelsOnly 关闭时，settings replace 名单外的值仍被拒（R20 行为不回退）。
+    writeFileSync(customConfig, JSON.stringify([
+      { larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: profileDir },
+    ]));
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+    await expect(setGroupDefaultModels('app-b', 'oc_h', { 'claude-code': { model: 'opus' } }))
+      .resolves.toEqual({ ok: false, reason: 'config_selection_changed' });
+  } finally {
+    if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+    if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+    rmSync(profileDir, { recursive: true, force: true });
+  }
+});
