@@ -101,6 +101,21 @@ function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// These reasons are independently computable by the legacy union-less talk
+// gate. Any union-derived or future unknown reason requires a persisted proof.
+const UNPROVEN_LEGACY_TALK_REASONS = new Set([
+  'allowedUser', 'oncall', 'peer', 'teamMember', 'allowedChatGroup', 'open',
+  'chatGrant', 'globalGrant', 'meetingInviter', 'p2pOpen',
+]);
+
+function admissionSourceProofCompatible(
+  operation: DispatchLaunchOperationV1,
+  admission: { talkReason?: string },
+): boolean {
+  return operation.sourceProofVerified === true
+    || UNPROVEN_LEGACY_TALK_REASONS.has(admission.talkReason ?? '');
+}
+
 /** Target-authoritative prepare/start state machine. External effects are injected for tests. */
 export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTargetDependencies) {
   const failOperation = (
@@ -202,6 +217,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
           failOperation(created, 'OPERATION_CONFLICT');
           return fail('OPERATION_CONFLICT', 'admission receipt does not match the prepared launch authority');
         }
+        if (!admissionSourceProofCompatible(created, receipt)) {
+          failOperation(created, 'UNAUTHORIZED_SOURCE');
+          return fail('UNAUTHORIZED_SOURCE', 'admission requires verified source app proof');
+        }
         const prepared = deps.operationStore.transition({
           dispatchId: request.dispatchId, expectedState: 'preparing',
           next: { ...created, state: 'prepared', effectiveOverride: resolved.effective, launchIdentity: identity, updatedAt: deps.now().toISOString() },
@@ -269,7 +288,8 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     // topic/directory revalidation can rewrite that history. Without a worker
     // generation the first topic kickoff may have been accepted, so its exact
     // delivery state is unknowable and it must never be injected again.
-    if (operation.state === 'starting' && operation.kickoff.payload.topicStart && operation.kickoffTurnId) {
+    if (operation.state === 'starting' && operation.kickoffTurnId
+        && (operation.kickoff.payload.topicStart || operation.workerGeneration)) {
       if (!operation.workerGeneration) {
         operation = failOperation(operation, 'DELIVERY_UNKNOWN');
         return { ok: true, operation };
@@ -303,6 +323,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     let starting = operation as StartingOperation;
     const admission = deps.admissionStore.get(starting.dispatchId);
     if (!admission || admission.state === 'released' || !admission.sourceOpenId) {
+      operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
+      return { ok: true, operation };
+    }
+    if (!admissionSourceProofCompatible(starting, admission)) {
       operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }

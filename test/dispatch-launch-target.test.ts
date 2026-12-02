@@ -286,6 +286,51 @@ describe('dispatch launch target coordinator', () => {
     },
   );
 
+  it.each([
+    { checkpoint: 'preparing', talkReason: 'sameOwnerBot', expectedState: 'failed', workerCalls: 0 },
+    { checkpoint: 'prepared', talkReason: 'sameOwnerBot', expectedState: 'failed', workerCalls: 0 },
+    { checkpoint: 'prepared', talkReason: 'peer', expectedState: 'awaiting_proof', workerCalls: 1 },
+    { checkpoint: 'confirmed', talkReason: 'sameOwnerBot', expectedState: 'awaiting_proof', workerCalls: 0 },
+  ] as const)(
+    'validates an unproven ordinary $checkpoint admission with reason $talkReason before new effects', async scenario => {
+      const req = request();
+      const { coordinator, operationStore, admissionStore, effects } = setup();
+      const base = {
+        schemaVersion: 1 as const, dispatchId: DISPATCH_ID, owner: 'target' as const,
+        sourceLarkAppId: 'cli_source', sourceSessionId: 'source-session', sourceTurnId: 'source-turn',
+        targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff: req.kickoff,
+        requestedOverride: req.requestedOverride,
+        createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z', expiresAt: req.expiresAt,
+      };
+      const admitted = {
+        ...base, effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const }, launchIdentity: identity,
+      };
+      if (scenario.checkpoint === 'preparing') operationStore.create({ ...base, state: 'preparing' });
+      else if (scenario.checkpoint === 'prepared') operationStore.create({ ...admitted, state: 'prepared' });
+      else operationStore.create({
+        ...admitted, state: 'starting', rootMessageId: 'om_root', targetSessionId: 'target-session',
+        kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+      admissionStore.authorize({
+        schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+        sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+        chatType: 'group', talkReason: scenario.talkReason, chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+        policyDigest: identity.policyDigest, effectiveOverride: admitted.effectiveOverride, launchIdentity: identity,
+        talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+        workingDir: '/repo', capacityReservationId: 'capacity-receipt', createdAt: base.createdAt,
+      });
+
+      await coordinator.recover();
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: scenario.expectedState,
+        ...(scenario.expectedState === 'failed' ? { errorCode: 'UNAUTHORIZED_SOURCE' } : {}),
+      });
+      expect(operationStore.get(DISPATCH_ID)?.sourceProofVerified).toBeUndefined();
+      expect(effects.authorizeTalk).not.toHaveBeenCalled();
+      expect(effects.worker).toHaveBeenCalledTimes(scenario.workerCalls);
+    },
+  );
+
   it('reconciles an ordinary launch after a target 500 instead of freezing a false source failure', async () => {
     const target = setup();
     const transition = target.operationStore.transition.bind(target.operationStore);
