@@ -232,7 +232,13 @@ export function useSessionHistoryState() {
           } : prev);
           return;
         }
-        const messages: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        if (!isHistoryPage(body)) {
+          setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
+            ...prev, loading: false, error: t('sessions.history.invalidPage'),
+          } : prev);
+          return;
+        }
+        const messages: HistoryMessageItem[] = body.messages;
         const scope = body.scope === 'chat' ? 'chat' : 'thread';
         setHistoryState(prev => prev && prev.sessionId === row.sessionId ? {
           sessionId: row.sessionId,
@@ -262,7 +268,7 @@ export function useSessionHistoryState() {
     if (!current || current.loading || current.loadingMore || !current.hasMore || !current.pageToken) return;
     const { sessionId, pageToken } = current;
     const seq = requestGenRef.current;
-    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true } : prev);
+    setHistoryState(prev => prev && prev.sessionId === sessionId ? { ...prev, loadingMore: true, loadMoreFailed: false } : prev);
     void (async () => {
       try {
         const r = await fetch(
@@ -271,11 +277,8 @@ export function useSessionHistoryState() {
         if (requestGenRef.current !== seq) return;
         const body = await r.json().catch(() => ({}));
         if (requestGenRef.current !== seq) return;
-        if (!r.ok || body?.ok === false) {
-          setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
-          return;
-        }
-        const older: HistoryMessageItem[] = Array.isArray(body.messages) ? body.messages : [];
+        if (!r.ok || body?.ok === false || !isHistoryPage(body, pageToken)) throw new Error('history_page_unavailable');
+        const older: HistoryMessageItem[] = body.messages;
         loadedOlderRef.current = true;
         setHistoryState(curr => {
           if (!curr || curr.sessionId !== sessionId || requestGenRef.current !== seq) return curr;
@@ -292,7 +295,7 @@ export function useSessionHistoryState() {
         hydrateHistoryReactions(sessionId, older, seq);
       } catch {
         if (requestGenRef.current !== seq) return;
-        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false } : curr);
+        setHistoryState(curr => curr?.sessionId === sessionId ? { ...curr, loadingMore: false, loadMoreFailed: true } : curr);
       }
     })();
   }, [hydrateHistoryReactions]);
@@ -1276,6 +1279,14 @@ const KANBAN_ICONS: SessionsKanbanIcons = {
   unlock: ICON.unlock,
 };
 
+function isHistoryPage(body: unknown, previousToken?: string): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const page = body as { messages?: unknown; hasMore?: unknown; pageToken?: unknown };
+  if (!Array.isArray(page.messages) || !page.messages.every(item => item && typeof item === 'object' && !Array.isArray(item))) return false;
+  if (page.hasMore !== undefined && typeof page.hasMore !== 'boolean') return false;
+  return !page.hasMore || (typeof page.pageToken === 'string' && !!page.pageToken.trim() && page.pageToken !== previousToken);
+}
+
 export function HistoryModal(props: {
   state: HistoryState | null;
   onClose: () => void;
@@ -1341,6 +1352,7 @@ export function HistoryModal(props: {
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </span>
           </div>
+          {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
           <div className="history-body" ref={bodyRef}>
             {props.state.loading ? <LoadingState label={t('sessions.history.loading')} className="term-modal-loading" compact /> : null}
             {!props.state.loading && props.state.error ? (
