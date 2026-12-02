@@ -386,6 +386,7 @@ import {
   defaultGatewayEntry,
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
+  ensureQoderConfigGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
@@ -8315,7 +8316,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && msg.content.trim() === '/compact'
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
     && (!isPromptReady || commandLineWritesPending > 0)) {
     pendingRawInputs.push(msg);
     return;
@@ -8440,7 +8441,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       // been cancelled cleanly: one that could not be is left to ZMX recovery
       // (the notice below says so), and reannouncing ready would invite the
       // very input that backend now refuses.
-      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')
+      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
         && msg.content.trim() === '/compact'
         && err instanceof SubmissionWriteError && !err.submissionStarted
         && !recoveryFailureReason
@@ -8669,7 +8670,7 @@ function setCaptureIdentity(
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
   }
-  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')) minimaxFinalReceiver.reset();
+  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')) minimaxFinalReceiver.reset();
   currentBotmuxTurnId = turnId;
   currentBotmuxDispatchAttempt = dispatchAttempt;
   currentBotmuxCallerOpenId = callerOpenId;
@@ -29956,13 +29957,13 @@ async function handleTrustedCodexAppMarker(
   payload: Record<string, unknown>,
   control?: { generation: string; seq: number; socket?: Socket; channelId?: number; epoch?: string },
 ): Promise<boolean> {
-  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode')
+  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
     && cliAdapter?.runnerFramedInput
     ? lastInitConfig.cliId
     : undefined;
   if (kind === 'reasoning_observed' && acpRuntimeCliId) {
     if (typeof payload.nativeSessionId !== 'string'
-      || (acpRuntimeCliId === 'atomcode'
+      || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli')
         && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
       || (payload.reasoningEffort !== null && !isNativeReasoningEffort(payload.reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
@@ -30003,7 +30004,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || (acpRuntimeCliId === 'atomcode' && !isNativeReasoningEffort(payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffort(payload.reasoningEffort))
       ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
@@ -30768,7 +30769,7 @@ function handleAppRunnerOscMarker(body: string): void {
     }
     return;
   }
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && minimaxFinalReceiver.accept(kind,
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
       { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt })) return;
   if (!payload || typeof payload !== 'object') return;
@@ -41826,7 +41827,7 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
-    if (effectiveCliId === 'atomcode') {
+    if (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') {
       // AtomCode creates its replacement ACP session lazily on the next turn;
       // clear the stale wire ID now so an interim /cd, /model, or /restart
       // cannot resurrect the dropped conversation or trigger redundant notices.
@@ -45035,6 +45036,14 @@ async function spawnCliBody(
         }
       }
     }
+    if (cfg.cliId === 'qodercli' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)
+      && !willReattachPersistent
+      && cliAdapter.mcpGateway
+      && (mcpRuntimeManifest?.entries.length ?? 0) > 0
+      && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      const report = ensureQoderConfigGatewayEntry(cliAdapter, perBotInjectEnv, cfg.envUnset);
+      if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,
       reattached: () => 'isReattach' in spawnBackend && spawnBackend.isReattach === true,
@@ -46996,7 +47005,7 @@ async function spawnCliBody(
       log(`Ignored stale backend exit (code: ${code}, signal: ${signal})`);
       return;
     }
-    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
@@ -47608,7 +47617,7 @@ function killCli(opts: {
    * record of the turn it is executing) for the worker that reattaches it. */
   preserveCliPidMarker?: boolean;
 } = {}): void {
-  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -55086,7 +55095,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || injectionFlushing || shouldDeferUserFlush(pendingInjections)
         || bareShellCheckInProgress || bareShellLaunchBlocked
         || startupInputGateHolds
-        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && msg.content.trim() === '/compact'
+        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
           && isFlushing)
         || hookReviewInputHold || traexQuestionDraftWaiting || codexModelMigrationHoldsRawInput()) {
         freshnessInputQueue.enqueueRaw(msg);
