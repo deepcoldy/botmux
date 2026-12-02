@@ -92,6 +92,7 @@ import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
+import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 /**
  * 生效时机：
@@ -821,6 +822,14 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'layer_too_large' };
     }
     return { write: true, result: null };
+  }, {
+    onCommitted: () => {
+      if (spec.configKey === 'autoApprovePermissionRequests') {
+        // A losing card/Desktop rollback may only precede this explicit write,
+        // never overwrite it. Advance the shared epoch before releasing the lock.
+        bumpPermissionAutoApproveEpoch(larkAppId);
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   if (r.result) return { ok: false, reason: r.result };

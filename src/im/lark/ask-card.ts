@@ -37,7 +37,6 @@ import {
   setBotAutoApprovePermissionRequests,
   type PermissionAutoApproveWriteResult,
 } from '../../services/permission-auto-approve-store.js';
-import type { SetBotAutoApproveResult } from '../../setup/bots-store.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 
 /** 旧单选即答动作（保留兼容旧卡片回调；Task 5 新增 ask_submit 路径）。 */
@@ -99,7 +98,7 @@ export interface AskCardActionDeps {
     larkAppId: string,
     enabled: boolean,
     options?: { expectedEpoch?: number },
-  ) => Promise<PermissionAutoApproveWriteResult | SetBotAutoApproveResult>;
+  ) => Promise<PermissionAutoApproveWriteResult>;
 }
 
 export function createLarkAskCardDispatcher(
@@ -945,7 +944,7 @@ async function preparePermissionAllowAlways(
   }
 
   const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
-  let saved: PermissionAutoApproveWriteResult | SetBotAutoApproveResult;
+  let saved: PermissionAutoApproveWriteResult;
   try {
     saved = await setAutoApprove(pending.larkAppId, true);
   } catch (err) {
@@ -1081,7 +1080,7 @@ async function handleDisablePermissionAutoApproveAction(
   }
 
   const setAutoApprove = deps.setAutoApprovePermissionRequests ?? setBotAutoApprovePermissionRequests;
-  let saved: PermissionAutoApproveWriteResult | SetBotAutoApproveResult;
+  let saved: PermissionAutoApproveWriteResult;
   try {
     saved = await setAutoApprove(appId, false);
   } catch (err) {

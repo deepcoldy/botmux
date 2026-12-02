@@ -14,11 +14,10 @@
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { validateBotConfigEntries } from '../setup/bots-config-validation.js';
-import type { SetBotAutoApproveResult } from '../setup/bots-store.js';
 
 export type PermissionAutoApproveWriteResult =
-  | (Extract<SetBotAutoApproveResult, { ok: true }> & { epoch: number })
-  | Extract<SetBotAutoApproveResult, { ok: false }>;
+  | { ok: true; enabled: boolean; changed: boolean; epoch: number }
+  | { ok: false; reason: string };
 
 const mutationEpochs = new Map<string, number>();
 

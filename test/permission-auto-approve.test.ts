@@ -52,12 +52,12 @@ import {
 } from '../src/im/lark/ask-card.js';
 import {
   readBotAutoApprovePermissionRequests,
-  setBotAutoApprovePermissionRequestsSync,
 } from '../src/setup/bots-store.js';
 import { setBotAutoApprovePermissionRequests } from '../src/services/permission-auto-approve-store.js';
+import { applyConfigField, findConfigField } from '../src/services/bot-config-store.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
-import { parseBotConfigsFromText } from '../src/bot-registry.js';
+import { loadBotConfigs, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 import { replyCardAskTarget } from '../src/core/turn-reply-ask.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -125,7 +125,7 @@ describe('autoApprovePermissionRequests — schema validation & atomic bots.json
     }
   });
 
-  it('atomically enables/disables one bot via mutateBotsJsonAtomic without losing any other fields or sibling bots', () => {
+  it('atomically enables/disables one bot via the async runtime store without losing any other fields or sibling bots', async () => {
     const initial = [
       {
         larkAppId: 'cli_bot_a',
@@ -149,8 +149,8 @@ describe('autoApprovePermissionRequests — schema validation & atomic bots.json
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_bot_a')).toBe(false);
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_bot_b')).toBe(false);
 
-    const enabled = setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_bot_a', true);
-    expect(enabled).toEqual({ ok: true, enabled: true, changed: true });
+    const enabled = await setBotAutoApprovePermissionRequests('cli_bot_a', true, { path: botsPath, syncMemory: false });
+    expect(enabled).toMatchObject({ ok: true, enabled: true, changed: true });
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_bot_a')).toBe(true);
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_bot_b')).toBe(false);
 
@@ -159,13 +159,13 @@ describe('autoApprovePermissionRequests — schema validation & atomic bots.json
     expect(afterEnable[1]).toEqual(initial[1]);
 
     // Idempotent enable
-    expect(setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_bot_a', true)).toEqual({
+    expect(await setBotAutoApprovePermissionRequests('cli_bot_a', true, { path: botsPath, syncMemory: false })).toMatchObject({
       ok: true, enabled: true, changed: false,
     });
 
     // Disable removes key sparsely while preserving every other field
-    const disabled = setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_bot_a', false);
-    expect(disabled).toEqual({ ok: true, enabled: false, changed: true });
+    const disabled = await setBotAutoApprovePermissionRequests('cli_bot_a', false, { path: botsPath, syncMemory: false });
+    expect(disabled).toMatchObject({ ok: true, enabled: false, changed: true });
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_bot_a')).toBe(false);
     const afterDisable = JSON.parse(readFileSync(botsPath, 'utf8'));
     expect(Object.hasOwn(afterDisable[0], 'autoApprovePermissionRequests')).toBe(false);
@@ -173,27 +173,27 @@ describe('autoApprovePermissionRequests — schema validation & atomic bots.json
     expect(afterDisable[1]).toEqual(initial[1]);
 
     // Idempotent disable
-    expect(setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_bot_a', false)).toEqual({
+    expect(await setBotAutoApprovePermissionRequests('cli_bot_a', false, { path: botsPath, syncMemory: false })).toMatchObject({
       ok: true, enabled: false, changed: false,
     });
   });
 
-  it('fails closed on missing file, malformed JSON, non-array JSON, or unknown bot without overwriting', () => {
+  it('fails closed on missing file, malformed JSON, non-array JSON, or unknown bot without overwriting', async () => {
     expect(readBotAutoApprovePermissionRequests(join(dir, 'missing.json'), 'cli_a')).toBe(false);
-    expect(setBotAutoApprovePermissionRequestsSync(join(dir, 'missing.json'), 'cli_a', true).ok).toBe(false);
+    expect((await setBotAutoApprovePermissionRequests('cli_a', true, { path: join(dir, 'missing.json'), syncMemory: false })).ok).toBe(false);
 
     writeFileSync(botsPath, '{corrupted json');
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_a')).toBe(false);
-    expect(setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_a', true).ok).toBe(false);
+    expect((await setBotAutoApprovePermissionRequests('cli_a', true, { path: botsPath, syncMemory: false })).ok).toBe(false);
     expect(readFileSync(botsPath, 'utf8')).toBe('{corrupted json');
 
     writeFileSync(botsPath, JSON.stringify({ not: 'an array' }));
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_a')).toBe(false);
-    expect(setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_a', true).ok).toBe(false);
+    expect((await setBotAutoApprovePermissionRequests('cli_a', true, { path: botsPath, syncMemory: false })).ok).toBe(false);
 
     writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_other', larkAppSecret: 's' }]));
     expect(readBotAutoApprovePermissionRequests(botsPath, 'cli_a')).toBe(false);
-    expect(setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_a', true)).toEqual({
+    expect(await setBotAutoApprovePermissionRequests('cli_a', true, { path: botsPath, syncMemory: false })).toEqual({
       ok: false, reason: 'bot_not_in_config',
     });
   });
@@ -329,7 +329,7 @@ describe('runHook — real-time bots.json auto-approval', () => {
     expect(posted).toHaveLength(1);
 
     // Flip Bot A off on disk → next hook immediately posts card (no daemon restart)
-    setBotAutoApprovePermissionRequestsSync(botsPath, 'cli_bot_a', false);
+    await setBotAutoApprovePermissionRequests('cli_bot_a', false, { path: botsPath, syncMemory: false });
     const afterOff = await runHook(permissionPayload(), envWithBots('cli_bot_a'), postAsk, 'claude-code', async () => null, undefined, () => undefined);
     expect(decisionOf(afterOff.stdout).behavior).toBe('deny');
     expect(posted).toHaveLength(2);
@@ -487,8 +487,8 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
   const cardDeps = (admins: ReadonlyArray<string> = [ADMIN]) => ({
     larkAppId: APP_ID,
     isBotAdmin: (appId: string, openId: string | undefined) => appId === APP_ID && !!openId && admins.includes(openId),
-    setAutoApprovePermissionRequests: async (appId: string, enabled: boolean) =>
-      setBotAutoApprovePermissionRequestsSync(botsPath, appId, enabled),
+    setAutoApprovePermissionRequests: (appId, enabled, options) =>
+      setBotAutoApprovePermissionRequests(appId, enabled, { path: botsPath, syncMemory: false, ...options }),
   });
 
   it('blocks non-admin member clicking allow_always without mutating bots.json and keeps card operable for allow', async () => {
@@ -574,8 +574,8 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
       action: { value: { action: ASK_SELECT_ACTION, ask_id: ask.askId, nonce: ask.nonce, key: PERMISSION_ALLOW_ALWAYS_KEY } },
     }, {
       ...cardDeps(),
-      setAutoApprovePermissionRequests: async (appId, enabled) => {
-        const res = setBotAutoApprovePermissionRequestsSync(botsPath, appId, enabled);
+      setAutoApprovePermissionRequests: async (appId, enabled, options) => {
+        const res = await setBotAutoApprovePermissionRequests(appId, enabled, { path: botsPath, syncMemory: false, ...options });
         if (enabled) {
           // Simulate concurrent deny settling the ask while save is in flight
           tryResolveAsk({ askId: ask.askId, nonce: ask.nonce, selected: PERMISSION_DENY_KEY, by: MEMBER });
@@ -792,7 +792,7 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
       ...cardDeps(),
       setAutoApprovePermissionRequests: async (appId: string, enabled: boolean) => {
         writeCalls++;
-        return setBotAutoApprovePermissionRequestsSync(botsPath, appId, enabled);
+        return setBotAutoApprovePermissionRequests(appId, enabled, { path: botsPath, syncMemory: false });
       },
     };
 
@@ -872,6 +872,45 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
     expect(readBotAutoApprovePermissionRequests(botsPath, APP_ID)).toBe(true);
   });
 
+  it('does not roll back a newer explicit /botconfig enable when the card loses its settle race', async () => {
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      // applyConfigField is the real /botconfig + config-card writer and needs
+      // the registry entry loaded from this test's isolated bots.json.
+      loadBotConfigs().forEach(config => registerBot(config));
+      const spec = findConfigField('autoApprovePermissionRequests');
+      expect(spec).toBeDefined();
+      if (!spec) throw new Error('missing autoApprovePermissionRequests config spec');
+      const { ask } = await spawnPermissionAsk();
+
+      const raceRes: any = await handleAskCardAction({
+        operator: { open_id: ADMIN },
+        action: { value: { action: ASK_SELECT_ACTION, ask_id: ask.askId, nonce: ask.nonce, key: PERMISSION_ALLOW_ALWAYS_KEY } },
+      }, {
+        ...cardDeps(),
+        setAutoApprovePermissionRequests: async (appId, enabled, options) => {
+          const writeRes = await setBotAutoApprovePermissionRequests(appId, enabled, { path: botsPath, ...options });
+          if (enabled && options?.expectedEpoch === undefined) {
+            // Another answer settles this card as deny while its write is in flight.
+            expect(tryResolveAsk({ askId: ask.askId, nonce: ask.nonce, selected: PERMISSION_DENY_KEY, by: MEMBER })).toBe('accepted');
+            // Before the losing card rolls back, an admin explicitly asserts ON
+            // through the generic /botconfig writer (even though disk is already ON).
+            const explicitOn = await applyConfigField(appId, spec, true);
+            expect(explicitOn.ok).toBe(true);
+          }
+          return writeRes;
+        },
+      });
+
+      expect(raceRes?.toast?.type).toBe('info');
+      expect(readBotAutoApprovePermissionRequests(botsPath, APP_ID)).toBe(true);
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+    }
+  });
+
   it('blocks allow_always on answerNativeGatewayAsk and rejects disable callback without verified receiving larkAppId', async () => {
     const { ask } = await spawnPermissionAsk();
 
@@ -885,14 +924,14 @@ describe('ask-card — allow_always admin guard + in-place 「关闭自动允许
     })).toBe('unauthorized');
 
     // Missing receiving larkAppId on disable callback must fail closed
-    setBotAutoApprovePermissionRequestsSync(botsPath, APP_ID, true);
+    await setBotAutoApprovePermissionRequests(APP_ID, true, { path: botsPath, syncMemory: false });
     const missingReceiver: any = await handleAskCardAction({
       operator: { open_id: ADMIN },
       action: { value: { action: PERMISSION_AUTO_APPROVE_DISABLE_ACTION, lark_app_id: APP_ID } },
     }, {
       isBotAdmin: () => true,
-      setAutoApprovePermissionRequests: async (appId, enabled) =>
-        setBotAutoApprovePermissionRequestsSync(botsPath, appId, enabled),
+      setAutoApprovePermissionRequests: (appId, enabled, options) =>
+        setBotAutoApprovePermissionRequests(appId, enabled, { path: botsPath, syncMemory: false, ...options }),
     });
     expect(missingReceiver?.toast?.type).toBe('warning');
     expect(readBotAutoApprovePermissionRequests(botsPath, APP_ID)).toBe(true);
