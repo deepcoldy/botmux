@@ -832,12 +832,41 @@ function extractCardHeader(card: Record<string, unknown>): HistoryCardHeader | u
 const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
   'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
 
+// Invisible/format characters with no visible glyph: zero-width spaces,
+// joiners and marks (U+200B–U+200F), invisible math separators / word
+// joiner (U+2060–U+2064), and BOM (U+FEFF). A translation body made only of
+// these must count as unreadable, matching the empty output the Markdown
+// renderer produces after stripping U+200B.
+const INVISIBLE_CARD_CHARS_RE = /[\u200B-\u200F\u2060-\u2064\uFEFF]/g;
+
+function hasVisibleCardText(text: string): boolean {
+  return text.replace(INVISIBLE_CARD_CHARS_RE, '').trim().length > 0;
+}
+
+// Extract a localized block's text while preserving the original outer
+// whitespace: a leading run of four spaces is the Markdown indented-code-block
+// marker; trimming the whole body strips it and changes the rendered
+// semantics. Internal botmux markers are still removed.
+// Returns undefined when the field has no visible content, including a body
+// that only contains zero-width characters.
+function extractLocalizedBlockText(field: unknown): string | undefined {
+  let raw: string | undefined;
+  if (typeof field === 'string') {
+    raw = field;
+  } else if (isPlainObject(field) && typeof field.content === 'string') {
+    raw = field.content;
+  }
+  if (raw === undefined) return undefined;
+  const cleaned = stripBotmuxInternalMarkersFromString(raw);
+  return hasVisibleCardText(cleaned) ? cleaned : undefined;
+}
+
 function visibleLocaleBlocks(elements: unknown): HistoryLocalizedCardText['blocks'] {
   const blocks: HistoryLocalizedCardText['blocks'] = [];
   if (!Array.isArray(elements)) return blocks;
   function add(node: unknown): void {
     if (!isPlainObject(node) || (node.tag !== 'plain_text' && node.tag !== 'markdown' && node.tag !== 'lark_md')) return;
-    const text = extractCardTextField(node);
+    const text = extractLocalizedBlockText(node);
     if (text) blocks.push({ kind: node.tag === 'plain_text' ? 'plain' : 'markdown', text });
   }
   for (const element of elements) {

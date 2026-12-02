@@ -92,3 +92,35 @@ it('prefers a newer live card and does not revive a recalled card from its saved
   expect(display(raw)).not.toMatch(/发布复核|Release review/);
   expect(display({...raw,update_time:String(snapshot.updatedAt),deleted:true})).not.toMatch(/发布复核|Release review|Newer ordinary card/);
 });
+
+it('keeps four-space leading indentation so a Markdown code block renders as <pre><code>', () => {
+  // A leading four-space indent marks an indented code block; trimming the
+  // whole body stripped it and rendered the code lines as a plain paragraph.
+  const codeCard = {
+    i18n_elements: {
+      en_us: [{ tag: 'markdown', content: '    const a = 1;\n    const b = 2;\n' }],
+    },
+  };
+  const html = fromHistory(codeCard, 'cache', 'en');
+  expect(html).toContain('<pre><code>');
+  expect(html).toContain('const a = 1;');
+  expect(html).toContain('const b = 2;');
+  expect(html).not.toMatch(/<p>const a = 1;/);
+});
+
+it('treats a zero-width-only translation as unreadable and falls back to the readable locale', () => {
+  // A U+200B-only body passed the blocks.length gate but the Markdown
+  // renderer strips U+200B, leaving an empty div and no locale fallback.
+  const invisibleOnly = {
+    i18n_elements: {
+      zh_cn: [{ tag: 'markdown', content: '\u200b' }],
+      en_us: [{ tag: 'markdown', content: 'Release ready' }],
+    },
+  };
+  const zhHtml = fromHistory(invisibleOnly, 'cache', 'zh');
+  expect(zhHtml).toContain('Release ready');
+  expect(zhHtml).not.toContain('fh-card-md fh-markdown"></div>');
+  const enHtml = fromHistory(invisibleOnly, 'cache', 'en');
+  expect(enHtml).toContain('Release ready');
+  expect(enHtml).not.toContain('fh-card-md fh-markdown"></div>');
+});
