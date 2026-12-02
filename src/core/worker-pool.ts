@@ -16316,7 +16316,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void },
+  opts?: { executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI wedges in node-pty teardown
@@ -16694,6 +16694,15 @@ async function closeSessionBody(
         pendingStreamingCardPatchFence.set(ds, captureStreamingCardPatchFence(ds, ds.streamCardId));
         ds.pendingCardId = ds.streamCardId;
         ds.pendingCardJson = buildClosedSessionCard(ds, localeForBot(ds.larkAppId));
+        // The closed card replaces any waiting screen patch. Settle that
+        // renderer separately so its callback cannot consume the close receipt.
+        pendingStreamingCardPatchSettlement.get(ds)?.(false);
+        pendingStreamingCardPatchSettlement.delete(ds);
+        pendingStreamingCardPatchVisibleStatus.delete(ds);
+        if (opts?.onClosedCardQueued) {
+          const receipt = new Promise<boolean>(resolve => pendingStreamingCardPatchSettlement.set(ds, resolve));
+          opts.onClosedCardQueued(receipt, ds.streamCardReplyTargetKey);
+        }
         if (!ds.cardPatchInFlight) flushCardPatch(ds);
       }
     } catch (error) {
