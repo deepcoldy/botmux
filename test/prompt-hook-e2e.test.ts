@@ -11,7 +11,7 @@
  *    real sidecar on disk.
  *  - Post-build `<botmux_skills>` (`prepareCliPluginGeneration`) and LinkRef
  *    (`prepareLinkRefTurnPayload`) appends rekey short (<30 char) sidecars.
- *  - Real `src/cli.ts user-prompt-hook` subprocess claims via real loopback
+ *  - Source and standalone `user-prompt-hook` subprocesses claim via real loopback
  *    Daemon IPC `POST /api/sessions/:sid/prompt-ctx/claim` (both host HMAC and
  *    sandbox rotating capability auth), forwards `prompt_submitted` to worker,
  *    and prints valid `hookSpecificOutput.additionalContext` JSON with exit 0.
@@ -59,6 +59,7 @@ import type { DaemonSession } from '../src/core/types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli.ts');
+const STANDALONE_ENTRY = join(REPO_ROOT, 'src', 'standalone-entry.ts');
 const HOST_SECRET = 'e2e-prompt-hook-host-secret-0123456789abcdef';
 const CAPABILITY = 'abcdef01'.repeat(8);
 const APP_ID = 'cli_e2e_hook_default_on';
@@ -70,6 +71,7 @@ async function runUserPromptHook(opts: {
   ipcPort: number;
   prompt: string;
   relayDir?: string;
+  entry?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -80,11 +82,12 @@ async function runUserPromptHook(opts: {
     BOTMUX_LARK_APP_ID: APP_ID,
     BOTMUX_DAEMON_IPC_PORT: String(opts.ipcPort),
   };
+  delete env.BOTMUX_RIFF_HOST_TOOLS;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
 
   return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(command, [...prefixArgs, CLI_ENTRY, 'user-prompt-hook'], {
+    const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
       cwd: REPO_ROOT,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -309,6 +312,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
 
     const claudeTypedOpening = sanitizeClaudeInput(generation.prompt);
     const openingHookRes = await runUserPromptHook({
+      entry: STANDALONE_ENTRY,
       homeDir,
       dataDir,
       sessionId,
@@ -380,6 +384,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       expect(preparedFollowUp.content).toContain('<botmux_link_refs>');
 
       const followUpHookRes = await runUserPromptHook({
+        entry: STANDALONE_ENTRY,
         homeDir,
         dataDir,
         sessionId,

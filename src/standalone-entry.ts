@@ -18,6 +18,10 @@ if (process.argv[2] === 'statusline') {
   // sandbox-network-runner 在隔离 namespace 内外各启动一次，不需要 cli.js 的完整模块图；
   // 在入口层直连叶子模块，与源码态行为一致，同时让 src/cli.ts 脱离沙盒网络运行时链路。
   await import('./sandbox-network-runner.js');
+} else if (process.argv[2] === 'user-prompt-hook' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
+  // Claude waits for the context claim on each prompt. Riff keeps its host
+  // dispatch in the full CLI, and this local hook owns its stdout flush.
+  await (await import('./services/user-prompt-hook-command.js')).runUserPromptHook();
 } else {
   await import('./cli.js');
 }
