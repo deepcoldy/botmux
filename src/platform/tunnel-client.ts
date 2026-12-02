@@ -6,6 +6,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { WebSocket, type RawData } from 'ws';
 import { setPlatformTeams, clearPlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
+import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
 export interface PlatformBotInfo {
@@ -225,6 +226,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 采纳某条已握手成功的控制连接：重置重连退避、挂正式收发 handler、发 register、起心跳。
   function adoptControl(sock: WebSocket): void {
     ws = sock;
+    registerWebhookUserKey(sock, opts.binding.machineId, undefined);
     controlDials = null;
     backoff = BACKOFF_MIN_MS;
     opts.log('隧道已连接平台');
@@ -248,13 +250,15 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[] };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string };
       try {
         msg = JSON.parse(data.toString());
       } catch {
         return;
       }
-      if (msg.type === 'open-stream' && msg.streamId) {
+      if (msg.type === 'registered' && ws === sock && !stopped && msg.machineId === opts.binding.machineId) {
+        registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
+      } else if (msg.type === 'open-stream' && msg.streamId) {
         openDataStream(msg.streamId);
       } else if (msg.type === 'join-team' && msg.teamId) {
         joinTeam(msg.teamId, msg.teamName || msg.teamId, sock);
@@ -275,6 +279,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     });
 
     sock.on('close', () => {
+      clearWebhookUserKey(sock);
       cleanupSock();
       scheduleReconnect();
     });
@@ -307,6 +312,8 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   function sendRegister(sock: WebSocket): void {
     safeSend(sock, {
       type: 'register',
+      webhookIdentityV1: true,
+      webhookToolCredentialV1: true,
       name: opts.binding.name || hostname(),
       botmuxVersion: opts.getVersion(),
       dashboardToken: opts.getDashboardToken() || '',
@@ -352,6 +359,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 平台同时已吊销该 machine token，故即便这条消息没送达、旧 token 重连也会被握手拒掉（401）。
   // dashboard 进程本身不退出——本机 bot 照常跑，只是不再对平台暴露；下次 `botmux bind` 即可重新绑定。
   function handleUnbound(sock: WebSocket): void {
+    clearWebhookUserKey(sock);
     opts.log('平台已解绑本机，清除本地绑定并停止隧道');
     stopped = true; // 必须先置位：下面 close 会触发 scheduleReconnect，stopped 让它早退、不再重连
     cleanupSock();

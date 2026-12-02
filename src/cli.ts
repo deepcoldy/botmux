@@ -3636,6 +3636,11 @@ async function startConfiguredFleet(
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
   let startedEmptyOnboarding = false;
+  // Probe login-shell PATH BEFORE taking the fleet mutation lock so non-interactive
+  // starts (e.g. `ssh host 'botmux start'`) see the same user tool dirs as an
+  // interactive shell or autostart unit without stalling concurrent lock waiters.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const startLoginShellPath = resolveFleetLoginShellPath();
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3675,13 +3680,14 @@ async function startConfiguredFleet(
       const result = startFleetViaSupervisor(emptyOnboarding
         ? {
             defaultDashboardHost: '127.0.0.1',
+            loginShellPath: startLoginShellPath ?? null,
             // Inside a managed session, explicitly refresh from persisted .env
             // with NO inherited read-failure fallback so an absent ~/.botmux/.env
             // falls back to 127.0.0.1 instead of inheriting a foreign session's
             // BOTMUX_DASHBOARD_HOST=0.0.0.0. Desktop already strips BOTMUX_SESSION_ID.
             ...(sessionRefresh ? { refreshPersistedEnv: true } : {}),
           }
-        : {});
+        : { loginShellPath: startLoginShellPath ?? null });
       startedEmptyOnboarding = emptyOnboarding;
       if (result.action === 'already-running') {
         if (process.env.BOTMUX_COMPANION_SECRET_FILE || process.env.BOTMUX_COMPANION_BOT_APP_ID) {
@@ -3733,10 +3739,8 @@ async function startConfiguredFleet(
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
-        // from the unit. Resolved here (not in autostart.ts) so the boot-hook
-        // path stays a pure function of its inputs. Skip the (multi-shell,
-        // synchronous) probe when no boot hook exists: refresh would no-op.
-        loginShellPath: autostartHookFileExists() ? resolveLoginShellPath() : undefined,
+        // from the unit. Reuse the login-shell PATH already probed before lock.
+        loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
     console.log(`   autostart 主 unit 已同步到当前启动路径`);
   }
@@ -4039,12 +4043,13 @@ async function cmdRestart(): Promise<void> {
   }
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
-  // Resolved BEFORE taking the fleet mutation lock. `resolveLoginShellPath`
-  // spawns up to eight shells with a 5s timeout each, and the lock is acquired
-  // with a 5s max wait — probing inside it could make a concurrent `stop` /
-  // `start-bot` time out and fail. The value is a login shell's PATH, so
-  // reading it a moment earlier is harmless.
-  const restartAutostartLoginPath = autostartHookFileExists() ? resolveLoginShellPath() : undefined;
+  // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
+  // concurrent `stop` / `start-bot` waiting on the 5s lock. Always probed (not
+  // only when autostart is enabled) so non-interactive `ssh <host> 'botmux
+  // restart'` gives the fresh supervisor/daemons the same user tool PATH as an
+  // interactive shell and autostart unit.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     // Report recovery guidance before any live-fleet mutation. The locked
@@ -4119,6 +4124,7 @@ async function cmdRestart(): Promise<void> {
           timeoutMs: FLEET_DAEMON_EXIT_WAIT_MS,
           refreshPersistedEnv,
           readFailureFallback: effectiveReadFailureFallback,
+          loginShellPath: restartLoginShellPath ?? null,
           ...(emptyOnboarding ? { defaultDashboardHost: '127.0.0.1' } : {}),
         });
         if (r.stop.action === 'timeout') {
@@ -4163,7 +4169,7 @@ async function cmdRestart(): Promise<void> {
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
-      loginShellPath: restartAutostartLoginPath,
+      loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
       console.log(`autostart 主 unit 已同步到当前启动路径`);
     }
@@ -5222,6 +5228,8 @@ async function printDashboardHintWithRetry(opts?: { budgetMs?: number }): Promis
  */
 async function startFirstUseDashboard(): Promise<void> {
   ensureConfigDir();
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const loginShellPath = resolveFleetLoginShellPath();
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
       if (hasConfig()) return;
@@ -5229,7 +5237,7 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1' });
+      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -7488,7 +7496,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -7827,6 +7835,62 @@ async function cmdContinuation(argv: string[]): Promise<void> {
     return;
   }
   console.log(JSON.stringify({ ok: true, ...body.state }));
+}
+
+/** `botmux self-continue --prompt "继续发布"`：在自己的活动轮次里，为同一个会话
+ *  排入下一轮。与 `continuation`（只读任务续租）不同，它是给「已经获授权、但这一轮
+ *  没法把话送回原会话」的 agent 用的受管入口：校验同轮次能力、只投自己这张会话，
+ *  并受会话级预算（15 分钟 3 次）约束，超预算直接拒绝，避免自我循环。
+ *  仅支持普通非 adopt 的 Lark thread/chat/p2p 会话之真人即时活动轮；bot、定时/恢复回合
+ *  以及 principal-lane、deferred/doc/HTTP/headless 等虚拟锚点明确拒绝。 */
+async function cmdSelfContinue(argv: string[]): Promise<void> {
+  const { parseSelfContinueArgs } = await import('./cli/self-continue-args.js');
+  const parsed = parseSelfContinueArgs(argv);
+  if (!parsed.ok) {
+    console.error('用法: botmux self-continue --prompt "继续发布" [--once-key <幂等键>]');
+    process.exitCode = 2;
+    return;
+  }
+  const { prompt, onceKey } = parsed;
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId || !ctx.turnId) {
+    console.error('✗ self-continue 只能由当前 BotMux 会话的活动轮次调用');
+    process.exitCode = 1;
+    return;
+  }
+  let discoveredPort: number | undefined;
+  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error('✗ 无法定位当前会话的 daemon');
+    process.exitCode = 1;
+    return;
+  }
+  const response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'self-continue', {
+    prompt,
+    originTurnId: ctx.turnId,
+    ...(ctx.dispatchAttempt !== undefined ? { originDispatchAttempt: ctx.dispatchAttempt } : {}),
+    ...(onceKey ? { idempotencyKey: onceKey } : {}),
+  });
+  const body = await response.json().catch(() => ({})) as {
+    ok?: boolean;
+    error?: string;
+    sessionId?: string;
+    turnId?: string;
+    retryAfterMs?: number;
+  };
+  if (!response.ok || !body.ok) {
+    const retry = body.retryAfterMs ? `（${Math.max(1, Math.ceil(body.retryAfterMs / 60_000))} 分钟后可再试）` : '';
+    console.error(`✗ self-continue 被拒绝: ${body.error ?? `HTTP ${response.status}`}${retry}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    sessionId: body.sessionId,
+    turnId: body.turnId,
+    note: '已排入本会话下一轮，本轮结束后自动执行',
+  }));
 }
 
 /** `botmux preview <port>` registers a reachable loopback Web service for the
@@ -9311,7 +9375,7 @@ async function cmdTermLink(rest: string[]): Promise<void> {
  * 「打印帮助」变成「等 stdin」——stdin 是未关闭的 socket 时永久挂起。
  */
 const SEND_HELP_BODY = [
-  '  send [content]                       发消息到当前话题（支持 stdin / --content-file）',
+  '  send [content]                       发消息到当前话题（支持 stdin / --content-file；多行或含反引号/$ 正文请用 <<\'EOF\' 或 --content-file，勿放双引号内）',
   '       --help, -h                      打印本帮助并退出',
   '       --images <path>                 内联图片（可重复）',
   '       --image-mode <mode>             独立单图：fit_horizontal（默认）|medium|small|tiny',
@@ -11782,6 +11846,8 @@ import {
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from './services/feedback-policy-resolver.js';
 import { normalizeFeedbackPolicy } from './services/feedback-policy.js';
 import { materializeFeedbackPolicyForDelivery } from './services/feedback-reviewer-delivery.js';
+import { oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
+import { OncallPrivateIntakeStore } from './services/oncall-private-intake.js';
 import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncallCard } from './im/lark/oncall-group.js';
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
@@ -12158,9 +12224,10 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   const allowedFlags = new Set([
     '--title', '--bot-app', '--chat-id', '--into', '--steer', '--session-mode',
     '--brief', '--brief-file', '--session-id', '--delegate', '--no-delegate',
-    // Task-tree card metadata, relayed verbatim; the host re-exec's cmdDispatch
-    // validates --kind's enum and --task-url's https itself.
-    '--kind', '--task-id', '--task-url',
+    // Result routing and task-tree card metadata are relayed verbatim; the host
+    // re-exec's cmdDispatch (and validateRelayRequest) validate the enums and
+    // --task-url's https themselves.
+    '--result-delivery', '--kind', '--task-id', '--task-url',
   ]);
   const unsupportedFlags = [...new Set(rest
     .filter(token => token.startsWith('--'))
@@ -12217,9 +12284,10 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   if (rest.includes('--steer')) flags.push('--steer');
   const relaySessionMode = parsedRelayArgs.ok ? parsedRelayArgs.value.sessionMode : undefined;
   if (relaySessionMode !== undefined) flags.push('--session-mode', relaySessionMode);
-  // Task-tree metadata is single-value (cmdDispatch keeps the first occurrence);
-  // forward only that one so the host re-exec sees the same effective argv.
-  for (const flag of ['--kind', '--task-id', '--task-url'] as const) {
+  // Task-tree metadata and result delivery are single-value (cmdDispatch keeps
+  // the first occurrence); forward only that one so the host re-exec sees the
+  // same effective argv. The host validator / cmdDispatch check the enums.
+  for (const flag of ['--kind', '--task-id', '--task-url', '--result-delivery'] as const) {
     const value = argValue(rest, flag);
     if (value !== undefined) flags.push(flag, value);
   }
@@ -13651,6 +13719,15 @@ async function cmdSend(
     }
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  const privateIntakes = new OncallPrivateIntakeStore(resolveDataDir());
+  const privateOncallIntake = s.chatType === 'p2p' ? privateIntakes.find(s.larkAppId, s.chatId, s.rootMessageId) : undefined;
+  const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
+    ? privateIntakes.find(originSession.larkAppId, originSession.chatId, originSession.rootMessageId) : undefined;
+  if ((privateOrigin && originSession?.sessionId !== s.sessionId)
+    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel))) {
+    console.error('仅私聊处理的 Oncall 咨询只能在对应的私聊话题里回复。');
+    process.exit(2);
+  }
   const silentListenerSources = [originSession, s].filter(source => source && isSilentMessageListenerSession(source));
   if (silentListenerSources.length > 0) {
     // Check the actual reply destination; --quote/--into derive their chat
@@ -14655,7 +14732,7 @@ async function cmdSend(
   }
 
   if (!customCard && !content.trim() && !asChoice && images.length === 0 && files.length === 0 && videoAttachments.length === 0) {
-    console.error('没有内容可发送。用法:\n  echo "消息" | botmux send\n  botmux send "消息"\n  botmux send --content-file "${TMPDIR:-/tmp}/msg.md" --images "${TMPDIR:-/tmp}/chart.png"\n  botmux send --videos "${TMPDIR:-/tmp}/replay.mp4" --video-covers "${TMPDIR:-/tmp}/cover.png" --no-mention "视频预览"');
+    console.error("没有内容可发送。用法:\n  botmux send '消息'\n  botmux send <<'EOF'\n  第一行\n  第二行\n  EOF\n  botmux send --content-file \"${TMPDIR:-/tmp}/msg.md\" --images \"${TMPDIR:-/tmp}/chart.png\"\n  botmux send --videos \"${TMPDIR:-/tmp}/replay.mp4\" --video-covers \"${TMPDIR:-/tmp}/cover.png\" --no-mention '视频预览'");
     process.exit(1);
   }
   // Every body source converges here before any upload or provider write: an
@@ -15295,6 +15372,12 @@ async function cmdSend(
   const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
   try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
+
+  if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
+    && oncallPrivateIntakeEnabled(getBot(session.larkAppId).config.oncallGroup, session.chatId))) {
+    console.error('此群已设为仅私聊处理，请通过群消息重新发起私聊咨询。');
+    process.exit(2);
+  }
 
   const { getMessageDetail: getTopicMessageDetail } = await import('./im/lark/client.js');
   const lookupTopic: TopicMessageLookup = (app, id) =>
@@ -15960,11 +16043,11 @@ async function cmdSend(
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
-  const nativeOncallLink = effectiveResponseKind === 'final' && !asVoice && !sendTopLevel && !overrideChatId && !sendInto && !vcMeetingManagedSendOrigin
+  const nativeOncallLink = !privateOncallIntake && effectiveResponseKind === 'final' && !asVoice && !sendTopLevel && !overrideChatId && !sendInto && !vcMeetingManagedSendOrigin
     ? await prepareNativeOncallCard(appId, s.chatId, oncallTurnId ?? '', sid) : undefined;
   const withOncallGroup = (card: string): string => {
     if (effectiveResponseKind !== 'final' || asVoice || sendTopLevel || overrideChatId || sendInto || vcMeetingManagedSendOrigin) return card;
-    const attached = attachOncallGroupButton(card, oncallGroupPolicy, s.chatId, s.chatType, oncallTurnId ? { appId, sessionId: sid, questionId: oncallTurnId, phase: 'final', nativeLink: nativeOncallLink } : undefined);
+    const attached = attachOncallGroupButton(card, oncallGroupPolicy, s.chatId, s.chatType, oncallTurnId ? { appId, sessionId: sid, questionId: oncallTurnId, phase: 'final', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake } : undefined);
     if (attached !== card) oncallGroupCard = JSON.parse(attached);
     return attached;
   };
@@ -17209,7 +17292,7 @@ async function cmdSend(
               canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
               preserveStoredAskFooter: true,
             }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
-              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink }),
+              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake }),
             sendOverflow: async (fullText, uuid) => {
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
@@ -17335,7 +17418,7 @@ async function cmdSend(
     if (oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
-        answer: text, card: oncallGroupCard, nativeLink: nativeOncallLink, dispatchAttempt: originDispatchAttempt });
+        answer: privateOncallIntake ? '' : text, card: oncallGroupCard, nativeLink: nativeOncallLink, privateIntake: privateOncallIntake, dispatchAttempt: originDispatchAttempt });
     }
 
     // Turn-completion bookkeeping is INDEPENDENT of the feedback card. A
@@ -18933,7 +19016,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   if (resultDelivery !== 'relay' && (standby || botSpecs.length > 0 || parsedBotApps.length === 0
     || parsedBotApps.some(item => botConfigs.find(cfg => cfg.larkAppId === item.appId)?.promptInjection === 'none'))) {
-    console.error('公开结果投递需要使用 --bot-app 派发实际任务，目标须启用默认提示注入；零注入模式使用自动回传。');
+    // This gate runs before any Feishu write or chatGrant, so the rejection is
+    // provably pre-effect. Emit a structured receipt (the human wording stays in
+    // detail): assign's topic fallback only retries a candidate when the child
+    // proves nothing was posted via transportState:'failed' without a root id,
+    // which lets the chain skip an incompatible zero-injection target and try
+    // the next healthy candidate instead of stopping on a plain-text exit.
+    console.error(JSON.stringify({
+      success: false,
+      errorCode: 'RESULT_DELIVERY_TARGET_UNSUPPORTED',
+      transportState: 'failed',
+      acceptanceState: 'not_requested',
+      detail: '公开结果投递需要使用 --bot-app 派发实际任务，目标须启用默认提示注入；零注入模式使用自动回传。',
+    }));
     process.exit(1);
   }
   if (resultDelivery === 'reply' && (intoRoot || repo || hasLaunchOverride || parsedBotApps.length !== 1
@@ -24568,6 +24663,7 @@ switch (command) {
   case 'term-link': await cmdTermLink(process.argv.slice(3)); break;
   case 'preview': await cmdPreview(process.argv.slice(3)); break;
   case 'continuation': await cmdContinuation(process.argv.slice(3)); break;
+  case 'self-continue': await cmdSelfContinue(process.argv.slice(3)); break;
   case 'schedule': {
     // A refused or failed schedule operation is reported as one line, not as
     // the runtime's uncaught-error stack.

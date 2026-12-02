@@ -64,6 +64,12 @@ export interface TopicDispatchExecutor {
     chatId?: string;
     workingDir?: string;
     sessionId: string;
+    resultDelivery?: string;
+    kind?: string;
+    taskId?: string;
+    taskUrl?: string;
+    into?: string;
+    sessionMode?: string;
   }): Promise<CandidateDispatchResult>;
 }
 
@@ -94,12 +100,17 @@ export function createCliTopicDispatcher(cliEntryPath = process.argv[1] ?? ''): 
   return async input => {
     const subArgs = [
       'dispatch',
-      '--title', input.title,
+      ...(input.into ? ['--into', input.into] : ['--title', input.title]),
       '--bot-app', input.targetAppId,
       '--brief', input.task,
       '--session-id', input.sessionId,
       ...(input.workingDir ? ['--repo', input.workingDir] : []),
       ...(input.chatId ? ['--chat-id', input.chatId] : []),
+      ...(input.resultDelivery ? ['--result-delivery', input.resultDelivery] : []),
+      ...(input.kind ? ['--kind', input.kind] : []),
+      ...(input.sessionMode ? ['--session-mode', input.sessionMode] : []),
+      ...(input.taskId ? ['--task-id', input.taskId] : []),
+      ...(input.taskUrl ? ['--task-url', input.taskUrl] : []),
     ];
     const { command, args } = resolveCliSpawn(cliEntryPath, subArgs);
 
@@ -407,6 +418,12 @@ export async function runAssignCommand(argv: readonly string[], deps: AssignComm
             chatId: args.chatId,
             workingDir: args.workingDir,
             sessionId: detectedSessionId,
+            ...(args.resultDelivery ? { resultDelivery: args.resultDelivery } : {}),
+            ...(args.kind ? { kind: args.kind } : {}),
+            ...(args.taskId ? { taskId: args.taskId } : {}),
+            ...(args.taskUrl ? { taskUrl: args.taskUrl } : {}),
+            ...(args.into ? { into: args.into } : {}),
+            ...(args.sessionMode ? { sessionMode: args.sessionMode } : {}),
           });
         } catch (err) {
           r = {
