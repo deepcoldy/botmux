@@ -64,6 +64,7 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
+import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
@@ -1633,6 +1634,8 @@ export interface BotConfig {
   model?: string;
   /** Up to 50 extra model IDs for this bot’s configured CLI or gateway. */
   customModels?: string[];
+  /** Optional card display names keyed by exact runtime model ID; never used for launch. */
+  modelDisplayNames?: ModelDisplayNames;
   /** Limit Feishu's model pickers for the configured runtime to customModels. */
   customModelsOnly?: boolean;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
@@ -4940,6 +4943,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       model,
       customModels: normalizeCustomModels(entry.customModels),
+      modelDisplayNames: normalizeModelDisplayNames(entry.modelDisplayNames),
       customModelsOnly: entry.customModelsOnly === true || undefined,
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),

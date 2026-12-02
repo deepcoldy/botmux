@@ -422,6 +422,9 @@ export interface CardUsageSnapshot {
   } | null;
   /** Observed runtime model, or the configured launch model when unavailable. */
   model?: string;
+  /** Optional presentation label, bound to its exact runtime ID below. */
+  modelDisplayName?: string;
+  modelDisplayNameModel?: string;
   /** Observed reasoning effort. Non-Claude CLIs may fall back to session configuration. */
   reasoningEffort?: string;
   /** Native settings can change before the running turn adopts them. */
@@ -922,8 +925,19 @@ export function cardUsageRuntimeSegment(
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
   // internal namespace. A value with no slash (e.g. `gpt-5.6-sol`) is untouched.
   // Keep the tail compact so the continuous usage paragraph wraps predictably.
-  const model = compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
+  const mappedName = usage.model && usage.modelDisplayNameModel === usage.model
+    ? compactRuntimeLabel(usage.modelDisplayName, 64) : null;
+  const model = mappedName || compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
   if (!model) return null;
+  if (mappedName) {
+    const rawEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
+    const effort = rawEffort === 'xhigh' ? 'XHigh'
+      : rawEffort ? rawEffort.charAt(0).toUpperCase() + rawEffort.slice(1) : '';
+    const label = effort && usage.reasoningEffortSource === 'selected'
+      ? t('card.usage.effort_selected', { effort }, locale) : effort;
+    // Explicit labels own variant naming; the raw variant remains in the snapshot.
+    return `**${model}**${label ? ` (${label})` : ''}`;
+  }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
     : usage.modelBackendVariant === 'max'

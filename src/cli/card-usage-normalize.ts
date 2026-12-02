@@ -105,6 +105,12 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   for (const key of ['model', 'reasoningEffort', 'modelBackendVariant'] as const) {
     if (typeof raw[key] === 'string' && raw[key].trim()) identity[key] = raw[key].trim();
   }
+  if (identity.model && raw.modelDisplayNameModel === identity.model
+    && typeof raw.modelDisplayName === 'string' && raw.modelDisplayName.trim()
+    && raw.modelDisplayName.length <= 128 && !/[\u0000-\u001f\u007f]/.test(raw.modelDisplayName)) {
+    identity.modelDisplayName = raw.modelDisplayName.trim();
+    identity.modelDisplayNameModel = identity.model;
+  }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
   return {
     context,
