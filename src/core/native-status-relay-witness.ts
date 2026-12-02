@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute, normalize } from 'node:path';
 import { normaliseTmuxSocketName } from '../adapters/backend/tmux-socket.js';
-import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
+import { tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import type { NativeStatusRelayWitness } from '../types.js';
@@ -48,14 +48,13 @@ function hasExactFields(value: unknown, fields: readonly string[]): boolean {
 
 export function nativeStatusRelayWitnessSocket(target?: PersistentBackendTarget): string | undefined {
   if (target?.backendType !== 'tmux' || !/^[a-zA-Z0-9_-]{1,128}$/.test(target.sessionName)
-    || (target.socketRoot !== undefined && !isAbsolute(target.socketRoot))) return undefined;
+    || !target.socketRoot || !isAbsolute(target.socketRoot) || normalize(target.socketRoot) !== target.socketRoot) return undefined;
   try {
-    const root = target.socketRoot === undefined
-      ? resolveTmuxSocketRoot()
-      : resolveTmuxSocketRoot({ TMUX_TMPDIR: target.socketRoot });
     const uid = process.getuid?.();
     if (uid === undefined) return undefined;
-    const socket = tmuxSocketPathIn(root, uid, normaliseTmuxSocketName(target.socketName));
+    // The Worker recorded the resolved root at launch. Re-resolving it here
+    // could silently consult /tmp (or a different symlink target) after a move.
+    const socket = tmuxSocketPathIn(target.socketRoot, uid, normaliseTmuxSocketName(target.socketName));
     return socket === normalize(socket) && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : undefined;
   } catch {
     return undefined;

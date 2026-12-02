@@ -343,6 +343,11 @@ export class TmuxBackend {
     return TmuxBackend.classifyHasSession(name, false, socketName, false, socketRoot);
   }
 
+  /** Confirm presence or absence on a previously recorded absolute socket. */
+  static probeSessionAtSocket(name: string, socketPath: string): SessionProbe {
+    return TmuxBackend.classifyHasSession(`=${name}`, false, undefined, true, undefined, socketPath);
+  }
+
   /**
    * Launch-selection variant of {@link probeSession} (reattach vs create), used
    * by the worker's backend gate. Identical except for ONE shape: "error
@@ -391,9 +396,11 @@ export class TmuxBackend {
     socketName?: string,
     coldEvidenceOnDefaultServer = false,
     socketRoot?: string,
+    socketPath?: string,
   ): SessionProbe {
     try {
-      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'has-session', '-t', name], {
+      const socket = socketPath === undefined ? tmuxSocketArgs(socketName, socketRoot) : ['-u', '-S', socketPath];
+      execFileSync('tmux', [...socket, 'has-session', '-t', name], {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: tmuxEnv(),
         timeout: 3000,
@@ -422,6 +429,7 @@ export class TmuxBackend {
           if ((socketName !== undefined || coldEvidenceOnDefaultServer) && coldLinuxTmuxEvidence(e) === 'absent') return 'missing';
         }
         if (isTmuxServerLevelErrorText(stderrText)) return 'unknown';
+        if (socketPath !== undefined && !/^can't find session:/i.test(stderrText)) return 'unknown';
         return 'missing';
       }
       return 'unknown';

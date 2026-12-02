@@ -898,7 +898,12 @@ import {
 import { ProgramStatusFramingStream } from './utils/program-status-parser.js';
 import { programStatusRelayLaunch, type ProgramStatusRelayLaunchReceipt } from './core/program-status-relay-launch.js';
 import { nativeStatusRelayAvailable } from './core/native-program-status-relay.js';
-import { captureNativeStatusRelayWitness } from './core/native-status-relay-witness.js';
+import {
+  captureNativeStatusRelayWitness,
+  nativeStatusRelayWitnessMatchesTarget,
+  nativeStatusRelayWitnessStillLive,
+  verifyNativeStatusRelayWitness,
+} from './core/native-status-relay-witness.js';
 import { resolveTmuxSocketRoot } from './adapters/backend/tmux-socket-root.js';
 import type { NativeStatusRelayWitness } from './types.js';
 import {
@@ -39603,6 +39608,8 @@ async function spawnCliBody(
   // pre-isolation session leaves the shared default server at its next spawn.
   let resolvedTmuxSocketName: string | undefined;
   const preferredTmuxSocket = preferredManagedTmuxSocket();
+  const nativeRelayOwner = { larkAppId: cfg.larkAppId, sessionId: cfg.sessionId, target: cfg.persistentBackendTarget };
+  let verifiedNativeRelayReattach: NativeStatusRelayWitness | undefined;
   // Frozen hc existence decision on the terminal resolveHcBackendGate froze
   // into cfg.persistentBackendTarget; same reattach bias and teardown refresh
   // as tmux.
@@ -39618,7 +39625,27 @@ async function spawnCliBody(
       // load-starved) functional probe gate a live pane with the misleading
       // "tmux 不可用 / install tmux" card. Retry only the indeterminate answer.
       const tmuxSessionName = TmuxBackend.sessionName(cfg.sessionId);
-      const placement = resolveManagedTmuxPlacement({
+      const savedRelay = effectiveCliId === 'claude-code' ? cfg.nativeStatusRelayWitness : undefined;
+      if (savedRelay && (!nativeStatusRelayWitnessMatchesTarget(savedRelay, nativeRelayOwner)
+        || savedRelay.route.sessionName !== tmuxSessionName)) {
+        throw new Error('Native tmux relay checkpoint no longer matches the recorded session route');
+      }
+      const savedRelaySocket = savedRelay?.route.socketPath;
+      if (savedRelay && verifyNativeStatusRelayWitness(savedRelay, nativeRelayOwner)) {
+        verifiedNativeRelayReattach = savedRelay;
+        deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: savedRelay.relay.pid };
+      } else if (savedRelaySocket) {
+        // Only absence on the recorded socket permits a new launch. Looking
+        // for this name on other servers could select an unrelated pane.
+        if (TmuxBackend.probeSessionAtSocket(tmuxSessionName, savedRelaySocket) !== 'missing'
+          || TmuxBackend.probeSessionForLaunch(tmuxSessionName, preferredTmuxSocket) !== 'missing') {
+          throw new Error('Could not revalidate the recorded native tmux pane; leaving the session in place');
+        }
+      }
+      const placement = savedRelay ? {
+        socketName: verifiedNativeRelayReattach ? recordedTmuxSocket(cfg.persistentBackendTarget) : preferredTmuxSocket,
+        probe: verifiedNativeRelayReattach ? 'exists' as const : 'missing' as const,
+      } : resolveManagedTmuxPlacement({
         recordedSocketName: recordedTmuxSocket(cfg.persistentBackendTarget),
         preferred: preferredTmuxSocket,
         probe: socketName => {
@@ -39668,7 +39695,10 @@ async function spawnCliBody(
       // (77/127) are reported there as well. The notice gates nothing.
       if (!hasLoggedTmuxVersionSelfCheck) {
         const clientVersion = resolveTmuxVersionAtSessionBoundary();
-        const tmuxVersion = serverTmuxVersion(tmuxSocketArgs(resolvedTmuxSocketName), clientVersion);
+        const socketArgs = verifiedNativeRelayReattach
+          ? ['-S', verifiedNativeRelayReattach.route.socketPath]
+          : tmuxSocketArgs(resolvedTmuxSocketName);
+        const tmuxVersion = serverTmuxVersion(socketArgs, clientVersion);
         const vlabel = tmuxVersion ? `${tmuxVersion.major}.${tmuxVersion.minor}` : 'unknown';
         // Surface the upgrade window explicitly: old server still answering
         // the socket while a newer binary sits on PATH.
@@ -40412,8 +40442,9 @@ async function spawnCliBody(
             ? persistentReattachBias(resolvedHcSessionProbe)
             : undefined,
     tmuxSocketName: persistentReattachBias(resolvedTmuxSessionProbe) ? resolvedTmuxSocketName : preferredTmuxSocket,
-    // Only strict workers pin an absolute root. Persist it with the existing
-    // target so daemon workerless probe/kill uses explicit -S on the SAME server.
+    nativeStatusRelayWitness: resolvedTmuxSessionProbe === 'exists' ? verifiedNativeRelayReattach : undefined,
+    // Strict workers and fresh native relays persist their absolute root for
+    // daemon-side probes. A verified reattach keeps its whole recorded target.
     tmuxSocketRoot: effectiveBackend === 'tmux' && cfg.cliId === 'claude-code'
       && !cfg.adoptMode && !persistentReattachBias(resolvedTmuxSessionProbe)
       && nativeStatusRelayAvailable() && process.env.BOTMUX_PROGRAM_STATUS_RELAY !== '0'
@@ -40451,6 +40482,16 @@ async function spawnCliBody(
   isTmuxMode = selectedBackend.isTmuxMode;
   isPipeMode = selectedBackend.isPipeMode;
   backend = selectedBackend.backend;
+  const retireVerifiedNativeRelay = (): boolean => {
+    if (!verifiedNativeRelayReattach || !selectedBackend.isReattach
+      || selectedBackend.persistentBackendTarget !== nativeRelayOwner.target) return false;
+    if (!(selectedBackend.backend instanceof TmuxPipeBackend)
+      || !verifyNativeStatusRelayWitness(verifiedNativeRelayReattach, nativeRelayOwner)) {
+      throw new Error('Could not verify the native tmux pane for retirement');
+    }
+    selectedBackend.backend.destroySession();
+    return true;
+  };
   /**
    * Liveness of a persistent pane this spawn has just killed (or is about to
    * re-check after a kill) — the one entry every kill-then-confirm site below
@@ -40464,7 +40505,9 @@ async function spawnCliBody(
   const probePaneAfterKill = (name: string, target: PersistentBackendTarget | undefined): SessionProbe => (
     effectiveBackendType === 'zmx'
       ? probeOwnedZmxSession(name, cfg.sessionId, undefined, resolvedZmxSocketDir).probe
-      : (target
+      : (verifiedNativeRelayReattach && target === nativeRelayOwner.target
+        ? TmuxBackend.probeSessionAtSocket(name, verifiedNativeRelayReattach.route.socketPath)
+        : target
         ? probePersistentBackendTargetAfterKill(target)
         : probePersistentSession(effectiveBackendType as PersistentBackendType, name))
   );
@@ -40920,10 +40963,9 @@ async function spawnCliBody(
           // ownership check stricter than the name+label check.
           if (effectiveBackendType === 'zmx') {
             ZmxBackend.killManagedSession(staleSessionName, cfg.sessionId, resolvedZmxSessionPid, zmxEnv(process.env, resolvedZmxSocketDir));
-          } else if (stalePersistentTarget) {
-            killPersistentBackendTarget(stalePersistentTarget, cfg.sessionId);
-          } else {
-            killPersistentSession(effectiveBackendType as PersistentBackendType, staleSessionName, cfg.sessionId);
+          } else if (!retireVerifiedNativeRelay()) {
+            if (stalePersistentTarget) killPersistentBackendTarget(stalePersistentTarget, cfg.sessionId);
+            else killPersistentSession(effectiveBackendType as PersistentBackendType, staleSessionName, cfg.sessionId);
           }
         } catch (e) {
           throw new Error(`[read-isolation] refusing to start session ${cfg.sessionId}: could not kill stale persistent pane (${(e as Error).message})`);
@@ -41125,10 +41167,9 @@ async function spawnCliBody(
           resolvedZmxSessionPid,
           zmxEnv(process.env, resolvedZmxSocketDir),
         );
-      } else if (persistentTarget) {
-        killPersistentBackendTarget(persistentTarget, cfg.sessionId);
-      } else {
-        killPersistentSession(persistentBackendType, persistentSessionName, cfg.sessionId);
+      } else if (!retireVerifiedNativeRelay()) {
+        if (persistentTarget) killPersistentBackendTarget(persistentTarget, cfg.sessionId);
+        else killPersistentSession(persistentBackendType, persistentSessionName, cfg.sessionId);
       }
       // Confirm the stale pane is really gone before re-selecting. Re-selection
       // below decides reattach-vs-fresh from this probe, so an unconfirmed kill
@@ -41139,10 +41180,13 @@ async function spawnCliBody(
       // mid-exit 'unknown' already reads as gone here — nothing to re-ask.
       const postKillProbe = effectiveBackendType === 'zmx'
         ? probeOwnedZmxSession(persistentSessionName, cfg.sessionId, undefined, resolvedZmxSocketDir).probe
-        : (persistentTarget
+        : (verifiedNativeRelayReattach && persistentTarget === nativeRelayOwner.target
+          ? TmuxBackend.probeSessionAtSocket(persistentSessionName, verifiedNativeRelayReattach.route.socketPath)
+          : persistentTarget
           ? probePersistentBackendTarget(persistentTarget)
           : probePersistentSession(persistentBackendType, persistentSessionName));
-      if (shouldRejectPersistentPostKillProbe(persistentBackendType, postKillProbe)) {
+      if ((verifiedNativeRelayReattach && persistentTarget === nativeRelayOwner.target && postKillProbe !== 'missing')
+        || shouldRejectPersistentPostKillProbe(persistentBackendType, postKillProbe)) {
         throw new Error(
           `[mcp-gateway] refusing to start session ${cfg.sessionId}: ` +
           `could not confirm stale ${effectiveBackendType} pane termination`,
@@ -41187,10 +41231,9 @@ async function spawnCliBody(
           resolvedZmxSessionPid,
           zmxEnv(process.env, resolvedZmxSocketDir),
         );
-      } else if (persistentTarget) {
-        killPersistentBackendTarget(persistentTarget, cfg.sessionId);
-      } else {
-        killPersistentSession(persistentBackendType, staleName, cfg.sessionId);
+      } else if (!retireVerifiedNativeRelay()) {
+        if (persistentTarget) killPersistentBackendTarget(persistentTarget, cfg.sessionId);
+        else killPersistentSession(persistentBackendType, staleName, cfg.sessionId);
       }
     } catch (err: any) {
       throw new Error(`${refusal}: could not kill stale pane (${err?.message ?? err})`);
@@ -44526,6 +44569,15 @@ async function spawnCliBody(
   // shared Herdr agent could be created but the daemon still knew only bmx-*.
   // A failed spawn leaving an intent stamp is safe: lifecycle probes see the
   // missing agent and close/cold-resume instead of leaking an untracked pane.
+  const pinnedNativeRelay = willReattachPersistent && selectedBackend.persistentBackendTarget === nativeRelayOwner.target
+    ? verifiedNativeRelayReattach : undefined;
+  if (pinnedNativeRelay) {
+    if (!verifyNativeStatusRelayWitness(pinnedNativeRelay, nativeRelayOwner)) {
+      throw new Error('The recorded native tmux pane changed before reattachment');
+    }
+  } else if (verifiedNativeRelayReattach && deferredNativeRelayOwnership?.generation === spawnGeneration) {
+    deferredNativeRelayOwnership = undefined;
+  }
   cfg.persistentBackendTarget = selectedBackend.persistentBackendTarget;
   if (lastInitConfig) {
     lastInitConfig.persistentBackendTarget = selectedBackend.persistentBackendTarget;
@@ -45379,13 +45431,18 @@ async function spawnCliBody(
   }
   const relayMayFrontPane = effectiveBackendType === 'tmux'
     || (programStatusRelayLaunched && !actuallyReattachedPersistent);
-  const launchedLayerCount = (programStatusRelayLaunched && !actuallyReattachedPersistent ? 1 : 0)
+  const reattachedNativeRelay = actuallyReattachedPersistent ? pinnedNativeRelay : undefined;
+  const launchedLayerCount = (reattachedNativeRelay || (programStatusRelayLaunched && !actuallyReattachedPersistent) ? 1 : 0)
     + (scopePayloadLauncherActive ? 1 : 0);
   const unwrapLaunchLayers = (pid: number): UnwrappedLaunchLayers =>
-    unwrapBotmuxLaunchLayers(pid, { relay: relayMayFrontPane });
+    unwrapBotmuxLaunchLayers(pid, {
+      relay: relayMayFrontPane,
+      ...(reattachedNativeRelay ? { probes: { isNativeStatusRelay: candidate => candidate === reattachedNativeRelay.relay.pid
+        && nativeStatusRelayWitnessStillLive(reattachedNativeRelay) } } : {}),
+    });
   const launchPanePid = backend.getChildPid?.();
   const initialLaunchLayers = launchPanePid && relayMayFrontPane ? unwrapLaunchLayers(launchPanePid) : undefined;
-  const expectsNativeRelay = programStatusRelayLaunched && !actuallyReattachedPersistent && nativeStatusRelayAvailable();
+  const expectsNativeRelay = !!reattachedNativeRelay || (programStatusRelayLaunched && !actuallyReattachedPersistent && nativeStatusRelayAvailable());
   let sawNativeRelay = false;
   const deferInitialRelayOwnership = (panePid: number | null | undefined, resolved?: UnwrappedLaunchLayers): boolean => {
     sawNativeRelay ||= resolved?.nativeRelay !== undefined;
@@ -45846,7 +45903,8 @@ async function spawnCliBody(
     const backendAtStart = backend;
     const paneBirth = relayOwnership && readProcessStartIdentity(panePid);
     const paneStillCurrent = (): boolean => !!paneBirth && backend === backendAtStart
-      && cliSpawnGeneration === spawnGeneration && readProcessStartIdentity(panePid) === paneBirth;
+      && cliSpawnGeneration === spawnGeneration && readProcessStartIdentity(panePid) === paneBirth
+      && (!reattachedNativeRelay || nativeStatusRelayWitnessStillLive(reattachedNativeRelay));
     let loggedUnknown = false;
     let resolved = relayOwnership || !initial ? unwrapLaunchLayers(panePid) : initial;
     const canBind = (): boolean => {
@@ -45856,11 +45914,18 @@ async function spawnCliBody(
         loggedUnknown = true;
         log('[program-status] native relay image unverified; keeping the pane alive without CLI PID ownership. Drain it with the launch build before switching.');
       }
-      return paneStillCurrent() && canBindDeferredRelayPayload(resolved, sawNativeRelay, launchedLayerCount);
+      return paneStillCurrent() && canBindDeferredRelayPayload(resolved, sawNativeRelay || !!reattachedNativeRelay, launchedLayerCount);
     };
     const bind = (): boolean => {
       if (!canBind()) return false;
       if (!relayOwnership) { bindLaunchPayload(resolved, panePid); return true; }
+      if (reattachedNativeRelay) {
+        if (!verifyNativeStatusRelayWitness(reattachedNativeRelay, nativeRelayOwner)) return false;
+        // The full route and mapped-image check can take time. Re-walk the
+        // chain before attesting the payload selected before that check.
+        const live = unwrapLaunchLayers(panePid);
+        if (live.pid !== resolved.pid || !canBindDeferredRelayPayload(live, true, launchedLayerCount)) return false;
+      }
       const payloadBirth = readProcessStartIdentity(resolved.pid);
       if (!payloadBirth || !paneStillCurrent() || deferredNativeRelayOwnership !== relayOwnership) return false;
       // Only the receipt of this fresh managed creation can mint a durable
