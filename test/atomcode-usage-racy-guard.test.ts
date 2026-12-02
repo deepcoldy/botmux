@@ -492,4 +492,89 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     expect(found).toBe(indexPathB);
     expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
   });
+
+  it('a changed directory stamp does not inherit the old entry seal; new stamp starts unsealed', () => {
+    // R6 blocker 1: after the sessions/ stamp changes A -> B, the post-readdir
+    // seal must not inherit the OLD entry's verifiedMono (which would seal B
+    // immediately). A same-stamp rename under B must then force a rescan.
+    const t0 = 13_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    const stampA = BigInt(Date.parse('2026-12-02T15:00:00Z')) * 1_000_000n + 111_111_111n;
+    const stampB = BigInt(Date.parse('2026-12-02T15:01:00Z')) * 1_000_000n + 222_222_222n;
+    ctrl.pinSessionsDirStats = true;
+    ctrl.dirStampNs = stampA;
+
+    const sessionsDir = join(root, 'sessions');
+    const bucketA = join(sessionsDir, 'bucket-a');
+    const bucketB = join(sessionsDir, 'bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    const indexPathA = join(bucketA, `${NATIVE_ID}.index`);
+    const indexPathB = join(bucketB, `${NATIVE_ID}.index`);
+    writeFileSync(indexPathA, JSON.stringify(indexDocument(10)));
+
+    // Cold scan under stamp A: unsealed.
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    // Stamp changes to B after the horizon; the rescan must build an unsealed
+    // entry for B (R6 wrongly inherited A's age and sealed B immediately).
+    ctrl.dirStampNs = stampB;
+    mono = t0 + 3_000;
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    // Same stamp B across a rename, shortly after: a sealed B would serve the
+    // stale bucket list stat-only and resolve null.
+    mono = t0 + 3_100;
+    renameSync(bucketA, bucketB);
+    ctrl.sessionsReaddirCalls = 0;
+    const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
+    expect(found).toBe(indexPathB);
+    expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
+  });
+
+  it('a sealed file unseals after a young wall-rollback digest match, so a later overwrite is re-parsed', () => {
+    // R6 blocker 2: a sealed entry whose wall clock rolls back triggers a
+    // digest verification; if that verification is young (mono age < horizon)
+    // the entry must be unsealed, otherwise a subsequent same-stamp overwrite
+    // is served stat-only as stale content.
+    const wall0 = alignedTime('2026-12-02T16:00:00Z', 1000);
+    vi.useFakeTimers();
+    vi.setSystemTime(wall0);
+    const t0 = 14_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    const fineStamp = BigInt(wall0) * 1_000_000n + 222_333_444n;
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = fineStamp;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    // Post-horizon verification seals the entry.
+    mono = t0 + 3_000;
+    vi.setSystemTime(wall0 + 3_000);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+    // Sealed stat-only observation.
+    ctrl.readSyncCalls = 0;
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBe(0);
+
+    // Partial wall rollback + only 100 ms monotonic advance: digest matches
+    // unchanged content but the verification is young -> must unseal.
+    mono = t0 + 3_100;
+    vi.setSystemTime(wall0 + 2_100);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    // Same new stability period: same-stamp same-size overwrite 10 -> 20.
+    writeTokens(20);
+    ctrl.readSyncCalls = 0;
+    const got = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(got?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
 });

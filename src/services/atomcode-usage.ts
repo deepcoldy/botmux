@@ -466,7 +466,13 @@ function listSessionBucketsCached(
     }
     buckets.push(entry.name);
   }
-  const sealed = shouldSealAfterVerification(cached, nowMono);
+  // Seal inheritance is valid only when the current stamp is the same one the
+  // cached entry was verified against. A changed stamp must start unsealed so
+  // its first post-horizon observation still rescans instead of inheriting
+  // the old stamp's verification age and being sealed immediately.
+  const sealed = cached !== undefined
+    && dirStampsEqual(cached.stamp, stamp)
+    && shouldSealAfterVerification(cached, nowMono);
   setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, {
     stamp,
     buckets,
@@ -859,9 +865,12 @@ function readAtomcodeIndexEntry(
       && previous.contentDigest !== undefined
       && previous.contentDigest.equals(digest)
     ) {
-      // This successful verification may be the post-horizon check that seals
-      // the stamp for later stat-only reuse.
-      if (shouldSealAfterVerification(previous, nowMono)) previous.sealed = true;
+      // Recompute the seal state from this verification using the entry's
+      // previous verification time (verifiedMono is refreshed below). A young
+      // verification — e.g. after a wall rollback on an otherwise sealed
+      // entry — unseals the stamp so the next hit keeps verifying; only a
+      // post-horizon verification seals it.
+      previous.sealed = shouldSealAfterVerification(previous, nowMono);
       previous.at = now;
       previous.wallMs = now;
       previous.verifiedMono = nowMono;
