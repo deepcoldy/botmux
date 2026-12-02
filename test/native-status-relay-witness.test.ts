@@ -51,7 +51,7 @@ function durable(): NativeStatusRelayWitness {
 
 function answer(witness: NativeStatusRelayWitness, overrides: unknown[] = []): string {
   const { route } = witness;
-  return [0, relay.pid, route.paneId, route.serverPid, route.sessionId, route.sessionName, route.socketPath]
+  return [0, relay.pid, route.paneId, route.serverPid, route.sessionId, route.sessionName, '3.4', route.socketPath]
     .map((field, index) => overrides[index] ?? field).join('|') + '\n';
 }
 
@@ -108,7 +108,9 @@ describe('native relay witness', () => {
     expect(nativeStatusRelayWitnessMatchesTarget({ ...witness, command: 'unrelated' }, owner)).toBe(false);
     expect(nativeStatusRelayWitnessMatchesTarget(witness, { ...owner, sessionId: 'different' })).toBe(false);
     expect(nativeStatusRelayWitnessMatchesTarget(witness, { ...owner, target: { ...owner.target, socketName: 'other' } })).toBe(false);
-    vi.mocked(execFileSync).mockReturnValue(answer(witness, ['', '', '', 112, '', '', witness.route.socketPath]));
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, ['', '', '', 112, '', '']));
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
+    vi.mocked(execFileSync).mockReturnValue(answer(witness, [0, 114, '%7', 112, '$5', witness.route.sessionName, '3.1c']));
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
     vi.mocked(execFileSync).mockReturnValue(answer(witness));
     expect(verifyNativeStatusRelayWitness({ ...witness, bootId: '11110000-0000-0000-0000-000000000000' }, owner)).toBe(false);

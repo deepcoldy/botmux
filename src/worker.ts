@@ -885,7 +885,7 @@ import type {
   SessionProbe,
   SessionShutdownDetachResult,
 } from './adapters/backend/types.js';
-import { tmuxEnv, probeTmuxFunctionalWithRetry, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion, tmuxSupportsRemainOnExitFailed } from './setup/ensure-tmux.js';
+import { tmuxEnv, probeTmuxFunctionalWithRetry, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion, tmuxSupportsRemainOnExitFailed, tmuxVersionAtLeast } from './setup/ensure-tmux.js';
 import { probeZmxRuntime, zmxEnv } from './setup/ensure-zmx.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { herdrConfigForSession } from './adapters/backend/types.js';
@@ -39633,6 +39633,10 @@ async function spawnCliBody(
       }
       const savedRelaySocket = savedRelay?.route.socketPath;
       if (savedRelay && verifyNativeStatusRelayWitness(savedRelay, nativeRelayOwner)) {
+        const clientVersion = resolveTmuxVersionAtSessionBoundary();
+        if (!tmuxVersionAtLeast(clientVersion, 3, 2)) {
+          throw new Error('The recorded native tmux pane requires tmux 3.2 or newer for exact recovery');
+        }
         verifiedNativeRelayReattach = savedRelay;
         deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: savedRelay.relay.pid };
       } else if (savedRelaySocket) {
@@ -45951,6 +45955,7 @@ async function spawnCliBody(
         && programStatusRelayReceipt && backend instanceof TmuxPipeBackend
         ? backend.getCreatedPaneIdentity() : undefined;
       const witness = created?.panePid === panePid && programStatusRelayReceipt
+        && tmuxVersionAtLeast(resolveTmuxVersionAtSessionBoundary(), 3, 2)
         ? captureNativeStatusRelayWitness(
             { larkAppId: cfg.larkAppId, sessionId: cfg.sessionId, target: selectedBackend.persistentBackendTarget },
             created, programStatusRelayReceipt,

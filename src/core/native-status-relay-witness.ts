@@ -3,7 +3,7 @@ import { isAbsolute, normalize } from 'node:path';
 import { normaliseTmuxSocketName } from '../adapters/backend/tmux-socket.js';
 import { tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
-import { tmuxEnv } from '../setup/ensure-tmux.js';
+import { parseTmuxVersion, tmuxEnv, tmuxVersionAtLeast } from '../setup/ensure-tmux.js';
 import type { NativeStatusRelayWitness } from '../types.js';
 import { isLinuxZombie, readLinuxBootIdentity, readProcessStartIdentity } from '../utils/process-identity.js';
 import {
@@ -31,7 +31,7 @@ const tmuxPaneIdPattern = /^%\d{1,10}$/;
 // tmux can replace control characters in display-message formats with `_`
 // under a different locale. Use printable separators and keep the socket
 // path as a single suffix so it can contain the separator itself.
-const paneFormat = '#{pane_dead}|#{pane_pid}|#{pane_id}|#{pid}|#{session_id}|#{session_name}|#{socket_path}';
+const paneFormat = '#{pane_dead}|#{pane_pid}|#{pane_id}|#{pid}|#{session_id}|#{session_name}|#{version}|#{socket_path}';
 
 function isStringMatching(value: unknown, pattern: RegExp): value is string {
   return typeof value === 'string' && pattern.test(value);
@@ -101,10 +101,11 @@ function readPane(socketPath: string, paneId: string): { route: Omit<Route, 'ser
     const socketSuffix = `|${socketPath}`;
     if (!out.endsWith(socketSuffix)) return undefined;
     const fields = out.slice(0, -socketSuffix.length).split('|');
-    if (fields.length !== 6) return undefined;
-    const [dead, pidText, reportedPane, serverPidText, sessionId, sessionName] = fields;
+    if (fields.length !== 7) return undefined;
+    const [dead, pidText, reportedPane, serverPidText, sessionId, sessionName, version] = fields;
     if (dead !== '0' || reportedPane !== paneId || !tmuxSessionIdPattern.test(sessionId)
-      || !positiveDecimal.test(pidText) || !positiveDecimal.test(serverPidText)) return undefined;
+      || !positiveDecimal.test(pidText) || !positiveDecimal.test(serverPidText)
+      || !tmuxVersionAtLeast(parseTmuxVersion(version), 3, 2)) return undefined;
     const pid = Number(pidText);
     const serverPid = Number(serverPidText);
     if (!isPid(pid) || !isPid(serverPid)) return undefined;
