@@ -50,6 +50,7 @@ import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
 import { sessionLarkToolBound } from './lark-tool-binding.js';
 import { deliverAuthLink } from './auth-link-delivery.js';
+import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { askPlatformToAuthorize } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
@@ -5456,6 +5457,7 @@ export async function handleCommand(
           replyInPlace: content => sessionReply(rootId, content),
           sendDirect: (openId, content) => sendUserMessage(botCfg2.larkAppId, openId, content),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
+          outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, loginOpenId),
           locale: loc,
           privateCommand,
         });
@@ -5903,6 +5905,7 @@ export async function handleCommand(
             text: loginPromptLines(authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
             replyInPlace: content => sessionReply(rootId, content),
             sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
+            outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
             locale: loc,
             privateCommand: '/subscribe-lark-doc',
           });

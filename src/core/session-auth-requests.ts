@@ -29,7 +29,7 @@ export interface SessionAuthRequest {
   /** Session/app liveness used to keep or retire the daemon-side background poll. */
   isValid: () => boolean;
   /** Confirmed private delivery; absent while sending (or for inline requests). */
-  delivery?: 'dm' | 'ephemeral';
+  delivery?: 'dm' | 'ephemeral' | 'platform_dm';
   status: 'pending' | 'ready' | 'failed';
   expiresAt: number;
   poll: SessionAuthPoll;

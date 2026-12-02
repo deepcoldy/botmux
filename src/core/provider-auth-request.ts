@@ -29,8 +29,8 @@ export type ProviderAuthStatus = 'ready' | 'delivered' | 'pending' | 'undelivera
 
 export interface ProviderAuthResult {
   status: ProviderAuthStatus;
-  /** `platform_dm`: the platform's own bot sent the person its authorization card. */
-  delivery?: AuthLinkDelivery | 'platform_dm';
+  /** `platform_dm`: the platform's own bot sent the person its authorization card or this bot's link. */
+  delivery?: AuthLinkDelivery;
   /** For the agent. Never carries the link. */
   message: string;
 }
@@ -74,7 +74,7 @@ export function meegoLoginCommand(tenant?: MeegoTenant): string {
   return tenant ? `/login meego ${tenant}` : '/login meego';
 }
 
-const recent = new Map<string, { at: number; reached: boolean }>();
+const recent = new Map<string, { at: number; status: 'pending' | 'undeliverable' | 'out_of_range' }>();
 
 export async function requestProviderAuth(
   input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
@@ -154,14 +154,14 @@ export async function offerSharedLoginConsent(
   const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
-    return last.reached
+    return last.status === 'pending'
       ? { status: 'pending', message: t('provider_auth.consent_pending', vars, locale) }
       : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) };
   }
-  const claimed = { at: now(), reached: true };
+  const claimed = { at: now(), status: 'pending' as const };
   recent.set(key, claimed);
   const delivery = await consent.offer();
-  if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, reached: delivery !== 'failed' });
+  if (recent.get(key) === claimed) recent.set(key, { at: claimed.at, status: delivery === 'failed' ? 'undeliverable' : 'pending' });
   return delivery === 'failed'
     ? { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) }
     : { status: 'delivered', delivery, message: t('provider_auth.consent_delivered', vars, locale) };
@@ -189,14 +189,17 @@ export async function deliverProviderLink(
   const key = JSON.stringify([link.authUrl, tenant ?? '', openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
-    return last.reached
+    if (last.status === 'out_of_range') {
+      return { status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) };
+    }
+    return last.status === 'pending'
       ? { status: 'pending', message: t('provider_auth.pending', vars, locale) }
       : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
   }
   const at = now();
   for (const [k, v] of recent) if (at - v.at >= LINK_RESEND_MS) recent.delete(k);
   // Claimed before sending, so refusals that arrive while it goes out wait for it.
-  const claimed = { at, reached: true };
+  const claimed = { at, status: 'pending' as const };
   recent.set(key, claimed);
   const delivery = await deps.deliver(link.text, link.command);
   if (delivery === 'cancelled_before_write') {
@@ -205,18 +208,20 @@ export async function deliverProviderLink(
     // A delivery that outlived its claim must not overwrite a newer attempt.
     // dm_failed is also used for unknown post-write outcomes, so it never
     // proves that releasing the claim would be safe.
-    recent.set(key, { at, reached: delivery !== 'dm_failed' });
+    recent.set(key, { at, status: delivery === 'out_of_range' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
   }
   if (provider === 'meego' && link.deliveryId
-    && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral')) {
+    && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
     deps.meegoLinkDelivered?.(link.deliveryId);
   }
   switch (delivery) {
     case 'inline': return { status: 'delivered', delivery, message: t('provider_auth.delivered_inline', vars, locale) };
     case 'dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_dm', vars, locale) };
     case 'ephemeral': return { status: 'delivered', delivery, message: t('provider_auth.delivered_ephemeral', vars, locale) };
+    case 'platform_dm': return { status: 'delivered', delivery, message: t('provider_auth.delivered_platform', vars, locale) };
     case 'cancelled_before_write':
     case 'dm_failed': return { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) };
+    case 'out_of_range': return { status: 'undeliverable', delivery, message: t('provider_auth.out_of_range', vars, locale) };
   }
 }
 

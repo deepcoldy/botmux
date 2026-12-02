@@ -105,7 +105,8 @@ describe('requestProviderAuth — Meego', () => {
     expect(r.message).not.toMatch(/https?:\/\//);
   });
 
-  it('confirms requester consent only after a private Meego link write succeeds', async () => {
+  it.each(['inline', 'dm', 'ephemeral', 'platform_dm'] as const)('confirms requester consent after a Meego link write succeeds via %s', async outcome => {
+    delivery = outcome;
     await ask('meego');
     expect(deps.meegoLinkDelivered).toHaveBeenCalledExactlyOnceWith('delivery-proof-1');
 
@@ -114,7 +115,7 @@ describe('requestProviderAuth — Meego', () => {
   });
 
   it('does not confirm a Meego link that failed or was cancelled before writing', async () => {
-    for (const outcome of ['dm_failed', 'cancelled_before_write'] as const) {
+    for (const outcome of ['dm_failed', 'out_of_range', 'cancelled_before_write'] as const) {
       __resetProviderAuthForTest();
       deps.deliver.mockClear();
       vi.mocked(deps.meegoLinkDelivered!).mockClear();
@@ -122,6 +123,18 @@ describe('requestProviderAuth — Meego', () => {
       expect((await ask('meego')).status).toBe('undeliverable');
       expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(['meego', 'bytedcli'] as const)('keeps the availability refusal for repeated %s requests', async provider => {
+    delivery = 'out_of_range';
+    const first = await ask(provider);
+    expect(first).toMatchObject({ status: 'undeliverable', delivery: 'out_of_range' });
+    expect(await ask(provider)).toEqual(first);
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+    clock += LINK_RESEND_MS;
+    delivery = 'platform_dm';
+    expect(await ask(provider)).toMatchObject({ status: 'delivered', delivery: 'platform_dm' });
+    expect(deps.deliver).toHaveBeenCalledTimes(2);
   });
 
   it('a burst of refused commands sends the link once; it goes again after a while', async () => {
