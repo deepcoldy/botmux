@@ -409,16 +409,16 @@ async function isRealDirectoryAsync(path: string): Promise<boolean> {
 async function readRegularFileBoundedAsync(
   path: string,
   maxBytes: number,
-  skipDirCheck = false,
 ): Promise<string | null> {
   let handle: fs.FileHandle | undefined;
   try {
-    if (!skipDirCheck) {
-      const bucketDir = dirname(path);
-      const sessionsDir = dirname(bucketDir);
-      if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
-        return null;
-      }
+    // Re-validate the path's directory components immediately before open on
+    // EVERY read: a bucket directory swapped to a symlink after an earlier check
+    // must not be trusted (O_NOFOLLOW only guards the final file component).
+    const bucketDir = dirname(path);
+    const sessionsDir = dirname(bucketDir);
+    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+      return null;
     }
     handle = await fs.open(
       path,
@@ -455,16 +455,16 @@ type EventsAdoptInspection =
  *  its cleaned text as the fallback title. */
 async function inspectAtomcodeEventsForAdopt(
   eventsPath: string,
-  skipDirCheck = false,
 ): Promise<EventsAdoptInspection> {
   let handle: fs.FileHandle | undefined;
   try {
-    if (!skipDirCheck) {
-      const bucketDir = dirname(eventsPath);
-      const sessionsDir = dirname(bucketDir);
-      if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
-        return { kind: 'skip' };
-      }
+    // Re-validate the directory components immediately before open on EVERY
+    // events read, so a bucket swapped to a parent symlink after the index
+    // read is rejected instead of escaping the sessions tree.
+    const bucketDir = dirname(eventsPath);
+    const sessionsDir = dirname(bucketDir);
+    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+      return { kind: 'skip' };
     }
     handle = await fs.open(
       eventsPath,
@@ -713,16 +713,11 @@ export async function discoverAtomcodeSessions(opts: {
   // specifically on `.events` stream reads. Processing batches strictly in
   // `orderedGroups` order preserves exact deterministic caps and results.
   const PHASE2_BATCH_SIZE = 12;
-  const verifiedBuckets = new Map<string, Promise<boolean>>();
+  // workingDir existence is memoized across groups sharing one cwd. The bucket
+  // real-directory verdict is deliberately NOT cached: each file reader
+  // re-validates the sessions/bucket path components immediately before open,
+  // so a bucket swapped to a parent symlink after an earlier check is rejected.
   const workingDirExists = new Map<string, Promise<boolean>>();
-  const checkBucketRealDir = (bucketDir: string): Promise<boolean> => {
-    let cached = verifiedBuckets.get(bucketDir);
-    if (!cached) {
-      cached = isRealDirectoryAsync(bucketDir);
-      verifiedBuckets.set(bucketDir, cached);
-    }
-    return cached;
-  };
   const checkWorkingDirExists = (workingDir: string): Promise<boolean> => {
     let cached = workingDirExists.get(workingDir);
     if (!cached) {
@@ -737,8 +732,7 @@ export async function discoverAtomcodeSessions(opts: {
   ): Promise<{ inspectedEvents: boolean; session: ResumableSession | null }> => {
     const parsedValid: Array<{ entry: RawIndexEntry; data: Record<string, unknown> }> = [];
     for (const entry of entries) {
-      if (!(await checkBucketRealDir(entry.bucketDir))) continue;
-      const raw = await readRegularFileBoundedAsync(entry.indexPath, MAX_ATOMCODE_INDEX_BYTES, true);
+      const raw = await readRegularFileBoundedAsync(entry.indexPath, MAX_ATOMCODE_INDEX_BYTES);
       if (!raw) continue;
       const parsed = parseAtomcodeIndexRecord(raw, entry.nativeId);
       if (!parsed) continue;
@@ -759,7 +753,7 @@ export async function discoverAtomcodeSessions(opts: {
     const workingDir = resumableWorkingDir(data);
     if (!workingDir) return { inspectedEvents: false, session: null };
 
-    const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath, true);
+    const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath);
     if (eventsResult.kind !== 'ok') return { inspectedEvents: true, session: null };
 
     if (!(await checkWorkingDirExists(workingDir))) return { inspectedEvents: true, session: null };

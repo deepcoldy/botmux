@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -989,5 +990,62 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
       limit: 20, dataDir: home, targetId: 'acp-demo', exclude: new Set(['acp-demo']),
     });
     expect(blocked).toEqual([]);
+  });
+
+  it('re-validates the bucket real directory before reading events (parent-symlink swap race)', async () => {
+    const home = process.env.ATOMCODE_HOME!;
+    const { promises: fsp } = await import('node:fs');
+    const bucketDir = join(home, 'sessions', 'bucket-race');
+    // Legitimate inside-session fixture (real bucket directory).
+    writeAtomcodeSession({
+      home,
+      bucket: 'bucket-race',
+      nativeId: 'race-victim',
+      indexOverrides: { updated_at: 50_000 },
+      userMessages: ['INSIDE_RACE_TITLE'],
+    });
+    // External bucket tree OUTSIDE the AtomCode sessions root, holding the
+    // swapped-in contents with the attacker-controlled title.
+    const outsideBucket = join(root, 'outside-evil', 'bucket-race');
+    mkdirSync(outsideBucket, { recursive: true });
+    writeFileSync(join(outsideBucket, 'race-victim.index'), JSON.stringify({
+      v: 1, id: 'race-victim', name: 'race-victim', user_renamed: false, ai_named: false,
+      owner: 'native', origin: 'manual', working_dir: workDir,
+      created_at: 1, updated_at: 2, turn_count: 1, message_count: 3,
+      turn_stats: [], format_version: 15,
+    }));
+    writeFileSync(join(outsideBucket, 'race-victim.events'), [
+      JSON.stringify({ header: { version: 15, id: 'race-victim', created_at: 1, cwd: workDir } }),
+      JSON.stringify({ seq: 1, event: { kind: 'user_message', turn: 1, text: 'OUTSIDE_AFTER_PARENT_SYMLINK_SWAP' } }),
+    ].join('\n') + '\n');
+
+    // Swap the real bucket dir for the outside symlink at the events-read
+    // directory re-check (the 2nd lstat of the bucket path; the 1st is the
+    // index-read check). A cached bucket verdict or a skipped per-open check
+    // would miss this and adopt the outside session.
+    const realLstat = fsp.lstat;
+    let bucketLstatCount = 0;
+    const lstatSpy = vi.spyOn(fsp, 'lstat');
+    lstatSpy.mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+      if (String(path) === bucketDir) {
+        bucketLstatCount += 1;
+        if (bucketLstatCount === 2) {
+          rmSync(bucketDir, { recursive: true, force: true });
+          symlinkSync(outsideBucket, bucketDir);
+        }
+      }
+      return (realLstat as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof fsp.lstat);
+    try {
+      const out = await discoverAtomcodeSessions({ limit: 20, dataDir: home, targetId: 'race-victim' });
+      // The parent-symlink swap must be rejected by the per-open real-dir
+      // check; no session from outside the sessions tree is adopted.
+      expect(out).toEqual([]);
+      // Positive control: the swap really fired during the scan.
+      expect(bucketLstatCount).toBeGreaterThanOrEqual(2);
+      expect(lstatSync(bucketDir).isSymbolicLink()).toBe(true);
+    } finally {
+      lstatSpy.mockRestore();
+    }
   });
 });
