@@ -207,14 +207,16 @@ describe('one Meego login per person across bots', () => {
     expect(existsSync(join(root(), ALICE_B))).toBe(false);
   });
 
-  it('a store with every tenant the person\'s has replaces it whole when newer', async () => {
+  it('a store with every tenant the person\'s has replaces it whole when newer on every shared profile', async () => {
     openIdLogin(ALICE_A, 'newer-default', 0, 1_800_000_000);
     openIdCredential(ALICE_A, 'credentials-dcar.enc', 'older-dcar', 0, 1_700_000_000);
     machineKey(ALICE_A, 'key-a');
     m.recordPerson(APP_A, ALICE_A, ALICE);
     const home = m.meegoHomeFor(ALICE_A);
 
-    openIdLogin(ALICE_B, 'older-default', 0, 1_700_000_000);
+    // The replacing store is at least as new on every shared profile and
+    // strictly newer on both, so the whole-store swap never downgrades.
+    openIdLogin(ALICE_B, 'older-default', 0, 1_800_000_100);
     openIdCredential(ALICE_B, 'credentials-dcar.enc', 'newer-dcar', 0, 1_800_000_001);
     machineKey(ALICE_B, 'key-b');
     m.recordPerson(APP_B, ALICE_B, ALICE);
@@ -223,6 +225,28 @@ describe('one Meego login per person across bots', () => {
     expect(keyAt(home)).toBe('key-b');
     expect(credentialAt(home)).toBe('older-default');
     expect(readFileSync(join(home, '.meegle', 'credentials-dcar.enc'), 'utf8')).toBe('newer-dcar');
+  });
+
+  it('keeps the newer person store when the legacy default is older despite an extra profile', async () => {
+    // Kimi R5 probe: current default is newer; legacy has an older default plus
+    // one extra older dcar. The old size/newest-OR rule let the legacy win and
+    // downgrade the current default. The corrected predicate must keep the
+    // person's whole store (and drop the un-mergeable legacy-only profile).
+    openIdLogin(ALICE_A, 'CURRENT_NEWER_DEFAULT', 0, 1_800_000_000);
+    machineKey(ALICE_A, 'key-a');
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.meegoHomeFor(ALICE_A);
+
+    openIdLogin(ALICE_B, 'LEGACY_OLDER_DEFAULT', 0, 1_700_000_000);
+    openIdCredential(ALICE_B, 'credentials-dcar.enc', 'legacy-extra-dcar', 0, 1_600_000_000);
+    machineKey(ALICE_B, 'key-b');
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.meegoHomeFor(ALICE_B);
+
+    expect(keyAt(home)).toBe('key-a');
+    expect(credentialAt(home)).toBe('CURRENT_NEWER_DEFAULT');
+    expect(existsSync(join(home, '.meegle', 'credentials-dcar.enc'))).toBe(false);
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
   });
 
   it('does not resurrect a revoked profile when another tenant has a post-logout login', async () => {

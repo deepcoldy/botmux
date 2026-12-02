@@ -87,8 +87,6 @@ function liveMeegoLogins(home: string, revokedAt: number): Map<string, number> {
   return logins;
 }
 
-const newestLogin = (logins: Map<string, number>): number => Math.max(-1, ...logins.values());
-
 /**
  * Move a login stored under one of the person's open_ids to their union_id.
  * Only the open_id's current epoch counts, and it lands in the person's current
@@ -114,10 +112,20 @@ function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
       // meegle encrypts the logins of a `.meegle` with the key kept beside them
       // (`.machine-key`, random per store): a credential file copied into
       // another store no longer authenticates. One store is kept whole. The
-      // open_id's replaces the person's when it has every profile the
-      // person's has and adds one or is newer.
-      if ([...current.keys()].every(profile => legacy.has(profile))
-        && (legacy.size > current.size || newestLogin(legacy) > newestLogin(current))) {
+      // open_id's store replaces the person's only when it covers every
+      // current profile without making any shared profile older, and it either
+      // adds a profile or has at least one strictly newer shared one — never
+      // downgrading a login the person already has.
+      const sharedProfiles = [...current.keys()].filter(profile => legacy.has(profile));
+      const coversAllCurrent = [...current.keys()].every(profile => legacy.has(profile));
+      const noSharedDowngrade = sharedProfiles.every(
+        profile => (legacy.get(profile) ?? Number.NEGATIVE_INFINITY) >= (current.get(profile) ?? Number.NEGATIVE_INFINITY),
+      );
+      const addsProfile = legacy.size > current.size;
+      const hasNewerShared = sharedProfiles.some(
+        profile => (legacy.get(profile) ?? Number.NEGATIVE_INFINITY) > (current.get(profile) ?? Number.NEGATIVE_INFINITY),
+      );
+      if (coversAllCurrent && noSharedDowngrade && (addsProfile || hasNewerShared)) {
         rmSync(home, { recursive: true, force: true });
         mkdirSync(personRoot, { recursive: true, mode: 0o700 });
         renameSync(legacyHome, home);
