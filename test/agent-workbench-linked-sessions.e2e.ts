@@ -74,6 +74,18 @@ describe('links to older Workbench sessions', () => {
     await page.goto(`${origin}/#/${route}/case-0`);
     await page.locator(title).getByText('Earlier release investigation', { exact: true }).waitFor({ timeout: 3500 });
     expect(queries).toEqual(['?view=board', '?view=single&sessionId=case-0']);
+    if (route === 'agent-workbench-dock') {
+      // The dock's action card follows the link, but the shared list must also
+      // scroll the resolved row into view instead of leaving it virtualized out.
+      const dockRow = page.locator('.wb-session-list .wb-session-row.is-selected')
+        .getByText('Earlier release investigation', { exact: true });
+      await dockRow.waitFor({ timeout: 3500 });
+      expect(await dockRow.evaluate(el => {
+        const row = el.getBoundingClientRect();
+        const list = el.closest('.wb-session-list')!.getBoundingClientRect();
+        return list.top <= row.top && row.bottom <= list.bottom;
+      })).toBe(true);
+    }
     if (route === 'agent-workbench' && process.env.BOTMUX_WORKBENCH_LINK_SCREENSHOT) {
       await page.screenshot({ path: process.env.BOTMUX_WORKBENCH_LINK_SCREENSHOT });
     }

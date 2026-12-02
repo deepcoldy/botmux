@@ -115,6 +115,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
       <WorkbenchSessionList
         sessions={props.sessions}
         selectedSessionId={selectedId}
+        linkedSessionId={props.linkedSession?.id}
         locale={props.locale}
         now={props.now}
         online={props.online}
