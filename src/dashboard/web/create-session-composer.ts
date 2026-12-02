@@ -89,7 +89,7 @@ export function insertImageMarkers(
 
 /** Map an offset in the original text through edits expressed in original
  * coordinates. Edits are applied in ascending order; offsets inside an edited
- * span map to the replacement boundary. */
+ * span map to the replacement boundary. Used for caret/mention offsets. */
 export function mapOffsetThroughEdits(offset: number, edits: readonly TextEdit[]): number {
   const sorted = [...edits].sort((a, b) => a.start - b.start);
   let shift = 0;
@@ -107,14 +107,9 @@ export function mapOffsetThroughEdits(offset: number, edits: readonly TextEdit[]
   return offset + shift;
 }
 
-/** Map marker ranges through one contiguous text edit (the common case for
- * typing, deletion, paste of plain text or mention insertion in a controlled
- * textarea). The edit span is recovered from the common prefix/suffix. */
-export function mapRangesThroughEdit(
-  oldText: string,
-  newText: string,
-  ranges: readonly TextRange[],
-): TextRange[] {
+/** Recover the single contiguous replacement between two text values (common
+ * prefix/suffix), which is how a controlled textarea edit appears. */
+export function recoverTextEdit(oldText: string, newText: string): TextEdit {
   let prefix = 0;
   const maxPrefix = Math.min(oldText.length, newText.length);
   while (prefix < maxPrefix && oldText[prefix] === newText[prefix]) prefix += 1;
@@ -126,58 +121,141 @@ export function mapRangesThroughEdit(
   ) {
     suffix += 1;
   }
-  const edit: TextEdit = {
+  return {
     start: prefix,
     end: oldText.length - suffix,
     replacement: newText.slice(prefix, newText.length - suffix),
   };
-  return ranges.map(range => ({
-    start: mapOffsetThroughEdits(range.start, [edit]),
-    end: mapOffsetThroughEdits(range.end, [edit]),
-  }));
 }
 
-/** Remove the specific marker occurrence owned by one attachment, identified by
- * its tracked range. User-typed text carrying the same label is a different
- * range and is never touched. The orphaned separator space is compacted with
- * the same word-protection rule as the previous string-based removal; the
- * remaining owned markers are renamed back to 1-based attachment order at their
- * current ranges. The returned mapper preserves caret and mention offsets
- * across the whole transformation. */
+/** Map a tracked marker range through one user edit while keeping the range
+ * attached to the marker's own characters. A range boundary has text affinity,
+ * unlike a caret offset: text inserted exactly at the range start sits BEFORE
+ * the marker, so the start moves past it; text inserted exactly at the range
+ * end sits AFTER the marker, so the end stays before it. Edits overlapping the
+ * marker itself map onto the replacement span; the removal path validates the
+ * marker text and releases ownership when the user edited the marker. */
+export function mapRangeThroughEdit(range: TextRange, edit: TextEdit): TextRange {
+  const delta = edit.replacement.length - (edit.end - edit.start);
+  if (edit.end <= range.start) {
+    // Edit wholly before the range (including a zero-length insertion at its
+    // start): shift both endpoints by the length delta.
+    return { start: range.start + delta, end: range.end + delta };
+  }
+  if (edit.start >= range.end) {
+    // Edit wholly after the range (including a zero-length insertion at its
+    // end): the marker characters do not move.
+    return { start: range.start, end: range.end };
+  }
+  if (range.start >= edit.start && range.end <= edit.end) {
+    // The whole marker span was replaced (selection plus typing/deletion): the
+    // tracked range now covers the replacement text; the ownership check at
+    // removal decides whether it is still the generated marker.
+    return { start: edit.start, end: edit.start + edit.replacement.length };
+  }
+  // Partial overlap: map endpoints with the generic offset mapper.
+  return {
+    start: mapOffsetThroughEdits(range.start, [edit]),
+    end: mapOffsetThroughEdits(range.end, [edit]),
+  };
+}
+
+/** Map marker ranges through one contiguous text edit (the common case for
+ * typing, deletion, plain-text paste or mention insertion in a controlled
+ * textarea). The edit span is recovered from the common prefix/suffix. */
+export function mapRangesThroughEdit(
+  oldText: string,
+  newText: string,
+  ranges: readonly TextRange[],
+): TextRange[] {
+  const edit = recoverTextEdit(oldText, newText);
+  return ranges.map(range => mapRangeThroughEdit(range, edit));
+}
+
+function findAllOccurrences(text: string, needle: string): Array<[number, number]> {
+  if (!needle) return [];
+  const out: Array<[number, number]> = [];
+  let from = 0;
+  for (;;) {
+    const index = text.indexOf(needle, from);
+    if (index < 0) return out;
+    out.push([index, index + needle.length]);
+    from = index + needle.length;
+  }
+}
+
+/** Build the deletion edit for one marker occurrence, compacting the separator
+ * space the marker insertion owns. Boundary orphan cleanup only consumes an
+ * ASCII space (the separator `insertImageMarkers` adds); it never eats a
+ * user-owned newline or tab. The middle rule drops the ASCII separator after
+ * the marker when both sides are whitespace (that separator sits between
+ * generated markers). */
+function markerDeletionEdit(text: string, start: number, end: number): TextEdit {
+  let delStart = start;
+  let delEnd = end;
+  const beforeChar = start > 0 ? text[start - 1] : undefined;
+  const afterChar = end < text.length ? text[end] : undefined;
+  const isWhitespace = (ch: string | undefined): boolean => ch !== undefined && /\s/u.test(ch);
+  if (isWhitespace(beforeChar) && afterChar === ' ') {
+    delEnd += 1;
+  } else if (beforeChar === ' ' && afterChar === undefined) {
+    delStart -= 1;
+  } else if (beforeChar === undefined && afterChar === ' ') {
+    delEnd += 1;
+  }
+  return { start: delStart, end: delEnd, replacement: '' };
+}
+
+/** Remove the marker occurrence owned by one attachment.
+ *
+ * Identity is the tracked range while the range still holds the attachment's
+ * current marker label (the precise path, which also disambiguates user-typed
+ * duplicate labels). If the range no longer holds the marker because the user
+ * replaced, edited or deleted it, the text is user-owned and is left untouched;
+ * for a cut/paste move the label still occurs exactly once and that occurrence
+ * is reconciled by label. Zero occurrences (replaced/deleted) or multiple
+ * occurrences (ambiguous user duplicates) delete no text.
+ *
+ * Surviving markers are renumbered only where their tracked range still holds
+ * their exact old label and the new label differs, so deleting one image's
+ * marker text never resurrects it through another image's reindex. The returned
+ * mapper preserves caret and mention offsets across the applied edits. */
 export function removeOwnedImageMarkers(args: {
   text: string;
   removedRange: TextRange;
+  removedMarker: string;
   remaining: ReadonlyArray<{ marker: string; range: TextRange }>;
   markerForIndex: (index: number) => string;
 }): {
   text: string;
   markers: Array<{ marker: string; range: TextRange }>;
   mapOffset: (offset: number) => number;
+  markerIntact: boolean;
 } {
-  const { text, removedRange, remaining, markerForIndex } = args;
+  const { text, removedRange, removedMarker, remaining, markerForIndex } = args;
   const edits: TextEdit[] = [];
-  let delStart = removedRange.start;
-  let delEnd = removedRange.end;
-  const beforeChar = removedRange.start > 0 ? text[removedRange.start - 1] : undefined;
-  const afterChar = removedRange.end < text.length ? text[removedRange.end] : undefined;
-  const isWhitespace = (ch: string | undefined): boolean => ch !== undefined && /\s/u.test(ch);
-  if (isWhitespace(beforeChar) && isWhitespace(afterChar)) {
-    // Middle marker: drop the separator after it, keeping the space before the
-    // surviving label so surrounding words are not joined.
-    delEnd += 1;
-  } else if (isWhitespace(beforeChar) && afterChar === undefined) {
-    // Last marker: the separator space before it is now a trailing orphan.
-    delStart -= 1;
-  } else if (beforeChar === undefined && isWhitespace(afterChar)) {
-    // First marker at text start: drop the leading orphan separator.
-    delEnd += 1;
-  }
-  edits.push({ start: delStart, end: delEnd, replacement: '' });
 
-  const renamed = remaining.map((item, index) => {
-    const marker = markerForIndex(index);
-    edits.push({ start: item.range.start, end: item.range.end, replacement: marker });
-    return { marker, range: item.range };
+  const markerIntact = text.slice(removedRange.start, removedRange.end) === removedMarker;
+  if (markerIntact) {
+    edits.push(markerDeletionEdit(text, removedRange.start, removedRange.end));
+  } else {
+    const occurrences = findAllOccurrences(text, removedMarker);
+    if (occurrences.length === 1) {
+      const [start, end] = occurrences[0]!;
+      edits.push(markerDeletionEdit(text, start, end));
+    }
+  }
+
+  const survivors: Array<{ marker: string; range: TextRange }> = [];
+  remaining.forEach((item, index) => {
+    const nextMarker = markerForIndex(index);
+    const rangeStillHoldsMarker = text.slice(item.range.start, item.range.end) === item.marker;
+    if (rangeStillHoldsMarker && nextMarker !== item.marker) {
+      edits.push({ start: item.range.start, end: item.range.end, replacement: nextMarker });
+      survivors.push({ marker: nextMarker, range: item.range });
+    } else {
+      survivors.push({ marker: item.marker, range: item.range });
+    }
   });
 
   let nextText = text;
@@ -185,7 +263,7 @@ export function removeOwnedImageMarkers(args: {
     nextText = nextText.slice(0, edit.start) + edit.replacement + nextText.slice(edit.end);
   }
 
-  const markers = renamed.map(item => ({
+  const markers = survivors.map(item => ({
     marker: item.marker,
     range: {
       start: mapOffsetThroughEdits(item.range.start, edits),
@@ -193,5 +271,5 @@ export function removeOwnedImageMarkers(args: {
     },
   }));
 
-  return { text: nextText, markers, mapOffset: offset => mapOffsetThroughEdits(offset, edits) };
+  return { text: nextText, markers, mapOffset: offset => mapOffsetThroughEdits(offset, edits), markerIntact };
 }

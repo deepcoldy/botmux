@@ -422,6 +422,7 @@ function removeCreateSessionImage(
   const reconciled = removeOwnedImageMarkers({
     text: draft.content,
     removedRange: removed.markerRange,
+    removedMarker: removed.marker,
     remaining: remaining.map(image => ({ marker: image.marker, range: image.markerRange })),
     markerForIndex: index => createSessionImageMarker(index + 1),
   });

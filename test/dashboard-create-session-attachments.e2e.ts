@@ -231,4 +231,112 @@ describe('Dashboard create-session composer in Chromium', () => {
     expect(await textarea.inputValue()).toBe('x[图片 1]y');
     expect(await page.locator('.cs-image-list figure').count()).toBe(0);
   });
+
+  it('keeps text typed immediately before a marker when that image read fails', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep END');
+    await textarea.evaluate(el => el.setSelectionRange(4, 4));
+    await paste('chart.png');
+    await textarea.evaluate(el => {
+      const start = el.value.indexOf('[图片 1]');
+      el.setSelectionRange(start, start);
+    });
+    await textarea.pressSequentially('X');
+    expect(await textarea.inputValue()).toBe('Keep X[图片 1] END');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    await expect.poll(() => textarea.inputValue()).toBe('Keep X END');
+  });
+
+  it('preserves a mention inserted before a marker when that image read fails', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('');
+    await paste('chart.png');
+    // Let the paste handler's one-shot caret-restore rAF settle before moving
+    // the caret to the line start; under load its frame can land late.
+    await page.waitForTimeout(150);
+    await textarea.evaluate(el => { el.focus(); el.setSelectionRange(0, 0); });
+    await textarea.pressSequentially('@Fix');
+    await page.locator('.cs-mention-menu').waitFor();
+    await textarea.press('Enter');
+    await expect.poll(() => textarea.inputValue()).toBe('@Fixture bot [图片 1]');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await textarea.inputValue()).toBe('@Fixture bot');
+    expect(await page.locator('.cs-image-list figure').count()).toBe(0);
+  });
+
+  it('keeps user replacement text when a replaced marker image read fails', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep');
+    await paste('chart.png');
+    await textarea.evaluate(el => {
+      const marker = '[图片 1]';
+      const start = el.value.indexOf(marker);
+      el.setSelectionRange(start, start + marker.length);
+    });
+    await textarea.pressSequentially('hello');
+    await expect.poll(() => textarea.inputValue()).toBe('Keep hello');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await textarea.inputValue()).toBe('Keep hello');
+    expect(await page.locator('.cs-image-list figure').count()).toBe(0);
+  });
+
+  it('leaves the text alone when the user deleted the marker before the read failed', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep');
+    await paste('chart.png');
+    // Select the generated marker and delete it through the browser editing
+    // command (CDP Delete-key default action is racy in this headless setup).
+    await textarea.evaluate(el => {
+      const marker = '[图片 1]';
+      const start = el.value.indexOf(marker);
+      el.focus();
+      el.setSelectionRange(start, start + marker.length);
+      document.execCommand('delete');
+    });
+    await expect.poll(() => textarea.inputValue()).toBe('Keep ');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await textarea.inputValue()).toBe('Keep ');
+    expect(await page.locator('.cs-image-list figure').count()).toBe(0);
+  });
+
+  it('does not resurrect a manually deleted first marker when removing the second image (S1)', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('A');
+    await paste('one.png', 'two.png');
+    // Release pending reads in descending index order (the stub splices).
+    await finishRead(1);
+    await finishRead(0);
+    await expect.poll(() => page.locator('.cs-image-list img').count()).toBe(2);
+    expect(await textarea.inputValue()).toBe('A [图片 1] [图片 2]');
+    // User deletes the first marker text but keeps its attachment chip.
+    await textarea.evaluate(el => {
+      const marker = '[图片 1]';
+      const start = el.value.indexOf(marker);
+      el.focus();
+      el.setSelectionRange(start, start + marker.length);
+      document.execCommand('delete');
+    });
+    await expect.poll(() => textarea.inputValue()).toBe('A  [图片 2]');
+    // Remove the second image via its remove button.
+    await page.locator('.cs-image-remove').nth(1).click();
+    await expect.poll(() => page.locator('.cs-image-list figure').count()).toBe(1);
+    const value = await textarea.inputValue();
+    expect(value).not.toContain('[图片 1]');
+    expect(value).not.toContain('[图片 2]');
+    expect(value).toContain('A');
+  });
+
+  it('preserves a user newline before the marker when removing the image (S3)', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Hello\n');
+    await paste('chart.png');
+    expect(await textarea.inputValue()).toBe('Hello\n[图片 1]');
+    await page.locator('.cs-image-remove').first().click();
+    await expect.poll(() => page.locator('.cs-image-list figure').count()).toBe(0);
+    expect(await textarea.inputValue()).toBe('Hello\n');
+  });
 });

@@ -55,6 +55,7 @@ describe('create-session image markers', () => {
     const result = removeOwnedImageMarkers({
       text,
       removedRange: { start: text.indexOf('[图片 2]'), end: text.indexOf('[图片 2]') + '[图片 2]'.length },
+      removedMarker: '[图片 2]',
       remaining: [
         { marker: '[图片 1]', range: { start: 0, end: '[图片 1]'.length } },
         { marker: '[图片 3]', range: { start: text.indexOf('[图片 3]'), end: text.indexOf('[图片 3]') + '[图片 3]'.length } },
@@ -76,6 +77,7 @@ describe('create-session image markers', () => {
     const result = removeOwnedImageMarkers({
       text,
       removedRange: { start: generatedStart, end: generatedStart + generated.length },
+      removedMarker: generated,
       remaining: [],
       markerForIndex: index => `[图片 ${index + 1}]`,
     });
@@ -88,6 +90,7 @@ describe('create-session image markers', () => {
     const result = removeOwnedImageMarkers({
       text,
       removedRange: { start: 0, end: marker.length },
+      removedMarker: marker,
       remaining: [],
       markerForIndex: index => `[图片 ${index + 1}]`,
     });
@@ -101,6 +104,7 @@ describe('create-session image markers', () => {
     const result = removeOwnedImageMarkers({
       text,
       removedRange: { start: markerStart, end: markerStart + marker.length },
+      removedMarker: marker,
       remaining: [],
       markerForIndex: index => `[图片 ${index + 1}]`,
     });
@@ -117,5 +121,106 @@ describe('create-session image markers', () => {
     const mapped = mapRangesThroughEdit(oldText, newText, [{ start: 5, end: 11 }]);
     expect(mapped).toEqual([{ start: 6, end: 12 }]);
     expect(newText.slice(mapped[0]!.start, mapped[0]!.end)).toBe('[图片 1]');
+  });
+
+  it('keeps a marker range attached to the marker when text is inserted at its start', () => {
+    // R3-1A: typing X immediately before the generated marker must not be
+    // absorbed into the image-owned range.
+    const mapped = mapRangesThroughEdit('Keep [图片 1] END', 'Keep X[图片 1] END', [{ start: 5, end: 11 }]);
+    expect(mapped[0]).toEqual({ start: 6, end: 12 });
+    expect('Keep X[图片 1] END'.slice(mapped[0]!.start, mapped[0]!.end)).toBe('[图片 1]');
+
+    const atStart = mapRangesThroughEdit('[图片 1]', 'X[图片 1]', [{ start: 0, end: 6 }]);
+    expect(atStart[0]).toEqual({ start: 1, end: 7 });
+    expect('X[图片 1]'.slice(atStart[0]!.start, atStart[0]!.end)).toBe('[图片 1]');
+  });
+
+  it('keeps a marker range unchanged when text is inserted at its end', () => {
+    const mapped = mapRangesThroughEdit('[图片 1]', '[图片 1]X', [{ start: 0, end: 6 }]);
+    expect(mapped[0]).toEqual({ start: 0, end: 6 });
+    expect('[图片 1]X'.slice(mapped[0]!.start, mapped[0]!.end)).toBe('[图片 1]');
+  });
+
+  it('does not delete user replacement text when the tracked range no longer holds the marker', () => {
+    // R3-2: the user selected the whole marker and typed "hello"; the tracked
+    // range covers the replacement. Failure removal must leave it intact.
+    const result = removeOwnedImageMarkers({
+      text: 'Keep hello',
+      removedRange: { start: 5, end: 10 },
+      removedMarker: '[图片 1]',
+      remaining: [],
+      markerForIndex: index => `[图片 ${index + 1}]`,
+    });
+    expect(result.markerIntact).toBe(false);
+    expect(result.text).toBe('Keep hello');
+  });
+
+  it('preserves edited marker text but still renumbers surviving markers', () => {
+    const text = 'Keep hello [图片 2]';
+    const survivorStart = text.indexOf('[图片 2]');
+    const result = removeOwnedImageMarkers({
+      text,
+      removedRange: { start: 5, end: 10 }, // the replaced [图片 1] slot now holds "hello"
+      removedMarker: '[图片 1]',
+      remaining: [
+        { marker: '[图片 2]', range: { start: survivorStart, end: survivorStart + '[图片 2]'.length } },
+      ],
+      markerForIndex: index => `[图片 ${index + 1}]`,
+    });
+    expect(result.markerIntact).toBe(false);
+    expect(result.text).toBe('Keep hello [图片 1]');
+    expect(result.markers[0]!.marker).toBe('[图片 1]');
+    expect(result.text.slice(result.markers[0]!.range.start, result.markers[0]!.range.end)).toBe('[图片 1]');
+  });
+
+  it('does not resurrect a survivor marker the user deleted when another image is removed (S1)', () => {
+    // Two generated markers; the user deleted the first marker's text but its
+    // attachment remains. Removing the second image must not reinsert [图片 1].
+    const text = 'A  [图片 2] B';
+    const marker2 = '[图片 2]';
+    const m2Start = text.indexOf(marker2);
+    const result = removeOwnedImageMarkers({
+      text,
+      removedRange: { start: m2Start, end: m2Start + marker2.length },
+      removedMarker: marker2,
+      remaining: [
+        // img1's tracked range collapsed where its deleted marker used to be.
+        { marker: '[图片 1]', range: { start: 2, end: 2 } },
+      ],
+      markerForIndex: index => `[图片 ${index + 1}]`,
+    });
+    expect(result.text).not.toContain('[图片 1]');
+    expect(result.text).not.toContain('[图片 2]');
+    expect(result.text).toContain('A');
+  });
+
+  it('reconciles a moved marker by its unique label when the tracked range is stale (S2)', () => {
+    // User cut the marker and pasted it elsewhere; the range collapsed, but the
+    // label occurs exactly once at the new location.
+    const text = 'A B [图片 1]';
+    const result = removeOwnedImageMarkers({
+      text,
+      removedRange: { start: 0, end: 0 },
+      removedMarker: '[图片 1]',
+      remaining: [],
+      markerForIndex: index => `[图片 ${index + 1}]`,
+    });
+    expect(result.markerIntact).toBe(false);
+    expect(result.text).not.toContain('[图片 1]');
+    expect(result.text).toContain('A B');
+  });
+
+  it('preserves a user newline before a last marker when removing it (S3)', () => {
+    const text = 'Hello\n[图片 1]';
+    const marker = '[图片 1]';
+    const start = text.indexOf(marker);
+    const result = removeOwnedImageMarkers({
+      text,
+      removedRange: { start, end: start + marker.length },
+      removedMarker: marker,
+      remaining: [],
+      markerForIndex: index => `[图片 ${index + 1}]`,
+    });
+    expect(result.text).toBe('Hello\n');
   });
 });
