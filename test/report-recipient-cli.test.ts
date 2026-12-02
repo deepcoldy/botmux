@@ -1,13 +1,15 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { isBunRuntime, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import {
   describeReportRelayFallback,
@@ -28,10 +30,42 @@ const CHAT = 'oc_report_task';
 const SEED = 'om_task_dispatch';
 const THREAD = 'om_user_thread';
 const CAPABILITY = 'ab'.repeat(32);
-const roots: string[] = [];
 
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+let compiledModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime()) {
+    compiledModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, 60_000);
+
+const MAX_REPORT_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
+let activeReports = 0;
+const reportWaiters: Array<() => void> = [];
+async function withReportPermit<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeReports >= MAX_REPORT_CONCURRENCY) {
+    await new Promise<void>(done => reportWaiters.push(done));
+  }
+  activeReports++;
+  try { return await fn(); }
+  finally {
+    activeReports--;
+    reportWaiters.shift()?.();
+  }
+}
+
+const liveRoots = new Set<string>();
+const liveChildren = new Set<ChildProcess>();
+
+afterAll(() => {
+  for (const child of liveChildren) {
+    try { child.kill('SIGKILL'); } catch { /* exited */ }
+  }
+  liveChildren.clear();
+  for (const root of liveRoots) rmSync(root, { recursive: true, force: true });
+  liveRoots.clear();
 });
 
 async function runReport(options: {
@@ -55,7 +89,7 @@ async function runReport(options: {
   daemonLookup?: boolean;
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'report-cli-'));
-  roots.push(root);
+  liveRoots.add(root);
   const home = join(root, 'home');
   const data = join(root, 'data');
   const context = join(root, 'context');
@@ -152,9 +186,11 @@ async function runReport(options: {
   }
   const captureFile = join(root, 'outbound.json');
   const topicReadsFile = join(root, 'topic-reads.json');
+  const botRegistryUrl = pathToFileURL(compiledModules ? compiledModules.path('bot-registry.ts') : resolve('src/bot-registry.ts')).href;
+  const cliUrl = pathToFileURL(compiledModules ? compiledModules.path('cli.ts') : resolve('src/cli.ts')).href;
   const script = `
     import { writeFileSync } from 'node:fs';
-    import { registerBot } from ${JSON.stringify(pathToFileURL(resolve('src/bot-registry.ts')).href)};
+    import { registerBot } from ${JSON.stringify(botRegistryUrl)};
     const state = registerBot({ larkAppId: ${JSON.stringify(APP_ID)}, larkAppSecret: 'test-secret', cliId: 'claude-code', allowedUsers: [], topicUnavailablePolicy: ${JSON.stringify(options.topicPolicy)} });
     const topicReads = [];
     let writes = 0;
@@ -185,27 +221,31 @@ async function runReport(options: {
       ...(options.recipientRoot === undefined ? [] : ['--recipient-root', options.recipientRoot]),
       ...(options.args ?? []),
     ])}];
-    await import(${JSON.stringify(pathToFileURL(resolve('src/cli.ts')).href)});
+    await import(${JSON.stringify(cliUrl)});
   `;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('BOTMUX_') && !['BOTS_CONFIG', 'SESSION_DATA_DIR'].includes(key)));
   try {
-    const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
-      const child = spawnTsEvalWithRepoImports(script, {
+    const result = await withReportPermit(() => new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
+      const spawnOpts = {
         env: {
           ...env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data, BOTS_CONFIG: config,
           BOTMUX_SEND_RELAY: relay, BOTMUX_LARK_GATE_RETRY_BASE_MS: '1',
           BOTMUX_DAEMON_IPC_PORT: String((server.address() as AddressInfo).port),
         },
-        stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000,
-      });
+        stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'], timeout: 30_000,
+      };
+      const child = compiledModules && nodeExecutable
+        ? spawn(nodeExecutable, ['--input-type=module', '-e', script], spawnOpts)
+        : spawnTsEvalWithRepoImports(script, spawnOpts);
+      liveChildren.add(child);
       let stdout = '';
       let stderr = '';
       child.stdout!.on('data', chunk => { stdout += chunk; });
       child.stderr!.on('data', chunk => { stderr += chunk; });
-      child.once('error', reject);
-      child.once('close', status => done({ status, stdout, stderr }));
-    });
+      child.once('error', err => { liveChildren.delete(child); reject(err); });
+      child.once('close', status => { liveChildren.delete(child); done({ status, stdout, stderr }); });
+    }));
     const outputLine = result.stdout.split('\n').find(line => line.startsWith('{"success":'));
     const markerPath = join(data, 'turn-sends', `${options.chatScope ? source.sessionId : current.sessionId}.jsonl`);
     return {
@@ -220,6 +260,8 @@ async function runReport(options: {
   } finally {
     server.closeAllConnections();
     await new Promise<void>(done => server.close(() => done()));
+    liveRoots.delete(root);
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -232,7 +274,7 @@ function expectRecipient(result: Awaited<ReturnType<typeof runReport>>, openId: 
     .toEqual([{ tag: 'at', user_id: openId }]);
 }
 
-describe('report CLI recipient root and authenticated relay', () => {
+describe.concurrent('report CLI recipient root and authenticated relay', () => {
   it.each(['thread', 'chat'] as const)('publishes through the daemon with an accurate %s receipt', async publishTo => {
     const publicationTarget = publishTo === 'chat'
       ? { mode: 'top-level', chatId: CHAT }
@@ -523,7 +565,7 @@ describe('report CLI recipient root and authenticated relay', () => {
 });
 
 
-describe('report source topic preservation', () => {
+describe.concurrent('report source topic preservation', () => {
   it('refuses top-level publication when the thread source message identity is missing', async () => {
     const result = await runReport({ args: ['--top-level'], current: { rootMessageId: '' }, topicPolicy: 'stop' });
     expect(result.status).toBe(1);
@@ -569,27 +611,31 @@ describe('report source topic preservation', () => {
     expect(result.topicReads).toEqual([THREAD, THREAD]);
   });
   it('permits an available source and still protects the selected destination', async () => {
-    const result = await runReport({ args: ['--into', 'om_other'], topicPolicy: 'stop', unavailableMessage: 'om_other' });
+    const [result, live] = await Promise.all([
+      runReport({ args: ['--into', 'om_other'], topicPolicy: 'stop', unavailableMessage: 'om_other' }),
+      runReport({ args: ['--top-level'], topicPolicy: 'stop' }),
+    ]);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('TOPIC_SEND_BLOCKED');
     expect(result.outbound).toBeUndefined();
     expect(result.topicReads).toEqual(['om_other']);
-    const live = await runReport({ args: ['--top-level'], topicPolicy: 'stop' });
     expectRecipient(live, USER);
     expect(live.topicReads).toEqual([THREAD]);
   });
   it('does not infer a source from an old chat root or change legacy reads', async () => {
-    const plain = await runReport({ args: ['--top-level'], chatScope: true, topicPolicy: 'stop', unavailableMessage: SEED });
+    const [plain, legacy] = await Promise.all([
+      runReport({ args: ['--top-level'], chatScope: true, topicPolicy: 'stop', unavailableMessage: SEED }),
+      runReport({ args: ['--top-level'], topicPolicy: 'legacy', unavailableMessage: THREAD }),
+    ]);
     expectRecipient(plain, REVIEWER);
     expect(plain.topicReads).toEqual([]);
-    const legacy = await runReport({ args: ['--top-level'], topicPolicy: 'legacy', unavailableMessage: THREAD });
     expectRecipient(legacy, USER);
     expect(legacy.topicReads).toEqual([]);
   });
 });
 
 
-describe('report issue notice source', () => {
+describe.concurrent('report issue notice source', () => {
   it('records an exact visible-reply marker only after the issue card reaches Lark', async () => {
     const result = await runReport({
       issueInReview: true,
@@ -664,7 +710,7 @@ describe('report issue notice source', () => {
   });
 });
 
-describe('report CLI relay fallback (#2262)', () => {
+describe.concurrent('report CLI relay fallback (#2262)', () => {
   const failureLine = (stderr: string) => {
     const line = stderr.split('\n').find(entry => entry.startsWith('{"success":false'));
     return line ? JSON.parse(line) : undefined;

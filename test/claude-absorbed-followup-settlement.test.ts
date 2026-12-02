@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { basename, delimiter, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { transformSync } from 'esbuild';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { buildAbsorbedTurnSettlementGate, resolvePromotedAbsorbedTurnForCompletion, selectReplyMessageId } from '../src/core/reply-message.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
@@ -27,27 +29,114 @@ import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { promptSuggestionReportTurn } from '../src/utils/prompt-suggestion-publisher.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
-import { withFileLockSync } from '../src/utils/file-lock.js';
+import { withFileLock, withFileLockSync } from '../src/utils/file-lock.js';
 import { t } from '../src/i18n/index.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
-import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { isBunRuntime, resolveNodeExecutable, spawnTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const replayWinnerCrashFixture = fileURLToPath(new URL('./fixtures/send-replay-winner-crash.ts', import.meta.url));
 const voiceDocFixture = fileURLToPath(new URL('./fixtures/send-voice-doc-capture.ts', import.meta.url));
 const primaryReplayRaceFixture = fileURLToPath(new URL('./fixtures/send-primary-replay-race.ts', import.meta.url));
 const repo = fileURLToPath(new URL('..', import.meta.url));
-const roots: string[] = [];
 
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+const liveRoots = new Set<string>();
+const liveChildren = new Set<ChildProcess>();
+
+// Under Node (Vitest), precompile src/ once and transpile the 4 thin fixture
+// entrypoints into a temporary directory referencing the compiled snapshot so
+// ~40 subprocess runs skip cold `node --import tsx` transforms. Bun runs the
+// original .ts fixtures natively.
+let compiledFixturesDir: string | undefined;
+const compiledFixtures = new Map<string, string>();
+let nodeExecutable: string | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (isBunRuntime()) return;
+  const modules = workerTestModules();
+  nodeExecutable = resolveNodeExecutable();
+  compiledFixturesDir = mkdtempSync(join(tmpdir(), 'claude-absorbed-fixtures-'));
+  symlinkSync(resolve(repo, 'node_modules'), join(compiledFixturesDir, 'node_modules'), 'junction');
+  for (const sourcePath of [fixture, replayWinnerCrashFixture, voiceDocFixture, primaryReplayRaceFixture]) {
+    const raw = readFileSync(sourcePath, 'utf8');
+    const transformed = transformSync(raw, { loader: 'ts', format: 'esm', target: 'node22', sourcefile: sourcePath }).code;
+    const rewritten = transformed.replace(
+      /(['"])\.\.\/\.\.\/src\/([^'"]+)\.js\1/g,
+      (_match, quote: string, rel: string) => `${quote}${pathToFileURL(modules.path(`${rel}.ts`)).href}${quote}`,
+    );
+    const outPath = join(compiledFixturesDir, `${basename(sourcePath, '.ts')}.mjs`);
+    writeFileSync(outPath, rewritten);
+    compiledFixtures.set(sourcePath, outPath);
+  }
+}, 60_000);
+
+afterAll(() => {
+  for (const child of liveChildren) {
+    try { child.kill('SIGKILL'); } catch { /* exited */ }
+  }
+  liveChildren.clear();
+  for (const root of liveRoots) rmSync(root, { recursive: true, force: true });
+  liveRoots.clear();
+  if (compiledFixturesDir) {
+    rmSync(compiledFixturesDir, { recursive: true, force: true });
+    compiledFixturesDir = undefined;
+  }
+  compiledFixtures.clear();
 });
+
+const MAX_SEND_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
+let activeSendRuns = 0;
+const sendWaiters: Array<() => void> = [];
+async function withSendPermit<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeSendRuns >= MAX_SEND_CONCURRENCY) {
+    await new Promise<void>(resolvePermit => sendWaiters.push(resolvePermit));
+  }
+  activeSendRuns++;
+  try { return await fn(); }
+  finally {
+    activeSendRuns--;
+    sendWaiters.shift()?.();
+  }
+}
+
+function runFixtureScript(
+  script: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 30_000,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return withSendPermit(() => new Promise((resolveRun, rejectRun) => {
+    const compiled = compiledFixtures.get(script);
+    const child = compiled && nodeExecutable
+      ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawnTsScript(script, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    liveChildren.add(child);
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* exited */ }
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    const done = () => { clearTimeout(timer); liveChildren.delete(child); };
+    child.once('error', err => { done(); rejectRun(err); });
+    child.once('close', status => { done(); resolveRun({ status, stdout, stderr }); });
+  }));
+}
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  roots.push(dir);
+  liveRoots.add(dir);
   return dir;
+}
+
+function disposeTempDir(dir: string): void {
+  liveRoots.delete(dir);
+  rmSync(dir, { recursive: true, force: true });
 }
 
 function createWorkerHarness(dataDir: string, initialQueue: Array<Record<string, unknown>> = []) {
@@ -265,24 +354,20 @@ function setupSendFixture(opts: {
     home,
     data,
     markerPath,
+    dispose: () => disposeTempDir(home),
     marker: () => JSON.parse(readFileSync(markerPath, 'utf8')),
-    run: (args: string[] = [], text = 'answer A and B', script = fixture) => {
+    run: async (args: string[] = [], text = 'answer A and B', script = fixture) => {
       const hasMentionArg = args.some(a => a === '--mention-back' || a === '--no-mention' || a === '--mention' || a.startsWith('--mention='));
       const finalArgs = hasMentionArg ? args : ['--mention-back', ...args];
-      const result = spawnSyncTsScript(script, ['send', ...finalArgs, text], {
-        cwd: repo,
-        encoding: 'utf8',
-        timeout: 30000,
-        env: {
-          PATH: process.env.PATH,
-          HOME: home,
-          BOTS_CONFIG: join(home, 'bots.json'),
-          SESSION_DATA_DIR: data,
-          BOTMUX_SESSION_ID: 'sid',
-          BOTMUX_TURN_ID: 'om_A',
-          BOTMUX_LARK_APP_ID: 'cli_test',
-          ...(opts.replyDelivery ? { BOTMUX_REPLY_DELIVERY: opts.replyDelivery } : {}),
-        },
+      const result = await runFixtureScript(script, ['send', ...finalArgs, text], {
+        PATH: process.env.PATH,
+        HOME: home,
+        BOTS_CONFIG: join(home, 'bots.json'),
+        SESSION_DATA_DIR: data,
+        BOTMUX_SESSION_ID: 'sid',
+        BOTMUX_TURN_ID: 'om_A',
+        BOTMUX_LARK_APP_ID: 'cli_test',
+        ...(opts.replyDelivery ? { BOTMUX_REPLY_DELIVERY: opts.replyDelivery } : {}),
       });
       const writes = String(result.stdout)
         .split('\n')
@@ -594,103 +679,113 @@ describe('buildAbsorbedTurnSettlementGate & selectReplyMessageId invariants', ()
   });
 });
 
-describe('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send end-to-end', () => {
-  it('① mid-turn absorbed B settles with A final, emits after_success_hint (no steer_advanced), blocks duplicate final, and allows auxiliary & replay', () => {
+describe.concurrent('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send end-to-end', () => {
+  it('① mid-turn absorbed B settles with A final, emits after_success_hint (no steer_advanced), blocks duplicate final, and allows auxiliary & replay', async () => {
     const dataDir = makeTempDir('claude-absorbed-e2e-worker-');
-    const h = createWorkerHarness(dataDir, [{ turnId: 'om_B' }]);
-    const queue = new BridgeTurnQueue(
-      undefined,
-      undefined,
-      (turn, evidence) => h.scope.notifyNativeTranscriptConsumedLarkTurn(turn, evidence),
-    );
-    const msgA = '把表 X 拆成两组，再写方案文档';
-    const msgB = '其他几组也一起拆了吧';
-    queue.mark('om_A', makeFingerprint(msgA), 1000, normaliseForFingerprint(msgA));
-    queue.mark('om_B', makeFingerprint(msgB), 2000, normaliseForFingerprint(msgB));
+    let f: ReturnType<typeof setupSendFixture> | undefined;
+    try {
+      const h = createWorkerHarness(dataDir, [{ turnId: 'om_B' }]);
+      const queue = new BridgeTurnQueue(
+        undefined,
+        undefined,
+        (turn, evidence) => h.scope.notifyNativeTranscriptConsumedLarkTurn(turn, evidence),
+      );
+      const msgA = '把表 X 拆成两组，再写方案文档';
+      const msgB = '其他几组也一起拆了吧';
+      queue.mark('om_A', makeFingerprint(msgA), 1000, normaliseForFingerprint(msgA));
+      queue.mark('om_B', makeFingerprint(msgB), 2000, normaliseForFingerprint(msgB));
 
-    // Real Claude JSONL sequence: A starts -> tool_use -> B enqueued -> tool_result
-    // -> remove(reason=absorbed_mid_turn) -> attachment(queued_command, system-reminder).
-    queue.ingest([
-      { type: 'user', uuid: 'u1', timestamp: '2026-11-26T00:00:01.000Z', message: { role: 'user', content: msgA } },
-      { type: 'assistant', uuid: 'a1', timestamp: '2026-11-26T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: {} }], stop_reason: 'tool_use' } },
-      { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-11-26T00:00:03.000Z', content: msgB },
-      { type: 'user', uuid: 'u2', timestamp: '2026-11-26T00:00:04.000Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } },
-      { type: 'queue-operation', operation: 'remove', timestamp: '2026-11-26T00:00:05.000Z', content: msgB, reason: 'absorbed_mid_turn', commandUuid: 'cmd-1' } as any,
-      {
-        type: 'attachment',
-        uuid: 'att1',
-        timestamp: '2026-11-26T00:00:05.001Z',
-        attachment: { type: 'queued_command', prompt: msgB, commandMode: 'prompt' },
-        renderedRole: 'system',
-        rendered: [{ content: `<system-reminder>\nThe user sent a new message while you were working:\n${msgB}\n</system-reminder>` }],
-      } as any,
-    ], '/home/u/.claude/projects/p/0f3c1d2e-aaaa-bbbb-cccc-1234567890ab.jsonl');
+      // Real Claude JSONL sequence: A starts -> tool_use -> B enqueued -> tool_result
+      // -> remove(reason=absorbed_mid_turn) -> attachment(queued_command, system-reminder).
+      queue.ingest([
+        { type: 'user', uuid: 'u1', timestamp: '2026-11-26T00:00:01.000Z', message: { role: 'user', content: msgA } },
+        { type: 'assistant', uuid: 'a1', timestamp: '2026-11-26T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: {} }], stop_reason: 'tool_use' } },
+        { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-11-26T00:00:03.000Z', content: msgB },
+        { type: 'user', uuid: 'u2', timestamp: '2026-11-26T00:00:04.000Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } },
+        { type: 'queue-operation', operation: 'remove', timestamp: '2026-11-26T00:00:05.000Z', content: msgB, reason: 'absorbed_mid_turn', commandUuid: 'cmd-1' } as any,
+        {
+          type: 'attachment',
+          uuid: 'att1',
+          timestamp: '2026-11-26T00:00:05.001Z',
+          attachment: { type: 'queued_command', prompt: msgB, commandMode: 'prompt' },
+          renderedRole: 'system',
+          rendered: [{ content: `<system-reminder>\nThe user sent a new message while you were working:\n${msgB}\n</system-reminder>` }],
+        } as any,
+      ], '/home/u/.claude/projects/p/0f3c1d2e-aaaa-bbbb-cccc-1234567890ab.jsonl');
 
-    // Worker propagated absorbedIntoTurnId into PID marker alongside inputConsumed.
-    expect(h.readMarker().turnId).toBe('om_A');
-    expect(h.readMarker().queuedTurns).toEqual([
-      { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
-    ]);
+      // Worker propagated absorbedIntoTurnId into PID marker alongside inputConsumed.
+      expect(h.readMarker().turnId).toBe('om_A');
+      expect(h.readMarker().queuedTurns).toEqual([
+        { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
+      ]);
 
-    // Real botmux send --response-kind final subprocess in a Claude topic session.
-    const f = setupSendFixture({
-      queuedTurns: h.readMarker().queuedTurns,
-    });
-    const first = f.run(['--response-kind', 'final'], 'Combined answer for A and B');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(first.writes).toHaveLength(1);
-    expect(String(first.stderr)).toContain(t('ai.send.after_success_hint', undefined, 'zh'));
-    expect(String(first.stderr)).not.toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
-    expect(f.marker().turnId).toBe('om_A');
-    expect(f.marker().queuedTurns).toBeUndefined();
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
-    expect(f.marker().capability).toBe('cap-token-preserved');
+      // Real botmux send --response-kind final subprocess in a Claude topic session.
+      f = setupSendFixture({
+        queuedTurns: h.readMarker().queuedTurns,
+      });
+      const first = await f.run(['--response-kind', 'final'], 'Combined answer for A and B');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(first.writes).toHaveLength(1);
+      expect(String(first.stderr)).toContain(t('ai.send.after_success_hint', undefined, 'zh'));
+      expect(String(first.stderr)).not.toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+      expect(f.marker().turnId).toBe('om_A');
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      expect(f.marker().capability).toBe('cap-token-preserved');
 
-    // A hallucinated second --response-kind final with different text is mechanically blocked!
-    const dupFinal = f.run(['--response-kind', 'final'], '上一条消息已经回答了 B');
-    expect(dupFinal.status).toBe(2);
-    expect(dupFinal.writes).toHaveLength(0);
+      // A hallucinated second --response-kind final with different text is mechanically blocked!
+      const dupFinal = await f.run(['--response-kind', 'final'], '上一条消息已经回答了 B');
+      expect(dupFinal.status).toBe(2);
+      expect(dupFinal.writes).toHaveLength(0);
 
-    // An idempotent retry of the exact same final replays cleanly.
-    const replay = f.run(['--response-kind', 'final'], 'Combined answer for A and B');
-    expect(replay.status, String(replay.stderr)).toBe(0);
-    expect(replay.writes).toHaveLength(0);
+      // An idempotent retry of the exact same final replays cleanly.
+      const replay = await f.run(['--response-kind', 'final'], 'Combined answer for A and B');
+      expect(replay.status, String(replay.stderr)).toBe(0);
+      expect(replay.writes).toHaveLength(0);
 
-    // A genuine post-final supplement with --response-kind auxiliary succeeds.
-    const aux = f.run(['--response-kind', 'auxiliary'], 'P.S. extra note');
-    expect(aux.status, String(aux.stderr)).toBe(0);
-    expect(aux.writes).toHaveLength(1);
-    expect(String(aux.stderr)).toContain(t('ai.send.after_success_auxiliary', undefined, 'zh'));
+      // A genuine post-final supplement with --response-kind auxiliary succeeds.
+      const aux = await f.run(['--response-kind', 'auxiliary'], 'P.S. extra note');
+      expect(aux.status, String(aux.stderr)).toBe(0);
+      expect(aux.writes).toHaveLength(1);
+      expect(String(aux.stderr)).toContain(t('ai.send.after_success_auxiliary', undefined, 'zh'));
+    } finally {
+      f?.dispose();
+      disposeTempDir(dataDir);
+    }
   });
 
-  it('①b transcript delivery mode emits no steer-advance notice when absorbed B settles with A final', () => {
+  it('①b transcript delivery mode emits no steer-advance notice when absorbed B settles with A final', async () => {
     const f = setupSendFixture({
       replyDelivery: 'transcript',
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const res = f.run(['--response-kind', 'final'], 'Combined answer');
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(String(res.stderr)).not.toContain(t('ai.send.after_success_steer_advanced_transcript', undefined, 'zh'));
-    expect(String(res.stderr)).not.toContain('BOTMUX_NOTHING_TO_SEND');
-    expect(f.marker().turnId).toBe('om_A');
+    try {
+      const res = await f.run(['--response-kind', 'final'], 'Combined answer');
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(String(res.stderr)).not.toContain(t('ai.send.after_success_steer_advanced_transcript', undefined, 'zh'));
+      expect(String(res.stderr)).not.toContain('BOTMUX_NOTHING_TO_SEND');
+      expect(f.marker().turnId).toBe('om_A');
+    } finally { f.dispose(); }
   });
 
-  it('② unconsumed B (not yet absorbed) still advances to B and requires a separate final', () => {
+  it('② unconsumed B (not yet absorbed) still advances to B and requires a separate final', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B' }],
     });
-    const first = f.run(['--response-kind', 'final'], 'Answer A only');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(String(first.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
-    expect(f.marker().turnId).toBe('om_B');
-    expect(f.marker().steerPromotedTurn).toBe(true);
+    try {
+      const first = await f.run(['--response-kind', 'final'], 'Answer A only');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(String(first.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+      expect(f.marker().turnId).toBe('om_B');
+      expect(f.marker().steerPromotedTurn).toBe(true);
 
-    const second = f.run(['--response-kind', 'final'], 'Answer B');
-    expect(second.status, String(second.stderr)).toBe(0);
-    expect(second.writes).toHaveLength(1);
+      const second = await f.run(['--response-kind', 'final'], 'Answer B');
+      expect(second.status, String(second.stderr)).toBe(0);
+      expect(second.writes).toHaveLength(1);
+    } finally { f.dispose(); }
   });
 
-  it('③ [B(absorbedInto: A), C(unconsumed)] settles B and advances directly to C', () => {
+  it('③ [B(absorbedInto: A), C(unconsumed)] settles B and advances directly to C', async () => {
     const f = setupSendFixture({
       turns: [
         { id: 'om_A', root: 'om_root', sender: 'ou_user_a' },
@@ -702,64 +797,76 @@ describe('Claude transcript -> BridgeTurnQueue -> worker marker -> botmux send e
         { turnId: 'om_C' },
       ],
     });
-    const first = f.run(['--response-kind', 'final'], 'Answer A+B');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(String(first.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
-    expect(f.marker().turnId).toBe('om_C');
-    expect(f.marker().steerPromotedTurn).toBe(true);
-    expect(f.marker().queuedTurns).toBeUndefined();
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+    try {
+      const first = await f.run(['--response-kind', 'final'], 'Answer A+B');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(String(first.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+      expect(f.marker().turnId).toBe('om_C');
+      expect(f.marker().steerPromotedTurn).toBe(true);
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    const second = f.run(['--response-kind', 'final'], 'Answer C');
-    expect(second.status, String(second.stderr)).toBe(0);
-    expect(second.writes).toHaveLength(1);
+      const second = await f.run(['--response-kind', 'final'], 'Answer C');
+      expect(second.status, String(second.stderr)).toBe(0);
+      expect(second.writes).toHaveLength(1);
+    } finally { f.dispose(); }
   });
 
-  it('④ chat-scope: default final addresses B and settles B (and keeps B on replay/aux), while --reply-to om_A advances to B', () => {
+  it('④ chat-scope: default final addresses B and settles B (and keeps B on replay/aux), while --reply-to om_A advances to B', async () => {
     const turns = [
       { id: 'om_A', root: 'om_topic_1', sender: 'ou_first' },
       { id: 'om_B', root: undefined, sender: 'ou_second' },
     ];
-    // Default send routes to B (main chat) -> matches B's destination -> settles B.
-    const f1 = setupSendFixture({
-      scope: 'chat',
-      turns,
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    });
-    const r1 = f1.run(['--response-kind', 'final', '--mention-back'], 'Combined answer in main chat');
-    expect(r1.status, String(r1.stderr)).toBe(0);
-    expect(r1.writes[0].path).toBe('/open-apis/im/v1/messages');
-    expect(r1.writes[0].body.content).toContain('ou_second');
-    expect(f1.marker().turnId).toBe('om_A');
-    expect(f1.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+    // Run the two independent fixtures in parallel.
+    await Promise.all([
+      (async () => {
+        // Default send routes to B (main chat) -> matches B's destination -> settles B.
+        const f1 = setupSendFixture({
+          scope: 'chat',
+          turns,
+          queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+        });
+        try {
+          const r1 = await f1.run(['--response-kind', 'final', '--mention-back'], 'Combined answer in main chat');
+          expect(r1.status, String(r1.stderr)).toBe(0);
+          expect(r1.writes[0].path).toBe('/open-apis/im/v1/messages');
+          expect(r1.writes[0].body.content).toContain('ou_second');
+          expect(f1.marker().turnId).toBe('om_A');
+          expect(f1.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    // Idempotent replay hashes the exact same om_B target & sender -> succeeds!
-    const r1Replay = f1.run(['--response-kind', 'final', '--mention-back'], 'Combined answer in main chat');
-    expect(r1Replay.status, String(r1Replay.stderr)).toBe(0);
-    expect(r1Replay.writes).toHaveLength(0);
+          // Idempotent replay hashes the exact same om_B target & sender -> succeeds!
+          const r1Replay = await f1.run(['--response-kind', 'final', '--mention-back'], 'Combined answer in main chat');
+          expect(r1Replay.status, String(r1Replay.stderr)).toBe(0);
+          expect(r1Replay.writes).toHaveLength(0);
 
-    // Post-final auxiliary still routes to main chat / ou_second, not topic_1 / ou_first!
-    const r1Aux = f1.run(['--response-kind', 'auxiliary', '--mention-back'], 'Supplement');
-    expect(r1Aux.status, String(r1Aux.stderr)).toBe(0);
-    expect(r1Aux.writes[0].path).toBe('/open-apis/im/v1/messages');
-    expect(r1Aux.writes[0].body.content).toContain('ou_second');
-
-    // Explicit --reply-to om_A routes to topic_1 -> does NOT settle B, advances to B!
-    const f2 = setupSendFixture({
-      scope: 'chat',
-      turns,
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    });
-    const r2 = f2.run(['--response-kind', 'final', '--reply-to', 'om_A', '--mention-back'], 'Answer A in topic');
-    expect(r2.status, String(r2.stderr)).toBe(0);
-    expect(r2.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_1/reply');
-    expect(f2.marker().turnId).toBe('om_B');
-    const r2b = f2.run(['--response-kind', 'final', '--mention-back'], 'Answer B in main chat');
-    expect(r2b.status, String(r2b.stderr)).toBe(0);
-    expect(r2b.writes[0].path).not.toBe('/open-apis/im/v1/messages/om_topic_1/reply');
-    expect(r2b.writes[0].body.reply_in_thread).not.toBe(true);
-    expect(r2b.writes[0].body.content).toContain('ou_second');
-    expect(r2b.writes[0].body.content).not.toContain('ou_first');
+          // Post-final auxiliary still routes to main chat / ou_second, not topic_1 / ou_first!
+          const r1Aux = await f1.run(['--response-kind', 'auxiliary', '--mention-back'], 'Supplement');
+          expect(r1Aux.status, String(r1Aux.stderr)).toBe(0);
+          expect(r1Aux.writes[0].path).toBe('/open-apis/im/v1/messages');
+          expect(r1Aux.writes[0].body.content).toContain('ou_second');
+        } finally { f1.dispose(); }
+      })(),
+      (async () => {
+        // Explicit --reply-to om_A routes to topic_1 -> does NOT settle B, advances to B!
+        const f2 = setupSendFixture({
+          scope: 'chat',
+          turns,
+          queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+        });
+        try {
+          const r2 = await f2.run(['--response-kind', 'final', '--reply-to', 'om_A', '--mention-back'], 'Answer A in topic');
+          expect(r2.status, String(r2.stderr)).toBe(0);
+          expect(r2.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_1/reply');
+          expect(f2.marker().turnId).toBe('om_B');
+          const r2b = await f2.run(['--response-kind', 'final', '--mention-back'], 'Answer B in main chat');
+          expect(r2b.status, String(r2b.stderr)).toBe(0);
+          expect(r2b.writes[0].path).not.toBe('/open-apis/im/v1/messages/om_topic_1/reply');
+          expect(r2b.writes[0].body.reply_in_thread).not.toBe(true);
+          expect(r2b.writes[0].body.content).toContain('ou_second');
+          expect(r2b.writes[0].body.content).not.toContain('ou_first');
+        } finally { f2.dispose(); }
+      })(),
+    ]);
   }, 30_000);
 
   it('④b Claude standalone queued turn (handleTurnStart) never sets absorbedIntoTurnId and still advances', () => {
@@ -828,7 +935,7 @@ describe('worker <-> PID marker synchronization & lifecycle invariants', () => {
     expect(h.readMarker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
   });
 
-  it('keeps settled B addressable after B terminal for exact replay and auxiliary delivery', () => {
+  it('keeps settled B addressable after B terminal for exact replay and auxiliary delivery', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -837,31 +944,33 @@ describe('worker <-> PID marker synchronization & lifecycle invariants', () => {
       ],
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const args = ['--response-kind', 'final', '--mention-back'];
-    const first = f.run(args, 'Combined answer for A and B');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+    try {
+      const args = ['--response-kind', 'final', '--mention-back'];
+      const first = await f.run(args, 'Combined answer for A and B');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    const h = createWorkerHarness(f.data, [
-      { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
-    ]);
-    h.scope.writeCliPidMarker();
-    h.scope.emittedTurnTerminals.claim('sid', 'om_A', undefined, 'completed');
-    h.scope.emittedTurnTerminals.claim('sid', 'om_B', undefined, 'completed');
-    h.scope.retireTerminatedQueuedTurn('om_B', undefined, 'completed');
-    expect(h.readMarker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      const h = createWorkerHarness(f.data, [
+        { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
+      ]);
+      h.scope.writeCliPidMarker();
+      h.scope.emittedTurnTerminals.claim('sid', 'om_A', undefined, 'completed');
+      h.scope.emittedTurnTerminals.claim('sid', 'om_B', undefined, 'completed');
+      h.scope.retireTerminatedQueuedTurn('om_B', undefined, 'completed');
+      expect(h.readMarker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    const replay = f.run(args, 'Combined answer for A and B');
-    expect(replay.status, String(replay.stderr)).toBe(0);
-    expect(replay.writes).toHaveLength(0);
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      const replay = await f.run(args, 'Combined answer for A and B');
+      expect(replay.status, String(replay.stderr)).toBe(0);
+      expect(replay.writes).toHaveLength(0);
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    const aux = f.run(['--response-kind', 'auxiliary', '--mention-back'], 'Supplement');
-    expect(aux.status, String(aux.stderr)).toBe(0);
-    expect(aux.writes).toHaveLength(1);
-    expect(aux.writes[0].path).toBe('/open-apis/im/v1/messages');
-    expect(aux.writes[0].body.content).toContain('ou_second');
-    expect(aux.writes[0].body.content).not.toContain('ou_first');
+      const aux = await f.run(['--response-kind', 'auxiliary', '--mention-back'], 'Supplement');
+      expect(aux.status, String(aux.stderr)).toBe(0);
+      expect(aux.writes).toHaveLength(1);
+      expect(aux.writes[0].path).toBe('/open-apis/im/v1/messages');
+      expect(aux.writes[0].body.content).toContain('ou_second');
+      expect(aux.writes[0].body.content).not.toContain('ou_first');
+    } finally { f.dispose(); }
   }, 30_000);
 
   it('Scenario B reversal: worker still adopts disk promotion of B when B was absorbed AFTER A final already promoted B', () => {
@@ -1356,146 +1465,164 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
     expect(h.readMarker()).toMatchObject({ turnId: 'om_A', dispatchAttempt: 2 });
   });
 
-  it('primary final lock timeout keeps delivery successful and exact retry converges marker and queue', () => {
+  describe.concurrent('subprocess delivery, lock-timeout and crash recovery', () => {
+  it('primary final lock timeout keeps delivery successful and exact retry converges marker and queue', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const args = ['--response-kind', 'final', '--no-mention'];
-    const first = withFileLockSync(f.markerPath, () => f.run(args, 'answer A and B'));
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(first.writes).toHaveLength(1);
-    expect(String(first.stderr)).not.toContain(t('ai.send.after_success_hint', undefined, 'zh'));
-    expect(f.marker().turnId).toBe('om_A');
-    expect(f.marker().queuedTurns).toEqual([
-      { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
-    ]);
-    const journal = join(f.data, 'turn-sends', 'sid.jsonl');
-    const firstMarkers = readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    expect(firstMarkers).toHaveLength(1);
-    expect(firstMarkers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_separate_message', responseKind: 'final' });
+    try {
+      const args = ['--response-kind', 'final', '--no-mention'];
+      const first = await withFileLock(f.markerPath, () => f.run(args, 'answer A and B'));
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(first.writes).toHaveLength(1);
+      expect(String(first.stderr)).not.toContain(t('ai.send.after_success_hint', undefined, 'zh'));
+      expect(f.marker().turnId).toBe('om_A');
+      expect(f.marker().queuedTurns).toEqual([
+        { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
+      ]);
+      const journal = join(f.data, 'turn-sends', 'sid.jsonl');
+      const firstMarkers = readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(firstMarkers).toHaveLength(1);
+      expect(firstMarkers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_separate_message', responseKind: 'final' });
 
-    const retry = f.run(args, 'answer A and B');
-    expect(retry.status, String(retry.stderr)).toBe(0);
-    expect(retry.writes).toHaveLength(0);
-    expect(f.marker().turnId).toBe('om_A');
-    expect(f.marker().queuedTurns).toBeUndefined();
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
-    const retriedMarkers = readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean);
-    expect(retriedMarkers).toHaveLength(1);
+      const retry = await f.run(args, 'answer A and B');
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(retry.writes).toHaveLength(0);
+      expect(f.marker().turnId).toBe('om_A');
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      const retriedMarkers = readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean);
+      expect(retriedMarkers).toHaveLength(1);
+    } finally { f.dispose(); }
   }, 30_000);
 
-  it('normal primary winner and replay loser share one exact final marker', () => {
+  it('normal primary winner and replay loser share one exact final marker', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const res = f.run(['--response-kind', 'final', '--no-mention'], 'answer A and B', primaryReplayRaceFixture);
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(res.writes).toHaveLength(1);
-    expect(String(res.stdout)).toContain('REPLAY_RESULT={"winnerReplayed":false,"loserReplayed":true}');
-    const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(markers).toHaveLength(1);
-    expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
+    try {
+      const res = await f.run(['--response-kind', 'final', '--no-mention'], 'answer A and B', primaryReplayRaceFixture);
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(res.writes).toHaveLength(1);
+      expect(String(res.stdout)).toContain('REPLAY_RESULT={"winnerReplayed":false,"loserReplayed":true}');
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      expect(markers).toHaveLength(1);
+      expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
+    } finally { f.dispose(); }
   });
 
   it('startup catch-up restores the old host final marker before advancing to unconsumed B', async () => {
     const f = setupSendFixture({ queuedTurns: [{ turnId: 'om_B' }] });
-    const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
-    await new TurnSendLedger(f.data).execute(ledgerKey, 'final', 'answer A only', async () => 'om_A_final');
+    try {
+      const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
+      await new TurnSendLedger(f.data).execute(ledgerKey, 'final', 'answer A only', async () => 'om_A_final');
 
-    const res = f.run(['--response-kind', 'final', '--no-mention'], 'answer A only');
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(res.writes).toHaveLength(1);
-    expect(f.marker().turnId).toBe('om_B');
-    const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(markers.map(marker => marker.turnId)).toEqual(['om_A', 'om_B']);
-    expect(markers[0]).toMatchObject({ messageId: 'om_A_final', responseKind: 'final' });
+      const res = await f.run(['--response-kind', 'final', '--no-mention'], 'answer A only');
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(res.writes).toHaveLength(1);
+      expect(f.marker().turnId).toBe('om_B');
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      expect(markers.map(marker => marker.turnId)).toEqual(['om_A', 'om_B']);
+      expect(markers[0]).toMatchObject({ messageId: 'om_A_final', responseKind: 'final' });
+    } finally { f.dispose(); }
   }, 30_000);
 
-  it('catch-up restores the original final kind, visible content and route after a later auxiliary detour', () => {
+  it('catch-up restores the original final kind, visible content and route after a later auxiliary detour', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const first = f.run(['--response-kind', 'final', '--no-mention'], 'original final body');
-    expect(first.status, String(first.stderr)).toBe(0);
-    const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
-    const originalFinal = new TurnSendLedger(f.data).read(ledgerKey)?.final;
-    expect(originalFinal?.marker).toMatchObject({
-      responseKind: 'final',
-      ...buildBridgeSendMarkerContent('original final body'),
-      targetChatId: 'oc_test', targetRootMessageId: 'om_root',
-    });
-    expect(originalFinal?.marker).not.toHaveProperty('content');
+    try {
+      const first = await f.run(['--response-kind', 'final', '--no-mention'], 'original final body');
+      expect(first.status, String(first.stderr)).toBe(0);
+      const ledgerKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
+      const originalFinal = new TurnSendLedger(f.data).read(ledgerKey)?.final;
+      expect(originalFinal?.marker).toMatchObject({
+        responseKind: 'final',
+        ...buildBridgeSendMarkerContent('original final body'),
+        targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+      });
+      expect(originalFinal?.marker).not.toHaveProperty('content');
 
-    // Reproduce a winner that committed its ledger but died before publishing
-    // the bridge marker or advancing the on-disk queue. The next command has a
-    // deliberately different kind, body and destination.
-    unlinkSync(join(f.data, 'turn-sends', 'sid.jsonl'));
-    writeFileSync(f.markerPath, JSON.stringify({
-      sessionId: 'sid', turnId: 'om_A', queuedTurnId: 'om_B',
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    }));
-    const second = f.run(
-      ['--response-kind', 'auxiliary', '--chat-id', 'oc_other', '--no-mention'],
-      'new auxiliary body',
-    );
-    expect(second.status, String(second.stderr)).toBe(0);
+      // Reproduce a winner that committed its ledger but died before publishing
+      // the bridge marker or advancing the on-disk queue. The next command has a
+      // deliberately different kind, body and destination.
+      unlinkSync(join(f.data, 'turn-sends', 'sid.jsonl'));
+      writeFileSync(f.markerPath, JSON.stringify({
+        sessionId: 'sid', turnId: 'om_A', queuedTurnId: 'om_B',
+        queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+      }));
+      const second = await f.run(
+        ['--response-kind', 'auxiliary', '--chat-id', 'oc_other', '--no-mention'],
+        'new auxiliary body',
+      );
+      expect(second.status, String(second.stderr)).toBe(0);
 
-    const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    const restored = markers.find(marker => marker.turnId === 'om_A'
-      && marker.messageId === originalFinal?.messageId);
-    expect(restored).toMatchObject({
-      responseKind: 'final', previewText: 'original final body',
-      targetChatId: 'oc_test', targetRootMessageId: 'om_root', targetSessionId: 'sid',
-    });
-    expect(restored.previewText).not.toContain('new auxiliary body');
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      const restored = markers.find(marker => marker.turnId === 'om_A'
+        && marker.messageId === originalFinal?.messageId);
+      expect(restored).toMatchObject({
+        responseKind: 'final', previewText: 'original final body',
+        targetChatId: 'oc_test', targetRootMessageId: 'om_root', targetSessionId: 'sid',
+      });
+      expect(restored.previewText).not.toContain('new auxiliary body');
+    } finally { f.dispose(); }
   }, 60_000);
 
   it('restores a missing final marker without a queued successor and preserves legacy detour routing', async () => {
-    const noQueue = setupSendFixture();
-    const noQueueKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
-    await new TurnSendLedger(noQueue.data).execute(
-      noQueueKey, 'final', 'original final body', async () => 'om_original_final',
-      {
-        marker: {
-          deliveryKind: 'current_session_send', content: 'original final body', responseKind: 'final',
-          targetChatId: 'oc_test', targetRootMessageId: 'om_root', targetSessionId: 'sid',
-        },
-      },
-    );
-    const auxiliary = noQueue.run(
-      ['--response-kind', 'auxiliary', '--chat-id', 'oc_other', '--no-mention'],
-      'separate auxiliary body',
-    );
-    expect(auxiliary.status, String(auxiliary.stderr)).toBe(0);
-    const noQueueMarkers = readFileSync(join(noQueue.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(noQueueMarkers.find(marker => marker.messageId === 'om_original_final')).toMatchObject({
-      turnId: 'om_A', responseKind: 'final', previewText: 'original final body',
-      targetChatId: 'oc_test', targetRootMessageId: 'om_root',
-    });
-
-    const legacy = setupSendFixture({ queuedTurns: [{ turnId: 'om_B' }] });
-    const legacyKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
-    await new TurnSendLedger(legacy.data).execute(
-      legacyKey, 'final', 'legacy cross-chat body', async () => 'om_legacy_final',
-    );
-    const replay = legacy.run(
-      ['--response-kind', 'final', '--chat-id', 'oc_other', '--no-mention'],
-      'legacy cross-chat body',
-    );
-    expect(replay.status, String(replay.stderr)).toBe(0);
-    const legacyMarkers = readFileSync(join(legacy.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(legacyMarkers.find(marker => marker.messageId === 'om_legacy_final')).toMatchObject({
-      turnId: 'om_A', responseKind: 'final',
-      deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetSessionId: 'sid',
-    });
+    await Promise.all([
+      (async () => {
+        const noQueue = setupSendFixture();
+        try {
+          const noQueueKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
+          await new TurnSendLedger(noQueue.data).execute(
+            noQueueKey, 'final', 'original final body', async () => 'om_original_final',
+            {
+              marker: {
+                deliveryKind: 'current_session_send', content: 'original final body', responseKind: 'final',
+                targetChatId: 'oc_test', targetRootMessageId: 'om_root', targetSessionId: 'sid',
+              },
+            },
+          );
+          const auxiliary = await noQueue.run(
+            ['--response-kind', 'auxiliary', '--chat-id', 'oc_other', '--no-mention'],
+            'separate auxiliary body',
+          );
+          expect(auxiliary.status, String(auxiliary.stderr)).toBe(0);
+          const noQueueMarkers = readFileSync(join(noQueue.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+            .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+          expect(noQueueMarkers.find(marker => marker.messageId === 'om_original_final')).toMatchObject({
+            turnId: 'om_A', responseKind: 'final', previewText: 'original final body',
+            targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+          });
+        } finally { noQueue.dispose(); }
+      })(),
+      (async () => {
+        const legacy = setupSendFixture({ queuedTurns: [{ turnId: 'om_B' }] });
+        try {
+          const legacyKey = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
+          await new TurnSendLedger(legacy.data).execute(
+            legacyKey, 'final', 'legacy cross-chat body', async () => 'om_legacy_final',
+          );
+          const replay = await legacy.run(
+            ['--response-kind', 'final', '--chat-id', 'oc_other', '--no-mention'],
+            'legacy cross-chat body',
+          );
+          expect(replay.status, String(replay.stderr)).toBe(0);
+          const legacyMarkers = readFileSync(join(legacy.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+            .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+          expect(legacyMarkers.find(marker => marker.messageId === 'om_legacy_final')).toMatchObject({
+            turnId: 'om_A', responseKind: 'final',
+            deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetSessionId: 'sid',
+          });
+        } finally { legacy.dispose(); }
+      })(),
+    ]);
   }, 60_000);
 
-  it('explicit old-target lock retry replays A on every subsequent command instead of minting B final to A', () => {
+  it('explicit old-target lock retry replays A on every subsequent command instead of minting B final to A', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -1504,49 +1631,149 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       ],
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const args = ['--response-kind', 'final', '--reply-to', 'om_A', '--no-mention'];
-    const first = withFileLockSync(f.markerPath, () => f.run(args, 'Answer A only'));
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(first.writes).toHaveLength(1);
-    expect(first.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_A/reply');
+    try {
+      const args = ['--response-kind', 'final', '--reply-to', 'om_A', '--no-mention'];
+      const first = await withFileLock(f.markerPath, () => f.run(args, 'Answer A only'));
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(first.writes).toHaveLength(1);
+      expect(first.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_A/reply');
 
-    for (const [index, result] of [f.run(args, 'Answer A only'), f.run(args, 'Answer A only')].entries()) {
-      expect(result.status, `replay ${index + 2}: ${result.stderr}`).toBe(0);
-      expect(result.writes, `replay ${index + 2} must not publish again`).toHaveLength(0);
-      expect(String(result.stdout)).toContain('"replayed":true');
-      expect(f.marker().turnId).toBe('om_B');
-      expect(f.marker().steerPromotedTurn).toBe(true);
-      expect(f.marker().promotedAbsorbedTurn).toBe(true);
-      expect(f.marker().promotedFromTurnId).toBe('om_A');
-      expect(new TurnSendLedger(f.data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
-        .toBeUndefined();
-    }
-    const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(markers).toHaveLength(1);
-    expect(markers[0]).toMatchObject({ turnId: 'om_A', targetRootMessageId: 'om_topic_A' });
+      for (const index of [0, 1]) {
+        const result = await f.run(args, 'Answer A only');
+        expect(result.status, `replay ${index + 2}: ${result.stderr}`).toBe(0);
+        expect(result.writes, `replay ${index + 2} must not publish again`).toHaveLength(0);
+        expect(String(result.stdout)).toContain('"replayed":true');
+        expect(f.marker().turnId).toBe('om_B');
+        expect(f.marker().steerPromotedTurn).toBe(true);
+        expect(f.marker().promotedAbsorbedTurn).toBe(true);
+        expect(f.marker().promotedFromTurnId).toBe('om_A');
+        expect(new TurnSendLedger(f.data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
+          .toBeUndefined();
+      }
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      expect(markers).toHaveLength(1);
+      expect(markers[0]).toMatchObject({ turnId: 'om_A', targetRootMessageId: 'om_topic_A' });
+    } finally { f.dispose(); }
   }, 30_000);
 
-  it('concurrent replay after winner crash restores the missing final marker and ledger-authorized queue state', () => {
+  it('concurrent replay after winner crash restores the missing final marker and ledger-authorized queue state', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const res = f.run(['--response-kind', 'final', '--no-mention'], 'answer A and B', replayWinnerCrashFixture);
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(res.writes).toHaveLength(1);
-    expect(String(res.stdout)).toContain('REPLAY_RESULT={"winnerReplayed":false,"loserReplayed":true}');
-    expect(f.marker().turnId).toBe('om_A');
-    expect(f.marker().queuedTurns).toBeUndefined();
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
-    const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(markers).toHaveLength(1);
-    expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
+    try {
+      const res = await f.run(['--response-kind', 'final', '--no-mention'], 'answer A and B', replayWinnerCrashFixture);
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(res.writes).toHaveLength(1);
+      expect(String(res.stdout)).toContain('REPLAY_RESULT={"winnerReplayed":false,"loserReplayed":true}');
+      expect(f.marker().turnId).toBe('om_A');
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      const markers = readFileSync(join(f.data, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      expect(markers).toHaveLength(1);
+      expect(markers[0]).toMatchObject({ turnId: 'om_A', messageId: 'om_final', responseKind: 'final' });
+    } finally { f.dispose(); }
   });
 
-  it('voice and doc final lock failures preserve delivery and converge on exact replay', () => {
-    for (const kind of ['voice', 'doc'] as const) {
+  it('voice and doc final lock failures preserve delivery and converge on exact replay', async () => {
+    await Promise.all((['voice', 'doc'] as const).map(async kind => {
       const root = makeTempDir(`final-${kind}-lock-replay-`);
+      try {
+        const dataDir = join(root, 'data');
+        const binDir = join(root, 'bin');
+        mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+        mkdirSync(binDir);
+        writeFileSync(join(binDir, 'opusenc'), [
+          '#!/bin/sh', 'if [ "$1" = "--version" ]; then exit 0; fi',
+          'for last do :; done', 'printf "test-opus" > "$last"', '',
+        ].join('\n'), { mode: 0o755 });
+        writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+          larkAppId: 'cli_test', larkAppSecret: 'secret', cliId: 'codex', replyCardMode: 'legacy',
+          voice: { engine: 'openai', openai: { baseUrl: 'https://tts.example.test/v1', model: 'test' } },
+        }]));
+        const markerPath = join(dataDir, '.botmux-cli-pids', String(process.pid));
+        writeFileSync(markerPath, JSON.stringify({
+          sessionId: 'sid', turnId: 'old-input', queuedTurnId: 'om_B',
+          queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'old-input' }],
+        }));
+        seedPersistedSessionRows(dataDir, 'cli_test', { sid: {
+          sessionId: 'sid', status: 'active', larkAppId: 'cli_test', cliId: 'codex',
+          scope: 'chat', chatType: 'group', workingDir: root,
+          chatId: kind === 'doc' ? 'doc:doc_test:comment_test' : 'oc_chat',
+          ...(kind === 'doc' ? { docCommentTargets: {
+            'old-input': { fileToken: 'doc_test', fileType: 'docx', commentId: 'comment_test', turnId: 'old-input' },
+            om_B: { fileToken: 'doc_test', fileType: 'docx', commentId: 'comment_test_b', turnId: 'om_B' },
+          } } : {}),
+        } });
+        const run = () => runFixtureScript(voiceDocFixture, [
+          'send', '--no-mention', '--response-kind', 'final', ...(kind === 'voice' ? ['--voice'] : []), 'Final answer',
+        ], {
+          ...process.env,
+          PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
+          SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test',
+        });
+        const first = await withFileLock(markerPath, () => run());
+        expect(first.status, `${kind}: ${first.stderr}`).toBe(0);
+        expect(String(first.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
+        expect(JSON.parse(readFileSync(markerPath, 'utf8')).turnId).toBe('old-input');
+        const journal = join(dataDir, 'turn-sends', 'sid.jsonl');
+        const firstMarkers = readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        expect(firstMarkers).toHaveLength(1);
+        expect(firstMarkers[0]).toMatchObject({ turnId: 'old-input', responseKind: 'final' });
+        if (kind === 'voice') expect(firstMarkers[0].terminalCarrier).toBe('non_patchable');
+
+        const retry = await run();
+        expect(retry.status, `${kind} retry: ${retry.stderr}`).toBe(0);
+        // This gate rejected B: the retry first restores B's promotion, then B's
+        // own required final is a new turn, not a duplicate of A. A third exact
+        // command proves that new final is itself idempotent.
+        expect(String(retry.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
+        const retriedMarker = JSON.parse(readFileSync(markerPath, 'utf8'));
+        expect(retriedMarker.turnId).toBe('om_B');
+        expect(retriedMarker.steerPromotedTurn).toBe(true);
+        expect(readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean)).toHaveLength(2);
+
+        const replayB = await run();
+        expect(replayB.status, `${kind} replay B: ${replayB.stderr}`).toBe(0);
+        expect(String(replayB.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(0);
+        const markers = readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+        expect(markers).toHaveLength(2);
+        expect(new Set(markers.map(marker => marker.turnId))).toEqual(new Set(['old-input', 'om_B']));
+      } finally { disposeTempDir(root); }
+    }));
+  }, 60_000);
+
+  it('same-topic new B final with different content is not blocked by the old-host replay guard', async () => {
+    const f = setupSendFixture({
+      scope: 'chat',
+      turns: [
+        { id: 'om_A', root: 'om_shared_topic', sender: 'ou_first' },
+        { id: 'om_B', root: 'om_shared_topic', sender: 'ou_second' },
+      ],
+      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+    });
+    try {
+      const first = await f.run(['--response-kind', 'final', '--reply-to', 'om_A', '--no-mention'], 'Answer A only');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(first.writes).toHaveLength(1);
+      expect(f.marker().turnId).toBe('om_B');
+      expect(f.marker().promotedAbsorbedTurn).toBe(true);
+      expect(f.marker().promotedFromTurnId).toBe('om_A');
+
+      const second = await f.run(['--response-kind', 'final', '--no-mention'], 'New answer for B');
+      expect(second.status, String(second.stderr)).toBe(0);
+      expect(second.writes).toHaveLength(1);
+      expect(second.writes[0].path).toBe('/open-apis/im/v1/messages/om_shared_topic/reply');
+      expect(new TurnSendLedger(f.data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
+        .toBeDefined();
+    } finally { f.dispose(); }
+  });
+
+  it('voice explicit old-target lock retry also replays A without another TTS or B-to-A marker', async () => {
+    const root = makeTempDir('voice-old-target-lock-replay-');
+    try {
       const dataDir = join(root, 'data');
       const binDir = join(root, 'bin');
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
@@ -1559,195 +1786,103 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
         larkAppId: 'cli_test', larkAppSecret: 'secret', cliId: 'codex', replyCardMode: 'legacy',
         voice: { engine: 'openai', openai: { baseUrl: 'https://tts.example.test/v1', model: 'test' } },
       }]));
+      const ds = {
+        scope: 'chat', chatId: 'oc_chat',
+        session: {
+          sessionId: 'sid', status: 'active', larkAppId: 'cli_test', cliId: 'codex',
+          scope: 'chat', chatType: 'group', workingDir: root, chatId: 'oc_chat', rootMessageId: 'oc_chat',
+        },
+      } as DaemonSession;
+      for (const turn of [
+        { id: 'om_A', root: 'om_topic_A', sender: 'ou_first' },
+        { id: 'om_B', root: 'om_topic_B', sender: 'ou_second' },
+      ]) {
+        ds.session.quoteTargetId = turn.id;
+        ds.session.quoteTargetSenderOpenId = turn.sender;
+        beginReplyTargetTurn(ds, turn.root, turn.id, new Date().toISOString(), {
+          senderOpenId: turn.sender, participants: [{ openId: turn.sender, isBot: false }], inThread: true,
+        });
+      }
+      seedPersistedSessionRows(dataDir, 'cli_test', { sid: ds.session });
       const markerPath = join(dataDir, '.botmux-cli-pids', String(process.pid));
       writeFileSync(markerPath, JSON.stringify({
-        sessionId: 'sid', turnId: 'old-input', queuedTurnId: 'om_B',
-        queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'old-input' }],
+        sessionId: 'sid', turnId: 'om_A', queuedTurnId: 'om_B',
+        queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
       }));
-      seedPersistedSessionRows(dataDir, 'cli_test', { sid: {
-        sessionId: 'sid', status: 'active', larkAppId: 'cli_test', cliId: 'codex',
-        scope: 'chat', chatType: 'group', workingDir: root,
-        chatId: kind === 'doc' ? 'doc:doc_test:comment_test' : 'oc_chat',
-        ...(kind === 'doc' ? { docCommentTargets: {
-          'old-input': { fileToken: 'doc_test', fileType: 'docx', commentId: 'comment_test', turnId: 'old-input' },
-          om_B: { fileToken: 'doc_test', fileType: 'docx', commentId: 'comment_test_b', turnId: 'om_B' },
-        } } : {}),
-      } });
-      const run = () => spawnSyncTsScript(voiceDocFixture, [
-        'send', '--no-mention', '--response-kind', 'final', ...(kind === 'voice' ? ['--voice'] : []), 'Final answer',
+      const run = () => runFixtureScript(voiceDocFixture, [
+        'send', '--voice', '--no-mention', '--response-kind', 'final', '--reply-to', 'om_A', 'Answer A only',
       ], {
-        cwd: repo, encoding: 'utf8', timeout: 30_000,
-        env: {
-          ...process.env,
-          PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
-          SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
-          BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test',
-        },
-      });
-      const first = withFileLockSync(markerPath, () => run());
-      expect(first.status, `${kind}: ${first.stderr}`).toBe(0);
-      expect(String(first.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
-      expect(JSON.parse(readFileSync(markerPath, 'utf8')).turnId).toBe('old-input');
-      const journal = join(dataDir, 'turn-sends', 'sid.jsonl');
-      const firstMarkers = readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      expect(firstMarkers).toHaveLength(1);
-      expect(firstMarkers[0]).toMatchObject({ turnId: 'old-input', responseKind: 'final' });
-      if (kind === 'voice') expect(firstMarkers[0].terminalCarrier).toBe('non_patchable');
-
-      const retry = run();
-      expect(retry.status, `${kind} retry: ${retry.stderr}`).toBe(0);
-      // This gate rejected B: the retry first restores B's promotion, then B's
-      // own required final is a new turn, not a duplicate of A. A third exact
-      // command proves that new final is itself idempotent.
-      expect(String(retry.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
-      const retriedMarker = JSON.parse(readFileSync(markerPath, 'utf8'));
-      expect(retriedMarker.turnId).toBe('om_B');
-      expect(retriedMarker.steerPromotedTurn).toBe(true);
-      expect(readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean)).toHaveLength(2);
-
-      const replayB = run();
-      expect(replayB.status, `${kind} replay B: ${replayB.stderr}`).toBe(0);
-      expect(String(replayB.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(0);
-      const markers = readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-      expect(markers).toHaveLength(2);
-      expect(new Set(markers.map(marker => marker.turnId))).toEqual(new Set(['old-input', 'om_B']));
-    }
-  }, 60_000);
-
-  it('same-topic new B final with different content is not blocked by the old-host replay guard', () => {
-    const f = setupSendFixture({
-      scope: 'chat',
-      turns: [
-        { id: 'om_A', root: 'om_shared_topic', sender: 'ou_first' },
-        { id: 'om_B', root: 'om_shared_topic', sender: 'ou_second' },
-      ],
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    });
-    const first = f.run(['--response-kind', 'final', '--reply-to', 'om_A', '--no-mention'], 'Answer A only');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(first.writes).toHaveLength(1);
-    expect(f.marker().turnId).toBe('om_B');
-    expect(f.marker().promotedAbsorbedTurn).toBe(true);
-    expect(f.marker().promotedFromTurnId).toBe('om_A');
-
-    const second = f.run(['--response-kind', 'final', '--no-mention'], 'New answer for B');
-    expect(second.status, String(second.stderr)).toBe(0);
-    expect(second.writes).toHaveLength(1);
-    expect(second.writes[0].path).toBe('/open-apis/im/v1/messages/om_shared_topic/reply');
-    expect(new TurnSendLedger(f.data).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
-      .toBeDefined();
-  });
-
-  it('voice explicit old-target lock retry also replays A without another TTS or B-to-A marker', () => {
-    const root = makeTempDir('voice-old-target-lock-replay-');
-    const dataDir = join(root, 'data');
-    const binDir = join(root, 'bin');
-    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
-    mkdirSync(binDir);
-    writeFileSync(join(binDir, 'opusenc'), [
-      '#!/bin/sh', 'if [ "$1" = "--version" ]; then exit 0; fi',
-      'for last do :; done', 'printf "test-opus" > "$last"', '',
-    ].join('\n'), { mode: 0o755 });
-    writeFileSync(join(root, 'bots.json'), JSON.stringify([{
-      larkAppId: 'cli_test', larkAppSecret: 'secret', cliId: 'codex', replyCardMode: 'legacy',
-      voice: { engine: 'openai', openai: { baseUrl: 'https://tts.example.test/v1', model: 'test' } },
-    }]));
-    const ds = {
-      scope: 'chat', chatId: 'oc_chat',
-      session: {
-        sessionId: 'sid', status: 'active', larkAppId: 'cli_test', cliId: 'codex',
-        scope: 'chat', chatType: 'group', workingDir: root, chatId: 'oc_chat', rootMessageId: 'oc_chat',
-      },
-    } as DaemonSession;
-    for (const turn of [
-      { id: 'om_A', root: 'om_topic_A', sender: 'ou_first' },
-      { id: 'om_B', root: 'om_topic_B', sender: 'ou_second' },
-    ]) {
-      ds.session.quoteTargetId = turn.id;
-      ds.session.quoteTargetSenderOpenId = turn.sender;
-      beginReplyTargetTurn(ds, turn.root, turn.id, new Date().toISOString(), {
-        senderOpenId: turn.sender, participants: [{ openId: turn.sender, isBot: false }], inThread: true,
-      });
-    }
-    seedPersistedSessionRows(dataDir, 'cli_test', { sid: ds.session });
-    const markerPath = join(dataDir, '.botmux-cli-pids', String(process.pid));
-    writeFileSync(markerPath, JSON.stringify({
-      sessionId: 'sid', turnId: 'om_A', queuedTurnId: 'om_B',
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    }));
-    const run = () => spawnSyncTsScript(voiceDocFixture, [
-      'send', '--voice', '--no-mention', '--response-kind', 'final', '--reply-to', 'om_A', 'Answer A only',
-    ], {
-      cwd: repo, encoding: 'utf8', timeout: 30_000,
-      env: {
         ...process.env, PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
         SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_TURN_ID: 'om_A',
-      },
-    });
-    const first = withFileLockSync(markerPath, () => run());
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(String(first.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
-
-    for (const result of [run(), run()]) {
-      expect(result.status, String(result.stderr)).toBe(0);
-      expect(String(result.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(0);
-      expect(String(result.stdout)).toContain('"replayed":true');
-      expect(JSON.parse(readFileSync(markerPath, 'utf8'))).toMatchObject({
-        turnId: 'om_B', steerPromotedTurn: true, promotedAbsorbedTurn: true, promotedFromTurnId: 'om_A',
       });
-      expect(new TurnSendLedger(dataDir).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
-        .toBeUndefined();
-    }
-    const markers = readFileSync(join(dataDir, 'turn-sends', 'sid.jsonl'), 'utf8')
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(markers).toHaveLength(1);
-    expect(markers[0]).toMatchObject({
-      turnId: 'om_A', targetRootMessageId: 'om_topic_A', terminalCarrier: 'non_patchable',
-    });
+      const first = await withFileLock(markerPath, () => run());
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(String(first.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(1);
+
+      for (const _i of [0, 1]) {
+        const result = await run();
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(String(result.stdout).split('\n').filter(line => line.startsWith('PROVIDER_DELIVERY='))).toHaveLength(0);
+        expect(String(result.stdout)).toContain('"replayed":true');
+        expect(JSON.parse(readFileSync(markerPath, 'utf8'))).toMatchObject({
+          turnId: 'om_B', steerPromotedTurn: true, promotedAbsorbedTurn: true, promotedFromTurnId: 'om_A',
+        });
+        expect(new TurnSendLedger(dataDir).read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final)
+          .toBeUndefined();
+      }
+      const markers = readFileSync(join(dataDir, 'turn-sends', 'sid.jsonl'), 'utf8')
+        .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      expect(markers).toHaveLength(1);
+      expect(markers[0]).toMatchObject({
+        turnId: 'om_A', targetRootMessageId: 'om_topic_A', terminalCarrier: 'non_patchable',
+      });
+    } finally { disposeTempDir(root); }
   }, 45_000);
 
-  it('crash recovery: TurnSendLedger records settledAbsorbedTurnIds so pre-send catch-up settles B instead of promoting it', () => {
+  it('crash recovery: TurnSendLedger records settledAbsorbedTurnIds so pre-send catch-up settles B instead of promoting it', async () => {
     const f = setupSendFixture({
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const preAdvanceMarker = readFileSync(f.markerPath, 'utf8');
+    try {
+      const preAdvanceMarker = readFileSync(f.markerPath, 'utf8');
 
-    // Process 1 commits TurnSendLedger.final (recording settledAbsorbedTurnIds: ['om_B']).
-    const first = f.run(['--response-kind', 'final'], 'Combined answer for A and B');
-    expect(first.status, String(first.stderr)).toBe(0);
-    expect(first.writes).toHaveLength(1);
-    const ledger = new TurnSendLedger(f.data);
-    expect(ledger.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' })?.final?.settledAbsorbedTurnIds)
-      .toEqual(['om_B']);
+      // Process 1 commits TurnSendLedger.final (recording settledAbsorbedTurnIds: ['om_B']).
+      const first = await f.run(['--response-kind', 'final'], 'Combined answer for A and B');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(first.writes).toHaveLength(1);
+      const ledger = new TurnSendLedger(f.data);
+      expect(ledger.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' })?.final?.settledAbsorbedTurnIds)
+        .toEqual(['om_B']);
 
-    // Simulate crash right after TurnSendLedger write and BEFORE advanceAncestorSessionTurn ran.
-    writeFileSync(f.markerPath, preAdvanceMarker);
+      // Simulate crash right after TurnSendLedger write and BEFORE advanceAncestorSessionTurn ran.
+      writeFileSync(f.markerPath, preAdvanceMarker);
 
-    // 1. Exact idempotent retry must settle B in catch-up loop and replay with 0 provider writes.
-    const retry = f.run(['--response-kind', 'final'], 'Combined answer for A and B');
-    expect(retry.status, String(retry.stderr)).toBe(0);
-    expect(retry.writes).toHaveLength(0);
-    expect(f.marker().turnId).toBe('om_A');
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      // 1. Exact idempotent retry must settle B in catch-up loop and replay with 0 provider writes.
+      const retry = await f.run(['--response-kind', 'final'], 'Combined answer for A and B');
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(retry.writes).toHaveLength(0);
+      expect(f.marker().turnId).toBe('om_A');
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
 
-    // 2. Restore pre-advance marker again: hallucinated duplicate final must be refused (exit 2, 0 writes).
-    writeFileSync(f.markerPath, preAdvanceMarker);
-    const dup = f.run(['--response-kind', 'final'], 'Duplicate second final');
-    expect(dup.status).toBe(2);
-    expect(dup.writes).toHaveLength(0);
-    expect(f.marker().turnId).toBe('om_A');
+      // 2. Restore pre-advance marker again: hallucinated duplicate final must be refused (exit 2, 0 writes).
+      writeFileSync(f.markerPath, preAdvanceMarker);
+      const dup = await f.run(['--response-kind', 'final'], 'Duplicate second final');
+      expect(dup.status).toBe(2);
+      expect(dup.writes).toHaveLength(0);
+      expect(f.marker().turnId).toBe('om_A');
 
-    // 3. Restore pre-advance marker again: auxiliary supplement stays auxiliary and does NOT promote om_B.
-    writeFileSync(f.markerPath, preAdvanceMarker);
-    const aux = f.run(['--response-kind', 'auxiliary'], 'P.S. small footnote');
-    expect(aux.status, String(aux.stderr)).toBe(0);
-    expect(aux.writes).toHaveLength(1);
-    expect(f.marker().turnId).toBe('om_A');
-    expect(ledger.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final).toBeUndefined();
+      // 3. Restore pre-advance marker again: auxiliary supplement stays auxiliary and does NOT promote om_B.
+      writeFileSync(f.markerPath, preAdvanceMarker);
+      const aux = await f.run(['--response-kind', 'auxiliary'], 'P.S. small footnote');
+      expect(aux.status, String(aux.stderr)).toBe(0);
+      expect(aux.writes).toHaveLength(1);
+      expect(f.marker().turnId).toBe('om_A');
+      expect(ledger.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_B' })?.final).toBeUndefined();
+    } finally { f.dispose(); }
   }, 30_000);
 
-  it('chat-scope multi-destination absorbed turns [B1(topic_1), B2(plain)] settle B2 on send 1 and deliver B1 to topic_1 on send 2 without hijack', () => {
+  it('chat-scope multi-destination absorbed turns [B1(topic_1), B2(plain)] settle B2 on send 1 and deliver B1 to topic_1 on send 2 without hijack', async () => {
     const f = setupSendFixture({
       scope: 'chat',
       turns: [
@@ -1760,38 +1895,39 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
         { turnId: 'om_B2', inputConsumed: true, absorbedIntoTurnId: 'om_A' },
       ],
     });
+    try {
+      // Send 1 addresses B2 (plain) -> settles B2, promotes B1 (topic_1), leaves queuedTurns empty!
+      const s1 = await f.run(['--response-kind', 'final', '--no-mention'], 'Answer for B2 in main chat');
+      expect(s1.status, String(s1.stderr)).toBe(0);
+      expect(s1.writes[0].body.reply_in_thread).not.toBe(true);
+      expect(f.marker().turnId).toBe('om_B1');
+      expect(f.marker().queuedTurns).toBeUndefined();
+      expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B2', hostTurnId: 'om_A' }]);
 
-    // Send 1 addresses B2 (plain) -> settles B2, promotes B1 (topic_1), leaves queuedTurns empty!
-    const s1 = f.run(['--response-kind', 'final', '--no-mention'], 'Answer for B2 in main chat');
-    expect(s1.status, String(s1.stderr)).toBe(0);
-    expect(s1.writes[0].body.reply_in_thread).not.toBe(true);
-    expect(f.marker().turnId).toBe('om_B1');
-    expect(f.marker().queuedTurns).toBeUndefined();
-    expect(f.marker().settledAbsorbedTurns).toEqual([{ turnId: 'om_B2', hostTurnId: 'om_A' }]);
+      // Send 2 answers B1 -> lands in om_topic_1 and completes cleanly with after_success_hint!
+      const s2 = await f.run(['--response-kind', 'final', '--no-mention'], 'Answer for B1 in topic 1');
+      expect(s2.status, String(s2.stderr)).toBe(0);
+      expect(s2.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_1/reply');
+      expect(s2.writes[0].body.reply_in_thread).toBe(true);
+      expect(String(s2.stderr)).toContain(t('ai.send.after_success_hint', undefined, 'zh'));
 
-    // Send 2 answers B1 -> lands in om_topic_1 and completes cleanly with after_success_hint!
-    const s2 = f.run(['--response-kind', 'final', '--no-mention'], 'Answer for B1 in topic 1');
-    expect(s2.status, String(s2.stderr)).toBe(0);
-    expect(s2.writes[0].path).toBe('/open-apis/im/v1/messages/om_topic_1/reply');
-    expect(s2.writes[0].body.reply_in_thread).toBe(true);
-    expect(String(s2.stderr)).toContain(t('ai.send.after_success_hint', undefined, 'zh'));
-
-    // selectReplyMessageId also ignores queued entries absorbed into another host.
-    const session = {
-      sessionId: 'sid',
-      turnReplyContexts: {
-        om_B1: { target: { mode: 'thread', rootMessageId: 'om_topic_1' } },
-        om_B2: { target: { mode: 'plain', chatId: 'oc_test' } },
-      },
-    };
-    expect(selectReplyMessageId(session, 'om_B1', {
-      sessionId: 'sid',
-      turnId: 'om_B1',
-      queuedTurns: [{ turnId: 'om_B2', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    })).toBe('om_B1');
+      // selectReplyMessageId also ignores queued entries absorbed into another host.
+      const session = {
+        sessionId: 'sid',
+        turnReplyContexts: {
+          om_B1: { target: { mode: 'thread', rootMessageId: 'om_topic_1' } },
+          om_B2: { target: { mode: 'plain', chatId: 'oc_test' } },
+        },
+      };
+      expect(selectReplyMessageId(session, 'om_B1', {
+        sessionId: 'sid',
+        turnId: 'om_B1',
+        queuedTurns: [{ turnId: 'om_B2', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+      })).toBe('om_B1');
+    } finally { f.dispose(); }
   }, 30_000);
 
-  it('privateReply with crossChatOrigin host mismatch (DM sent only to Alice) refuses to settle Bob absorbed turn', () => {
+  it('privateReply with crossChatOrigin host mismatch (DM sent only to Alice) refuses to settle Bob absorbed turn', async () => {
     const f = setupSendFixture({
       scope: 'thread',
       turns: [
@@ -1800,81 +1936,82 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       ],
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const roleMetaDir = join(f.data, 'roles', 'cli_test');
-    mkdirSync(roleMetaDir, { recursive: true });
-    writeFileSync(join(roleMetaDir, 'oc_test.meta.json'), JSON.stringify({ replyPrivately: true }));
+    try {
+      const roleMetaDir = join(f.data, 'roles', 'cli_test');
+      mkdirSync(roleMetaDir, { recursive: true });
+      writeFileSync(join(roleMetaDir, 'oc_test.meta.json'), JSON.stringify({ replyPrivately: true }));
 
-    const res = f.run(['--response-kind', 'final', '--no-mention'], 'Private answer for Alice');
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(res.writes[0].body.receive_id).toBe('ou_alice');
-    // Bob did not receive the private DM -> must NOT settle om_B!
-    expect(f.marker().turnId).toBe('om_B');
-    expect(f.marker().steerPromotedTurn).toBe(true);
+      const res = await f.run(['--response-kind', 'final', '--no-mention'], 'Private answer for Alice');
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(res.writes[0].body.receive_id).toBe('ou_alice');
+      // Bob did not receive the private DM -> must NOT settle om_B!
+      expect(f.marker().turnId).toBe('om_B');
+      expect(f.marker().steerPromotedTurn).toBe(true);
+    } finally { f.dispose(); }
   });
 
-  it('unified reply card progress -> final in main chat persists deliveredTarget and settles absorbed B', () => {
+  it('unified reply card progress -> final in main chat persists deliveredTarget and settles absorbed B', async () => {
     const home = makeTempDir('unified-progress-final-');
-    const data = join(home, 'data');
-    const markerDir = join(data, '.botmux-cli-pids');
-    mkdirSync(markerDir, { recursive: true });
-    const markerPath = join(markerDir, String(process.pid));
-    writeFileSync(markerPath, JSON.stringify({
-      sessionId: 'sid',
-      turnId: 'om_A',
-      queuedTurnId: 'om_B',
-      queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
-    }));
-    writeFileSync(join(home, 'bots.json'), JSON.stringify([{
-      larkAppId: 'cli_test', larkAppSecret: 'test', cliId: 'claude-code', replyCardMode: 'unified',
-    }]));
-    const ds = {
-      scope: 'chat',
-      chatId: 'oc_test',
-      session: {
-        sessionId: 'sid', status: 'active', cliId: 'claude-code', larkAppId: 'cli_test',
-        chatId: 'oc_test', rootMessageId: 'oc_test', scope: 'chat', chatType: 'p2p', workingDir: home,
-      },
-    } as DaemonSession;
-    for (const [id, root, sender] of [['om_A', 'om_topic_1', 'ou_first'], ['om_B', undefined, 'ou_second']] as const) {
-      ds.session.quoteTargetId = id;
-      ds.session.quoteTargetSenderOpenId = sender;
-      beginReplyTargetTurn(ds, root, id, new Date().toISOString(), {
-        senderOpenId: sender, participants: [{ openId: sender, isBot: false }], inThread: !!root,
+    try {
+      const data = join(home, 'data');
+      const markerDir = join(data, '.botmux-cli-pids');
+      mkdirSync(markerDir, { recursive: true });
+      const markerPath = join(markerDir, String(process.pid));
+      writeFileSync(markerPath, JSON.stringify({
+        sessionId: 'sid',
+        turnId: 'om_A',
+        queuedTurnId: 'om_B',
+        queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
+      }));
+      writeFileSync(join(home, 'bots.json'), JSON.stringify([{
+        larkAppId: 'cli_test', larkAppSecret: 'test', cliId: 'claude-code', replyCardMode: 'unified',
+      }]));
+      const ds = {
+        scope: 'chat',
+        chatId: 'oc_test',
+        session: {
+          sessionId: 'sid', status: 'active', cliId: 'claude-code', larkAppId: 'cli_test',
+          chatId: 'oc_test', rootMessageId: 'oc_test', scope: 'chat', chatType: 'p2p', workingDir: home,
+        },
+      } as DaemonSession;
+      for (const [id, root, sender] of [['om_A', 'om_topic_1', 'ou_first'], ['om_B', undefined, 'ou_second']] as const) {
+        ds.session.quoteTargetId = id;
+        ds.session.quoteTargetSenderOpenId = sender;
+        beginReplyTargetTurn(ds, root, id, new Date().toISOString(), {
+          senderOpenId: sender, participants: [{ openId: sender, isBot: false }], inThread: !!root,
+        });
+      }
+      seedPersistedSessionRows(data, 'cli_test', { sid: ds.session });
+      const replyStore = new TurnReplyCardStore(data);
+      replyStore.prepareSync({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' }, {
+        mode: 'unified', chatId: 'oc_test', rootId: 'om_topic_1',
       });
-    }
-    seedPersistedSessionRows(data, 'cli_test', { sid: ds.session });
-    const replyStore = new TurnReplyCardStore(data);
-    replyStore.prepareSync({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' }, {
-      mode: 'unified', chatId: 'oc_test', rootId: 'om_topic_1',
-    });
 
-    const run = (args: string[], text: string) => {
-      const res = spawnSyncTsScript(fixture, ['send', '--no-mention', ...args, text], {
-        cwd: repo, encoding: 'utf8', timeout: 30000,
-        env: {
+      const run = async (args: string[], text: string) => {
+        const res = await runFixtureScript(fixture, ['send', '--no-mention', ...args, text], {
           PATH: process.env.PATH, HOME: home, BOTS_CONFIG: join(home, 'bots.json'),
           SESSION_DATA_DIR: data, BOTMUX_SESSION_ID: 'sid', BOTMUX_TURN_ID: 'om_A', BOTMUX_LARK_APP_ID: 'cli_test',
-        },
-      });
-      const writes = String(res.stdout).split('\n').filter(l => l.startsWith('CAPTURE_REPLY='))
-        .map(l => JSON.parse(l.slice('CAPTURE_REPLY='.length)));
-      return { ...res, writes };
-    };
+        });
+        const writes = String(res.stdout).split('\n').filter(l => l.startsWith('CAPTURE_REPLY='))
+          .map(l => JSON.parse(l.slice('CAPTURE_REPLY='.length)));
+        return { ...res, writes };
+      };
 
-    // Progress creates card in main chat (for consumed om_B) and records deliveredTarget = plain:oc_test.
-    const prog = run([], 'Working on A+B');
-    expect(prog.status, String(prog.stderr)).toBe(0);
-    expect(prog.writes[0].method).toBe('POST');
-    expect(replyStore.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' })?.deliveredTarget)
-      .toEqual({ mode: 'plain', chatId: 'oc_test' });
+      // Progress creates card in main chat (for consumed om_B) and records deliveredTarget = plain:oc_test.
+      const prog = await run([], 'Working on A+B');
+      expect(prog.status, String(prog.stderr)).toBe(0);
+      expect(prog.writes[0].method).toBe('POST');
+      expect(replyStore.read({ larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' })?.deliveredTarget)
+        .toEqual({ mode: 'plain', chatId: 'oc_test' });
 
-    // Final PATCHes that same card in main chat -> matches om_B's target -> settles om_B cleanly!
-    const fin = run(['--response-kind', 'final'], 'Done A+B');
-    expect(fin.status, String(fin.stderr)).toBe(0);
-    expect(fin.writes[0].method).toBe('PATCH');
-    const markerAfter = JSON.parse(readFileSync(markerPath, 'utf8'));
-    expect(markerAfter.turnId).toBe('om_A');
-    expect(markerAfter.settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+      // Final PATCHes that same card in main chat -> matches om_B's target -> settles om_B cleanly!
+      const fin = await run(['--response-kind', 'final'], 'Done A+B');
+      expect(fin.status, String(fin.stderr)).toBe(0);
+      expect(fin.writes[0].method).toBe('PATCH');
+      const markerAfter = JSON.parse(readFileSync(markerPath, 'utf8'));
+      expect(markerAfter.turnId).toBe('om_A');
+      expect(markerAfter.settledAbsorbedTurns).toEqual([{ turnId: 'om_B', hostTurnId: 'om_A' }]);
+    } finally { disposeTempDir(home); }
   });
 
   it('unified card already created by daemon without deliveredTarget fails closed and promotes absorbed B', async () => {
@@ -1887,31 +2024,34 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       ],
       queuedTurns: [{ turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_A' }],
     });
-    const key = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
-    const store = new TurnReplyCardStore(f.data);
-    store.prepareSync(key, { mode: 'unified', chatId: 'oc_test', rootId: 'oc_test' });
-    const daemonPublication = await store.update(key, { kind: 'progress', text: 'daemon progress' }, {
-      render: () => JSON.stringify({ config: { update_multi: true }, body: { elements: [] } }),
-      send: async () => 'om_daemon_card',
-      patch: async () => { throw new Error('unexpected initial patch'); },
-      beforeEffect: () => {},
-      isWithdrawn: () => false,
-      // The daemon transport predates deliveredTarget persistence.
-    });
-    expect(daemonPublication.record.messageId).toBe('om_daemon_card');
-    expect(daemonPublication.record.deliveredTarget).toBeUndefined();
+    try {
+      const key = { larkAppId: 'cli_test', sessionId: 'sid', turnId: 'om_A' };
+      const store = new TurnReplyCardStore(f.data);
+      store.prepareSync(key, { mode: 'unified', chatId: 'oc_test', rootId: 'oc_test' });
+      const daemonPublication = await store.update(key, { kind: 'progress', text: 'daemon progress' }, {
+        render: () => JSON.stringify({ config: { update_multi: true }, body: { elements: [] } }),
+        send: async () => 'om_daemon_card',
+        patch: async () => { throw new Error('unexpected initial patch'); },
+        beforeEffect: () => {},
+        isWithdrawn: () => false,
+        // The daemon transport predates deliveredTarget persistence.
+      });
+      expect(daemonPublication.record.messageId).toBe('om_daemon_card');
+      expect(daemonPublication.record.deliveredTarget).toBeUndefined();
 
-    const res = f.run(['--response-kind', 'final', '--no-mention'], 'Final only patches the main-chat card');
-    expect(res.status, String(res.stderr)).toBe(0);
-    expect(res.writes).toHaveLength(1);
-    expect(res.writes[0].method).toBe('PATCH');
-    expect(res.writes[0].path).toBe('/open-apis/im/v1/messages/om_daemon_card');
-    // The visible card is plain:oc_test, not A/B's topic_1. Unknown historical
-    // destination must preserve B for a separate answer instead of settling it.
-    expect(f.marker().turnId).toBe('om_B');
-    expect(f.marker().steerPromotedTurn).toBe(true);
-    expect(f.marker().settledAbsorbedTurns).toBeUndefined();
-    expect(String(res.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+      const res = await f.run(['--response-kind', 'final', '--no-mention'], 'Final only patches the main-chat card');
+      expect(res.status, String(res.stderr)).toBe(0);
+      expect(res.writes).toHaveLength(1);
+      expect(res.writes[0].method).toBe('PATCH');
+      expect(res.writes[0].path).toBe('/open-apis/im/v1/messages/om_daemon_card');
+      // The visible card is plain:oc_test, not A/B's topic_1. Unknown historical
+      // destination must preserve B for a separate answer instead of settling it.
+      expect(f.marker().turnId).toBe('om_B');
+      expect(f.marker().steerPromotedTurn).toBe(true);
+      expect(f.marker().settledAbsorbedTurns).toBeUndefined();
+      expect(String(res.stderr)).toContain(t('ai.send.after_success_steer_advanced', undefined, 'zh'));
+    } finally { f.dispose(); }
+  });
   });
 
   it('fails closed for malformed root attempts and missing expected durable attempts', () => {

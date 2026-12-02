@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -12,10 +12,11 @@ import {
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
@@ -84,6 +85,72 @@ const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 const liveCollectors = new Set<ControlCollector>();
 const liveLocatorCollectors = new Set<LocatorControlCollector>();
 
+// Precompile src/ once under Node (Vitest) so ~148 runner spawns skip cold
+// `node --import tsx` transforms; Bun runs src/codex-app-runner.ts natively.
+let runnerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+let cachedCompiledFakeServerDir: string | undefined;
+let cachedCompiledFakeServerPromise: Promise<{ outFile: string; status: number | null; stderr: string }> | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime() && !process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY) {
+    runnerModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, 60_000);
+
+async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: number | null; stderr: string }> {
+  if (!cachedCompiledFakeServerPromise) {
+    cachedCompiledFakeServerPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-fake-codex-bin-'));
+      cachedCompiledFakeServerDir = dir;
+      const outFile = join(dir, 'codex');
+      return new Promise<{ outFile: string; status: number | null; stderr: string }>((resolveBuild, rejectBuild) => {
+        const child = spawn(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', outFile], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); rejectBuild(new Error('bun build --compile timed out')); }, 60_000);
+        child.once('error', err => { clearTimeout(timer); rejectBuild(err); });
+        child.once('close', status => {
+          clearTimeout(timer);
+          resolveBuild({ outFile, status, stderr });
+        });
+      });
+    })();
+  }
+  return cachedCompiledFakeServerPromise;
+}
+
+// Cap concurrent runner processes inside the file so 2-core CI never thrashes
+// even when Bun runs without --max-concurrency=2.
+const MAX_RUNNER_CONCURRENCY = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
+let activeRunners = 0;
+const runnerWaiters: Array<() => void> = [];
+async function acquireRunnerSlot(): Promise<void> {
+  if (activeRunners >= MAX_RUNNER_CONCURRENCY) {
+    await new Promise<void>(resolveSlot => runnerWaiters.push(resolveSlot));
+  }
+  activeRunners++;
+}
+function releaseRunnerSlot(): void {
+  activeRunners = Math.max(0, activeRunners - 1);
+  runnerWaiters.shift()?.();
+}
+
+// Serialize only the ask-broker singleton tests against each other.
+let askBrokerTail: Promise<void> = Promise.resolve();
+async function withAskBrokerLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = askBrokerTail;
+  let release!: () => void;
+  askBrokerTail = new Promise<void>(r => { release = r; });
+  await prev;
+  try { return await fn(); }
+  finally { release(); }
+}
+
 class ControlCollector {
   readonly bootstrap;
   readonly socketPath: string;
@@ -106,6 +173,7 @@ class ControlCollector {
   private omittedFinalChunk = false;
   private disconnectedFinalEndAck = false;
   private readonly socketDirectory: string;
+  private hasRunnerSlot = false;
 
   constructor(
     readonly directory: string,
@@ -135,14 +203,26 @@ class ControlCollector {
     })}\n`);
   }
 
-  listen(): Promise<void> {
-    return new Promise((resolvePromise, rejectPromise) => {
-      this.server.once('error', rejectPromise);
-      this.server.listen(this.socketPath, () => {
-        this.server.off('error', rejectPromise);
-        resolvePromise();
+  async listen(): Promise<void> {
+    if (!this.hasRunnerSlot) {
+      await acquireRunnerSlot();
+      this.hasRunnerSlot = true;
+    }
+    try {
+      await new Promise<void>((resolvePromise, rejectPromise) => {
+        this.server.once('error', rejectPromise);
+        this.server.listen(this.socketPath, () => {
+          this.server.off('error', rejectPromise);
+          resolvePromise();
+        });
       });
-    });
+    } catch (error) {
+      if (this.hasRunnerSlot) {
+        this.hasRunnerSlot = false;
+        releaseRunnerSlot();
+      }
+      throw error;
+    }
   }
 
   releaseAcceptance(): void {
@@ -173,6 +253,10 @@ class ControlCollector {
     }
     liveCollectors.delete(this);
     rmSync(this.socketDirectory, { recursive: true, force: true });
+    if (this.hasRunnerSlot) {
+      this.hasRunnerSlot = false;
+      releaseRunnerSlot();
+    }
   }
 
   private accept(socket: Socket): void {
@@ -515,9 +599,12 @@ function startRunner(
   const compiledRunner = process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY;
   const { command: runnerCommand, prefixArgs } = compiledRunner
     ? { command: compiledRunner, prefixArgs: ['__codex-app-runner'] }
-    : tsRunnerPrefix();
+    : runnerModules && nodeExecutable
+      ? { command: nodeExecutable, prefixArgs: [] }
+      : tsRunnerPrefix();
+  const runnerEntry = runnerModules ? runnerModules.path('codex-app-runner.ts') : RUNNER_PATH;
   const runnerArgs = [
-    ...prefixArgs, ...(compiledRunner ? [] : [RUNNER_PATH]),
+    ...prefixArgs, ...(compiledRunner ? [] : [runnerEntry]),
     '--session-id', SESSION_ID,
     '--codex-bin', fakeCodex,
     '--cwd', cwd,
@@ -680,13 +767,18 @@ async function exerciseRunner(opts: {
   }
 }
 
-afterEach(async () => {
+afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
   await Promise.all([...liveCollectors].map(collector => collector.close()));
   await Promise.all([...liveLocatorCollectors].map(collector => collector.close()));
+  if (cachedCompiledFakeServerDir) {
+    rmSync(cachedCompiledFakeServerDir, { recursive: true, force: true });
+    cachedCompiledFakeServerDir = undefined;
+  }
+  cachedCompiledFakeServerPromise = undefined;
 });
 
-describe('codex-app-runner native thread titles', { timeout: 20_000 }, () => {
+describe.concurrent('codex-app-runner native thread titles', { timeout: 60_000 }, () => {
   it.each([
     { scenario: 'structured input wins over the legacy wrapper' },
     { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
@@ -912,7 +1004,7 @@ Headless request received from the local Botmux CLI.
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describe.concurrent('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');
@@ -1024,7 +1116,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
   });
 
   it.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
-    'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
+    'routes async messages without blocking the turn, through the real runner: %s', outcome => withAskBrokerLock(async () => {
       resetAskBroker();
       setCanTalkChecker(() => true);
       const dir = mkdtempSync(join(tmpdir(), 'botmux-async-user-input-'));
@@ -1190,7 +1282,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
         http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve()));
         rmSync(dir, { recursive: true, force: true });
       }
-    },
+    }),
   );
 
   it.each(['selected', 'string', 'custom', 'text', 'timedOut', 'refused', 'interrupt-error', 'cancelled', 'cancelled-nested', 'exit', 'unsupported', 'workflow'] as const)(
@@ -2367,10 +2459,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     const finishGate = join(dir, 'finish-gate');
     writeFileSync(finishGate, 'ready');
     // A Node script cannot reach process attestation (/proc/exe is node).
-    // Compile to an actual codex executable; do not mock the kernel proof.
-    const build = spawnSync(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', fakeCodex],
-      { encoding: 'utf8', timeout: 60_000 });
+    // Compile to an actual codex executable once and copy per case; do not mock the kernel proof.
+    const build = await ensureCompiledFakeServer();
     expect(build.status, build.stderr).toBe(0);
+    copyFileSync(build.outFile, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
     let codexBin = fakeCodex;
     if (launchMode === 'node-launcher') {
       codexBin = join(dir, 'codex-launcher.mjs');
@@ -4010,7 +4103,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
   });
 });
 
-describe('Codex App native stop', () => {
+describe.concurrent('Codex App native stop', () => {
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -4153,7 +4246,7 @@ describe('Codex App native stop', () => {
   }, 60_000);
 });
 
-describe('Codex App live reasoning effort', () => {
+describe.concurrent('Codex App live reasoning effort', () => {
   it.each([
     ['effort-live', 'ultra', 'applied', true],
     ['effort-paginated', 'high', 'applied', true],
