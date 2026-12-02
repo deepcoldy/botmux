@@ -134,6 +134,27 @@ describe('monitor room enlarged terminal while a session changes', () => {
     expect(geometry.placeholderBottom).toBeLessThanOrEqual(geometry.panelBottom + 1);
   });
 
+  it('restores focus after a slow backdrop click despite the focusout timer', async () => {
+    await openMonitor();
+    // 非零按下时长：mousedown 默认失焦触发的 focusout 零延时回调会在按住期间
+    // 先执行，旧实现可能以不还焦的 close() 抢在 click 关闭之前。
+    await page.mouse.click(5, 5, { delay: 100 });
+    await page.locator('.monitor-room-popover').waitFor({ state: 'hidden' });
+    expect(await page.evaluate(() => document.activeElement?.matches('button[data-popout="watched"]'))).toBe(true);
+  });
+
+  it('keeps the popover open when a drag starts inside the panel and releases on the backdrop', async () => {
+    await openMonitor();
+    // 从面板头部内 (300,70) 按下，拖到遮罩空白 (5,5) 释放：浏览器把 click
+    // 定位到按下/释放目标的共同祖先（遮罩），但手势起点在面板内，不应关闭。
+    await page.mouse.move(300, 70);
+    await page.mouse.down();
+    await page.mouse.move(5, 5, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    expect(await page.locator('.monitor-room-popover').count()).toBe(1);
+  });
+
   it('reattaches to the same HTTPS session proxy after terminal availability returns', async () => {
     await openMonitor(true);
     const previous = await page.locator('.monitor-room-popover-frame').elementHandle();

@@ -309,6 +309,8 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       if (closing) return;
       closing = true;
       window.removeEventListener('keydown', onKeyDown);
+      backdrop.removeEventListener('pointerdown', onBackdropPointerDown);
+      backdrop.removeEventListener('mousedown', onBackdropMouseDown);
       backdrop.removeEventListener('click', onBackdropClick);
       backdrop.removeEventListener('focusout', onFocusOut);
       closeButton.removeEventListener('click', onCloseClick);
@@ -328,11 +330,22 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       event.preventDefault();
       close(true);
     };
+    // 本次按下的起点是否在遮罩空白处。面板内起手、拖到遮罩释放的手势，
+    // 其 click 目标是按下/释放目标的共同祖先（遮罩），不能当成遮罩点击。
+    let pressStartedOnBackdrop = false;
+    const onBackdropPointerDown = (event: PointerEvent) => {
+      pressStartedOnBackdrop = event.target === backdrop;
+    };
+    const onBackdropMouseDown = (event: MouseEvent) => {
+      // 点在遮罩空白处时阻止 mousedown 的默认焦点转移：否则焦点先落到 body，
+      // 触发 focusout 的零延时关闭；慢点击（按下与释放间隔较长）时该回调会
+      // 抢在 click 关闭之前以不还焦的 close() 关掉浮层。
+      if (event.target === backdrop) event.preventDefault();
+    };
     const onBackdropClick = (event: MouseEvent) => {
-      if (panel.contains(event.target as Node)) return;
-      // 走 click 而不是 pointerdown：真实鼠标的 mousedown 默认焦点行为发生在
-      // pointerdown 之后，若在 pointerdown 里先还焦会被覆盖到 body；click 在
-      // 事件序列末尾触发，此时关闭并把焦点还给触发按钮才稳定（与关闭按钮同路径）。
+      // 只在按下起点与 click 目标都属于遮罩空白处时关闭；面板内起手的拖拽不关闭。
+      if (!pressStartedOnBackdrop || panel.contains(event.target as Node)) return;
+      // click 在完整指针手势结束后触发，此时关闭并把焦点还给触发按钮稳定。
       close(true);
     };
     const onFocusOut = () => {
@@ -359,6 +372,8 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       frameWrap.innerHTML = terminalBodyHtml(current, 'monitor-room-popover-frame');
     };
     window.addEventListener('keydown', onKeyDown);
+    backdrop.addEventListener('pointerdown', onBackdropPointerDown);
+    backdrop.addEventListener('mousedown', onBackdropMouseDown);
     backdrop.addEventListener('click', onBackdropClick);
     backdrop.addEventListener('focusout', onFocusOut);
     closeButton.addEventListener('click', onCloseClick);
