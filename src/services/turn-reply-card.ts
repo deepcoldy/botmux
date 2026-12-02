@@ -211,7 +211,10 @@ function withoutRuntimeAskOwners(record: TurnReplyCardRecord): TurnReplyCardReco
 
 /** One durable publisher shared by the daemon and short-lived `botmux send`
  * processes. The lock covers provider calls, so a late progress PATCH cannot
- * overtake the final answer. This store never participates in status-card recall. */
+ * overtake the final answer. The only recall path through this store is
+ * {@link TurnReplyCardStore.settleProcess} for already-settled cards under the
+ * `settledReplyCardProcess` config; the streaming-card recall machinery lives
+ * in worker-pool's `recallFrozenCards`. */
 export class TurnReplyCardStore {
   readonly directory: string;
   constructor(dataDir: string) { this.directory = join(dataDir, 'turn-reply-cards'); }

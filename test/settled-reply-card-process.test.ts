@@ -59,6 +59,24 @@ describe('settledReplyCardProcessAction', () => {
     expect(settledReplyCardProcessAction(base({ phase }), 'strip')).toBeUndefined();
     expect(settledReplyCardProcessAction(base({ phase }), 'recall')).toBeUndefined();
   });
+  it('leaves content-bearing non-completed cards alone when the phase gate is decisive', () => {
+    // 上面的相位用例用空 progress 夹具，会被「过程是唯一记录」守卫提前挡住，
+    // 即使删掉 phase !== 'completed' 也照绿。这里给非 completed 卡带上进度文字、
+    // 思考与工具节点：此时只有相位守卫能拦住对进行中/失败卡的处理。
+    for (const phase of ['failed', 'cancelled', 'ambiguous', 'superseded', 'working', 'waiting'] as const) {
+      const rich = base({
+        phase,
+        progress: ['正在检索相关日志'],
+        activity: [
+          { kind: 'thinking', id: 'th-rich', text: '先确认这张卡的相位' },
+          { kind: 'tool', id: 't-rich' },
+        ],
+        tools: [{ id: 't-rich', name: 'Bash', subject: 'grep', completed: true }],
+      });
+      expect(settledReplyCardProcessAction(rich, 'strip')).toBeUndefined();
+      expect(settledReplyCardProcessAction(rich, 'recall')).toBeUndefined();
+    }
+  });
   it('leaves cards with an unanswered Ask, unsent, withdrawn, disconnected, processed or oncall cards alone', () => {
     const pending = { ask: { askId: 'a', settled: false } } as unknown as ReplyCardAsk;
     expect(settledReplyCardProcessAction(base({ asks: [pending] }), 'strip')).toBeUndefined();
