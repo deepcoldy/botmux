@@ -252,6 +252,9 @@ export function filterRoleProfiles(profiles: RoleProfileSummary[], filter: strin
 export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: DashboardBot[] }> {
   const r = await fetch('/api/groups');
   const data = await readJson(r);
+  // readJson deliberately turns error/non-JSON bodies into {}. Never interpret
+  // that fallback as an empty group tree: callers retain the last good snapshot.
+  if (!r.ok || !Array.isArray(data?.chats)) throw new Error('groups_read_failed');
   return {
     bots: (data.bots ?? []).map((bot: any) => ({
       larkAppId: bot.larkAppId,
