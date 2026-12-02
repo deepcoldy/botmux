@@ -116,11 +116,14 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} honest exit`).toBe(2);
       expect(out, `${cmd} msg`).toMatch(/unavailable|no Feishu|HTTP control-API/);
     }
-    // This loop spawns 14 built-CLI processes sequentially. The unit project's
-    // 30s per-test budget is the wrong cumulative bound under a loaded CI shard
-    // (the case timed out at 30s in runs 46863088367 and 46890010989 test 2/3
-    // while every spawn stayed under its own 15s exec cap); the assertions are
-    // unchanged and still require every command to be refused with exit 2.
+    // This loop spawns 14 built-CLI processes sequentially; the unit project's
+    // 30s per-test budget is the wrong cumulative bound under a loaded shard
+    // (it timed out at 30s in runs 46863088367 and 46890010989 while every
+    // spawn stayed under its own 15s exec cap). #4375 independently raised
+    // this to 60s for the self-hosted runner pool; the union keeps the larger
+    // stress-verified 120s ceiling (pinned 4 cores + 4 burners: the whole file
+    // passes 6/6 in 66-70s). Assertions are unchanged and still require every
+    // command to be refused with exit 2.
   }, 120_000);
 
   it('managed virtual turn with a non-empty stdin body is still refused by the transport gate', () => {
@@ -146,7 +149,8 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} headless exit`).toBe(2);
       expect(out, `${cmd} headless msg`).toMatch(/unavailable|no Feishu|headless automation session|HTTP control-API/);
     }
-    // Same 14-subprocess cumulative budget as the honest-env loop above.
+    // Same 14-subprocess cumulative budget as the honest-env loop above
+    // (union of this branch's 120s ceiling and #4375's 60s pool fix).
   }, 120_000);
 
   it('TAMPERED env (env -u all BOTMUX_*) with a --session-id target: still refused', () => {

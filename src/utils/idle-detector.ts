@@ -640,6 +640,22 @@ export class IdleDetector {
     return true;
   }
 
+  /**
+   * Drop a startup-era OSC 7501 `blocked` or `working` hold that outlived the
+   * first-prompt hard cap while OSC and PTY stayed silent and the live screen
+   * positively proved an unblocked, empty composer. Scoped strictly to pre-first-
+   * idle startup so a post-startup `blocked` permission gate is never dropped
+   * here. Leaves authority mode cleanly without firing a synthetic idle edge —
+   * the caller's first-prompt hard-cap path drives readiness from here, and any
+   * later OSC 7501 report re-engages authority as usual.
+   */
+  releaseStaleStartupProgramStatus(): boolean {
+    if (this.firstIdlePublished || !this.programStatusAuthority || !this.hasBusyProgramStatus()) return false;
+    if (this.isStartupPending()) return false;
+    this.dropProgramStatusState();
+    return true;
+  }
+
   /** Latest blocked record, for a later wait-card. Never logged here. */
   programStatusBlock(): ProgramStatusBlock | null {
     return this.programStatusBlockInfo;
