@@ -9311,6 +9311,98 @@ describe('handleCommand', () => {
       }
     });
 
+    it('refuses a host-only AtomCode import before mutating a sandboxed session or announcing success', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-missing-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      const ds = makeDaemonSession({
+        initConfig: { cliId: 'atomcode', sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        session: makeSession({ cliId: 'atomcode', sandbox: true, workingDir: '/repo', cliSessionId: 'acp-current' }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockClear();
+      vi.mocked(sessionStore.updateSession).mockClear();
+      try {
+        await startResumeImportSession({
+          cliSessionId: 'acp-host-only', cwd: root, title: 'Host only', lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID);
+
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('acp-current');
+        expect(ds.session.workingDir).toBe('/repo');
+        expect(ds.session.projectImportSource).toBeUndefined();
+        const reply = vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1] as string;
+        expect(reply).toContain('已取消导入');
+        expect(reply).not.toContain('已恢复 AtomCode 历史会话');
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('applies live bot readIsolation when a restored legacy AtomCode row has no launch facts', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-legacy-read-isolation-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const previousGetBot = vi.mocked(getBot).getMockImplementation();
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      vi.mocked(getBot).mockImplementation(((id?: string) => {
+        const bot = defaultGetBot(id);
+        return { ...bot, config: { ...bot.config, cliId: 'atomcode', readIsolation: true } };
+      }) as any);
+      const ds = makeDaemonSession({
+        initConfig: undefined,
+        session: makeSession({ cliId: 'atomcode', sandbox: undefined, workingDir: '/repo', cliSessionId: 'acp-current' }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockClear();
+      try {
+        await startResumeImportSession({
+          cliSessionId: 'acp-host-only', cwd: root, title: 'Host only', lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID);
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('acp-current');
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('已取消导入');
+      } finally {
+        if (previousGetBot) vi.mocked(getBot).mockImplementation(previousGetBot);
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('allows an AtomCode import only after the isolated index and events pass preflight', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-ok-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      process.env.SESSION_DATA_DIR = join(root, 'data');
+      const nativeId = 'isolated-ok';
+      const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      const bucket = join(root, 'bots', LARK_APP_ID, 'atomcode', 'sessions', 'bucket-test');
+      realFs.mkdirSync(bucket, { recursive: true });
+      realFs.writeFileSync(join(bucket, `${nativeId}.index`), JSON.stringify({ v: 1, id: nativeId, working_dir: root }));
+      realFs.writeFileSync(join(bucket, `${nativeId}.events`), `${JSON.stringify({ header: { version: 15, id: nativeId, created_at: 1700000000 } })}\n`);
+      const ds = makeDaemonSession({
+        initConfig: { cliId: 'atomcode', sandbox: true, backendType: 'pty' } as DaemonSession['initConfig'],
+        session: makeSession({ cliId: 'atomcode', sandbox: true, workingDir: '/repo', cliSessionId: 'acp-current' }),
+      });
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockClear();
+      try {
+        await startResumeImportSession({
+          cliSessionId: `acp-${nativeId}`, cwd: root, title: 'Isolated session', lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID);
+
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(ds.session.cliSessionId).toBe(`acp-${nativeId}`);
+        expect(ds.session.projectImportSource).toBe('resume_import');
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('uses the frozen configured runtime name in resume-import feedback', async () => {
       const ds = makeDaemonSession({
         session: makeSession({
