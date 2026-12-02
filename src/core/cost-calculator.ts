@@ -81,6 +81,8 @@ export interface SessionUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   costCny?: number;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
+  credits?: number;
   /**
    * Claude Code only: true when the latest `system/compact_boundary` marker is
    * later in the transcript than the last main-chain context usage. In the
