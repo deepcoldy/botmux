@@ -667,10 +667,12 @@ function deriveRuntimeFromState(state: QoderAcpObservedState): {
 
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new Error('qoder_acp_aborted'));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(new Error('qoder_acp_aborted'));
     signal.addEventListener('abort', onAbort, { once: true });
+    // Always observe the underlying promise, even when the signal was already
+    // aborted. Otherwise a later transport teardown can reject it without a
+    // rejection handler and terminate the worker through unhandledRejection.
     promise.then(
       value => {
         signal.removeEventListener('abort', onAbort);
@@ -681,6 +683,7 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
         reject(error);
       },
     );
+    if (signal.aborted) onAbort();
   });
 }
 
@@ -1786,17 +1789,13 @@ export class QoderAcpSession {
 
   /** Eagerly open or resume the ACP connection and return the initial observed state. */
   async open(signal?: AbortSignal): Promise<QoderAcpObservedState> {
-    if (this.disposed) throw new Error('qoder_acp_closed');
-    signal?.throwIfAborted();
-    this.activeOps++;
-    this.clearIdleTimer();
-    const opSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
+      if (opSignal.aborted) throw new Error('qoder_acp_aborted');
       return conn.getObservedState();
     } finally {
-      this.activeOps--;
-      if (!this.busy && this.activeOps === 0 && this.idleTimeoutMs > 0) this.armIdleTimer();
+      this.endExclusiveOperation();
     }
   }
 
@@ -1863,56 +1862,82 @@ export class QoderAcpSession {
   }
 
   async setMode(modeId: QoderAcpModeId | string, signal?: AbortSignal): Promise<QoderAcpObservedState> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
-      const state = await this.awaitSessionMutation(conn, conn.setMode(modeId), opSignal);
-      this.desiredModeId = modeId.trim();
+      const applyMode = () => { this.desiredModeId = modeId.trim(); };
+      const state = await this.awaitExclusiveOperation(
+        conn, () => conn.setMode(modeId), opSignal, applyMode,
+      );
+      applyMode();
       return state;
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
   async setModel(modelId: string, signal?: AbortSignal): Promise<QoderAcpObservedState> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
       const prevModelId = conn.getObservedState().currentModelId;
       const trimmed = modelId.trim();
-      const state = await this.awaitSessionMutation(conn, conn.setModel(modelId), opSignal);
-      this.desiredModel = trimmed;
-      if (trimmed !== prevModelId) {
-        // Switching models resets or removes reasoning_effort on Qoder; clear any
-        // previous desiredEffort so transparent reconnect never sends a stale effort.
-        this.desiredEffort = undefined;
-      }
+      const applyModel = (committedState?: QoderAcpObservedState) => {
+        this.desiredModel = trimmed;
+        if (trimmed !== prevModelId) {
+          // Switching models resets or removes reasoning_effort on Qoder; clear any
+          // previous desiredEffort so transparent reconnect never sends a stale effort.
+          this.desiredEffort = undefined;
+          if (committedState) {
+            const modelConfig = findConfigOption(committedState.configOptions, 'model', 'model');
+            if (!modelConfig || modelConfig.currentValue?.trim() !== trimmed) {
+              // set_model acknowledges before its config_option_update. If abort
+              // wins in between, the old effort options are not valid for the new
+              // model; expose unknown until resume supplies the new capability set.
+              const cleared = cloneObservedState(committedState);
+              delete cleared.currentReasoningEffort;
+              cleared.availableReasoningEfforts = [];
+              if (this.disposed) this.observedState = cleared;
+              else this.publishObservedState(cleared, true);
+            }
+          }
+        }
+      };
+      const state = await this.awaitExclusiveOperation(
+        conn, () => conn.setModel(modelId), opSignal, applyModel,
+      );
+      applyModel();
       return state;
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
   async setConfigOption(configId: string, value: string, signal?: AbortSignal): Promise<QoderAcpObservedState> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
       const prevModelId = conn.getObservedState().currentModelId;
-      const state = await this.awaitSessionMutation(conn, conn.setConfigOption(configId, value), opSignal);
-      const trimmedId = configId.trim();
-      if (trimmedId === 'reasoning_effort') {
-        this.desiredEffort = value;
-      } else if (trimmedId === 'model') {
-        this.desiredModel = value;
-        if (value !== prevModelId) {
-          this.desiredEffort = undefined;
+      const applyConfig = () => {
+        const trimmedId = configId.trim();
+        if (trimmedId === 'reasoning_effort') {
+          this.desiredEffort = value;
+        } else if (trimmedId === 'model') {
+          this.desiredModel = value;
+          if (value !== prevModelId) {
+            this.desiredEffort = undefined;
+          }
+        } else if (trimmedId === 'mode') {
+          this.desiredModeId = value;
         }
-      } else if (trimmedId === 'mode') {
-        this.desiredModeId = value;
-      }
+      };
+      const state = await this.awaitExclusiveOperation(
+        conn, () => conn.setConfigOption(configId, value), opSignal, applyConfig,
+      );
+      applyConfig();
       return state;
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
@@ -1925,13 +1950,13 @@ export class QoderAcpSession {
     } = {},
     signal?: AbortSignal,
   ): Promise<QoderAcpForkResult> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const result = await this.awaitSessionMutation(conn, conn.fork({
+      const result = await this.awaitExclusiveOperation(conn, () => conn.fork({
         sessionId: options.sessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
@@ -1947,7 +1972,7 @@ export class QoderAcpSession {
       }
       return result;
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
@@ -1955,20 +1980,15 @@ export class QoderAcpSession {
     options: { cwd?: string; cursor?: string } = {},
     signal?: AbortSignal,
   ): Promise<QoderAcpSessionListResult> {
-    if (this.disposed) throw new Error('qoder_acp_closed');
-    signal?.throwIfAborted();
-    this.activeOps++;
-    this.clearIdleTimer();
-    const opSignal = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
-      return await awaitWithAbort(conn.listSessions({
+      return await this.awaitExclusiveOperation(conn, () => conn.listSessions({
         cwd: options.cwd ?? this.cwd,
         cursor: options.cursor,
       }), opSignal);
     } finally {
-      this.activeOps--;
-      if (!this.busy && this.activeOps === 0 && this.idleTimeoutMs > 0) this.armIdleTimer();
+      this.endExclusiveOperation();
     }
   }
 
@@ -1989,22 +2009,53 @@ export class QoderAcpSession {
   }
 
   async closeSession(sessionId?: string, signal?: AbortSignal): Promise<void> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
-      await this.awaitSessionMutation(conn, conn.closeSession(sessionId), opSignal);
+      const targetId = sessionId ?? conn.currentSessionId;
+      await this.awaitExclusiveOperation(conn, () => conn.closeSession(sessionId), opSignal);
+      if (targetId === conn.currentSessionId) {
+        // The native session remains resumable, but this transport must not
+        // dispatch another prompt after its session/close acknowledgement.
+        await this.detachAndClose(conn, false);
+      }
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
   async deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
-    const opSignal = this.beginSessionMutation(signal);
+    const opSignal = this.beginExclusiveOperation(signal);
     try {
       const conn = await this.ensureConnection(opSignal);
-      await this.awaitSessionMutation(conn, conn.deleteSession(sessionId), opSignal);
+      const targetId = sessionId.trim();
+      const clearCurrentIdentity = () => {
+        this.nativeSessionId = undefined;
+        this.initialLoadPending = false;
+        this.publishObservedState(createEmptyObservedState(), true);
+      };
+      let started = false;
+      try {
+        await this.awaitExclusiveOperation(conn, () => {
+          started = true;
+          return conn.deleteSession(sessionId);
+        }, opSignal);
+      } catch (error) {
+        // Once deletion of the current session has been sent, an abort or
+        // transport failure leaves its outcome unknown. Never resume that ID:
+        // the server may already have applied the delete. An explicit RPC error
+        // is the only failed outcome that proves the identity can be retained.
+        if (started && targetId === conn.currentSessionId && !(error instanceof QoderAcpRpcError)) {
+          clearCurrentIdentity();
+        }
+        throw error;
+      }
+      if (targetId === conn.currentSessionId) {
+        await this.detachAndClose(conn, false);
+        clearCurrentIdentity();
+      }
     } finally {
-      this.endSessionMutation();
+      this.endExclusiveOperation();
     }
   }
 
@@ -2048,7 +2099,7 @@ export class QoderAcpSession {
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
-      const state = await this.awaitSessionMutation(conn, conn.switchSession(method, {
+      const state = await this.awaitExclusiveOperation(conn, () => conn.switchSession(method, {
         sessionId: sessionId.trim(),
         cwd: options.cwd ?? this.cwd,
         mcpServers,
@@ -2068,10 +2119,10 @@ export class QoderAcpSession {
     }
   }
 
-  /** Serialize session mutations with turns and with one another. Holding `busy`
-   *  until the RPC settles prevents a late fork/resume response from replacing
-   *  the session identity underneath a turn that started on the old session. */
-  private beginSessionMutation(signal?: AbortSignal): AbortSignal {
+  /** Serialize every public connection operation with turns. Holding `busy`
+   *  until an RPC settles prevents late responses and transient switch state
+   *  from leaking into another operation. */
+  private beginExclusiveOperation(signal?: AbortSignal): AbortSignal {
     if (this.disposed) throw new Error('qoder_acp_closed');
     if (this.busy) throw new Error('qoder_acp_busy');
     signal?.throwIfAborted();
@@ -2082,26 +2133,54 @@ export class QoderAcpSession {
     return opSignal;
   }
 
-  private endSessionMutation(): void {
+  private endExclusiveOperation(): void {
     this.activeOps--;
     this.busy = false;
     if (this.activeOps === 0) this.armIdleTimer();
   }
 
-  private async awaitSessionMutation<T>(
+  private async awaitExclusiveOperation<T>(
     conn: QoderAcpConnection,
-    operation: Promise<T>,
+    operation: () => Promise<T>,
     signal: AbortSignal,
+    onCommittedSuccess?: (value: T) => void,
   ): Promise<T> {
+    let pending: Promise<T> | undefined;
+    const previousState = conn.getObservedState();
     try {
-      return await awaitWithAbort(operation, signal);
+      // The preceding ensureConnection() await can observe an abort only after
+      // returning a warm connection. Do not create a new RPC in that case.
+      if (signal.aborted) throw new Error('qoder_acp_aborted');
+      pending = operation();
+      return await awaitWithAbort(pending, signal);
     } catch (error) {
-      // Aborting only the caller's wait would leave the JSON-RPC request alive:
-      // a late fork/resume response could then switch identity during a later turn.
-      // Tear down the transport so the pending mutation is rejected before the
-      // busy gate is released and another operation can start.
-      if (signal.aborted && this.connection === conn) {
-        await this.detachAndClose(conn, false);
+      if (signal.aborted && pending) {
+        // Stop the transport first so an in-flight RPC can actually settle;
+        // then await that settlement so switchSession's rollback finishes before
+        // the final state snapshot and before another operation can start.
+        const closing = this.connection === conn
+          ? this.detachAndClose(conn, false)
+          : this.teardownPromise;
+        const settled = await pending.then(
+          value => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        );
+        await closing;
+        if (settled.ok && onCommittedSuccess) {
+          // Runtime settings survive this transport. If their RPC was
+          // acknowledged despite the caller-visible abort, retain the actual
+          // committed state and desired values instead of resurrecting stale
+          // settings on the next resume.
+          const committedState = conn.getObservedState();
+          if (this.disposed) this.observedState = committedState;
+          else this.publishObservedState(committedState, true);
+          onCommittedSuccess(settled.value);
+        } else {
+          // Otherwise preserve cancellation semantics. This also covers a
+          // fork/resume that failed after exposing transient identity state.
+          if (this.disposed) this.observedState = previousState;
+          else this.publishObservedState(previousState, true);
+        }
       }
       throw error;
     }
@@ -2226,8 +2305,8 @@ export class QoderAcpSession {
   }
 
   private detachAndClose(conn: QoderAcpConnection, graceful: boolean): Promise<void> {
-    if (this.connection === conn) {
-      this.observedState = conn.getObservedState();
+    const wasCurrent = this.connection === conn;
+    if (wasCurrent) {
       this.lastStderr = conn.getStderrDiagnostics();
       this.connection = undefined;
     }
@@ -2236,6 +2315,10 @@ export class QoderAcpSession {
     const p = conn.close(graceful)
       .catch(() => {})
       .finally(() => {
+        // A cancelled switch rolls its transient identity back in its own
+        // rejection path. Snapshot only after close has settled that path;
+        // snapshotting at detach time would cache the half-switched session.
+        if (wasCurrent) this.observedState = conn.getObservedState();
         this.lastStderr = conn.getStderrDiagnostics() || this.lastStderr;
         this.closingConnections.delete(conn);
       });

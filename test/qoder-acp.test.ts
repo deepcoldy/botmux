@@ -14,7 +14,7 @@ import {
 } from '../src/services/qoder-acp.js';
 
 const FAKE_QODER_ACP_SCRIPT = `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const logFile = process.env.QODER_TEST_LOG;
@@ -64,7 +64,15 @@ let nextServerReqId = 1000;
 const sessions = new Map();
 const pendingReverse = new Map();
 const activePrompts = new Map();
-let releaseDeferredControl;
+const releaseFile = process.env.QODER_TEST_RELEASE;
+const deferUntilRelease = (complete) => {
+  const timer = setInterval(() => {
+    if (releaseFile && existsSync(releaseFile)) {
+      clearInterval(timer);
+      complete();
+    }
+  }, 5);
+};
 
 function buildConfigOptions(sess) {
   const spec = MODELS[sess.model] ?? MODELS['qoder-pro'];
@@ -180,7 +188,7 @@ rl.on('line', (line) => {
     const sess = ensureSession(params.sessionId, params.cwd);
     const completeResume = () => send({ id, result: buildSessionEnvelope(sess) });
     if (scenario === 'defer-resume') {
-      releaseDeferredControl = completeResume;
+      deferUntilRelease(completeResume);
       return;
     }
     completeResume();
@@ -216,7 +224,7 @@ rl.on('line', (line) => {
       send({ id, result: buildSessionEnvelope(forked) });
     };
     if (scenario === 'defer-fork') {
-      releaseDeferredControl = completeFork;
+      deferUntilRelease(completeFork);
       return;
     }
     completeFork();
@@ -224,11 +232,7 @@ rl.on('line', (line) => {
   }
 
   if (method === 'session/list') {
-    if (releaseDeferredControl) {
-      const completeFork = releaseDeferredControl;
-      releaseDeferredControl = undefined;
-      completeFork();
-    }
+    if (scenario === 'defer-list') return;
     const list = [...sessions.values()]
       .filter(s => !s.deleted && (!params.cwd || s.cwd === params.cwd))
       .map(s => ({ sessionId: s.id, cwd: s.cwd, title: 'Session ' + s.id }));
@@ -243,6 +247,14 @@ rl.on('line', (line) => {
       return;
     }
     sess.mode = params.modeId;
+    if (scenario === 'abort-runtime-observer') {
+      const notification = {
+        jsonrpc: '2.0', method: 'session/update',
+        params: { sessionId: sess.id, update: { sessionUpdate: 'current_mode_update', currentModeId: sess.mode } },
+      };
+      process.stdout.write(JSON.stringify(notification) + '\\n' + JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\\n');
+      return;
+    }
     send({ id, result: {} });
     send({
       method: 'session/update',
@@ -263,6 +275,21 @@ rl.on('line', (line) => {
     }
     sess.model = params.modelId;
     sess.effort = spec.defaultEffort;
+    if (scenario === 'abort-runtime-observer') {
+      const notification = {
+        jsonrpc: '2.0', method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(sess) },
+        },
+      };
+      process.stdout.write(JSON.stringify(notification) + '\\n' + JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\\n');
+      return;
+    }
+    if (scenario === 'abort-model-result-observer' && !existsSync(releaseFile)) {
+      send({ id, result: {} });
+      return;
+    }
     // Match real qodercli behavior: set_model returns {} and pushes config_option_update.
     send({ id, result: {} });
     send({
@@ -295,6 +322,18 @@ rl.on('line', (line) => {
       send({ id, error: { code: -32602, message: 'unsupported configId' } });
       return;
     }
+    if (scenario === 'abort-runtime-observer') {
+      const notification = {
+        jsonrpc: '2.0', method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(sess) },
+        },
+      };
+      process.stdout.write(JSON.stringify(notification) + '\\n'
+        + JSON.stringify({ jsonrpc: '2.0', id, result: { configOptions: buildConfigOptions(sess) } }) + '\\n');
+      return;
+    }
     send({ id, result: { configOptions: buildConfigOptions(sess) } });
     return;
   }
@@ -307,6 +346,20 @@ rl.on('line', (line) => {
   if (method === 'session/delete') {
     const sess = sessions.get(params.sessionId);
     if (sess) sess.deleted = true;
+    if (scenario === 'abort-delete-observer' && sess) {
+      const update = {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: { sessionUpdate: 'config_option_update', configOptions: buildConfigOptions(sess) },
+        },
+      };
+      // One write guarantees the observer abort and successful delete response
+      // are handled in the same transport turn, with abort observed first.
+      process.stdout.write(JSON.stringify(update) + '\\n' + JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\\n');
+      return;
+    }
     send({ id, result: {} });
     return;
   }
@@ -586,6 +639,7 @@ function createFixture(extraEnv: Record<string, string> = {}) {
   tempDirs.push(root);
   const scriptPath = join(root, 'fake-qoder-acp.mjs');
   const logFile = join(root, 'acp.log');
+  const releaseFile = join(root, 'release-deferred');
   const bin = join(root, 'qodercli');
   writeFileSync(scriptPath, FAKE_QODER_ACP_SCRIPT, 'utf8');
   writeFileSync(bin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`);
@@ -594,7 +648,8 @@ function createFixture(extraEnv: Record<string, string> = {}) {
     root,
     bin,
     logFile,
-    env: { ...process.env, QODER_TEST_LOG: logFile, ...extraEnv },
+    env: { ...process.env, QODER_TEST_LOG: logFile, QODER_TEST_RELEASE: releaseFile, ...extraEnv },
+    releaseDeferred: () => writeFileSync(releaseFile, 'release', 'utf8'),
     readLog: (): Array<Record<string, any>> => {
       try {
         return readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -974,8 +1029,7 @@ describe('QoderAcpSession protocol & lifecycle', () => {
         }
       }
 
-      // A read-only list request releases the fixture's deliberately held fork response.
-      await session.listSessions();
+      f.releaseDeferred();
       const outcome = await forkOutcome;
       expect(attempts).toEqual(operations.map(([name]) => [name, 'qoder_acp_busy']));
       expect(outcome.error).toBeUndefined();
@@ -1022,7 +1076,7 @@ describe('QoderAcpSession protocol & lifecycle', () => {
         }
       }
 
-      await session.listSessions();
+      f.releaseDeferred();
       const outcome = await resumeOutcome;
       expect(attempts).toEqual(operations.map(([name]) => [name, 'qoder_acp_busy']));
       expect(outcome.error).toBeUndefined();
@@ -1076,7 +1130,7 @@ describe('QoderAcpSession protocol & lifecycle', () => {
       await inputStarted;
 
       // If the aborted fork is still alive, this releases its response into the new turn.
-      await session.listSessions();
+      f.releaseDeferred();
       releaseInput();
       const outcome = await turnOutcome;
       expect(outcome.error).toBeUndefined();
@@ -1127,6 +1181,8 @@ describe('QoderAcpSession protocol & lifecycle', () => {
         ['forkWithoutSwitch', () => session.fork()],
         ['resumeSession', () => session.resumeSession('another-session')],
         ['loadSession', () => session.loadSession('another-session')],
+        ['open', () => session.open()],
+        ['listSessions', () => session.listSessions()],
         ['runTurn', () => session.runTurn({ content: 'concurrent-turn' })],
       ];
       for (const [name, operation] of operations) {
@@ -1165,10 +1221,349 @@ describe('QoderAcpSession protocol & lifecycle', () => {
         'session/fork',
         'session/resume',
         'session/load',
+        'session/list',
       ]);
       expect(entries.filter(e => mutationMethods.has(e.message?.method))).toEqual([]);
     } finally {
       releaseInput();
+      await session.close(false);
+    }
+  });
+
+  it('handles same-tick aborts without creating RPCs, leaking unhandled rejections, or sticking the busy gate', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+    const unhandled: string[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason instanceof Error ? reason.message : String(reason));
+    };
+
+    try {
+      await session.open();
+      process.on('unhandledRejection', onUnhandled);
+      const operations: Array<[string, string, (signal: AbortSignal) => Promise<unknown>]> = [
+        ['open', '', signal => session.open(signal)],
+        ['listSessions', 'session/list', signal => session.listSessions({}, signal)],
+        ['setMode', 'session/set_mode', signal => session.setMode('yolo', signal)],
+        ['setModel', 'session/set_model', signal => session.setModel('qoder-fast', signal)],
+        ['setConfigOption', 'session/set_config_option', signal => session.setConfigOption('reasoning_effort', 'high', signal)],
+        ['fork', 'session/fork', signal => session.fork({ switchToFork: true }, signal)],
+        ['resumeSession', 'session/resume', signal => session.resumeSession('another-session', {}, signal)],
+        ['loadSession', 'session/load', signal => session.loadSession('another-session', {}, signal)],
+        ['closeSession', 'session/close', signal => session.closeSession(undefined, signal)],
+        ['deleteSession', 'session/delete', signal => session.deleteSession('another-session', signal)],
+        ['deleteCurrentSession', 'session/delete', signal => session.deleteSession('qoder-sess-1', signal)],
+      ];
+      for (const [name, , operation] of operations) {
+        const controller = new AbortController();
+        const pending = operation(controller.signal);
+        controller.abort();
+        await expect(pending, name).rejects.toThrow('qoder_acp_aborted');
+      }
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+
+      const rpcMethods = new Set(operations.map(([, method]) => method).filter(Boolean));
+      expect(f.readLog().filter(e => rpcMethods.has(e.message?.method))).toEqual([]);
+      expect(f.readLog().filter(e => e.type === 'spawn')).toHaveLength(1);
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState().sessionId).toBe('qoder-sess-1');
+
+      await session.setMode('yolo');
+      expect(session.getState().currentModeId).toBe('yolo');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      await session.close(false);
+    }
+  });
+
+  it('rejects reads during resume and restores the complete settled state after abort', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'defer-resume' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const before = session.getState();
+      const controller = new AbortController();
+      const pending = session.resumeSession('deferred-target', {}, controller.signal);
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/resume'));
+      await expect(session.open()).rejects.toThrow('qoder_acp_busy');
+      await expect(session.listSessions()).rejects.toThrow('qoder_acp_busy');
+
+      controller.abort();
+      await expect(pending).rejects.toThrow('qoder_acp_aborted');
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState()).toEqual(before);
+      expect(session.isConnected()).toBe(false);
+
+      f.releaseDeferred();
+      const next = await session.runTurn({ content: 'after-aborted-resume' });
+      expect(next).toMatchObject({ sessionId: 'qoder-sess-1', stopReason: 'end_turn' });
+      expect(session.getState().sessionId).toBe(session.sessionId);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('restores the settled snapshot even when a fork response publishes before abort wins', async () => {
+    const f = createFixture();
+    const controller = new AbortController();
+    let abortOnFork = false;
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      onStateChange: state => {
+        if (abortOnFork && state.sessionId?.startsWith('qoder-fork-')) controller.abort();
+      },
+    });
+
+    try {
+      await session.open();
+      const before = session.getState();
+      abortOnFork = true;
+      await expect(session.fork({ switchToFork: true }, controller.signal))
+        .rejects.toThrow('qoder_acp_aborted');
+      expect(session.sessionId).toBe('qoder-sess-1');
+      expect(session.getState()).toEqual(before);
+      expect(session.isConnected()).toBe(false);
+
+      const next = await session.runTurn({ content: 'after-late-fork-abort' });
+      expect(next).toMatchObject({ sessionId: 'qoder-sess-1', stopReason: 'end_turn' });
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('keeps committed mode, model, and effort observable when RPC success races abort', async () => {
+    const cases: Array<{
+      name: string;
+      run: (session: QoderAcpSession, signal: AbortSignal) => Promise<unknown>;
+      expectedState: Record<string, string>;
+      expectedContent: string;
+    }> = [
+      {
+        name: 'mode',
+        run: (session, signal) => session.setMode('yolo', signal),
+        expectedState: { currentModeId: 'yolo' },
+        expectedContent: 'mode=yolo',
+      },
+      {
+        name: 'model',
+        run: (session, signal) => session.setModel('qoder-fast', signal),
+        expectedState: { currentModelId: 'qoder-fast', currentReasoningEffort: 'low' },
+        expectedContent: 'model=qoder-fast',
+      },
+      {
+        name: 'effort',
+        run: (session, signal) => session.setConfigOption('reasoning_effort', 'high', signal),
+        expectedState: { currentReasoningEffort: 'high' },
+        expectedContent: 'effort=high',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const f = createFixture({ QODER_TEST_SCENARIO: 'abort-runtime-observer' });
+      const controller = new AbortController();
+      let armed = false;
+      const session = new QoderAcpSession({
+        executable: f.bin,
+        cwd: f.root,
+        env: f.env,
+        idleTimeoutMs: 60_000,
+        onStateChange: () => { if (armed) controller.abort(); },
+      });
+      try {
+        await session.open();
+        armed = true;
+        await expect(testCase.run(session, controller.signal), testCase.name)
+          .rejects.toThrow('qoder_acp_aborted');
+        expect(session.getState()).toMatchObject(testCase.expectedState);
+        expect(session.isConnected()).toBe(false);
+
+        const next = await session.runTurn({ content: `after-${testCase.name}-abort` });
+        expect(next.content).toContain(testCase.expectedContent);
+        expect(session.getState()).toMatchObject(testCase.expectedState);
+      } finally {
+        await session.close(false);
+      }
+    }
+  });
+
+  it('does not retain the previous model effort when abort precedes the capability update', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'abort-model-result-observer' });
+    const controller = new AbortController();
+    let armed = false;
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      onStateChange: state => {
+        if (armed && state.currentModelId === 'qoder-fast') controller.abort();
+      },
+    });
+
+    try {
+      await session.open();
+      armed = true;
+      await expect(session.setModel('qoder-fast', controller.signal))
+        .rejects.toThrow('qoder_acp_aborted');
+      expect(session.getState().currentModelId).toBe('qoder-fast');
+      expect(session.getState().currentReasoningEffort).toBeUndefined();
+      expect(session.getState().availableReasoningEfforts).toEqual([]);
+
+      f.releaseDeferred();
+      const next = await session.runTurn({ content: 'after-model-capability-abort' });
+      expect(next.content).toContain('model=qoder-fast|effort=low');
+      expect(session.getState().currentReasoningEffort).toBe('low');
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('does not let an aborted list request time out into a later turn', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'defer-list' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      requestTimeoutMs: 500,
+    });
+    let notifyInputStarted!: () => void;
+    const inputStarted = new Promise<void>(resolve => { notifyInputStarted = resolve; });
+    let releaseInput!: () => void;
+    const inputGate = new Promise<void>(resolve => { releaseInput = resolve; });
+
+    try {
+      await session.open();
+      const controller = new AbortController();
+      const listed = session.listSessions({}, controller.signal);
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/list'));
+      controller.abort();
+      await expect(listed).rejects.toThrow('qoder_acp_aborted');
+      expect(session.isConnected()).toBe(false);
+
+      const turnOutcome = session.runTurn({
+        content: 'ask-permission',
+        onUserInput: async () => {
+          notifyInputStarted();
+          await inputGate;
+          return { outcome: { outcome: 'selected', optionId: 'proceed_once' } };
+        },
+      }).then(
+        result => ({ result, error: undefined as string | undefined }),
+        error => ({ result: undefined, error: error instanceof Error ? error.message : String(error) }),
+      );
+      await inputStarted;
+      await new Promise(resolve => setTimeout(resolve, 750));
+      releaseInput();
+      const outcome = await turnOutcome;
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result).toMatchObject({ sessionId: 'qoder-sess-1', stopReason: 'end_turn' });
+      expect(f.readLog().filter(e => e.type === 'spawn')).toHaveLength(2);
+    } finally {
+      releaseInput();
+      await session.close(false);
+    }
+  });
+
+  it('retires the transport after closing the current session and resumes it on the next turn', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      await session.closeSession();
+      expect(session.isConnected()).toBe(false);
+      expect(session.sessionId).toBe('qoder-sess-1');
+
+      const next = await session.runTurn({ content: 'after-current-close' });
+      expect(next).toMatchObject({ sessionId: 'qoder-sess-1', stopReason: 'end_turn' });
+      const entries = f.readLog();
+      expect(entries.filter(e => e.type === 'spawn')).toHaveLength(2);
+      expect(entries.some(e => e.message?.method === 'session/resume'
+        && e.message.params.sessionId === 'qoder-sess-1')).toBe(true);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('never resumes a current session whose started delete raced with abort', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'abort-delete-observer' });
+    const controller = new AbortController();
+    let abortOnUpdate = false;
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      onStateChange: () => {
+        if (abortOnUpdate) controller.abort();
+      },
+    });
+
+    try {
+      await session.open();
+      abortOnUpdate = true;
+      await expect(session.deleteSession('qoder-sess-1', controller.signal))
+        .rejects.toThrow('qoder_acp_aborted');
+      expect(session.sessionId).toBeUndefined();
+      expect(session.getState().sessionId).toBeUndefined();
+      expect(session.isConnected()).toBe(false);
+
+      const next = await session.runTurn({ content: 'after-aborted-current-delete' });
+      expect(next.stopReason).toBe('end_turn');
+      const entries = f.readLog();
+      expect(entries.filter(e => e.message?.method === 'session/new')).toHaveLength(2);
+      expect(entries.filter(e => e.message?.method === 'session/resume')).toEqual([]);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('clears a deleted current identity and creates a fresh session instead of resuming it', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      await session.deleteSession(session.sessionId!);
+      expect(session.isConnected()).toBe(false);
+      expect(session.sessionId).toBeUndefined();
+      expect(session.getState().sessionId).toBeUndefined();
+
+      const next = await session.runTurn({ content: 'after-current-delete' });
+      expect(next.stopReason).toBe('end_turn');
+      expect(session.sessionId).toBe(next.sessionId);
+      const entries = f.readLog();
+      expect(entries.filter(e => e.type === 'spawn')).toHaveLength(2);
+      expect(entries.filter(e => e.message?.method === 'session/new')).toHaveLength(2);
+      expect(entries.filter(e => e.message?.method === 'session/resume')).toEqual([]);
+    } finally {
       await session.close(false);
     }
   });
