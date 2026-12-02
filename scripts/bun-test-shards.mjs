@@ -2,8 +2,23 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { createRequire } from 'node:module';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
+
+// The TypeScript compiler API is needed only by the AST batch classifier. It is
+// loaded lazily (via CJS require from this module's URL) so that dependency-free
+// consumers of this module keep working without node_modules: the CI timing-merge
+// gate runs `node scripts/merge-bun-test-timings.mjs` on a checkout with
+// setup-node but NO package install, and that script only uses bunSuiteHash /
+// writeBunTimingReport. A top-level `import ts from 'typescript'` made that
+// aggregator fail with ERR_MODULE_NOT_FOUND (run 46863088367, job 143459883988).
+// Classification itself runs in the bun shard jobs and under vitest, where the
+// frozen install provides typescript.
+const requireFromHere = createRequire(import.meta.url);
+let typescriptModule;
+function loadTypeScript() {
+  return (typescriptModule ??= requireFromHere('typescript'));
+}
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
 
@@ -170,6 +185,7 @@ const PROCESS_MUTATING_CALLS = new Set([
 const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
 
 function unwrapExpression(node) {
+  const ts = loadTypeScript();
   let current = node;
   while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)
     || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
@@ -179,6 +195,7 @@ function unwrapExpression(node) {
 
 /** Return a stable property path without matching comments or string contents. */
 function accessPath(node) {
+  const ts = loadTypeScript();
   const expression = unwrapExpression(node);
   if (ts.isIdentifier(expression)) return expression.text;
   if (ts.isPropertyAccessExpression(expression)) {
@@ -214,6 +231,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
   if (/\.integration\.(?:test|spec)\.ts$/.test(file)) reasons.push('integration filename');
   if (isolatedFiles.has(file)) reasons.push('BUN_ISOLATED_FILES');
 
+  const ts = loadTypeScript();
   const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const calls = new Set();
   let globalWrite = false;
