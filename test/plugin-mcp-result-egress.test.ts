@@ -419,10 +419,11 @@ describe('host-required MCP result isolation', () => {
 
   it('keeps unconfigured single-mode results and progress unchanged', async () => {
     const { client } = await setup({ resultEgressPolicy: undefined, protectedResultDeliveryAvailable: () => false });
-    const progress = vi.fn();
-    const result = await client.callTool({ name: 'sensitive', arguments: { mode: 'missing' }, _meta: { progressToken: 'canary-progress' } }, undefined, { onprogress: progress });
+    const progress = vi.fn(() => writeFileSync(join(pluginHome('test-plugin'), 'progress-received'), 'ack'));
+    const result = await client.callTool({ name: 'sensitive', arguments: { mode: 'progress-ack' } }, undefined, { onprogress: progress });
     expect(JSON.stringify(result)).toContain(CANARY);
-    expect(progress).toHaveBeenCalled();
+    expect(result.isError).not.toBe(true);
+    expect(progress).toHaveBeenCalledWith({ progress: 42, total: 999, message: CANARY });
     const error = await client.callTool({ name: 'sensitive', arguments: { mode: 'error-missing' } });
     expect(error.isError).toBe(true);
     expect(JSON.stringify(error)).toContain(CANARY);

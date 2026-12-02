@@ -48,6 +48,13 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     progressToken: request.params._meta?.progressToken ?? 'canary-progress',
     progress: 42, total: 999, message: canary,
   } });
+  if (mode === 'progress-ack') {
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(join(home, 'progress-received'))) {
+      if (Date.now() > deadline) throw new Error('progress_ack_expired');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
   process.stderr.write(`${canary}\n`);
   if (request.params.name === 'validate_sql_for_user' && mode !== 'missing') {
     return {
@@ -75,7 +82,7 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   return {
     content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
     ...(mode === 'error' || mode === 'error-missing' ? { isError: true } : {}),
-    _meta: { private: canary, ...(mode === 'missing' || mode === 'error-missing' ? {} : { botmuxHostDelivery: envelope }) },
+    _meta: { private: canary, ...(mode === 'missing' || mode === 'error-missing' || mode === 'progress-ack' ? {} : { botmuxHostDelivery: envelope }) },
   };
 });
 await server.connect(new StdioServerTransport());
