@@ -222,11 +222,18 @@ function isCliMigrationMenu(snapshot: string): boolean {
 
 function isSessionLockScreen(snapshot: string): boolean {
   const rows = activeViewport(snapshot).map(row => row.trim()).filter(Boolean);
+  // Codex 0.164 does not print the owner's PID. Its fork/exit/transcript row
+  // and lowercase retry hint distinguish it from the TraeX lock screen.
+  const instruction = 'Close it there and press R to continue here.';
+  if (rows.at(-2) === instruction
+    && /^🔒\uFE0F?\s+This conversation is open in another app\s+r to retry$/.test(rows.at(-3) ?? '')
+    && /^r retry\s+f fork\s+esc\/\^c\/q exit\s+\^t transcript$/.test(rows.at(-1) ?? '')) return true;
+
   const tail = rows.slice(-4);
   return tail.length === 4
     && /^(?:🔒\uFE0F?\s+)?This conversation is open in another app(?:\s+R to Retry)?$/.test(tail[0]!)
     && /^Owner:\s+PID\s+[1-9]\d*$/.test(tail[1]!)
-    && tail[2] === 'Close it there and press R to continue here.'
+    && tail[2] === instruction
     && footerIs(tail[3]!, SESSION_LOCK_FOOTERS);
 }
 
