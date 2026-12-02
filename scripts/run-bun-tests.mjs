@@ -42,10 +42,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 import {
   allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
-  containsBunResultMarker, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
+  parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from './bun-test-batch.mjs';
 
 let options;
@@ -226,12 +226,9 @@ const TEST_TIMEOUT_MS = 180_000;
 // the real failure count. The wall's job is to stop a wedged file from holding the leg
 // open, not to truncate a file that is legitimately reporting many slow failures.
 const FILE_WALL_MS = TEST_TIMEOUT_MS * 4;
-// bun test does not force-exit. A file that printed `(pass)` / `(fail)` and
-// then goes silent is almost always waiting on a leftover handle (fifo, child)
-// after the last case — test/tmux-startup-storm-recovery.test.ts sat in that
-// state until FILE_WALL (720s) on CI after both cases had already passed.
-// Idle is one per-test timeout so a quiet-but-still-running next case is not
-// cut short; it only fires when NOTHING has been printed for that long.
+// Bun may leave handles open after its final "Ran N tests" summary. Only
+// then arm idle cleanup: an earlier per-case result can precede a legitimate
+// silent integration test whose explicit timeout exceeds this idle budget.
 const POST_RESULT_IDLE_MS = TEST_TIMEOUT_MS;
 
 const all = collectTestFiles(TEST_DIR).map(file => file.split(sep).join('/')).sort();
@@ -596,9 +593,7 @@ function runFiles(files) {
     let head = '';
     let tail = '';
     let outputLength = 0;
-    let lastOutputAt = Date.now();
-    let sawResult = false;
-    let resultMarkerWindow = '';
+    const postResultIdle = createBunPostResultIdleMonitor();
     const cap = chunk => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString();
       outputLength += text.length;
@@ -609,9 +604,7 @@ function runFiles(files) {
         remaining = remaining.slice(headRoom);
       }
       if (remaining) tail = (tail + remaining).slice(-100_000);
-      lastOutputAt = Date.now();
-      resultMarkerWindow = (resultMarkerWindow + text).slice(-200);
-      if (!sawResult && containsBunResultMarker(resultMarkerWindow)) sawResult = true;
+      postResultIdle.noteOutput(text);
     };
     child.stdout.on('data', cap);
     child.stderr.on('data', cap);
@@ -624,7 +617,7 @@ function runFiles(files) {
     const wallLimit = bunBatchWallLimit(files.length, FILE_WALL_MS);
     const wall = setTimeout(() => { wallKilled = true; killTree(child, 'SIGKILL'); }, wallLimit);
     const idle = setInterval(() => {
-      if (sawResult && Date.now() - lastOutputAt >= POST_RESULT_IDLE_MS) {
+      if (postResultIdle.timedOut(POST_RESULT_IDLE_MS)) {
         idleKilled = true;
         wallKilled = true;
         killTree(child, 'SIGKILL');

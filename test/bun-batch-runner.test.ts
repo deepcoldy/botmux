@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
-  containsBunResultMarker, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
+  parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from '../scripts/bun-test-batch.mjs';
 import {
   bunSuiteHash, classifyBunTestFile, partitionBunTestFiles,
@@ -104,13 +104,10 @@ describe('Bun batch execution evidence and timings', () => {
     expect(() => parseBunBatchJunit(junit([...files.map(file => ({ file })), { file: 'test/extra.test.ts' }]), files)).toThrow(/unexpected/);
   });
 
-  it('bounds batch walls and recognizes piped final summaries as post-result output', () => {
+  it('bounds batch walls to two legacy file walls', () => {
     expect(bunBatchWallLimit(1, 100)).toBe(100);
     expect(bunBatchWallLimit(2, 100)).toBe(200);
     expect(bunBatchWallLimit(50, 100)).toBe(200);
-    expect(containsBunResultMarker('(pass) works')).toBe(true);
-    expect(containsBunResultMarker(' 2 pass\n 0 fail\nRan 2 tests across 2 files.')).toBe(true);
-    expect(containsBunResultMarker(' 2 pass\n 0 fail')).toBe(false);
   });
 
   it('checks the aggregate summary and preserves total wall time in per-file durations', () => {

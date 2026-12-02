@@ -104,12 +104,6 @@ export function allocateBunBatchDurations(files, wallSeconds, fileTimes) {
   ]));
 }
 
-export function containsBunResultMarker(text) {
-  // Piped Bun output omits per-test pass lines. The final Ran line is the
-  // reliable post-result marker for a green process that later wedges on a handle.
-  return /^\s*(?:\((?:pass|fail)\)|Ran \d+ tests?\b)/m.test(text);
-}
-
 /** Bound a wedged batch to two legacy file walls instead of 50 × 12 minutes. */
 export function bunBatchWallLimit(fileCount, fileWallMs) {
   if (!Number.isSafeInteger(fileCount) || fileCount < 1
