@@ -310,6 +310,7 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       closing = true;
       window.removeEventListener('keydown', onKeyDown);
       backdrop.removeEventListener('pointerdown', onBackdropPointerDown);
+      backdrop.removeEventListener('pointerup', onBackdropPointerUp);
       backdrop.removeEventListener('mousedown', onBackdropMouseDown);
       backdrop.removeEventListener('click', onBackdropClick);
       backdrop.removeEventListener('focusout', onFocusOut);
@@ -330,11 +331,17 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       event.preventDefault();
       close(true);
     };
-    // 本次按下的起点是否在遮罩空白处。面板内起手、拖到遮罩释放的手势，
-    // 其 click 目标是按下/释放目标的共同祖先（遮罩），不能当成遮罩点击。
+    // 一次遮罩手势的按下/释放落点。跨节点拖拽时浏览器把 click 目标定位到
+    // 按下与释放目标的共同祖先（常是遮罩本身），所以不能只看 click 目标，
+    // 必须同时核对真实的 pointerdown 与 pointerup 目标都直接在遮罩空白处。
     let pressStartedOnBackdrop = false;
+    let releaseOnBackdrop = false;
     const onBackdropPointerDown = (event: PointerEvent) => {
       pressStartedOnBackdrop = event.target === backdrop;
+      releaseOnBackdrop = false;
+    };
+    const onBackdropPointerUp = (event: PointerEvent) => {
+      releaseOnBackdrop = event.target === backdrop;
     };
     const onBackdropMouseDown = (event: MouseEvent) => {
       // 点在遮罩空白处时阻止 mousedown 的默认焦点转移：否则焦点先落到 body，
@@ -343,8 +350,9 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       if (event.target === backdrop) event.preventDefault();
     };
     const onBackdropClick = (event: MouseEvent) => {
-      // 只在按下起点与 click 目标都属于遮罩空白处时关闭；面板内起手的拖拽不关闭。
-      if (!pressStartedOnBackdrop || panel.contains(event.target as Node)) return;
+      // 按下与释放都直接落在遮罩空白处才视为遮罩点击；任一终点在面板内
+      // （两个方向的跨节点拖拽）都不关闭。
+      if (!pressStartedOnBackdrop || !releaseOnBackdrop || panel.contains(event.target as Node)) return;
       // click 在完整指针手势结束后触发，此时关闭并把焦点还给触发按钮稳定。
       close(true);
     };
@@ -373,6 +381,7 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
     };
     window.addEventListener('keydown', onKeyDown);
     backdrop.addEventListener('pointerdown', onBackdropPointerDown);
+    backdrop.addEventListener('pointerup', onBackdropPointerUp);
     backdrop.addEventListener('mousedown', onBackdropMouseDown);
     backdrop.addEventListener('click', onBackdropClick);
     backdrop.addEventListener('focusout', onFocusOut);

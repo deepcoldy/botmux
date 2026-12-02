@@ -155,6 +155,18 @@ describe('monitor room enlarged terminal while a session changes', () => {
     expect(await page.locator('.monitor-room-popover').count()).toBe(1);
   });
 
+  it('keeps the popover open when a drag starts on the backdrop and releases inside the panel', async () => {
+    await openMonitor();
+    // 反向拖拽：从遮罩空白 (5,5) 按下，拖到面板头部 (300,70) 释放。
+    // 跨节点 click 的目标仍是共同祖先遮罩，因此必须用真实 pointerup 目标判定释放点。
+    await page.mouse.move(5, 5);
+    await page.mouse.down();
+    await page.mouse.move(300, 70, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    expect(await page.locator('.monitor-room-popover').count()).toBe(1);
+  });
+
   it('reattaches to the same HTTPS session proxy after terminal availability returns', async () => {
     await openMonitor(true);
     const previous = await page.locator('.monitor-room-popover-frame').elementHandle();
