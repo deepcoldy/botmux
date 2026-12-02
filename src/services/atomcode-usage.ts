@@ -64,6 +64,14 @@ interface AtomcodeCachedUsage {
   verifiedMono?: number;
   /** Wall-clock ms of the last observation, used to detect backward wall jumps. */
   wallMs?: number;
+  /**
+   * True only after a post-horizon content verification of the current stamp
+   * succeeded. A fresh entry starts unsealed: the first call reaching the
+   * stability horizon must still verify content (digest/readdir) before the
+   * stamp may be served stat-only, otherwise a same-stamp overwrite that
+   * happened inside the horizon with no intervening read would be missed.
+   */
+  sealed?: boolean;
   /** SHA-256 of the verified bytes for the current stamp; parse-free hit check. */
   contentDigest?: Buffer;
 }
@@ -73,6 +81,7 @@ interface SessionsDirCacheEntry {
   buckets: string[];
   verifiedMono?: number;
   wallMs?: number;
+  sealed?: boolean;
 }
 
 const usageCache = new Map<string, AtomcodeCachedUsage>();
@@ -198,26 +207,38 @@ function hasCoarseTimestampQuantum(stat: BigIntStats): boolean {
 }
 
 /**
- * Decide whether a stamp-equal cache hit may be served stat-only (zero file
- * reads / zero readdir). All conditions must hold:
- *  - the entry has a content-verification monotonic timestamp;
- *  - the current stamp is not on a coarse quantum (quantized/network
- *    timestamps keep the digest/rescan backstop for the entry's whole life);
- *  - no backward wall-clock jump was observed since the last observation;
- *  - the last content verification is at least STABILITY_HORIZON_MS old on
- *    the local monotonic clock, covering the max supported quantum.
- * The monotonic basis is unaffected by the timestamp source's absolute clock
- * offset, so a lagging NFS server cannot make a fresh stamp look stable.
+ * Whether a stamp-equal cache hit may be served stat-only (zero file reads /
+ * zero readdir). The entry must already be `sealed` — i.e. a post-horizon
+ * content verification succeeded for this exact stamp — and the stamp must be
+ * on a fine local clock with no observed backward wall jump. Coarse-quantum
+ * stamps never qualify (they keep the digest / rescan backstop for the whole
+ * entry life). The monotonic basis is unaffected by the timestamp source's
+ * absolute clock offset, so a lagging NFS server cannot make a fresh stamp
+ * look stable.
  */
-function canReuseStampOnly(
-  previous: { verifiedMono?: number; wallMs?: number } | undefined,
+function canServeStatOnly(
+  previous: { sealed?: boolean; wallMs?: number } | undefined,
   leafStat: BigIntStats,
   nowWallMs: number,
-  nowMonoMs: number,
 ): boolean {
-  if (!previous || previous.verifiedMono === undefined) return false;
+  if (!previous || previous.sealed !== true) return false;
   if (hasCoarseTimestampQuantum(leafStat)) return false;
   if (previous.wallMs !== undefined && nowWallMs < previous.wallMs) return false;
+  return true;
+}
+
+/**
+ * After a successful content verification (digest match or directory
+ * readdir), decide whether the stamp may now be sealed for stat-only reuse:
+ * the verification must happen at/after the stability horizon measured from
+ * the entry's previous verification. Young/burst verifications leave the
+ * entry unsealed so the next hit keeps verifying.
+ */
+function shouldSealAfterVerification(
+  previous: { verifiedMono?: number } | undefined,
+  nowMonoMs: number,
+): boolean {
+  if (previous?.verifiedMono === undefined) return false;
   return nowMonoMs - previous.verifiedMono >= STABILITY_HORIZON_MS;
 }
 
@@ -414,14 +435,15 @@ function listSessionBucketsCached(
   const stamp = dirStampFromBigIntStats(sessionsStat);
   const nowMono = monotonicNowMs();
   const cached = sessionsDirCache.get(sessionsRoot);
-  // Same monotonic stability rule as the file cache: stat-only reuse of the
-  // bucket list only for fine local stamps after the horizon; otherwise
-  // re-scan readdir (coarse/quantized/skewed/young/rollback cases).
+  // Stat-only reuse of the bucket list only for a sealed fine-local stamp
+  // with no wall rollback. Refresh wallMs on every stat-only observation so
+  // a later partial backward jump is judged against the last observation.
   if (
     cached
     && dirStampsEqual(cached.stamp, stamp)
-    && canReuseStampOnly(cached, sessionsStat, nowMs, nowMono)
+    && canServeStatOnly(cached, sessionsStat, nowMs)
   ) {
+    cached.wallMs = nowMs;
     setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, cached);
     return cached.buckets;
   }
@@ -444,11 +466,13 @@ function listSessionBucketsCached(
     }
     buckets.push(entry.name);
   }
+  const sealed = shouldSealAfterVerification(cached, nowMono);
   setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, {
     stamp,
     buckets,
     verifiedMono: nowMono,
     wallMs: nowMs,
+    sealed,
   });
   return buckets;
 }
@@ -802,17 +826,18 @@ function readAtomcodeIndexEntry(
 
   const leafStamp = fileStampFromBigIntStats(leafStat);
   if (previous && fileStampsEqual(previous.stamp, leafStamp)) {
-    if (canReuseStampOnly(previous, leafStat, now, nowMono)) {
+    if (canServeStatOnly(previous, leafStat, now)) {
       previous.at = now;
       previous.wallMs = now;
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
       return previous;
     }
 
-    // Young / coarse-quantum / clock-skew / wall-rollback case: read bounded
-    // bytes and verify against the armed digest. A match proves unchanged
-    // content and skips JSON.parse + turn folding; a mismatch is a same-stamp
-    // overwrite and is re-parsed with the fresh digest.
+    // Not sealed yet (first post-horizon call, burst/young entry, coarse
+    // quantum, clock skew, or wall rollback): read bounded bytes and verify
+    // against the armed digest. A match proves unchanged content and skips
+    // JSON.parse + turn folding; a mismatch is a same-stamp overwrite and is
+    // re-parsed with a fresh unsealed entry.
     const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
     if (!read) {
       const negative: AtomcodeCachedUsage = {
@@ -834,6 +859,9 @@ function readAtomcodeIndexEntry(
       && previous.contentDigest !== undefined
       && previous.contentDigest.equals(digest)
     ) {
+      // This successful verification may be the post-horizon check that seals
+      // the stamp for later stat-only reuse.
+      if (shouldSealAfterVerification(previous, nowMono)) previous.sealed = true;
       previous.at = now;
       previous.wallMs = now;
       previous.verifiedMono = nowMono;
@@ -852,6 +880,7 @@ function readAtomcodeIndexEntry(
       contentDigest: digest,
       verifiedMono: nowMono,
       wallMs: now,
+      sealed: false,
     };
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
     return entry;
@@ -882,6 +911,7 @@ function readAtomcodeIndexEntry(
     contentDigest: sha256Digest(read.buf),
     verifiedMono: nowMono,
     wallMs: now,
+    sealed: false,
   };
   setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
   return entry;

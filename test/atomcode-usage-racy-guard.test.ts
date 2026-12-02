@@ -351,11 +351,11 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     expect(ctrl.readSyncCalls).toBeGreaterThan(0);
   });
 
-  it('stable high-precision local stamp reaches the stat-only zero-read fast path after the horizon', () => {
-    // Real nanosecond ext4-style stats (no pinning) + an injectable monotonic
-    // clock: immediately after verification the hit still digest-reads; once
-    // the same stamp has aged past STABILITY_HORIZON_MS with no wall jump, the
-    // stat-only path serves the cache with zero file read syscalls.
+  it('stable high-precision stamp seals only after a post-horizon verification, then zero-reads', () => {
+    // Real nanosecond stats (no pinning) + injectable monotonic clock. The
+    // cold entry is unsealed; young hits digest-verify; the FIRST call past
+    // the horizon still verifies content and seals the stamp; only the
+    // subsequent hit takes the stat-only zero-read path.
     let mono = 7_000_000;
     __setAtomcodeUsageMonotonicClockForTest(() => mono);
 
@@ -372,8 +372,124 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
 
     mono += 2_050 + 250; // past the stability horizon
     ctrl.readSyncCalls = 0;
+    const postHorizon = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(postHorizon?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0); // first post-horizon: verifies + seals
+
+    ctrl.readSyncCalls = 0;
     const stable = readAtomcodeUsage(indexPath, WIRE_ID, true);
     expect(stable?.tokens?.inputTokens).toBe(10);
-    expect(ctrl.readSyncCalls).toBe(0); // stable fine stamp: stat-only reuse
+    expect(ctrl.readSyncCalls).toBe(0); // sealed fine stamp: stat-only reuse
+  });
+
+  it('sparse same-stamp file overwrite inside the horizon is caught by the first post-horizon verification', () => {
+    // R5 blocker 1: overwrite at mono T0+1900 with no read in between; the first
+    // call at T0+2100 crosses the horizon. Age alone must not grant stat-only;
+    // the post-horizon digest verification must observe the new content.
+    const t0 = 10_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    // Fine (non-millisecond-aligned) pinned stamp so the coarse fallback does not fire.
+    const fineStampNs = BigInt(Date.parse('2026-12-02T13:00:00Z')) * 1_000_000n + 321_987_654n;
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = fineStampNs;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    mono = t0 + 1_900;
+    writeTokens(20); // same pinned stamp, same byte length
+    mono = t0 + 2_100; // first call past horizon
+    ctrl.readSyncCalls = 0;
+    const got = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(got?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('sparse same-stamp bucket rename inside the horizon is caught by the first post-horizon rescan', () => {
+    const t0 = 11_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    const fineDirStampNs = BigInt(Date.parse('2026-12-02T13:30:00Z')) * 1_000_000n + 654_321_098n;
+    ctrl.pinSessionsDirStats = true;
+    ctrl.dirStampNs = fineDirStampNs;
+
+    const sessionsDir = join(root, 'sessions');
+    const bucketA = join(sessionsDir, 'bucket-a');
+    const bucketB = join(sessionsDir, 'bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    const indexPathA = join(bucketA, `${NATIVE_ID}.index`);
+    const indexPathB = join(bucketB, `${NATIVE_ID}.index`);
+    writeFileSync(indexPathA, JSON.stringify(indexDocument(10)));
+
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    mono = t0 + 1_900;
+    renameSync(bucketA, bucketB);
+    mono = t0 + 2_100;
+    ctrl.sessionsReaddirCalls = 0;
+    const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
+    expect(found).toBe(indexPathB);
+    expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
+  });
+
+  it('directory stat-only hit refreshes wallMs so a partial wall rollback triggers rescan', () => {
+    // R5 blocker 2: after a sealed directory stat-only hit the cached wallMs
+    // must advance to the last observation; otherwise a wall rollback to a
+    // time still above the stale creation wallMs bypasses the rollback gate
+    // and a same-stamp rename is missed.
+    const wall0 = alignedTime('2026-12-02T14:00:00Z', 1000);
+    vi.useFakeTimers();
+    vi.setSystemTime(wall0);
+    const t0 = 12_000_000;
+    let mono = t0;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    const fineDirStampNs = BigInt(wall0) * 1_000_000n + 111_222_333n;
+    ctrl.pinSessionsDirStats = true;
+    ctrl.dirStampNs = fineDirStampNs;
+
+    const sessionsDir = join(root, 'sessions');
+    const bucketA = join(sessionsDir, 'bucket-a');
+    const bucketB = join(sessionsDir, 'bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    const indexPathA = join(bucketA, `${NATIVE_ID}.index`);
+    const indexPathB = join(bucketB, `${NATIVE_ID}.index`);
+    writeFileSync(indexPathA, JSON.stringify(indexDocument(10)));
+
+    // Cold scan at wall0/mono t0: unsealed entry.
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    // First post-horizon call rescans and seals (content unchanged).
+    mono = t0 + 3_000;
+    vi.setSystemTime(wall0 + 3_000);
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    // Next hit at the same clocks: sealed stat-only.
+    ctrl.sessionsReaddirCalls = 0;
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+    expect(ctrl.sessionsReaddirCalls).toBe(0);
+
+    // A later stat-only observation at an advanced wall time must refresh
+    // wallMs to that observation.
+    vi.setSystemTime(wall0 + 5_000);
+    ctrl.sessionsReaddirCalls = 0;
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+    expect(ctrl.sessionsReaddirCalls).toBe(0);
+
+    // Partial wall rollback to wall0+4000: earlier than the last observed
+    // wall0+5000 (so the refreshed wallMs fires the rollback gate), but still
+    // later than the stale wallMs wall0+3000 a missing refresh would leave.
+    // Plus a same-stamp rename.
+    vi.setSystemTime(wall0 + 4_000);
+    renameSync(bucketA, bucketB);
+    ctrl.sessionsReaddirCalls = 0;
+    const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
+    expect(found).toBe(indexPathB);
+    expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
   });
 });
