@@ -30,6 +30,7 @@ import {
   BOTMUX_INJECTED_ENV_KEYS,
   isBotmuxManagedTmuxEnvKey,
   isBotmuxManagedTmuxServerGlobalEnvKey,
+  isManagedBotHomeAtomcodePath,
   scrubSessionCliHomeEnv,
   scrubSessionTurnMarkerEnv,
 } from '../src/utils/child-env.js';
@@ -429,6 +430,49 @@ describe('AtomCode read-isolation contract wiring', () => {
     dotenvConfig({ path: envFile, processEnv: env2 });
     scrubSessionTurnMarkerEnv(env2);
     expect(env2.ATOMCODE_HOME).toBeUndefined();
+  });
+
+  it('normalizes leading ~ and matches only the exact atomcode root shapes (R5 review #1)', () => {
+    // Leading ~ in the candidate is expanded like atomcodeDataDir, so the
+    // managed root is recognized even when configured with a tilde.
+    const tildeCandidate: NodeJS.ProcessEnv = {
+      HOME: '/home/u',
+      SESSION_DATA_DIR: '/home/u/.botmux/data',
+      ATOMCODE_HOME: '~/.botmux/bots/cli_a/atomcode',
+    };
+    scrubSessionCliHomeEnv(tildeCandidate);
+    expect('ATOMCODE_HOME' in tildeCandidate).toBe(false);
+
+    // Leading ~ in SESSION_DATA_DIR is expanded too.
+    const tildeDataDir: NodeJS.ProcessEnv = {
+      HOME: '/home/u',
+      SESSION_DATA_DIR: '~/.botmux/data',
+      ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/users/ou_0123456789abcdef0123456789abcdef/atomcode',
+    };
+    scrubSessionCliHomeEnv(tildeDataDir);
+    expect('ATOMCODE_HOME' in tildeDataDir).toBe(false);
+
+    // A descendant of the root (e.g. a custom subdir) is NOT one of the two
+    // exact root shapes and must survive.
+    const descendant: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: '/home/u/.botmux/data',
+      ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/atomcode/custom',
+    };
+    scrubSessionCliHomeEnv(descendant);
+    expect(descendant.ATOMCODE_HOME).toBe('/home/u/.botmux/bots/cli_a/atomcode/custom');
+
+    // A trailing separator on the exact root is still accepted.
+    const trailingSlash: NodeJS.ProcessEnv = {
+      SESSION_DATA_DIR: '/home/u/.botmux/data',
+      ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/atomcode/',
+    };
+    scrubSessionCliHomeEnv(trailingSlash);
+    expect('ATOMCODE_HOME' in trailingSlash).toBe(false);
+
+    // The predicate itself is exported and root-aware.
+    expect(isManagedBotHomeAtomcodePath('~/.botmux/bots/cli_a/atomcode', '/home/u/.botmux/data', '/home/u')).toBe(true);
+    expect(isManagedBotHomeAtomcodePath('/home/u/.botmux/bots/cli_a/atomcode/custom', '/home/u/.botmux/data', '/home/u')).toBe(false);
+    expect(isManagedBotHomeAtomcodePath('/opt/bots/personal/atomcode', '/opt/botmux/data', '/root')).toBe(false);
   });
 
   it('expands bare ATOMCODE_HOME="~" to HOME', () => {
