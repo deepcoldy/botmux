@@ -174,6 +174,7 @@ export const V3_SUPPORTED_CLIS: readonly CliId[] = [
   'relay',
   'minimax',
   'atomcode',
+  'qodercli',
 ];
 
 export function isV3SupportedCli(cliId: CliId): boolean {

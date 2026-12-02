@@ -129,10 +129,17 @@ import {
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  resolveQoderReadIsolationPlan,
   isolationPaneMarkerContent,
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
+import {
+  UnsafeQoderIsolatedHomeError,
+  hostQoderConfigDir,
+  isolatedQoderConfigDir,
+  provisionQoderIsolatedHome,
+} from './services/qoder-isolated-home.js';
 import {
   buildsSandboxWrapperLaunch,
   cliNameLink,
@@ -3776,6 +3783,8 @@ function provisionIsolatedBotHome(
   claudeProfileDir?: string,
   /** 个人助理模式：副本里的 refreshToken 换成垃圾串，只给 AT（见 assistant-mode.ts）。 */
   stripRefreshTokenInCopy = false,
+  /** Effective env for Qoder PAT detection (worker env overlaid with per-bot env). */
+  qoderEnv?: Readonly<Record<string, string | undefined>>,
 ): void {
   try {
     if (isClaude) {
@@ -3831,6 +3840,26 @@ function provisionIsolatedBotHome(
         log,
         claudeProfileDir ? join(claudeProfileDir, '.claude.json') : undefined,
       );
+    } else if (cliId === 'qodercli') {
+      const assistantMode = stripRefreshTokenInCopy;
+      const result = provisionQoderIsolatedHome({
+        botHome,
+        sourceConfigDir: hostQoderConfigDir(),
+        workingDirs: workingDir ? [workingDir] : [],
+        assistantMode,
+        env: qoderEnv ?? process.env,
+        log,
+      });
+      if (assistantMode && result.authMode === 'unauthenticated') {
+        const msg = '[read-isolation] refusing to start qodercli in assistantMode: '
+          + 'host ~/.qoder/.auth/user cannot be copied safely (opaque encrypted blob with refresh token); '
+          + 'configure an explicit PAT env var (QODER_PERSONAL_ACCESS_TOKEN, QODER_PAT, or QODER_SDK_ACCESS_TOKEN)';
+        log(msg);
+        throw new Error(msg);
+      }
+      if (!assistantMode && result.authMode === 'unauthenticated') {
+        log('[read-isolation] WARN no Qoder auth found (host ~/.qoder/.auth/user or QODER_PERSONAL_ACCESS_TOKEN/QODER_PAT/QODER_SDK_ACCESS_TOKEN) — bot may fail authentication');
+      }
     } else {
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
@@ -3838,6 +3867,12 @@ function provisionIsolatedBotHome(
       seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log });
     }
   } catch (e) {
+    if (
+      cliId === 'qodercli'
+      && (e instanceof UnsafeQoderIsolatedHomeError || stripRefreshTokenInCopy)
+    ) {
+      throw e;
+    }
     log(`[read-isolation] WARN provisioning bot home failed: ${(e as Error).message}`);
   }
 }
@@ -8315,7 +8350,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && msg.content.trim() === '/compact'
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
     && (!isPromptReady || commandLineWritesPending > 0)) {
     pendingRawInputs.push(msg);
     return;
@@ -8440,7 +8475,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       // been cancelled cleanly: one that could not be is left to ZMX recovery
       // (the notice below says so), and reannouncing ready would invite the
       // very input that backend now refuses.
-      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')
+      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
         && msg.content.trim() === '/compact'
         && err instanceof SubmissionWriteError && !err.submissionStarted
         && !recoveryFailureReason
@@ -8669,7 +8704,7 @@ function setCaptureIdentity(
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
   }
-  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode')) minimaxFinalReceiver.reset();
+  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')) minimaxFinalReceiver.reset();
   currentBotmuxTurnId = turnId;
   currentBotmuxDispatchAttempt = dispatchAttempt;
   currentBotmuxCallerOpenId = callerOpenId;
@@ -29956,13 +29991,13 @@ async function handleTrustedCodexAppMarker(
   payload: Record<string, unknown>,
   control?: { generation: string; seq: number; socket?: Socket; channelId?: number; epoch?: string },
 ): Promise<boolean> {
-  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode')
+  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
     && cliAdapter?.runnerFramedInput
     ? lastInitConfig.cliId
     : undefined;
   if (kind === 'reasoning_observed' && acpRuntimeCliId) {
     if (typeof payload.nativeSessionId !== 'string'
-      || (acpRuntimeCliId === 'atomcode'
+      || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli')
         && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
       || (payload.reasoningEffort !== null && !isNativeReasoningEffort(payload.reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
@@ -30003,7 +30038,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || (acpRuntimeCliId === 'atomcode' && !isNativeReasoningEffort(payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffort(payload.reasoningEffort))
       ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
@@ -30768,7 +30803,7 @@ function handleAppRunnerOscMarker(body: string): void {
     }
     return;
   }
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && minimaxFinalReceiver.accept(kind,
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
       { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt })) return;
   if (!payload || typeof payload !== 'object') return;
@@ -40321,7 +40356,11 @@ async function spawnCliBody(
         sessionDataDir: canonicalPolicyPath(isolationRuntimeDataDir),
         currentAppId: cfg.larkAppId,
         cliId: cfg.cliId,
-        resolvedBin: canonicalPolicyPath(cliAdapter.resolvedBin),
+        resolvedBin: canonicalPolicyPath(
+          cfg.cliId === 'qodercli'
+            ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
+            : cliAdapter.resolvedBin,
+        ),
       })
     : undefined;
   const managedOriginChannelRequired = willReadIsolate
@@ -40568,8 +40607,8 @@ async function spawnCliBody(
       for (const p of [ownBotHome!, assistantUserHomeDir, expectedWork]) {
         if (lstatSync(p).isSymbolicLink()) refuse(`${p} is a symlink`);
       }
-      // provisioning 往 claude/ codex/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
-      for (const sub of ['claude', 'codex']) {
+      // provisioning 往 claude/ codex/ qoder/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
+      for (const sub of ['claude', 'codex', 'qoder']) {
         const removed = removeTopLevelSymlinks(join(assistantUserHomeDir, sub));
         if (removed.length) log(`[assistant-mode] removed planted symlinks in ${sub}/: ${removed.join(', ')}`);
       }
@@ -40589,16 +40628,19 @@ async function spawnCliBody(
   }
   let isolationBotHome: string | undefined;
   let isolatedCodexHome: string | undefined;
+  let isolatedQoderHome: string | undefined;
   if (willRedirectCliData) {
     isolationBotHome = assistantUserHomeDir ?? ownBotHome!;
     const isClaudeFam = !!claudeDataDir;
+    const isQoder = cfg.cliId === 'qodercli';
     // Captured before the redirect below: with a config profile the adapter's
     // data root IS the (resolved) profile dir, and it becomes the provisioning
     // source for BOT_HOME instead of the global ~/.claude.
     const claudeProfileDir = isClaudeFam && cfg.cliConfigDir ? claudeDataDir : undefined;
     if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
     // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
-    // auth/config copy for codex) so the CLI starts fully set up under the Seatbelt wrapper.
+    // auth/config copy for codex; isolated QODER_CONFIG_DIR for qodercli) so the CLI starts
+    // fully set up under the sandbox wrapper.
     // Every writer of the per-bot data root runs inside one closure: in
     // credential-source mode it is serialized per bot (sibling sessions share
     // <BOT_HOME>/claude), so a concurrent spawn cannot re-install a stale
@@ -40606,6 +40648,12 @@ async function spawnCliBody(
     // reconcile, and the post-check below sees the final state.
     const botHome = isolationBotHome;
     const adapter = cliAdapter;
+    const qoderEffectiveEnv = isQoder
+      ? {
+          ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+          ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+        }
+      : undefined;
     const provisionBotHome = (): void => {
       provisionIsolatedBotHome(
         botHome,
@@ -40618,6 +40666,7 @@ async function spawnCliBody(
         credentialSourceFiles !== undefined,
         claudeProfileDir,
         assistantUserHomeDir !== undefined,
+        qoderEffectiveEnv,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Outside provisionIsolatedBotHome's best-effort catch on purpose: a
@@ -40638,7 +40687,7 @@ async function spawnCliBody(
           configPath: join(claudeDataDir!, 'settings.json'),
         };
       }
-      if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+      if (adapter.mcpGateway && !isQoder && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
           : join(botHome, 'codex', 'config.toml');
@@ -40676,7 +40725,10 @@ async function spawnCliBody(
     } else {
       provisionBotHome();
     }
-    if (!isClaudeFam) {
+    if (isQoder) {
+      isolatedQoderHome = isolatedQoderConfigDir(isolationBotHome);
+      process.env.QODER_CONFIG_DIR = isolatedQoderHome;
+    } else if (!isClaudeFam) {
       isolatedCodexHome = join(isolationBotHome, 'codex');
       // The CLI child and its dedicated worker must resolve the same Codex data
       // root. Adapter submit confirmation, resume fallback, and transcript bridge
@@ -41826,7 +41878,7 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
-    if (effectiveCliId === 'atomcode') {
+    if (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') {
       // AtomCode creates its replacement ACP session lazily on the next turn;
       // clear the stale wire ID now so an interim /cd, /model, or /restart
       // cannot resurrect the dropped conversation or trigger redundant notices.
@@ -42143,6 +42195,11 @@ async function spawnCliBody(
     }
   }
   const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+  if (isolatedQoderHome) {
+    // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
+    // per-bot env must not redirect the child back to host ~/.qoder.
+    delete perBotInjectEnv.QODER_CONFIG_DIR;
+  }
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
   if (!boundLark && process.env.SESSION_DATA_DIR) {
@@ -42273,6 +42330,14 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
+  const buildArgsEnv = isolatedQoderHome
+    ? {
+        ...perBotInjectEnv,
+        QODER_CONFIG_DIR: sandboxRequested
+          ? canonicalPathNearest(isolatedQoderHome)
+          : isolatedQoderHome,
+      }
+    : perBotInjectEnv;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -42280,7 +42345,7 @@ async function spawnCliBody(
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
-    env: perBotInjectEnv,
+    env: buildArgsEnv,
     envUnset: cfg.envUnset,
     extraArgs: cliExtraArgs,
     // Native session fork (Claude --fork-session / codex fork): resume the
@@ -42817,6 +42882,7 @@ async function spawnCliBody(
       try { return realpathSync(p); } catch { return p; }
     };
     if (claudeDataDir) childEnv.CLAUDE_CONFIG_DIR = canonicalizeForSandbox(claudeDataDir); // = <BOT_HOME>/claude
+    else if (isolatedQoderHome) childEnv.QODER_CONFIG_DIR = canonicalizeForSandbox(isolatedQoderHome); // = <BOT_HOME>/qoder
     else childEnv.CODEX_HOME = canonicalizeForSandbox(isolatedCodexHome!);
   }
   applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding);
@@ -43201,15 +43267,32 @@ async function spawnCliBody(
 
     // Every executable spawned INSIDE the sandbox must be readable: the CLI
     // binary's dir, the daemon's own node (fnm farms under /run land here),
-    // adapter second-stage bins, plus the standalone-codex package tree.
+    // adapter second-stage bins, plus the standalone-codex / qodercli carve-outs.
+    const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
+      ? resolveQoderReadIsolationPlan({
+          botHome: isolationBotHome,
+          hostQoderDir: hostQoderConfigDir(lexicalHome),
+          rawQoderBin: cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.versionCommand?.()?.bin,
+        })
+      : null;
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...(cliAdapter.sandboxExtraExecPaths?.() ?? [])]
       .filter((p): p is string => typeof p === 'string' && !!p)
-      .map(p => dirname(canonical(p)));
-    const execCarve = buildCliExecutableReadCarveOuts({
-      homeDir: sandboxHome,
-      cliId: cliAdapter.id,
-      resolvedBin: canonical(cliAdapter.resolvedBin),
-    }).map(canonical);
+      .map(p => dirname(canonical(p)))
+      .filter(dir => {
+        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
+        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
+        if (!deniedQoderRoots?.length) return true;
+        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+      });
+    const execCarve = [
+      ...buildCliExecutableReadCarveOuts({
+        homeDir: sandboxHome,
+        cliId: cliAdapter.id,
+        resolvedBin: canonical(cliAdapter.resolvedBin),
+      }).map(canonical),
+      ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
+    ];
 
     // Seatbelt also needs host-side send: its confined CLI cannot execute the
     // system ps used to acquire feedback send leases, even with bot credentials.
@@ -43347,6 +43430,14 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (qoderIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
+      // under both Linux bwrap (--tmpfs + --remount-ro) and macOS Seatbelt so host
+      // .auth/projects/settings.json stay invisible even under broad workingDir=~
+      // grants; only the verified ~/.qoder/bin carve-out (added via execCarve above)
+      // re-opens read-only at a deeper prefix.
+      mandatoryDenyPaths.push(...qoderIsolationPlan.denyPaths);
     }
     if (canonicalManagedSessionsRoot) {
       mandatoryDenyPaths.push(canonicalManagedSessionsRoot);
@@ -43668,7 +43759,13 @@ async function spawnCliBody(
       authPaths: keepExisting(resolveRedirectedAdapterAuthPaths({
         declaredAuthPaths: [...(cliAdapter.authPaths ?? [])].map(expandTildeLexical),
         willRedirectCliData,
-        rehomedHostRoots: [cliAdapter.claudeDataDir, isolatedCodexHome ? `${lexicalHome}/.codex` : undefined]
+        rehomedHostRoots: [
+          cliAdapter.claudeDataDir,
+          isolatedCodexHome ? `${lexicalHome}/.codex` : undefined,
+          ...(isolatedQoderHome
+            ? [hostQoderConfigDir(lexicalHome), ...(qoderIsolationPlan?.denyPaths ?? [])]
+            : []),
+        ]
           .filter((r): r is string => !!r)
           .map(expandTildeLexical),
       })).concat(keepExisting(adapterWritableFiles)),
@@ -44934,10 +45031,13 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
+    const protectedSpawnEnvKeys = isolatedQoderHome
+      ? [...appliedAdapterSpawnEnvKeys, 'QODER_CONFIG_DIR']
+      : appliedAdapterSpawnEnvKeys;
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
-      envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, appliedAdapterSpawnEnvKeys),
+      envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
         cliId: cliAdapter.id,
@@ -46996,7 +47096,7 @@ async function spawnCliBody(
       log(`Ignored stale backend exit (code: ${code}, signal: ${signal})`);
       return;
     }
-    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
@@ -47608,7 +47708,7 @@ function killCli(opts: {
    * record of the turn it is executing) for the worker that reattaches it. */
   preserveCliPidMarker?: boolean;
 } = {}): void {
-  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') minimaxFinalReceiver.reset();
+  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -55086,7 +55186,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || injectionFlushing || shouldDeferUserFlush(pendingInjections)
         || bareShellCheckInProgress || bareShellLaunchBlocked
         || startupInputGateHolds
-        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode') && msg.content.trim() === '/compact'
+        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
           && isFlushing)
         || hookReviewInputHold || traexQuestionDraftWaiting || codexModelMigrationHoldsRawInput()) {
         freshnessInputQueue.enqueueRaw(msg);
