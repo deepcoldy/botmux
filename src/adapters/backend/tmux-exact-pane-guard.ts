@@ -6,15 +6,25 @@ export const EXACT_TMUX_PANE_REFUSED = 'botmux-exact-pane-refused';
 
 export type ExactTmuxPaneInputOperation = 'enable' | 'disable';
 
-/** Build a single tmux 3.2+ server-queue operation on a verified witness.
- * The caller still owns boot, kernel birth and mapped-image validation. The
- * operation accepts no raw tmux commands, input text or session option target.
- * The footer markers only apply to successful tmux invocations. A missing
- * target or transport failure can stop execution before the condition runs.
- */
-export function guardedTmuxPaneInputArgs(
+/** Quote a value for tmux's command parser, never the shell. Octal protects
+ * parser metacharacters and control bytes even in a nested if-shell branch. */
+function tmuxArgument(value: string): string {
+  let encoded = '"';
+  for (const byte of Buffer.from(value)) {
+    const character = String.fromCharCode(byte);
+    encoded += /[a-zA-Z0-9 _./%:+,-]/.test(character)
+      ? character
+      : `\\${byte.toString(8).padStart(3, '0')}`;
+  }
+  return encoded + '"';
+}
+
+/** Build one guarded tmux 3.2+ queue from separate argv lists. The caller
+ * supplies command names/options and independently validates the Linux proof.
+ * An empty or missing receipt does not prove any operation took effect. */
+export function guardedTmuxPaneArgs(
   witness: NativeStatusRelayWitness,
-  operation: ExactTmuxPaneInputOperation,
+  commands: readonly (readonly string[])[],
 ): string[] | undefined {
   const { socketPath, sessionId, paneId, serverPid } = witness.route;
   const { pid: panePid } = witness.relay;
@@ -22,7 +32,7 @@ export function guardedTmuxPaneInputArgs(
     || !/^\$\d{1,10}$/.test(sessionId) || !/^%\d{1,10}$/.test(paneId)
     || !Number.isSafeInteger(serverPid) || serverPid <= 1
     || !Number.isSafeInteger(panePid) || panePid <= 1
-    || (operation !== 'enable' && operation !== 'disable')) return undefined;
+    || !commands.length || commands.some(command => !command.length || command.some(arg => arg.includes('\0')))) return undefined;
 
   const readIdentity = [
     `#{==:#{pid},${serverPid}}`,
@@ -31,9 +41,25 @@ export function guardedTmuxPaneInputArgs(
     `#{==:#{pane_pid},${panePid}}`,
     '#{==:#{pane_dead},0}',
   ].reduceRight((next, check) => `#{&&:${check},${next}}`);
-  const flag = operation === 'enable' ? '-e' : '-d';
+  const branch = commands.map(command => command.map(tmuxArgument).join(' ')).join(' ; ');
   return ['-S', socketPath, '-N', 'if-shell', '-F', '-t', paneId, readIdentity,
-    `select-pane ${flag} -t ${paneId} ; display-message -p ${EXACT_TMUX_PANE_ACCEPTED}`,
+    `display-message -p ${EXACT_TMUX_PANE_ACCEPTED} ; ${branch}`,
     `display-message -p ${EXACT_TMUX_PANE_REFUSED}`,
   ];
+}
+
+export function guardedTmuxPaneInputArgs(
+  witness: NativeStatusRelayWitness,
+  operation: ExactTmuxPaneInputOperation,
+): string[] | undefined {
+  if (operation !== 'enable' && operation !== 'disable') return undefined;
+  const flag = operation === 'enable' ? '-e' : '-d';
+  return guardedTmuxPaneArgs(witness, [['select-pane', flag, '-t', witness.route.paneId]]);
+}
+
+/** The server writes the first line before any captured pane data. */
+export function readGuardedTmuxPaneOutput(output: string): string {
+  const prefix = `${EXACT_TMUX_PANE_ACCEPTED}\n`;
+  if (!output.startsWith(prefix)) throw new Error('tmux pane identity could not be confirmed');
+  return output.slice(prefix.length);
 }

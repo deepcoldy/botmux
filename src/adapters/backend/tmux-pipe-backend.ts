@@ -56,6 +56,10 @@ import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
+import type { NativeStatusRelayWitness } from '../../types.js';
+import { readLinuxBootIdentity, readProcessStartIdentity } from '../../utils/process-identity.js';
+import { nativeStatusRelayWitnessStillLive } from '../../core/native-status-relay-witness.js';
+import { guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from './tmux-exact-pane-guard.js';
 
 function shellescape(s: string): string {
   // Single-quote-escape, replacing internal ' with '\''
@@ -963,6 +967,9 @@ export class TmuxPipeBackend implements SessionBackend {
   readonly supportsRawCommandPasteLine = true;
   /** Real tmux pane address (e.g. "0:2.0") or botmux session name (bmx-*). */
   private readonly paneTarget: string;
+  private readonly sessionTarget: string;
+  private readonly nativeStatusRelayWitness?: NativeStatusRelayWitness;
+  private readonly pinnedPipeOwner?: string;
   /** Server this pane lives on (undefined = default server). */
   readonly socketName: string | undefined;
   /** Leading argv / shell prefix that address {@link socketName}. */
@@ -1114,18 +1121,106 @@ export class TmuxPipeBackend implements SessionBackend {
    * `socketName` selects the tmux server (`-L <name>`, see tmux-socket.ts).
    * Omitted = the default server: adopted panes are the user's own and always
    * live there, as do bmx-* sessions created before the dedicated socket.
+   * A nativeStatusRelayWitness is verified by the worker before selecting
+   * this managed reattach. It pins a separate pane, session and socket route.
    */
-  constructor(paneTarget: string, opts?: { createSession?: boolean; ownsSession?: boolean; isReattach?: boolean; cliPid?: number; socketName?: string }) {
-    this.paneTarget = paneTarget;
+  constructor(paneTarget: string, opts?: {
+    createSession?: boolean;
+    ownsSession?: boolean;
+    isReattach?: boolean;
+    cliPid?: number;
+    socketName?: string;
+    nativeStatusRelayWitness?: NativeStatusRelayWitness;
+  }) {
+    const witness = opts?.nativeStatusRelayWitness;
+    if (witness && (opts?.createSession || !opts?.ownsSession || !opts?.isReattach
+      || paneTarget !== witness.route.sessionName
+      || !guardedTmuxPaneArgs(witness, [['display-message', '-p', 'probe']]))) {
+      throw new Error('Native relay proof requires an exact managed tmux reattach');
+    }
+    this.nativeStatusRelayWitness = witness ? structuredClone(witness) : undefined;
+    this.pinnedPipeOwner = witness ? randomBytes(16).toString('hex') : undefined;
+    this.paneTarget = witness?.route.paneId ?? paneTarget;
+    this.sessionTarget = witness?.route.sessionId ?? paneTarget;
     this.socketName = opts?.socketName;
-    this.tmuxArgs = tmuxSocketArgs(this.socketName);
-    this.tmuxCmd = tmuxCommand(this.socketName);
+    this.tmuxArgs = witness ? ['-S', witness.route.socketPath, '-N'] : tmuxSocketArgs(this.socketName);
+    this.tmuxCmd = witness ? ['tmux', ...this.tmuxArgs.map(shellescape)].join(' ') : tmuxCommand(this.socketName);
     this.createSession = opts?.createSession ?? false;
     this.ownsSession = opts?.ownsSession ?? false;
     this._isReattach = opts?.isReattach ?? false;
     this.watchCliPid = opts?.cliPid;
     // Per-instance fifo so concurrent adopt sessions don't collide.
     this.fifoPath = join(tmpdir(), `botmux-pipe-${randomBytes(8).toString('hex')}.fifo`);
+  }
+
+  /** Recheck process birth at the effect boundary without another tmux client. */
+  private requirePinnedBirth(): void {
+    if (process.platform === 'linux' && this.nativeStatusRelayWitness
+      && !nativeStatusRelayWitnessStillLive(this.nativeStatusRelayWitness)) {
+      throw new Error('Native relay process identity is no longer live');
+    }
+  }
+
+  private pinnedArgs(commands: readonly (readonly string[])[]): string[] {
+    this.requirePinnedBirth();
+    const witness = this.nativeStatusRelayWitness;
+    const args = witness ? guardedTmuxPaneArgs(witness, commands) : undefined;
+    if (!args) throw new Error('Invalid pinned tmux operation');
+    assertTmuxCommandFits(args);
+    return args;
+  }
+
+  private runPinned(commands: readonly (readonly string[])[], timeout = 5000, maxBuffer = 16 * 1024 * 1024): string {
+    const args = this.pinnedArgs(commands);
+    let output: string;
+    try {
+      output = execFileSync('tmux', args, {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout, maxBuffer, env: tmuxEnv(),
+      });
+    } catch (error) {
+      // execFileSync includes every argument in its error text. The guarded
+      // branch can contain literal input, so propagate only the transport code.
+      const code = (error as NodeJS.ErrnoException).code;
+      throw Object.assign(new Error('Pinned tmux pane command failed'), {
+        code: typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code) ? code : undefined,
+      });
+    }
+    return readGuardedTmuxPaneOutput(output);
+  }
+
+  private readPinned(command: readonly string[], timeout = 2000): string {
+    const output = this.runPinned([command], timeout);
+    this.requirePinnedBirth();
+    return output;
+  }
+
+  private async runPinnedAsync(command: readonly string[], maxBuffer: number): Promise<string> {
+    const args = this.pinnedArgs([command]);
+    const output = await new Promise<string>((resolve, reject) => {
+      execFile('tmux', args, { encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL', maxBuffer, env: tmuxEnv() },
+        (error, stdout) => error ? reject(error) : resolve(stdout));
+    });
+    this.requirePinnedBirth();
+    return readGuardedTmuxPaneOutput(output);
+  }
+
+  /** literalSendKeysArgs emits separators only for trailing semicolons. */
+  private pinnedLiteralCommands(text: string): string[][] {
+    const args = literalSendKeysArgs(this.paneTarget, text);
+    const separator = args.indexOf(';');
+    return separator < 0 ? [args] : [args.slice(0, separator), args.slice(separator + 1)];
+  }
+
+  private stopExactPipe(): void {
+    if (this.pinnedPipeOwner) {
+      const target = this.paneTarget;
+      this.runPinned([['if-shell', '-F', '-t', target,
+        `#{==:#{@botmux-pinned-pipe-owner},${this.pinnedPipeOwner}}`,
+        `pipe-pane -t ${target} ; set-option -p -u -t ${target} @botmux-pinned-pipe-owner`]], 3000);
+    } else {
+      execSync(`${this.tmuxCmd} pipe-pane -t ${shellescape(this.paneTarget)}`,
+        { stdio: 'ignore', timeout: 3000, env: tmuxEnv() });
+    }
   }
 
   // ─── SessionBackend implementation ────────────────────────────────────────
@@ -1141,7 +1236,7 @@ export class TmuxPipeBackend implements SessionBackend {
     // rewriting the ambient value makes every control exec in this process
     // cwd-independent and shared with the creation spawn.
     const rawTmpdir = process.env.TMUX_TMPDIR;
-    if (rawTmpdir !== undefined) {
+    if (!this.nativeStatusRelayWitness && rawTmpdir !== undefined) {
       const pinned = resolveTmuxSocketRoot(process.env, opts.cwd);
       if (pinned !== rawTmpdir) process.env.TMUX_TMPDIR = pinned;
     }
@@ -1149,9 +1244,11 @@ export class TmuxPipeBackend implements SessionBackend {
       // A pre-upgrade corpse must refuse input BEFORE identity, global-env or
       // version probes can wait on the server. All of those windows are long
       // enough for an attached client to paste and crash tmux <= 3.3a.
-      this.secureDeadPaneInputOff();
+      // A pinned reattach affects only its proven live pane.
+      if (!this.nativeStatusRelayWitness) this.secureDeadPaneInputOff();
     }
     const instanceIdentity = opts.env?.BOTMUX_CODEX_INSTANCE_BINDING;
+    if (this.nativeStatusRelayWitness && instanceIdentity) throw new Error('Conflicting tmux reattach authorities');
     if (this.ownsSession && !this.createSession && instanceIdentity) {
       // Fence managed reattachment before options or pipe-pane can touch the
       // existing session. User-owned adopted panes need no Botmux marker.
@@ -1161,7 +1258,7 @@ export class TmuxPipeBackend implements SessionBackend {
     // (once per daemon process; no-op on a server this build booted clean).
     // TmuxPipeBackend is the live backend on this path, so the scrub must be
     // triggered here — TmuxBackend is only used for its static helpers.
-    TmuxBackend.scrubServerGlobalEnvOnce();
+    if (!this.nativeStatusRelayWitness) TmuxBackend.scrubServerGlobalEnvOnce();
     if (opts.strictEnv && !this.createSession && !opts.strictEnvReattach) throw new Error('Refusing unverified strict tmux-pipe reattach');
     this.cols = opts.cols;
     this.rows = opts.rows;
@@ -1350,7 +1447,12 @@ export class TmuxPipeBackend implements SessionBackend {
           queuedPipeError = undefined;
           throw error;
         }
-        if (guardDeadPane) {
+        if (this.pinnedPipeOwner) {
+          this.runPinned([
+            ['pipe-pane', '-O', '-t', this.paneTarget, pipeShellCommand],
+            ['set-option', '-p', '-t', this.paneTarget, '@botmux-pinned-pipe-owner', this.pinnedPipeOwner],
+          ]);
+        } else if (guardDeadPane) {
           // tmux 2.8 can crash its server when pipe-pane dereferences an
           // already-dead pane's released event. Keep this check and subscription
           // in ONE server queue; a client-side probe would race the CLI exit.
@@ -1422,6 +1524,10 @@ export class TmuxPipeBackend implements SessionBackend {
   sendText(text: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
     return this.guardedSend('send-keys (text)', () => {
+      if (this.nativeStatusRelayWitness) {
+        this.runPinned(this.pinnedLiteralCommands(text));
+        return;
+      }
       execFileSync('tmux', [...this.tmuxArgs, ...literalSendKeysArgs(this.paneTarget, text)], {
         stdio: 'ignore',
         timeout: 5000,
@@ -1432,7 +1538,11 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendSpecialKeys(...keys: string[]): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
-    return this.guardedSend(`send-keys ${keys.join(' ')}`, () => {
+    return this.guardedSend(this.nativeStatusRelayWitness ? 'send-keys (keys)' : `send-keys ${keys.join(' ')}`, () => {
+      if (this.nativeStatusRelayWitness) {
+        this.runPinned([['send-keys', '-t', this.paneTarget, '--', ...keys]]);
+        return;
+      }
       execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, ...keys], {
         stdio: 'ignore',
         timeout: 5000,
@@ -1443,6 +1553,16 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendLines(lines: string[], softNewlineKey: string): boolean {
     if (this.exited || lines.length === 0 || !this.preparePaneForWrite()) return false;
+    if (this.nativeStatusRelayWitness) {
+      return this.guardedSend('send-lines', () => {
+        const commands: string[][] = [];
+        for (const [index, line] of lines.entries()) {
+          if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, '--', softNewlineKey]);
+          commands.push(...this.pinnedLiteralCommands(line));
+        }
+        this.runPinned(commands);
+      });
+    }
     const args: string[] = [];
     for (let i = 0; i < lines.length; i++) {
       if (i > 0) args.push(';');
@@ -1501,6 +1621,10 @@ export class TmuxPipeBackend implements SessionBackend {
   submitBracketedPaste(text: string): boolean {
     if (!this.pasteBuffer(text, true)) return false;
     return this.guardedSend('send-keys (submit)', () => {
+      if (this.nativeStatusRelayWitness) {
+        this.runPinned(this.pinnedLiteralCommands('\r'));
+        return;
+      }
       execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-l', '--', '\r'], {
         stdio: 'ignore',
         timeout: 5000,
@@ -1516,6 +1640,10 @@ export class TmuxPipeBackend implements SessionBackend {
       // Empty load-buffer creates no buffer: paste-buffer would abort after
       // the opening marker. Queue the entire empty frame as literal keys.
       if (submit && text.length === 0) {
+        if (this.nativeStatusRelayWitness) {
+          this.runPinned(this.pinnedLiteralCommands('\x1b[200~\x1b[201~'));
+          return;
+        }
         execFileSync('tmux', [...this.tmuxArgs,
           'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~\x1b[201~'], {
           stdio: 'ignore',
@@ -1533,6 +1661,14 @@ export class TmuxPipeBackend implements SessionBackend {
           env: tmuxEnv(),
         });
         loaded = true;
+        if (this.nativeStatusRelayWitness) {
+          const paste = ['paste-buffer', '-b', bufferName, '-t', this.paneTarget, '-d', submit || unbracketed ? '-r' : '-p'];
+          this.runPinned(submit
+            ? [...this.pinnedLiteralCommands('\x1b[200~'), paste, ...this.pinnedLiteralCommands('\x1b[201~')]
+            : [paste]);
+          loaded = false;
+          return;
+        }
         // paste-buffer into a dead pane CRASHES the whole tmux server on tmux
         // <= 3.3a (measured: 2.8 "lost server", 3.3a "server exited
         // unexpectedly"; 3.4+ answers "target pane has exited"), taking every
@@ -1658,6 +1794,10 @@ export class TmuxPipeBackend implements SessionBackend {
    *  for within resolvePaneDeath's bound, or taken from the kernel's record of
    *  the unreaped pane process (#2453). Synchronous: the write paths are. */
   private capturePaneDeathSync(deathLine: string): void {
+    if (this.nativeStatusRelayWitness) {
+      this.latchObservedDeath(resolvePaneDeath(deathLine, () => '', () => {}, { attempts: 0, intervalMs: 0 }));
+      return;
+    }
     const readLine = (): string => {
       try {
         return String(
@@ -1679,6 +1819,10 @@ export class TmuxPipeBackend implements SessionBackend {
    *  stopped (kill/teardown) the remaining rounds run dry — no more tmux
    *  commands for a backend nobody watches. */
   private async capturePaneDeathAsync(deathLine: string, epoch: number, evidenceGeneration: number): Promise<void> {
+    if (this.nativeStatusRelayWitness) {
+      if (!this.lifecycleEvidenceStale(epoch, evidenceGeneration)) this.capturePaneDeathSync(deathLine);
+      return;
+    }
     const readLine = async (): Promise<string> => {
       if (this.lifecycleEvidenceStale(epoch, evidenceGeneration)) return '';
       const r = await runTmuxAsync(
@@ -1715,6 +1859,12 @@ export class TmuxPipeBackend implements SessionBackend {
    */
   private preparePaneForWrite(): boolean {
     if (this.exited) return false;
+    if (this.nativeStatusRelayWitness) {
+      return this.guardedSend('prepare pinned pane input', () => {
+        this.runPinned([['if-shell', '-F', '-t', this.paneTarget, '#{pane_in_mode}',
+          `send-keys -t ${this.paneTarget} -X cancel`]], 1000);
+      });
+    }
     let answer: string;
     try {
       answer = String(execFileSync('tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, PANE_WRITE_CHECK_FORMAT], {
@@ -1752,6 +1902,10 @@ export class TmuxPipeBackend implements SessionBackend {
 
   enterCopyMode(): void {
     if (this.exited) return;
+    if (this.nativeStatusRelayWitness) {
+      this.runPinned([['copy-mode', '-e', '-t', this.paneTarget]]);
+      return;
+    }
     execFileSync('tmux', [...this.tmuxArgs, 'copy-mode', '-e', '-t', this.paneTarget], {
       stdio: 'ignore',
       timeout: 5000,
@@ -1761,6 +1915,10 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendCopyModeCommand(xCommand: string): void {
     if (this.exited) return;
+    if (this.nativeStatusRelayWitness) {
+      this.runPinned([['send-keys', '-t', this.paneTarget, '-X', '--', xCommand]]);
+      return;
+    }
     execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-X', xCommand], {
       stdio: 'ignore',
       timeout: 5000,
@@ -1781,7 +1939,12 @@ export class TmuxPipeBackend implements SessionBackend {
       const subcommand = version !== null && !tmuxVersionAtLeast(version, 2, 9)
         ? 'resize-pane'
         : 'resize-window';
-      execFileSync('tmux', [...this.tmuxArgs, subcommand, '-t', this.paneTarget, '-x', String(cols), '-y', String(rows)], {
+      const command = [subcommand, '-t', this.paneTarget, '-x', String(cols), '-y', String(rows)];
+      if (this.nativeStatusRelayWitness) {
+        this.runPinned([command]);
+        return;
+      }
+      execFileSync('tmux', [...this.tmuxArgs, ...command], {
         stdio: 'ignore',
         timeout: 5000,
         env: tmuxEnv(),
@@ -1811,7 +1974,7 @@ export class TmuxPipeBackend implements SessionBackend {
     // turns it off for the target pane.
     if (this.pipeAttached) {
       try {
-        execSync(`${this.tmuxCmd} pipe-pane -t ${shellescape(this.paneTarget)}`, { stdio: 'ignore', timeout: 3000, env: tmuxEnv() });
+        this.stopExactPipe();
       } catch { /* pane may already be gone — benign */ }
       this.pipeAttached = false;
     }
@@ -1821,7 +1984,17 @@ export class TmuxPipeBackend implements SessionBackend {
   destroySession(): void {
     this.kill();
     if (this.ownsSession) {
-      TmuxBackend.killSession(this.paneTarget, this.socketName);
+      if (this.nativeStatusRelayWitness) {
+        // The command removes the proven process, so there is no post-effect
+        // birth proof to consume. A timeout is deliberately not retried.
+        try {
+          const args = this.pinnedArgs([['kill-session', '-t', this.sessionTarget]]);
+          const output = execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv() });
+          readGuardedTmuxPaneOutput(output);
+        } catch { /* missing or superseded owned pane */ }
+      } else {
+        TmuxBackend.killSession(this.sessionTarget, this.socketName);
+      }
       this.discardLaunchFile();
     }
   }
@@ -1846,7 +2019,9 @@ export class TmuxPipeBackend implements SessionBackend {
 
   getStablePanePid(): number | null {
     try {
-      const out = execSync(
+      const out = this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{pane_pid}'], 3000)
+        : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{pane_pid}'`,
         // Explicit stdio: execSync's default leaks the child's stderr to the
         // parent — when tmux server is unavailable this would spam
@@ -2033,6 +2208,7 @@ export class TmuxPipeBackend implements SessionBackend {
    *  For an unknown target tmux 3.x exits 0 and still expands the server-level
    *  `#{pid}`, so the pane id is read in the same answer and must be non-empty. */
   private readPaneServerPid(timeoutMs: number): number | undefined {
+    if (this.nativeStatusRelayWitness) return this.nativeStatusRelayWitness.route.serverPid;
     try {
       const answer = execFileSync(
         'tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, '#{pane_id} #{pid}'],
@@ -2053,17 +2229,43 @@ export class TmuxPipeBackend implements SessionBackend {
    * the write path (guardedSend) and isPaneAlive(); the lifecycle watcher uses
    * the async twin below.
    */
+  private get lifecyclePaneFormat(): string {
+    return this.nativeStatusRelayWitness ? `${PANE_PROBE_FORMAT}:#{session_id}` : PANE_PROBE_FORMAT;
+  }
+
+  private classifyLifecyclePane(raw: string): PaneProbeAnswer {
+    const witness = this.nativeStatusRelayWitness;
+    if (witness) {
+      const [paneId, dead, , panePid, serverPid, sessionId] = raw.trimEnd().split(':');
+      if (paneId !== witness.route.paneId || parsePositivePid(serverPid) !== witness.route.serverPid
+        || sessionId !== witness.route.sessionId || parsePositivePid(panePid) !== witness.relay.pid) {
+        return { state: 'missing', reason: 'pinned tmux pane route changed' };
+      }
+      if (dead === '1') {
+        if (process.platform === 'linux' && (readLinuxBootIdentity() !== witness.bootId
+          || readProcessStartIdentity(witness.route.serverPid) !== witness.route.serverStartTicks)) {
+          return { state: 'missing', reason: 'pinned tmux server changed' };
+        }
+      } else {
+        if (dead !== '0') return { state: 'missing', reason: 'pinned tmux pane liveness unknown' };
+        try { this.requirePinnedBirth(); }
+        catch { return { state: 'missing', reason: 'pinned tmux process changed' }; }
+      }
+    }
+    return classifyPaneProbeAnswer(raw);
+  }
+
   private probePaneAddressability(timeoutMs: number): PaneProbeResult {
     let raw: string;
     try {
       raw = String(execFileSync(
-        'tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, PANE_PROBE_FORMAT],
+        'tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, this.lifecyclePaneFormat],
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: timeoutMs, env: tmuxEnv() },
       ) ?? '');
     } catch (err: any) {
       return classifyPaneProbeFailure(err, `${this.tmuxCmd} display-message`);
     }
-    const verdict = classifyPaneProbeAnswer(raw);
+    const verdict = this.classifyLifecyclePane(raw);
     if (verdict.state === 'exists') {
       // This synchronous answer can arrive while an older async final missing
       // confirmation is awaiting its turn on the event loop. Make that older
@@ -2078,11 +2280,11 @@ export class TmuxPipeBackend implements SessionBackend {
   /** {@link probePaneAddressability} without blocking the event loop. */
   private async probePaneAddressabilityAsync(timeoutMs: number, epoch: number, evidenceGeneration: number): Promise<PaneProbeResult> {
     const r = await runTmuxAsync(
-      [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, PANE_PROBE_FORMAT],
+      [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, this.lifecyclePaneFormat],
       timeoutMs,
     );
     if (!r.ok) return classifyPaneProbeFailure(r.error, `${this.tmuxCmd} display-message`);
-    const verdict = classifyPaneProbeAnswer(r.stdout);
+    const verdict = this.classifyLifecyclePane(r.stdout);
     if (verdict.state === 'exists') {
       // Even a read-only side effect must not come from an answer older than a
       // synchronous exists: this anchor drives server-replacement classification.
@@ -2356,7 +2558,7 @@ export class TmuxPipeBackend implements SessionBackend {
     this.stopLifecycleWatcher();
     if (this.pipeAttached) {
       try {
-        execSync(`${this.tmuxCmd} pipe-pane -t ${shellescape(this.paneTarget)}`, { stdio: 'ignore', timeout: 3000, env: tmuxEnv() });
+        this.stopExactPipe();
       } catch { /* pane may already be gone — benign */ }
       this.pipeAttached = false;
     }
@@ -2430,6 +2632,15 @@ export class TmuxPipeBackend implements SessionBackend {
    * liveness probe report `exists` forever (see probePaneAddressability).
    */
   private readPaneDeath(): PaneDeathResolution {
+    if (this.nativeStatusRelayWitness) {
+      try {
+        const raw = execFileSync('tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, this.lifecyclePaneFormat],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PANE_DEATH_PROBE_TIMEOUT_MS, env: tmuxEnv() });
+        const verdict = this.classifyLifecyclePane(raw);
+        if (verdict.state === 'exists') return { kind: 'alive' };
+        return resolvePaneDeath(verdict.deathLine ?? '', () => '', () => {}, { attempts: 0, intervalMs: 0 });
+      } catch { return { kind: 'unknown' }; }
+    }
     let reaperNudged = false;
     // One display-message round; an error is an unreadable (empty) line.
     const readLine = (): string => {
@@ -2474,7 +2685,10 @@ export class TmuxPipeBackend implements SessionBackend {
    *  Best-effort and bounded: the pane is already dead, so failing here only
    *  leaves a stale session that the orphan reaper owns. */
   private killDeadPaneRemnant(): void {
-    if (!this.ownsSession) return;
+    // The tmux pane ID can outlive its PID through respawn-pane. A dead
+    // replacement does not prove it was our relay; leave it for normal
+    // whole-session lifecycle reconciliation instead of killing a sibling.
+    if (!this.ownsSession || this.nativeStatusRelayWitness) return;
     try {
       execFileSync('tmux', [...this.tmuxArgs, 'kill-session', '-t', this.paneTarget], {
         stdio: 'ignore', timeout: 3000, env: tmuxEnv(),
@@ -2800,6 +3014,19 @@ export class TmuxPipeBackend implements SessionBackend {
    * resolution, so it omits the argument and asks the server once here.
    */
   private applySessionOptions(version?: TmuxVersion | null): void {
+    if (this.nativeStatusRelayWitness) {
+      try {
+        this.runPinned([
+          ['set-option', '-p', '-t', this.paneTarget, 'remain-on-exit', 'failed'],
+          paneDiedInputOffHookArgs(this.sessionTarget),
+          ['set-option', '-t', this.sessionTarget, 'status', 'on'],
+          ['set-option', '-t', this.sessionTarget, 'mouse', 'on'],
+          ['set-option', '-w', '-t', this.paneTarget, 'history-limit', '50000'],
+          ['set-option', '-w', '-t', this.paneTarget, 'window-size', 'largest'],
+        ]);
+      } catch { /* best effort, never fall through to the legacy target */ }
+      return;
+    }
     const t = shellescape(this.paneTarget);
     const env = tmuxEnv();
     try {
@@ -2854,7 +3081,9 @@ export class TmuxPipeBackend implements SessionBackend {
    */
   private restoreDetachedOwnedSessionSize(): void {
     try {
-      const attached = execFileSync(
+      const attached = (this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{session_attached}'], 2000)
+        : execFileSync(
         'tmux',
         [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, '#{session_attached}'],
         {
@@ -2863,7 +3092,7 @@ export class TmuxPipeBackend implements SessionBackend {
           timeout: 2000,
           env: tmuxEnv(),
         },
-      ).trim();
+      )).trim();
       if (attached === '0') this.resize(this.cols, this.rows);
     } catch {
       // Reattach already proved the pane exists. Geometry repair is best-effort
@@ -2897,7 +3126,9 @@ export class TmuxPipeBackend implements SessionBackend {
   capturePaneInputModes(): string {
     if (this.exited) return '';
     try {
-      const out = execSync(
+      const out = this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, PANE_MODE_FLAGS_FORMAT], 2000)
+        : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} ${shellescape(PANE_MODE_FLAGS_FORMAT)}`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
@@ -2926,6 +3157,11 @@ export class TmuxPipeBackend implements SessionBackend {
    * before Node has consumed the corresponding FIFO data callback. */
   captureViewportAsync(): Promise<string> {
     if (this.exited) return Promise.resolve('');
+    if (this.nativeStatusRelayWitness) {
+      return this.runPinnedAsync(['capture-pane', '-p', '-t', this.paneTarget], 1024 * 1024)
+        .then(value => this.exited ? '' : value)
+        .catch((error: unknown) => { this.noteCaptureError(error); throw error; });
+    }
     return new Promise((resolve, reject) => {
       execFile('tmux', [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget], {
         encoding: 'utf8', timeout: 1_000, killSignal: 'SIGKILL',
@@ -2947,7 +3183,9 @@ export class TmuxPipeBackend implements SessionBackend {
     const cursor = this.getCursorPosition();
     if (!cursor) return null;
     try {
-      const viewport = execFileSync(
+      const viewport = this.nativeStatusRelayWitness
+        ? this.readPinned(['capture-pane', '-p', '-t', this.paneTarget], 2000)
+        : execFileSync(
         'tmux', [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget],
         {
           encoding: 'utf-8',
@@ -2971,7 +3209,9 @@ export class TmuxPipeBackend implements SessionBackend {
   captureViewportCells(): ScreenRow[] | null {
     if (this.exited) return null;
     try {
-      const raw = execFileSync(
+      const raw = this.nativeStatusRelayWitness
+        ? this.readPinned(['capture-pane', '-e', '-p', '-t', this.paneTarget], 2000)
+        : execFileSync(
         'tmux', [...this.tmuxArgs, 'capture-pane', '-e', '-p', '-t', this.paneTarget],
         {
           encoding: 'utf-8',
@@ -3003,7 +3243,9 @@ export class TmuxPipeBackend implements SessionBackend {
     if (this.exited) return '';
     try {
       const altOn = this.isPaneInAltBuffer();
-      const raw = execSync(
+      const raw = this.nativeStatusRelayWitness
+        ? this.readPinned(['capture-pane', '-e', '-p', '-t', this.paneTarget, ...(bounds ? bounds.split(' ') : [])])
+        : execSync(
         `${this.tmuxCmd} capture-pane -e -p -t ${shellescape(this.paneTarget)}${bounds ? ' ' + bounds : ''}`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 5000, maxBuffer: 16 * 1024 * 1024, env: tmuxEnv() },
@@ -3035,10 +3277,12 @@ export class TmuxPipeBackend implements SessionBackend {
   private getCursorPosition(): { x: number; y: number } | null {
     if (this.exited) return null;
     try {
-      const out = execSync(
+      const out = (this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{cursor_x} #{cursor_y}'], 2000)
+        : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{cursor_x} #{cursor_y}'`,
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
-      ).trim();
+      )).trim();
       const [x, y] = out.split(/\s+/).map(s => parseInt(s, 10));
       if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0) return { x, y };
       return null;
@@ -3053,10 +3297,12 @@ export class TmuxPipeBackend implements SessionBackend {
   getPaneSize(): { cols: number; rows: number } | null {
     if (this.exited) return null;
     try {
-      const out = execSync(
+      const out = (this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{pane_width} #{pane_height}'], 2000)
+        : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{pane_width} #{pane_height}'`,
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
-      ).trim();
+      )).trim();
       const [cols, rows] = out.split(/\s+/).map(s => parseInt(s, 10));
       if (Number.isFinite(cols) && Number.isFinite(rows) && cols > 0 && rows > 0) {
         return { cols, rows };
@@ -3073,6 +3319,15 @@ export class TmuxPipeBackend implements SessionBackend {
   getPaneSizeAsync(): Promise<{ cols: number; rows: number } | null> {
     if (this.exited || !Array.isArray(this.tmuxArgs) || !this.paneTarget) {
       return Promise.resolve(null);
+    }
+    if (this.nativeStatusRelayWitness) {
+      return this.runPinnedAsync(['display-message', '-p', '-t', this.paneTarget, '#{pane_width} #{pane_height}'], 16 * 1024)
+        .then(value => {
+          if (this.exited) return null;
+          const [cols, rows] = value.trim().split(/\s+/).map(Number);
+          return Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0 ? { cols, rows } : null;
+        })
+        .catch((error: unknown) => { this.noteCaptureError(error); throw error; });
     }
     return new Promise((resolve, reject) => {
       execFile('tmux', [...this.tmuxArgs, 'display-message', '-p', '-t', this.paneTarget, '#{pane_width} #{pane_height}'], {
@@ -3106,11 +3361,13 @@ export class TmuxPipeBackend implements SessionBackend {
    *  needs an alt-buffer-enter prefix for correct rendering. */
   private isPaneInAltBuffer(): boolean {
     try {
-      const out = execSync(
+      const out = (this.nativeStatusRelayWitness
+        ? this.readPinned(['display-message', '-p', '-t', this.paneTarget, '#{alternate_on}'], 2000)
+        : execSync(
         `${this.tmuxCmd} display-message -p -t ${shellescape(this.paneTarget)} '#{alternate_on}'`,
         // Explicit stdio — see getChildPid for why default leaks tmux stderr.
         { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 2000, env: tmuxEnv() },
-      ).trim();
+      )).trim();
       return out === '1';
     } catch {
       return false;

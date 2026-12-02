@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -8,6 +8,8 @@ import {
   guardedTmuxPaneInputArgs,
   type ExactTmuxPaneInputOperation,
 } from '../src/adapters/backend/tmux-exact-pane-guard.js';
+import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
+import { readLinuxBootIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 
 const version = spawnSync('tmux', ['-V'], { encoding: 'utf8' }).stdout?.match(/^tmux (\d+)\.(\d+)/);
@@ -31,10 +33,11 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     const [server, sessionId, paneId, pid, sessionName] = read(
       pane, '#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{session_name}',
     ).split('|');
+    const birth = (value: string) => process.platform === 'linux' ? readProcessStartIdentity(Number(value)) ?? '0' : '0';
     return {
-      version: 1, larkAppId: 'fixture', sessionId: 'fixture', bootId: 'synthetic-tmux-route-only',
-      route: { socketPath: socket, sessionName, serverPid: Number(server), serverStartTicks: '1', sessionId, paneId },
-      relay: { pid: Number(pid), startTicks: '2', device: '0', inode: '1',
+      version: 1, larkAppId: 'fixture', sessionId: 'fixture', bootId: readLinuxBootIdentity() ?? 'fixture-unix',
+      route: { socketPath: socket, sessionName, serverPid: Number(server), serverStartTicks: birth(server), sessionId, paneId },
+      relay: { pid: Number(pid), startTicks: birth(pid), device: '0', inode: '1',
         sha256: 'a'.repeat(64), launchPlanDigest: 'b'.repeat(64), launchNonceDigest: 'c'.repeat(64) },
     };
   };
@@ -108,4 +111,71 @@ describe.skipIf(!hasTmux)('tmux exact-pane queue guard', () => {
     }
     expect(guardedTmuxPaneInputArgs(witness, 'disable ; new-session' as ExactTmuxPaneInputOperation)).toBeUndefined();
   });
+
+  it('reattaches, reads, resizes and sends exact bytes only to its recorded pane', async () => {
+    const ready = join(directory, 'ready');
+    const bytes = join(directory, 'bytes');
+    const pane = tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}',
+      '-s', 'fixture', '--', '/bin/sh', '-c',
+      'stty raw -echo && printf "recorded\r\n" && : > "$1" && exec cat > "$2"', 'capture', ready, bytes);
+    await vi.waitFor(() => expect(existsSync(ready)).toBe(true));
+    const witness = witnessFor(pane);
+    const sibling = tmux('split-window', '-t', pane, '-P', '-F', '#{pane_id}', '--', 'sleep', '60');
+    const backend = new TmuxPipeBackend('fixture', { ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness });
+    try {
+      backend.spawn('', [], { cwd: directory, cols: 80, rows: 45, env: process.env });
+      expect(read(pane, '#{pane_pipe}')).toBe('1');
+      expect(read(sibling, '#{pane_pipe}')).toBe('0');
+      expect(backend.isPaneAlive()).toBe(true);
+      expect(backend.getChildPid()).toBe(witness.relay.pid);
+      expect(backend.captureViewport()).toContain('recorded');
+      expect(await backend.captureViewportAsync()).toContain('recorded');
+      expect(backend.getPaneSize()).toEqual(await backend.getPaneSizeAsync());
+
+      const literal = '中文 "quoted" #{} " ; $name ~ \u001b \u0040 back\\slash;';
+      expect(backend.sendText(literal)).toBe(true);
+      expect(backend.sendLines(['line1;', '行二'], 'C-j')).toBe(true);
+      expect(backend.submitBracketedPaste('paste 中文')).toBe(true);
+      const expected = Buffer.from(literal + 'line1;\n行二\x1b[200~paste 中文\x1b[201~\r');
+      await vi.waitFor(() => expect(readFileSync(bytes)).toEqual(expected));
+      backend.resize(90, 40);
+      expect(read(pane, '#{window_width} #{window_height}')).toBe('90 40');
+
+      tmux('respawn-pane', '-k', '-t', pane, '--', 'sleep', '60');
+      expect(backend.isPaneAlive()).toBe(false);
+      expect(backend.getChildPid()).toBeNull();
+      expect(backend.captureViewport()).toBe('');
+      expect(backend.sendText('stale input')).toBe(false);
+      backend.destroySession();
+      expect(read(pane, '#{pane_id}')).toBe(pane);
+      expect(read(sibling, '#{pane_id}')).toBe(sibling);
+    } finally {
+      backend.kill();
+    }
+  });
+  it('keeps a successor pipe attached and destroys only the owned session on explicit close', () => {
+    const pane = startSession('fixture');
+    const unrelated = startSession('unrelated');
+    const witness = witnessFor(pane);
+    const createBackend = () => new TmuxPipeBackend('fixture', {
+      ownsSession: true, isReattach: true, nativeStatusRelayWitness: witness,
+    });
+    const first = createBackend();
+    const second = createBackend();
+    const opts = { cwd: directory, cols: 80, rows: 24, env: process.env };
+    try {
+      first.spawn('', [], opts);
+      second.spawn('', [], opts);
+      expect(read(pane, '#{pane_pipe}')).toBe('1');
+      first.kill();
+      expect(read(pane, '#{pane_pipe}')).toBe('1');
+      second.destroySession();
+      expect(read(pane, '#{pane_id}')).toBe('');
+      expect(read(unrelated, '#{pane_id}')).toBe(unrelated);
+    } finally {
+      first.kill();
+      second.kill();
+    }
+  });
+
 });
