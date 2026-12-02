@@ -272,7 +272,12 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
     const started = Date.now();
     const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      env: {
+        ...process.env,
+        // The privileged repair branch is only allowed on throwaway GitHub-hosted runners.
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
       timeout: 10_000,
     });
     const elapsedMs = Date.now() - started;
@@ -308,7 +313,12 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
     const started = Date.now();
     const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      env: {
+        ...process.env,
+        // The privileged repair branch is only allowed on throwaway GitHub-hosted runners.
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
       timeout: 10_000,
     });
     const elapsedMs = Date.now() - started;
@@ -358,7 +368,12 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
 
     const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` },
+      env: {
+        ...process.env,
+        // The privileged repair branch is only allowed on throwaway GitHub-hosted runners.
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
       timeout: 10_000,
     });
 
@@ -368,6 +383,107 @@ describe.skipIf(process.platform !== 'linux')('scripts/ci-enable-bwrap.sh non-su
     expect(res.stdout).toContain('bwrap userns OK');
     expect(res.stdout).toContain('nested bwrap OK');
     expect(res.stdout + res.stderr).not.toContain('::warning');
+  });
+
+  it('never mutates a persistent self-hosted host (even as root) when bwrap fails', () => {
+    const sandbox = makeTempDir('botmux-bwrap-selfhosted-root-');
+    const fakeBin = join(sandbox, 'bin');
+    const callDir = join(sandbox, 'calls');
+    mkdirSync(fakeBin);
+    mkdirSync(callDir);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 0\n');
+    writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\necho "userns denied" >&2\nexit 1\n');
+    for (const cmd of ['sysctl', 'apt-get', 'apparmor_parser', 'sudo']) {
+      const log = join(callDir, `${cmd}.log`);
+      writeExecutable(
+        join(fakeBin, cmd),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexit 0\n`,
+      );
+    }
+
+    const started = Date.now();
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_ENVIRONMENT: 'self-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      timeout: 10_000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(elapsedMs).toBeLessThan(5_000);
+    // A persistent slot host must never receive the global repair mutations.
+    for (const cmd of ['sysctl', 'apt-get', 'apparmor_parser', 'sudo']) {
+      expect(existsSync(join(callDir, `${cmd}.log`))).toBe(false);
+    }
+    expect(res.stdout).toContain('bwrap setup skipped on self-hosted runner');
+    // The tail probes still run and report the unavailable sandbox loudly.
+    expect(res.stdout).toContain('::warning title=bwrap unavailable::');
+  });
+
+  it('does not invoke sudo for a non-root self-hosted runner when bwrap fails', () => {
+    const sandbox = makeTempDir('botmux-bwrap-selfhosted-nonroot-');
+    const fakeBin = join(sandbox, 'bin');
+    const sudoLog = join(sandbox, 'sudo.log');
+    mkdirSync(fakeBin);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 1000\n');
+    writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\nexit 1\n');
+    writeExecutable(
+      join(fakeBin, 'sudo'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sudoLog}'\nexit 0\n`,
+    );
+
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_ENVIRONMENT: 'self-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      timeout: 10_000,
+    });
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(existsSync(sudoLog)).toBe(false);
+    expect(res.stdout).toContain('bwrap setup skipped on self-hosted runner');
+  });
+
+  it('still runs the privileged repair on throwaway github-hosted runners as root (positive control)', () => {
+    const sandbox = makeTempDir('botmux-bwrap-githubhosted-root-');
+    const fakeBin = join(sandbox, 'bin');
+    const sysctlLog = join(sandbox, 'sysctl.log');
+    mkdirSync(fakeBin);
+
+    writeExecutable(join(fakeBin, 'id'), '#!/bin/sh\necho 0\n');
+    writeExecutable(join(fakeBin, 'bwrap'), '#!/bin/sh\nexit 1\n');
+    writeExecutable(
+      join(fakeBin, 'sysctl'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sysctlLog}'\nexit 0\n`,
+    );
+
+    const res = spawnSync('bash', [BWRAP_SCRIPT_PATH], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        PATH: `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      timeout: 10_000,
+    });
+
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(readFileSync(sysctlLog, 'utf8').trim()).toBe(
+      '-w kernel.apparmor_restrict_unprivileged_userns=0',
+    );
+    expect(res.stdout).not.toContain('bwrap setup skipped on self-hosted runner');
   });
 });
 
