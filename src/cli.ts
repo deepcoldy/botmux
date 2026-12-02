@@ -3608,6 +3608,11 @@ async function startConfiguredFleet(
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
   let startedEmptyOnboarding = false;
+  // Probe login-shell PATH BEFORE taking the fleet mutation lock so non-interactive
+  // starts (e.g. `ssh host 'botmux start'`) see the same user tool dirs as an
+  // interactive shell or autostart unit without stalling concurrent lock waiters.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const startLoginShellPath = resolveFleetLoginShellPath();
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3647,13 +3652,14 @@ async function startConfiguredFleet(
       const result = startFleetViaSupervisor(emptyOnboarding
         ? {
             defaultDashboardHost: '127.0.0.1',
+            loginShellPath: startLoginShellPath ?? null,
             // Inside a managed session, explicitly refresh from persisted .env
             // with NO inherited read-failure fallback so an absent ~/.botmux/.env
             // falls back to 127.0.0.1 instead of inheriting a foreign session's
             // BOTMUX_DASHBOARD_HOST=0.0.0.0. Desktop already strips BOTMUX_SESSION_ID.
             ...(sessionRefresh ? { refreshPersistedEnv: true } : {}),
           }
-        : {});
+        : { loginShellPath: startLoginShellPath ?? null });
       startedEmptyOnboarding = emptyOnboarding;
       if (result.action === 'already-running') {
         if (process.env.BOTMUX_COMPANION_SECRET_FILE || process.env.BOTMUX_COMPANION_BOT_APP_ID) {
@@ -3705,10 +3711,8 @@ async function startConfiguredFleet(
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
-        // from the unit. Resolved here (not in autostart.ts) so the boot-hook
-        // path stays a pure function of its inputs. Skip the (multi-shell,
-        // synchronous) probe when no boot hook exists: refresh would no-op.
-        loginShellPath: autostartHookFileExists() ? resolveLoginShellPath() : undefined,
+        // from the unit. Reuse the login-shell PATH already probed before lock.
+        loginShellPath: autostartHookFileExists() ? startLoginShellPath : undefined,
       })) {
     console.log(`   autostart 主 unit 已同步到当前启动路径`);
   }
@@ -4011,12 +4015,13 @@ async function cmdRestart(): Promise<void> {
   }
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
-  // Resolved BEFORE taking the fleet mutation lock. `resolveLoginShellPath`
-  // spawns up to eight shells with a 5s timeout each, and the lock is acquired
-  // with a 5s max wait — probing inside it could make a concurrent `stop` /
-  // `start-bot` time out and fail. The value is a login shell's PATH, so
-  // reading it a moment earlier is harmless.
-  const restartAutostartLoginPath = autostartHookFileExists() ? resolveLoginShellPath() : undefined;
+  // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
+  // concurrent `stop` / `start-bot` waiting on the 5s lock. Always probed (not
+  // only when autostart is enabled) so non-interactive `ssh <host> 'botmux
+  // restart'` gives the fresh supervisor/daemons the same user tool PATH as an
+  // interactive shell and autostart unit.
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     // Report recovery guidance before any live-fleet mutation. The locked
@@ -4091,6 +4096,7 @@ async function cmdRestart(): Promise<void> {
           timeoutMs: FLEET_DAEMON_EXIT_WAIT_MS,
           refreshPersistedEnv,
           readFailureFallback: effectiveReadFailureFallback,
+          loginShellPath: restartLoginShellPath ?? null,
           ...(emptyOnboarding ? { defaultDashboardHost: '127.0.0.1' } : {}),
         });
         if (r.stop.action === 'timeout') {
@@ -4135,7 +4141,7 @@ async function cmdRestart(): Promise<void> {
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
-      loginShellPath: restartAutostartLoginPath,
+      loginShellPath: autostartHookFileExists() ? restartLoginShellPath : undefined,
     })) {
       console.log(`autostart 主 unit 已同步到当前启动路径`);
     }
@@ -5194,6 +5200,8 @@ async function printDashboardHintWithRetry(opts?: { budgetMs?: number }): Promis
  */
 async function startFirstUseDashboard(): Promise<void> {
   ensureConfigDir();
+  const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
+  const loginShellPath = resolveFleetLoginShellPath();
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
       if (hasConfig()) return;
@@ -5201,7 +5209,7 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1' });
+      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -6907,7 +6915,13 @@ async function cmdList(): Promise<void> {
   const active = [...sessions.values()].filter(s => s.status === 'active'
     && (!selfOwner || (s as any).assistantOwnerOpenId === selfOwner));
   if (process.argv.includes('--json')) {
+    // An in-session reader only gets the migration status of its own bot.
+    const callerAppId = (selfSid && sessions.get(selfSid)?.larkAppId) || process.env.BOTMUX_LARK_APP_ID;
+    const partial = hasUnmigratedStores() && (selfSid || isSessionScopedCliProcess() || isolatedCliProcess()
+      ? !!callerAppId && lastUnmigratedAppIds.includes(callerAppId)
+      : true);
     console.log(JSON.stringify({
+      ...(partial ? { partial: true, reason: 'unmigrated_store' } : {}),
       sessions: active.map(session => ({
         ...session,
         ...(session.dispatchLaunchSpec ? {
@@ -6918,6 +6932,7 @@ async function cmdList(): Promise<void> {
         } : {}),
       })),
     }));
+    if (partial && active.length === 0) process.exitCode = 1;
     return;
   }
   // One immutable control-plane snapshot per invocation. In particular, ZMX's

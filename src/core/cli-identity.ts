@@ -2459,15 +2459,86 @@ export function installLoginShellPathShim(binDir: string): { zdotdir: string; ba
   return { zdotdir, bashEnv };
 }
 
+/** Reason tag emitted on stderr by a fail-closed missing-tool placeholder wrapper. */
+export const MISSING_TOOL_WRAPPER_REASON = 'managed_tool_not_on_daemon_path';
+
+/**
+ * Render a fail-closed placeholder wrapper for a governed tool that was NOT
+ * found on the host daemon PATH when the session spawned.
+ *
+ * Skipping wrapper installation on a narrow daemon PATH (e.g. after a
+ * non-interactive `ssh host 'botmux restart'`) leaves the session without PATH
+ * interception or login-shell shims — an agent that sources `.zshrc` or
+ * extends PATH then silently executes the real binary with host owner
+ * credentials. Installing this placeholder keeps the wrapper dir first on PATH
+ * (and re-prepended by ZDOTDIR/BASH_ENV) and refuses execution with exit 77.
+ *
+ * Keeps `IDENTITY_WRAPPER_MARKER` on line 2 so `removeUngovernedIdentityWrappers`
+ * removes it cleanly whenever the policy or capability is later turned off.
+ */
+export function renderMissingToolIdentityWrapper(commandName: string): string {
+  const msg = [
+    `botmux: 宿主 daemon 的 PATH 未找到被管工具 ${commandName}，已拒绝执行以避免退回宿主凭证（fail-closed）。请联系维护者检查 ${commandName} 安装，或在完整 PATH 下重启 daemon（botmux restart）。`,
+    `botmux: managed tool "${commandName}" was not found on the host daemon PATH; execution refused (fail-closed) to avoid falling back to host credentials. Ask the maintainer to verify installation or restart the daemon with a complete PATH (botmux restart).`,
+    `[reason=${MISSING_TOOL_WRAPPER_REASON}]`,
+  ].join('\n');
+  return [
+    '#!/bin/sh',
+    IDENTITY_WRAPPER_MARKER,
+    '# Fail-closed placeholder: governed tool missing on host daemon PATH.',
+    `printf '%s\\n' ${shellSingleQuoteMultiline(msg)} >&2`,
+    `exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '',
+  ].join('\n');
+}
+
+/** Install a fail-closed exit-77 placeholder wrapper for a missing governed tool. */
+export function installMissingToolIdentityWrapper(
+  binDir: string,
+  commandName: string,
+): string {
+  mkdirSync(binDir, { recursive: true });
+  const path = join(binDir, commandName);
+  atomicWriteFileSync(path, renderMissingToolIdentityWrapper(commandName), { mode: 0o755 });
+  return path;
+}
+
+/**
+ * Report primary governed tools (`policy.tools`: `lark-cli`, `bytedcli`) that
+ * are absent from the daemon PATH while `triggerUserAuth` is enabled.
+ *
+ * Checks only the primary policy tools (not optional companions like `codebase`
+ * or `bitscli`) so hosts that only install `bytedcli` do not see false-alarm
+ * warnings while still surfacing a broken/narrow daemon PATH clearly.
+ */
+export function missingManagedToolsAdvisory(
+  policy: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+  pathValue: string | undefined = process.env.PATH,
+  extraPresentTools: ReadonlySet<TriggerUserAuthTool> = new Set(),
+): { missingTools: TriggerUserAuthTool[]; advisory?: string } {
+  if (!policy?.enabled || !policy.tools.length) return { missingTools: [] };
+  const missingTools = policy.tools.filter(
+    tool => !extraPresentTools.has(tool) && !findRealToolBinary(tool, pathValue),
+  );
+  if (!missingTools.length) return { missingTools: [] };
+  return {
+    missingTools,
+    advisory:
+      `宿主 daemon 的 PATH 未找到受管工具（${missingTools.join('、')}）：`
+      + `会话内将安装 fail-closed 占位包装（退出码 ${IDENTITY_DENIED_EXIT_CODE}）以防止退回宿主凭证。`
+      + '请确认工具已安装，并在完整 PATH 下执行 `botmux restart` 重启 daemon。',
+  };
+}
+
 /**
  * Install the wrapper for `tool` into `binDir`.
  *
  * `binDir` must be prepended to the session PATH by the caller, so the wrapper
  * shadows the tool for that session only.
  *
- * Returns the wrapper path, or null when the real tool is not installed (nothing
- * to wrap, and a wrapper pointing at a missing binary would turn "tool not
- * installed" into a confusing wrapper error).
+ * Returns the wrapper path, or null when the real tool is not installed (callers
+ * enforcing trigger-user auth install {@link installMissingToolIdentityWrapper}
+ * instead so missing tools fail closed).
  */
 export function installIdentityWrapper(
   binDir: string,
@@ -2856,6 +2927,8 @@ export interface TriggerUserCliEnvOptions {
    *  False means the engaged sandbox cuts the daemon loopback (--unshare-net or
    *  slirp); undefined preserves the legacy callers that have no network fact. */
   loopbackShared?: boolean;
+  /** Effective PATH to search for real governed binaries (defaults to `childEnv.PATH`). */
+  effectivePath?: string;
 }
 
 /**
@@ -3047,7 +3120,9 @@ export function prepareTriggerUserCliEnv(
     ? resolveEntrySpawn('bytedcli-exec-runner', resolve(dirname(fileURLToPath(import.meta.url)), '..')) : undefined;
   const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
     '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+  const toolSearchPath = options?.effectivePath ?? childEnv.PATH;
   let installedAny = false;
+  const missingTools: string[] = [];
   if (gitResolver || webhookGitHost || strictBroker) {
     if (gitResolver && process.platform !== 'linux') {
       // The resolver proves lineage through /proc and the daemon's loopback
@@ -3057,18 +3132,19 @@ export function prepareTriggerUserCliEnv(
       log('[trigger-user-auth] WARN gitCommitIdentity is supported only on Linux; '
         + 'on this platform git commit-family commands will be refused until it is turned off');
     }
-    const realGit = findRealToolBinary('git', childEnv.PATH, [wrapperDir]);
-    if (gitResolver && !realGit) throw new Error('gitCommitIdentity requires git on PATH');
+    const realGit = findRealToolBinary('git', toolSearchPath, [wrapperDir]);
+    if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
     mkdirSync(wrapperDir, { recursive: true });
     const helperPath = join(wrapperDir, 'botmux-webhook-git-credential');
     if (webhookGitHost) {
       atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
     }
-    // Install the git wrapper only when a real git is visible on the initial
-    // PATH, or in webhook mode where run_git re-searches PATH at invocation
-    // time (so a git added by a later login shell is still found). In strict
-    // mode without an initial git (#4040 behavior), writing a real_git=''
-    // wrapper would intercept that later PATH git and fail with 126.
+    // Install the git wrapper when a real git is visible on the effective
+    // daemon PATH (aligned with the login-shell probe via effectivePath), or
+    // in webhook mode where run_git re-searches PATH at invocation time (so a
+    // git added by a later login shell is still found). In strict mode without
+    // an initial git (#4040 behavior), writing a real_git='' wrapper would
+    // intercept that later PATH git and fail with 126.
     if (realGit || webhookGitHost) {
       // #4040 mixed-mode push authorization client (strict broker mode). The
       // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
@@ -3086,9 +3162,12 @@ export function prepareTriggerUserCliEnv(
   for (const [tool, commandName] of identityTools.flatMap(tool =>
     [tool, ...(IDENTITY_WRAPPER_ALIASES[tool] ?? [])].map(name => [tool, name] as const))) {
     try {
-      const real = strictBroker && tool !== 'lark-cli' ? '/bin/false' : findRealToolBinary(commandName, childEnv.PATH, [wrapperDir]);
+      const real = strictBroker && tool !== 'lark-cli' ? '/bin/false' : findRealToolBinary(commandName, toolSearchPath, [wrapperDir]);
       if (!real) {
-        log(`[trigger-user-auth] ${commandName} is not installed; no wrapper written`);
+        installMissingToolIdentityWrapper(wrapperDir, commandName);
+        installedAny = true;
+        missingTools.push(commandName);
+        log(`[trigger-user-auth] WARN ${commandName} not found on host daemon PATH; installed fail-closed placeholder wrapper (exit ${IDENTITY_DENIED_EXIT_CODE})`);
         continue;
       }
       const realInSession = sessionVisiblePath(real, canonicalPaths);
@@ -3102,6 +3181,11 @@ export function prepareTriggerUserCliEnv(
       if (strictBroker) throw e;
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
+  }
+  if (missingTools.length) {
+    log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
+      + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `
+      + 'verify installation or restart daemon under a complete PATH (`botmux restart`)');
   }
   // Every governed tool failed to wrap, yet the policy is on. The session
   // then runs completely unprotected while the operator believes otherwise —

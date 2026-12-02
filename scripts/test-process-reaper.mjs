@@ -27,7 +27,7 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 function psField(pid, field) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return { ok: false, value: null };
   const result = spawnSync('ps', ['-p', String(pid), '-o', `${field}=`], {
-    encoding: 'utf8', env: PS_ENV(), timeout: 1_000,
+    encoding: 'utf8', env: PS_ENV(), timeout: 3_000,
   });
   if (result.error || result.signal) return { ok: false, value: null };
   if (result.status !== 0) {
@@ -72,6 +72,84 @@ function queryTmuxServer(tmux, socket, env) {
   if (result.error || result.status !== 0 || !Number.isSafeInteger(pid) || pid <= 1) return null;
   const identity = testProcessIdentity(pid);
   return identity ? { pid, identity, socket } : null;
+}
+
+/**
+ * Three-state liveness probe for the target tmux socket via the tmux protocol.
+ * Returns:
+ *  - 'responding': `display-message` exited 0 with a positive pid (a server is
+ *    serving the socket; identity is not gated on the flaky ps probe);
+ *  - 'not-running': tmux exited non-zero with an explicit no-server / missing
+ *    socket / connection-refused diagnostic (authoritative death evidence);
+ *  - 'unknown': spawn error, ETIMEDOUT/signal, or an unrecognized non-zero exit
+ *    / invalid output. A timeout only means "no answer in time" and must NOT be
+ *    treated as death (Kimi R7 P2: a replacement server under load can time out
+ *    the probe while alive).
+ */
+export function socketProbeState(tmux, socket, env, timeoutMs = 2_000) {
+  const r = spawnSync(tmux, ['-S', socket, 'display-message', '-p', '#{pid}'], {
+    encoding: 'utf8', env, timeout: timeoutMs,
+  });
+  if (r.error || r.signal) return 'unknown';
+  if (r.status === 0) {
+    const pid = Number(String(r.stdout ?? '').trim());
+    return Number.isSafeInteger(pid) && pid > 1 ? 'responding' : 'unknown';
+  }
+  const text = `${r.stderr ?? ''}\n${r.stdout ?? ''}`;
+  // Permission/access errors are NOT absence proof (Kimi R8 P2-2): the socket
+  // can exist with a live server while the probe user is denied access.
+  if (/permission denied|operation not permitted|access is denied/i.test(text)) {
+    return 'unknown';
+  }
+  // Explicit, timely absence diagnostics from tmux/the OS. The bare
+  // "error connecting to" prefix is intentionally not matched (it also prefixes
+  // the permission-denied form); "no such file or directory" covers a missing
+  // socket path and "connection refused" covers a socket with no listener.
+  if (/no server running|can't find socket|cannot find socket|no such file or directory|connection refused/i.test(text)) {
+    return 'not-running';
+  }
+  return 'unknown';
+}
+
+/**
+ * The post-kill /proc scan plus ps identity probe can report
+ * `inspection_unknown` transiently on a loaded Ubuntu CI runner (concurrent
+ * test-file teardowns, ps spawn timeout). When `tmux kill-server` succeeded
+ * (status 0) for the target socket, corroborate death through the tmux socket
+ * protocol itself: two consecutive EXPLICIT not-running probes within the
+ * deadline prove the target server is gone, so the false inspection_unknown
+ * entry is dropped. Probe timeouts / unknown states do not count and the
+ * failure is kept (fail-closed): callers retain the root and fail loudly.
+ * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
+ */
+export function reconcileSocketInspection(result, tmux, socket, env) {
+  const hasUnknown = result.tmuxFailed.some(
+    f => f.identity === 'inspection_unknown' && f.socket === socket,
+  );
+  // The three-state probe is the authoritative settlement: only two consecutive
+  // EXPLICIT not-running diagnostics clear the uncertainty. A timeout /
+  // permission / unknown probe keeps the failure (fail-closed). The pass's own
+  // killServerStatus is not required here because the server may have been
+  // killed by an earlier pass (e.g. the gap-close pass on an already-dead
+  // socket returns kill-server status 1).
+  if (!hasUnknown) return result;
+  let notRunningStreak = 0;
+  const deadline = Date.now() + RECONCILE_NOT_RUNNING_DEADLINE_MS;
+  while (Date.now() < deadline) {
+    const state = socketProbeState(tmux, socket, env, RECONCILE_PROBE_TIMEOUT_MS);
+    if (state === 'not-running') {
+      notRunningStreak++;
+      if (notRunningStreak >= 2) break;
+    } else {
+      notRunningStreak = 0;
+    }
+    sleep(150);
+  }
+  if (notRunningStreak < 2) return result;
+  const tmuxFailed = result.tmuxFailed.filter(
+    f => !(f.identity === 'inspection_unknown' && f.socket === socket),
+  );
+  return { ...result, tmuxFailed, ok: tmuxFailed.length === 0 };
 }
 
 function appendUnique(path, line, previous = '') {
@@ -267,6 +345,49 @@ function reapServer(ref) {
   return sameLiveProcess(ref.pid, ref.identity) === false;
 }
 
+function resolveRegistryRoot(options, env) {
+  return options.registryRoot
+    ?? (options.serverLog ? dirname(options.serverLog)
+      : env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
+}
+
+/**
+ * One kill pass for a single socket: the `tmux kill-server` attempt plus
+ * registry/discovery fallback and the death postcondition. Returns the public
+ * result shape and how many current servers discovery found on the socket.
+ */
+function killSocketOnce(tmux, socket, options, registryRoot) {
+  const env = options.env ?? process.env;
+  const ref = registerTmuxServer(tmux, socket, options);
+  const result = spawnSync(tmux, ['-S', socket, 'kill-server'], {
+    env, stdio: 'ignore', timeout: 3_000,
+  });
+  const registered = ref ? [ref] : registryRoot
+    ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
+    : [];
+  const candidates = reapingCandidates(registered, new Set([socket]));
+  const socketRefs = candidates.refs.filter(candidate => candidate.socket === socket);
+  const tmuxFailed = [...candidates.unresolved, ...socketRefs.filter(candidate => !reapServer(candidate))];
+  // `handled` must mean a server was positively observed THIS pass: either the
+  // pre-kill query found a live server (`ref`) or current discovery found one.
+  // `socketRefs` also contains append-only registeredServers() history rows for
+  // dead old servers; counting those as handled made the settle loop ignore a
+  // fresh live pending intent and delete the root while a late new server came
+  // up (Kimi R5 P2). Stale history refs are still reaped above as fallback.
+  const currentDiscovered = candidates.discoveredRefs.filter(candidate => candidate.socket === socket);
+  const handled = ref !== null || currentDiscovered.length > 0;
+  return {
+    result: {
+      ok: tmuxFailed.length === 0
+        && (ref !== null || result.status === 0 || candidates.refs.length > 0),
+      killServerStatus: result.status,
+      killServerError: result.error,
+      tmuxFailed,
+    },
+    handled,
+  };
+}
+
 /**
  * Kill a private server and prove its original process is gone before the
  * caller removes the socket directory. A failed kill-server is only the first
@@ -274,25 +395,91 @@ function reapServer(ref) {
  */
 export function killPrivateTmuxServer(tmux, socket, options = {}) {
   const env = options.env ?? process.env;
-  const ref = registerTmuxServer(tmux, socket, options);
-  const result = spawnSync(tmux, ['-S', socket, 'kill-server'], {
-    env, stdio: 'ignore', timeout: 3_000,
-  });
-  const registryRoot = options.registryRoot
-    ?? (options.serverLog ? dirname(options.serverLog)
-      : env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
-  const registered = ref ? [ref] : registryRoot
-    ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
-    : [];
-  const candidates = reapingCandidates(registered, new Set([socket]));
-  const tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(candidate => !reapServer(candidate))];
-  return {
-    ok: tmuxFailed.length === 0
-      && (ref !== null || result.status === 0 || candidates.refs.length > 0),
-    killServerStatus: result.status,
-    killServerError: result.error,
-    tmuxFailed,
-  };
+  return killSocketOnce(tmux, socket, options, resolveRegistryRoot(options, env)).result;
+}
+
+/**
+ * `killPrivateTmuxServer` plus settlement of a pending start intent for the
+ * socket. The tmux fence appends `pending\t<socket>\t<clientPid>` when a
+ * client announces a server start; on a loaded host the server may not bind the
+ * socket until after the first kill pass, which previously let callers delete
+ * the socket root while the late server stayed alive (R3 P2-2). Repeat kill
+ * passes while the announcing client is alive (pid-less records get the short
+ * legacy grace) and stop once a current server on the socket was reaped or the
+ * intent is gone; at the startup cap report `startup_unsettled` instead of
+ * success so callers keep the root and fail loudly.
+ */
+export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
+  const env = options.env ?? process.env;
+  const registryRoot = resolveRegistryRoot(options, env);
+  // The pending-intent startup cap is a safety bound for a late-binding server.
+  // Integration callers keep the 15s default; timing-sensitive regression
+  // tests with a real detached late binder may pass a larger cap so a
+  // scheduler-starved CI shard does not report startup_unsettled before the
+  // late server is observed and reaped (bun-test 2/2 run 46817824763,
+  // tmux-process-reaper stale-ref test took 16.8s under 4-file load).
+  const parsedCap = Number(options.startupCapMs);
+  const startupCapMs = Number.isSafeInteger(parsedCap) && parsedCap > 0 ? parsedCap : INTENT_STARTUP_CAP_MS;
+  let pass = killSocketOnce(tmux, socket, options, registryRoot);
+  let result = pass.result;
+  if (!registryRoot) return result;
+  const start = Date.now();
+  let settled = pass.handled;
+  result = reconcileSocketInspection(result, tmux, socket, env);
+  for (;;) {
+    const intents = registeredServerIntents(registryRoot);
+    const clients = intents.get(socket);
+    const pendingRecord = intents.has(socket);
+    const now = Date.now();
+    const stillStarting = !settled && pendingRecord && (
+      clients && clients.size > 0
+        ? [...clients].some(clientAlive)
+        : now - start < LEGACY_INTENT_GRACE_MS
+    );
+    if (!stillStarting) {
+      // Final postcondition pass after the pending window closes (Kimi R8
+      // P2-1): an announcing client could bind the server in the gap after the
+      // last discovery and then exit. When no current server was positively
+      // handled this pass, run one more kill/discovery; reconcile the result so
+      // a dead-socket second pass's transient unknown is cleared only by an
+      // explicit not-running probe, while timeout/permission stay fail-closed.
+      if (!settled) {
+        result = reconcileSocketInspection(
+          killSocketOnce(tmux, socket, options, registryRoot).result,
+          tmux, socket, env,
+        );
+      }
+      break;
+    }
+    if (now - start >= startupCapMs) {
+      result = {
+        ...result,
+        ok: false,
+        tmuxFailed: [...result.tmuxFailed, { pid: 0, identity: 'startup_unsettled', socket }],
+      };
+      break;
+    }
+    sleep(25);
+    pass = killSocketOnce(tmux, socket, options, registryRoot);
+    result = reconcileSocketInspection(pass.result, tmux, socket, env);
+    if (pass.handled) settled = true;
+  }
+  // For the settled wrapper the authoritative outcome is the residual failure
+  // list: every unprovable state is recorded in tmuxFailed (and the three-state
+  // probe only clears explicit absence). The single-pass `ok` heuristic also
+  // keys off kill-server status/ref presence, which is muddled across multiple
+  // passes on an already-dead socket; normalize so callers (and the helper's
+  // existedBefore && !ok check) see a consistent contract. A spawn-level error
+  // (e.g. the tmux executable is missing / ENOENT, or the kill spawn timed
+  // out) is NOT part of tmuxFailed from killSocketOnce, so promote it to an
+  // explicit failure record here: otherwise `tmuxFailed.length === 0` would
+  // report success and the caller would delete the root (Kimi R9 P2).
+  const tmuxFailed = [...result.tmuxFailed];
+  if (result.killServerError) {
+    const code = result.killServerError?.code || 'spawn_failed';
+    tmuxFailed.push({ pid: 0, identity: `spawn_error:${code}`, socket });
+  }
+  return { ...result, tmuxFailed, ok: tmuxFailed.length === 0 };
 }
 
 function registeredSandboxScripts(root) {
@@ -328,6 +515,18 @@ function sandboxPids(scripts) {
 /** Bounds for a server start announced by a client that may still be running. */
 const LEGACY_INTENT_GRACE_MS = 2_000;
 const INTENT_STARTUP_CAP_MS = 15_000;
+/**
+ * Socket-death corroboration window after a successful `kill-server`. On an
+ * oversubscribed CI runner (the Bun shard runs one process per file, four at a
+ * time on a 4-core host) spawning the tmux probe can take seconds; the old 3s
+ * window / 2s probe timeout could not fit two consecutive explicit
+ * not-running answers, so a dead server's transient inspection_unknown survived
+ * and failed afterEach (run 46784109087 bun-test 1/2,
+ * worker-traex-startup-readiness). Widening the patience does NOT weaken
+ * fail-closed: fewer than two explicit absence proofs still keeps the failure.
+ */
+const RECONCILE_NOT_RUNNING_DEADLINE_MS = 30_000;
+const RECONCILE_PROBE_TIMEOUT_MS = 8_000;
 
 export function reapRegisteredTestProcesses(root) {
   const registered = registeredServers(root);
