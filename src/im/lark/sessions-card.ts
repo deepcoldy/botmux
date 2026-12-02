@@ -1,3 +1,6 @@
+import { GUIDANCE_ACTION, guidanceCard } from './private-guidance-card.js';
+import type { GuidanceView } from '../../services/private-guidance.js';
+import { sendUserMessage as sendGuidanceDm } from './client.js';
 /**
  * Sessions dashboard card.
  *
@@ -518,6 +521,13 @@ export function buildSessionsDetailCard(
     actions: [locateButton, terminalButton, writeButton, backButton],
   });
 
+  if (opts.scope === 'global' && detail.cliId === 'codex-app' && detail.raw.chatType !== 'p2p') {
+    elements.push({ tag: 'action', actions: [{
+      tag: 'button', text: { tag: 'plain_text', content: '私下纠偏' },
+      value: { action: GUIDANCE_ACTION, op: 'open', session_id: detail.sessionId, invoker_open_id: opts.invokerOpenId },
+    }] });
+  }
+
   for (const r of reasonNotes) {
     elements.push({
       tag: 'note',
@@ -658,6 +668,27 @@ export async function handleSessionsCardAction(
   // ─── 2) Per-bot admin gate ──────────────────────────────────────────
   if (!isDashboardAdmin(larkAppId, operatorOpenId, deps)) {
     return ackToast('card.dashboard.settings.owner_only', locale);
+  }
+
+  if (action === GUIDANCE_ACTION) {
+    const op = value.op === 'select' ? 'open' : value.op;
+    const topic = value.op === 'select' ? data.action?.option : value.topic;
+    const id = value.session_id;
+    if (!id || !['open', 'ask', 'publish'].includes(op)) return errorToast('card.dashboard.settings.invalid_action', undefined, locale);
+    // Feishu expires callback acknowledgments quickly. All content, including
+    // errors on forwarded cards, is delivered only to the verified operator.
+    void (async () => {
+      const response = await deps.createClient(larkAppId).request({
+        method: 'POST', path: `/__daemon/private-guidance/${encodeURIComponent(id)}`,
+        body: { op, topic, revision: value.revision, text: data.action?.form_value?.note, notifyUser: operatorOpenId },
+        timeoutMs: 30000, retries: 0,
+      });
+      if (response.status !== 200) throw new Error((response.body as { error?: string })?.error || '无法打开会话');
+      await sendGuidanceDm(larkAppId, operatorOpenId, guidanceCard(id, operatorOpenId, response.body as GuidanceView), 'interactive');
+    })().catch(async () => {
+      await sendGuidanceDm(larkAppId, operatorOpenId, JSON.stringify({ text: '操作未完成，请从本机器人的最新会话详情重新打开。' })).catch(() => {});
+    });
+    return { toast: { type: 'info', content: '请查看机器人私聊' } };
   }
 
   // Validate the action BEFORE creating the Route B client — an unknown

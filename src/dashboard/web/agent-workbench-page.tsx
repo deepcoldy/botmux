@@ -25,6 +25,7 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
       // 「常驻链接」是管理面能力，只认本机完整管理身份（loadAuthState 从
       // /api/settings 的 authed 写入；H5/平台身份在那里就被置 false）。
       manageAuthed={ui.authed}
+      initialGuidanceTopic={new URLSearchParams(window.location.search).get('guidanceTopic')}
       initialSessionId={route?.surface === 'main' ? route.sessionId : null}
       locale="zh-CN"
       now={now}

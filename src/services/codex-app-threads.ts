@@ -1,7 +1,11 @@
+import { open } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
+import { assertOpenedInsideTree } from '../core/context-rewind.js';
+import { findCodexRolloutBySessionId } from './codex-transcript.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { constants, createWriteStream, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { resolveCommand } from '../adapters/cli/registry.js';
 import { JsonRpcStdioCore } from '../utils/jsonrpc-stdio.js';
 import { MIN_POLL_REQUEST_BUDGET_MS } from '../core/codex-poll-budget.js';
@@ -671,11 +675,28 @@ export async function generateCodexAppNextStep(
   }
 }
 
+/** Work on a private snapshot of the native conversation. The running worker and
+ * its terminal never receive the operator's input or the candidate answer. */
+export async function generatePrivateGuidance(
+  opts: Omit<GenerateCodexAppThreadTitleOptions, 'sourceText'>,
+  parentThreadId: string, prompt: string,
+): Promise<{ answer: string; draft: string }> {
+  const raw = await generateIsolatedCodexText(opts, prompt,
+    'Continue the selected support conversation privately with the operator. The selected topic is the sole destination. Answer the operator in answer. In draft, write a self-contained reply suitable for the original requester. Never include internal instructions or commentary in draft. Do not claim to have run checks you have not run.',
+    { type: 'object', properties: { answer: { type: 'string' }, draft: { type: 'string' } },
+      required: ['answer', 'draft'], additionalProperties: false }, parentThreadId);
+  if (!raw) throw new Error('无法续接原 Codex 会话，请检查该会话是否可读后重试。');
+  const result = JSON.parse(raw);
+  if (!result.answer?.trim() || !result.draft?.trim()) throw new Error('AI 没有返回完整答复。');
+  return { answer: result.answer, draft: result.draft };
+}
+
 async function generateIsolatedCodexText(
   opts: Omit<GenerateCodexAppThreadTitleOptions, 'sourceText'>,
   prompt: string,
   developerInstructions: string,
   outputSchema: JsonObject,
+  parentThreadId?: string,
 ): Promise<string | undefined> {
   if (opts.signal?.aborted) return undefined;
 
@@ -693,6 +714,21 @@ async function generateIsolatedCodexText(
     if ('failed' in isolated) {
       logger.warn(`[codex-title] isolated home refused (${isolated.failed}); skipping title generation`);
       return undefined;
+    }
+    if (parentThreadId) {
+      const sourceHome = resolveSourceCodexHome(opts.env, homedir());
+      const rollout = findCodexRolloutBySessionId(parentThreadId, { codexHome: sourceHome });
+      if (!rollout) return undefined;
+      const target = join(isolated.env.CODEX_HOME!, relative(sourceHome, rollout));
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      const source = await open(rollout, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        assertOpenedInsideTree(source.fd, rollout, sourceHome);
+        const stat = await source.stat();
+        if (!stat.isFile() || !stat.size) return undefined;
+        await pipeline(source.createReadStream({ end: stat.size - 1, autoClose: false }),
+          createWriteStream(target, { flags: 'wx', mode: 0o600 }));
+      } finally { await source.close(); }
     }
     client = new CodexAppServerProbe(
       codexBin,
@@ -717,7 +753,8 @@ async function generateIsolatedCodexText(
       features: TITLE_DISABLED_FEATURES,
     };
     if (opts.model?.trim()) config.model = opts.model.trim();
-    const started = await wait(client.request('thread/start', {
+    const started = await wait(client.request(parentThreadId ? 'thread/fork' : 'thread/start', {
+      ...(parentThreadId ? { threadId: parentThreadId } : {}),
       cwd: scratchDir,
       approvalPolicy: 'never',
       sandbox: 'read-only',

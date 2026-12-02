@@ -1,3 +1,4 @@
+import { PrivateGuidancePanel } from './private-guidance-panel.js';
 import type React from 'react';
 import { botDisplayName } from './ui.js';
 import {
@@ -83,6 +84,7 @@ export interface AgentWorkbenchViewProps {
    *  所以单独一个字段，不塞进能力集。 */
   manageAuthed?: boolean;
   initialSessionId?: string | null;
+  initialGuidanceTopic?: string | null;
   locale?: string;
   now?: number;
   viewportWidth?: number;
@@ -172,6 +174,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   // Session management is the home surface — narrow layouts open on the list,
   // and only an explicit surface button moves to the workspace.
   const [mobilePage, setMobilePage] = useState<MobilePage>('sessions');
+  const [guidanceId, setGuidanceId] = useState<string | null>(props.initialGuidanceTopic ? props.initialSessionId ?? null : null);
   const rootRef = useRef<HTMLElement | null>(null);
   const previousInitialSessionId = useRef(props.initialSessionId);
   // effect 里要用「这一帧的 now」，但把 now 放进依赖会让 effect 每次渲染都跑
@@ -512,6 +515,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
       dimension={dimension}
       onDimensionChange={changeDimension}
       onSeen={markSessionSeen}
+      onGuidance={(props.manageAuthed || props.capabilities.canRequestGuidance) ? setGuidanceId : undefined}
       // P1-4：定位是 POST /locate 的入口，只有 canLocate 的身份才渲染（H5/平台
       // 身份的 capability 表没有 /locate，点了只会 401）。不传即整体不渲染按钮。
       onLocate={props.capabilities.canLocate ? sessionId => api.locateSession(sessionId) : undefined}
@@ -622,6 +626,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
       style={rootStyle}
       onKeyDown={rootKeyDown}
     >
+      {guidanceId && (props.manageAuthed || props.capabilities.canRequestGuidance) && <PrivateGuidancePanel key={guidanceId} sessionId={guidanceId} initialTopic={guidanceId === props.initialSessionId ? props.initialGuidanceTopic : null} close={() => setGuidanceId(null)} />}
       {responsive.mode === 'mobile' ? (
         // Drill-down, not tabs. When this page is pinned into Feishu's own
         // mobile tab bar, a second in-page bar would stack two navigations and

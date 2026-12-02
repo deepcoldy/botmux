@@ -153,6 +153,7 @@ export interface WorkbenchSessionListProps {
    *  这一个终端入口（只读打开 / 再点关闭）——接管统一走终端面板标题栏的
    *  「接管输入」，行内不再提供接管捷径。 */
   onOpenTerminal?(sessionId: string): void;
+  onGuidance?(sessionId: string): void;
   /** 恒可写身份（平台所有者）：「终端」按钮点开就是可输入的终端，说明文案不能
    *  再写「只读」（P1-4：宁可不提只读，也不留一句与实际能力相反的话）。 */
   fixedTerminal?: boolean;
@@ -581,6 +582,10 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                       ) : null}
                       {/* 原「定位」语义不变：让 bot 在原话题里 @ owner，用户通过
                           消息通知回到话题；写能力与 30 秒冷却也继续沿用。 */}
+                      {props.onGuidance && session.cliId === 'codex-app' && session.chatId?.startsWith('oc_') && session.chatType !== 'p2p' &&
+                        <button type="button" className="wb-row-action" onClick={e => {
+                          e.stopPropagation(); props.onGuidance?.(session.sessionId);
+                        }}>私下纠偏</button>}
                       {isThread && onLocate ? (() => {
                         const at = locateAt.get(session.sessionId) ?? 0;
                         const elapsed = Date.now() - at;

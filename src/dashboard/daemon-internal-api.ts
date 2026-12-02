@@ -293,6 +293,17 @@ const ROUTES: RouteDef[] = [
       return { status: 200, body: { sessions } };
     },
   },
+  {
+    method: 'POST',
+    pathRe: /^\/__daemon\/private-guidance\/([^/]+)$/,
+    handle: async (match, ctx, deps) => {
+      if (!ctx.callerAppId) return { status: 403, body: { error: 'bot_required' } };
+      const upstream = await deps.proxyToDaemon(ctx.callerAppId, `/api/sessions/${match[1]}/private-guidance`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: ctx.bodyRaw,
+      });
+      return { status: upstream.status, body: await readUpstream(upstream) };
+    },
+  },
   // Dedicated schedules list endpoint. `?scope=global` widens only the read
   // row set; HMAC, admin, invoker, and write owner-routing gates are unchanged.
   {

@@ -37402,3 +37402,13 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
     backdrop-filter: none;
   }
 }
+
+.wb-private-guidance {
+  width: min(38rem, 94vw); max-height: 85vh; overflow: auto;
+  padding: 1rem; border: 1px solid var(--border); border-radius: 12px;
+  color: var(--text); background: var(--bg);
+}
+.wb-private-guidance header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.wb-private-guidance p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.wb-private-guidance textarea { display: block; width: 100%; min-height: 5rem; margin-block: .5rem; }
+.wb-private-guidance button { margin: .25rem; }
