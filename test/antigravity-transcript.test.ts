@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ANTIGRAVITY_TRUNCATED_REPLY_NOTICE,
+  ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   drainAntigravityTranscript,
+  drainAntigravityTranscriptForRestartScan,
   hasAntigravityPendingTasks,
   antigravityTranscriptPath,
   findCompletedAntigravityTurnIdsPaired,
@@ -20,6 +22,7 @@ import {
   type AntigravityNoOutputTurnOptions,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
+import { antigravityRestartTurnOpen } from '../src/services/restart-interruption.js';
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { resolveSessionTranscriptPath, __resetTranscriptResolverCacheForTest } from '../src/services/transcript-resolver.js';
@@ -2286,5 +2289,780 @@ describe('paired stat-bounded Antigravity transcript proofs', () => {
     // Mismatched step_index fails closed.
     writeFileSync(compactPath, line(userRec(99, 'mismatch')) + compact2);
     expect(mapAntigravityFullOffsetToCompact(fullPath, Buffer.byteLength(full1, 'utf8'), compactPath)).toBeUndefined();
+  });
+});
+
+describe('Antigravity preempted one-shot schedule timer settlement', () => {
+  const convId = 'conv-timer-preempt';
+  const BEFORE_MS = Date.parse('2026-12-01T18:00:00Z');
+  const ts = (offsetSec: number) => new Date(BEFORE_MS - (300 - offsetSec) * 1000).toISOString();
+
+  const userRec = (step: number, text: string, offsetSec = 0) => ({
+    step_index: step,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    created_at: ts(offsetSec),
+    content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
+  });
+  const plannerRec = (step: number, opts: { content?: string; toolCalls?: any[] }, offsetSec = 1) => ({
+    step_index: step,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: ts(offsetSec),
+    ...(opts.content !== undefined ? { content: opts.content } : {}),
+    ...(opts.toolCalls ? { tool_calls: opts.toolCalls } : {}),
+  });
+  const bgRunningRec = (step: number, taskId: string, desc: string, offsetSec = 2) => ({
+    step_index: step,
+    source: 'MODEL',
+    type: 'GENERIC',
+    status: 'RUNNING',
+    created_at: ts(offsetSec),
+    content: `Created At: ${ts(offsetSec)}\nTool is running as a background task with task id: ${taskId}\nTask Description: ${desc}\n`,
+  });
+  const sysMsgRec = (step: number, sender: string, body: string, opts: { priority?: string; offsetSec?: number } = {}) => ({
+    step_index: step,
+    source: 'SYSTEM',
+    type: 'SYSTEM_MESSAGE',
+    status: 'DONE',
+    created_at: ts(opts.offsetSec ?? 10),
+    content: [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=${ts(opts.offsetSec ?? 10)} sender=${sender} priority=${opts.priority ?? 'MESSAGE_PRIORITY_HIGH'} content=${body}`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\n'),
+  });
+  const scheduleCall = (args: Record<string, unknown>, compactEncoded = false) => ({
+    name: 'schedule',
+    args: compactEncoded
+      ? Object.fromEntries(Object.entries(args).map(([k, v]) => [k, JSON.stringify(v)]))
+      : args,
+  });
+
+  function drainIncrementally(
+    filePath: string,
+    records: any[],
+    opts: { adoptMode?: boolean; flushAtEnd?: boolean } = {},
+  ) {
+    writeFileSync(filePath, '');
+    let offset = 0;
+    let state: AntigravityTranscriptState = {};
+    const events: ReturnType<typeof drainAntigravityTranscript>['events'] = [];
+    for (const rec of records) {
+      appendFileSync(filePath, line(rec));
+      const drained = drainAntigravityTranscript(filePath, offset, state, { adoptMode: opts.adoptMode });
+      offset = drained.newOffset;
+      state = JSON.parse(JSON.stringify(drained.state));
+      events.push(...drained.events);
+    }
+    if (opts.flushAtEnd) {
+      const flushed = drainAntigravityTranscript(filePath, offset, state, {
+        adoptMode: opts.adoptMode,
+        flushTrailingFinal: true,
+      });
+      offset = flushed.newOffset;
+      state = flushed.state;
+      events.push(...flushed.events);
+    }
+    return { offset, state, events };
+  }
+
+  it.each([
+    { encoding: 'full', compactEncoded: false, finalReply: '任务全部完成，这是最终结论。' },
+    { encoding: 'compact', compactEncoded: true, finalReply: 'BOTMUX_NOTHING_TO_SEND' },
+  ])('settles schedule(TimerCondition="any") in live state, quiet flush, and restart scan when a command completes first ($encoding)', ({ compactEncoded, finalReply }) => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const waitingPrefix = [
+      userRec(182, '执行构建并汇报结果', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun run build', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check build status', TimerCondition: 'any' }, compactEncoded)],
+      }, 5),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check build status', 6),
+      plannerRec(197, { content: '等待构建完成...' }, 7),
+    ];
+
+    // Before task-184 finishes, BOTH task-184 and task-196 must stay pending.
+    const before = drainIncrementally(path, waitingPrefix, { flushAtEnd: true });
+    expect(before.state.pendingTaskIds).toEqual([cmdId, timerId]);
+    expect(hasAntigravityPendingTasks(before.state)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    expect(before.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+    const beforeScan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(beforeScan.hasUnclosedTailActivity).toBe(true);
+    expect(antigravityRestartTurnOpen(beforeScan, BEFORE_MS)).toBe(true);
+
+    // task-184 finishes before the 20s timer expires; agy silently cancels task-196
+    // with NO SYSTEM_MESSAGE or manage_task(kill) for task-196.
+    const fullTurn = [
+      ...waitingPrefix,
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 12 }),
+      plannerRec(199, { content: finalReply }, 13),
+    ];
+
+    // Path 1: working state closes cleanly (no leftover pendingTaskIds).
+    const settled = drainIncrementally(path, fullTurn, { flushAtEnd: true });
+    expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([finalReply]);
+
+    // Path 3: 24h cold-restart scan does NOT retain the silently cancelled timer in openCrossTurnTasks.
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(scan.flushedTrailingFinal).toBeDefined();
+    expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([finalReply]);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it.each([
+    { adoptMode: false },
+    { adoptMode: true },
+  ])('flushes provisionalFinal instead of dropping it as antigravity_turn_superseded when next USER_INPUT arrives (adopt=$adoptMode)', ({ adoptMode }) => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const records = [
+      userRec(182, '第一轮构建', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun test', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check test status', TimerCondition: 'any' })],
+      }, 5),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check test status', 6),
+      plannerRec(197, { content: '测试执行中...' }, 7),
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 12 }),
+      plannerRec(199, { content: '第一轮兜底最终回复：全部通过。' }, 13),
+      // Follow-up USER_INPUT arrives before quiet tick flushes step 199.
+      userRec(200, '继续下一步', 20),
+      plannerRec(201, { content: '收到，继续处理。' }, 21),
+    ];
+
+    const res = drainIncrementally(path, records, { adoptMode, flushAtEnd: true });
+    expect(res.events.filter(e => e.kind === 'turn_aborted')).toEqual([]);
+    expect(res.events.some(e => e.terminalErrorCode === ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE)).toBe(false);
+    expect(res.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([
+      '第一轮兜底最终回复：全部通过。',
+      '收到，继续处理。',
+    ]);
+  });
+
+  it('CONTROL INVARIANT: keeps real background command pending when schedule(any) timer expires FIRST', () => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const records = [
+      userRec(182, '长耗时构建', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun run build:all' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun run build:all', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check build progress', TimerCondition: 'any' })],
+      }, 5),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check build progress', 6),
+      plannerRec(197, { content: '等待构建...' }, 7),
+      // Timer expires FIRST while task-184 is STILL RUNNING!
+      sysMsgRec(198, timerId, 'Check build progress', { offsetSec: 26 }),
+      plannerRec(199, { toolCalls: [{ name: 'manage_task', args: { Action: 'status', TaskId: cmdId } }] }, 27),
+      { step_index: 200, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(28), content: `Task: ${cmdId}\nStatus: RUNNING\n` },
+      plannerRec(201, { content: '构建仍在运行，继续等待。' }, 29),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toEqual([cmdId]);
+    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(true);
+    expect(scan.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+  });
+
+  it('clears cumulative schedule(any) resets across one turn while preserving unfinished sibling commands', () => {
+    const cmd1 = `${convId}/task-101`;
+    const cmd2 = `${convId}/task-102`;
+    const timer1 = `${convId}/task-104`;
+    const timer2 = `${convId}/task-109`;
+    const timer3 = `${convId}/task-114`;
+
+    // Two concurrent commands + timer1; timer1 expires first -> both commands remain pending.
+    // Then timer2 is set -> cmd1 finishes and preempts timer2, while cmd2 stays pending.
+    // Then timer3 is set -> cmd2 finishes and preempts timer3 -> turn fully settles.
+    const midRecords = [
+      userRec(100, '并行跑两个任务', 0),
+      plannerRec(100, {
+        toolCalls: [
+          { name: 'run_command', args: { CommandLine: 'cmd-1' } },
+          { name: 'run_command', args: { CommandLine: 'cmd-2' } },
+        ],
+      }, 1),
+      bgRunningRec(101, cmd1, 'cmd-1', 2),
+      bgRunningRec(102, cmd2, 'cmd-2', 3),
+      plannerRec(103, {
+        toolCalls: [scheduleCall({ DurationSeconds: 10, Prompt: 'Poll 1', TimerCondition: 'any' })],
+      }, 4),
+      bgRunningRec(104, timer1, 'Timer: 10s, Prompt: Poll 1', 5),
+      plannerRec(105, { content: '等待中 1...' }, 6),
+      // Timer 1 fires first -> both cmd1 and cmd2 MUST stay pending.
+      sysMsgRec(106, timer1, 'Poll 1', { offsetSec: 15 }),
+      plannerRec(108, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Poll 2', TimerCondition: 'any' })],
+      }, 16),
+      bgRunningRec(109, timer2, 'Timer: 20s, Prompt: Poll 2', 17),
+      plannerRec(110, { content: '等待中 2...' }, 18),
+      // cmd1 finishes before timer2 -> settles cmd1 AND timer2, keeps cmd2 pending!
+      sysMsgRec(111, cmd1, `Task id "${cmd1}" finished with result: code 0`, { offsetSec: 22 }),
+      plannerRec(112, { content: 'cmd-1 已完成，继续等 cmd-2...' }, 23),
+    ];
+
+    const mid = drainIncrementally(path, midRecords, { flushAtEnd: true });
+    expect(mid.state.pendingTaskIds).toEqual([cmd2]);
+    expect(hasAntigravityPendingTasks(mid.state)).toBe(true);
+    expect(mid.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    const finalRecords = [
+      ...midRecords,
+      plannerRec(113, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Poll 3', TimerCondition: 'any' })],
+      }, 24),
+      bgRunningRec(114, timer3, 'Timer: 20s, Prompt: Poll 3', 25),
+      plannerRec(115, { content: '等待 cmd-2...' }, 26),
+      sysMsgRec(116, cmd2, `Task id "${cmd2}" finished with result: code 0`, { offsetSec: 30 }),
+      plannerRec(117, { content: '两个任务全部完成。' }, 31),
+    ];
+
+    const done = drainIncrementally(path, finalRecords, { flushAtEnd: true });
+    expect(done.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(done.state)).toBe(false);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(done.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['两个任务全部完成。']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it.each([
+    {
+      label: 'TimerCondition="all"',
+      args: { DurationSeconds: 20, Prompt: 'Wait all', TimerCondition: 'all' },
+      desc: 'Timer: 20s, Prompt: Wait all',
+    },
+    {
+      label: 'TimerCondition="never"',
+      args: { DurationSeconds: 20, Prompt: 'Wait never', TimerCondition: 'never' },
+      desc: 'Timer: 20s, Prompt: Wait never',
+    },
+    {
+      label: 'omitted TimerCondition (defaults to never)',
+      args: { DurationSeconds: 20, Prompt: 'Wait default' },
+      desc: 'Timer: 20s, Prompt: Wait default',
+    },
+    {
+      label: 'recurring CronExpression schedule (non-daemon)',
+      args: { CronExpression: '*/5 * * * *', Prompt: 'Periodic poll' },
+      desc: 'Cron: */5 * * * *, Prompt: Periodic poll',
+    },
+    {
+      label: 'recurring CronExpression even if TimerCondition="any" is passed',
+      args: { CronExpression: '*/5 * * * *', Prompt: 'Periodic poll', TimerCondition: 'any' },
+      desc: 'Cron: */5 * * * *, Prompt: Periodic poll',
+    },
+    {
+      label: 'MaxIterations recurring schedule parameter',
+      args: { DurationSeconds: 20, MaxIterations: 3, Prompt: 'Repeat 3x', TimerCondition: 'any' },
+      desc: 'Timer: 20s, Prompt: Repeat 3x',
+    },
+    {
+      label: 'ExactTiming cron-only flag',
+      args: { DurationSeconds: 20, ExactTiming: true, Prompt: 'Exact', TimerCondition: 'any' },
+      desc: 'Timer: 20s, Prompt: Exact',
+    },
+    {
+      label: 'Recurring/Repeat/IntervalSeconds flags',
+      args: { DurationSeconds: 20, Recurring: true, Repeat: true, IntervalSeconds: 60, Prompt: 'Loop', TimerCondition: 'any' },
+      desc: 'Timer: 20s, Prompt: Loop',
+    },
+    {
+      label: 'bare short task-184 TimerCondition without conv prefix',
+      args: { DurationSeconds: 20, Prompt: 'Check short id', TimerCondition: 'task-184' },
+      desc: 'Timer: 20s, Prompt: Check short id',
+    },
+    {
+      label: 'specific sender TimerCondition pointing at a DIFFERENT task',
+      args: { DurationSeconds: 20, Prompt: 'Wait task-999', TimerCondition: `${convId}/task-999` },
+      desc: 'Timer: 20s, Prompt: Wait task-999',
+    },
+  ])('does NOT clear non-preemptible or mismatched schedule task when task-184 finishes ($label)', ({ args, desc }) => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const records = [
+      userRec(182, '边界检查', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun test', 2),
+      plannerRec(195, { toolCalls: [scheduleCall(args)] }, 5),
+      bgRunningRec(196, timerId, desc, 6),
+      plannerRec(197, { content: '等待中...' }, 7),
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 12 }),
+      plannerRec(199, { content: '命令已结束，但该定时任务仍有效。' }, 13),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toEqual([timerId]);
+    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(true);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+  });
+
+  it('does NOT clear schedule(any) on reminders, low-priority notices, stale lower-step messages, or bare idle/final text', () => {
+    const timerId = `${convId}/task-196`;
+    const records = [
+      userRec(182, '无抢先唤醒事件时保持 pending', 0),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 30, Prompt: 'Check CI', TimerCondition: 'any' })],
+      }, 5),
+      bgRunningRec(196, timerId, 'Timer: 30s, Prompt: Check CI', 6),
+      // Pure Reminder without [Message] header.
+      {
+        step_index: 197,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: ts(7),
+        content: '<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>',
+      },
+      // MESSAGE_PRIORITY_LOW piggybacked system notice AND low-priority task notice.
+      sysMsgRec(198, 'system', '[Notice] Background info', { priority: 'MESSAGE_PRIORITY_LOW', offsetSec: 8 }),
+      sysMsgRec(199, `${convId}/task-low`, 'Low priority ping', { priority: 'MESSAGE_PRIORITY_LOW', offsetSec: 8 }),
+      // Non-high sender=system notice quoting priority=MESSAGE_PRIORITY_HIGH inside content=.
+      sysMsgRec(200, 'system', 'Docs note: use priority=MESSAGE_PRIORITY_HIGH for alerts', { priority: 'MESSAGE_PRIORITY_NORMAL', offsetSec: 9 }),
+      // Out-of-order older message whose step_index <= timer runningStep (196).
+      sysMsgRec(190, `${convId}/task-old`, 'Task id "old" finished', { offsetSec: 9 }),
+      // Ordinary foreground tool call + final narration (never blanket-clears!).
+      plannerRec(201, { toolCalls: [{ name: 'read_file', args: { Path: 'README.md' } }] }, 10),
+      { step_index: 202, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(11), content: 'ok' },
+      plannerRec(203, { content: '继续等待定时器到期。' }, 12),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toEqual([timerId]);
+    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(true);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+  });
+
+  it('settles exact sender-bound TimerCondition (task ID and subagent UUID) when that exact sender reports', () => {
+    const cmdId = `${convId}/task-184`;
+    const timerForCmd = `${convId}/task-196`;
+    const subId = 'b1ac2937-52a6-4b14-b5aa-245ad2af852d';
+    const timerForSub = `${convId}/task-206`;
+
+    const records = [
+      userRec(182, '精准 sender 条件定时器', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun run build', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Wait build', TimerCondition: cmdId })],
+      }, 3),
+      bgRunningRec(196, timerForCmd, 'Timer: 20s, Prompt: Wait build', 4),
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 8 }),
+      // Next, launch subagent + subagent-bound timer.
+      plannerRec(200, { toolCalls: [{ name: 'invoke_subagent', args: { Prompt: 'review' } }] }, 9),
+      {
+        step_index: 201,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: ts(10),
+        content: `Created the following subagent:\n{"conversationId":"${subId}"}`,
+      },
+      plannerRec(205, {
+        toolCalls: [scheduleCall({ DurationSeconds: 180, Prompt: 'Wait reviewer', TimerCondition: subId })],
+      }, 11),
+      bgRunningRec(206, timerForSub, 'Timer: 3m, Prompt: Wait reviewer', 12),
+      sysMsgRec(208, subId, 'Review complete: LGTM', { offsetSec: 15 }),
+      plannerRec(209, { content: '构建与子代理审查均完成。' }, 16),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toBeUndefined();
+    expect(res.state.pendingSubagentIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(res.state)).toBe(false);
+    expect(res.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['构建与子代理审查均完成。']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it.each([
+    { label: 'RUNNING -> PLANNER -> MSG', order: 'running-planner-msg' as const },
+    { label: 'RUNNING -> MSG -> PLANNER', order: 'running-msg-planner' as const },
+    { label: 'PLANNER -> MSG -> RUNNING', order: 'planner-msg-running' as const },
+    { label: 'MSG -> PLANNER -> RUNNING', order: 'msg-planner-running' as const },
+    { label: 'MSG -> RUNNING -> PLANNER', order: 'msg-running-planner' as const },
+  ])('handles all out-of-order physical writes between schedule PLANNER_RESPONSE, GENERIC RUNNING, and SYSTEM_MESSAGE ($label)', ({ order }) => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const plannerTimer = plannerRec(195, {
+      toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' })],
+    }, 5);
+    const runningTimer = bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check build', 6);
+    const cmdDone = sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 12 });
+
+    const middle = order === 'running-planner-msg'
+      ? [runningTimer, plannerTimer, cmdDone]
+      : order === 'running-msg-planner'
+        ? [runningTimer, cmdDone, plannerTimer]
+        : order === 'planner-msg-running'
+          ? [plannerTimer, cmdDone, runningTimer]
+          : order === 'msg-planner-running'
+            ? [cmdDone, plannerTimer, runningTimer]
+            : [cmdDone, runningTimer, plannerTimer];
+
+    const records = [
+      userRec(182, '乱序落盘测试', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun run build', 2),
+      ...middle,
+      plannerRec(199, { content: '乱序落盘也能准确结算。' }, 13),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(res.state)).toBe(false);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(res.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['乱序落盘也能准确结算。']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it('retires cross-turn schedule(any) in openCrossTurnTasks only after a post-launch waking SYSTEM_MESSAGE, not on USER_INPUT alone', () => {
+    const timerId = `${convId}/task-954`;
+    const nextCmdId = `${convId}/task-960`;
+
+    const beforeWakeup = [
+      userRec(950, '第一轮挂定时器', 0),
+      plannerRec(953, {
+        toolCalls: [scheduleCall({ DurationSeconds: 60, Prompt: 'Check CI', TimerCondition: 'any' })],
+      }, 2),
+      bgRunningRec(954, timerId, 'Timer: 60s, Prompt: Check CI', 3),
+      plannerRec(955, { content: '等待 CI...' }, 4),
+      // Folded follow-up USER_INPUT does NOT cancel timer-954 in agy.
+      userRec(956, '先同步一下状态', 8),
+      plannerRec(957, { content: '当前仍在等待中。' }, 9),
+    ];
+    writeFileSync(path, beforeWakeup.map(line).join(''));
+    const scanBefore = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scanBefore.hasUnclosedTailActivity).toBe(true);
+    expect(antigravityRestartTurnOpen(scanBefore, BEFORE_MS)).toBe(true);
+
+    // Once a subsequent task completes and delivers [Message], agy silently cancels
+    // timer-954 even across the folded USER_INPUT boundary.
+    const afterWakeup = [
+      ...beforeWakeup,
+      plannerRec(959, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'gh run view' } }] }, 12),
+      bgRunningRec(960, nextCmdId, 'gh run view', 13),
+      sysMsgRec(963, nextCmdId, `Task id "${nextCmdId}" finished with result: code 0`, { offsetSec: 18 }),
+      plannerRec(968, { content: 'CI 已全部通过。' }, 20),
+    ];
+    writeFileSync(path, afterWakeup.map(line).join(''));
+    const scanAfter = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scanAfter.hasUnclosedTailActivity).toBe(false);
+    expect(scanAfter.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toContain('CI 已全部通过。');
+    expect(antigravityRestartTurnOpen(scanAfter, BEFORE_MS)).toBe(false);
+  });
+
+  it('keeps an anonymous real command pending when a sibling command preempts schedule(any)', () => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const records = [
+      userRec(182, '匿名命令并发', 0),
+      {
+        step_index: 183,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: ts(1),
+        content: 'Tool is running as a background task\nTask Description: anonymous-long-job\n',
+      },
+      bgRunningRec(184, cmdId, 'quick-cmd', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Poll', TimerCondition: 'any' })],
+      }, 3),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Poll', 4),
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 8 }),
+      plannerRec(199, { content: '匿名命令仍在运行。' }, 9),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toBeUndefined();
+    expect(res.state.hasPendingAnonymousTask).toBe(true);
+    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
+    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('maintains compact/full paired snapshot parity for preempted schedule(any) timers', () => {
+    const fullPath = join(dir, 'transcript_full.jsonl');
+    const compactPath = join(dir, 'transcript.jsonl');
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const buildRecs = (compactEncoded: boolean) => [
+      userRec(182, 'paired parity prompt', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun test', 2),
+      plannerRec(195, {
+        toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check test', TimerCondition: 'any' }, compactEncoded)],
+      }, 3),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check test', 4),
+      sysMsgRec(198, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 8 }),
+      plannerRec(199, { content: 'Paired final answer.' }, 9),
+    ];
+    writeFileSync(fullPath, buildRecs(false).map(line).join(''));
+    writeFileSync(compactPath, buildRecs(true).map(line).join(''));
+
+    const paired = findCompletedAntigravityTurnIdsPaired(fullPath, [{
+      turnId: 'turn-paired-timer',
+      submittedText: 'paired parity prompt',
+    }]);
+    expect([...paired.completed]).toEqual(['turn-paired-timer']);
+    expect(paired.pendingSibling).toBe(false);
+    expect(antigravityTurnAnsweredInTranscript(fullPath, 'paired parity prompt', {
+      writeBoundary: { sampledTranscriptPath: fullPath, minByteOffset: 0 },
+    })).toBe(true);
+  });
+
+  it('parses priority strictly from [Message] metadata before content= (no false leak, no sibling-skew, and high-priority system preemption works)', () => {
+    const fullPath = join(dir, 'transcript_full.jsonl');
+    const compactPath = join(dir, 'transcript.jsonl');
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+
+    // Full log has priority=MESSAGE_PRIORITY_LOW on line 2 of content=; compact
+    // log truncates and pulls it onto line 1 inside content=. Neither may suppress
+    // the real priority=MESSAGE_PRIORITY_HIGH header metadata.
+    const basePrefix = [
+      userRec(182, 'content quotes priority', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun test', 2),
+      plannerRec(195, { toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check', TimerCondition: 'any' })] }, 3),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check', 4),
+    ];
+    const fullSys = sysMsgRec(198, cmdId, 'Task finished ok\nverified priority=MESSAGE_PRIORITY_LOW handling', { offsetSec: 8 });
+    const compactSys = sysMsgRec(198, cmdId, 'Task finished <truncated 200 bytes> priority=MESSAGE_PRIORITY_LOW handling', { offsetSec: 8 });
+    const tail = plannerRec(199, { content: 'Done without skew.' }, 9);
+
+    writeFileSync(fullPath, [...basePrefix, fullSys, tail].map(line).join(''));
+    writeFileSync(compactPath, [...basePrefix, compactSys, tail].map(line).join(''));
+
+    const paired = findCompletedAntigravityTurnIdsPaired(fullPath, [{
+      turnId: 'turn-meta-priority',
+      submittedText: 'content quotes priority',
+    }]);
+    expect([...paired.completed]).toEqual(['turn-meta-priority']);
+    expect(paired.pendingSibling).toBe(false);
+
+    const compactDrain = drainIncrementally(compactPath, [...basePrefix, compactSys, tail], { flushAtEnd: true });
+    expect(compactDrain.state.pendingTaskIds).toBeUndefined();
+    expect(compactDrain.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Done without skew.']);
+
+    const compactScan = drainAntigravityTranscriptForRestartScan(compactPath, 0, BEFORE_MS);
+    expect(compactScan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(compactScan, BEFORE_MS)).toBe(false);
+
+    // High-priority sender=system message (e.g. subagent error) DOES preempt schedule(any).
+    const sysHighRecords = [
+      userRec(10, 'system high preempt', 0),
+      plannerRec(11, { toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check', TimerCondition: 'any' })] }, 1),
+      bgRunningRec(12, `${convId}/task-12`, 'Timer: 20s, Prompt: Check', 2),
+      sysMsgRec(13, 'system', 'The subagent encountered an error and stopped', { priority: 'MESSAGE_PRIORITY_HIGH', offsetSec: 5 }),
+      plannerRec(14, { content: 'Handled system alert.' }, 6),
+    ];
+    const sysHigh = drainIncrementally(path, sysHighRecords, { flushAtEnd: true });
+    expect(sysHigh.state.pendingTaskIds).toBeUndefined();
+    expect(sysHigh.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Handled system alert.']);
+  });
+
+  it.each([
+    { label: 'in-order PLANNER -> RUNNING -> DAEMON_MSG', order: 'in-order' as const },
+    { label: 'out-of-order PLANNER -> DAEMON_MSG -> RUNNING', order: 'planner-msg-running' as const },
+    { label: 'out-of-order RUNNING -> DAEMON_MSG -> PLANNER', order: 'running-msg-planner' as const },
+    { label: 'out-of-order DAEMON_MSG -> PLANNER -> RUNNING (signal buffered before timer correlation exists)', order: 'msg-planner-running' as const },
+    { label: 'out-of-order DAEMON_MSG -> RUNNING -> PLANNER (signal buffered before timer correlation exists)', order: 'msg-running-planner' as const },
+  ])('preempts schedule(any) on high-priority ignored-daemon [Message] ($label)', ({ order }) => {
+    const daemonId = `${convId}/task-2`;
+    const timerId = `${convId}/task-196`;
+    const plannerTimer = plannerRec(195, {
+      toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check', TimerCondition: 'any' })],
+    }, 5);
+    const runningTimer = bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check', 6);
+    const daemonWake = sysMsgRec(198, daemonId, 'Cron tick delivered', { offsetSec: 12 });
+
+    const seq = order === 'in-order'
+      ? [plannerTimer, runningTimer, daemonWake]
+      : order === 'planner-msg-running'
+        ? [plannerTimer, daemonWake, runningTimer]
+        : order === 'running-msg-planner'
+          ? [runningTimer, daemonWake, plannerTimer]
+          : order === 'msg-planner-running'
+            ? [daemonWake, plannerTimer, runningTimer]
+            : [daemonWake, runningTimer, plannerTimer];
+
+    const records = [
+      userRec(0, 'daemon wakes timer', 0),
+      plannerRec(1, { toolCalls: [{ name: 'schedule', args: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'Daemon' } }] }, 1),
+      bgRunningRec(2, daemonId, 'Cron: */5 * * * *, Prompt: Daemon', 2),
+      ...seq,
+      plannerRec(199, { content: 'Daemon wakeup handled.' }, 13),
+    ];
+
+    const res = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(res.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(res.state)).toBe(false);
+    expect(res.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Daemon wakeup handled.']);
+
+    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(scan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+  });
+
+  it('handles stepless schedule(any) correlation safely: settles unambiguous timers, preserves hints across tool_calls=[], and fails closed on stepless collisions', () => {
+    const cmdId = `${convId}/task-184`;
+    const timerId = `${convId}/task-196`;
+    const stepless = (rec: Record<string, unknown>) => {
+      const { step_index: _step, ...rest } = rec;
+      return rest;
+    };
+
+    // Positive stepless case with content-only PLANNER_RESPONSE carrying tool_calls: []
+    // and cross-turn folded USER_INPUT in restart scan.
+    const cleanStepless = [
+      stepless(userRec(0, 'stepless prompt', 0)),
+      stepless(plannerRec(0, { toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' })] }, 1)),
+      { ...stepless(plannerRec(0, { content: 'Waiting...' }, 2)), tool_calls: [] },
+      stepless(bgRunningRec(0, timerId, 'Timer: 20s, Prompt: Check build', 3)),
+      stepless(userRec(0, 'folded followup', 4)),
+      stepless(sysMsgRec(0, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 8 })),
+      { ...stepless(plannerRec(0, { content: 'Stepless done.' }, 9)), tool_calls: [] },
+    ];
+    const cleanRes = drainIncrementally(path, cleanStepless, { flushAtEnd: true });
+    expect(cleanRes.state.pendingTaskIds).toBeUndefined();
+    const cleanScan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+    expect(cleanScan.hasUnclosedTailActivity).toBe(false);
+    expect(antigravityRestartTurnOpen(cleanScan, BEFORE_MS)).toBe(false);
+
+    // Fail-closed stepless mixed-batch cases:
+    const failClosedBatches: Array<{ label: string; toolCalls: any[]; runningDesc: string }> = [
+      {
+        label: 'missing Prompt in RUNNING description cannot steal prompted any-timer hint',
+        toolCalls: [
+          scheduleCall({ DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' }),
+          scheduleCall({ DurationSeconds: 60, Prompt: 'Remind standup', TimerCondition: 'never' }),
+        ],
+        runningDesc: 'Timer: 60s',
+      },
+      {
+        label: 'multiline prompts sharing first line must not bypass stepless collision check',
+        toolCalls: [
+          scheduleCall({ DurationSeconds: 20, Prompt: 'Check status:\nbuild', TimerCondition: 'any' }),
+          scheduleCall({ DurationSeconds: 60, Prompt: 'Check status:\ndeploy', TimerCondition: 'never' }),
+        ],
+        runningDesc: 'Timer: 60s, Prompt: Check status:',
+      },
+      {
+        label: 'disqualified ExactTiming schedule participates in stepless prompt collision detection',
+        toolCalls: [
+          scheduleCall({ DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' }),
+          scheduleCall({ DurationSeconds: 60, Prompt: 'Check build', TimerCondition: 'any', ExactTiming: true }),
+        ],
+        runningDesc: 'Timer: 60s, Prompt: Check build',
+      },
+    ];
+
+    for (const scenario of failClosedBatches) {
+      const records = [
+        stepless(userRec(0, scenario.label, 0)),
+        stepless(bgRunningRec(0, cmdId, 'bun test', 1)),
+        stepless(plannerRec(0, { toolCalls: scenario.toolCalls }, 2)),
+        stepless(bgRunningRec(0, timerId, scenario.runningDesc, 3)),
+        stepless(sysMsgRec(0, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 8 })),
+        stepless(plannerRec(0, { content: 'Should remain pending.' }, 9)),
+      ];
+      const drained = drainIncrementally(path, records, { flushAtEnd: true });
+      expect(drained.state.pendingTaskIds, scenario.label).toEqual([timerId]);
+      expect(hasAntigravityPendingTasks(drained.state), scenario.label).toBe(true);
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(scan.hasUnclosedTailActivity, scenario.label).toBe(true);
+    }
+  });
+
+  it('does not leave zombie pendingTimerHints when late PLANNER_RESPONSE(schedule) arrives after its timer already settled', () => {
+    const timerId = `${convId}/task-196`;
+    const cmdId = `${convId}/task-184`;
+    const records = [
+      userRec(182, 'late planner after self-settled timer', 0),
+      plannerRec(183, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] }, 1),
+      bgRunningRec(184, cmdId, 'bun test', 1),
+      bgRunningRec(196, timerId, 'Timer: 20s, Prompt: Check', 2),
+      sysMsgRec(198, timerId, 'Check', { offsetSec: 5 }),
+      plannerRec(195, { toolCalls: [scheduleCall({ DurationSeconds: 20, Prompt: 'Check', TimerCondition: 'any' })] }, 6),
+      sysMsgRec(200, cmdId, `Task id "${cmdId}" finished`, { offsetSec: 8 }),
+    ];
+    const drained = drainIncrementally(path, records, { flushAtEnd: false });
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.state.pendingTimerHints).toBeUndefined();
+    expect(drained.state.observedOrphanGenericSteps).toBeUndefined();
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(false);
+  });
+
+  it('treats a late mixed [run_command, schedule(any)] planner as provenance even if its timer was retroactively preempted', () => {
+    const prevCmdId = `${convId}/task-10`;
+    const timerId = `${convId}/task-22`;
+    const records = [
+      userRec(0, 'late mixed batch provenance', 0),
+      // Anonymous prior wait with adjacent DONE result (normally recovered by a non-launching foreground planner).
+      {
+        step_index: 10,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: ts(1),
+        content: 'Tool is running as a background task\nTask Description: anonymous-prior\n',
+      },
+      { step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(2), content: 'adjacent done' },
+      // Out-of-order timer from mixed batch at step 20 lands before its planner, then gets preempted at step 25.
+      bgRunningRec(22, timerId, 'Timer: 20s, Prompt: Check', 3),
+      sysMsgRec(25, prevCmdId, `Task id "${prevCmdId}" finished`, { offsetSec: 4 }),
+      // Late launching planner for step 20 ([run_command, schedule(any)]): step 22 belongs to this batch!
+      // It retroactively preempts timerId, yet must NOT trigger foreground recovery on the anonymous wait.
+      plannerRec(20, {
+        toolCalls: [
+          { name: 'run_command', args: { CommandLine: 'echo ok' } },
+          scheduleCall({ DurationSeconds: 20, Prompt: 'Check', TimerCondition: 'any' }),
+        ],
+      }, 5),
+      plannerRec(26, { content: '等待匿名命令。' }, 6),
+    ];
+
+    const drained = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(drained.state.hasPendingAnonymousTask).toBe(true);
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
   });
 });

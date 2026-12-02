@@ -11,6 +11,9 @@ import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/m
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
+import { buildGrantCard } from '../src/im/lark/card-builder.js';
+import { buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
+import { buildStructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { store } from '../src/dashboard/web/store.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -586,6 +589,42 @@ describe('FeishuHistoryView & message renderers', () => {
     const toggleBtn = renderer!.root.findByProps({ className: 'fh-card-panel-head' });
     await act(async () => { toggleBtn.props.onClick(); });
     expect(JSON.stringify(renderer!.toJSON())).toContain('隐藏的思考细节');
+  });
+
+  it('shows the prefilled multiline prompt in the read-only history of a real failed-prompt editor', () => {
+    const original = 'Compare both release runs.\n    Keep <candidate> & notes.';
+    const card = buildFailedPromptEditCard({ turnId: 'turn_fixture', userPrompt: original, cliInput: original,
+      failedAt: '2026-11-25T00:00:00Z', retryCount: 0, status: 'failed' },
+      { rootId: 'om_root', sessionId: 'session' }, 'en');
+    const message = buildStructuredHistoryMessage({ msg_type: 'interactive', message_id: 'om_card',
+      body: { content: card } });
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'session', messages: [message] }));
+    expect(html).toContain('Compare both release runs.\n    Keep &lt;candidate&gt; &amp; notes.');
+    expect(html).not.toContain('Edit your original prompt');
+    expect(html).not.toContain('<textarea');
+  });
+  it('shows the actual preset quota from a native grant form and keeps empty or unfamiliar input types read-only', () => {
+    const native = JSON.parse(buildGrantCard({ ownerOpenId: 'ou_test', targets: [{openId:'ou_user', name:'A'}],
+      chatId:'oc_test', nonce:'test', mode:'owner', quota:7 }, 'en'));
+    const asMessage = (card: unknown) => buildStructuredHistoryMessage({ msg_type:'interactive', message_id:'om_card',
+      body: {content:JSON.stringify(card)} });
+    const view = (card: unknown) => renderToStaticMarkup(React.createElement(FeishuHistoryView,
+      { sessionId: 'session', messages: [asMessage(card)] }));
+    expect(view(native)).toMatch(/class="fh-card-input-box has-value">7<\/span>/);
+    const fields = {schema:'2.0',body:{elements:[
+      {tag:'input',default_value:'',placeholder:{tag:'plain_text',content:'Empty field hint'}},
+      {tag:'input',input_type:'number',default_value:'private number'},
+      {tag:'input',input_type:'password',default_value:'orphaned secret'},
+      {tag:'input',default_value:{content:'invalid object'}},
+      {tag:'input',input_type:'text',default_value:'0'},
+      {tag:'input',input_type:'password',default_value:'hidden sample',placeholder:{tag:'plain_text',content:'Masked field'}},
+    ]}};
+    const rendered = view(fields);
+    expect(rendered).toContain('Empty field hint');
+    expect(rendered).toContain('Masked field');
+    expect(rendered).not.toMatch(/hidden sample|orphaned secret|private number|invalid object/);
+    expect(rendered).toMatch(/class="fh-card-input-box has-value">0<\/span>/);
+    expect(rendered).not.toMatch(/<(input|textarea)\b/);
   });
 
   it('mounts optional footer slot on HistoryModal without breaking callers that omit it', async () => {

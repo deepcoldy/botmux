@@ -9,15 +9,20 @@ import {
   downloadResourceWithRange, isResourceSizeLimitError, ResourceTooLargeError, type ResourceStream,
 } from '../src/im/lark/resource-range-download.js';
 
-const mocks = vi.hoisted(() => ({ request: vi.fn(), userToken: vi.fn(), userTokenWithScopes: vi.fn(), storedScopes: vi.fn(), apiOnly: false, brand: 'feishu' }));
+const mocks = { request: vi.fn(), userToken: vi.fn(), userTokenWithScopes: vi.fn(), storedScopes: vi.fn(), apiOnly: false, brand: 'feishu' };
 vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({ request: mocks.request }), getAllBots: () => [],
+  getBotClient: () => ({ request: (...a: any[]) => mocks.request(...a) }),
+  getBotUploadClient: vi.fn(),
+  getAllBots: () => [],
+  loadBotConfigs: () => [],
   getBot: () => ({ config: { larkAppId: 'cli_test', larkAppSecret: 'test-only', apiOnly: mocks.apiOnly, brand: mocks.brand } }),
   formatLarkError: String,
   LarkTransportDisabledError: class extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 vi.mock('../src/utils/user-token.js', () => ({
-  resolveUserToken: mocks.userToken, resolveUserTokenWithScopes: mocks.userTokenWithScopes,
+  resolveUserToken: (...a: any[]) => mocks.userToken(...a),
+  resolveUserTokenWithScopes: (...a: any[]) => mocks.userTokenWithScopes(...a),
 }));
 import { downloadMessageResource, UserTokenMissingError } from '../src/im/lark/client.js';
 

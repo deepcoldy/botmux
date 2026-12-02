@@ -54,6 +54,13 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
   // 坞和完整工作台是同一份外观：挂载期间落到文档根，离开时还回全站机制。
   useWorkbenchAppearanceRoot();
   const [selectedId, setSelectedId] = useState(props.initialSessionId ?? firstSessionId(props.sessions));
+  // The first SSE inventory may arrive after the dock's initial render.
+  useEffect(() => {
+    if (selectedId === null && !props.initialSessionId) {
+      const first = firstSessionId(props.sessions);
+      if (first) setSelectedId(first);
+    }
+  }, [selectedId, props.initialSessionId, props.sessions]);
   const [h5, setH5] = useState<WorkbenchH5Context | null>(props.h5Context ?? null);
   const selected = props.sessions.find(session => session.sessionId === selectedId) ?? null;
   const targetOrigin = props.targetOrigin ?? (typeof window === 'undefined' ? 'https://dashboard.invalid' : window.location.origin);
