@@ -1,8 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { finalizeCotMessageMock, botState } = vi.hoisted(() => ({
+const { finalizeCotMessageMock, reactionAddMock, reactionRemoveMock, botState } = vi.hoisted(() => ({
   finalizeCotMessageMock: vi.fn(),
+  reactionAddMock: vi.fn(async () => {}),
+  reactionRemoveMock: vi.fn(async () => {}),
   botState: {
     cliId: 'antigravity' as string,
     env: undefined as Record<string, string> | undefined,
@@ -25,6 +27,8 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}),
   deleteMessage: vi.fn(async () => {}),
+  addReaction: (...args: unknown[]) => reactionAddMock(...args),
+  removeReaction: (...args: unknown[]) => reactionRemoveMock(...args),
   MessageWithdrawnError: class extends Error {},
 }));
 
@@ -259,6 +263,78 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     emitIdle(worker);
     expect(finalizeCotMessageMock).toHaveBeenCalledTimes(1);
     expect(finalizeCotMessageMock).toHaveBeenCalledWith(ds, 'om_turn', 'completed', 1);
+  });
+
+  it('defers the ack-reaction done swap while background tasks run and settles it once on drain', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      backgroundTasks: 1,
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+    });
+    // The working→idle edge with work still running must not swap the
+    // received ack reaction to the done emoji yet.
+    expect(ds.turnReactionsDeferredForBackground).toBe(true);
+    expect(reactionRemoveMock).not.toHaveBeenCalled();
+    expect(reactionAddMock).not.toHaveBeenCalled();
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    // Count drains on the already-idle session: the deferred swap settles once.
+    emitIdle(worker);
+    expect(ds.backgroundTaskCount).toBeUndefined();
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+    await vi.waitFor(() => expect(reactionRemoveMock).toHaveBeenCalledTimes(1));
+    expect(reactionRemoveMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'react_received');
+    expect(reactionAddMock).toHaveBeenCalledTimes(1);
+    expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it('clears the deferred-reaction flag when a new working episode starts and settles on the next idle edge', async () => {
+    const { ds, worker } = setup({ cliId: 'kimi' });
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_ack', reactionId: 'react_received', turnId: 'om_turn' },
+    ];
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      backgroundTasks: 1,
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+    });
+    expect(ds.turnReactionsDeferredForBackground).toBe(true);
+
+    // A new turn starts while the old background work is still tracked: the
+    // deferral latch is cleared on entering working; the pending ack survives.
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'working',
+      status: 'working',
+      turnId: 'om_turn',
+      dispatchAttempt: 2,
+    });
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+    expect(reactionAddMock).not.toHaveBeenCalled();
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    // The next idle edge with no background count performs the swap exactly once.
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      turnId: 'om_turn',
+      dispatchAttempt: 2,
+    });
+    await vi.waitFor(() => expect(reactionAddMock).toHaveBeenCalledTimes(1));
+    expect(reactionAddMock).toHaveBeenCalledWith('app_test', 'om_user_ack', 'DONE');
+    expect(reactionRemoveMock).toHaveBeenCalledTimes(1);
   });
 
   it.each<[string, SetupOptions]>([
