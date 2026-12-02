@@ -3,14 +3,14 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const supervisor = vi.hoisted(() => ({
+const supervisor = {
   capture: vi.fn(),
   run: vi.fn(),
-}));
+};
 
 vi.mock('../src/core/plugins/supervisor-client.js', () => ({
-  readPluginProcesses: supervisor.capture,
-  changePluginService: supervisor.run,
+  readPluginProcesses: (...a: any[]) => supervisor.capture(...a),
+  changePluginService: (...a: any[]) => supervisor.run(...a),
 }));
 
 import { installLocalPlugin } from '../src/core/plugins/install.js';

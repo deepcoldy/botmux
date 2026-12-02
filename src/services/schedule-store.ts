@@ -704,6 +704,14 @@ export function __setScheduleStoreBeforeRenameTestHook(hook?: () => void): void 
   beforeRenameTestHook = hook;
 }
 
+/** Test isolation hook: clear in-memory file snapshots and bound scope. */
+export function __resetScheduleStoreForTest(): void {
+  fileStates.clear();
+  scopeAppId = null;
+  beforeRenameTestHook = undefined;
+  watcherStarted = false;
+}
+
 /**
  * Crash-durable replace. The random O_EXCL temp prevents two writers from
  * sharing a staging file; the caller's schedules.json lock serializes the
