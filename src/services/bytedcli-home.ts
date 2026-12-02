@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/user-token.js';
-import { adoptCliAuthEpoch, readCliAuthEpoch } from './cli-auth-epoch.js';
+import { cliAuthEpochChangedAt, readCliAuthEpoch } from './cli-auth-epoch.js';
 import { personOf, personStoreKey, type PersonRecord } from './person-directory.js';
 import { grantSharedLoginConsentForPerson } from './shared-login-consent.js';
 
@@ -48,53 +48,46 @@ export function meegoAuthEpoch(openId: string): number {
   return readCliAuthEpoch(personStoreKey(openId));
 }
 
-/** Newest non-empty meegle credential file under a person root; -1 when it holds no login. */
-function newestMeegoLoginMs(root: string): number {
+/** Newest non-empty meegle credential file in one Meego HOME; -1 when it holds no login. */
+function meegoLoginMs(home: string): number {
+  const store = join(home, MEEGO_STORE_DIR);
   let newest = -1;
-  let epochs: string[];
-  try { epochs = readdirSync(root); } catch { return newest; }
-  for (const epoch of epochs) {
-    if (!epoch.startsWith('epoch-')) continue;
-    const store = join(root, epoch, MEEGO_STORE_DIR);
-    let files: string[];
-    try { files = readdirSync(store); } catch { continue; }
-    for (const file of files) {
-      if (!/^credentials.*\.enc$/.test(file)) continue;
-      try {
-        const stat = statSync(join(store, file));
-        if (stat.size > 0) newest = Math.max(newest, stat.mtimeMs);
-      } catch { /* vanished meanwhile */ }
-    }
+  let files: string[];
+  try { files = readdirSync(store); } catch { return newest; }
+  for (const file of files) {
+    if (!/^credentials.*\.enc$/.test(file)) continue;
+    try {
+      const stat = statSync(join(store, file));
+      if (stat.size > 0) newest = Math.max(newest, stat.mtimeMs);
+    } catch { /* vanished meanwhile */ }
   }
   return newest;
 }
 
 /**
  * Move a login stored under one of the person's open_ids to their union_id.
- * When two of their bots each held one, the newer login is kept and the other
- * is moved aside. A bot whose open_id held a login keeps the person's consent:
- * they had logged in through it.
+ * Only the open_id's current epoch counts, and it lands in the person's current
+ * epoch. A login older than the person's last revocation of all bots, or older
+ * than the one the person already has, is deleted. A bot whose open_id held a
+ * live login keeps the person's consent: they had logged in through it.
  */
 function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
-  const legacy = join(MEEGO_HOME_ROOT, openId);
-  if (!existsSync(legacy)) return;
-  const target = join(MEEGO_HOME_ROOT, person.unionId);
-  withFileLockSync(target, () => {
-    if (!existsSync(legacy)) return;
-    const legacyLogin = newestMeegoLoginMs(legacy);
-    const retire = (dir: string, name: string) => {
-      const superseded = join(MEEGO_HOME_ROOT, '.superseded');
-      mkdirSync(superseded, { recursive: true, mode: 0o700 });
-      renameSync(dir, join(superseded, `${name}-${Date.now()}`));
-    };
-    if (existsSync(target) && newestMeegoLoginMs(target) >= legacyLogin) {
-      retire(legacy, openId);
-    } else {
-      if (existsSync(target)) retire(target, person.unionId);
-      adoptCliAuthEpoch(openId, person.unionId);
-      renameSync(legacy, target);
+  const legacyRoot = join(MEEGO_HOME_ROOT, openId);
+  if (!existsSync(legacyRoot)) return;
+  const personRoot = join(MEEGO_HOME_ROOT, person.unionId);
+  withFileLockSync(personRoot, () => {
+    if (!existsSync(legacyRoot)) return;
+    const legacyHome = join(legacyRoot, `epoch-${readCliAuthEpoch(openId)}`);
+    const legacyLogin = meegoLoginMs(legacyHome);
+    const live = legacyLogin >= 0 && legacyLogin > cliAuthEpochChangedAt(person.unionId);
+    const home = join(personRoot, `epoch-${readCliAuthEpoch(person.unionId)}`);
+    if (live && legacyLogin > meegoLoginMs(home)) {
+      rmSync(home, { recursive: true, force: true });
+      mkdirSync(personRoot, { recursive: true, mode: 0o700 });
+      renameSync(legacyHome, home);
     }
-    if (legacyLogin >= 0) grantSharedLoginConsentForPerson(person.unionId, person.appId, 'legacy');
+    rmSync(legacyRoot, { recursive: true, force: true });
+    if (live) grantSharedLoginConsentForPerson(person.unionId, person.appId);
     logger.info(`[meego-home] moved the Meego login of ${openId} to its person key`);
   });
 }
@@ -108,6 +101,11 @@ function adoptOpenIdMeegoStore(openId: string, person: PersonRecord): void {
  */
 export function meegoHomeFor(openId: string, epoch = meegoAuthEpoch(openId)): string {
   return join(meegoPersonRoot(openId), `epoch-${epoch}`);
+}
+
+/** Whether this person's current Meego store holds a login; a read, never a login attempt. */
+export function hasMeegoLogin(openId: string): boolean {
+  return isUsableOpenId(openId) && meegoLoginMs(meegoHomeFor(openId)) >= 0;
 }
 
 /** Create this person's Meego store (0700 throughout) and return its HOME.

@@ -462,3 +462,16 @@ describe('a bot the person has not allowed to use their shared login', () => {
     expect(botmuxCalls()).toEqual(['auth request --provider meego --unattended']);
   });
 });
+
+describe('a bot without consent and no shared login yet', () => {
+  it('sends its own login link through the missing-login request, as before', () => {
+    const topic = session('sess-consent-nologin', ALICE);
+    writeSessionIdentity(dataDir(), 'sess-consent-nologin', {
+      tool: 'bytedcli', cloudJwt: 'jwt', openId: ALICE, meegoHome: ensureMeegoStore(ALICE), meegoConsentRequired: true,
+    }, 'single');
+    const asked = run(topic, 'sess-consent-nologin', ['-j', 'meego', 'user', 'me']);
+    expect(asked.code).toBe(77);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+    expect(cliCalls()).toEqual([]);
+  });
+});

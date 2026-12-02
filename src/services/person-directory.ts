@@ -22,7 +22,7 @@ import { logger } from '../utils/logger.js';
 const DIRECTORY_ROOT = join(homedir(), '.botmux', 'data', 'person-directory');
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/;
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{4,128}$/;
-const APP_ID_RE = /^cli_[A-Za-z0-9_-]{4,128}$/;
+const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
 
 export interface PersonRecord {
   unionId: string;

@@ -5,7 +5,7 @@
  * Run:  npx vitest run --project unit test/identity-capabilities.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -77,9 +77,10 @@ const TURN = 'om_t1';
 const ALICE = 'ou_alice';
 let dir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   renewed = null;
   __resetUnattendedNoticesForTest();
+  (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
   vi.mocked(beginBytedcliLogin).mockClear();
   vi.mocked(requestMeegoLogin).mockClear();
   meegoLoggedIn.clear();
@@ -684,6 +685,41 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send.mock.calls[0]).toEqual([ALICE, expect.stringContaining('https://cloud.example.test/auth')]);
       expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
       expect(requestMeegoLogin).not.toHaveBeenCalled();
+    });
+
+    it('a person logged in to Meego through another bot is asked once, at creation, whether this bot may use it', async () => {
+      const { recordPerson, __resetPersonDirectoryForTest } = await import('../src/services/person-directory.js');
+      const { ensureMeegoStore } = await import('../src/services/bytedcli-home.js');
+      const { grantSharedLoginConsent, clearSharedLoginConsents } = await import('../src/services/shared-login-consent.js');
+      const CAROL = 'ou_carol_on_bot';
+      recordPerson('cli_bot', CAROL, 'on_carol');
+      try {
+        const card = vi.fn(async () => undefined);
+        const create = () => offerAuthorizationAtCreation({
+          botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
+            triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'local', capabilities: ['meego'] }) } as any,
+          openId: CAROL, locale: 'zh', sendDirect: send, sendCard: card,
+        });
+        vi.mocked(requestMeegoLogin).mockClear();
+        await create();
+        expect(card).not.toHaveBeenCalled();
+
+        writeFileSync(join(ensureMeegoStore(CAROL), '.meegle', 'credentials-bytedcli.enc'), 'carol-login');
+        await create();
+        await create();
+        expect(card).toHaveBeenCalledTimes(1);
+        expect(card.mock.calls[0]).toEqual([CAROL, expect.stringContaining('shared_login_consent')]);
+        expect(requestMeegoLogin).not.toHaveBeenCalled();
+
+        grantSharedLoginConsent('cli_bot', CAROL);
+        __resetUnattendedNoticesForTest();
+        card.mockClear();
+        await create();
+        expect(card).not.toHaveBeenCalled();
+      } finally {
+        clearSharedLoginConsents('on_carol');
+        __resetPersonDirectoryForTest();
+      }
     });
 
     it('bytecloud-only creation offer omits the Meego fallback hint', async () => {

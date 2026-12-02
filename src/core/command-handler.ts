@@ -5188,7 +5188,7 @@ export async function handleCommand(
           }
           // The person asked this bot for Meego themselves: that is their consent
           // to it using the login they share across bots.
-          grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId, 'command');
+          grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
           const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
           if (login.state === 'link') {
             await authLinkReply([

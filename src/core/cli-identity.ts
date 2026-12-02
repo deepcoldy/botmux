@@ -1609,8 +1609,15 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
     // The login is the person's, shared by their bots; this bot may use it only
     // with their consent. botmux checks it (and asks them privately) before a
-    // command that needs the login. `meego login` asks botmux below anyway.
+    // command that would use a login already there. Without one, the missing-
+    // login request below sends this bot's link; `meego login` asks botmux below.
+    '    __botmux_mg_shared=',
     `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_sub" ] && [ "$__botmux_mg_sub" != login ]; then`,
+    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_shared=1; fi',
+    '      done',
+    '    fi',
+    '    if [ -n "$__botmux_mg_shared" ]; then',
     '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
     `      if [ -n "$${UNATTENDED_VAR}" ]; then`,
     '        __botmux_auth_request --provider meego --unattended ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
@@ -1676,7 +1683,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_f __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_f __botmux_ar_out',
     '  fi',
   ];
 }

@@ -40,12 +40,22 @@ const ask = (provider: 'meego' | 'bytedcli', openId = 'ou_alice', more: { chatId
 
 describe('requestProviderAuth — Meego login shared across bots', () => {
   let consented: boolean;
+  let declined: boolean;
   let offered: ReturnType<typeof vi.fn>;
   beforeEach(() => {
     meego = { state: 'ready' };
     consented = false;
+    declined = false;
     offered = vi.fn(async () => 'dm' as const);
-    deps.sharedLoginConsent = { granted: () => consented, offer: offered };
+    deps.sharedLoginConsent = { granted: () => consented, declined: () => declined, offer: offered };
+  });
+
+  it('the person declined this bot: nothing is sent and the agent is told not to retry', async () => {
+    declined = true;
+    const r = await ask('meego');
+    expect(r.status).toBe('undeliverable');
+    expect(r.message).toContain('拒绝了这个机器人');
+    expect(offered).not.toHaveBeenCalled();
   });
 
   it('logged in through another bot: asks the person once, privately, and does not report ready', async () => {

@@ -113,7 +113,7 @@ describe('one Meego login per person across bots', () => {
     expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual({ state: 'ready' });
     expect(begins()).toBe(1);
 
-    m.grantSharedLoginConsent(APP_B, ALICE_B, 'card');
+    m.grantSharedLoginConsent(APP_B, ALICE_B);
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
   });
 
@@ -129,7 +129,7 @@ describe('one Meego login per person across bots', () => {
     expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
   });
 
-  it('when two bots each held a login, the newer one is kept and both bots keep their consent', async () => {
+  it('when two bots each held a login, the newer one is kept, the older deleted, and both bots keep their consent', async () => {
     const m = await load();
     openIdLogin(ALICE_A, 'older', 0, 1_700_000_000);
     openIdLogin(ALICE_B, 'newer', 0, 1_800_000_000);
@@ -139,20 +139,55 @@ describe('one Meego login per person across bots', () => {
     expect(credentialAt(m.meegoHomeFor(ALICE_A))).toBe('older');
     expect(credentialAt(m.meegoHomeFor(ALICE_B))).toBe('newer');
     expect(credentialAt(m.meegoHomeFor(ALICE_A))).toBe('newer');
-    expect(readdirSync(join(root(), '.superseded'))).toHaveLength(1);
+    expect(readdirSync(root()).filter(name => !name.endsWith('.lock'))).toEqual([ALICE]);
     expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
   });
 
-  it('a login made after a revocation keeps its epoch when it moves', async () => {
+  it('only the open_id\'s current epoch moves, into the person\'s current epoch', async () => {
     const m = await load();
+    openIdLogin(ALICE_A, 'revoked-login', 0);
     m.bumpCliAuthEpoch(ALICE_A);
-    m.bumpCliAuthEpoch(ALICE_A);
-    openIdLogin(ALICE_A, 'relogin', 2);
+    openIdLogin(ALICE_A, 'relogin', 1);
     m.recordPerson(APP_A, ALICE_A, ALICE);
 
-    expect(m.meegoHomeFor(ALICE_A)).toBe(join(root(), ALICE, 'epoch-2'));
+    expect(m.meegoHomeFor(ALICE_A)).toBe(join(root(), ALICE, 'epoch-0'));
     expect(credentialAt(m.meegoHomeFor(ALICE_A))).toBe('relogin');
+    expect(readdirSync(join(root(), ALICE))).toEqual(['epoch-0']);
+  });
+
+  it('a login older than the person\'s /logout all is deleted instead of moved, and grants no consent', async () => {
+    const m = await load();
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    openIdLogin(ALICE_B, 'from-before-logout-all', 0, 1_700_000_000);
+    m.bumpCliAuthEpoch(ALICE);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+
+    expect(m.hasMeegoLogin(ALICE_B)).toBe(false);
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+  });
+
+  it('a link a second bot also delivered counts as consent to both bots', async () => {
+    const m = await load();
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    const first = await m.requestMeegoLogin(ALICE_A, undefined, APP_A);
+    expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual(first);
+    writeFileSync(join(dir, `approved-${ALICE}`), 'alice-login');
+    expect(await m.requestMeegoLogin(ALICE_B, undefined, APP_B)).toEqual({ state: 'ready' });
+    expect(m.sharedLoginConsented(APP_A, ALICE_A)).toBe(true);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
+  });
+
+  it('declining is remembered until the person consents', async () => {
+    const m = await load();
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    m.declineSharedLoginConsent(APP_B, ALICE_B);
+    expect(m.sharedLoginDeclined(APP_B, ALICE_B)).toBe(true);
+    m.grantSharedLoginConsent(APP_B, ALICE_B);
+    expect(m.sharedLoginDeclined(APP_B, ALICE_B)).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
   });
 
   it('a person the directory does not know keeps a store of this bot\'s own that needs no consent', async () => {
@@ -176,9 +211,19 @@ describe('revoking a shared Meego login', () => {
     m.recordPerson(APP_A, ALICE_A, ALICE);
     m.recordPerson(APP_B, ALICE_B, ALICE);
     m.meegoHomeFor(ALICE_A);
-    m.grantSharedLoginConsent(APP_B, ALICE_B, 'card');
+    m.grantSharedLoginConsent(APP_B, ALICE_B);
     return m;
   }
+
+  it('/logout on a bot whose login was never moved still revokes it for good', async () => {
+    const m = await load();
+    openIdLogin(ALICE_B, 'b-login');
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    await m.revokeTriggerUserAuth({ openId: ALICE_B, appId: APP_B, brand: 'feishu', sessionDataDir: join(dir, 'data') });
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m.hasMeegoLogin(ALICE_B)).toBe(true);
+  });
 
   it('/logout on one bot withdraws only that bot; the login stays for the other', async () => {
     const m = await aliceLoggedInThroughBothBots();

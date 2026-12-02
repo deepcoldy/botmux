@@ -21,6 +21,7 @@ import { bumpCliAuthEpoch } from './cli-auth-epoch.js';
 import { bytedcliHomeFor, clearBytedcliAuth, logoutBytedcli } from './bytedcli-auth.js';
 import { clearLarkCliAuth, larkCliHomeFor, logoutLarkCli } from './lark-cli-auth.js';
 import { clearMeegoAuth, stopMeegoPollersForUser } from './meego-auth.js';
+import { meegoPersonRoot } from './bytedcli-home.js';
 import { openIdsOfPerson, personOf } from './person-directory.js';
 import { clearSharedLoginConsents, revokeSharedLoginConsent, sharedLoginConsented } from './shared-login-consent.js';
 
@@ -53,6 +54,9 @@ export async function revokeTriggerUserAuth(args: {
 }): Promise<RevokeTriggerUserAuthResult> {
   if (!isUsableOpenId(args.openId)) return { ok: false, error: 'invalid_open_id' };
 
+  // A Meego login still under this open_id moves to the person before the bump
+  // below retires its epoch, so it cannot come back later as this bot's consent.
+  meegoPersonRoot(args.openId);
   // Bump first so an in-flight mint or login observes the revocation even if
   // the CLI logout call hangs. Logout still runs while the HOME exists.
   // Required before logoutBytedcli AND clearBytedcliAuth: SDK children can

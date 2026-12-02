@@ -58,6 +58,8 @@ export interface ProviderAuthDeps {
 
 export interface SharedLoginConsentDeps {
   granted: () => boolean;
+  /** The person declined this bot: it does not ask again until they consent. */
+  declined: () => boolean;
   /** Sends the person the consent card privately; `failed` when it reached no one. */
   offer: () => Promise<'dm' | 'ephemeral' | 'failed'>;
 }
@@ -145,6 +147,7 @@ export async function offerSharedLoginConsent(
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, chatId } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
+  if (consent.declined()) return { status: 'undeliverable', message: t('provider_auth.consent_declined', { ...vars, command: meegoLoginCommand() }, locale) };
   const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {

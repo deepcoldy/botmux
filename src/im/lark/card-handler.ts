@@ -60,7 +60,7 @@ import { updateBotGrantPrefs } from '../../services/grant-prefs-store.js';
 import { MAX_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { writeTeamRoleFile, deleteTeamRoleFile } from '../../core/role-resolver.js';
 import { addChatGrant, addGlobalGrant } from '../../services/grant-store.js';
-import { grantSharedLoginConsent } from '../../services/shared-login-consent.js';
+import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsented } from '../../services/shared-login-consent.js';
 import { noteSenderUnionId } from '../../core/platform-credential-source.js';
 import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
 import {
@@ -1932,10 +1932,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: t('card.shared_login_consent.expired', undefined, loc) } };
     }
     const allowed = value.decision === 'allow';
-    if (allowed) {
-      const { unionId } = await resolveCardOperatorUnionId(data, larkAppId);
-      noteSenderUnionId(larkAppId, operatorOpenId, unionId);
-      grantSharedLoginConsent(larkAppId, operatorOpenId, 'card');
+    const { unionId } = await resolveCardOperatorUnionId(data, larkAppId);
+    noteSenderUnionId(larkAppId, operatorOpenId, unionId);
+    if (allowed) grantSharedLoginConsent(larkAppId, operatorOpenId);
+    else declineSharedLoginConsent(larkAppId, operatorOpenId);
+    if (allowed && !sharedLoginConsented(larkAppId, operatorOpenId)) {
+      return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
     }
     return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
   }

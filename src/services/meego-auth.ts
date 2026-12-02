@@ -51,8 +51,8 @@ interface SavedChallenge {
   token: string;
   authUrl: string;
   createdAt: number;
-  /** The bot that sent the person this link: completing it is consent to that bot (shared-login-consent.ts). */
-  requestedBy?: string;
+  /** The bots that sent the person this link: completing it is consent to them (shared-login-consent.ts). */
+  requestedBy?: string[];
 }
 
 interface Ctx {
@@ -73,7 +73,7 @@ function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
       || now - raw.createdAt > CHALLENGE_TTL_MS) return null;
     return {
       token: raw.token, authUrl: raw.authUrl, createdAt: raw.createdAt,
-      ...(typeof raw.requestedBy === 'string' ? { requestedBy: raw.requestedBy } : {}),
+      ...(Array.isArray(raw.requestedBy) ? { requestedBy: raw.requestedBy.filter((app): app is string => typeof app === 'string') } : {}),
     };
   } catch { return null; }
 }
@@ -97,6 +97,17 @@ function writeChallengeIfAbsent(ctx: Ctx, challenge: SavedChallenge, now: number
     atomicWriteFileSync(challengePath(ctx), JSON.stringify(challenge), { mode: 0o600 });
     return challenge;
   });
+}
+
+/** Another bot sends the person the same live link: completing it is consent to that bot too. */
+function addChallengeRequester(ctx: Ctx, token: string, appId: string): void {
+  try {
+    withChallengeLock(ctx, () => {
+      const current = readChallenge(ctx, Date.now());
+      if (!current || current.token !== token || current.requestedBy?.includes(appId)) return;
+      atomicWriteFileSync(challengePath(ctx), JSON.stringify({ ...current, requestedBy: [...current.requestedBy ?? [], appId] }), { mode: 0o600 });
+    });
+  } catch { /* the link still works; only that bot's consent waits for its card */ }
 }
 
 /** Remove the challenge only when it still belongs to `token`. The comparison
@@ -185,7 +196,7 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
     logger.warn('[meego-auth] could not start a login; provider failed or returned an invalid challenge');
     return { result: { state: 'unavailable', detail: 'Meego login could not be started.' } };
   }
-  const challenge: SavedChallenge = { token, authUrl, createdAt: now, ...(ctx.requestedBy ? { requestedBy: ctx.requestedBy } : {}) };
+  const challenge: SavedChallenge = { token, authUrl, createdAt: now, ...(ctx.requestedBy ? { requestedBy: [ctx.requestedBy] } : {}) };
   const stored = writeChallengeIfAbsent(ctx, challenge, Date.now());
   return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
 }
@@ -196,7 +207,7 @@ async function attempt(openId: string, ctx: Ctx, now: number): Promise<AttemptOu
     const outcome = await completeOnce(ctx, pending.token);
     if (outcome === 'success') {
       clearChallengeIfMatches(ctx, pending.token);
-      if (pending.requestedBy) grantSharedLoginConsent(pending.requestedBy, openId, 'login');
+      for (const app of pending.requestedBy ?? []) grantSharedLoginConsent(app, openId);
       if (await loginStatus(ctx) === 'authorized') return { result: { state: 'ready' } };
       return { result: { state: 'unavailable', detail: 'Meego login completed but is not usable yet; retry shortly.' } };
     }
@@ -356,7 +367,7 @@ function ensureChallengePoller(
 
         if (outcome === 'success') {
           clearChallengeIfMatches(ctx, challenge.token);
-          if (challenge.requestedBy) grantSharedLoginConsent(challenge.requestedBy, openId, 'login');
+          for (const app of current.requestedBy ?? []) grantSharedLoginConsent(app, openId);
           const status = await loginStatus(ctx).catch(() => 'unavailable' as const);
           if (meegoAuthEpoch(openId) !== startEpoch) {
             try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -428,6 +439,9 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
   }
   const ctx: Ctx = { home: ensureMeegoStore(openId, epoch), tenant, ...(requestedBy ? { requestedBy } : {}) };
   const { result, challenge } = await attempt(openId, ctx, now);
+  if (result.state === 'link' && challenge && requestedBy && !challenge.requestedBy?.includes(requestedBy)) {
+    addChallengeRequester(ctx, challenge.token, requestedBy);
+  }
   if (meegoAuthEpoch(openId) !== epoch) {
     // Revoked meanwhile. Revoking removed the person's directory, but a provider
     // call already running here can write a login back into it afterwards. That

@@ -54,11 +54,12 @@ describe('shared-login consent card', () => {
     expect(consent.sharedLoginConsented(APP, PERSON_ON_APP)).toBe(true);
   });
 
-  it('declining records nothing', async () => {
+  it('declining is recorded, so the bot stops asking', async () => {
     const { handler, card, consent } = await load();
     const sent = card.sharedLoginConsentCard({ openId: PERSON_ON_APP, provider: 'Meego', locale: 'zh' });
     expect(JSON.stringify(await handler.handleCardAction(click(sent, 'deny', PERSON_ON_APP), deps, APP))).toContain('已拒绝');
     expect(consent.sharedLoginConsented(APP, PERSON_ON_APP)).toBe(false);
+    expect(consent.sharedLoginDeclined(APP, PERSON_ON_APP)).toBe(true);
   });
 
   it('someone else clicking it is refused', async () => {
