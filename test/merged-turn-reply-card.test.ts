@@ -94,14 +94,9 @@ vi.mock('../src/services/session-store.js', () => ({
   updateSession: vi.fn(),
 }));
 
-const settle = async () => {
-  await new Promise(resolve => setTimeout(resolve, 60));
-};
-
 // The terminal handler notes the next-step/recap card inside an async
-// `.then(settleCard)` chain. A fixed `settle()` timer does not guarantee that
-// chain has run on a loaded runner, so these poll the persisted card instead of
-// racing the timer. They still drain the module's own promise chain each round.
+// `.then(settleCard)` chain. These wait for the specific row's persisted
+// content, draining each module's own promise chain on each iteration.
 async function waitForNextStepText(
   ds: DaemonSession,
   store: TurnReplyCardStore,
@@ -792,7 +787,23 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     ds.worker = worker as any;
     const deferredUnified = new Set<string>();
     const postedByTurn: Array<{ turnId: string; body: string }> = [];
+    const effects: Promise<unknown>[] = [];
     let replySeq = 0;
+
+    // These cases dispatch IPC before the card and outcome writes finish. Wait
+    // for the actual promises from the publication, retirement and outcome
+    // paths they exercise. Next-step and recap assertions use their own waits.
+    function track<Args extends unknown[], Result>(effect: (...args: Args) => Promise<Result>) {
+      return (...args: Args): Promise<Result> => {
+        const pending = effect(...args);
+        effects.push(pending);
+        return pending;
+      };
+    }
+
+    async function waitForEffects(): Promise<void> {
+      while (effects.length) await Promise.all(effects.splice(0));
+    }
 
     const scope: Record<string, unknown> = {
       ds,
@@ -808,6 +819,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       sessionCliId: () => 'claude-code',
       isCodexFamilyCliId: () => false,
       codexCapacityRecoveryCli: () => false,
+      isCodexRecoverableErrorCode: () => false,
       privateReplyEnabled: () => false,
       absorbedMembersOfHost,
       recordTurnAbsorption,
@@ -820,9 +832,9 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       TurnReplyCardStore,
       replyCardKey,
       replyCardModeFor,
-      retireReplyCardDisplay,
-      settleTurnReplyCardTerminal,
-      updateTurnReplyCard,
+      retireReplyCardDisplay: track(retireReplyCardDisplay),
+      settleTurnReplyCardTerminal: track(settleTurnReplyCardTerminal),
+      updateTurnReplyCard: track(updateTurnReplyCard),
       cardTerminalForRequiredReply,
       cardTerminalForHistoricalReply,
       readHistoricalSink,
@@ -897,11 +909,11 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       handleReadonlyTaskContinuationTerminal: vi.fn(),
       publishTurnFinished: vi.fn(),
       isTurnOutcomeExcluded: () => false,
-      recordTurnOutcome,
+      recordTurnOutcome: track(recordTurnOutcome),
       usesOutcomeBasedTurnReactions: () => true,
-      finishTurnReactions: async (_d: DaemonSession, info: { turnId: string; delivered: boolean }) => {
+      finishTurnReactions: track(async (_d: DaemonSession, info: { turnId: string; delivered: boolean }) => {
         opts.onFinishReaction?.(info.turnId, info.delivered);
-      },
+      }),
       waitForTurnFinalOutputDeliveryDrain: async () => {},
       noteNextStepCard,
       noteRecapCard,
@@ -941,7 +953,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       scope,
       true,
     );
-    return { handle, postedByTurn, deferredUnified };
+    return { handle, postedByTurn, deferredUnified, waitForEffects };
   }
 
   it('reproduces #3908 end-to-end: M1 final card settles cleanly, M2/M3 post zero spurious cards, and next-step/recap/DONE converge on M1', async () => {
@@ -952,7 +964,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const { io: turnRecapIo, awayRequests } = makeRecapIo();
     const finishedReactions: Array<{ turnId: string; delivered: boolean }> = [];
 
-    const { handle, postedByTurn } = buildDaemonTerminalHarness(ds, {
+    const { handle, postedByTurn, waitForEffects } = buildDaemonTerminalHarness(ds, {
       nextStepIo,
       turnRecapIo,
       onFinishReaction: (turnId, delivered) => { finishedReactions.push({ turnId, delivered }); },
@@ -963,7 +975,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     noteRecapTurnStarted(ds, 'om_m1');
     expect(replyCardModeFor(ds, 'om_m1')).toBe('unified');
     await handle({ type: 'turn_input_committed', turnId: 'om_m1' });
-    await settle();
+    await waitForEffects();
     expect(ds.replyCardRunningTurnId).toBe('om_m1');
 
     ds.currentTurnId = 'om_m2';
@@ -1038,7 +1050,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       absorbedIntoTurnId: 'om_m1',
       absorbedCoverage: 'settled',
     });
-    await settle();
+    await waitForEffects();
 
     // ZERO spurious cards were posted for M2 or M3!
     expect(postedByTurn.filter(p => p.turnId === 'om_m2' || p.turnId === 'om_m3')).toEqual([]);
@@ -1094,7 +1106,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       turnId: 'om_m4',
       status: 'completed',
     });
-    await settle();
+    await waitForEffects();
     expect(postedByTurn.some(p => p.turnId === 'om_m4')).toBe(true);
     const m4Record = store.read(replyCardKey(ds, 'om_m4'))!;
     expect(m4Record.phase).toBe('completed');
@@ -1107,7 +1119,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const store = new TurnReplyCardStore(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle, postedByTurn } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
+    const { handle, postedByTurn, waitForEffects } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
 
     expect(replyCardModeFor(ds, 'om_m1')).toBe('unified');
     expect(replyCardModeFor(ds, 'om_m2')).toBe('unified');
@@ -1129,7 +1141,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       absorbedIntoTurnId: 'om_m1',
       absorbedCoverage: 'host_execution',
     });
-    await settle();
+    await waitForEffects();
 
     expect(store.read(replyCardKey(ds, 'om_m1'))?.silentTurn).toBe(true);
     expect(postedByTurn.filter(p => p.turnId === 'om_m2')).toEqual([]);
@@ -1141,7 +1153,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const store = new TurnReplyCardStore(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle, postedByTurn } = buildDaemonTerminalHarness(ds, {
+    const { handle, postedByTurn, waitForEffects } = buildDaemonTerminalHarness(ds, {
       nextStepIo,
       turnRecapIo,
       journalSink: () => ({
@@ -1163,7 +1175,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       absorbedIntoTurnId: 'om_m1',
       absorbedCoverage: 'host_execution',
     });
-    await settle();
+    await waitForEffects();
 
     // Must NOT silently fold: #3911 fail-closed rewrites required unanswered nothing_to_send to failed.
     const m2Record = store.read(replyCardKey(ds, 'om_m2'))!;
@@ -1177,7 +1189,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const store = new TurnReplyCardStore(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
+    const { handle, waitForEffects } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
 
     noteNextStepTurnStarted(ds, 'om_m1', nextStepIo);
     noteNextStepTurnStarted(ds, 'om_m2', nextStepIo);
@@ -1194,7 +1206,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     // M2 settles first (with absorbedCoverage omitted because M2 produced its own final), then M1 settles.
     await handle({ type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_m2', status: 'completed', absorbedIntoTurnId: 'om_m1' });
     await handle({ type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_m1', status: 'completed' });
-    await settle();
+    await waitForEffects();
 
     expect(store.read(replyCardKey(ds, 'om_m2'))?.finalText).toBe('Answer 2');
     expect(store.read(replyCardKey(ds, 'om_m2'))?.displayRetired).toBeUndefined();
@@ -1209,7 +1221,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const store = new TurnReplyCardStore(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle, postedByTurn } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
+    const { handle, postedByTurn, waitForEffects } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
 
     // Verify bridge-fallback-gate detects completed same-thread superseded final,
     // and rejects detoured or non-completed terminals fail-closed.
@@ -1241,7 +1253,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       status: 'completed',
       supersededFinalDelivered: true,
     });
-    await settle();
+    await waitForEffects();
 
     expect(postedByTurn.filter(p => p.turnId === 'om_m2')).toEqual([]);
     expect(store.read(replyCardKey(ds, 'om_m2'))).toMatchObject({ phase: 'completed', displayRetired: true });
@@ -1255,7 +1267,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       status: 'failed',
       supersededFinalDelivered: true,
     });
-    await settle();
+    await waitForEffects();
     expect(store.read(replyCardKey(ds, 'om_m3'))?.phase).toBe('failed');
     expect(store.read(replyCardKey(ds, 'om_m3'))?.displayRetired).toBeUndefined();
   });
@@ -1265,7 +1277,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const store = new TurnReplyCardStore(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle } = buildDaemonTerminalHarness(ds, {
+    const { handle, waitForEffects } = buildDaemonTerminalHarness(ds, {
       nextStepIo,
       turnRecapIo,
       journalSink: () => ({
@@ -1284,7 +1296,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       outputDisposition: 'empty_answer',
       supersededFinalDelivered: true,
     });
-    await settle();
+    await waitForEffects();
 
     // Unanswered requiresReply must fail closed as failed, never silently retire as completed.
     expect(store.read(replyCardKey(ds, 'om_m2'))?.phase).toBe('failed');
@@ -1297,7 +1309,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
     const ledger = new TurnSendLedger(dir);
     const { io: nextStepIo } = makeNextStepIo();
     const { io: turnRecapIo } = makeRecapIo();
-    const { handle, postedByTurn } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
+    const { handle, postedByTurn, waitForEffects } = buildDaemonTerminalHarness(ds, { nextStepIo, turnRecapIo });
 
     expect(replyCardModeFor(ds, 'om_m1')).toBe('unified');
     expect(replyCardModeFor(ds, 'om_m2')).toBe('unified');
@@ -1342,7 +1354,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       absorbedIntoTurnId: 'om_m1',
       absorbedCoverage: 'settled',
     });
-    await settle();
+    await waitForEffects();
 
     // Host M1 settles with externalFinal=true (no missing-answer body), and M2/M3 post zero cards.
     const m1 = store.read(replyCardKey(ds, 'om_m1'))!;
