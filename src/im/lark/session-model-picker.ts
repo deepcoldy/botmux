@@ -523,6 +523,12 @@ export async function showDefaultModelPicker(
   const { data, cliConfigDir } = resolved;
   // Reading the catalogue can yield; re-read defaults and permission for display.
   const current = getBot(appId);
+  // helper 收敛后、建卡前最后一次 bot read 仍可能切目录；再比对一次数据代际
+  // 与当前目录，不一致则提示卡片已变更，不发出代际不一致的卡片。
+  if (cliConfigDir !== (current.config.cliConfigDir ?? '')) {
+    await reply(rootId, t('card.models.changed', undefined, loc), 'text');
+    return;
+  }
   if (!current.resolvedAllowedUsers.includes(operatorOpenId)) {
     await reply(rootId, t('cmd.config.not_admin', undefined, loc));
     return;

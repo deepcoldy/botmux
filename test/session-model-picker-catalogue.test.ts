@@ -413,8 +413,10 @@ it('内层配置持续变化超过预算时返回 null（不返回未验证的�
   });
 
   const data = await defaultModelPickerData(app);
-  // 内层预算 4 次；旧的无界 for(;;) 会让本测试超时，旧的“返回 last”会泄漏混合代际。
-  expect(calls).toBe(4);
+  // 有界终止即可：调用次数不超过内层预算（不钉死具体次数，避免复制内部常量）；
+  // 旧的无界 for(;;) 会让本测试超时。
+  expect(calls).toBeGreaterThan(0);
+  expect(calls).toBeLessThanOrEqual(4);
   expect(data).toBeNull();
 });
 

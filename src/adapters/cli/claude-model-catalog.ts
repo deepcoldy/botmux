@@ -30,6 +30,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expandHomePath } from '../../utils/working-dir.js';
+import { CLI_MODEL_CHOICES } from './model-choices.js';
 
 /** 缓存相对 CLI 数据根（`~/.claude` 或 `CLAUDE_CONFIG_DIR`）的目录。 */
 const CATALOG_SUBDIR = join('cache', 'model-catalog');
@@ -498,7 +499,13 @@ export async function detectClaudeModels(
     if (hasExplicitBaseOverride) return viaEndpoint;
 
     const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
-    return picker ? mergeUniqueModels(picker.models, discovered) : discovered;
+    if (picker) {
+      // append 语义（replaceBuiltInOptions=false）：自定义项补充内置候选。
+      // 端点与官方缓存都不可用时，以项目维护的静态内置表为基础合并，避免非空
+      // 自定义 live 被上层当成完整目录而丢掉内置模型；显式 replace 已在前面短路。
+      return mergeUniqueModels(picker.models, discovered ?? CLI_MODEL_CHOICES['claude-code']);
+    }
+    return discovered;
   } catch {
     return null;
   }

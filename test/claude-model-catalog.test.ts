@@ -545,7 +545,8 @@ describe('detectClaudeModels — settings.json modelPicker 探测与隔离', () 
       'claude-sonnet-5-5',
     ]);
 
-    // 端点与官方缓存都缺失时：仍保留自定义项
+    // 端点与官方缓存都缺失时：append 语义下自定义项在前，并保留静态内置候选
+    // （非空自定义 live 不能被当成完整目录而丢掉内置模型）。
     const pickerOnlyRoot = tempRoot();
     writeFileSync(join(pickerOnlyRoot, 'settings.json'), JSON.stringify({
       modelPicker: {
@@ -554,6 +555,8 @@ describe('detectClaudeModels — settings.json modelPicker 探测与隔离', () 
     }));
     expect(await detectClaudeModels({ env: {}, configDir: pickerOnlyRoot, fetchImpl: failFetch })).toEqual([
       'agent-plan:0:glm-5-4-261123',
+      'fable', 'opus', 'sonnet', 'haiku',
+      'claude-fable-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5-20251001',
     ]);
   });
 
