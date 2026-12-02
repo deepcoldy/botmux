@@ -28,7 +28,7 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-const linkRefRuntime = vi.hoisted(() => ({ current: undefined as any }));
+const linkRefRuntime = { current: undefined as any };
 vi.mock('../src/services/link-ref-runtime.js', () => ({
   getLinkRefRuntime: () => linkRefRuntime.current,
 }));

@@ -58,6 +58,7 @@ describe('daemon discovery', () => {
       bootInstanceId,
       workflowIpcProtocol: 'v1',
       dispatchLaunchIpcProtocol: 'v1',
+      dispatchLaunchTopicStartProtocol: 'v1',
       botName: 'codex-loopy',
       cliId: 'codex',
       pid: 123,
@@ -70,6 +71,7 @@ describe('daemon discovery', () => {
       bootInstanceId,
       workflowIpcProtocol: 'v1',
       dispatchLaunchIpcProtocol: 'v1',
+      dispatchLaunchTopicStartProtocol: 'v1',
       botName: 'codex-loopy',
       cliId: 'codex',
     })]);
@@ -92,6 +94,7 @@ describe('daemon discovery', () => {
     expect(listOnlineDaemons()[0]).not.toHaveProperty('botmuxVersion');
     // An older daemon never claims to apply a workflow run's working dir.
     expect(listOnlineDaemons()[0]).not.toHaveProperty('workflowNodeWorkingDir');
+    expect(listOnlineDaemons()[0]).not.toHaveProperty('dispatchLaunchTopicStartProtocol');
   });
 
   it('reports transport state from the live PID and does not retain a retired client', () => {

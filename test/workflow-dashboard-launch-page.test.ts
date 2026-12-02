@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 
-const confirmAnswer = vi.hoisted(() => ({ value: true }));
+const confirmAnswer = { value: true };
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: async () => confirmAnswer.value }));
 
 import {
