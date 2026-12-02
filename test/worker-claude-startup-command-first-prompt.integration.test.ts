@@ -41,7 +41,8 @@ import { killPrivateTmuxServer } from '../scripts/test-process-reaper.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
@@ -117,8 +118,15 @@ const submit = () => {
   render();
 };
 const onData = buf => {
-  const s = buf.toString('utf8');
+  let s = buf.toString('utf8');
   ev({ kind: 'chunk', text: s });
+  // A separately typed backslash precedes this Enter, even when the stream
+  // batches that Enter with the next line. Consume the soft newline first.
+  if (s.startsWith('\\r') && composer.endsWith('\\\\')) {
+    composer = composer.slice(0, -1) + '\\n';
+    s = s.slice(1);
+    if (!s) { render(); return; }
+  }
   // Ink paste burst: Enter that arrives together with other bytes is a newline.
   if (s.length > 1 && s.includes('\\r')) {
     composer += s.replace(/\\r/g, '\\n');
@@ -158,6 +166,35 @@ setInterval(() => {
 }, 100);
 setInterval(() => {}, 1000);
 `;
+
+describe('startup fake CLI consumes a byte stream rather than write packets', () => {
+  function inputStream() {
+    const events: FakeEvent[] = [];
+    const fs = { readFileSync: () => JSON.stringify({ events: 'events', transcript: 'transcript', pidFile: 'pid' }),
+      writeFileSync: vi.fn(), mkdirSync: vi.fn(), existsSync: () => false,
+      appendFileSync: (path: string, line: string) => { if (path === 'events') events.push(JSON.parse(line)); } };
+    const input = runInNewContext(FAKE_CLAUDE.replace('#!/usr/bin/env node', '').replace('__CONFIG__', '"config"') + '\nonData;', {
+      require: (id: string) => id === 'node:fs' ? fs : { dirname: () => '.' },
+      process: { argv: [], pid: 123, stdin: { setRawMode: vi.fn(), on: vi.fn() }, stdout: { write: vi.fn() } },
+      setTimeout: vi.fn(), setInterval: vi.fn(), clearInterval: vi.fn(),
+    }) as (chunk: Buffer) => void;
+    return { input: (text: string) => input(Buffer.from(text)), events };
+  }
+
+  it('accepts a soft-newline Enter coalesced with the following line after a separate backslash', () => {
+    const h = inputStream();
+    for (const chunk of ['first line', '\\', '\rsecond line', '\r']) h.input(chunk);
+    expect(h.events.filter(event => event.kind === 'paste')).toEqual([]);
+    expect(h.events.filter(event => event.kind === 'submit').map(event => event.text)).toEqual(['first line\nsecond line']);
+  });
+
+  it('still holds a cold backlog containing command and prompt Enters as a paste burst', () => {
+    const h = inputStream();
+    h.input('/effort xhigh\rfirst question\r');
+    expect(h.events.filter(event => event.kind === 'paste')).toHaveLength(1);
+    expect(h.events.filter(event => event.kind === 'submit')).toEqual([]);
+  });
+});
 
 interface Scenario {
   name: string;
