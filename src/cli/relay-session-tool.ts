@@ -154,7 +154,7 @@ export function materializeRelayedAttachments(
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
       const match = typeof item.path === 'string' ? byPlaceholder.get(item.path) : undefined;
-      if (!match) continue;
+      if (!match || !('dataBase64' in match.att)) continue;
       const safe = basename(String(match.att.name ?? '')).replace(/^\.+/, '').slice(0, 200) || 'attachment';
       const path = join(dir, `${match.index}-${safe}`);
       const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);

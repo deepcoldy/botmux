@@ -34,7 +34,10 @@ export const CURSOR_PLUGIN_DIR = join(homedir(), '.botmux', 'cursor-plugin');
  *  split-live. */
 export const cursorBridgeSpec: StructuredBridgeSpec = {
   drain(path, offset, ctx) {
-    const result = drainCursorTranscript(path, offset);
+    // Adopt mode changes the sentinel contract: the adopted CLI is
+    // botmux-unaware and a leading BOTMUX_NOTHING_TO_SEND is content, so the
+    // reader must not apply the sentinel-prefix leak strip (rule 1).
+    const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true });
     if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
     let input = (ctx.state as { input?: CodexBridgeEvent['softNewlineInput'] } | undefined)?.input;
     for (const event of result.events) {
