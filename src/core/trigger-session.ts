@@ -2954,8 +2954,13 @@ async function dispatchSessionTurn(
           else delete pending.awaitingWorkerAdmission;
         },
         onHostMemoryAdmissionRejected(turnId) {
+          // The rejection is authoritative for THIS exact pre-spawn fork
+          // (worker-pool only invokes it on a rejection outcome, before this
+          // fork spawns). A live session worker may belong to a LATER sibling
+          // turn that reused the virtual session during the marginal reclaim
+          // window; it must not swallow this trigger's turn-scoped terminal.
           if (turnId !== triggerId
-            || newDs.session.status !== 'active' || (newDs.worker && !newDs.worker.killed)
+            || newDs.session.status !== 'active'
             || activeBySessionId(deps.activeSessions, session.sessionId) !== newDs) return;
           const pending = newDs.asyncTriggerResults?.get(triggerId);
           if (pending?.status !== 'pending') return;

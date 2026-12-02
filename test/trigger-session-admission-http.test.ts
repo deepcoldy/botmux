@@ -203,3 +203,34 @@ it('the previous refused lease does not retire a session that completed a later 
   expect(await poll(sessionId, rejected.body.triggerId)).toMatchObject({ status: 200, body: { state: 'failed', terminalErrorCode: 'host_memory_admission_rejected' } });
   expect(await poll(sessionId, laterId)).toMatchObject({ status: 200, body: { state: 'completed' } });
 });
+
+it('a sibling turn that wins a live worker during the marginal defer window does not swallow the fresh rejection', async () => {
+  // Overlap probe: trigger A is a fresh virtual HTTP async turn that lands in
+  // the marginal band and enters the 2s reclaim/recheck window. Before the
+  // recheck, a second distinct turn B is posted to the same sessionId and its
+  // admission check passes, so B spawns a live worker on the shared ds. A's
+  // recheck still rejects; A's turn-exact terminal must still be published even
+  // though ds.worker now belongs to B (the rejected turn never spawned).
+  const { onMemoryAdmissionBlocked, post, poll } = await startFixture();
+  const childB = fakeWorker();
+  const spawn = vi.fn(() => childB);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900)) // A initial check: marginal -> defer
+    .mockReturnValueOnce(memoryAvailable(8192)) // B follow-up check: allowed -> spawn
+    .mockReturnValue(memoryAvailable(1024)); // A recheck after wait: hard rejection
+  const rejected = await post('race-a-key');
+  const { sessionId } = rejected.body.target;
+  const triggerA = rejected.body.triggerId;
+  expect(rejected).toMatchObject({ status: 200, body: { action: 'queued' } });
+  const later = await post('race-b-key', sessionId);
+  expect(later).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 5000 });
+  await vi.waitFor(() => expect(onMemoryAdmissionBlocked).toHaveBeenCalledOnce(), { timeout: 8000 });
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, triggerA);
+    expect(read).toMatchObject({ status: 200, body: { state: 'failed', terminalErrorCode: 'host_memory_admission_rejected' } });
+  }, { timeout: 6000, interval: 300 });
+  expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result.status).toBe('failed');
+  expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+});
