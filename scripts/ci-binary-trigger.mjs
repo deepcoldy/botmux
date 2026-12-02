@@ -85,6 +85,8 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'scripts/ci-net-retry.mjs',
       'scripts/ci-binary-trigger.mjs',
       'scripts/sign-macos-cli-binaries.sh',
+      'scripts/release-native-macos-desktop.sh',
+      'scripts/prepare-macos-desktop-binaries.sh',
       'scripts/botmux-launcher.sh',
       'scripts/postinstall-bin.mjs',
       'scripts/install-path-entry.mjs',
@@ -94,7 +96,9 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'scripts/clean-dist.mjs',
       'scripts/zcode-provider-helper.mjs',
     ]),
-    prefixes: Object.freeze([]),
+    prefixes: Object.freeze([
+      'src/desktop/native/',
+    ]),
     patterns: Object.freeze([
       /^scripts\/build-.*\.(?:mjs|sh)$/,
       /^scripts\/smoke-.*\.(?:mjs|sh|ts)$/,
