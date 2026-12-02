@@ -8,6 +8,7 @@ export interface DispatchArgs {
   briefFile?: string;
   chatId?: string;
   repo?: string;
+  startIn?: string;
   model?: string;
   reasoningEffort?: string;
   into?: string;
@@ -38,7 +39,7 @@ export type DispatchArgsResult =
   | { ok: false; errorCode: DispatchArgsErrorCode; error: string; option?: string };
 
 const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
-  'sessionId' | 'title' | 'brief' | 'briefFile' | 'chatId' | 'repo' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
+  'sessionId' | 'title' | 'brief' | 'briefFile' | 'chatId' | 'repo' | 'startIn' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
   | 'taskId' | 'taskUrl' | 'kind'
 >>([
   ['--session-id', 'sessionId'],
@@ -47,6 +48,7 @@ const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
   ['--brief-file', 'briefFile'],
   ['--chat-id', 'chatId'],
   ['--repo', 'repo'],
+  ['--start-in', 'startIn'],
   ['--into', 'into'],
   ['--session-mode', 'sessionMode'],
   ['--result-delivery', 'resultDelivery'],
@@ -130,7 +132,7 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
       }
       if (equals < 0) index += 1;
       if (singletonKey) {
-        if ((singletonKey === 'model' || singletonKey === 'reasoningEffort')
+        if ((singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
             && value[singletonKey] !== undefined) {
           return fail('DUPLICATE_OPTION', `${flag} may only be specified once`, flag);
         }
