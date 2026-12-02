@@ -26,7 +26,7 @@ import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '..
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
-import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
+import { claudeConfigIdentity, readClaudeProbeSnapshot } from '../adapters/cli/claude-model-catalog.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
@@ -198,14 +198,22 @@ async function detectModelCatalogWith(
     if (opt.key !== 'aiden-x-codex' && opts?.supportsModelDiscovery?.(opt.cliId) === false) {
       return null;
     }
+    // Claude：建立 operation 前同源读取一次 settings 快照——缓存身份取快照自带
+    // 的 identity，快照经 adapterProbeOptions 传给探测器复用，保证缓存键与
+    // adapter 实际使用的配置代际一致（配置回滚时不会把 A 代际结果缓存到 B 键）。
+    const claudeSnapshot = opt.cliId === 'claude-code'
+      ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
+      : null;
     // 配置文件身份在建立早期 operation 去重键前计算一次，缓存键与在途去重共用。
     // 否则探测在途时 settings/config 被修改，后到的请求会命中同一个 pendingOperation，
     // 拿到变更前配置的结果——配置指纹原本只保护完成后的 cache lookup。
     const configIdentity = isCodexReasoningCliId(opt.cliId)
       ? codexConfigIdentity(probeEnv ?? process.env)
-      : opt.cliId === 'claude-code'
-        ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-        : '';
+      : claudeSnapshot
+        ? claudeSnapshot.identity
+        : opt.cliId === 'claude-code'
+          ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+          : '';
     const operationKey = `operation:${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${opt.key === 'aiden-x-codex' ? 'aiden' : executable ?? ''}\0cfg:${configIdentity}${isolated ? '\0isolated' : ''}`;
     const pendingOperation = inFlight.get(operationKey);
     if (pendingOperation) return pendingOperation;
@@ -257,6 +265,7 @@ async function detectModelCatalogWith(
                 ? { settingsEnv: opts.probeSettingsEnv }
                 : {}),
               ...(isolated ? { isolatedEnv: true } : {}),
+              ...(claudeSnapshot ? { claudeSettingsSnapshot: claudeSnapshot } : {}),
             };
             const models = opt.key === 'aiden-x-codex'
               ? await (isolated && opts?.probeEnv ? aidenDetector(opts.probeEnv) : aidenDetector())

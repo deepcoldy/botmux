@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModelCatalog } from '../src/services/model-catalog.js';
-import { detectClaudeModels } from '../src/adapters/cli/claude-model-catalog.js';
+import { detectClaudeModels, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
 
 const fsState = vi.hoisted(() => ({
   realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
@@ -98,6 +98,39 @@ describe('Claude settings 缓存边界（R4）', () => {
       expect(settingsReads).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('detectClaudeModels 使用上层注入的同一 settings 快照，不按磁盘当前代际重读', async () => {
+    const diskRoot = tempRoot();
+    writeFileSync(join(diskRoot, 'settings.json'), JSON.stringify({
+      modelPicker: { options: [{ model: 'model-b' }] },
+      env: { ANTHROPIC_BASE_URL: 'http://gw-b.example', ANTHROPIC_AUTH_TOKEN: 'tok-b' },
+    }));
+    const snapRoot = tempRoot();
+    writeFileSync(join(snapRoot, 'settings.json'), JSON.stringify({
+      modelPicker: { options: [{ model: 'model-a' }] },
+      env: { ANTHROPIC_BASE_URL: 'http://gw-a.example', ANTHROPIC_AUTH_TOKEN: 'tok-a' },
+    }));
+    const injected = readClaudeSettingsSnapshot(snapRoot);
+    const fetchImpl = vi.fn(async (url: unknown) => ({
+      ok: true,
+      text: async () => JSON.stringify({
+        data: [{ id: String(url).includes('gw-b') ? 'endpoint-b' : 'endpoint-a' }],
+      }),
+    })) as unknown as typeof fetch;
+    try {
+      const models = await detectClaudeModels({
+        configDir: diskRoot,
+        fetchImpl,
+        claudeSettingsSnapshot: injected,
+      } as Parameters<typeof detectClaudeModels>[0]);
+      // 结果必须跟随注入的第一代快照（model-a + gw-a），而不是磁盘上的第二代 B。
+      expect(models).toEqual(['model-a', 'endpoint-a']);
+      expect(injected.identity).toContain(snapRoot);
+    } finally {
+      rmSync(diskRoot, { recursive: true, force: true });
+      rmSync(snapRoot, { recursive: true, force: true });
     }
   });
 });

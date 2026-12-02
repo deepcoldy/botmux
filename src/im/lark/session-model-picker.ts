@@ -160,12 +160,20 @@ async function resolvedPickerModels(
     : null;
   const config = getBot(appId).config;
   const current = context(config);
+  // 探测在途时配置可能变化（例如管理员开启 readIsolation，使共享 probe 上下文
+  // 对当前配置判定禁探）。await 后用同一个 modelCatalogProbeContext 对当前配置
+  // 重新判定可探测性；禁探或身份变化时丢弃旧 live 结果，回退静态候选。
+  const currentProbe = modelCatalogProbeContext(
+    launch.key,
+    current.matchesBot ? config : undefined,
+    process.env,
+  );
   const useConfigured = pickerUsesBotModels(config, current.matchesBot);
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   if (useConfigured && config.customModelsOnly) return custom.filter(accepts);
   const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot
-    && launch.configDir === current.configDir && current.canProbe;
+    && launch.configDir === current.configDir && current.canProbe && currentProbe.canProbe;
   const models = mergeModelChoices(staticModelChoices(current.key), compatible ? live : null).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]

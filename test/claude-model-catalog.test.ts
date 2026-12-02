@@ -380,6 +380,29 @@ describe('detectClaudeModels（优先级：端点 → 目录 → null）', () =>
     expect(seen.authorization).toBe('Bearer b-token');
   });
 
+  it('无 bot overlay 时用户 settings env 覆盖继承 env（生产入口 fetch 断言）', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'https://from-settings', ANTHROPIC_AUTH_TOKEN: 's-token' },
+    }));
+    const seen: { url?: string; authorization?: string } = {};
+    const fetchImpl = vi.fn(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+      seen.url = String(url);
+      seen.authorization = init?.headers?.authorization;
+      return { ok: true, text: async () => JSON.stringify({ data: [{ id: 'endpoint-model' }] }) };
+    }) as unknown as typeof fetch;
+
+    const models = await detectClaudeModels({
+      env: { ANTHROPIC_BASE_URL: 'https://inherited', ANTHROPIC_AUTH_TOKEN: 'i-token' },
+      configDir: root,
+      fetchImpl,
+    });
+
+    expect(models).toEqual(['endpoint-model']);
+    expect(seen.url).toBe('https://from-settings/v1/models');
+    expect(seen.authorization).toBe('Bearer s-token');
+  });
+
   it('端点成功时优先用端点，不读目录', async () => {
     const root = tempRoot();
     writeCatalog(root, 'published-a.json', catalogDocument([{ id: 'claude-opus-5-5' }]));

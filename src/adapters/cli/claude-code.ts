@@ -1085,6 +1085,7 @@ export function createClaudeCodeAdapter(pathOverride?: string, configDir?: strin
       settingsEnv: options?.settingsEnv,
       allowImplicitConfigRoot: options?.allowImplicitConfigRoot,
       configDir,
+      claudeSettingsSnapshot: options?.claudeSettingsSnapshot,
     }),
   }, pathOverride ?? 'claude');
 }

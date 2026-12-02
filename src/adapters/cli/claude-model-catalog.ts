@@ -198,15 +198,6 @@ export interface ClaudeModelPickerConfig {
   readonly replaceBuiltInOptions: boolean;
 }
 
-/** 读取 `<root>/settings.json` 顶层对象；缺失或损坏时 fail-soft 返回 null。 */
-function readSettingsJson(root: string): Record<string, unknown> | null {
-  try {
-    return parseJsonRecord(readFileSync(join(root, 'settings.json'), 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 从 `settings.json` 顶层对象中提取 `modelPicker.options`（非空 `model`，保序去重）
  * 与 `replaceBuiltInOptions`。缺少有效模型项时返回 null（调用方回退既有逻辑）。
@@ -278,16 +269,29 @@ function mergeUniqueModels(...lists: readonly (readonly string[] | null | undefi
 // ─── 端点探测（bot 实际指向的 Anthropic 兼容网关）─────────────────────────────
 
 /**
- * 一次探测内对 `<root>/settings.json` 的不可变快照：picker 配置与 env 块
- * 必须派生自同一次读取，避免两次读取之间文件被替换而拼出新旧混合的结果。
+ * 一次探测内对 `<root>/settings.json` 的不可变快照：picker 配置、env 块与
+ * 缓存身份都派生自同一次文件读取，避免两次读取之间文件被替换而拼出新旧混合
+ * 的结果，也保证上层缓存键身份与 adapter 实际使用的配置代际同源。
  */
-interface ClaudeSettingsSnapshot {
+export interface ClaudeSettingsSnapshot {
   readonly picker: ClaudeModelPickerConfig | null;
   readonly env: Record<string, string>;
+  /** 与本次快照同一次读取得到的缓存身份（root:size:mtimeMs:sha256）。 */
+  readonly identity: string;
 }
 
-function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
-  const parsed = readSettingsJson(root);
+export function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
+  const settingsPath = join(root, 'settings.json');
+  let raw: string | null = null;
+  let stat: ReturnType<typeof statSync> | null = null;
+  try {
+    raw = readFileSync(settingsPath, 'utf8');
+    stat = statSync(settingsPath);
+  } catch {
+    raw = null;
+    stat = null;
+  }
+  const parsed = raw === null ? null : parseJsonRecord(raw);
   const env: Record<string, string> = {};
   const rawEnv = parsed?.env;
   if (isRecord(rawEnv)) {
@@ -295,7 +299,27 @@ function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
       if (typeof value === 'string') env[key] = value;
     }
   }
-  return { picker: parseClaudeModelPicker(parsed), env };
+  const identity = stat && raw !== null
+    ? `${root}:${stat.size}:${stat.mtimeMs}:${createHash('sha256').update(raw).digest('hex')}`
+    : `${root}:absent`;
+  return { picker: parseClaudeModelPicker(parsed), env, identity };
+}
+
+/**
+ * 供上层缓存层在一次探测内同源取得配置身份与 settings 快照；
+ * 配置根无法解析或发生意外错误时返回 null（调用方回退到独立身份计算）。
+ */
+export function readClaudeProbeSnapshot(
+  env?: NodeJS.ProcessEnv,
+  configDir?: string,
+  allowImplicitConfigRoot = true,
+): ClaudeSettingsSnapshot | null {
+  try {
+    const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
+    return root ? readClaudeSettingsSnapshot(root) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 从 bot 环境里取探测目标；没有 base override 或没有凭据时返回 null。 */
@@ -460,6 +484,9 @@ export async function detectClaudeModels(
     /** False excludes an implicit ~/.claude root; explicit configDir still works. */
     allowImplicitConfigRoot?: boolean;
     fetchImpl?: FetchImpl;
+    /** 上层缓存层为本次探测代际已读取的 settings 快照；提供时直接复用，
+     *  不再自行读文件，保证缓存键身份与探测实际使用的配置同源。 */
+    claudeSettingsSnapshot?: ClaudeSettingsSnapshot;
   } = {},
 ): Promise<readonly string[] | null> {
   try {
@@ -473,8 +500,9 @@ export async function detectClaudeModels(
     })[0];
 
     // 整个探测只读一次 settings.json：picker 与端点 env 都派生自同一不可变
-    // 快照，防止两次读取之间配置被替换而混合两代模型/网关。
-    const snapshot = root ? readClaudeSettingsSnapshot(root) : null;
+    // 快照，防止两次读取之间配置被替换而混合两代模型/网关。上层缓存层注入
+    // 快照时（model-catalog 的同源缓存身份）直接复用，不再读盘。
+    const snapshot = options.claudeSettingsSnapshot ?? (root ? readClaudeSettingsSnapshot(root) : null);
 
     // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
     // 不能让宿主 settings.json 的 modelPicker 或官方磁盘目录污染网关 bot。

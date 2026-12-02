@@ -219,6 +219,9 @@ describe('detectModels（live 探测，fail-soft）', () => {
         resolveExecutable: () => '/virtual/claude',
         probeEnv: overlay,
         probeSettingsEnv: overlay,
+        // 与 adapterFactory 闭包的 configDir 同源（生产三个调用方均同时传
+        // probeConfigDir 与工厂 configDir）；缓存身份与探测快照必须同一根。
+        probeConfigDir: root,
         adapterFactory: () => createClaudeCodeAdapter('/virtual/claude', root),
       });
       expect(models).toEqual(['bot-gateway-model']);
@@ -339,6 +342,33 @@ describe('detectModels（live 探测，fail-soft）', () => {
       // 第二次请求必须按新配置独立探测，而不是加入第一次的旧 operation 共享 model-a。
       expect(secondModels).toEqual(['replacement-b']);
       expect(probeCalls).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('claude 探测把与缓存身份同源的 settings 快照传给 adapter', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-catalog-snapshot-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'snap-model' }] },
+    }));
+    let captured: { identity?: string; picker?: { models?: string[] } } | undefined;
+    const catalog = createModelCatalog();
+    try {
+      const models = await catalog.detectModels('claude-code', {
+        probeConfigDir: root,
+        runtimeExecutable: '/virtual/claude',
+        resolveExecutable: () => '/virtual/claude',
+        adapterFactory: () => ({
+          detectModels: async (opts: { claudeSettingsSnapshot?: { identity?: string; picker?: { models?: string[] } } }) => {
+            captured = opts?.claudeSettingsSnapshot;
+            return ['snap-model'];
+          },
+        }) as any,
+      });
+      expect(models).toEqual(['snap-model']);
+      expect(captured?.identity).toContain(root);
+      expect(captured?.picker?.models).toEqual(['snap-model']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

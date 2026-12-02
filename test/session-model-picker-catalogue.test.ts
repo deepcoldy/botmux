@@ -278,3 +278,30 @@ it('探测 pending 期间管理员切换 cliConfigDir 时，默认卡片不串�
   // 正对照：当前 key 的静态候选仍正常渲染，证明是旧结果被隔离而非整条选择器失败。
   expect(values).toContain('static-model');
 });
+
+it('探测 pending 期间共享 probe 上下文变为禁探（如开启 readIsolation）时丢弃旧目录结果', async () => {
+  bot.cliId = 'claude-code';
+  bot.cliConfigDir = '/profiles/profile-a';
+  bot.customModels = undefined;
+  bot.model = undefined;
+  sharedProbeCanRun = true;
+
+  let resolveProbe: (models: string[]) => void = () => {};
+  let markStarted: () => void = () => {};
+  const probeStarted = new Promise<void>(resolve => { markStarted = resolve; });
+  detectModelsMock.mockImplementation(() => new Promise<string[]>(resolve => {
+    resolveProbe = resolve;
+    markStarted();
+  }));
+
+  const pending = defaultModelChoices(app);
+  await probeStarted;
+
+  // 探测在途：管理员开启 readIsolation，共享 modelCatalogProbeContext 对当前配置变为禁探。
+  sharedProbeCanRun = false;
+  resolveProbe(['profile-a-model']);
+
+  const models = await pending;
+  expect(models).not.toContain('profile-a-model');
+  expect(models).toContain('static-model');
+});
