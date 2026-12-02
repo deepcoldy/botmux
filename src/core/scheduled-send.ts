@@ -8,7 +8,7 @@ import type { ScheduleAuthorityRecord } from '../services/schedule-authority-sto
 
 type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
 
-export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | undefined;
+export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
 
 export function scheduledSessionRun(session: ScheduleSession | undefined, turnId: string | undefined): Session['scheduledRun'] {
   if (!session || !turnId) return;

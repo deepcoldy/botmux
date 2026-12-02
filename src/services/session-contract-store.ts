@@ -730,8 +730,9 @@ export class SessionContractStore {
   }
   /** The live CLI of `from` became `to` without restarting. Attempts already
    * bound to `from` keep running in that process and stay on their runtime. */
-  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef): void {
-    this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef, checkpoint = false): void {
+    if (checkpoint) this.saveVersionedEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+    else this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
   }
   /** Runtimes the live CLI of `from` became through `worker`'s in-process continuations, in order. */
   continuedRuntimes(ref: ContractSessionRef, from: RuntimeRef, worker: WorkerRef): RuntimeRef[] {
