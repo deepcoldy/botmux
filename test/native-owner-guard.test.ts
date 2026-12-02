@@ -188,32 +188,47 @@ setInterval(() => {}, 1000);
     expect(match).not.toBeNull();
     const script = match![1]!.replace(/\\\$/g, '$');
 
-    const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', '/bin/sh', '-c', 'sleep 1.4; echo SURVIVED'], {
-      cwd: '/tmp',
-      env: {
-        PATH: '/usr/bin:/bin',
-        TMOUT: '1',
-        SHELLOPTS: 'errexit:nounset',
-        'BASH_FUNC_read%%': '() { return 1; }',
-      },
-      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
-      detached: true,
-    });
-    if (child.pid) cleanupPids.push(child.pid);
-    const guard = child.stdio[3];
-    guard?.on('error', () => {});
-    child.once('exit', () => guard?.destroy());
+    const runBash = async (nativeScript: string): Promise<{ code: number | null; stdout: string; pid: number }> => {
+      const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', '/bin/sh', '-c', nativeScript], {
+        cwd: '/tmp',
+        env: {
+          PATH: '/usr/bin:/bin',
+          TMOUT: '1',
+          SHELLOPTS: 'errexit:nounset',
+          'BASH_FUNC_read%%': '() { return 1; }',
+        },
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+        detached: true,
+      });
+      if (child.pid) cleanupPids.push(child.pid);
+      const guard = child.stdio[3];
+      guard?.on('error', () => {});
+      child.once('exit', () => guard?.destroy());
 
-    let stdout = '';
-    child.stdout.on('data', d => { stdout += d.toString(); });
-    child.stdin.end();
+      let stdout = '';
+      child.stdout.on('data', d => { stdout += d.toString(); });
+      child.stderr.resume();
+      child.stdin.end();
 
-    const code = await new Promise<number | null>((resolveExit, rejectExit) => {
-      child.once('error', rejectExit);
-      child.once('close', resolveExit);
-    });
-    expect(code).toBe(0);
-    expect(stdout.trim()).toBe('SURVIVED');
+      const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', resolveExit);
+      });
+      return { code, stdout, pid: child.pid! };
+    };
+
+    const survived = await runBash('sleep 1.4; echo SURVIVED');
+    expect(survived.code).toBe(0);
+    expect(survived.stdout.trim()).toBe('SURVIVED');
+
+    // Bash exports and rewrites SHELLOPTS when `set` changes shell options. The
+    // wrapper must not strip errexit/nounset from the native environment, and a
+    // non-zero native wait must still reap the guard before the leader exits.
+    const failed = await runBash('printf "native SHELLOPTS=%s\\n" "$SHELLOPTS"; exit 7');
+    expect(failed.code).toBe(7);
+    expect(failed.stdout).toMatch(/SHELLOPTS=.*errexit/);
+    expect(failed.stdout).toMatch(/SHELLOPTS=.*nounset/);
+    expect(() => process.kill(-failed.pid, 0)).toThrow();
   }, 10_000);
 
   it('produces zero forks while alive and ignores non-fatal signals (SIGWINCH, SIGSTOP/SIGCONT)', async () => {
