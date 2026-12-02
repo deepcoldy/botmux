@@ -40708,9 +40708,18 @@ async function spawnCliBody(
         log(`[credentials-source] copied ${Object.keys(credentialSourceFiles).join(', ')} from ${credentialSourceDir}`);
       }
     };
-    if (credentialSourceFiles) {
-      // Lock lives in the worker data dir, outside the sandbox's reach.
-      const provisionLock = join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`);
+    if (credentialSourceFiles || isAtomcode) {
+      // Locks live in the worker data dir, outside the sandbox's reach. AtomCode
+      // serializes the complete host-read -> isolated-write section per actual
+      // bot/assistant home, so an older cold spawn cannot overwrite a newer
+      // credential merely because it finishes later.
+      const provisionLock = credentialSourceFiles
+        ? join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`)
+        : join(
+            config.session.dataDir,
+            'atomcode-provision',
+            `${createHash('sha256').update(canonicalPathNearest(botHome)).digest('hex')}.provision`,
+          );
       mkdirSync(dirname(provisionLock), { recursive: true, mode: 0o700 });
       withFileLockSync(provisionLock, provisionBotHome);
     } else {

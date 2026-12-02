@@ -8,13 +8,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
 import { ASSISTANT_NO_REFRESH_TOKEN } from '../src/core/assistant-mode.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnNodeTsScript, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const sandboxRuntime = (() => {
   if (process.platform === 'linux') {
@@ -747,4 +748,95 @@ describe('AtomCode worker read-isolation integration', () => {
     expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "daemon-custom-model"\n');
     expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
   }, 30_000);
+
+  it.skipIf(!sandboxRuntime)(
+    'fails closed at the per-home lock without reading host auth while another process holds it',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-provision-lock-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_lock';
+      const botHome = join(botmuxHome, 'bots', appId);
+      const hostAtomcode = join(home, '.atomcode');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(botHome, { recursive: true });
+      mkdirSync(hostAtomcode, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      writeFileSync(join(hostAtomcode, 'auth.toml'), 'access_token = "locked-at"\n', { mode: 0o600 });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-lock.json');
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(hostAtomcode, 'sessions')]);
+
+      const lockDir = join(dataDir, 'atomcode-provision');
+      mkdirSync(lockDir, { recursive: true });
+      const lockName = createHash('sha256').update(realpathSync(botHome)).digest('hex');
+      const lockPath = join(lockDir, `${lockName}.provision`);
+      const readyPath = join(root, 'holder-ready');
+      const releasePath = join(root, 'holder-release');
+      const fileLockUrl = new URL('../src/utils/file-lock.js', import.meta.url).href;
+      let holderLogs = '';
+      const holder = spawnTsEvalWithRepoImports(`
+        import { existsSync, writeFileSync } from 'node:fs';
+        import { withFileLockSync } from ${JSON.stringify(fileLockUrl)};
+        withFileLockSync(${JSON.stringify(lockPath)}, () => {
+          writeFileSync(${JSON.stringify(readyPath)}, 'ready');
+          const gate = new Int32Array(new SharedArrayBuffer(4));
+          while (!existsSync(${JSON.stringify(releasePath)})) Atomics.wait(gate, 0, 0, 10);
+        });
+      `, { env: { ...process.env, NODE_ENV: 'test' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      holder.stdout?.on('data', chunk => { holderLogs += chunk.toString(); });
+      holder.stderr?.on('data', chunk => { holderLogs += chunk.toString(); });
+
+      let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
+      let logs = '';
+      const messages: unknown[] = [];
+      try {
+        await waitForFile(readyPath, holder, () => holderLogs);
+        worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+          cwd: resolve('.'),
+          env: {
+            ...process.env,
+            NODE_ENV: 'test',
+            SESSION_DATA_DIR: dataDir,
+            BOTMUX_SESSION_ID: 'atomcode-provision-lock',
+            HOME: home,
+            BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+          },
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
+        activeWorkers.push(worker);
+        worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+        worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+        worker.on('message', msg => messages.push(msg));
+        worker.send({
+          type: 'init', sessionId: 'atomcode-provision-lock', chatId: 'oc_test', rootMessageId: 'om_root',
+          workingDir: workDir, cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+          larkAppId: appId, larkAppSecret: 'test-secret', sandbox: true,
+        });
+
+        const failureDeadline = Date.now() + 15_000;
+        while (worker.exitCode === null
+          && !messages.some(m => (m as { type?: string })?.type === 'error')
+          && !existsSync(recordPath)
+          && Date.now() < failureDeadline) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+        // The external holder outlasts the worker's bounded lock wait. The
+        // worker must fail closed BEFORE reading/copying host auth or launching
+        // the runner; ordinary unlocked startup is covered by the other tests.
+        expect(existsSync(recordPath), logs).toBe(false);
+        expect(logs).toContain('file-lock timeout waiting for');
+        expect(logs).toContain(`${lockName}.provision.lock`);
+        expect(logs).not.toContain('[atomcode-auth] source=');
+        expect(existsSync(join(botHome, 'atomcode', 'auth.toml'))).toBe(false);
+      } finally {
+        writeFileSync(releasePath, 'release');
+        await killProcessTree(holder);
+      }
+    },
+    30_000,
+  );
 });

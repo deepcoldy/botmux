@@ -344,76 +344,93 @@ function syncAtomcodeAuth(
   const authSrc = join(sourceDir, ATOMCODE_AUTH_FILE);
   const authDstLog = join(pinned.canonicalPath, ATOMCODE_AUTH_FILE);
   const authDstPinned = join(pinned.ioRoot, ATOMCODE_AUTH_FILE);
-  const hostBytes = readHostFile(authSrc);
-  const sourcePresent = Buffer.isBuffer(hostBytes);
-  log(
-    `[atomcode-auth] source=${authSrc} destination=${authDstLog} credential=${sourcePresent ? 'present' : 'missing'}`,
-  );
-  if (hostBytes === 'not_file') {
-    log(`[atomcode-auth] WARN host ${authSrc} is not a regular file; auth.toml not synced`);
-    const st = lstatOrNull(authDstPinned);
-    return st !== null && !st.isSymbolicLink() && st.isFile();
-  }
-  if (!sourcePresent) {
-    const st = lstatOrNull(authDstPinned);
-    return st !== null && !st.isSymbolicLink() && st.isFile();
-  }
 
-  const raw = hostBytes.toString('utf8');
-  const prepared = stripRefreshTokenInCopy ? stripAtomcodeRefreshToken(raw) : raw;
-  const body = prepared.endsWith('\n') ? prepared : `${prepared}\n`;
-
-  let current: string | null = null;
-  let forceReplace = false;
-  let fd: number | undefined;
-  try {
-    const flags = constants.O_RDONLY
-      | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW)
-      | (constants.O_NONBLOCK ?? 0);
-    try {
-      fd = openSync(authDstPinned, flags);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        fd = undefined;
-      } else if (code === 'ELOOP' || code === 'EISDIR') {
-        throw new Error('per-bot AtomCode auth is not a regular file');
-      } else {
-        throw error;
-      }
+  // A worker may have read an older host snapshot by the time another worker
+  // finishes syncing a newer login. Re-read immediately before committing and
+  // restart the whole destination comparison when the source changed. The
+  // worker also holds a per-home lock; this bounded retry additionally covers
+  // direct callers and an operator re-login outside that lock.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const hostBytes = readHostFile(authSrc);
+    const sourcePresent = Buffer.isBuffer(hostBytes);
+    log(
+      `[atomcode-auth] source=${authSrc} destination=${authDstLog} credential=${sourcePresent ? 'present' : 'missing'}`,
+    );
+    if (hostBytes === 'not_file') {
+      log(`[atomcode-auth] WARN host ${authSrc} is not a regular file; auth.toml not synced`);
+      const st = lstatOrNull(authDstPinned);
+      return st !== null && !st.isSymbolicLink() && st.isFile();
+    }
+    if (!sourcePresent) {
+      const st = lstatOrNull(authDstPinned);
+      return st !== null && !st.isSymbolicLink() && st.isFile();
     }
 
-    if (fd !== undefined) {
-      const stat = fstatSync(fd);
-      if (!stat.isFile()) {
-        throw new Error('per-bot AtomCode auth is not a regular file');
-      }
-      if (process.platform !== 'win32' && process.getuid && stat.uid !== process.getuid()) {
-        throw new Error('per-bot AtomCode auth is not owned by the current user');
-      }
-      // Hard links (nlink !== 1) and oversized files (>64 KiB) are replaced
-      // atomically without mutating a shared inode or self-DoSing auth refresh.
-      if (stat.nlink !== 1 || stat.size > MAX_ATOMCODE_AUTH_BYTES) {
-        forceReplace = true;
-      } else {
-        current = readFileSync(fd, 'utf8');
-        if (current.trim() === prepared.trim() && process.platform !== 'win32') {
-          if ((stat.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    const raw = hostBytes.toString('utf8');
+    const prepared = stripRefreshTokenInCopy ? stripAtomcodeRefreshToken(raw) : raw;
+    const body = prepared.endsWith('\n') ? prepared : `${prepared}\n`;
+
+    let current: string | null = null;
+    let forceReplace = false;
+    let fd: number | undefined;
+    try {
+      const flags = constants.O_RDONLY
+        | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW)
+        | (constants.O_NONBLOCK ?? 0);
+      try {
+        fd = openSync(authDstPinned, flags);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          fd = undefined;
+        } else if (code === 'ELOOP' || code === 'EISDIR') {
+          throw new Error('per-bot AtomCode auth is not a regular file');
+        } else {
+          throw error;
         }
       }
-    }
-  } catch (error) {
-    throw new Error(`unsafe per-bot AtomCode auth file: ${(error as Error).message}`);
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* best effort */ }
-    }
-  }
 
-  if (forceReplace || current === null || current.trim() !== prepared.trim()) {
+      if (fd !== undefined) {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) {
+          throw new Error('per-bot AtomCode auth is not a regular file');
+        }
+        if (process.platform !== 'win32' && process.getuid && stat.uid !== process.getuid()) {
+          throw new Error('per-bot AtomCode auth is not owned by the current user');
+        }
+        if (stat.nlink !== 1 || stat.size > MAX_ATOMCODE_AUTH_BYTES) {
+          forceReplace = true;
+        } else {
+          current = readFileSync(fd, 'utf8');
+          if (current.trim() === prepared.trim() && process.platform !== 'win32') {
+            if ((stat.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+          }
+        }
+      }
+    } catch (error) {
+      throw new Error(`unsafe per-bot AtomCode auth file: ${(error as Error).message}`);
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* best effort */ }
+      }
+    }
+
+    const needsWrite = forceReplace || current === null || current.trim() !== prepared.trim();
+    // Even an equal destination only proves it matches OUR snapshot, not the
+    // latest host login. Revalidate before both return and write paths.
+    const latest = readHostFile(authSrc);
+    if (!Buffer.isBuffer(latest)) {
+      throw new Error('host AtomCode auth changed or became unavailable during provisioning');
+    }
+    if (!latest.equals(hostBytes)) {
+      if (attempt === 3) throw new Error('host AtomCode auth changed repeatedly during provisioning');
+      continue;
+    }
+    if (!needsWrite) return true;
     writePinnedFile0600(pinned, ATOMCODE_AUTH_FILE, body, true);
+    return true;
   }
-  return true;
+  throw new Error('host AtomCode auth changed repeatedly during provisioning');
 }
 
 function seedFileOnce(

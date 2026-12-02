@@ -214,6 +214,87 @@ describe('seedIsolatedAtomcodeHome', () => {
     expect(readFileSync(join(isoDir, 'config.toml'), 'utf8')).toBe('model = "bot-custom"\n');
   });
 
+  it('does not overwrite a newer synced credential after an older host read', () => {
+    const root = tmp();
+    const hostDir = join(root, 'host-atomcode');
+    const botHome = join(root, 'bots', 'cli_race');
+    mkdirSync(hostDir, { recursive: true });
+    const hostAuth = join(hostDir, 'auth.toml');
+    writeFileSync(hostAuth, 'access_token = "v1"\n', { mode: 0o600 });
+    let nested = false;
+
+    // A has already read v1 when this log runs. B then publishes v2 before A's
+    // rename; A must re-read/recompare rather than finish with its stale v1.
+    const isolated = seedIsolatedAtomcodeHome({
+      botHome,
+      sourceDir: hostDir,
+      log: message => {
+        if (!nested && message.startsWith('[atomcode-auth] source=')) {
+          nested = true;
+          writeFileSync(hostAuth, 'access_token = "v2"\n', { mode: 0o600 });
+          seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
+        }
+      },
+    });
+
+    expect(nested).toBe(true);
+    expect(readFileSync(join(isolated, 'auth.toml'), 'utf8')).toContain('access_token = "v2"');
+    expect(readFileSync(join(isolated, 'auth.toml'), 'utf8')).not.toContain('access_token = "v1"');
+  });
+
+  it.each(['updated', 'removed'] as const)('revalidates an equal destination when the host is %s after the first read', scenario => {
+    const root = tmp();
+    const hostDir = join(root, 'host-atomcode');
+    const botHome = join(root, 'bots', `cli_equal_${scenario}`);
+    mkdirSync(hostDir, { recursive: true });
+    const hostAuth = join(hostDir, 'auth.toml');
+    writeFileSync(hostAuth, 'access_token = "v1"\n', { mode: 0o600 });
+    seedIsolatedAtomcodeHome({ botHome, sourceDir: hostDir, log: () => {} });
+    let intervened = false;
+
+    const sync = () => seedIsolatedAtomcodeHome({
+      botHome,
+      sourceDir: hostDir,
+      log: message => {
+        if (!intervened && message.startsWith('[atomcode-auth] source=')) {
+          intervened = true;
+          if (scenario === 'updated') writeFileSync(hostAuth, 'access_token = "v2"\n', { mode: 0o600 });
+          else rmSync(hostAuth, { force: true });
+        }
+      },
+    });
+
+    if (scenario === 'updated') {
+      const isolated = sync();
+      expect(readFileSync(join(isolated, 'auth.toml'), 'utf8')).toContain('access_token = "v2"');
+    } else {
+      expect(sync).toThrow(/changed or became unavailable during provisioning/);
+    }
+    expect(intervened).toBe(true);
+  });
+
+  it('fails closed without committing stale auth if the host changes on every retry', () => {
+    const root = tmp();
+    const hostDir = join(root, 'host-atomcode');
+    const botHome = join(root, 'bots', 'cli_churn');
+    mkdirSync(hostDir, { recursive: true });
+    const hostAuth = join(hostDir, 'auth.toml');
+    let version = 0;
+    writeFileSync(hostAuth, `access_token = "v${version}"\n`, { mode: 0o600 });
+
+    expect(() => seedIsolatedAtomcodeHome({
+      botHome,
+      sourceDir: hostDir,
+      log: message => {
+        if (message.startsWith('[atomcode-auth] source=')) {
+          version += 1;
+          writeFileSync(hostAuth, `access_token = "v${version}"\n`, { mode: 0o600 });
+        }
+      },
+    })).toThrow(/changed repeatedly during provisioning/);
+    expect(existsSync(join(botHome, 'atomcode', 'auth.toml'))).toBe(false);
+  });
+
   it('strips refresh_token in assistant mode while keeping access_token', () => {
     const root = tmp();
     const hostDir = join(root, 'host-atomcode');
@@ -443,6 +524,16 @@ describe('AtomCode read-isolation contract wiring', () => {
     scrubSessionCliHomeEnv(tildeCandidate);
     expect('ATOMCODE_HOME' in tildeCandidate).toBe(false);
 
+    // atomcodeDataDir trims before expanding; the scrub must recognize the
+    // same managed value rather than preserving a padded spelling.
+    const paddedCandidate: NodeJS.ProcessEnv = {
+      HOME: '/home/u',
+      SESSION_DATA_DIR: '/home/u/.botmux/data',
+      ATOMCODE_HOME: '  ~/.botmux/bots/cli_a/atomcode  ',
+    };
+    scrubSessionCliHomeEnv(paddedCandidate);
+    expect('ATOMCODE_HOME' in paddedCandidate).toBe(false);
+
     // Leading ~ in SESSION_DATA_DIR is expanded too.
     const tildeDataDir: NodeJS.ProcessEnv = {
       HOME: '/home/u',
@@ -468,6 +559,18 @@ describe('AtomCode read-isolation contract wiring', () => {
     };
     scrubSessionCliHomeEnv(trailingSlash);
     expect('ATOMCODE_HOME' in trailingSlash).toBe(false);
+
+    // atomcodeDataDir expands only '~/', not a backslash variant. A literal
+    // backslash is also an ordinary POSIX filename character, not a separator.
+    const literalBackslash: NodeJS.ProcessEnv = {
+      HOME: '/home/u',
+      SESSION_DATA_DIR: '/home/u/.botmux/data',
+      ATOMCODE_HOME: process.platform === 'win32'
+        ? '~\\.botmux/bots/cli_a/atomcode'
+        : '/home/u/.botmux/bots/cli_a\\atomcode',
+    };
+    scrubSessionCliHomeEnv(literalBackslash);
+    expect(literalBackslash.ATOMCODE_HOME).not.toBeUndefined();
 
     // The predicate itself is exported and root-aware.
     expect(isManagedBotHomeAtomcodePath('~/.botmux/bots/cli_a/atomcode', '/home/u/.botmux/data', '/home/u')).toBe(true);

@@ -548,7 +548,7 @@ export function applySessionOwnerEnv(
  */
 function expandEnvTilde(p: string, home: string): string {
   if (p === '~') return home;
-  if (p.startsWith('~/') || p.startsWith('~\\')) return join(home, p.slice(2));
+  if (p.startsWith('~/')) return join(home, p.slice(2));
   return p;
 }
 
@@ -603,13 +603,15 @@ export function isManagedBotHomeAtomcodePath(
   home?: string,
 ): boolean {
   if (!value) return false;
+  const trimmedValue = value.trim();
+  if (!trimmedValue) return false;
   const effectiveHome = home?.trim() || process.env.HOME?.trim() || homedir();
   const botsRoot = botsRootFromSessionDataDir(sessionDataDir, effectiveHome);
   if (!botsRoot) return false;
 
-  const candidateLexical = resolve(expandEnvTilde(value, effectiveHome));
+  const candidateLexical = resolve(expandEnvTilde(trimmedValue, effectiveHome));
   const candidates = [candidateLexical];
-  const candidateCanonical = canonicalEnvPath(value, effectiveHome);
+  const candidateCanonical = canonicalEnvPath(trimmedValue, effectiveHome);
   if (candidateCanonical !== candidateLexical) candidates.push(candidateCanonical);
 
   const rootLexical = resolve(botsRoot);
@@ -621,7 +623,7 @@ export function isManagedBotHomeAtomcodePath(
     for (const candidate of candidates) {
       const rel = relative(root, candidate);
       if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
-      const parts = rel.split(/[\\/]/).filter(Boolean);
+      const parts = rel.split(sep).filter(Boolean);
       const exactRoot =
         (parts.length === 2
           && parts[1] === 'atomcode'
