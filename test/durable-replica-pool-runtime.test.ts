@@ -599,4 +599,52 @@ describe('durable replica pool runtime', () => {
     expect((await observer.listClusterSnapshot()).replicas).toEqual([]);
     await store.close();
   });
+
+  it('runs periodic GC after gcIntervalMs and preserves its own replica state', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const seeder = createDurableReplicaPoolRegistry({ store, ownerId: 'seeder', now: () => now, ttlMs: 5_000 });
+    await seeder.publishBotNode({
+      replicaId: 'pod-stale',
+      larkAppId: 'cli_gc',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    now = 50_000;
+    const runtime = startDurableReplicaPoolRuntime({
+      store,
+      ownerId: 'live-daemon',
+      replicaId: 'pod-live',
+      larkAppId: 'cli_gc',
+      heartbeatMs: 60_000,
+      ttlMs: 90_000,
+      nodeRetentionMs: 10_000,
+      controlRetentionMs: 10_000,
+      gcIntervalMs: 30_000,
+      now: () => now,
+      sampleMetrics: () => ({ activeSessions: 1, activeTurns: 0 }),
+      onClaimGateChange: () => {},
+    });
+    await runtime.ready;
+
+    // Immediately after startup, periodic GC has not fired yet -> pod-stale still present.
+    expect((await seeder.listClusterSnapshot()).replicas.map(r => r.replicaId).sort())
+      .toEqual(['pod-live', 'pod-stale']);
+
+    // Advance past gcIntervalMs and trigger reconcile -> pod-stale is pruned, pod-live stays online.
+    now = 90_000;
+    await runtime.reconcileNow();
+    const pruneRes = await runtime.pruneNow();
+    expect(pruneRes.supported).toBe(true);
+    const snap = await seeder.listClusterSnapshot();
+    expect(snap.replicas.map(r => r.replicaId)).toEqual(['pod-live']);
+
+    await runtime.stop(2_000);
+    await store.close();
+  });
 });

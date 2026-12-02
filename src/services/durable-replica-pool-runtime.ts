@@ -1,11 +1,13 @@
 import type { DurableCoordinationStore } from './durable-coordination.js';
 import {
   createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_GC_INTERVAL_DEFAULT_MS,
   DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
   DURABLE_REPLICA_TTL_DEFAULT_MS,
   evaluateReplicaClaimGate,
   type DurableReplicaClusterSnapshot,
   type DurableReplicaControlState,
+  type PruneStaleReplicaRecordsResult,
   type ReplicaClaimGateDecision,
 } from './durable-replica-pool.js';
 
@@ -26,6 +28,9 @@ export interface StartDurableReplicaPoolRuntimeInput {
   ttlMs?: number;
   maxSessions?: number;
   loadSkewThreshold?: number;
+  nodeRetentionMs?: number;
+  controlRetentionMs?: number;
+  gcIntervalMs?: number;
   versionTag?: string;
   now?: () => number;
   sampleMetrics(): DurableReplicaPoolMetricsSample;
@@ -38,6 +43,7 @@ export interface DurableReplicaPoolRuntime {
   readonly larkAppId: string;
   readonly ready: Promise<void>;
   reconcileNow(): Promise<ReplicaClaimGateDecision>;
+  pruneNow(): Promise<PruneStaleReplicaRecordsResult>;
   currentDecision(): ReplicaClaimGateDecision;
   shouldPauseClaims(): boolean;
   stop(budgetMs?: number): Promise<{ kind: 'stopped' | 'timed_out' }>;
@@ -73,6 +79,7 @@ export function startDurableReplicaPoolRuntime(
   const startedAt = now();
   const heartbeatMs = input.heartbeatMs ?? DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS;
   const ttlMs = input.ttlMs ?? DURABLE_REPLICA_TTL_DEFAULT_MS;
+  const gcIntervalMs = input.gcIntervalMs ?? DURABLE_REPLICA_GC_INTERVAL_DEFAULT_MS;
   const registry = createDurableReplicaPoolRegistry({
     store: input.store,
     ownerId: input.ownerId,
@@ -81,6 +88,8 @@ export function startDurableReplicaPoolRuntime(
   });
 
   let stopped = false;
+  let lastGcAttemptAt = startedAt;
+  let gcInFlight: Promise<PruneStaleReplicaRecordsResult> | undefined;
   let lastKnownControl: DurableReplicaControlState | undefined;
   let hasSuccessfulControlRead = false;
   // Pool-enabled consumers start paused too. Before the first control read has
@@ -211,7 +220,10 @@ export function startDurableReplicaPoolRuntime(
     let cluster: DurableReplicaClusterSnapshot | undefined;
     if (input.loadSkewThreshold !== undefined && lastKnownControl?.mode !== 'draining') {
       try {
-        cluster = await registry.listClusterSnapshot({ botAppIdFilter: input.larkAppId });
+        cluster = await registry.listClusterSnapshot({
+          botAppIdFilter: input.larkAppId,
+          includeOffline: false,
+        });
       } catch (error) {
         input.onWarn?.(
           `listClusterSnapshot(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -234,7 +246,29 @@ export function startDurableReplicaPoolRuntime(
 
     await publishDecision(decision, metrics);
 
+    if (!stopped && input.store.deleteAuxiliaryState && now() - lastGcAttemptAt >= gcIntervalMs) {
+      lastGcAttemptAt = now();
+      void pruneNow().catch(error => {
+        input.onWarn?.(
+          `pruneStaleRecords(${input.replicaId}) failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
+
     return decision;
+  }
+
+  function pruneNow(): Promise<PruneStaleReplicaRecordsResult> {
+    if (gcInFlight) return gcInFlight;
+    const task = registry.pruneStaleRecords({
+      ...(input.nodeRetentionMs !== undefined ? { nodeRetentionMs: input.nodeRetentionMs } : {}),
+      ...(input.controlRetentionMs !== undefined ? { controlRetentionMs: input.controlRetentionMs } : {}),
+      skipReplicaIds: new Set([input.replicaId]),
+    }).finally(() => {
+      if (gcInFlight === task) gcInFlight = undefined;
+    });
+    gcInFlight = task;
+    return task;
   }
 
   function reconcileNow(): Promise<ReplicaClaimGateDecision> {
@@ -266,6 +300,7 @@ export function startDurableReplicaPoolRuntime(
     larkAppId: input.larkAppId,
     ready,
     reconcileNow,
+    pruneNow,
     currentDecision: () => lastDecision,
     shouldPauseClaims: () => lastDecision.pauseClaims,
     async stop(budgetMs = 3_000): Promise<{ kind: 'stopped' | 'timed_out' }> {
@@ -280,6 +315,10 @@ export function startDurableReplicaPoolRuntime(
         const halfBudget = Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 2)));
         const waitRes = await boundedRace(inFlight, halfBudget);
         if (waitRes === 'timed_out') return { kind: 'timed_out' };
+      }
+      if (gcInFlight) {
+        const gcBudget = Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 4)));
+        await boundedRace(gcInFlight, gcBudget);
       }
       const pendingGate = gateTarget?.application;
       if (pendingGate) {

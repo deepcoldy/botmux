@@ -455,4 +455,200 @@ describe('durable replica pool', () => {
     })).toThrow(/generation/);
     expect(durableReplicaHostNodeKey('pod-a')).toBe('auxiliary::replica-pool::node::pod-a::host');
   });
+
+  it('streams past the old 32-page ceiling and filters offline records on includeOffline=false', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'op', now: () => now, ttlMs: 10_000 });
+
+    // Create 40 historical offline replicas + 2 online replicas; pageLimit=1 forces >32 pages.
+    for (let i = 0; i < 40; i += 1) {
+      await reg.publishBotNode({
+        replicaId: `pod-old-${String(i).padStart(3, '0')}`,
+        larkAppId: 'cli_app',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: 1_000,
+        appliedControlGeneration: 0,
+      });
+    }
+    now = 30_000;
+    for (const id of ['pod-live-a', 'pod-live-b']) {
+      await reg.publishBotNode({
+        replicaId: id,
+        larkAppId: 'cli_app',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: id === 'pod-live-a' ? 2 : 0,
+        activeTurns: 0,
+        startedAt: 25_000,
+        appliedControlGeneration: 0,
+      });
+    }
+
+    const full = await reg.listClusterSnapshot({ pageLimit: 1 });
+    expect(full.summary).toMatchObject({ total: 42, online: 2, offline: 40 });
+    expect(full.recommendedTarget).toBe('pod-live-b');
+
+    const liveOnly = await reg.listClusterSnapshot({ includeOffline: false, pageLimit: 1 });
+    expect(liveOnly.replicas.map(r => r.replicaId)).toEqual(['pod-live-a', 'pod-live-b']);
+    expect(liveOnly.summary).toMatchObject({ total: 2, online: 2, offline: 0 });
+    await store.close();
+  });
+
+  it('prunes expired nodes and orphaned controls past retention with CAS safety', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-owner', now: () => now, ttlMs: 10_000 });
+
+    await reg.publishBotNode({
+      replicaId: 'pod-dead',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await reg.setControlMode({ replicaId: 'pod-dead', mode: 'draining', reason: 'old deploy' });
+
+    await reg.publishBotNode({
+      replicaId: 'pod-predrained',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    // Inject a corrupt record under the node prefix.
+    const corruptKey = durableReplicaBotNodeKey('pod-corrupt', 'cli_a');
+    const cLease = await store.acquireSessionLease({ sessionKey: corruptKey, ownerId: 'test', leaseDurationMs: 5_000 });
+    if (cLease.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({ lease: cLease.lease, expectedRevision: null, value: { broken: true } });
+    await store.releaseSessionLease(cLease.lease);
+
+    // Advance past nodeRetention (50_000) but BEFORE controlRetention (200_000).
+    now = 80_000;
+    await reg.setControlMode({ replicaId: 'pod-predrained', mode: 'draining', reason: 'recent drain' });
+    await reg.publishBotNode({
+      replicaId: 'pod-alive',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      startedAt: 75_000,
+      appliedControlGeneration: 0,
+    });
+
+    const pass1 = await reg.pruneStaleRecords({
+      nodeRetentionMs: 50_000,
+      controlRetentionMs: 200_000,
+    });
+    expect(pass1).toMatchObject({
+      supported: true,
+      deletedNodes: 3, // pod-dead, pod-predrained, pod-corrupt
+      deletedControls: 0, // neither control is past controlRetention yet
+      skippedConflict: 0,
+    });
+    // Both controls still exist; pod-alive untouched.
+    expect(await reg.readControl('pod-dead')).toBeDefined();
+    expect(await reg.readControl('pod-predrained')).toBeDefined();
+    expect((await reg.listClusterSnapshot()).replicas.find(r => r.replicaId === 'pod-alive')?.liveness).toBe('online');
+
+    // Advance past pod-dead's controlRetention (10_000 + 200_000 = 210_000) but NOT pod-predrained's (80_000 + 200_000 = 280_000).
+    now = 220_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-alive',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      startedAt: 75_000,
+      appliedControlGeneration: 0,
+    });
+    const pass2 = await reg.pruneStaleRecords({
+      nodeRetentionMs: 50_000,
+      controlRetentionMs: 200_000,
+    });
+    expect(pass2).toMatchObject({
+      supported: true,
+      deletedNodes: 0,
+      deletedControls: 1, // only pod-dead control pruned; pod-predrained control kept
+    });
+    expect(await reg.readControl('pod-dead')).toBeUndefined();
+    expect(await reg.readControl('pod-predrained')).toMatchObject({ mode: 'draining' });
+    await store.close();
+  });
+
+  it('aborts deletion on concurrent revival CAS conflict and degrades cleanly on legacy stores', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-a', now: () => now, ttlMs: 5_000 });
+    await reg.publishBotNode({
+      replicaId: 'pod-reviving',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    now = 100_000;
+
+    // Intercept deleteAuxiliaryState to simulate the Pod coming back online right before delete!
+    const targetKey = durableReplicaBotNodeKey('pod-reviving', 'cli_a');
+    const racingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      deleteAuxiliaryState: async (input: Parameters<typeof store.deleteAuxiliaryState>[0]) => {
+        if (input.lease.sessionKey === targetKey) {
+          // Concurrent update bumps revision from 1 -> 2 using the current lease.
+          await store.writeAuxiliaryState({
+            lease: input.lease,
+            expectedRevision: 1,
+            value: {
+              version: 1,
+              type: 'botmux.replica-pool.node',
+              replicaId: 'pod-reviving',
+              component: 'bot',
+              larkAppId: 'cli_a',
+              status: 'serving',
+              claimPausedReason: 'none',
+              activeSessions: 2,
+              activeTurns: 1,
+              startedAt: 100_000,
+              heartbeatAt: 100_000,
+              expiresAt: 105_000,
+              appliedControlGeneration: 0,
+            },
+          });
+        }
+        return store.deleteAuxiliaryState(input);
+      },
+    });
+    const racingReg = createDurableReplicaPoolRegistry({ store: racingStore, ownerId: 'gc-b', now: () => now, ttlMs: 5_000 });
+    const res = await racingReg.pruneStaleRecords({ nodeRetentionMs: 10_000, controlRetentionMs: 10_000 });
+    expect(res).toMatchObject({ supported: true, deletedNodes: 0, skippedConflict: 1 });
+    // Revived node is intact and online!
+    const snap = await reg.listClusterSnapshot();
+    expect(snap.replicas[0]).toMatchObject({ replicaId: 'pod-reviving', liveness: 'online', activeSessions: 2 });
+
+    // Legacy store without deleteAuxiliaryState returns supported:false cleanly.
+    const legacyStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      deleteAuxiliaryState: undefined,
+    });
+    const legacyReg = createDurableReplicaPoolRegistry({ store: legacyStore, ownerId: 'gc-c', now: () => now });
+    await expect(legacyReg.pruneStaleRecords()).resolves.toMatchObject({
+      supported: false,
+      skippedReason: 'unsupported',
+    });
+    await store.close();
+  });
 });

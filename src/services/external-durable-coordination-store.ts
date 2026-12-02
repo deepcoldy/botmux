@@ -11,6 +11,8 @@ import type {
   CompleteControlOperationAttemptInput,
   CompleteOutboxAttemptInput,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -307,6 +309,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
             return lease;
           }
         : undefined;
+      this.deleteAuxiliaryState = response.capabilities?.includes('deleteAuxiliaryState')
+        ? async input => await this.call('deleteAuxiliaryState', input) as unknown as DeleteAuxiliaryStateResult
+        : undefined;
       this.connected = true;
       this.initialConnectDone = true;
     } catch (error) {
@@ -562,6 +567,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
   async writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult> {
     return await this.call('writeAuxiliaryState', input) as unknown as WriteAuxiliaryStateResult;
   }
+
+  deleteAuxiliaryState?: (input: DeleteAuxiliaryStateInput) => Promise<DeleteAuxiliaryStateResult>;
 
   async enqueueInbox(event: DurableInboxEvent): Promise<DurableInsertResult> {
     return await this.call('enqueueInbox', event) as unknown as DurableInsertResult;

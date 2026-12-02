@@ -63,6 +63,18 @@ daemon 在每次心跳周期评估本副本是否应继续认领新 inbox 分区
 | `BOTMUX_REPLICA_TTL_MS` | `35000` | 节点心跳 TTL（ms，范围 `5000–300000`，且须 `> heartbeatMs`） |
 | `BOTMUX_REPLICA_MAX_SESSIONS` | 未设置（不封顶） | **单个 bot daemon（按 larkAppId）**活跃会话软上限，达到后暂停该进程认领新 inbox；同 replica 多 bot 的展示容量在全有上限时求和 |
 | `BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD` | 未设置（关闭偏斜让渡） | 比最闲健康同行多出至少 `K` 个活跃会话时主动让渡新认领 |
+| `BOTMUX_REPLICA_NODE_RETENTION_MS` | `86400000`（24h） | 离线 `node::` 历史记录保留期，超过后可由 GC 安全回收（范围 `60000–30d`） |
+| `BOTMUX_REPLICA_CONTROL_RETENTION_MS` | `604800000`（7d） | 无保留节点的过期 `control::` 历史记录保留期（范围 `60000–90d`） |
+| `BOTMUX_REPLICA_GC_INTERVAL_MS` | `300000`（5m） | 副本池过期记录定期回收间隔（范围 `10000–24h`） |
+
+## 保留期 GC 与流式分页（#4267）
+
+- **Fenced CAS 删除原语**：`DurableAuxiliaryStateStore` 新增可选的 `deleteAuxiliaryState({ lease, expectedRevision })`（外部 provider 经 `hello.capabilities` 声明 `'deleteAuxiliaryState'` 协商，完全向后兼容旧 provider）。删除必须持有该 key 的租约且精确匹配扫描时的 `revision`，防止误删并发复活的同名副本。
+- **保留期与防误删不变量**：
+  - `node::` 记录仅在离线且 `max(expiresAt, heartbeatAt) + nodeRetentionMs <= now` 时可回收；
+  - `control::` 记录仅在该 `replicaId` 不存在任何在线或保留期内 `node::` 记录、且 `requestedAt + controlRetentionMs <= now` 时可回收，绝不清除近期预置的 `draining` 指令；
+  - 定期扫描通过 `auxiliary::replica-pool::gc-lease` 避免多副本惊群重复清扫，单轮删除上限 64 条。
+- **流式分页**：`listClusterSnapshot` 与 `pruneStaleRecords` 使用 `iterateAuxiliaryPrefix` 按页流式读取（默认每页 500、最多 256 页 = 128,000 条，校验游标严格单调前进）；`load_skew` 热路径传入 `includeOffline: false`，扫描过程中直接过滤离线历史记录。
 
 ## Dashboard 统一管理接口
 

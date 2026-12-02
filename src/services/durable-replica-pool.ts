@@ -8,10 +8,15 @@ import type {
 export const DURABLE_REPLICA_POOL_VERSION = 1 as const;
 export const DURABLE_REPLICA_POOL_NODE_PREFIX = 'auxiliary::replica-pool::node::' as const;
 export const DURABLE_REPLICA_POOL_CONTROL_PREFIX = 'auxiliary::replica-pool::control::' as const;
+export const DURABLE_REPLICA_POOL_GC_LEASE_KEY = 'auxiliary::replica-pool::gc-lease' as const;
 export const DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS = 10_000;
 export const DURABLE_REPLICA_TTL_DEFAULT_MS = 35_000;
-export const DURABLE_REPLICA_LIST_PAGE_LIMIT = 256;
-export const DURABLE_REPLICA_LIST_MAX_PAGES = 32;
+export const DURABLE_REPLICA_NODE_RETENTION_DEFAULT_MS = 24 * 60 * 60 * 1_000;
+export const DURABLE_REPLICA_CONTROL_RETENTION_DEFAULT_MS = 7 * 24 * 60 * 60 * 1_000;
+export const DURABLE_REPLICA_GC_INTERVAL_DEFAULT_MS = 5 * 60 * 1_000;
+export const DURABLE_REPLICA_GC_MAX_DELETES_PER_PASS = 64;
+export const DURABLE_REPLICA_LIST_PAGE_LIMIT = 500;
+export const DURABLE_REPLICA_LIST_MAX_PAGES = 256;
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
@@ -128,6 +133,30 @@ export interface DurableReplicaPoolEnvConfig {
   ttlMs: number;
   maxSessions?: number;
   loadSkewThreshold?: number;
+  nodeRetentionMs?: number;
+  controlRetentionMs?: number;
+  gcIntervalMs?: number;
+}
+
+export interface PruneStaleReplicaRecordsOptions {
+  nodeRetentionMs?: number;
+  controlRetentionMs?: number;
+  maxDeletesPerPass?: number;
+  skipReplicaIds?: ReadonlySet<string>;
+  pageLimit?: number;
+  maxPages?: number;
+}
+
+export interface PruneStaleReplicaRecordsResult {
+  supported: boolean;
+  skippedReason?: 'unsupported' | 'occupied';
+  scannedNodes: number;
+  scannedControls: number;
+  deletedNodes: number;
+  deletedControls: number;
+  skippedOccupied: number;
+  skippedConflict: number;
+  remainingEligible: number;
 }
 
 function boundedText(value: unknown, name: string, maximum: number): string {
@@ -261,6 +290,24 @@ export function durableReplicaPoolEnvConfig(
     1,
     10_000,
   );
+  const nodeRetentionMs = parseOptionalEnvInt(
+    env.BOTMUX_REPLICA_NODE_RETENTION_MS,
+    'BOTMUX_REPLICA_NODE_RETENTION_MS',
+    60_000,
+    30 * 24 * 60 * 60 * 1_000,
+  );
+  const controlRetentionMs = parseOptionalEnvInt(
+    env.BOTMUX_REPLICA_CONTROL_RETENTION_MS,
+    'BOTMUX_REPLICA_CONTROL_RETENTION_MS',
+    60_000,
+    90 * 24 * 60 * 60 * 1_000,
+  );
+  const gcIntervalMs = parseOptionalEnvInt(
+    env.BOTMUX_REPLICA_GC_INTERVAL_MS,
+    'BOTMUX_REPLICA_GC_INTERVAL_MS',
+    10_000,
+    24 * 60 * 60 * 1_000,
+  );
   const replicaId = env.BOTMUX_REPLICA_ID?.trim()
     ? normalizeReplicaId(env.BOTMUX_REPLICA_ID)
     : resolveReplicaIdFromEnv(env, fallbackPrefix);
@@ -271,6 +318,9 @@ export function durableReplicaPoolEnvConfig(
     ttlMs,
     ...(maxSessions !== undefined ? { maxSessions } : {}),
     ...(loadSkewThreshold !== undefined ? { loadSkewThreshold } : {}),
+    ...(nodeRetentionMs !== undefined ? { nodeRetentionMs } : {}),
+    ...(controlRetentionMs !== undefined ? { controlRetentionMs } : {}),
+    ...(gcIntervalMs !== undefined ? { gcIntervalMs } : {}),
   };
 }
 
@@ -413,25 +463,32 @@ function controlKeyMatchesState(stateKey: string, state: DurableReplicaControlSt
   return stateKey === durableReplicaControlKey(state.replicaId);
 }
 
-async function listAuxiliaryPrefix(
+async function* iterateAuxiliaryPrefix(
   store: DurableCoordinationStore,
   prefix: string,
-): Promise<DurableAuxiliaryStateRecord[]> {
+  options?: { pageLimit?: number; maxPages?: number },
+): AsyncGenerator<DurableAuxiliaryStateRecord[]> {
   if (!store.listAuxiliaryStates) {
     throw new Error('durable_replica_pool_listing_unavailable');
   }
-  const out: DurableAuxiliaryStateRecord[] = [];
+  const pageLimit = options?.pageLimit ?? DURABLE_REPLICA_LIST_PAGE_LIMIT;
+  const maxPages = options?.maxPages ?? DURABLE_REPLICA_LIST_MAX_PAGES;
+  if (!Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 1_000) {
+    throw new Error('pageLimit must be an integer between 1 and 1000');
+  }
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
+    throw new Error('maxPages must be a positive safe integer');
+  }
   let afterStateKey: string | undefined;
-  for (let page = 0; page < DURABLE_REPLICA_LIST_MAX_PAGES; page += 1) {
+  for (let page = 0; page < maxPages; page += 1) {
     const res = await store.listAuxiliaryStates({
       prefix,
       ...(afterStateKey ? { afterStateKey } : {}),
-      limit: DURABLE_REPLICA_LIST_PAGE_LIMIT,
+      limit: pageLimit,
     });
-    for (const record of res.records) {
-      if (record.stateKey.startsWith(prefix)) out.push(record);
-    }
-    if (!res.nextStateKey) return out;
+    const matched = res.records.filter(record => record.stateKey.startsWith(prefix));
+    if (matched.length > 0) yield matched;
+    if (!res.nextStateKey) return;
     if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) {
       throw new Error('durable_replica_pool_cursor_not_advancing');
     }
@@ -943,47 +1000,230 @@ export function createDurableReplicaPoolRegistry(input: {
 
     async listClusterSnapshot(options?: {
       botAppIdFilter?: string;
+      includeOffline?: boolean;
+      pageLimit?: number;
+      maxPages?: number;
       onQuarantine?: (stateKey: string, error: unknown) => void;
     }): Promise<DurableReplicaClusterSnapshot> {
-      const [nodeRecords, controlRecords] = await Promise.all([
-        listAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_NODE_PREFIX),
-        listAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_CONTROL_PREFIX),
-      ]);
+      const ts = now();
+      const includeOffline = options?.includeOffline !== false;
+      const paging = {
+        ...(options?.pageLimit !== undefined ? { pageLimit: options.pageLimit } : {}),
+        ...(options?.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
+      };
       const nodes: DurableReplicaNodeState[] = [];
       const controls: DurableReplicaControlState[] = [];
+      const onlineReplicaIds = new Set<string>();
       let quarantinedCount = 0;
 
-      for (const rec of nodeRecords) {
-        try {
-          const parsed = parseDurableReplicaNodeState(rec.value);
-          if (!nodeKeyMatchesState(rec.stateKey, parsed)) {
-            throw new Error('replica node key does not match payload identity');
+      for await (const page of iterateAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_NODE_PREFIX, paging)) {
+        for (const rec of page) {
+          try {
+            const parsed = parseDurableReplicaNodeState(rec.value);
+            if (!nodeKeyMatchesState(rec.stateKey, parsed)) {
+              throw new Error('replica node key does not match payload identity');
+            }
+            const online = isReplicaNodeOnline(parsed, ts);
+            if (online) onlineReplicaIds.add(parsed.replicaId);
+            if (includeOffline || online) {
+              nodes.push(parsed);
+            }
+          } catch (error) {
+            quarantinedCount += 1;
+            options?.onQuarantine?.(rec.stateKey, error);
           }
-          nodes.push(parsed);
-        } catch (error) {
-          quarantinedCount += 1;
-          options?.onQuarantine?.(rec.stateKey, error);
         }
       }
-      for (const rec of controlRecords) {
-        try {
-          const parsed = parseDurableReplicaControlState(rec.value);
-          if (!controlKeyMatchesState(rec.stateKey, parsed)) {
-            throw new Error('replica control key does not match payload identity');
+      for await (const page of iterateAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_CONTROL_PREFIX, paging)) {
+        for (const rec of page) {
+          try {
+            const parsed = parseDurableReplicaControlState(rec.value);
+            if (!controlKeyMatchesState(rec.stateKey, parsed)) {
+              throw new Error('replica control key does not match payload identity');
+            }
+            if (includeOffline || onlineReplicaIds.has(parsed.replicaId)) {
+              controls.push(parsed);
+            }
+          } catch (error) {
+            quarantinedCount += 1;
+            options?.onQuarantine?.(rec.stateKey, error);
           }
-          controls.push(parsed);
-        } catch (error) {
-          quarantinedCount += 1;
-          options?.onQuarantine?.(rec.stateKey, error);
         }
       }
       return aggregateReplicaCluster({
         nodes,
         controls,
-        now: now(),
+        now: ts,
         quarantinedCount,
         ...(options?.botAppIdFilter ? { botAppIdFilter: options.botAppIdFilter } : {}),
       });
+    },
+
+    async pruneStaleRecords(
+      options?: PruneStaleReplicaRecordsOptions,
+    ): Promise<PruneStaleReplicaRecordsResult> {
+      const deleteAuxiliaryState = input.store.deleteAuxiliaryState;
+      if (!deleteAuxiliaryState) {
+        return {
+          supported: false,
+          skippedReason: 'unsupported',
+          scannedNodes: 0,
+          scannedControls: 0,
+          deletedNodes: 0,
+          deletedControls: 0,
+          skippedOccupied: 0,
+          skippedConflict: 0,
+          remainingEligible: 0,
+        };
+      }
+      const nodeRetentionMs = options?.nodeRetentionMs ?? DURABLE_REPLICA_NODE_RETENTION_DEFAULT_MS;
+      const controlRetentionMs = options?.controlRetentionMs ?? DURABLE_REPLICA_CONTROL_RETENTION_DEFAULT_MS;
+      const maxDeletesPerPass = options?.maxDeletesPerPass ?? DURABLE_REPLICA_GC_MAX_DELETES_PER_PASS;
+      if (!Number.isSafeInteger(nodeRetentionMs) || nodeRetentionMs < 1_000) {
+        throw new Error('nodeRetentionMs must be an integer >= 1000');
+      }
+      if (!Number.isSafeInteger(controlRetentionMs) || controlRetentionMs < 1_000) {
+        throw new Error('controlRetentionMs must be an integer >= 1000');
+      }
+      if (!Number.isSafeInteger(maxDeletesPerPass) || maxDeletesPerPass < 1 || maxDeletesPerPass > 10_000) {
+        throw new Error('maxDeletesPerPass must be an integer between 1 and 10000');
+      }
+      const skipReplicaIds = options?.skipReplicaIds;
+      const paging = {
+        ...(options?.pageLimit !== undefined ? { pageLimit: options.pageLimit } : {}),
+        ...(options?.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
+      };
+
+      const gcLease = await input.store.acquireSessionLease({
+        sessionKey: DURABLE_REPLICA_POOL_GC_LEASE_KEY,
+        ownerId,
+        leaseDurationMs: Math.max(leaseDurationMs, 30_000),
+      });
+      if (gcLease.kind !== 'acquired') {
+        return {
+          supported: true,
+          skippedReason: 'occupied',
+          scannedNodes: 0,
+          scannedControls: 0,
+          deletedNodes: 0,
+          deletedControls: 0,
+          skippedOccupied: 0,
+          skippedConflict: 0,
+          remainingEligible: 0,
+        };
+      }
+
+      try {
+        const ts = now();
+        let scannedNodes = 0;
+        let scannedControls = 0;
+        const retainedReplicaIds = new Set<string>();
+        const eligibleNodes: Array<{ stateKey: string; revision: number }> = [];
+        const eligibleControls: Array<{ stateKey: string; revision: number }> = [];
+
+        for await (const page of iterateAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_NODE_PREFIX, paging)) {
+          for (const rec of page) {
+            scannedNodes += 1;
+            try {
+              const parsed = parseDurableReplicaNodeState(rec.value);
+              if (!nodeKeyMatchesState(rec.stateKey, parsed)) {
+                throw new Error('replica node key mismatch');
+              }
+              const online = isReplicaNodeOnline(parsed, ts);
+              const staleCutoff = Math.max(parsed.expiresAt, parsed.heartbeatAt) + nodeRetentionMs;
+              if (online || staleCutoff > ts || skipReplicaIds?.has(parsed.replicaId)) {
+                retainedReplicaIds.add(parsed.replicaId);
+              } else {
+                eligibleNodes.push({ stateKey: rec.stateKey, revision: rec.revision });
+              }
+            } catch {
+              // Corrupt/unparseable record under node prefix: prune once past retention window.
+              if (rec.updatedAt + nodeRetentionMs <= ts) {
+                eligibleNodes.push({ stateKey: rec.stateKey, revision: rec.revision });
+              }
+            }
+          }
+        }
+
+        for await (const page of iterateAuxiliaryPrefix(input.store, DURABLE_REPLICA_POOL_CONTROL_PREFIX, paging)) {
+          for (const rec of page) {
+            scannedControls += 1;
+            try {
+              const parsed = parseDurableReplicaControlState(rec.value);
+              if (!controlKeyMatchesState(rec.stateKey, parsed)) {
+                throw new Error('replica control key mismatch');
+              }
+              if (
+                !retainedReplicaIds.has(parsed.replicaId)
+                && !skipReplicaIds?.has(parsed.replicaId)
+                && parsed.requestedAt + controlRetentionMs <= ts
+              ) {
+                eligibleControls.push({ stateKey: rec.stateKey, revision: rec.revision });
+              }
+            } catch {
+              if (rec.updatedAt + controlRetentionMs <= ts) {
+                eligibleControls.push({ stateKey: rec.stateKey, revision: rec.revision });
+              }
+            }
+          }
+        }
+
+        const totalEligible = eligibleNodes.length + eligibleControls.length;
+        let deletedNodes = 0;
+        let deletedControls = 0;
+        let skippedOccupied = 0;
+        let skippedConflict = 0;
+        let attempted = 0;
+
+        const tryDelete = async (target: { stateKey: string; revision: number }, kind: 'node' | 'control') => {
+          attempted += 1;
+          const keyLease = await input.store.acquireSessionLease({
+            sessionKey: target.stateKey,
+            ownerId,
+            leaseDurationMs,
+          });
+          if (keyLease.kind !== 'acquired') {
+            skippedOccupied += 1;
+            return;
+          }
+          try {
+            const res = await deleteAuxiliaryState.call(input.store, {
+              lease: keyLease.lease,
+              expectedRevision: target.revision,
+            });
+            if (res.kind === 'deleted') {
+              if (kind === 'node') deletedNodes += 1;
+              else deletedControls += 1;
+            } else if (res.kind === 'conflict' || res.kind === 'stale_lease') {
+              skippedConflict += 1;
+            }
+          } finally {
+            await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
+          }
+        };
+
+        for (const target of eligibleNodes) {
+          if (attempted >= maxDeletesPerPass) break;
+          await tryDelete(target, 'node');
+        }
+        for (const target of eligibleControls) {
+          if (attempted >= maxDeletesPerPass) break;
+          await tryDelete(target, 'control');
+        }
+
+        return {
+          supported: true,
+          scannedNodes,
+          scannedControls,
+          deletedNodes,
+          deletedControls,
+          skippedOccupied,
+          skippedConflict,
+          remainingEligible: Math.max(0, totalEligible - attempted),
+        };
+      } finally {
+        await input.store.releaseSessionLease(gcLease.lease).catch(() => undefined);
+      }
     },
   };
 }

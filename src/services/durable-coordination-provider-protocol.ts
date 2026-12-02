@@ -15,6 +15,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'readAuxiliaryState',
   'listAuxiliaryStates',
   'writeAuxiliaryState',
+  'deleteAuxiliaryState',
   'enqueueInbox',
   'enqueueInboxWithLease',
   'claimNextInbox',
@@ -295,6 +296,13 @@ export function validateDurableCoordinationProviderResult(
         : item.kind === 'conflict'
           ? item.current === undefined || auxiliaryStateRecord(item.current)
           : true);
+      break;
+    }
+    case 'deleteAuxiliaryState': {
+      const item = oneOfKinds(value, ['deleted', 'not_found', 'conflict', 'stale_lease']);
+      valid = !!item && (item.kind === 'conflict'
+        ? item.current === undefined || auxiliaryStateRecord(item.current)
+        : true);
       break;
     }
     case 'enqueueInbox': {

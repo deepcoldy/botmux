@@ -15,6 +15,8 @@ import type {
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
   ControlOperationMutationResult,
+  DeleteAuxiliaryStateInput,
+  DeleteAuxiliaryStateResult,
   DurableAuxiliaryStateRecord,
   DurableCoordinationStore,
   DurableControlOperationRecord,
@@ -670,6 +672,25 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         kind: 'written' as const,
         record: { stateKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
       };
+    });
+  }
+
+  async deleteAuxiliaryState(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult> {
+    const now = this.now();
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    return this.transaction(() => {
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
+      ).get(input.lease.sessionKey) as AuxiliaryStateRow | undefined;
+      if (!row) return { kind: 'not_found' as const };
+      if (Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, current: auxiliaryStateRecord(row) };
+      }
+      this.db.prepare('DELETE FROM durable_auxiliary_state WHERE state_key = ?').run(input.lease.sessionKey);
+      return { kind: 'deleted' as const };
     });
   }
 

@@ -102,6 +102,19 @@ export type WriteAuxiliaryStateResult =
   | { kind: 'stale_lease' }
   | { kind: 'fenced' };
 
+export interface DeleteAuxiliaryStateInput {
+  /** lease.sessionKey 必须与目标 state key 相同。 */
+  lease: SessionLease;
+  /** 仅当存储当前 revision 精确匹配时才删除，防止误删并发复活的新记录。 */
+  expectedRevision: number;
+}
+
+export type DeleteAuxiliaryStateResult =
+  | { kind: 'deleted' }
+  | { kind: 'not_found' }
+  | { kind: 'conflict'; current?: DurableAuxiliaryStateRecord }
+  | { kind: 'stale_lease' };
+
 export interface DurableInboxEvent {
   /** 平台稳定事件键。默认同键不同 payload 返回 conflict；Lark receive 事件允许
    *  WS/REST 两种权威快照按 app/message/partition 语义等价，保留 first writer。 */
@@ -423,6 +436,8 @@ export interface DurableAuxiliaryStateStore {
     nextStateKey?: string;
   }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
+  /** 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。 */
+  deleteAuxiliaryState?(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult>;
 }
 
 export interface DurableInboxStore {
