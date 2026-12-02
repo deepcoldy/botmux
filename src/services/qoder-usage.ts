@@ -95,19 +95,24 @@ function addSafe(a: number, b: number): number | null {
   return Number.isSafeInteger(sum) ? sum : null;
 }
 
-function expandHomePath(raw: string): string {
-  if (raw === '~') return homedir();
+function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+}
+
+function expandHomePath(raw: string, homeDir: string = homedir()): string {
+  if (raw === '~') return homeDir;
   if (raw.startsWith('~/') || raw.startsWith('~\\')) {
-    return join(homedir(), raw.slice(2));
+    return join(homeDir, raw.slice(2));
   }
   return raw;
 }
 
 /** Resolve the active Qoder config directory (`QODER_CONFIG_DIR` or `~/.qoder`). */
 export function defaultQoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const homeDir = resolveHomeDir(env);
   const override = env.QODER_CONFIG_DIR?.trim();
-  if (override) return resolve(expandHomePath(override));
-  return join(homedir(), '.qoder');
+  if (override) return resolve(expandHomePath(override, homeDir));
+  return join(homeDir, '.qoder');
 }
 
 /** Validate and normalize a Qoder session ID fail-closed. Rejects path
