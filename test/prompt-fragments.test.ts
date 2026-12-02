@@ -131,9 +131,11 @@ describe('prompt fragment catalog matches what each stage reads', () => {
     );
     setPromptOverrideResolver((key) => (followup.has(key) ? `<<${key}>>` : undefined));
     for (const loc of SUPPORTED_LOCALES) {
-      // With the bot's hideLocalAddresses switch on, every line that can appear.
-      const lines = feishuReplyPresentationGuidance(loc, true).split('\n');
-      expect(lines.length).toBeGreaterThan(1);
+      // The guidance now carries only the safe-emphasis line (the local-address
+      // sentence was removed with the prompt rule); every line still must be a
+      // registered followup fragment.
+      const lines = feishuReplyPresentationGuidance(loc).split('\n');
+      expect(lines.length).toBeGreaterThanOrEqual(1);
       for (const line of lines) expect(line, `[${loc}]`).toMatch(/^<<ai\.[\w.]+>>$/);
     }
   });

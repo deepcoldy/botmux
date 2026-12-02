@@ -8,7 +8,8 @@ import { sessionPluginManifestPath } from '../session-manifest.js';
 import type { PluginMcpServer } from '../types.js';
 import { isPluginMcpServer, readPluginMcpDescriptor } from './private-store.js';
 import { normalizeProtectedHttpEgressPolicy } from '../../protected-http-egress.js';
-import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntimeTree, parseHostReadOnlyMcpTools, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import { approvedProtectedMcpServer, approvedReadOnlyTools, assertHostReadOnlyMcpRuntimeTree, parseHostReadOnlyMcpTools, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import {
   ABSOLUTE_MAX_MCP_GATEWAY_TOOL_TIMEOUT_MS,
   effectiveMcpGatewayMaxToolTimeoutMs,
@@ -83,6 +84,7 @@ export function refreshSessionMcpRuntimeManifest(opts: {
   pluginRuntime?: Record<string, PluginMcpRuntimeOptions>;
   hostMcpEnabled?: boolean;
   hostReadOnlyMcpTools?: HostReadOnlyMcpTools;
+  protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   maxToolTimeoutMs?: number;
   dataDir?: string;
   now?: () => string;
@@ -95,11 +97,13 @@ export function refreshSessionMcpRuntimeManifest(opts: {
   const grants = readOnly ? parseHostReadOnlyMcpTools(opts.hostReadOnlyMcpTools) : undefined;
   for (const pluginId of pluginIds) {
     const readOnlyTools = approvedReadOnlyTools(grants, pluginId);
-    if (readOnly && !readOnlyTools.length) continue;
+    if (readOnly && !readOnlyTools.length && !opts.protectedMcpPolicy?.capabilities.some(capability => capability.allowedPluginIds.includes(pluginId))) continue;
     const contribution = registry.plugins[pluginId]?.contributions?.mcp;
     if (!contribution) continue;
     const server = readPluginMcpDescriptor(pluginId, contribution);
-    if (readOnly && (server.transport !== 'stdio' || server.protectedCapability || server.protectedEgressPolicy)) {
+    const protectedServer = readOnly && approvedProtectedMcpServer(pluginId, server, opts.protectedMcpPolicy);
+    if (readOnly && !protectedServer && !readOnlyTools.length) continue;
+    if (readOnly && readOnlyTools.length && (server.transport !== 'stdio' || server.protectedCapability || server.protectedEgressPolicy)) {
       throw new Error(`host read-only MCP requires an unprotected local stdio server:${pluginId}`);
     }
     if (readOnly) assertHostReadOnlyMcpRuntimeTree(pluginId, pluginRuntimeDir(pluginId));
@@ -123,7 +127,7 @@ export function refreshSessionMcpRuntimeManifest(opts: {
       pluginId,
       pluginDir: pluginRuntimeDir(pluginId),
       server: sessionServer,
-      ...(readOnly ? { readOnlyTools: [...readOnlyTools] } : {}),
+      ...(readOnly && !protectedServer ? { readOnlyTools: [...readOnlyTools] } : {}),
       ...(runtime?.toolTimeoutMs === undefined ? {} : { toolTimeoutMs: runtime.toolTimeoutMs }),
     });
   }
