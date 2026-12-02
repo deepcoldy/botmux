@@ -5345,6 +5345,9 @@ let startupCommandAckHold: {
   /** Recovery state for bounded resubmit / manual-clear detection. */
   heldSinceMs: number;
   sawCommandInComposer: boolean;
+  /** Exact command re-observed parked after the latest auto action (reset
+   *  whenever a resubmit/Ctrl-U action is sent). */
+  sawParkedAfterLastAction: boolean;
   resubmitAttempts: number;
   lastResubmitAtMs: number;
   clearAttempted: boolean;
@@ -7263,6 +7266,7 @@ function stepStartupCommandAckHold(
   const classification = inspectStartupCommandComposer(hold.backend, hold.cmd, hold.confirmation.onScreen);
   if (classification.state === 'command-parked') {
     hold.sawCommandInComposer = true;
+    hold.sawParkedAfterLastAction = true;
     hold.emptyComposerSinceMs = 0;
   } else if (classification.state === 'composer-empty') {
     if (hold.emptyComposerSinceMs === 0) hold.emptyComposerSinceMs = now;
@@ -7284,6 +7288,7 @@ function stepStartupCommandAckHold(
     composerState: classification.state,
     commandSingleLine: classification.singleLine,
     sawCommandInComposer: hold.sawCommandInComposer,
+    sawCommandParkedAfterLastAction: hold.sawParkedAfterLastAction,
     programStatusActive: idleDetector?.programStatusActive?.() === true,
     programStatusIdleObserved: hold.programStatusIdleObserved,
     webInputChanged,
@@ -7326,6 +7331,7 @@ function stepStartupCommandAckHold(
     hold.webInputGenerationAtLastAction = webTerminalInputGeneration;
     hold.webSubmitGenerationAtLastAction = webTerminalSubmitGeneration;
     hold.emptyComposerSinceMs = 0;
+    hold.sawParkedAfterLastAction = false;
     log(`Startup command ${hold.cmd} still parked in composer (${decision.reason}) — pressing submit (${decision.attempt}/${decision.maxAttempts})`);
     return;
   }
@@ -7342,6 +7348,7 @@ function stepStartupCommandAckHold(
     hold.webInputGenerationAtLastAction = webTerminalInputGeneration;
     hold.webSubmitGenerationAtLastAction = webTerminalSubmitGeneration;
     hold.emptyComposerSinceMs = 0;
+    hold.sawParkedAfterLastAction = false;
     log(`Startup command ${hold.cmd} unconfirmed after bounded submits — clearing exact untouched command from composer with Ctrl-U`);
     return;
   }
@@ -7436,6 +7443,7 @@ function holdForStartupCommandAck(
     dialogNoticeSent: false,
     heldSinceMs: now,
     sawCommandInComposer: meta.sawCommandInComposer,
+    sawParkedAfterLastAction: false,
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
     clearAttempted: false,

@@ -332,6 +332,62 @@ describe('claudeComposerHoldsExactCommand & classifyStartupCommandComposer', () 
       composerEmptyOverride: false,
     })).toEqual({ state: 'unknown', singleLine: false });
   });
+
+  it('preserves token boundaries in exact-command matching: whitespace collapses but is never deleted', () => {
+    // R3 P2-1 counterexample: deleting every whitespace/backslash made
+    // `/effort xhigh` and the different draft `/effortx high` normalize equal,
+    // so a human-edited draft could be auto-submitted.
+    const collisionText = `Claude\n${RULE}\n❯ /effortx high\n${RULE}\n  ⏵⏵ bypass permissions on`;
+    // On a non-match the helper returns singleLine:false by contract (same as
+    // the edited-draft case); the classifier below reports the real row shape.
+    expect(claudeComposerHoldsExactCommand(collisionText, '/effort xhigh')).toEqual({ matched: false, singleLine: false });
+
+    const collisionCells = rowsFromLines(['Claude', RULE, '❯ /effortx high', RULE, '  ⏵⏵ bypass permissions on']);
+    const collisionClassification = classifyStartupCommandComposer({
+      cmd: '/effort xhigh',
+      isClaudeFamily: true,
+      readyPattern: CLAUDE_READY,
+      busyPattern: CLAUDE_BUSY,
+      cliId: 'claude-code',
+      programStatusHeldBusy: false,
+      confirmationOnScreen: null,
+      screenCells: collisionCells,
+    });
+    expect(collisionClassification).toEqual({ state: 'other-draft', singleLine: false });
+    // The classifier verdict feeds the decision table: an other-draft with an
+    // observed idle edge must still wait (never auto-submit the edited draft).
+    expect(decideStartupCommandHoldAction({
+      nowMs: 25_000,
+      heldSinceMs: 20_000,
+      composerState: collisionClassification.state,
+      commandSingleLine: collisionClassification.singleLine,
+      sawCommandInComposer: true,
+      programStatusActive: true,
+      programStatusIdleObserved: true,
+      webInputChanged: true,
+      webSubmitChanged: false,
+      webInputChangedSinceLastAction: true,
+      webSubmitChangedSinceLastAction: false,
+      sawCommandParkedAfterLastAction: false,
+      sinceLastWebInputMs: 4_000,
+      emptyComposerSinceMs: 0,
+      resubmitAttempts: 0,
+      lastResubmitAtMs: 0,
+      clearAttempted: false,
+      clearAttemptedAtMs: 0,
+      stuckNoticeSent: false,
+      isClaudeFamily: true,
+    })).toEqual({ action: 'wait' });
+
+    // Positive controls: rendering whitespace gaps (double space / tab) and a
+    // blank continuation row must still match the true command.
+    const spacedText = `Claude\n${RULE}\n❯ /effort  xhigh\n${RULE}\n  ⏵⏵ bypass permissions on`;
+    expect(claudeComposerHoldsExactCommand(spacedText, '/effort xhigh')).toEqual({ matched: true, singleLine: true });
+    const tabbedText = `Claude\n${RULE}\n❯ /effort\txhigh\n${RULE}\n  ⏵⏵ bypass permissions on`;
+    expect(claudeComposerHoldsExactCommand(tabbedText, '/effort xhigh')).toEqual({ matched: true, singleLine: true });
+    const blankWrapText = ['Claude', RULE, '❯ /effort xhigh', '  ', RULE, '  ⏵⏵ bypass permissions on'].join('\n');
+    expect(claudeComposerHoldsExactCommand(blankWrapText, '/effort xhigh')).toEqual({ matched: true, singleLine: false });
+  });
 });
 
 describe('decideStartupCommandHoldAction', () => {
@@ -351,6 +407,7 @@ describe('decideStartupCommandHoldAction', () => {
     emptyComposerSinceMs: 0,
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
+    sawCommandParkedAfterLastAction: false,
     clearAttempted: false,
     clearAttemptedAtMs: 0,
     stuckNoticeSent: false,
@@ -579,8 +636,9 @@ describe('decideStartupCommandHoldAction', () => {
       reason: 'cleared-from-composer',
     });
 
-    // After our OWN resubmit emptied composer: non-submit Web clear skips immediately;
-    // Web Enter or no Web input waits full postResubmitGraceMs.
+    // After our OWN resubmit emptied composer: non-submit Web clear skips immediately,
+    // but only when the exact command was re-observed parked after that action
+    // (the complete parked -> human-cleared sequence).
     expect(decideStartupCommandHoldAction({
       ...base,
       composerState: 'composer-empty',
@@ -591,6 +649,7 @@ describe('decideStartupCommandHoldAction', () => {
       webInputChanged: true,
       webInputChangedSinceLastAction: true,
       webSubmitChangedSinceLastAction: false,
+      sawCommandParkedAfterLastAction: true,
       sinceLastWebInputMs: 3_500,
     })).toEqual({
       action: 'skip',
@@ -607,6 +666,63 @@ describe('decideStartupCommandHoldAction', () => {
       webSubmitChanged: true,
       webInputChangedSinceLastAction: true,
       webSubmitChangedSinceLastAction: true,
+      sinceLastWebInputMs: 3_500,
+    })).toEqual({ action: 'wait' });
+  });
+
+  it('does not let non-Enter Web keys after an already-empty auto-resubmit bypass the confirmation grace', () => {
+    // R3 P2-2 counterexample: our resubmit at 20s was accepted and the
+    // composer is already empty; the user then presses Escape/arrows (non
+    // submit Web input). With no post-action parked re-observation, the 3s
+    // human-clear fast path must not fire and the full 20s grace applies.
+    const afterAutoSubmit = {
+      ...base,
+      composerState: 'composer-empty' as const,
+      sawCommandInComposer: false,
+      resubmitAttempts: 1,
+      lastResubmitAtMs: 20_000,
+      webInputChanged: true,
+      webInputChangedSinceLastAction: true,
+      webSubmitChangedSinceLastAction: false,
+      sawCommandParkedAfterLastAction: false,
+    };
+    // 5s after the auto submit, last Web input quiet 4s, empty settled:
+    // still inside the post-resubmit grace -> wait (not cleared-from-composer).
+    expect(decideStartupCommandHoldAction({
+      ...afterAutoSubmit,
+      nowMs: 25_000,
+      emptyComposerSinceMs: 21_000,
+      sinceLastWebInputMs: 4_000,
+    })).toEqual({ action: 'wait' });
+    // Past the full grace with the composer still empty and unconfirmed ->
+    // the ordinary retry-exhausted release, not the human-clear fast reason.
+    expect(decideStartupCommandHoldAction({
+      ...afterAutoSubmit,
+      nowMs: 42_000,
+      emptyComposerSinceMs: 21_000,
+      sinceLastWebInputMs: 20_000,
+    })).toEqual({ action: 'skip', reason: 'unconfirmed-after-retry' });
+
+    // Positive control: the auto action left the exact command parked (it was
+    // re-observed after the action), then a non-Enter Web edit cleared it ->
+    // the complete parked -> cleared sequence legitimately takes the 3s path.
+    expect(decideStartupCommandHoldAction({
+      ...afterAutoSubmit,
+      sawCommandParkedAfterLastAction: true,
+      nowMs: 29_000,
+      emptyComposerSinceMs: 25_500,
+      sinceLastWebInputMs: 3_500,
+    })).toEqual({ action: 'skip', reason: 'cleared-from-composer' });
+
+    // A Web Enter after the auto action always waits the full grace even if
+    // the parked flag is set (Enter may approve a slow confirmation dialog).
+    expect(decideStartupCommandHoldAction({
+      ...afterAutoSubmit,
+      sawCommandParkedAfterLastAction: true,
+      webSubmitChanged: true,
+      webSubmitChangedSinceLastAction: true,
+      nowMs: 29_000,
+      emptyComposerSinceMs: 25_500,
       sinceLastWebInputMs: 3_500,
     })).toEqual({ action: 'wait' });
   });

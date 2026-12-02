@@ -64,8 +64,21 @@ export interface StartupCommandComposerClassification {
   singleLine: boolean;
 }
 
-function compactCommandText(text: string): string {
-  return text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, '').replace(/[\s\\]+/g, '');
+/**
+ * Normalize a configured command and the composer box body for EXACT equality.
+ * Token boundaries are preserved: every whitespace run (including the row
+ * break of a visually wrapped composer) collapses to a single space and the
+ * result is trimmed. Whitespace is never deleted outright — deleting it made
+ * `/effort xhigh` and the different draft `/effortx high` normalize equal and
+ * let recovery auto-submit a human-edited command. Only invisible/format
+ * characters known to be rendering noise are stripped; backslashes and other
+ * command characters are kept so distinct arguments cannot collide.
+ */
+function normalizeCommandText(text: string): string {
+  return text
+    .replace(CLAUDE_STRIPPED_INVISIBLE_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function singleMatch(pattern: RegExp): RegExp {
@@ -82,15 +95,16 @@ function lastPromptRowIndex(rows: readonly ScreenRow[], readyPattern: RegExp): n
 
 /**
  * Whether Claude's bottom-most framed input box holds `cmd` and nothing else
- * (tolerating whitespace, invisible chars, and soft-newline `\` wrappers).
+ * (tolerating whitespace gaps, invisible chars, and blank continuation rows).
  * Uses `lastInputBox` so titled top rules (renamed sessions, effort tags) work
- * identically to plain horizontal rules.
+ * identically to plain horizontal rules. Comparison is token-boundary safe
+ * (see {@link normalizeCommandText}).
  */
 export function claudeComposerHoldsExactCommand(
   screenText: string,
   cmd: string,
 ): { matched: boolean; singleLine: boolean } {
-  const target = compactCommandText(cmd);
+  const target = normalizeCommandText(cmd);
   if (!target) return { matched: false, singleLine: false };
   const stripped = stripAnsiScreenText(screenText);
   const box = lastInputBox(stripped);
@@ -102,7 +116,7 @@ export function claudeComposerHoldsExactCommand(
   const strippedLines = inner.map((line, idx) =>
     idx === firstNonBlank ? line.replace(/^\s*❯/, '') : line,
   );
-  const body = compactCommandText(strippedLines.join('\n'));
+  const body = normalizeCommandText(strippedLines.join('\n'));
   if (body !== target) return { matched: false, singleLine: false };
   return { matched: true, singleLine: inner.length === 1 };
 }
@@ -241,6 +255,13 @@ export interface StartupCommandHoldDecisionInput {
   /** True when a Web terminal SUBMIT key (Enter) arrived AFTER our most recent
    *  automatic resubmit/resend/clear. */
   webSubmitChangedSinceLastAction?: boolean;
+  /** True when the exact parked command was re-observed on a poll AFTER our
+   *  most recent automatic resubmit/clear. This proves the auto action left the
+   *  command in the composer; only then can a later empty composer following
+   *  non-Enter Web input be attributed to a human clear. If the auto submit
+   *  already emptied the box, Escape/arrow keys on the empty composer must not
+   *  take the fast clear path and bypass the confirmation grace. */
+  sawCommandParkedAfterLastAction: boolean;
   /** Milliseconds since the latest Web terminal input (`Infinity` if none). */
   sinceLastWebInputMs: number;
   /** Epoch ms when the composer continuously entered `'composer-empty'` (`0` if not empty). */
@@ -353,7 +374,16 @@ export function decideStartupCommandHoldAction(
   // afterwards.
   const lastActionAtMs = input.lastResubmitAtMs;
   if (lastActionAtMs > 0) {
-    if (input.webInputChangedSinceLastAction && !webSubmitChangedSinceLastAction) {
+    // Fast human-clear path only for the complete observed sequence: our auto
+    // submit left the exact command parked (re-observed after the action),
+    // then a non-Enter Web edit cleared it. A non-Enter key (Escape, arrows,
+    // Backspace) pressed on an already-empty composer after our submit is not
+    // evidence of a clear and must not bypass the post-resubmit grace.
+    if (
+      input.webInputChangedSinceLastAction
+      && !webSubmitChangedSinceLastAction
+      && input.sawCommandParkedAfterLastAction
+    ) {
       return { action: 'skip', reason: 'cleared-from-composer' };
     }
     if (input.nowMs - lastActionAtMs < postResubmitGraceMs || emptyForMs < postResubmitGraceMs) {
