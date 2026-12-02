@@ -48,25 +48,36 @@ export interface DispatchLaunchSourceCoordinator {
 
 export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSourceDependencies): DispatchLaunchSourceCoordinator {
   const invoke = deps.request ?? requestDispatchLaunchIpc;
-  const validateRequestAuthority = (request: DispatchLaunchPrepareRequestV1): void => {
-    if (request.source.larkAppId !== deps.sourceLarkAppId) {
-      throw new Error('dispatch launch source app id mismatch');
-    }
-    if (request.targetLarkAppId !== deps.targetDaemon.larkAppId) {
+  const validateTargetAuthority = (targetLarkAppId: string, topicStart: boolean): void => {
+    if (targetLarkAppId !== deps.targetDaemon.larkAppId) {
       throw new Error('dispatch launch target descriptor mismatch');
     }
     if (deps.targetDaemon.dispatchLaunchIpcProtocol !== 'v1' || !deps.targetDaemon.bootInstanceId) {
       throw new Error('dispatch launch target does not advertise IPC v1');
     }
-    if (request.kickoff.payload.topicStart && deps.targetDaemon.dispatchLaunchTopicStartProtocol !== 'v1') {
+    if (topicStart && deps.targetDaemon.dispatchLaunchTopicStartProtocol !== 'v1') {
       throw new Error('dispatch launch target does not advertise topic-start IPC v1');
     }
-    if (deps.sourceCredential && deps.sourceCredential.larkAppId !== deps.sourceLarkAppId) {
+  };
+  const validateSourceCredential = (sourceLarkAppId: string, topicStart: boolean): void => {
+    if (deps.sourceCredential && deps.sourceCredential.larkAppId !== sourceLarkAppId) {
       throw new Error('dispatch launch source credential identity mismatch');
     }
-    if (request.kickoff.payload.topicStart && !deps.sourceCredential?.secret) {
+    if (topicStart && (!deps.sourceCredential || deps.sourceCredential.larkAppId !== sourceLarkAppId || !deps.sourceCredential.secret)) {
       throw new Error('topic-start launch requires the source app credential');
     }
+  };
+  const validateStoredAuthority = (operation: DispatchLaunchOperationV1): void => {
+    const topicStart = !!operation.kickoff.payload.topicStart;
+    validateTargetAuthority(operation.targetLarkAppId, topicStart);
+    validateSourceCredential(operation.sourceLarkAppId, topicStart);
+  };
+  const validateRequestAuthority = (request: DispatchLaunchPrepareRequestV1): void => {
+    if (request.source.larkAppId !== deps.sourceLarkAppId) {
+      throw new Error('dispatch launch source app id mismatch');
+    }
+    validateTargetAuthority(request.targetLarkAppId, !!request.kickoff.payload.topicStart);
+    validateSourceCredential(request.source.larkAppId, !!request.kickoff.payload.topicStart);
   };
   const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => ({
     ...target, owner: 'source', createdAt: current.createdAt, updatedAt: deps.now().toISOString(),
@@ -96,9 +107,7 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
   const query = async (dispatchId: string) => {
     const source = deps.store.get(dispatchId);
     if (!source) return { ok: false as const, errorCode: 'OPERATION_NOT_FOUND' as const, message: 'operation does not exist' };
-    if (source.targetLarkAppId !== deps.targetDaemon.larkAppId) {
-      throw new Error('dispatch launch target descriptor mismatch');
-    }
+    validateStoredAuthority(source);
     const result = decodeResponse(await invoke({
       daemon: deps.targetDaemon, dispatchId,
       ...(deps.sourceCredential ? { sourceCredential: deps.sourceCredential } : {}),
@@ -146,9 +155,7 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
     if (operation.state !== 'prepared' && operation.state !== 'starting') {
       return { ok: false as const, errorCode: 'OPERATION_CONFLICT' as const, message: `operation is ${operation.state}` };
     }
-    if (operation.targetLarkAppId !== deps.targetDaemon.larkAppId) {
-      throw new Error('dispatch launch target descriptor mismatch');
-    }
+    validateStoredAuthority(operation);
     let startable = operation as Extract<DispatchLaunchOperationV1, { state: 'prepared' | 'starting' }>;
     if (operation.state === 'prepared') operation = deps.store.transition({
       dispatchId, expectedState: 'prepared', next: { ...operation, state: 'starting', updatedAt: deps.now().toISOString() },

@@ -205,6 +205,8 @@ interface DispatchLaunchOperationBaseV1 {
   sourceTurnId: string;
   /** Frozen source testimony; never a target-verified bot identity. */
   callerUnionId?: string;
+  /** Target-side proof that this operation's source app credential verified. */
+  sourceProofVerified?: true;
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
@@ -413,6 +415,7 @@ const dispatchLaunchOperationBaseShape = {
     .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
     .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
     .optional(),
+  sourceProofVerified: z.literal(true).optional(),
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,

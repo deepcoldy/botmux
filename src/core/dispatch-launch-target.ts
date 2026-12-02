@@ -38,7 +38,7 @@ export interface DispatchLaunchTargetDependencies {
   capacityAvailable(): boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
   /** Authorize the target-app-scoped source bot identity only. */
-  authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string): {
+  authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string, sourceProofVerified: boolean): {
     allowed: boolean;
     reason: string;
     quotaKey?: string;
@@ -68,6 +68,11 @@ export interface DispatchLaunchTargetDependencies {
   isLaunchSessionActive?(operation: Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>): boolean;
   onRecoveryError?(dispatchId: string, error: unknown): void;
   cancelSession?(dispatchId: string, sessionId?: string): Promise<void>;
+}
+
+export interface DispatchLaunchPrepareAuthority {
+  /** True only after the target verifies the per-source-app IPC proof. */
+  sourceProofVerified?: boolean;
 }
 
 export type DispatchLaunchTargetResult =
@@ -115,7 +120,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     return failed;
   };
 
-  const prepare = async (request: DispatchLaunchPrepareRequestV1): Promise<DispatchLaunchTargetResult> => {
+  const prepare = async (
+    request: DispatchLaunchPrepareRequestV1,
+    authority: DispatchLaunchPrepareAuthority = {},
+  ): Promise<DispatchLaunchTargetResult> => {
     if (request.targetLarkAppId !== deps.target.larkAppId) return fail('BAD_REQUEST', 'target app id mismatch');
 
     const existing = deps.operationStore.get(request.dispatchId);
@@ -137,6 +145,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       sourceSessionId: request.source.sessionId,
       sourceTurnId: request.source.turnId,
       ...(request.source.callerUnionId ? { callerUnionId: request.source.callerUnionId } : {}),
+      ...(authority.sourceProofVerified === true ? { sourceProofVerified: true as const } : {}),
       targetLarkAppId: request.targetLarkAppId,
       chatId: request.chatId,
       kickoff: request.kickoff,
@@ -149,6 +158,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     const created = deps.operationStore.create(initial).operation;
     if (created.state === 'prepared' || created.state === 'starting' || created.state === 'awaiting_proof' || terminal(created)) {
       return { ok: true, operation: created };
+    }
+    if (created.kickoff.payload.topicStart && created.sourceProofVerified !== true) {
+      failOperation(created, 'UNAUTHORIZED_SOURCE');
+      return fail('UNAUTHORIZED_SOURCE', 'topic start requires verified source app proof');
     }
 
     const resolved = resolveDispatchLaunchOverride({
@@ -209,7 +222,9 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     let sourceOpenId: string;
     try { sourceOpenId = await deps.resolveSourceOpenId(request.chatId, request.source.larkAppId); }
     catch { failOperation(created, 'TARGET_NOT_IN_CHAT'); return fail('TARGET_NOT_IN_CHAT', 'source identity cannot be bound in target chat'); }
-    const talk = deps.authorizeTalk(request.chatId, sourceOpenId, request.source.larkAppId);
+    const talk = deps.authorizeTalk(
+      request.chatId, sourceOpenId, request.source.larkAppId, created.sourceProofVerified === true,
+    );
     if (!talk.allowed) { failOperation(created, 'UNAUTHORIZED_SOURCE'); return fail('UNAUTHORIZED_SOURCE', 'source bot is not allowed to talk to target'); }
 
     const topic = request.kickoff.payload.topicStart
@@ -263,6 +278,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         dispatchId: operation.dispatchId, expectedState: 'starting',
         next: { ...operation, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
       });
+      return { ok: true, operation };
+    }
+    if (operation.kickoff.payload.topicStart && operation.sourceProofVerified !== true) {
+      operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
     if (expired(operation, deps.now())) {

@@ -229,6 +229,9 @@ export function createDispatchLaunchOperationStore(input: {
         if (!sameIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed immutable operation identity', current);
         }
+        if (current.sourceProofVerified === true && next.sourceProofVerified !== true) {
+          throw new DispatchLaunchOperationConflictError('transition removed verified source proof', current);
+        }
         if (!samePreparedIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed prepared launch identity', current);
         }

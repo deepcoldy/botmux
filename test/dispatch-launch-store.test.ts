@@ -150,6 +150,21 @@ describe('dispatch launch operation store', () => {
     }]);
   });
 
+  it('allows a target proof projection but never removes it in a later transition', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
+    store.create(operation('preparing'));
+    const prepared = {
+      ...operation('prepared'), sourceProofVerified: true as const, updatedAt: '2026-09-03T10:00:01.000Z',
+    };
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'preparing', next: prepared });
+    expect(store.get(DISPATCH_ID)).toMatchObject({ sourceProofVerified: true });
+    expect(() => store.transition({
+      dispatchId: DISPATCH_ID, expectedState: 'prepared',
+      next: { ...operation('starting'), updatedAt: '2026-09-03T10:00:02.000Z' },
+    })).toThrow('transition removed verified source proof');
+  });
+
   it('rejects owner, identity, illegal transition, stale state, and post-prepare tuple changes', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
     const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });

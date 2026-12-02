@@ -107,11 +107,21 @@ describe('dispatch launch target coordinator', () => {
     return { req, start };
   }
 
+  it('refuses a topic prepare that has no verified source app proof', async () => {
+    const { req } = topicRequest();
+    const { coordinator, admissionStore, effects } = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    expect(await coordinator.prepare(req)).toMatchObject({ ok: false, errorCode: 'UNAUTHORIZED_SOURCE' });
+    expect(admissionStore.get(DISPATCH_ID)).toBeUndefined();
+    expect(effects.root).not.toHaveBeenCalled();
+    expect(effects.session).not.toHaveBeenCalled();
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
   it('pins an existing topic and the verified directory through duplicate deliveries', async () => {
     const { req, start } = topicRequest();
     const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
     const { coordinator, admissionStore, effects } = setup(check);
-    expect((await coordinator.prepare(req)).ok).toBe(true);
+    expect((await coordinator.prepare(req, { sourceProofVerified: true })).ok).toBe(true);
     expect(admissionStore.get(DISPATCH_ID)?.workingDir).toBe('/canonical/b');
     const started = await coordinator.start(start);
     expect(started).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_existing' } });
@@ -127,7 +137,7 @@ describe('dispatch launch target coordinator', () => {
       const check = vi.fn().mockResolvedValueOnce({ ok: true, workingDir: '/canonical/b' })
         .mockResolvedValueOnce({ ok: false, errorCode, message: 'refused' });
       const { coordinator, effects } = setup(check);
-      expect((await coordinator.prepare(req)).ok).toBe(true);
+      expect((await coordinator.prepare(req, { sourceProofVerified: true })).ok).toBe(true);
       expect(await coordinator.start(start)).toMatchObject({ ok: false, errorCode });
       expect(effects.root).not.toHaveBeenCalled();
       expect(effects.session).not.toHaveBeenCalled();
@@ -138,7 +148,7 @@ describe('dispatch launch target coordinator', () => {
     const { req, start } = topicRequest();
     const { coordinator, effects } = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
     effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
-    await coordinator.prepare(req);
+    await coordinator.prepare(req, { sourceProofVerified: true });
     await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
     expect(await coordinator.start(start)).toMatchObject({
       ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
@@ -152,7 +162,7 @@ describe('dispatch launch target coordinator', () => {
       const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
       const { coordinator, operationStore, effects, now } = setup(check);
       effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
-      await coordinator.prepare(req);
+      await coordinator.prepare(req, { sourceProofVerified: true });
       await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
       expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting', kickoffTurnId: 'source-turn' });
 
@@ -183,7 +193,7 @@ describe('dispatch launch target coordinator', () => {
         }
         return transition(input);
       });
-      await coordinator.prepare(req);
+      await coordinator.prepare(req, { sourceProofVerified: true });
       await expect(coordinator.start(start)).rejects.toThrow('crash after worker generation checkpoint');
       expect(operationStore.get(DISPATCH_ID)).toMatchObject({
         state: 'starting', kickoffTurnId: 'source-turn', workerGeneration: 1,
@@ -219,7 +229,10 @@ describe('dispatch launch target coordinator', () => {
       now: () => new Date('2026-09-03T10:00:00.000Z'),
       request: async input => {
         const result = input.action === 'prepare'
-          ? await target.coordinator.prepare(input.body as DispatchLaunchPrepareRequestV1)
+          ? await target.coordinator.prepare(
+              input.body as DispatchLaunchPrepareRequestV1,
+              { sourceProofVerified: !!(input.body as DispatchLaunchPrepareRequestV1).kickoff.payload.topicStart },
+            )
           : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
         return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
       },
@@ -235,6 +248,43 @@ describe('dispatch launch target coordinator', () => {
     expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
     expect(target.effects.worker).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['prepared', 'attempted', 'confirmed'] as const)(
+    'quarantines a pre-proof topic %s recovery record without replaying worker effects', async checkpoint => {
+      const { req } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, admissionStore, effects } = setup(check);
+      const base = {
+        schemaVersion: 1 as const, dispatchId: DISPATCH_ID, owner: 'target' as const,
+        sourceLarkAppId: 'cli_source', sourceSessionId: 'source-session', sourceTurnId: 'source-turn',
+        targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff: req.kickoff,
+        requestedOverride: req.requestedOverride,
+        createdAt: '2026-09-03T10:00:00.000Z', updatedAt: '2026-09-03T10:00:00.000Z', expiresAt: req.expiresAt,
+        effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const }, launchIdentity: identity,
+      };
+      if (checkpoint === 'prepared') operationStore.create({ ...base, state: 'prepared' });
+      else operationStore.create({
+        ...base, state: 'starting', rootMessageId: 'om_existing', targetSessionId: 'target-session',
+        kickoffTurnId: 'source-turn', ...(checkpoint === 'confirmed' ? { workerGeneration: 1 } : {}),
+      });
+      if (checkpoint === 'prepared') admissionStore.authorize({
+        schemaVersion: 1, dispatchId: DISPATCH_ID, state: 'authorized', sourceLarkAppId: 'cli_source',
+        sourceSessionId: 'source-session', sourceTurnId: 'source-turn', sourceOpenId: 'ou_source',
+        chatType: 'group', talkReason: 'sameOwnerBot', chatId: 'oc_chat', targetLarkAppId: 'cli_target',
+        policyDigest: identity.policyDigest, effectiveOverride: base.effectiveOverride, launchIdentity: identity,
+        talkAuthorizationReceiptId: 'talk-receipt', quotaReceiptId: 'quota-receipt',
+        workingDir: '/canonical/b', capacityReservationId: 'capacity-receipt', createdAt: base.createdAt,
+      });
+
+      await coordinator.recover();
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: checkpoint === 'prepared' ? 'failed' : checkpoint === 'attempted' ? 'delivery_unknown' : 'awaiting_proof',
+        ...(checkpoint === 'prepared' ? { errorCode: 'UNAUTHORIZED_SOURCE' } : {}),
+      });
+      expect(check).not.toHaveBeenCalled();
+      expect(effects.worker).not.toHaveBeenCalled();
+    },
+  );
 
   it('reconciles an ordinary launch after a target 500 instead of freezing a false source failure', async () => {
     const target = setup();
@@ -257,7 +307,10 @@ describe('dispatch launch target coordinator', () => {
       request: async input => {
         try {
           const result = input.action === 'prepare'
-            ? await target.coordinator.prepare(input.body as DispatchLaunchPrepareRequestV1)
+            ? await target.coordinator.prepare(
+              input.body as DispatchLaunchPrepareRequestV1,
+              { sourceProofVerified: !!(input.body as DispatchLaunchPrepareRequestV1).kickoff.payload.topicStart },
+            )
             : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
           return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
         } catch {
@@ -293,8 +346,21 @@ describe('dispatch launch target coordinator', () => {
     const withCaller = request();
     withCaller.source.callerUnionId = 'on_human';
     expect(await coordinator.prepare(withCaller)).toMatchObject({ ok: true, operation: { state: 'prepared' } });
-    expect(effects.authorizeTalk).toHaveBeenCalledWith('oc_chat', 'ou_source', 'cli_source');
-    expect(effects.authorizeTalk.mock.calls[0]).toHaveLength(3);
+    expect(effects.authorizeTalk).toHaveBeenCalledWith('oc_chat', 'ou_source', 'cli_source', false);
+    expect(effects.authorizeTalk.mock.calls[0]).toHaveLength(4);
+  });
+
+  it('persists verified source proof and passes it to talk authorization without caller testimony', async () => {
+    const { coordinator, operationStore, effects } = setup();
+    const unproven = request();
+    await coordinator.prepare(unproven);
+    expect(effects.authorizeTalk).toHaveBeenLastCalledWith('oc_chat', 'ou_source', 'cli_source', false);
+
+    const proven = { ...request(), dispatchId: `dl_${'3'.repeat(32)}` };
+    await coordinator.prepare(proven, { sourceProofVerified: true });
+    expect(effects.authorizeTalk).toHaveBeenLastCalledWith('oc_chat', 'ou_source', 'cli_source', true);
+    expect(operationStore.get(proven.dispatchId)).toMatchObject({ sourceProofVerified: true });
+    expect(effects.authorizeTalk.mock.calls.every(call => call.length === 4)).toBe(true);
   });
 
   it('expires a prepared operation without running side effects', async () => {
