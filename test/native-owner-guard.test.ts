@@ -177,6 +177,9 @@ setInterval(() => {}, 1000);
     expect(existsSync(shadowMarker)).toBe(false);
   }, 20_000);
 
+  // 非文本断言：读取 OWNER_GUARD 模板原文是为了把真实守卫脚本交给 /bin/bash --posix
+  // 执行（在 Linux 上覆盖 macOS/RHEL 等 /bin/sh 为 GNU bash 的环境），断言的是子进程
+  // 退出码与输出等行为，不对源码文本本身做断言。
   it.skipIf(!existsSync('/bin/bash'))('survives TMOUT=1 and BASH_FUNC_read%% when /bin/sh is GNU bash', async () => {
     // Extract exact OWNER_GUARD source so we can test it directly under `/bin/bash --posix`
     // even on Debian/Ubuntu where `/bin/sh` is `dash` (protects macOS & RHEL/Fedora).
