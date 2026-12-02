@@ -18,8 +18,8 @@
  *
  * Run: npx vitest run test/loopback-fetch.test.ts
  */
-import { describe, it, expect, afterEach } from 'vitest';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { createServer, globalAgent, type RequestListener, type Server } from 'node:http';
 import { getEventListeners } from 'node:events';
 import { loopbackFetch, isLoopbackUrl } from '../src/core/loopback-fetch.js';
 
@@ -36,6 +36,18 @@ async function listen(handler: RequestListener): Promise<number> {
 }
 
 describe('loopbackFetch — basic fetch compatibility', () => {
+  it('opens host IPC connections independently of the process-wide HTTP agent', async () => {
+    const port = await listen((req, res) => res.end(req.headers['x-fixture-proof']));
+    const dial = vi.spyOn(globalAgent, 'createConnection');
+    try {
+      const response = await loopbackFetch(`http://127.0.0.1:${port}/ipc`, { headers: { 'x-fixture-proof': 'ipc-proof' } });
+      expect(await response.text()).toBe('ipc-proof');
+      expect(dial).not.toHaveBeenCalled();
+    } finally {
+      dial.mockRestore();
+    }
+  });
+
   it('exposes ok/status/json/text like the global fetch', async () => {
     const port = await listen((req, res) => {
       if (req.url === '/json') {

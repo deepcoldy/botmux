@@ -2,6 +2,13 @@ import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
 import { resolveAssistantSpawn } from './assistant-spawn.js';
+import { bindWebhookToolCredential, clearWebhookToolCredential, rememberWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
+import { bytecloudBrokerEnabled } from './identity-policy.js';
+import { bytedcliSessionWasStrict } from './bytedcli-broker-containment.js';
+import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
+import { capabilityOn } from '../services/trigger-user-auth.js';
+import { webhookCredentialTurnId } from './workflow-event-turn.js';
+import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
@@ -63,6 +70,9 @@ export interface TriggerSessionDeps {
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
   externalRequest?: boolean;
+  /** Set by the signed webhook's dedicated host IPC route. */
+  verifiedUserWebhook?: boolean;
+  webhookCredentialProof?: string;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -1014,11 +1024,30 @@ async function triggerSessionTurnAdmitted(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  const proof = deps.webhookCredentialProof;
+  if (!proof || !deps.verifiedUserWebhook || !req.runAs || !capabilityOn(getBot(deps.larkAppId).config.triggerUserAuth, 'bytecloud')) {
+    return dispatchSessionTurn(req, deps, internal);
+  }
+  const id = webhookCredentialTurnId(randomUUID());
+  try {
+    const result = await dispatchSessionTurn(req, deps, internal, { id, proof });
+    if (result.triggerId !== id || !dispatchDidRun(result)) clearWebhookToolCredential(id);
+    return result;
+  } catch (err) {
+    clearWebhookToolCredential(id);
+    throw err;
+  }
+}
+
+async function dispatchSessionTurn(
+  req: TriggerRequest, deps: TriggerSessionDeps, internal?: TriggerSessionInternalOptions,
+  webhookCredential?: { id: string; proof: string },
+): Promise<TriggerResponse> {
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const personActor = ownerActor || runAs !== undefined;
-  const triggerId = stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`;
+  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
@@ -1182,19 +1211,22 @@ async function triggerSessionTurnAdmitted(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const promptForSession = (target?: DaemonSession) => personActor ? req.instruction! : zeroPromptInjectionForBot(larkAppId, undefined,
-    target ? sessionPromptInjection(target) : undefined)
-    ? buildZeroInjectionTriggerPrompt(req)
-    : buildUntrustedEventPrompt(req, triggerId);
+  const promptForSession = (target?: DaemonSession) => {
+    if (hostInstructionOnly) return req.instruction!;
+    if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
+      return buildZeroInjectionTriggerPrompt(req);
+    }
+    return buildUntrustedEventPrompt(req, triggerId);
+  };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = personActor ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = personActor ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1499,6 +1531,7 @@ async function triggerSessionTurnAdmitted(
     return { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` };
   }
   let runAsPerson: ResolvedSender | undefined;
+  let runAsUnionId: string | undefined;
   if (runAs !== undefined) {
     if (httpVirtual || !deps.resolveRunAs) {
       return { ok: false, errorCode: 'bad_request', error: 'runAs requires a real chat target and a trusted host caller' };
@@ -1511,6 +1544,7 @@ async function triggerSessionTurnAdmitted(
           ? { ok: false, errorCode: 'run_as_unresolved', error: 'runAs person could not be resolved to a user of this bot' }
           : { ok: false, errorCode: 'run_as_not_allowed', error: 'runAs person is not allowed to operate this bot in the target chat' };
     }
+    runAsUnionId = admitted.unionId;
     runAsPerson = await resolveSender(larkAppId, admitted.openId, 'user').catch(() => undefined)
       ?? { openId: admitted.openId, type: 'user' as const };
   }
@@ -1567,6 +1601,22 @@ async function triggerSessionTurnAdmitted(
     };
   }
 
+  const webhookPolicyError = (target?: DaemonSession): TriggerResponse | undefined => {
+    if (!webhookCredential) return;
+    if (bytecloudBrokerEnabled(getBot(larkAppId).config.triggerUserAuth)
+      || (target && (bytedcliSessionWasStrict(target) || bytecloudExportBlocked(config.session.dataDir, target.session.sessionId)))) {
+      return { ok: false, triggerId, errorCode: 'webhook_tool_credential_unavailable',
+        error: 'Webhook tool credentials require trigger-user execution for this session' };
+    }
+  };
+  const policyError = webhookPolicyError(ds);
+  if (policyError) return policyError;
+  if (webhookCredential && (!runAsPerson?.openId || !runAsUnionId
+    || !await bindWebhookToolCredential(webhookCredential.proof, larkAppId, runAsPerson.openId, runAsUnionId, triggerId))) {
+    return { ok: false, triggerId, errorCode: 'webhook_tool_credential_unavailable',
+      error: 'Webhook caller credential unavailable; submit a new request with a valid JWT' };
+  }
+
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
     if (runAs !== undefined && (target.session.assistantOwnerOpenId || getBot(larkAppId).config.assistantMode === true)) {
       return { ok: false, errorCode: 'bad_request', error: 'assistant mode: runAs is not supported; the session belongs to the chat owner' };
@@ -1578,6 +1628,8 @@ async function triggerSessionTurnAdmitted(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
+      const policyError = webhookPolicyError(target);
+      if (policyError) return policyError;
       // Ownership guard (PR #597): the target must still be the live, registered
       // occupant before we dispatch. Validate by object identity at its canonical
       // key AND — because a session can legitimately be reached via a non-canonical
@@ -1656,7 +1708,7 @@ async function triggerSessionTurnAdmitted(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -1691,6 +1743,9 @@ async function triggerSessionTurnAdmitted(
     };
     const prepareExistingDispatch = (willFork: boolean): number | undefined => {
       snapshotSharedReplyState();
+      if (!willFork && webhookCredential && getBot(larkAppId).config.triggerUserAuth?.gitHost) {
+        rememberWebhookGitPreDispatchProcesses(target, triggerId);
+      }
       if (owner) {
         beginReplyTargetTurn(target, ownerRoot, triggerId, undefined, {
           senderOpenId: owner.openId,
