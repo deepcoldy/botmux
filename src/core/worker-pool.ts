@@ -180,6 +180,7 @@ import { coalesceMarginalAdmissionRetry } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
+import { nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
 import { recordTurnInputCommit } from '../services/idempotency-store.js';
@@ -24290,6 +24291,7 @@ function forkWorkerPrepared(
     ? randomUUID()
     : undefined;
   if (initStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, initStatuslineLaunchGen);
+  const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
   initMsg = {
     type: 'init',
     sessionId: ds.session.sessionId,
@@ -24456,6 +24458,14 @@ function forkWorkerPrepared(
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
     // managed-agent affinity across daemon/worker replacement.
     persistentBackendTarget: ds.session.persistentBackendTarget,
+    ...(resolvedBackendType === 'tmux' && agentCfg.cliId === 'claude-code'
+      && !ds.adoptedFrom && !ds.session.adoptedFrom
+      && nativeStatusRelayWitnessMatchesTarget(nativeStatusRelayWitness, {
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        target: ds.session.persistentBackendTarget,
+      })
+      ? { nativeStatusRelayWitness } : {}),
     // One backendConfig channel shared by the remote backends; the selector
     // picks the shape matching backendType. A mojo bot with no `mojo` block is
     // valid (all fields optional), so an undefined here is not an error.
@@ -27867,6 +27877,29 @@ function setupWorkerHandlers(
             : {}),
           ...(ipcSequence !== undefined ? { ipcSequence } : {}),
         };
+        const witness = msg.nativeStatusRelayWitness;
+        if (witness !== undefined && msg.statuslineReattach !== true
+          && typeof msg.cliSpawnGeneration === 'number'
+          && Number.isSafeInteger(msg.cliSpawnGeneration) && msg.cliSpawnGeneration > 0
+          && typeof msg.cliPid === 'number' && Number.isSafeInteger(msg.cliPid) && msg.cliPid > 1
+          && typeof msg.cliProcStart === 'string' && /^\d+$/.test(msg.cliProcStart)
+          && msg.backendType === 'tmux' && effectiveCliId === 'claude-code'
+          && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+          && ownsLifecycleMutation()
+          && nativeStatusRelayWitnessMatchesTarget(witness, {
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            target: ds.session.persistentBackendTarget,
+          })
+          && msg.cliPid !== witness.relay.pid) {
+          try {
+            if (!sessionStore.recordNativeStatusRelayWitness(ds.session, workerGeneration, witness)) {
+              logger.warn(`[${t}] Native program-status relay checkpoint was superseded`);
+            }
+          } catch (error) {
+            logger.warn(`[${t}] Native program-status relay checkpoint could not be saved: ${String(error)}`);
+          }
+        }
         const restoreLaunchFence = (): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
