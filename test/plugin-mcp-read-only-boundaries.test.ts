@@ -11,7 +11,7 @@ import { refreshSessionMcpRuntimeManifest, readSessionMcpRuntimeManifest, sessio
 import { readSessionPluginManifest } from '../src/core/plugins/session-manifest.js';
 import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { pluginMcpPrivatePath } from '../src/core/plugins/paths.js';
-import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from '../src/core/plugins/mcp/read-only-policy.js';
+import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from '../src/core/plugins/mcp/read-only-policy.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadBotConfigs } from '../src/bot-registry.js';
 import { readGlobalConfig as readHostGlobalConfig, globalConfigPath } from '../src/global-config.js';
@@ -38,7 +38,7 @@ describe('read-only MCP boundary enforcement', () => {
  }
  async function captureLiveAuthorizer(globalReader: typeof readHostGlobalConfig = ()=>({bytedcliBroker:{hostReadOnlyMcpTools:policy}})) {
   let captured:any;
-  const scope:any={lastInitConfig:{larkAppId:'cli_test',pluginBindings:['reader'],bytedcliContainment:{hostReadOnlyMcpTools:policy}},config:{session:{dataDir}},workerSessionEventScope:executionScope,isCurrentReadOnlyMcpExecution,readSessionMcpRuntimeManifest,assertHostReadOnlyMcpRuntime,approvedReadOnlyTools,loadBotConfigs,resolveEffectivePluginIds,readGlobalConfig:globalReader,currentGatewayTrustedTurnIdentity:()=>identity,deliverPluginResultThroughHost:()=>{},log:()=>{},writeMcpGatewayLaunchRecord:()=>{},startSessionMcpGatewayHost:async(opts:any)=>{captured=opts;return {socketPath:'fixture'}}};
+  const scope:any={lastInitConfig:{larkAppId:'cli_test',pluginBindings:['reader'],bytedcliContainment:{hostReadOnlyMcpTools:policy}},config:{session:{dataDir}},workerSessionEventScope:executionScope,isCurrentReadOnlyMcpExecution,readSessionMcpRuntimeManifest,assertHostRestrictedMcpRuntime,approvedReadOnlyTools,loadBotConfigs,resolveEffectivePluginIds,readGlobalConfig:globalReader,currentGatewayTrustedTurnIdentity:()=>identity,deliverPluginResultThroughHost:()=>{},log:()=>{},writeMcpGatewayLaunchRecord:()=>{},startSessionMcpGatewayHost:async(opts:any)=>{captured=opts;return {socketPath:'fixture'}}};
   await loadWorkerFunction<any>('startAndRecordSessionMcpGatewayHost',scope)('strict-reader');return captured.readOnly.authorize;
  }
  async function waitEntered() {const end=Date.now()+3000;while(!existsSync(join(home,'entered')) && Date.now()<end)await new Promise(r=>setTimeout(r,5));expect(existsSync(join(home,'entered'))).toBe(true);}
