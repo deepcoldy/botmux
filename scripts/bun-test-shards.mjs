@@ -99,6 +99,17 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
  * batch-only failure, rather than silently treating isolated retries as green.
  */
 export const BUN_ISOLATED_FILES = new Set([
+  // IPC capability/HMAC aperture assertions depend on process-global auth
+  // state; a sibling in the shared batch mutates it (CI run 46794515062
+  // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).
+  'test/vc-meeting-summary-share-ipc.test.ts',
+  // Assistant-mode sandbox proof/session isolation spawns real CLI/daemon
+  // processes and needs clean per-process proof state (batch-only in CI
+  // shard 1; the cross-session borrow assertion fails only in the batch).
+  'test/assistant-cli-session-lookup.test.ts',
+  // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
+  // processes with lifecycle/afterEach ordering disturbed by batch siblings.
+  'test/turn-idle-version-skew.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
