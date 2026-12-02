@@ -82,6 +82,10 @@ describe('protected plugin result delivery', () => {
     expect(restarted.status(context, f.input.deliveryId).status).toBe('unknown');
     expect(restarted.redactMessage(raw('om_unknown')).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
     await expect(deliverProtectedResult({ ...f.input, store: restarted })).rejects.toThrow(/uncertain/);
+    await expect(deliverProtectedResult({ ...f.input, store: restarted,
+      context: { ...context, turnId: 'om_uncertain_retry_turn' } })).rejects.toThrow(/uncertain/);
+    expect(restarted.hasUncertainFinal(context.appId, context.sessionId, 'om_uncertain_retry_turn')).toBe(true);
+    expect(new ProtectedResultStore(f.root).hasUncertainFinal(context.appId, context.sessionId, 'om_uncertain_retry_turn')).toBe(true);
     expect(f.input.send).toHaveBeenCalledTimes(1);
   });
   it('does not publish after manual authority replacement during upload', async () => {

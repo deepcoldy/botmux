@@ -124,9 +124,12 @@ describe('worker final-output topic transport', () => {
       const pending = final(undefined, () => true, 'SYNTHETIC_DUPLICATE_AFTER_ACK_LOSS');
       const store = new ProtectedResultStore(config.session.dataDir);
       const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,
-        turnId: 'om_turn_old', ownerUnionId: 'on_owner', chatId: ds.chatId };
+        turnId: 'om_original_uncertain', ownerUnionId: 'on_owner', chatId: ds.chatId };
       store.begin(context, 'uncertain_queue_fixture', 'a'.repeat(64));
       store.update(context, 'uncertain_queue_fixture', { status });
+      // The retry gets the same opaque host ID in a later turn while the
+      // automatic final is already queued. Its fence must move atomically.
+      expect(store.begin({ ...context, turnId: 'om_turn_old' }, 'uncertain_queue_fixture', 'a'.repeat(64)).created).toBe(false);
       await vi.advanceTimersByTimeAsync(0);
       expect(await pending).toEqual({ owned: false, messageId: undefined });
       expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
@@ -223,6 +226,20 @@ describe('worker final-output topic transport', () => {
       expect(await pending).toEqual({ owned: true, messageId: 'om_protected_late' });
       expect(mocks.reply).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['pending', 'unknown'] as const)('blocks an automatic final after an uncertain delivery ID is retried in a new turn (%s)', async status => {
+    const first = { appId: APP, pluginId: 'data-mcp', sessionId: ds.session.sessionId,
+      turnId: 'om_first_uncertain', ownerUnionId: 'on_owner', chatId: ds.chatId };
+    const store = new ProtectedResultStore(config.session.dataDir);
+    store.begin(first, 'cross_turn_uncertain', 'a'.repeat(64));
+    store.update(first, 'cross_turn_uncertain', { status });
+    const restarted = new ProtectedResultStore(config.session.dataDir);
+    expect(restarted.begin({ ...first, turnId: 'om_turn_old' }, 'cross_turn_uncertain', 'a'.repeat(64)).created).toBe(false);
+    expect(restarted.hasUncertainFinal(APP, ds.session.sessionId, 'om_turn_old')).toBe(true);
+    const result = await final(undefined, () => true, 'SYNTHETIC_DUPLICATE_AFTER_CROSS_TURN_RETRY');
+    expect(result.owned).toBe(false);
+    expect(mocks.reply).not.toHaveBeenCalled();
   });
 
   it.each(['delivered', 'pending', 'unknown', 'auxiliary', 'other-turn'] as const)('automatic final checks exact protected completion (%s)', async mode => {
@@ -942,6 +959,26 @@ it.each(['send', 'reply'] as const)('restored durable %s checks exact protected 
     }
   } finally { vi.useRealTimers(); }
 }, 20_000);
+
+it.each(['pending', 'unknown'] as const)('durable outbox rechecks a cross-turn uncertain retry at the provider boundary (%s)', async status => {
+  const store = new ProtectedResultStore(config.session.dataDir);
+  const original = { appId: APP, pluginId: 'data-mcp', sessionId: ds.session.sessionId,
+    turnId: 'om_durable_original', ownerUnionId: 'on_owner', chatId: ds.chatId };
+  store.begin(original, `durable_cross_turn_${status}`, 'c'.repeat(64));
+  store.update(original, `durable_cross_turn_${status}`, { status });
+  const turnId = `om_durable_retry_${status}`;
+  const wire = durableLarkOutboxMessage({ messageId: `outbox_cross_${status}`, sessionKey: ds.session.sessionId,
+    larkAppId: APP, target: { kind: 'send', chatId: ds.chatId }, content: 'SYNTHETIC_DURABLE_CROSS_TURN',
+    providerUuid: `durable_cross_${status}`, hookContext: { sessionId: ds.session.sessionId, turnId, protectedFinal: true } });
+  const restored = { ...JSON.parse(JSON.stringify(wire)), state: 'attempting', originEpoch: 1, attempts: 2, updatedAt: Date.now() };
+  const attempt = { record: restored, workerId: 'fixture_worker', claimEpoch: 2, claimUntil: Date.now() + 60_000, attempt: 2 };
+  const result = await deliverDurableLarkOutbox(restored, { attempt, signal: new AbortController().signal },
+    { sendMessage, replyMessage }, { beforeEffect: async () => {
+      expect(store.begin({ ...original, turnId }, `durable_cross_turn_${status}`, 'c'.repeat(64)).created).toBe(false);
+    } });
+  expect(result).toEqual({ kind: 'ambiguous', error: 'protected_final_delivery_uncertain' });
+  expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.reply).not.toHaveBeenCalled();
+});
 
 describe('explicit reply evidence at the real worker handler', () => {
   function recoveryHandler(turnId: string) {

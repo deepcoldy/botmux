@@ -3758,6 +3758,7 @@ async function ensureVcMeetingReceiverSession(
     session.sandboxNetworkPolicy = bot.config.sandboxNetworkPolicy ? structuredClone(bot.config.sandboxNetworkPolicy) : undefined;
     session.sandboxWithholdBotSecret = sandboxWithholdsBotSecret(bot.config) ? true : undefined;
     session.protectedResults = bot.config.protectedResults === true ? true : undefined;
+    session.protectedResultTools = bot.config.protectedResultTools ? structuredClone(bot.config.protectedResultTools) : undefined;
     session.backendType = isolation.backendType;
     sessionStore.updateSession(session);
 
@@ -11760,6 +11761,9 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
 
 // Host-private helper only. No untrusted-origin aperture and no CLI-supplied
 // principal, destination, approval fact or OAuth credential fallback.
+export function __testOnly_setProtectedToolRouteBootInstance(value?: string): void {
+  selfV3BootInstanceId = value;
+}
 ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   let body: ProtectedToolConfirmationRequest;
@@ -11781,7 +11785,7 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
   const { caller, isCurrent } = authority;
   try {
     const objectRequest = body as ProtectedToolObjectsRequest;
-    const result = body.action === 'objects.begin' || body.action === 'objects.ack'
+    const result = body.action === 'objects.begin' || body.action === 'objects.ack' || body.action === 'objects.abort'
       ? await handleProtectedToolObjects(objectRequest, { caller, isCurrent, chatId: ds.chatId,
         rootMessageId: ds.session.scope === 'thread' ? ds.session.rootMessageId ?? undefined : undefined,
         origin: new URL(larkHosts(normalizeBrand(getBot(ds.larkAppId).config.brand)).openApi).origin,
@@ -11794,11 +11798,25 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
           resolveUrl: async () => {
             if (!isCurrent()) return undefined;
             const type = object.kind === 'base' ? 'bitable' : 'docx';
-            const response = await getBotClient(caller.appId).drive.meta.batchQuery({
-              data: { request_docs: [{ doc_token: object.id, doc_type: type }], with_url: true },
-            });
+            const data: { request_docs: Array<{ doc_token: string; doc_type: 'bitable' | 'docx' }>; with_url: boolean } = {
+              request_docs: [{ doc_token: object.id, doc_type: type }], with_url: true,
+            };
+            let response: any;
+            if (objectRequest.resourceIdentity === 'user') {
+              const bot = getBot(ds.larkAppId).config;
+              const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
+                sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
+                botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+              if (!credential.ok || !isCurrent()) return undefined;
+              const { withUserAccessToken } = await import('@larksuiteoapi/node-sdk');
+              if (!isCurrent()) return undefined;
+              response = await getBotClient(caller.appId).request({ method: 'POST',
+                url: '/open-apis/drive/v1/metas/batch_query', data }, withUserAccessToken(credential.credential));
+            } else {
+              response = await getBotClient(caller.appId).drive.meta.batchQuery({ data });
+            }
             if (!isCurrent() || response.code !== 0) return undefined;
-            const matches = response.data?.metas?.filter(meta => meta.doc_token === object.id && meta.doc_type === type);
+            const matches = response.data?.metas?.filter((meta: any) => meta.doc_token === object.id && meta.doc_type === type);
             return matches?.length === 1 ? matches[0].url : undefined;
           },
           send: (card, type, uuid) => replyMessage(caller.appId, caller.turnId, card, type, ds.session.scope === 'thread', uuid,
@@ -23860,6 +23878,8 @@ export const __vcMeetingAgentTest = {
       rootMessageId: ds.session.rootMessageId,
       scope: ds.scope,
       sandbox: ds.session.sandbox,
+      protectedResults: ds.session.protectedResults,
+      protectedResultTools: ds.session.protectedResultTools ? structuredClone(ds.session.protectedResultTools) : undefined,
       backendType: ds.session.backendType,
       vcMeetingReceiver: ds.session.vcMeetingReceiver
         ? structuredClone(ds.session.vcMeetingReceiver)
@@ -27196,7 +27216,7 @@ async function buildIndependentPublicContext(ds: DaemonSession): Promise<string>
   }
 }
 
-function cloneIndependentLaunchPosture(source: Session, child: Session): void {
+export function cloneIndependentLaunchPosture(source: Session, child: Session): void {
   child.cliId = source.cliId;
   child.backendType = source.backendType;
   child.sandbox = source.sandbox;
@@ -27207,6 +27227,7 @@ function cloneIndependentLaunchPosture(source: Session, child: Session): void {
   child.sandboxNetworkPolicy = source.sandboxNetworkPolicy ? structuredClone(source.sandboxNetworkPolicy) : undefined;
   child.sandboxWithholdBotSecret = source.sandboxWithholdBotSecret;
   child.protectedResults = source.protectedResults;
+  child.protectedResultTools = source.protectedResultTools ? structuredClone(source.protectedResultTools) : undefined;
   // 个人助理模式：独立任务仍在同一 chat，归同一个主人（cwd 取自源会话，已是主人的 work/）。
   if (source.assistantOwnerOpenId) child.assistantOwnerOpenId = source.assistantOwnerOpenId;
   child.reasoningEffort = source.reasoningEffort;

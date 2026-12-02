@@ -332,6 +332,7 @@
   "test/protected-mcp-peer-auth.test.ts",
   "test/protected-result-reads.test.ts",
   "test/protected-tool-confirmation-client.test.ts",
+  "test/protected-tool-objects-ipc.test.ts",
   "test/quota-fallback-chain-switch.test.ts",
   "test/quota-fallback-worker.test.ts",
   "test/rate-limit-notify.test.ts",

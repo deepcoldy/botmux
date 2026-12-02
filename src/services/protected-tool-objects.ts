@@ -3,7 +3,7 @@ import { ProtectedResultStore, type ProtectedResultContext } from './protected-r
 import type { ProtectedToolCaller } from './protected-tool-confirmation.js';
 
 export interface ProtectedToolObjectsRequest {
-  action: 'objects.begin' | 'objects.ack';
+  action: 'objects.begin' | 'objects.ack' | 'objects.abort';
   caller: ProtectedToolCaller;
   deadlineMs: number;
   operationId: string;
@@ -36,7 +36,7 @@ export async function handleProtectedToolObjects(request: ProtectedToolObjectsRe
   const current = () => context.isCurrent() && request.deadlineMs > now();
   const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value);
   const reject = (): never => { throw new Error('protected_tool_objects_denied'); };
-  if (!request || !['objects.begin', 'objects.ack'].includes(request.action)
+  if (!request || !['objects.begin', 'objects.ack', 'objects.abort'].includes(request.action)
     || !current() || !Number.isSafeInteger(request.deadlineMs) || request.deadlineMs > now() + 300_000
     || !request.caller || (Object.keys(context.caller) as Array<keyof ProtectedToolCaller>).some(key => request.caller[key] !== context.caller[key])
     || !/^resource-op-[a-f0-9-]{36}$/.test(request.operationId) || !/^[a-f0-9]{64}$/.test(request.intentHash)
@@ -55,9 +55,11 @@ export async function handleProtectedToolObjects(request: ProtectedToolObjectsRe
   const targetId = transfer?.[1] ?? target?.[1];
   if (targetId ? !request.object || request.object.kind !== kind || request.object.id !== targetId
     : request.method !== 'POST' || request.action === 'objects.begin' && request.object !== undefined
+      || request.action === 'objects.abort' && request.object !== undefined
       || request.action === 'objects.ack' && (!request.object || request.object.kind !== kind
         || request.object.id !== request.providerAck?.objectId)) reject();
-  if (request.action === 'objects.begin' && request.providerAck !== undefined) reject();
+  if ((request.action === 'objects.begin' || request.action === 'objects.abort')
+    && request.providerAck !== undefined) reject();
   const binding: ProtectedResultContext = { appId: context.caller.appId, sessionId: context.caller.sessionId,
     turnId: context.caller.turnId, ownerUnionId: context.caller.unionId, chatId: context.chatId,
     ...(context.rootMessageId ? { rootMessageId: context.rootMessageId } : {}), pluginId: 'private-lark-objects' };
@@ -67,6 +69,12 @@ export async function handleProtectedToolObjects(request: ProtectedToolObjectsRe
   const result = (allowed: boolean) => ({ ok: true as const, allowed, operationId: request.operationId, intentHash: request.intentHash });
   const botCreated = request.resourceIdentity === 'bot' && !!targetId
     && context.store.isBotCreatedObject(binding, { kind: 'document', id: targetId });
+  // Trusted-host-only recovery for a helper that can prove it has not
+  // dispatched the provider request. Unknown outcomes can never take this arm.
+  if (request.action === 'objects.abort') {
+    context.store.abortObjects(binding, deliveryId, payloadDigest);
+    return result(current());
+  }
   if (transfer && (!botCreated || !context.authorizeOwnerTransfer
     || !await context.authorizeOwnerTransfer() || !current())) return result(false);
   if (request.action === 'objects.begin') {
@@ -100,6 +108,7 @@ export function hasExplicitOwnerTransferRequest(text: string): boolean {
     if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; return false; }
     return !fenced && !/^\s*>/.test(line);
   }).join('\n');
-  if (/(?:不要|无需|禁止|别|不必|不允许).{0,16}(?:转|移交)|\b(?:do\s+not|don't|never)\b.{0,24}\btransfer\b/i.test(direct)) return false;
-  return /(?:转|移交|变更).{0,12}(?:owner|所有者|拥有者)|(?:owner|所有者|拥有者).{0,12}(?:转|移交)|\btransfer\b.{0,24}\bowner(?:ship)?\b/i.test(direct);
+  const normalized = direct.replace(/[‘’]/g, "'");
+  if (/(?:不要|无需|禁止|别|不必|不允许).{0,16}(?:转|移交)|\b(?:do\s+not|don't|never)\b.{0,24}\btransfer\b/i.test(normalized)) return false;
+  return /(?:转|移交|变更).{0,12}(?:owner|所有者|拥有者)|(?:owner|所有者|拥有者).{0,12}(?:转|移交)|\btransfer\b.{0,24}\bowner(?:ship)?\b/i.test(normalized);
 }

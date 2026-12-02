@@ -311,6 +311,50 @@ describe('host-private protected object sidecar', () => {
     expect(hasExplicitOwnerTransferRequest(text)).toBe(false);
   });
 
+  it.each(['don’t transfer ownership', 'don‘t transfer ownership'])('never grants owner transfer from curly-apostrophe prohibition: %s', text => {
+    expect(hasExplicitOwnerTransferRequest(text)).toBe(false);
+  });
+
+  it('rearms a proven pre-effect begin through the trusted abort arm without retaining object authority', async () => {
+    const begin = request();
+    expect((await handleProtectedToolObjects(begin, context())).allowed).toBe(true);
+    const abort = { ...begin, action: 'objects.abort' as const };
+    expect((await handleProtectedToolObjects(abort, context())).allowed).toBe(true);
+    expect(restart().status(source, receipt(begin)).status).toBe('aborted');
+    expect(restart().isObjectProtected(object)).toBe(false);
+    expect(restart().hasUncertainFinal(caller.appId, caller.sessionId, caller.turnId)).toBe(false);
+    expect((await handleProtectedToolObjects(abort, { ...context(), store: restart() })).allowed).toBe(true);
+    expect((await handleProtectedToolObjects(begin, { ...context(), store: restart() })).allowed).toBe(true);
+    expect(restart().status(source, receipt(begin)).status).toBe('pending');
+    expect(restart().isObjectProtected(object)).toBe(true);
+  });
+
+  it('allows a collection-create reservation to abort only before an ACK and then retries the same operation', async () => {
+    const begin = create(); await handleProtectedToolObjects(begin, context());
+    const abort = { ...begin, action: 'objects.abort' as const };
+    expect((await handleProtectedToolObjects(abort, context())).allowed).toBe(true);
+    expect((await handleProtectedToolObjects(begin, context())).allowed).toBe(true);
+    await handleProtectedToolObjects(ack(begin), context());
+    await expect(handleProtectedToolObjects(abort, context())).rejects.toThrow(/abort_after_effect/);
+  });
+
+  it.each(['unknown', 'delivered'] as const)('does not abort an object operation after uncertain or confirmed effects (%s)', async status => {
+    const begin = request(); await handleProtectedToolObjects(begin, context());
+    if (status === 'delivered') await handleProtectedToolObjects(ack(begin), context());
+    else store.update(source, receipt(begin), { status });
+    await expect(handleProtectedToolObjects({ ...begin, action: 'objects.abort' }, context()))
+      .rejects.toThrow(/abort_after_effect/);
+    expect(restart().status(source, receipt(begin)).status).toBe(status);
+    expect(restart().isObjectProtected(object)).toBe(true);
+  });
+
+  it('rejects abort replay with a changed bound payload instead of clearing another intent', async () => {
+    const begin = request(); await handleProtectedToolObjects(begin, context());
+    await expect(handleProtectedToolObjects({ ...begin, action: 'objects.abort', url: `${begin.url}/children` }, context()))
+      .rejects.toThrow(/conflict/);
+    expect(restart().status(source, receipt(begin)).status).toBe('pending');
+  });
+
   it('rejects repeated begin and treats exact ACK replay as idempotent without additional provenance', async () => {
     const begin = request();
     expect((await handleProtectedToolObjects(begin, context())).allowed).toBe(true);

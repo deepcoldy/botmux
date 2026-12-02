@@ -446,6 +446,10 @@ import {
   resolveReplyFooterPreferences,
   type BotConfig,
 } from './bot-registry.js';
+import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
+import { resolveUserToken } from './utils/user-token.js';
+import { normalizeBrand } from './im/lark/lark-hosts.js';
+import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
 import { REPLY_DELIVERY_ENV } from './services/send-completion-hint.js';
 import { paneReplyDeliveryFromProcessTree } from './services/pane-reply-delivery.js';
@@ -10390,6 +10394,37 @@ function revokeManagedTurnOriginForRestart(): void {
     activeIdentity.dispatchAttempt ?? currentBotmuxDispatchAttempt,
     { revokePolicy: false },
   );
+}
+
+async function authorizeProtectedSessionToolRead(origin: {
+  capability: string; turnId: string; dispatchAttempt?: number;
+}): Promise<import('./services/protected-session-tool-read.js').ProtectedSessionToolReadAuthority | undefined> {
+  const cfg = lastInitConfig, channelId = readIsolationOriginChannelId;
+  if (cfg?.protectedResults !== true || !sessionId || !channelId) return undefined;
+  const identity = activeTurnAuthority.identity(), actor = identity.caller;
+  const current = () => lastInitConfig === cfg && sessionId === cfg.sessionId
+    && sandboxRelayCapability?.token === origin.capability
+    && activeTurnAuthority.identity().turnId === origin.turnId
+    && activeTurnAuthority.identity().dispatchAttempt === origin.dispatchAttempt
+    && activeTurnAuthority.identity().caller?.requestUserOpenId === actor?.requestUserOpenId
+    && activeTurnAuthority.identity().caller?.requestUserUnionId === actor?.requestUserUnionId;
+  if (identity.turnId !== origin.turnId || identity.dispatchAttempt !== origin.dispatchAttempt
+    || identity.identityTurnId && identity.identityTurnId !== origin.turnId
+    || actor?.senderType !== 'user' || actor.source !== undefined
+    || actor.requestLarkAppId !== cfg.larkAppId
+    || !/^ou_[A-Za-z0-9_-]{1,200}$/.test(actor.requestUserOpenId ?? '')
+    || !/^on_[A-Za-z0-9_-]{1,200}$/.test(actor.requestUserUnionId ?? '')
+    || sandboxRelayCapability?.token !== origin.capability) return undefined;
+  try {
+    const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+    if (!bot || !current()) return undefined;
+    const credential = await resolveBoundLarkUserCredential({ bot, openId: actor.requestUserOpenId!,
+      unionId: actor.requestUserUnionId!, sessionId, turnId: origin.turnId, delegated: false,
+      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+    if (!credential.ok || !current()) return undefined;
+    return { callerOpenId: actor.requestUserOpenId!, userUnionId: actor.requestUserUnionId!,
+      credential: credential.credential, channelId, capability: origin.capability };
+  } catch { return undefined; }
 }
 
 function authorizeManagedSend(
@@ -43339,6 +43374,11 @@ async function spawnCliBody(
     ]))];
     const mandatoryDenyRegexes: string[] = [];
     const mandatoryReadOnlyPaths: string[] = [];
+    if (cfg.protectedResults === true) {
+      // Materialize before the policy existence filter. buildFsPolicy adds the
+      // read-only directory grant for this exact frozen session decision.
+      mkdirSync(join(canonical(dataDir), 'protected-results-v1'), { recursive: true, mode: 0o700 });
+    }
     // Linux: the per-session sandbox tree (`sandboxes/<sid>`) holds the deny-mask
     // cleanup manifest + the mode-000 empty ro-bind SOURCES. If SESSION_DATA_DIR
     // is configured INSIDE the working dir (a custom data dir under a RW-bound
@@ -43577,6 +43617,7 @@ async function spawnCliBody(
       workingDir: canonical(cfg.workingDir),
       currentAppId: cfg.larkAppId,
       sessionId: cfg.sessionId,
+      protectedResults: cfg.protectedResults === true,
       // 个人助理模式：owner 的 USER_HOME 当 botHome 授 rw；真 BOT_HOME 留在 botmux 根 deny 里。
       botHome: canonical(assistantUserHomeDir ?? ownBotHome!),
       ...(assistantUserHomeDir !== undefined
@@ -43809,7 +43850,7 @@ async function spawnCliBody(
           outbox,
           childEnv,
           cfg.sessionId,
-          { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
         );
         publishSandboxRelayCapability({ failClosed: true });
         log(`[file-sandbox] host send relay via outbox=${outbox}`);
@@ -43836,7 +43877,7 @@ async function spawnCliBody(
         att.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
@@ -43936,7 +43977,7 @@ async function spawnCliBody(
         sbx.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, fs-policy ${policy.rules.length} rules): outbox=${sbx.outbox}`);

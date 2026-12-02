@@ -54,6 +54,8 @@ pending/unknown；未知资源围栏按原始投递群收口，归属无法确�
 
 仅在未进入任何外部副作用且无消息时记录 aborted；相同 ID、相同指纹的
 aborted 重试在锁内重新置为 pending。pending/unknown 不随时间自动重试。
+同一 ID、同一指纹在新 turn 的 pending/unknown 重试也必须在锁内登记该 turn，
+使自动 final、显式 send 和 durable outbox 都继承未决围栏；不能只登记已完成的 turn。
 完成后同 ID、同指纹只返回既有回执；不同指纹拒绝。指纹使用带版本的
 JSON manifest，明确记录正文、文件顺序、名字、字节数及逐文件 SHA-256，
 避免分隔符与二进制内容相混。旧指纹记录不自动迁移或重发。
@@ -117,6 +119,12 @@ pending/unknown 表示发送结果尚不能确认，不是允许重试的错误�
 权限。证明仅存在宿主内存，绑定应用、用户、会话和 turn，过期、撤销、换身份或
 换 worker 后失效。初次新话题在建会话前使用短暂 ingress 绑定，建立会话后失效。
 授权不清除持久保护索引，不对其它对象或下一轮持续授权。
+受保护沙盒的 history/quoted 默认经 outbox 在宿主执行；凭据可读不再降级成直连。
+worker 在授权 outbox origin 后重新解析当前真人并解析其绑定凭据，短生命周期宿主
+读取臂重新拉取原消息、复核 exact 对象的本人权限，并以宿主私有 rotating capability
+作为同步撤权锚点。proof 不序列化给 sandbox 或模型。与此同时，仅含元数据的
+protected-results-v1 目录以只读目录绑定暴露给 protectedResults 会话；即使 pane 删除
+可写的 relay marker 或绕开 relay 直连，Store 仍能遮蔽正文和附件，不能修改或伪造索引。
 
 内网处理侧可以用 bot 写入文档/Base。已有目标须校验本人的 edit 权限；新建目标
 在真实 provider ACK 后先登记对象与 bot 创建来源，再只给本轮真人增加 view 权限，
@@ -129,5 +137,10 @@ botmux 自有入口默认仍遮蔽，用户能打开链接不等于生成自有�
 
 未知写入、分享失败、登记中断或链接 ACK 丢失均保持 pending/unknown，不自动
 重复外部写入。文档对象完成状态和 IM primary 完成状态分离，不能用虚构消息 ID
-占用 final。现有文档内嵌/同步内容没有完整的 provider 来源清单；直接对象与 Wiki
-别名检查不应被描述为全域内容溯源。自然 RPC 时序侧信道也未承诺完全消除。
+占用 final。trusted helper 只有在能够证明 provider 请求尚未 dispatch 时才能调用
+objects.abort；该操作原子清除仅登记的对象意图并允许同 operation 重试。unknown、
+delivered、已有消息/资源或 bot 创建来源的记录拒绝 abort，不能借恢复接口解封。
+user 身份创建/编辑后的 metadata 查询继续使用同一绑定用户凭据，不能回退成 bot
+身份而误报失败；bot 创建来源仍使用 tenant metadata。现有文档内嵌/同步内容没有
+完整的 provider 来源清单；直接对象与 Wiki 别名检查不应被描述为全域内容溯源。
+自然 RPC 时序侧信道也未承诺完全消除。

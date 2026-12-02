@@ -145,8 +145,11 @@ export class ProtectedResultStore {
           || (previous.context.responseKind ?? 'final') !== (context.responseKind ?? 'final')) {
           throw new Error('protected_result_delivery_conflict');
         }
-        if (previous.status === 'delivered' && !previous.acknowledgedTurns.includes(context.turnId)) {
+        if (previous.status !== 'aborted' && !previous.acknowledgedTurns.includes(context.turnId)) {
           if (previous.acknowledgedTurns.length >= 256) throw new Error('protected_result_delivery_full');
+          // A fixed submitted receipt is returned for every matching protected
+          // execution, including an uncertain retry. Bind that turn to the
+          // durable fence before returning, not only after a successful send.
           previous.acknowledgedTurns.push(context.turnId);
         }
         // Only a pre-provider failure can enter aborted. Rearm it under the
@@ -235,6 +238,31 @@ export class ProtectedResultStore {
       if (record.status === 'delivered' || record.status === 'aborted') throw new Error('protected_result_already_complete');
       if (objects.length >= 128) throw new Error('protected_result_delivery_full');
       objects.push({ kind: object.kind, id: object.id, ...(object.chatId ? { chatId: object.chatId } : {}) });
+    });
+  }
+  abortObjects(context: ProtectedResultContext, deliveryId: string, payloadDigest: string): void {
+    const key = deliveryKey(context, deliveryId);
+    if (!/^[a-f0-9]{64}$/.test(payloadDigest)) throw new Error('protected_result_invalid_digest');
+    this.mutate(context.chatId, index => {
+      const record = index.deliveries[key];
+      if (!record) throw new Error('protected_result_delivery_missing');
+      if (record.payloadDigest !== payloadDigest
+        || (record.context.responseKind ?? 'final') !== (context.responseKind ?? 'final')) {
+        throw new Error('protected_result_delivery_conflict');
+      }
+      if (record.status === 'aborted' && !record.messages.length && !record.resources.length
+        && !record.resourceRegistrationPending && !record.botCreatedObjects?.length) return;
+      // The trusted objects helper may use this only before dispatching the
+      // provider request. Once the outcome is uncertain or complete, object
+      // registration is provenance that must never be erased to reopen a write.
+      if (record.status !== 'pending' || record.messages.length || record.resources.length
+        || record.resourceRegistrationPending || record.botCreatedObjects?.length) {
+        throw new Error('protected_result_abort_after_effect');
+      }
+      record.status = 'aborted';
+      delete record.objects;
+      delete record.botCreatedObjects;
+      record.updatedAt = this.options.now?.() ?? Date.now();
     });
   }
   completeObjects(context: ProtectedResultContext, deliveryId: string): void {

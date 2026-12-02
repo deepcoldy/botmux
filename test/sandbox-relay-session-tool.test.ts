@@ -273,6 +273,16 @@ describe('fs-policy: withholdSendCredential', () => {
       expect(a, platform).not.toBe('readOnly');
     }
   });
+
+  it('exposes only the non-sensitive protected index read-only without re-hiding credentials', () => {
+    const base = { platform: 'linux' as const, homeDir: '/home/u', botmuxHome: '/home/u/.botmux',
+      sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj', botHome: '/home/u/.botmux/bots/cli_self' };
+    const protectedPolicy = buildFsPolicy(ctx({ ...base, protectedResults: true, withholdSendCredential: false }));
+    expect(accessForPath(protectedPolicy.rules, '/home/u/.botmux/data/protected-results-v1/index.json').access).toBe('readOnly');
+    expect(accessForPath(protectedPolicy.rules, '/home/u/.botmux/bots/cli_self/send-cred.json').access).toBe('readWrite');
+    const ordinary = buildFsPolicy(ctx(base));
+    expect(accessForPath(ordinary.rules, '/home/u/.botmux/data/protected-results-v1/index.json').access).not.toBe('readOnly');
+  });
 });
 
 describe('sandboxWithholdsBotSecret (one decision for every freeze / snapshot path)', () => {
