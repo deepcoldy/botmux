@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { botAvatarHtml, t, ui } from '../ui.js';
 import { historySenderKey } from '../sessions.js';
 import { FeishuCardRenderer } from './FeishuCardRenderer.js';
@@ -22,6 +22,38 @@ interface MergeForwardOverlayState {
   loading: boolean;
   messages: HistoryMessageItem[];
   error?: string;
+  unavailable?: boolean;
+}
+
+interface ForwardScrollPosition {
+  top: number;
+  anchor?: { key: string; offset: number };
+}
+
+function captureForwardScrollPosition(body: HTMLDivElement | null): ForwardScrollPosition {
+  const top = body?.scrollTop ?? 0;
+  if (!body) return { top };
+  const bodyTop = body.getBoundingClientRect().top;
+  const items = Array.from(body.querySelectorAll<HTMLElement>('[data-forward-anchor]'));
+  const anchor = items.find(item => item.getBoundingClientRect().bottom > bodyTop + 1) ?? items.at(-1);
+  const key = anchor?.dataset.forwardAnchor;
+  return anchor && key
+    ? { top, anchor: { key, offset: anchor.getBoundingClientRect().top - bodyTop } }
+    : { top };
+}
+
+function applyForwardScrollPosition(body: HTMLDivElement, position: ForwardScrollPosition): void {
+  const anchorKey = position.anchor?.key;
+  const anchor = anchorKey
+    ? Array.from(body.querySelectorAll<HTMLElement>('[data-forward-anchor]'))
+      .find(item => item.dataset.forwardAnchor === anchorKey)
+    : undefined;
+  if (anchor && position.anchor) {
+    const offset = anchor.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    body.scrollTop += offset - position.anchor.offset;
+  } else {
+    body.scrollTop = position.top;
+  }
 }
 
 function resolveSenderDisplay(
@@ -235,17 +267,20 @@ function ForwardedMessageTree(props: {
   onOpenLightbox: (img: LightboxImage) => void;
   onOpenMergeForward: (messageId: string, title?: string) => void;
   depth?: number;
+  path?: string;
 }): React.JSX.Element {
   const depth = props.depth ?? 0;
+  const path = props.path ?? 'root';
   return (
     <div className={`fh-forward-list${depth > 0 ? ' is-nested' : ''}`}>
       {props.messages.map((msg, idx) => {
         const sender = resolveSenderDisplay(msg);
         const msgId = msg.messageId ?? `fwd-${depth}-${idx}`;
+        const itemPath = `${path}.${idx}`;
         const isCard = msg.msgType === 'interactive' || Boolean(msg.card);
         const fallback = String(msg.content ?? '').trim() || `[${msg.msgType ?? 'message'}]`;
         return (
-          <div key={msgId} className="fh-forward-item">
+          <div key={msgId} className="fh-forward-item" data-forward-anchor={itemPath}>
             <MessageAvatar
               name={sender.name}
               isHuman={sender.isHuman}
@@ -267,6 +302,7 @@ function ForwardedMessageTree(props: {
                     onOpenLightbox={props.onOpenLightbox}
                     onOpenMergeForward={props.onOpenMergeForward}
                     depth={depth + 1}
+                    path={itemPath}
                   />
                 </div>
               ) : isCard ? (
@@ -311,19 +347,77 @@ export interface FeishuHistoryViewProps {
 }
 
 export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Element {
+  return <SessionHistoryContent key={props.sessionId} {...props} />;
+}
+
+function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element {
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [mergeForward, setMergeForward] = useState<MergeForwardOverlayState | null>(null);
+  const [parents, setParents] = useState<Array<{ view: MergeForwardOverlayState; scroll: ForwardScrollPosition }>>([]);
+  const drawerBody = useRef<HTMLDivElement>(null);
+  const restoreScroll = useRef<ForwardScrollPosition | null>(null);
   const mergeCacheRef = useRef<Map<string, HistoryMessageItem[]>>(new Map());
+  const latestReads = useRef(new Map<string, MergeForwardOverlayState>());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    mergeCacheRef.current.clear();
-    setMergeForward(null);
-    setLightbox(null);
-    setHighlightedId(null);
-  }, [props.sessionId]);
+  useLayoutEffect(() => {
+    const position = restoreScroll.current;
+    restoreScroll.current = null;
+    const body = drawerBody.current;
+    if (!position || !body) return;
+
+    let disposed = false;
+    let frame: number | null = null;
+    let observer: ResizeObserver | null = null;
+    const previousOverflowAnchor = body.style.overflowAnchor;
+    body.style.overflowAnchor = 'none';
+    const restore = () => {
+      if (!disposed) applyForwardScrollPosition(body, position);
+    };
+    const scheduleRestore = () => {
+      if (disposed || frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        restore();
+      });
+    };
+    const onContentLayout = () => {
+      restore();
+      scheduleRestore();
+    };
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      body.style.overflowAnchor = previousOverflowAnchor;
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      body.removeEventListener('load', onContentLayout, true);
+      body.removeEventListener('error', onContentLayout, true);
+      body.removeEventListener('wheel', cleanup);
+      body.removeEventListener('touchmove', cleanup);
+      body.removeEventListener('pointerdown', cleanup);
+      body.removeEventListener('keydown', cleanup);
+    };
+
+    restore();
+    scheduleRestore();
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(onContentLayout);
+      const content = body.querySelector('.fh-forward-list') ?? body.firstElementChild;
+      if (content) observer.observe(content);
+    }
+    // Media can settle after the first layout. Keep restoring the stable item
+    // anchor until the reader intentionally interacts or navigation cleans up.
+    body.addEventListener('load', onContentLayout, true);
+    body.addEventListener('error', onContentLayout, true);
+    body.addEventListener('wheel', cleanup, { passive: true });
+    body.addEventListener('touchmove', cleanup, { passive: true });
+    body.addEventListener('pointerdown', cleanup, { passive: true });
+    body.addEventListener('keydown', cleanup);
+    return cleanup;
+  }, [mergeForward?.messageId]);
 
   useEffect(() => () => {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
@@ -371,7 +465,9 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
       setMergeForward({ messageId, title: label, loading: false, messages: cached });
       return;
     }
-    setMergeForward({ messageId, title: label, loading: true, messages: [] });
+    const pending = { messageId, title: label, loading: true, messages: [] };
+    latestReads.current.set(messageId, pending);
+    setMergeForward(pending);
     void (async () => {
       try {
         const res = await fetch(
@@ -379,20 +475,22 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
         );
         const body = await res.json().catch(() => ({}));
         if (!res.ok || body?.ok === false) {
-          setMergeForward(prev => prev?.messageId === messageId
-            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status) }
+          setMergeForward(prev => prev === pending
+            ? { messageId, title: label, loading: false, messages: [], error: String(body?.error ?? res.status), unavailable: res.status === 404 && body?.error === 'message_not_found' }
             : prev);
           return;
         }
         const items = Array.isArray(body?.messages) ? body.messages as HistoryMessageItem[] : [];
-        mergeCacheRef.current.set(messageId, items);
-        setMergeForward(prev => prev?.messageId === messageId
+        if (latestReads.current.get(messageId) === pending) mergeCacheRef.current.set(messageId, items);
+        setMergeForward(prev => prev === pending
           ? { messageId, title: label, loading: false, messages: items }
           : prev);
       } catch (err) {
-        setMergeForward(prev => prev?.messageId === messageId
+        setMergeForward(prev => prev === pending
           ? { messageId, title: label, loading: false, messages: [], error: String(err) }
           : prev);
+      } finally {
+        if (latestReads.current.get(messageId) === pending) latestReads.current.delete(messageId);
       }
     })();
   }, [props.sessionId]);
@@ -443,7 +541,7 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                 messageById={messageById}
                 onJumpToMessage={handleJumpToMessage}
                 onOpenLightbox={setLightbox}
-                onOpenMergeForward={handleOpenMergeForward}
+                onOpenMergeForward={(id, title) => { setParents([]); handleOpenMergeForward(id, title); }}
               />
             </div>
           );
@@ -460,6 +558,14 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
         >
           <div className="fh-drawer-panel">
             <div className="fh-drawer-head">
+              {parents.length > 0 && (
+                <button type="button" className="fh-drawer-back" onClick={() => {
+                  const parent = parents[parents.length - 1]!;
+                  restoreScroll.current = parent.scroll;
+                  setParents(parents.slice(0, -1));
+                  setMergeForward(parent.view);
+                }}>{t('sessions.history.mergeForwardBack')}</button>
+              )}
               <strong className="fh-drawer-title">{mergeForward.title}</strong>
               <button
                 type="button"
@@ -470,12 +576,18 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                 ×
               </button>
             </div>
-            <div className="fh-drawer-body">
+            <div className="fh-drawer-body" ref={drawerBody}>
               {mergeForward.loading ? (
                 <div className="fh-drawer-status">{t('sessions.history.mergeForwardLoading')}</div>
               ) : mergeForward.error ? (
                 <div className="fh-drawer-status is-error">
-                  {t('sessions.history.mergeForwardFail')}: {mergeForward.error}
+                  {parents.length > 0 && mergeForward.unavailable
+                    ? t('sessions.history.mergeForwardNestedUnavailable')
+                    : `${t('sessions.history.mergeForwardFail')}: ${mergeForward.error}`}
+                  <button type="button" className="fh-drawer-retry"
+                    onClick={() => handleOpenMergeForward(mergeForward.messageId, mergeForward.title)}>
+                    {t('sessions.history.mergeForwardRetry')}
+                  </button>
                 </div>
               ) : mergeForward.messages.length === 0 ? (
                 <div className="fh-drawer-status">{t('sessions.history.mergeForwardEmpty')}</div>
@@ -484,7 +596,13 @@ export function FeishuHistoryView(props: FeishuHistoryViewProps): React.JSX.Elem
                   sessionId={props.sessionId}
                   messages={mergeForward.messages}
                   onOpenLightbox={setLightbox}
-                  onOpenMergeForward={handleOpenMergeForward}
+                  onOpenMergeForward={(id, title) => {
+                    if (id === mergeForward.messageId) return;
+                    const prior = parents.findIndex(parent => parent.view.messageId === id);
+                    const scroll = captureForwardScrollPosition(drawerBody.current);
+                    setParents(prior < 0 ? [...parents, { view: mergeForward, scroll }] : parents.slice(0, prior));
+                    handleOpenMergeForward(id, title);
+                  }}
                 />
               )}
             </div>

@@ -444,9 +444,9 @@ export interface CardUsageSnapshot {
    *  by test/streaming-card-usage-arg.test.ts), so no call site can forget it.
    *  Not a usage metric, but the same class of runtime identity as `model`. */
   modelFallback?: ModelFallbackState;
-  /** Claude Code statusline 快照（`botmux statusline` 落盘，daemon 合并）。存在时
-   *  上下文段改渲染纯百分比 `ctx N%`，并追加 `5h N%` / `7d N%` 账号配额段。
-   *  缺省 / null ⇒ 与无 statusline 时逐字节相同（只看 `context`）。 */
+  /** Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘，daemon 合并）。存在时
+   *  上下文段渲染 `ctx N%`（含同源 `contextUsedTokens` 时渲染 `ctx 265.9K/1M (27%)`），并追加
+   *  `5h N%` / `7d N%` 账号配额段。缺省 / null ⇒ 与无 statusline 时逐字节相同（只看 `context`）。 */
   quota?: StatuslineQuota | null;
   /** Per-session idle auto-compact toggle (core/idle-auto-compact.ts). Rides
    *  this snapshot for the same reason as `modelFallback`: every live-card call
@@ -772,8 +772,14 @@ export function contextOverCompactThreshold(
  *  {@link contextOverCompactThreshold} can never disagree on the value. */
 export function contextPercentUsed(usage: CardUsageSnapshot): number | undefined {
   // statusline 给的 contextPercent 优先（Claude Code 的 transcript 本身没有窗口字段，
-  // 这是它唯一的百分比来源）；其余 CLI 仍走 transcript 的 percentUsed。
-  const pct = usage.quota?.contextPercent ?? usage.context?.percentUsed;
+  // 这是它唯一的百分比来源）；当 quota 仅携带同源 contextUsedTokens（缺 contextPercent）时，
+  // 不回退到不同来源的 usage.context.percentUsed，避免把两套口径混拼。
+  const hasQuotaTokens = usage.quota != null
+    && isNonNegativeFinite(usage.quota.contextUsedTokens)
+    && usage.quota.contextUsedTokens > 0;
+  const pct = hasQuotaTokens
+    ? usage.quota?.contextPercent
+    : (usage.quota?.contextPercent ?? usage.context?.percentUsed);
   return isNonNegativeFinite(pct)
     ? Math.min(100, Math.round(pct))
     : undefined;
@@ -792,14 +798,30 @@ export function cardUsageFooterSegment(
 ): string | null {
   const parts: string[] = [];
   const quota = usage.quota ?? undefined;
+  const quotaUsedTokens = quota && isNonNegativeFinite(quota.contextUsedTokens) && quota.contextUsedTokens > 0
+    ? quota.contextUsedTokens
+    : undefined;
   const quotaPct = quota ? contextPercentUsed(usage) : undefined;
-  if (quota && quotaPct !== undefined) {
-    // statusline 路径（Claude Code）：只渲染纯百分比 `ctx 23%`——不带绝对值（statusline
-    // 的 used_percentage 与 transcript 的 usedTokens 口径不同，混排会自相矛盾）、不画
-    // 进度条、不渲染 resets_at。「建议压缩」提示与下方绝对值分支同源同阈值。
+  if (quota && (quotaUsedTokens !== undefined || quotaPct !== undefined)) {
+    // statusline 路径（Claude Code / Antigravity）：
+    // 当 statusline 同源提供了 contextUsedTokens（或经同一会话 transcript + statusline 窗口回退）
+    // 时，渲染 `ctx 265.9K/1M (27%)`（缺窗口时 `ctx 265.9K (27%)`，缺百分比时 `ctx 4.1K`），
+    // 不回落到不同来源的 transcript 绝对值；缺省时保持纯百分比 `ctx 23%`。「建议压缩」提示同源同阈值。
     const overThreshold = contextOverCompactThreshold(usage, opts?.compactHintThreshold);
+    const windowTokens = quota.contextWindowTokens;
+    let ctxText: string;
+    if (quotaUsedTokens !== undefined) {
+      const used = compactTokenCount(quotaUsedTokens);
+      const windowSuffix = isNonNegativeFinite(windowTokens) && windowTokens > 0
+        ? `/${compactTokenCount(windowTokens)}`
+        : '';
+      const percentSuffix = quotaPct !== undefined ? ` (${quotaPct}%)` : '';
+      ctxText = `${t('card.usage.ctx', undefined, locale)} ${used}${windowSuffix}${percentSuffix}`;
+    } else {
+      ctxText = `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`;
+    }
     parts.push(
-      `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`
+      ctxText
       + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
     );
   } else if (usage.context && isNonNegativeFinite(usage.context.usedTokens)) {
