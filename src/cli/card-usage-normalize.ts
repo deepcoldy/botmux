@@ -35,6 +35,7 @@ export function normalizeCardUsageQuota(value: unknown): StatuslineQuota | undef
     if (v !== undefined) out[k] = v;
   };
   set('contextPercent', percentField(q.contextPercent));
+  set('contextUsedTokens', nonNegativeFinite(q.contextUsedTokens) && q.contextUsedTokens > 0 ? Math.round(q.contextUsedTokens) : undefined);
   set('contextWindowTokens', nonNegativeFinite(q.contextWindowTokens) && q.contextWindowTokens > 0 ? q.contextWindowTokens : undefined);
   set('fiveHourPercent', percentField(q.fiveHourPercent));
   set('fiveHourResetsAtMs', resetsAtField(q.fiveHourResetsAtMs));

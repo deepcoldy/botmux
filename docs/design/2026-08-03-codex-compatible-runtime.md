@@ -263,6 +263,36 @@ adapter 继续决定 `resume <threadId>` 的结构；runtime 层负责安全替�
 关闭卡必须使用 session snapshot，而不是当前 bot config。显式 custom runtime 与 legacy
 path session 都输出其冻结 executable；wrapper 仍走既有 decorator。
 
+#### Node 启动器的存活进程恢复
+
+managed Codex 可通过 configured Node/nodejs 脚本启动原生 `codex`。启动发现先用
+有界 shebang 读取区分 Node 启动器与重命名原生二进制；支持直接解释器、`env node`、
+`env /usr/bin/node` 和 `env -S`。只在本次启动所拥有的进程树中寻找原生 CLI，adopt
+仍按配置入口精确匹配。
+
+全新 managed spawn 前，将配置入口原文与适配器已解析的真实路径记录到 runtime
+identity 的 `configuredExecutable`，同一物理 CLI 的 launcher→native 重绑定保留该信息。
+daemon 重启后，裸命令（如 `custom-codex`）使用这个启动时路径，不重新查 daemon 的
+cwd 或 PATH；配置入口原文必须仍一致。旧 identity 缺少该字段时沿用原入口 realpath
+核验，不能解析的裸命令不恢复。
+
+Linux 恢复通过 `/proc/<pid>/exe` 确认 Node/nodejs 解释器，不依赖可能是脚本名或
+`MainThread` 的 comm。只解析受约束的 executable argv slot；相对脚本路径以根进程
+的内核 cwd 解析。Node 的 `--no-warnings` 可跳过，未知的独立值参数（如 `--require`）
+仍停止解析。内核 exe 的末尾 ` (deleted)` 可去除，PID 创建标识、父子关系、原生
+`codex` 身份与进程打开的 rollout 会话 ID 均需通过复核。
+
+验证成功只补持久 runtime continuation 与观察权限，不重放旧 execution 输入。
+取消或暂停尚未结算时，宿主发送 `runtime_contract_physical_assigned`；worker 只确认
+物理 binding，保留提交限制、ready 和未送达 raw input。同一物理 CLI 的语义重绑定
+不得解除限制；完整 assignment 到达后才重放 ready 并重驱既有输入队列。控制等待期间
+同物理 ready 不受原 5 秒 assignment 超时丢弃；不同物理替换或 worker cleanup
+清除这些信号。控制 IPC 仍可通行，Codex App engine proof 不继承此回调重定向。
+
+已确认的暂停不再等待完整授权：迟到的身份报告收到退役决定，worker 退出并交接未送达
+输入。远端显式关闭唤醒的空输入控制 worker，在持久 provider 状态和同一个活动 close
+operation 均匹配时保留物理 binding，以完成取消与关闭回执；不授予输入权限。
+
 ### 10.6 Setup 与 Dashboard
 
 Dashboard 的 Codex 选择项下增加“Official Codex / Codex-compatible custom runtime”，并
