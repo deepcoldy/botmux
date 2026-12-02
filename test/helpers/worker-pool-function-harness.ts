@@ -8,7 +8,7 @@ import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey } from '../../src/core/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
-import { contractTerminalStatus, executionObserverSupported, sameExecution } from '../../src/services/session-contract.js';
+import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed } from '../../src/core/session-model.js';
@@ -23,6 +23,7 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
+import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -62,7 +63,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   postTerminalDirectSubmitSessions: () => new WeakSet(),
   // Streaming-card idempotent-uuid module-scope state (worker-pool.ts). Sliced
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
-  activeReadyFallbackTokens: () => new WeakMap(),
+  activeReadyFallbackPosts: () => new WeakMap(),
   dedupReconcileRetryTimers: () => new WeakMap(),
 };
 
@@ -96,6 +97,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
+  if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
   if (typeof key === 'string' && [
     'ownsCodexAppSettlementActivation',
@@ -117,6 +119,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // session-close hook; the slice runs with module imports erased, so wire the
   // real function here instead of letting the Proxy fall back to globalThis.
   if (key === 'notifySessionClose') return notifySessionClose;
+  // sendOrdinaryImDeliveryAttempt calls the recovery handoff after every send;
+  // source-sliced closures erase module imports, so resolve the real binding.
+  if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};

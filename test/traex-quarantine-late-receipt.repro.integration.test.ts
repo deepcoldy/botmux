@@ -10,16 +10,22 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readJsonLines } from './helpers/read-json-lines.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
-const children = new Set<ChildProcess>();
-const tempDirs = new Set<string>();
-const tmuxSessions = new Set<string>();
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
+}, 60_000);
+
+const liveChildren = new Set<ChildProcess>();
+const liveTempDirs = new Set<string>();
+const liveTmuxSessions = new Set<string>();
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -31,15 +37,15 @@ async function stopChild(child: ChildProcess): Promise<void> {
   ]);
 }
 
-afterEach(async () => {
-  await Promise.all([...children].map(stopChild));
-  children.clear();
-  for (const name of tmuxSessions) {
+afterAll(async () => {
+  await Promise.all([...liveChildren].map(stopChild));
+  liveChildren.clear();
+  for (const name of liveTmuxSessions) {
     killWorkerTmuxSession(`=${name}`);
   }
-  tmuxSessions.clear();
-  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
-  tempDirs.clear();
+  liveTmuxSessions.clear();
+  for (const dir of liveTempDirs) rmSync(dir, { recursive: true, force: true });
+  liveTempDirs.clear();
 });
 
 async function waitFor(
@@ -97,11 +103,14 @@ function readSubmissions(path: string): Array<{ pid: number; text: string }> {
   return readJsonLines<{ pid: number; text: string }>(path);
 }
 
-describe('TraeX quarantine after bounded warning', () => {
+describe.concurrent('TraeX quarantine after bounded warning', () => {
   async function runRepro(opts: { freshFallback?: boolean } = {}): Promise<void> {
     const botmuxSessionId = randomUUID();
     const root = mkdtempSync(join(tmpdir(), 'botmux-traex-desync-repro-'));
-    tempDirs.add(root);
+    liveTempDirs.add(root);
+    let child: ChildProcess | undefined;
+    let tmuxSession: string | undefined;
+    try {
     const dataDir = join(root, 'session');
     const traeHome = join(root, '.trae');
     const cliDir = join(traeHome, 'cli');
@@ -164,7 +173,10 @@ setInterval(() => {
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const workerBinary = process.env.BOTMUX_TEST_WORKER_BINARY;
-    if (workerBinary) tmuxSessions.add(`bmx-${botmuxSessionId.slice(0, 8)}`);
+    if (workerBinary) {
+      tmuxSession = `bmx-${botmuxSessionId.slice(0, 8)}`;
+      liveTmuxSessions.add(tmuxSession);
+    }
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: {
@@ -179,10 +191,10 @@ setInterval(() => {
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
-    const child = workerBinary
+    child = workerBinary
       ? spawn(workerBinary, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
-    children.add(child);
+      : (workerModules ??= workerTestModules()).spawn(workerModules.path('worker.ts'), [], spawnOptions);
+    liveChildren.add(child);
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
@@ -275,6 +287,18 @@ setInterval(() => {
       firstSubmission, { pid: firstSubmission.pid, text: 'successor after late completion' },
     ]);
     expect(logs.join('')).toContain('owned late submit receipt');
+    } finally {
+      if (child) {
+        await stopChild(child);
+        liveChildren.delete(child);
+      }
+      if (tmuxSession) {
+        killWorkerTmuxSession(`=${tmuxSession}`);
+        liveTmuxSessions.delete(tmuxSession);
+      }
+      liveTempDirs.delete(root);
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 
   it('recovers only the owned late receipt without replaying the ambiguous input', () => runRepro(), 120_000);
