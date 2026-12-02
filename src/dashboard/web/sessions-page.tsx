@@ -94,8 +94,10 @@ import {
   findMentionTrigger,
   insertBotMention,
   insertImageMarkers,
-  removeAndReindexImageMarkers,
+  mapRangesThroughEdit,
+  removeOwnedImageMarkers,
   type MentionTrigger,
+  type TextRange,
 } from './create-session-composer.js';
 import { store } from './store.js';
 import {
@@ -383,6 +385,8 @@ type CreateSessionState = {
 type CreateSessionImage = {
   id: string;
   marker: string;
+  /** Range of this image's generated marker occurrence inside draft.content. */
+  markerRange: TextRange;
   name: string;
   mimeType: string;
   size: number;
@@ -408,19 +412,29 @@ function createSessionImageMarker(ordinal: number): string {
   return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
 }
 
-function removeCreateSessionImage(draft: CreateSessionDraft, id: string): CreateSessionDraft {
+function removeCreateSessionImage(
+  draft: CreateSessionDraft,
+  id: string,
+): { draft: CreateSessionDraft; mapOffset: (offset: number) => number } {
   const removed = draft.images.find(image => image.id === id);
-  if (!removed) return draft;
+  if (!removed) return { draft, mapOffset: offset => offset };
   const remaining = draft.images.filter(image => image.id !== id);
-  const reconciled = removeAndReindexImageMarkers(
-    draft.content,
-    removed.marker,
-    remaining.map(image => image.marker),
-    index => createSessionImageMarker(index + 1),
-  );
+  const reconciled = removeOwnedImageMarkers({
+    text: draft.content,
+    removedRange: removed.markerRange,
+    remaining: remaining.map(image => ({ marker: image.marker, range: image.markerRange })),
+    markerForIndex: index => createSessionImageMarker(index + 1),
+  });
   return {
-    content: reconciled.text,
-    images: remaining.map((image, index) => ({ ...image, marker: reconciled.markers[index]! })),
+    draft: {
+      content: reconciled.text,
+      images: remaining.map((image, index) => ({
+        ...image,
+        marker: reconciled.markers[index]!.marker,
+        markerRange: reconciled.markers[index]!.range,
+      })),
+    },
+    mapOffset: reconciled.mapOffset,
   };
 }
 
@@ -1863,6 +1877,20 @@ function CreateSessionDialog(props: {
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const contentRef = useRef<HTMLTextAreaElement>(null);
+  // Async marker removal maps the caret through the text delta; restore it
+  // after React commits the new controlled value (a rAF can run before commit
+  // for promise-callback updates and then be overwritten by the value reset).
+  const pendingCaretRef = useRef<{ start: number; end: number; content: string } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    pendingCaretRef.current = null;
+    const textarea = contentRef.current;
+    if (textarea && textarea.value === pending.content) {
+      textarea.setSelectionRange(pending.start, pending.end);
+    }
+  }, [draft]);
 
   useLayoutEffect(() => {
     updateDraft({ content: '', images: [] });
@@ -1927,8 +1955,17 @@ function CreateSessionDialog(props: {
 
   const chooseMentionBot = (bot: PickerBot): void => {
     if (!mentionTrigger) return;
-    const inserted = insertBotMention(content, mentionTrigger, bot.botName);
-    updateDraft({ ...draftRef.current, content: inserted.text });
+    const previous = draftRef.current;
+    const inserted = insertBotMention(previous.content, mentionTrigger, bot.botName);
+    const mappedRanges = mapRangesThroughEdit(
+      previous.content,
+      inserted.text,
+      previous.images.map(image => image.markerRange),
+    );
+    updateDraft({
+      content: inserted.text,
+      images: previous.images.map((image, index) => ({ ...image, markerRange: mappedRanges[index]! })),
+    });
     setMentionTrigger(null);
     setMentionIndex(0);
     setSelectedBots(prev => new Set(prev).add(bot.larkAppId));
@@ -1986,21 +2023,34 @@ function CreateSessionDialog(props: {
       toast(t('sessions.create.imageTotalLimit'), { kind: 'warning' });
       return;
     }
+    const markerLabels = supported.map((_file, index) => createSessionImageMarker(images.length + index + 1));
+    // Reserve the positions before reading any files. A completion may fill a
+    // reservation, but cannot replace newer text or reinsert a removed image.
+    const inserted = insertImageMarkers(
+      content,
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      markerLabels,
+    );
     const queued: CreateSessionImage[] = supported.map((file, index) => {
       const ordinal = images.length + index + 1;
       return {
         id: String(++nextAttachmentId.current),
-        marker: createSessionImageMarker(ordinal),
+        marker: markerLabels[index]!,
+        markerRange: inserted.markerRanges[index]!.range,
         name: file.name || `pasted-image-${ordinal}`,
         mimeType: file.type.toLowerCase(),
         size: file.size,
         data: null,
       };
     });
-    // Reserve the positions before reading any files. A completion may fill a
-    // reservation, but cannot replace newer text or reinsert a removed image.
-    const inserted = insertImageMarkers(content, textarea.selectionStart, textarea.selectionEnd, queued.map(image => image.marker));
-    updateDraft({ content: inserted.text, images: [...images, ...queued] });
+    const existingRanges = mapRangesThroughEdit(
+      content,
+      inserted.text,
+      images.map(image => image.markerRange),
+    );
+    const shiftedImages = images.map((image, index) => ({ ...image, markerRange: existingRanges[index]! }));
+    updateDraft({ content: inserted.text, images: [...shiftedImages, ...queued] });
     setMentionTrigger(null);
     requestAnimationFrame(() => {
       if (textarea === contentRef.current && textarea === document.activeElement && textarea.value === inserted.text) {
@@ -2017,10 +2067,24 @@ function CreateSessionDialog(props: {
         const data = { dataBase64: previewUrl.slice(comma + 1), previewUrl };
         updateDraft({ ...current, images: current.images.map(image => image.id === id ? { ...image, data } : image) });
       }).catch(() => {
+        const textareaEl = contentRef.current;
+        const selection = textareaEl && document.activeElement === textareaEl
+          ? { start: textareaEl.selectionStart, end: textareaEl.selectionEnd }
+          : null;
         const current = draftRef.current;
-        const next = removeCreateSessionImage(current, id);
-        if (next === current) return;
-        updateDraft(next);
+        const removal = removeCreateSessionImage(current, id);
+        if (removal.draft === current) return;
+        updateDraft(removal.draft);
+        if (selection) {
+          pendingCaretRef.current = {
+            start: removal.mapOffset(selection.start),
+            end: removal.mapOffset(selection.end),
+            content: removal.draft.content,
+          };
+        }
+        setMentionTrigger(previous => previous
+          ? { ...previous, start: removal.mapOffset(previous.start), end: removal.mapOffset(previous.end) }
+          : previous);
         toast(t('sessions.create.imageReadFailed'), { kind: 'error' });
       });
     }
@@ -2104,7 +2168,16 @@ function CreateSessionDialog(props: {
               onChange={event => {
                 const textarea = event.currentTarget;
                 const next = textarea.value;
-                updateDraft({ ...draftRef.current, content: next });
+                const previous = draftRef.current;
+                const mappedRanges = mapRangesThroughEdit(
+                  previous.content,
+                  next,
+                  previous.images.map(image => image.markerRange),
+                );
+                updateDraft({
+                  content: next,
+                  images: previous.images.map((image, index) => ({ ...image, markerRange: mappedRanges[index]! })),
+                });
                 setMentionTrigger(findMentionTrigger(next, textarea.selectionStart ?? next.length));
                 setMentionIndex(0);
               }}
@@ -2148,7 +2221,10 @@ function CreateSessionDialog(props: {
                     aria-label={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     title={t('sessions.create.removeImage', { name: `${image.marker} ${image.name}` })}
                     disabled={submitting}
-                    onClick={() => updateDraft(removeCreateSessionImage(draftRef.current, image.id))}
+                    onClick={() => {
+                      const removal = removeCreateSessionImage(draftRef.current, image.id);
+                      updateDraft(removal.draft);
+                    }}
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24">
                       <path d="M7 7l10 10M17 7 7 17" />

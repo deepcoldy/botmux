@@ -58,6 +58,7 @@ describe('Dashboard create-session composer in Chromium', () => {
       }
       if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: script });
       if (url.pathname === '/style.css') {
+        // 非文本断言：真实 dashboard CSS 仅作为 Chromium 渲染夹具，本文件断言交互与请求，不断言 CSS 文本。
         const body = ['design-tokens.css', 'style.css'].map(file => readFileSync(`src/dashboard/web/${file}`, 'utf8')).join('\n');
         return route.fulfill({ contentType: 'text/css', body });
       }
@@ -187,5 +188,47 @@ describe('Dashboard create-session composer in Chromium', () => {
     expect(await page.locator('.cs-image-list img').getAttribute('alt')).toBe('valid.png');
     expect(await textarea.inputValue()).toBe('Use the valid screenshot [图片 1]');
     expect(await page.locator('.toast-item-error').count()).toBe(0);
+  });
+
+  it('keeps the open bot mention usable when a pending image read fails and removes its marker', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep');
+    await textarea.press('End');
+    await paste('chart.png');
+    await textarea.pressSequentially(' @Fix');
+    await page.locator('.cs-mention-menu').waitFor();
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    await expect.poll(() => page.locator('.cs-image-list figure').count()).toBe(0);
+    await textarea.press('Enter');
+    expect(await textarea.inputValue()).toBe('Keep @Fixture bot ');
+  });
+
+  it('maps the caret across an async marker removal so the next typed character lands in place', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('Keep END');
+    await textarea.evaluate(el => el.setSelectionRange(4, 4));
+    await paste('chart.png');
+    await textarea.evaluate(el => {
+      const marker = '[图片 1]';
+      const caret = el.value.indexOf(marker) + marker.length;
+      el.setSelectionRange(caret, caret);
+    });
+    await textarea.pressSequentially('abc');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    await expect.poll(() => textarea.inputValue()).toBe('Keep abc END');
+    await textarea.pressSequentially('X');
+    expect(await textarea.inputValue()).toBe('Keep abcX END');
+  });
+
+  it('removes the generated marker occurrence, not user-typed text with the same label', async () => {
+    const textarea = page.locator('#create-session-modal textarea');
+    await textarea.fill('x[图片 1]y');
+    await paste('chart.png');
+    await finishRead(0, true);
+    await page.locator('.toast-item-error').waitFor();
+    expect(await textarea.inputValue()).toBe('x[图片 1]y');
+    expect(await page.locator('.cs-image-list figure').count()).toBe(0);
   });
 });
