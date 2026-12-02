@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
+import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
@@ -15,6 +16,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // must be injected here. Master's scheduled-run branches call these two.
   if (!('scheduledSessionRun' in scope)) scope.scheduledSessionRun = scheduledSessionRun;
   if (!('parseScheduledTurnId' in scope)) scope.parseScheduledTurnId = parseScheduledTurnId;
+  // The turn_terminal branch revokes a webhook turn's per-turn credential and
+  // its Git pre-dispatch anchors (PR #4055); these module imports are not in
+  // the sliced branch's scope and must be injected like the other free bindings.
+  if (!('clearWebhookToolCredential' in scope)) scope.clearWebhookToolCredential = clearWebhookToolCredential;
+  if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);

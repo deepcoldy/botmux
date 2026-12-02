@@ -104,7 +104,8 @@ describe('Codex App input waits for signed connection readiness', () => {
     const next = { turnId: 'next', dispatchAttempt: 2, content: 'next payload' };
     h.scope.pendingMessages.push(next);
     Object.assign(h.scope, { codexAppControlProven: true, codexAppSignedStateObserved: true, codexAppInputReady: true,
-      workerSessionEventScope: { canSubmit: vi.fn(() => { h.scope.codexAppSignedStateObserved = false; return false; }) },
+      workerSessionEventScope: { currentBinding: () => undefined,
+        canSubmit: vi.fn(() => { h.scope.codexAppSignedStateObserved = false; return false; }) },
     });
     h.takeNormal.mockImplementation(() => h.scope.pendingMessages.shift());
     await h.flush();
