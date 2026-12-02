@@ -2793,8 +2793,7 @@ describe('host memory pressure worker admission', () => {
       getActiveCount: () => 1,
       closeSession: vi.fn(),
     });
-    // Both synchronous forks read marginal (the retry re-check is the third
-    // read and resolves allowed via the default mock); they must coalesce.
+    // Both synchronous forks read marginal and share the same reclaim pass.
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any);
     const ds = makeDs();
@@ -2811,9 +2810,8 @@ describe('host memory pressure worker admission', () => {
 
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(admissions).toEqual(['deferred', 'deferred', 'accepted', 'accepted']);
-    // Coalescing means exactly ONE re-check: the two synchronous fork reads +
-    // one retry re-read + one recursive fork read = 4 admission evaluations.
-    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(4);
+    // Two initial reads, one fresh read per waiter, and one recursive fork read.
+    expect(checkWorkerAdmissionMock.mock.calls).toHaveLength(5);
 
     const worker = forkMock.mock.results[0]!.value;
     worker.emit('message', { type: 'worker_ipc_ready' });
@@ -2828,6 +2826,48 @@ describe('host memory pressure worker admission', () => {
       content: 'second prompt',
       atMostOnce: true,
     }));
+  });
+
+  it('reports independent outcomes for concurrent marginal forks for different sessions', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 2, closeSession: vi.fn() });
+    const allowed = { ...marginalDecision, allowed: true, reasons: [] };
+    const blocked = { ...marginalDecision,
+      pressure: { ...marginalDecision.pressure, memoryFullAvg10: 25 } };
+    checkWorkerAdmissionMock.mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(marginalDecision as any)
+      .mockReturnValueOnce(allowed as any).mockReturnValueOnce(blocked as any)
+      .mockReturnValue(allowed as any);
+    const first = makeDs();
+    const second = makeDs();
+    second.session.sessionId = 'sid-second-marginal';
+    second.session.rootMessageId = 'om_second_root';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(first), first], [activeSessionKey(second), second]]));
+    const firstAdmission = vi.fn();
+    const secondAdmission = vi.fn();
+    const blockedNotice = vi.fn();
+
+    expect(forkWorker(first, 'first prompt', 'om_first', { onAdmission: firstAdmission })).toBe(true);
+    expect(forkWorker(second, 'second prompt', 'om_second', {
+      onAdmission: secondAdmission, onAdmissionBlocked: blockedNotice,
+    })).toBe(true);
+    expect(firstAdmission.mock.calls).toEqual([['deferred']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred']]);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(firstAdmission.mock.calls).toEqual([['deferred'], ['accepted']]);
+    expect(secondAdmission.mock.calls).toEqual([['deferred'], ['rejected']]);
+    expect(blockedNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'om_second' }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(second.worker).toBeNull();
+    const worker = forkMock.mock.results[0]!.value;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    expect(vi.mocked(worker.send).mock.calls.at(-1)?.[0]).toMatchObject({
+      type: 'init', prompt: 'first prompt', turnId: 'om_first',
+    });
   });
 
   it('keeps a coalesced grouped fork in the leased queue instead of routing without a slot', async () => {
