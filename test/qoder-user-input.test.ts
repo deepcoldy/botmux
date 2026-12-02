@@ -251,20 +251,26 @@ describe('bridgeQoderForm', () => {
     });
     expect(cancelledChoice).toEqual({ action: 'cancel' });
 
-    const expired = await bridgeQoderForm(ctx, {
-      mode: 'form',
-      message: 'Pick one',
-      requestedSchema: {
-        type: 'object',
-        properties: {
-          choice: { type: 'string', enum: ['A', 'B'] },
+    for (const message of [
+      'ask not answered (expired)',
+      'ask not answered (timedOut)',
+      'ask not answered (invalidated: daemon restarted)',
+    ]) {
+      const cancelled = await bridgeQoderForm(ctx, {
+        mode: 'form',
+        message: 'Pick one',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            choice: { type: 'string', enum: ['A', 'B'] },
+          },
+          required: ['choice'],
         },
-        required: ['choice'],
-      },
-    }, new AbortController().signal, async () => {
-      throw new Error('ask not answered (expired)');
-    });
-    expect(expired).toEqual({ action: 'cancel' });
+      }, new AbortController().signal, async () => {
+        throw new Error(message);
+      });
+      expect(cancelled).toEqual({ action: 'cancel' });
+    }
 
     await expect(bridgeQoderForm(ctx, {
       mode: 'form',
@@ -305,6 +311,33 @@ describe('bridgeQoderForm', () => {
     }, new AbortController().signal, async () => ({
       answers: { items: { answers: ['A', 'B'] } },
     }))).rejects.toThrow(/最多只能选择 1 项/);
+  });
+
+  it('enforces multi-select minItems constraints', async () => {
+    await expect(bridgeQoderForm(ctx, {
+      mode: 'form',
+      message: 'Pick at least two',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            minItems: 2,
+            items: {
+              type: 'string',
+              anyOf: [
+                { const: 'a', title: 'A' },
+                { const: 'b', title: 'B' },
+                { const: 'c', title: 'C' },
+              ],
+            },
+          },
+        },
+        required: ['items'],
+      },
+    }, new AbortController().signal, async () => ({
+      answers: { items: { answers: ['A'] } },
+    }))).rejects.toThrow(/至少需要选择 2 项/);
   });
 });
 
@@ -412,6 +445,26 @@ describe('formatQoderPermissionPrompt & bridgeQoderPermission', () => {
       throw new Error('ask not answered (cancelled)');
     });
     expect(cancelledCard).toEqual({ outcome: { outcome: 'cancelled' } });
+  });
+
+  it('rejects permission option lists outside the 1..10 wire bound fail-closed', async () => {
+    let askCalls = 0;
+    const ask = async () => {
+      askCalls += 1;
+      return { answers: { permission: { answers: ['O0'] } } };
+    };
+    const invalidRequests = [
+      { toolCall: { title: 'Run' }, options: [] },
+      {
+        toolCall: { title: 'Run' },
+        options: Array.from({ length: 11 }, (_, i) => ({ optionId: `o${i}`, name: `O${i}` })),
+      },
+    ];
+    for (const params of invalidRequests) {
+      await expect(bridgeQoderPermission(ctx, params, new AbortController().signal, ask))
+        .rejects.toThrow(/不支持或不完整/);
+    }
+    expect(askCalls).toBe(0);
   });
 });
 

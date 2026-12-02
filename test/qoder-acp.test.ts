@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_QODER_IDLE_RELEASE_MS,
+  QODER_FINAL_MAX_BYTES,
   QoderAcpRpcError,
   QoderAcpSession,
   createQoderFrameReader,
@@ -316,6 +317,20 @@ rl.on('line', (line) => {
           update: {
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: 'x'.repeat(2048) },
+          },
+        },
+      });
+      return;
+    }
+
+    if (firstText === 'huge-content') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'X'.repeat(${QODER_FINAL_MAX_BYTES + 100}) },
           },
         },
       });
@@ -988,6 +1003,37 @@ describe('QoderAcpSession protocol & lifecycle', () => {
     } finally {
       await errSession.close(true);
     }
+  });
+
+  it('auto-cancels reverse RPCs when the turn supplies no user-input handler (fail-closed)', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const res = await session.runTurn({ content: 'ask-permission' });
+      expect(res.stopReason).toBe('end_turn');
+      expect(res.content).toBe('perm:{"outcome":{"outcome":"cancelled"}}');
+    } finally {
+      await session.close(true);
+    }
+  });
+
+  it('rejects an assistant chunk beyond QODER_FINAL_MAX_BYTES with qoder_acp_content_limit', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+    });
+
+    await expect(session.runTurn({ content: 'huge-content' })).rejects.toThrow(/qoder_acp_content_limit/);
+    await session.close(false);
   });
 
   it('ignores non-JSON stdout noise, isolates agent_thought_chunk from content, and handles cancel before open', async () => {

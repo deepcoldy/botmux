@@ -62,7 +62,12 @@ const unsupported = () => new Error('qoder ACP 表单或权限请求包含不支
 
 function isAskCancellationError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return /ask not answered \((?:cancelled|expired)\b/i.test(error.message);
+  // `bridgeCodexUserInput` throws `ask not answered (<AskResult.kind>)` where
+  // the real broker terminal kinds are `timedOut` and `invalidated` (see
+  // src/core/ask-types.ts). `cancelled`/`expired` are kept for test doubles and
+  // alternate ask bridges. `card_delivery_failed` surfaces as a distinct
+  // "Confirmation card could not be delivered" error and must propagate.
+  return /ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i.test(error.message);
 }
 
 function parseChoices(rawEnum: unknown, rawTitled: unknown): QoderOptionChoice[] | undefined {
