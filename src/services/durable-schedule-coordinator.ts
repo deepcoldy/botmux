@@ -9,9 +9,12 @@ import { normalizeUntilDone } from './schedule-until-done.js';
 export const DURABLE_SCHEDULE_FIRE_VERSION = 1 as const;
 export const DURABLE_SCHEDULE_FIRE_PREFIX = 'auxiliary::schedule-fire::' as const;
 export const DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY = 'auxiliary::schedule-fire::gc-lease' as const;
+export const DURABLE_SCHEDULE_UNTIL_DONE_TERMINAL_PREFIX = 'auxiliary::schedule-until-done-terminal::' as const;
+export const DURABLE_SCHEDULE_REPEAT_STATE_PREFIX = 'auxiliary::schedule-repeat-state::' as const;
 export const DURABLE_SCHEDULE_FIRE_RETENTION_DEFAULT_MS = 7 * 24 * 60 * 60 * 1_000;
 export const DURABLE_SCHEDULE_FIRE_GC_INTERVAL_DEFAULT_MS = 60 * 60 * 1_000;
 export const DURABLE_SCHEDULE_FIRE_LEASE_MS = 15_000;
+export const DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS = 60_000;
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
@@ -35,6 +38,9 @@ export interface DurableScheduleFireRecord {
   expiresAt: number;
   /** Exact ISO nextRunAt computed and persisted by the winning replica so losing replicas align byte-for-byte. */
   plannedNextRunAt?: string;
+  lifecycle?: 'repeat' | 'until_done';
+  occurrenceRunAt?: string;
+  admittedAt?: number;
   settlement?: DurableScheduleSettlement;
 }
 
@@ -42,9 +48,41 @@ export type DurableScheduleSettlementResult =
   | { kind: 'settled'; record: DurableScheduleFireRecord }
   | { kind: 'unavailable'; reason: string };
 
+export type DurableScheduleAdmissionResult =
+  | { kind: 'admitted'; record: DurableScheduleFireRecord }
+  | { kind: 'unavailable'; reason: string };
+
+export type DurableScheduleInspectionResult =
+  | { kind: 'found' | 'superseded'; record: DurableScheduleFireRecord }
+  | { kind: 'terminated'; untilDone: ScheduleUntilDone & { status: 'done' | 'expired' } }
+  | { kind: 'not_found' }
+  | { kind: 'unavailable'; reason: string };
+
+export interface DurableUntilDoneTerminalRecord {
+  version: typeof DURABLE_SCHEDULE_FIRE_VERSION;
+  type: 'botmux.schedule-until-done-terminal';
+  larkAppId: string;
+  taskId: string;
+  terminatedAt: number;
+  untilDone: ScheduleUntilDone & { status: 'done' | 'expired' };
+}
+
+export interface DurableScheduleRepeatStateRecord {
+  version: typeof DURABLE_SCHEDULE_FIRE_VERSION;
+  type: 'botmux.schedule-repeat-state';
+  larkAppId: string;
+  taskId: string;
+  completed: number;
+  exhausted: boolean;
+  settledAt: number;
+  plannedNextRunAt?: string;
+}
+
 export type DurableScheduleClaimResult =
   | { kind: 'claimed'; record: DurableScheduleFireRecord }
   | { kind: 'already_claimed'; record: DurableScheduleFireRecord }
+  | { kind: 'terminated'; untilDone: ScheduleUntilDone & { status: 'done' | 'expired' } }
+  | { kind: 'repeat_state'; state: DurableScheduleRepeatStateRecord }
   | { kind: 'stale'; reason: 'stale_unclaimed' }
   | { kind: 'yielded'; reason: string }
   | { kind: 'unavailable'; reason: string };
@@ -68,6 +106,23 @@ export interface DurableScheduleGate {
     occurrenceKey?: string;
     settlement: DurableScheduleSettlement;
   }): Promise<DurableScheduleSettlementResult>;
+  admitOccurrence?(input: {
+    task: ScheduledTask;
+    larkAppId: string;
+    runId: string;
+    occurrenceKey: string;
+  }): Promise<DurableScheduleAdmissionResult>;
+  inspectOccurrence?(input: {
+    task: ScheduledTask;
+    larkAppId: string;
+    runId: string;
+    plannedNextRunAt?: string;
+  }): Promise<DurableScheduleInspectionResult>;
+  publishUntilDoneTerminal?(input: {
+    task: ScheduledTask;
+    larkAppId: string;
+    untilDone: ScheduleUntilDone & { status: 'done' | 'expired' };
+  }): Promise<{ kind: 'published' } | { kind: 'unavailable'; reason: string }>;
 }
 
 function safeSegment(value: unknown, name: string): string {
@@ -225,6 +280,13 @@ export function parseDurableScheduleFireRecord(
   const expiresAt = nonNegativeInt(raw.expiresAt, 'expiresAt');
   const plannedNextRunAt = optionalIsoTimestamp(raw.plannedNextRunAt, 'plannedNextRunAt');
   const settlement = optionalScheduleSettlement(raw.settlement);
+  if (raw.lifecycle !== undefined && raw.lifecycle !== 'repeat' && raw.lifecycle !== 'until_done') {
+    throw new Error('schedule fire lifecycle is invalid');
+  }
+  const lifecycle = raw.lifecycle as DurableScheduleFireRecord['lifecycle'];
+  const occurrenceRunAt = optionalIsoTimestamp(raw.occurrenceRunAt, 'occurrenceRunAt');
+  if (raw.admittedAt !== undefined) nonNegativeInt(raw.admittedAt, 'admittedAt');
+  const admittedAt = raw.admittedAt as number | undefined;
   if (expected?.larkAppId && larkAppId !== expected.larkAppId) {
     throw new Error('schedule fire larkAppId mismatch');
   }
@@ -245,7 +307,60 @@ export function parseDurableScheduleFireRecord(
     claimedAt,
     expiresAt,
     ...(plannedNextRunAt !== undefined ? { plannedNextRunAt } : {}),
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
+    ...(occurrenceRunAt !== undefined ? { occurrenceRunAt } : {}),
+    ...(admittedAt !== undefined ? { admittedAt } : {}),
     ...(settlement !== undefined ? { settlement } : {}),
+  };
+}
+
+export function durableUntilDoneTerminalKey(larkAppId: string, taskId: string): string {
+  return `${DURABLE_SCHEDULE_UNTIL_DONE_TERMINAL_PREFIX}${safeSegment(larkAppId, 'larkAppId')}::${safeSegment(taskId, 'taskId')}`;
+}
+
+function parseUntilDoneTerminalRecord(value: unknown): DurableUntilDoneTerminalRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('until-done terminal record must be an object');
+  }
+  const raw = value as Record<string, unknown>;
+  if (raw.version !== DURABLE_SCHEDULE_FIRE_VERSION || raw.type !== 'botmux.schedule-until-done-terminal') {
+    throw new Error('until-done terminal envelope is incompatible');
+  }
+  const larkAppId = safeSegment(raw.larkAppId, 'larkAppId');
+  const taskId = safeSegment(raw.taskId, 'taskId');
+  const terminatedAt = nonNegativeInt(raw.terminatedAt, 'terminatedAt');
+  const settlement = optionalScheduleSettlement({ outcome: 'ok', settledAt: terminatedAt, untilDone: raw.untilDone });
+  const untilDone = settlement?.untilDone;
+  if (!untilDone || untilDone.status === 'open') throw new Error('until-done terminal state is not terminal');
+  return {
+    version: DURABLE_SCHEDULE_FIRE_VERSION,
+    type: 'botmux.schedule-until-done-terminal',
+    larkAppId,
+    taskId,
+    terminatedAt,
+    untilDone: untilDone as DurableUntilDoneTerminalRecord['untilDone'],
+  };
+}
+
+export function durableScheduleRepeatStateKey(larkAppId: string, taskId: string): string {
+  return `${DURABLE_SCHEDULE_REPEAT_STATE_PREFIX}${safeSegment(larkAppId, 'larkAppId')}::${safeSegment(taskId, 'taskId')}`;
+}
+
+function parseRepeatStateRecord(value: unknown): DurableScheduleRepeatStateRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('repeat state must be an object');
+  const raw = value as Record<string, unknown>;
+  if (raw.version !== DURABLE_SCHEDULE_FIRE_VERSION || raw.type !== 'botmux.schedule-repeat-state'
+    || typeof raw.exhausted !== 'boolean') throw new Error('repeat state envelope is invalid');
+  const plannedNextRunAt = optionalIsoTimestamp(raw.plannedNextRunAt, 'repeatState.plannedNextRunAt');
+  return {
+    version: DURABLE_SCHEDULE_FIRE_VERSION,
+    type: 'botmux.schedule-repeat-state',
+    larkAppId: safeSegment(raw.larkAppId, 'larkAppId'),
+    taskId: safeSegment(raw.taskId, 'taskId'),
+    completed: nonNegativeInt(raw.completed, 'repeatState.completed'),
+    exhausted: raw.exhausted,
+    settledAt: nonNegativeInt(raw.settledAt, 'repeatState.settledAt'),
+    ...(plannedNextRunAt ? { plannedNextRunAt } : {}),
   };
 }
 
@@ -266,6 +381,7 @@ export function createDurableScheduleCoordinator(input: {
   retentionMs?: number;
   gcIntervalMs?: number;
   leaseDurationMs?: number;
+  unadmittedTimeoutMs?: number;
   shouldYield?: () => { yield: boolean; reason?: string } | boolean;
   onWarn?(message: string): void;
 }) {
@@ -282,6 +398,10 @@ export function createDurableScheduleCoordinator(input: {
     throw new Error('gcIntervalMs must be an integer >= 1000');
   }
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_SCHEDULE_FIRE_LEASE_MS;
+  const unadmittedTimeoutMs = input.unadmittedTimeoutMs ?? DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS;
+  if (!Number.isSafeInteger(unadmittedTimeoutMs) || unadmittedTimeoutMs < 1_000) {
+    throw new Error('unadmittedTimeoutMs must be an integer >= 1000');
+  }
   let lastGcAttemptAt = now();
   let gcInFlight: Promise<PruneExpiredScheduleClaimsResult> | undefined;
 
@@ -314,6 +434,108 @@ export function createDurableScheduleCoordinator(input: {
     return { yield: result.yield, reason: result.reason ?? (result.yield ? 'replica_paused' : 'none') };
   }
 
+  function lifecycleFor(task: ScheduledTask, deadlineDue: boolean): DurableScheduleFireRecord['lifecycle'] {
+    if (deadlineDue) return 'until_done';
+    const times = task.repeat?.times;
+    return typeof times === 'number' && Number.isSafeInteger(times) && times > 0 ? 'repeat' : undefined;
+  }
+
+  async function writeUntilDoneTerminal(writeInput: {
+    task: ScheduledTask;
+    larkAppId: string;
+    untilDone: ScheduleUntilDone & { status: 'done' | 'expired' };
+  }): Promise<{ kind: 'published' } | { kind: 'unavailable'; reason: string }> {
+    const larkAppId = safeSegment(writeInput.larkAppId, 'larkAppId');
+    const taskId = safeSegment(writeInput.task.id, 'taskId');
+    const key = durableUntilDoneTerminalKey(larkAppId, taskId);
+    try {
+      const acquired = await input.store.acquireSessionLease({ sessionKey: key, ownerId, leaseDurationMs });
+      if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+      try {
+        const existing = await input.store.readAuxiliaryState(key);
+        if (existing) {
+          const current = parseUntilDoneTerminalRecord(existing.value);
+          if (current.larkAppId !== larkAppId || current.taskId !== taskId) {
+            return { kind: 'unavailable', reason: 'terminal_mismatch' };
+          }
+          // Human completion is authoritative over an automatic expiry race.
+          if (current.untilDone.status === 'done' && writeInput.untilDone.status === 'expired') {
+            return { kind: 'published' };
+          }
+        }
+        const record = parseUntilDoneTerminalRecord({
+          version: DURABLE_SCHEDULE_FIRE_VERSION,
+          type: 'botmux.schedule-until-done-terminal',
+          larkAppId,
+          taskId,
+          terminatedAt: now(),
+          untilDone: writeInput.untilDone,
+        });
+        const written = await input.store.writeAuxiliaryState({
+          lease: acquired.lease,
+          expectedRevision: existing?.revision ?? null,
+          value: record as unknown as DurableJson,
+        });
+        return written.kind === 'written' ? { kind: 'published' } : { kind: 'unavailable', reason: written.kind };
+      } finally {
+        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+      }
+    } catch (error) {
+      input.onWarn?.(`publishUntilDoneTerminal(${taskId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { kind: 'unavailable', reason: 'store_error' };
+    }
+  }
+
+  async function writeRepeatState(writeInput: {
+    task: ScheduledTask;
+    larkAppId: string;
+    repeat: { completed: number; exhausted: boolean };
+    plannedNextRunAt?: string;
+    settledAt: number;
+  }): Promise<{ kind: 'published' } | { kind: 'unavailable'; reason: string }> {
+    const larkAppId = safeSegment(writeInput.larkAppId, 'larkAppId');
+    const taskId = safeSegment(writeInput.task.id, 'taskId');
+    const key = durableScheduleRepeatStateKey(larkAppId, taskId);
+    try {
+      const acquired = await input.store.acquireSessionLease({ sessionKey: key, ownerId, leaseDurationMs });
+      if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+      try {
+        const existing = await input.store.readAuxiliaryState(key);
+        if (existing) {
+          const current = parseRepeatStateRecord(existing.value);
+          if (current.larkAppId !== larkAppId || current.taskId !== taskId) {
+            return { kind: 'unavailable', reason: 'repeat_state_mismatch' };
+          }
+          if (current.completed > writeInput.repeat.completed || current.settledAt > writeInput.settledAt
+            || (current.completed === writeInput.repeat.completed && current.exhausted && !writeInput.repeat.exhausted)) {
+            return { kind: 'published' };
+          }
+        }
+        const record = parseRepeatStateRecord({
+          version: DURABLE_SCHEDULE_FIRE_VERSION,
+          type: 'botmux.schedule-repeat-state',
+          larkAppId,
+          taskId,
+          completed: writeInput.repeat.completed,
+          exhausted: writeInput.repeat.exhausted,
+          settledAt: writeInput.settledAt,
+          ...(writeInput.plannedNextRunAt ? { plannedNextRunAt: writeInput.plannedNextRunAt } : {}),
+        });
+        const written = await input.store.writeAuxiliaryState({
+          lease: acquired.lease,
+          expectedRevision: existing?.revision ?? null,
+          value: record as unknown as DurableJson,
+        });
+        return written.kind === 'written' ? { kind: 'published' } : { kind: 'unavailable', reason: written.kind };
+      } finally {
+        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+      }
+    } catch (error) {
+      input.onWarn?.(`writeRepeatState(${taskId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { kind: 'unavailable', reason: 'store_error' };
+    }
+  }
+
   const gate: DurableScheduleGate = {
     async claimOccurrence(claimInput): Promise<DurableScheduleClaimResult> {
       const yieldDecision = checkYield();
@@ -331,8 +553,35 @@ export function createDurableScheduleCoordinator(input: {
         now: ts,
       });
       const key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
+      const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
 
       try {
+        if (lifecycle === 'repeat') {
+          const stateRaw = await input.store.readAuxiliaryState(durableScheduleRepeatStateKey(larkAppId, taskId));
+          if (stateRaw) {
+            const state = parseRepeatStateRecord(stateRaw.value);
+            if (state.larkAppId !== larkAppId || state.taskId !== taskId) {
+              return { kind: 'unavailable', reason: 'repeat_state_mismatch' };
+            }
+            const localCompleted = claimInput.task.repeat?.completed ?? 0;
+            const effectiveNext = claimInput.nextRunAt ?? claimInput.task.nextRunAt;
+            const behindPlan = !!effectiveNext && !!state.plannedNextRunAt
+              && Date.parse(effectiveNext) < Date.parse(state.plannedNextRunAt);
+            if (state.exhausted || localCompleted < state.completed || behindPlan) {
+              return { kind: 'repeat_state', state };
+            }
+          }
+        }
+        if (claimInput.task.untilDone) {
+          const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
+          if (terminalRaw) {
+            const terminal = parseUntilDoneTerminalRecord(terminalRaw.value);
+            if (terminal.larkAppId !== larkAppId || terminal.taskId !== taskId) {
+              return { kind: 'unavailable', reason: 'terminal_mismatch' };
+            }
+            return { kind: 'terminated', untilDone: terminal.untilDone };
+          }
+        }
         const acquired = await input.store.acquireSessionLease({
           sessionKey: key,
           ownerId,
@@ -350,8 +599,11 @@ export function createDurableScheduleCoordinator(input: {
                 taskId,
                 occurrenceKey,
               });
-              if (parsed.settlement?.untilDone?.status === 'open'
-                && !parsed.settlement.untilDone.finalRetryAt) {
+              const releasedUntilDone = parsed.settlement?.untilDone?.status === 'open'
+                && !parsed.settlement.untilDone.finalRetryAt;
+              const unadmittedExpired = !!parsed.lifecycle && !parsed.settlement && !parsed.admittedAt
+                && ts - parsed.claimedAt >= unadmittedTimeoutMs;
+              if (releasedUntilDone || unadmittedExpired) {
                 // Operator cancellation releases the closing run without
                 // incrementing finalFailures. Re-open that same key by CAS so
                 // any healthy replica can retry instead of waiting forever.
@@ -365,6 +617,10 @@ export function createDurableScheduleCoordinator(input: {
                   runId: claimInput.runId,
                   claimedAt: ts,
                   expiresAt: ts + retentionMs,
+                  ...(parsed.lifecycle ?? lifecycle ? { lifecycle: parsed.lifecycle ?? lifecycle } : {}),
+                  ...(claimInput.nextRunAt ?? parsed.occurrenceRunAt
+                    ? { occurrenceRunAt: claimInput.nextRunAt ?? parsed.occurrenceRunAt }
+                    : {}),
                   ...(claimInput.plannedNextRunAt !== undefined
                     ? { plannedNextRunAt: claimInput.plannedNextRunAt }
                     : {}),
@@ -413,6 +669,8 @@ export function createDurableScheduleCoordinator(input: {
             runId: claimInput.runId,
             claimedAt: ts,
             expiresAt: ts + retentionMs,
+            ...(lifecycle ? { lifecycle } : {}),
+            ...(claimInput.nextRunAt ? { occurrenceRunAt: claimInput.nextRunAt } : {}),
             ...(claimInput.plannedNextRunAt !== undefined
               ? { plannedNextRunAt: claimInput.plannedNextRunAt }
               : {}),
@@ -492,6 +750,24 @@ export function createDurableScheduleCoordinator(input: {
           const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId });
           if (parsed.runId !== runId) return { kind: 'unavailable', reason: 'run_mismatch' };
           const settlement = optionalScheduleSettlement(settleInput.settlement)!;
+          if (settlement.repeat) {
+            const state = await writeRepeatState({
+              task: settleInput.task,
+              larkAppId,
+              repeat: settlement.repeat,
+              ...(parsed.plannedNextRunAt ? { plannedNextRunAt: parsed.plannedNextRunAt } : {}),
+              settledAt: settlement.settledAt,
+            });
+            if (state.kind !== 'published') return state;
+          }
+          if (settlement.untilDone && settlement.untilDone.status !== 'open') {
+            const terminal = await writeUntilDoneTerminal({
+              task: settleInput.task,
+              larkAppId,
+              untilDone: settlement.untilDone as ScheduleUntilDone & { status: 'done' | 'expired' },
+            });
+            if (terminal.kind !== 'published') return terminal;
+          }
           const updated = parseDurableScheduleFireRecord({
             ...parsed,
             // Retain the settlement for a full observation window even when the
@@ -515,6 +791,90 @@ export function createDurableScheduleCoordinator(input: {
         );
         return { kind: 'unavailable', reason: 'store_error' };
       }
+    },
+    async admitOccurrence(admitInput): Promise<DurableScheduleAdmissionResult> {
+      const larkAppId = safeSegment(admitInput.larkAppId, 'larkAppId');
+      const taskId = safeSegment(admitInput.task.id, 'taskId');
+      const runId = safeSegment(admitInput.runId, 'runId');
+      const key = durableScheduleFireKey(larkAppId, taskId, admitInput.occurrenceKey);
+      try {
+        if (admitInput.task.untilDone) {
+          const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
+          if (terminalRaw) return { kind: 'unavailable', reason: 'already_terminated' };
+        }
+        const acquired = await input.store.acquireSessionLease({ sessionKey: key, ownerId, leaseDurationMs });
+        if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+        try {
+          const existing = await input.store.readAuxiliaryState(key);
+          if (!existing) return { kind: 'unavailable', reason: 'claim_not_found' };
+          const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId });
+          if (parsed.runId !== runId) return { kind: 'unavailable', reason: 'run_mismatch' };
+          if (parsed.settlement) return { kind: 'unavailable', reason: 'already_settled' };
+          if (parsed.admittedAt) return { kind: 'admitted', record: parsed };
+          const updated = parseDurableScheduleFireRecord({ ...parsed, admittedAt: now() });
+          const written = await input.store.writeAuxiliaryState({
+            lease: acquired.lease,
+            expectedRevision: existing.revision,
+            value: updated as unknown as DurableJson,
+          });
+          return written.kind === 'written'
+            ? { kind: 'admitted', record: updated }
+            : { kind: 'unavailable', reason: written.kind };
+        } finally {
+          await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+        }
+      } catch (error) {
+        input.onWarn?.(`admitOccurrence(${taskId}, ${runId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { kind: 'unavailable', reason: 'store_error' };
+      }
+    },
+    async inspectOccurrence(inspectInput): Promise<DurableScheduleInspectionResult> {
+      const larkAppId = safeSegment(inspectInput.larkAppId, 'larkAppId');
+      const taskId = safeSegment(inspectInput.task.id, 'taskId');
+      try {
+        if (inspectInput.task.untilDone) {
+          const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
+          if (terminalRaw) {
+            const terminal = parseUntilDoneTerminalRecord(terminalRaw.value);
+            return { kind: 'terminated', untilDone: terminal.untilDone };
+          }
+        }
+        if (inspectInput.task.untilDone?.finalRunId === inspectInput.runId) {
+          const occurrenceKey = scheduleOccurrenceKey({ task: inspectInput.task, deadlineDue: true });
+          const raw = await input.store.readAuxiliaryState(durableScheduleFireKey(larkAppId, taskId, occurrenceKey));
+          if (raw) {
+            const record = parseDurableScheduleFireRecord(raw.value, { larkAppId, taskId, occurrenceKey });
+            return { kind: record.runId === inspectInput.runId ? 'found' : 'superseded', record };
+          }
+        }
+        if (!input.store.listAuxiliaryStates) return { kind: 'unavailable', reason: 'claim_lookup_unsupported' };
+        const prefix = `${DURABLE_SCHEDULE_FIRE_PREFIX}${larkAppId}::${taskId}::`;
+        let afterStateKey: string | undefined;
+        let successor: { key: string; record: DurableScheduleFireRecord; updatedAt: number } | undefined;
+        for (let page = 0; page < 64; page += 1) {
+          const res = await input.store.listAuxiliaryStates({ prefix, ...(afterStateKey ? { afterStateKey } : {}), limit: 256 });
+          for (const rec of res.records) {
+            try {
+              const parsed = parseDurableScheduleFireRecord(rec.value, { larkAppId, taskId });
+              if (parsed.runId === inspectInput.runId) return { kind: 'found', record: parsed };
+              if (inspectInput.plannedNextRunAt && parsed.plannedNextRunAt === inspectInput.plannedNextRunAt
+                && (!successor || rec.updatedAt > successor.updatedAt)) {
+                successor = { key: rec.stateKey, record: parsed, updatedAt: rec.updatedAt };
+              }
+            } catch { /* ignore unrelated corrupt rows during recovery */ }
+          }
+          if (!res.nextStateKey) break;
+          if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) break;
+          afterStateKey = res.nextStateKey;
+        }
+        return successor ? { kind: 'superseded', record: successor.record } : { kind: 'not_found' };
+      } catch (error) {
+        input.onWarn?.(`inspectOccurrence(${taskId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { kind: 'unavailable', reason: 'store_error' };
+      }
+    },
+    async publishUntilDoneTerminal(publishInput) {
+      return writeUntilDoneTerminal(publishInput);
     },
   };
 
@@ -563,6 +923,9 @@ export function createDurableScheduleCoordinator(input: {
       const isRecordExpired = (rec: DurableAuxiliaryStateRecord, checkNow: number): boolean => {
         try {
           const parsed = parseDurableScheduleFireRecord(rec.value);
+          // A lifecycle claim is a live coordination fence, not retention junk.
+          // Only an explicit admission failure/settlement may make it removable.
+          if (parsed.lifecycle && !parsed.settlement) return false;
           return parsed.expiresAt <= checkNow;
         } catch {
           return rec.updatedAt + retentionMs <= checkNow;
@@ -623,6 +986,9 @@ export function createDurableScheduleCoordinator(input: {
     gate,
     claimOccurrence: gate.claimOccurrence,
     settleOccurrence: gate.settleOccurrence,
+    admitOccurrence: gate.admitOccurrence!,
+    inspectOccurrence: gate.inspectOccurrence!,
+    publishUntilDoneTerminal: gate.publishUntilDoneTerminal!,
     pruneExpiredClaims,
   };
 }

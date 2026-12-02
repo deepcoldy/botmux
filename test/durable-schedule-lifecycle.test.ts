@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
@@ -10,6 +10,8 @@ import {
   scheduleOccurrenceKey,
 } from '../src/services/durable-schedule-coordinator.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { workCalendarPath } from '../src/services/work-calendar.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const APP = 'cli_durable_lifecycle';
@@ -75,6 +77,7 @@ describe('durable schedule lifecycle settlement', () => {
     await store.close();
     rmSync(root, { recursive: true, force: true });
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   function useReplica(side: Side): void {
@@ -119,7 +122,7 @@ describe('durable schedule lifecycle settlement', () => {
 
     vi.setSystemTime(START + 120_000);
     await tick('b');
-    expect(local('b')).toBeUndefined(); // legacy terminal rows are removed
+    expect(local('b')).toMatchObject({ enabled: false, repeat: { completed: 2 } });
     await tick('a');
     expect(local('a')).toMatchObject({
       enabled: false,
@@ -150,20 +153,43 @@ describe('durable schedule lifecycle settlement', () => {
     await tick('a');
     vi.setSystemTime(START + 180_000);
     await tick('a');
-    expect(local('a')).toBeUndefined();
+    expect(local('a')).toMatchObject({ enabled: false, repeat: { completed: 3 } });
     expect(executions).toEqual(['a', 'a', 'a']);
 
-    // Resume well past every grace window. Each stale tick must observe an
-    // existing settlement rather than fast-forwarding over its global count.
+    // Resume well past every grace window. The task-level repeat cursor must
+    // synchronize the latest count/terminal state before any new claim is legal.
     draining.b = false;
     vi.setSystemTime(START + 310_000);
     await tick('b');
-    expect(local('b')?.repeat?.completed).toBe(1);
-    await tick('b');
-    expect(local('b')?.repeat?.completed).toBe(2);
-    await tick('b');
     expect(local('b')).toMatchObject({ enabled: false, repeat: { completed: 3 }, nextRunAt: undefined });
     await tick('b');
+    await tick('b');
+    await tick('b');
+    expect(executions).toEqual(['a', 'a', 'a']);
+  });
+
+  it('preserves pending repeat observations across manual pause and resume', async () => {
+    installBoth(task({ repeat: { times: 3, completed: 0 } }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    useReplica('b');
+    expect(scheduler.disableTask('task-lifecycle')).toBe(true);
+
+    for (const at of [START + 60_000, START + 120_000, START + 180_000]) {
+      vi.setSystemTime(at);
+      await tick('a');
+    }
+    expect(executions).toEqual(['a', 'a', 'a']);
+    useReplica('b');
+    expect(scheduler.enableTask('task-lifecycle')).toBe(true);
+    expect(local('b')?.nextRunAt).toBe(new Date(START + 60_000).toISOString());
+
+    vi.setSystemTime(START + 310_000);
+    await tick('b');
+    await tick('b');
+    await tick('b');
+    expect(local('b')).toMatchObject({ enabled: false, repeat: { completed: 3 } });
+    expect(scheduler.enableTask('task-lifecycle')).toBe(false);
     expect(executions).toEqual(['a', 'a', 'a']);
   });
 
@@ -187,6 +213,38 @@ describe('durable schedule lifecycle settlement', () => {
     await tick('a');
     expect(local('a')).toMatchObject({ enabled: false, repeat: { completed: 1 } });
     expect(executions).toEqual([{ side: 'a', outcome: 'skipped' }, { side: 'b', outcome: 'ok' }]);
+  });
+
+  it('does not consume finite repeat for a legacy calendar skip', async () => {
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'Asia/Shanghai');
+    const now = Date.parse('2028-01-04T01:00:00.000Z');
+    const value = task({
+      createdAt: '2027-01-01T00:00:00.000Z',
+      nextRunAt: new Date(now).toISOString(),
+      calendar: 'demo',
+      repeat: { times: 1, completed: 0 },
+    });
+    installBoth(value);
+    // Non-source fixture: supply the real work-calendar parser input for both stores.
+    const fixture = readFileSync(new URL('./fixtures/work-calendar/demo.json', import.meta.url), 'utf8');
+    for (const side of ['a', 'b'] as const) {
+      useReplica(side);
+      mkdirSync(dirname(workCalendarPath(APP)), { recursive: true });
+      writeFileSync(workCalendarPath(APP), fixture);
+    }
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.setSystemTime(now);
+
+    await tick('a');
+    expect(local('a')).toMatchObject({ lastStatus: 'skipped', repeat: { completed: 0 } });
+    await tick('b');
+    expect(local('b')).toMatchObject({
+      enabled: true,
+      repeat: { completed: 0 },
+      nextRunAt: new Date(now + 60_000).toISOString(),
+    });
+    expect(executions).toEqual([]);
   });
 
   it('lets a healthy peer take over a failed closing retry after the winner drains', async () => {
@@ -230,6 +288,242 @@ describe('durable schedule lifecycle settlement', () => {
     expect(local('a')).toMatchObject({ enabled: false, untilDone: { status: 'expired' }, nextRunAt: undefined });
     expect(executions.map(entry => entry.side)).toEqual(['a', 'b']);
     expect(executions.every(entry => entry.final)).toBe(true);
+  });
+
+  it('publishes operator done across a pending closing retry window', async () => {
+    installBoth(task({
+      nextRunAt: new Date(START - 2_000).toISOString(),
+      untilDone: { status: 'open', attempts: 2, deadline: new Date(START - 5_000).toISOString() },
+    }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => {
+      executions.push(currentSide);
+      if (currentSide === 'a') throw new Error('closing failed');
+    });
+    await tick('a');
+    const retryAt = local('a')!.untilDone!.finalRetryAt!;
+    await tick('b');
+
+    useReplica('a');
+    expect(scheduler.completeTask('task-lifecycle', 'operator confirmed')).toEqual({ ok: true, replay: false });
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    vi.setSystemTime(retryAt);
+    await tick('b');
+    expect(executions).toEqual(['a']);
+    expect(local('b')).toMatchObject({ enabled: false, untilDone: { status: 'done' }, nextRunAt: undefined });
+  });
+
+  it('retains a legacy terminal tombstone to recover a failed shared settlement after restart', async () => {
+    installBoth(task({ repeat: { times: 1, completed: 0 } }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.setSystemTime(START + 60_000);
+    useReplica('a');
+    scheduler.setDurableScheduleGate({
+      claimOccurrence: input => coords.a.claimOccurrence(input),
+      admitOccurrence: input => coords.a.admitOccurrence(input),
+      settleOccurrence: async () => ({ kind: 'unavailable', reason: 'injected_shared_failure' }),
+    });
+    await scheduler.runSchedulerTickNow();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    expect(local('a')).toMatchObject({ enabled: false, repeat: { completed: 1 }, nextRunAt: undefined });
+
+    // Drop memory-only pending state before any successful shared write.
+    scheduler.setDurableScheduleGate(null);
+    useReplica('a');
+    scheduler.startScheduler();
+    scheduler.stopScheduler();
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    await tick('b');
+    await tick('b');
+    expect(executions).toEqual(['a']);
+    expect(local('b')).toMatchObject({ enabled: false, repeat: { completed: 1 }, nextRunAt: undefined });
+  });
+
+  it('never garbage-collects an unsettled lifecycle claim', async () => {
+    let now = START;
+    const base = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const db = (base as unknown as { db: any }).db;
+    const capable = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+      deleteAuxiliaryState: async (arg: { lease: { sessionKey: string }; expectedRevision: number }) => {
+        const result = db.prepare('DELETE FROM durable_auxiliary_state WHERE state_key = ? AND revision = ?')
+          .run(arg.lease.sessionKey, arg.expectedRevision);
+        return { kind: Number(result.changes) === 1 ? 'deleted' : 'conflict' };
+      },
+    });
+    const a = createDurableScheduleCoordinator({ store: capable, replicaId: 'gc-a', ownerId: 'gc-a', now: () => now, retentionMs: 1_000 });
+    const b = createDurableScheduleCoordinator({ store: capable, replicaId: 'gc-b', ownerId: 'gc-b', now: () => now, retentionMs: 1_000 });
+    const value = task({
+      nextRunAt: new Date(START - 2_000).toISOString(),
+      untilDone: { status: 'open', attempts: 1, deadline: new Date(START - 5_000).toISOString() },
+    });
+    const first = await a.claimOccurrence({ task: value, larkAppId: APP, deadlineDue: true, nextRunAt: value.nextRunAt, runId: 'gc-old' });
+    expect(first.kind).toBe('claimed');
+    now += 2_000;
+    expect((await a.pruneExpiredClaims()).deleted).toBe(0);
+    expect((await b.claimOccurrence({ task: value, larkAppId: APP, deadlineDue: true, nextRunAt: value.nextRunAt, runId: 'gc-new' })).kind).toBe('already_claimed');
+    await base.close();
+  });
+
+  it('times out only unadmitted lifecycle claims and fences the old runId', async () => {
+    const admittedTask = task({ repeat: { times: 2, completed: 0 } });
+    const admitted = await coords.a.claimOccurrence({
+      task: admittedTask, larkAppId: APP, deadlineDue: false, nextRunAt: admittedTask.nextRunAt, runId: 'admitted-old',
+    });
+    expect(admitted.kind).toBe('claimed');
+    if (admitted.kind !== 'claimed') throw new Error('expected claim');
+    expect((await coords.a.admitOccurrence({
+      task: admittedTask, larkAppId: APP, runId: 'admitted-old', occurrenceKey: admitted.record.occurrenceKey,
+    })).kind).toBe('admitted');
+    vi.setSystemTime(START + 61_000);
+    expect((await coords.b.claimOccurrence({
+      task: admittedTask, larkAppId: APP, deadlineDue: false, nextRunAt: admittedTask.nextRunAt, runId: 'admitted-peer',
+    })).kind).toBe('already_claimed');
+
+    const unadmittedTask = task({ id: 'task-unadmitted-timeout', repeat: { times: 2, completed: 0 } });
+    const old = await coords.a.claimOccurrence({
+      task: unadmittedTask, larkAppId: APP, deadlineDue: false, nextRunAt: unadmittedTask.nextRunAt, runId: 'unadmitted-old',
+    });
+    expect(old.kind).toBe('claimed');
+    vi.setSystemTime(START + 122_000);
+    expect((await coords.b.claimOccurrence({
+      task: unadmittedTask, larkAppId: APP, deadlineDue: false, nextRunAt: unadmittedTask.nextRunAt, runId: 'unadmitted-new',
+    })).kind).toBe('claimed');
+    if (old.kind === 'claimed') {
+      expect((await coords.a.admitOccurrence({
+        task: unadmittedTask, larkAppId: APP, runId: 'unadmitted-old', occurrenceKey: old.record.occurrenceKey,
+      }))).toMatchObject({ kind: 'unavailable', reason: 'run_mismatch' });
+    }
+  });
+
+  it('rolls back an unadmitted local running row during restart recovery without consuming repeat', async () => {
+    const value = task({ repeat: { times: 2, completed: 0 } });
+    installBoth(value);
+    vi.setSystemTime(START + 60_000);
+    const startedAt = new Date(START + 60_000).toISOString();
+    const plannedNext = scheduler.computeNextRun(value.parsed, startedAt)!;
+    const runId = 'restart-unadmitted';
+    const shared = await coords.a.claimOccurrence({
+      task: value, larkAppId: APP, deadlineDue: false, nextRunAt: value.nextRunAt,
+      plannedNextRunAt: plannedNext, runId,
+    });
+    expect(shared.kind).toBe('claimed');
+    useReplica('a');
+    expect(scheduleStore.claimRun(value.id, {
+      lastRunAt: startedAt, nextRunAt: plannedNext, lastRunId: runId,
+    }, APP)).toMatchObject({ ok: true });
+    scheduler.startScheduler();
+    scheduler.stopScheduler();
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+
+    await tick('a');
+    expect(local('a')).toMatchObject({
+      enabled: true,
+      lastStatus: 'skipped',
+      nextRunAt: value.nextRunAt,
+      repeat: { completed: 0 },
+    });
+    expect(local('a')?.lastRunId).toBeUndefined();
+    expect(executions).toEqual([]);
+
+    vi.setSystemTime(START + 121_000);
+    await tick('b');
+    expect(executions).toEqual(['b']);
+    const peerNext = local('b')?.nextRunAt;
+    await tick('a');
+    expect(local('a')).toMatchObject({ repeat: { completed: 1 }, nextRunAt: peerNext });
+  });
+
+  it('compensates an authority claim paused between shared and local admission', async () => {
+    const initial = task({ nextRunAt: new Date(START).toISOString(), repeat: { times: 1, completed: 0 } });
+    const authority = {
+      a: ScheduleAuthorityStore.open(join(root, 'a', 'data')),
+      b: ScheduleAuthorityStore.open(join(root, 'b', 'data')),
+    };
+    authority.a.initializeApp(APP, [structuredClone(initial)]);
+    authority.b.initializeApp(APP, [structuredClone(initial)]);
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    let markClaim!: () => void;
+    const claimed = new Promise<void>(resolve => { markClaim = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    try {
+      useReplica('a');
+      scheduler.setScheduleAuthorityStore(authority.a);
+      scheduler.setDurableScheduleGate({
+        claimOccurrence: async input => {
+          const result = await coords.a.claimOccurrence(input);
+          if (result.kind === 'claimed') { markClaim(); await held; }
+          return result;
+        },
+        admitOccurrence: input => coords.a.admitOccurrence(input),
+        settleOccurrence: input => coords.a.settleOccurrence(input),
+      });
+      const ticking = scheduler.runSchedulerTickNow();
+      await claimed;
+      expect(scheduler.setEnabled(initial.id, false)).toEqual({ ok: true });
+      release();
+      await ticking;
+      await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+      expect(authority.a.getRecord(APP, initial.id)?.task).toMatchObject({ enabled: false });
+      expect(authority.a.getRecord(APP, initial.id)?.task.lastRunId).toBeUndefined();
+      expect(executions).toEqual([]);
+
+      useReplica('b');
+      scheduler.setScheduleAuthorityStore(authority.b);
+      await scheduler.runSchedulerTickNow();
+      await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+      expect(authority.b.getRecord(APP, initial.id)?.task).toMatchObject({
+        enabled: true,
+        repeat: { completed: 0 },
+        nextRunAt: new Date(START + 60_000).toISOString(),
+      });
+      vi.setSystemTime(START + 60_000);
+      await scheduler.runSchedulerTickNow();
+      await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+      expect(executions).toEqual(['b']);
+      expect(authority.b.getRecord(APP, initial.id)?.task).toMatchObject({ enabled: false, repeat: { completed: 1 } });
+    } finally {
+      scheduler.setScheduleAuthorityStore(null);
+      authority.a.close();
+      authority.b.close();
+    }
+  });
+
+  it('compensates a shared claim when local admission disappears before dispatch', async () => {
+    installBoth(task({ repeat: { times: 1, completed: 0 } }));
+    vi.setSystemTime(START + 60_000);
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    let markClaim!: () => void;
+    const claimed = new Promise<void>(resolve => { markClaim = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    useReplica('a');
+    scheduler.setDurableScheduleGate({
+      claimOccurrence: async input => {
+        const result = await coords.a.claimOccurrence(input);
+        if (result.kind === 'claimed') { markClaim(); await held; }
+        return result;
+      },
+      admitOccurrence: input => coords.a.admitOccurrence(input),
+      settleOccurrence: input => coords.a.settleOccurrence(input),
+    });
+    const ticking = scheduler.runSchedulerTickNow();
+    await claimed;
+    scheduleStore.removeTask('task-lifecycle', APP);
+    release();
+    await ticking;
+    await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
+    expect(executions).toEqual([]);
+
+    await tick('b');
+    expect(local('b')).toMatchObject({ enabled: true, repeat: { completed: 0 }, nextRunAt: new Date(START + 120_000).toISOString() });
+    vi.setSystemTime(START + 120_000);
+    await tick('b');
+    expect(executions).toEqual(['b']);
   });
 
   it('records an unclaimed stale repeat occurrence as missed without a late execution', async () => {

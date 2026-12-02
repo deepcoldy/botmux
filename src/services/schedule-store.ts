@@ -1197,7 +1197,7 @@ export function markRun(
   error?: string,
   deliveryError?: string,
   runId?: string,
-  options: { settleParked?: boolean } = {},
+  options: { settleParked?: boolean; retainRepeatTerminal?: boolean } = {},
 ): { removedAfterTimes?: number; crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   let crossedFailureThreshold = false;
   let consecutiveFailures = 0;
@@ -1253,6 +1253,15 @@ export function markRun(
       task.repeat.completed = (task.repeat.completed ?? 0) + 1;
       const times = task.repeat.times;
       if (times !== null && times !== undefined && times > 0 && task.repeat.completed >= times) {
+        if (options.retainRepeatTerminal) {
+          // Durable coordination needs a restart-recoverable tombstone until the
+          // shared settlement is acknowledged. Non-gated legacy keeps deletion.
+          task.enabled = false;
+          task.disabledReason = 'once_completed';
+          task.nextRunAt = undefined;
+          working.set(id, task);
+          return { result: undefined, changed: true };
+        }
         working.delete(id);
         return { result: times, changed: true };
       }

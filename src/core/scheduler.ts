@@ -101,6 +101,9 @@ const pendingDurableSettlements = new Map<string, { gate: DurableScheduleGate; i
 const publishingDurableSettlements = new Set<string>();
 const inFlightDurableSettlements = new Set<Promise<void>>();
 const inFlightScheduleAdmissions = new Set<Promise<void>>();
+type DurableTerminalInput = Parameters<NonNullable<DurableScheduleGate['publishUntilDoneTerminal']>>[0];
+const pendingDurableTerminals = new Map<string, { gate: DurableScheduleGate; input: DurableTerminalInput }>();
+const durableAdmissionRecoveryRunIds = new Set<string>();
 
 /** Installed only in `BOTMUX_COORDINATION_MODE=primary` daemons to deduplicate
  *  automatic scheduled task firings across replicas and yield while draining. */
@@ -109,6 +112,8 @@ export function setDurableScheduleGate(gate: DurableScheduleGate | null): void {
   if (!gate) {
     durableClaimOccurrenceByRunId.clear();
     pendingDurableSettlements.clear();
+    pendingDurableTerminals.clear();
+    durableAdmissionRecoveryRunIds.clear();
   }
 }
 
@@ -124,6 +129,11 @@ function startDurableSettlementPublication(
     if (result.kind === 'settled') {
       pendingDurableSettlements.delete(input.runId);
       durableClaimOccurrenceByRunId.delete(input.runId);
+    } else if (result.reason === 'run_mismatch' || result.reason === 'claim_not_found' || result.reason === 'already_settled') {
+      // A newer claim or an already-fenced record makes this old publication
+      // terminally inapplicable. Retrying it cannot succeed and would leak state.
+      pendingDurableSettlements.delete(input.runId);
+      durableClaimOccurrenceByRunId.delete(input.runId);
     } else {
       logger.debug(`[scheduler] durable settlement for ${input.task.id}/${input.runId} deferred: ${result.reason}`);
     }
@@ -136,9 +146,51 @@ function startDurableSettlementPublication(
   inFlightDurableSettlements.add(publication);
 }
 
+function startDurableTerminalPublication(
+  gate: DurableScheduleGate,
+  input: DurableTerminalInput,
+): void {
+  const publish = gate.publishUntilDoneTerminal;
+  if (!publish) return;
+  const pendingKey = `${input.larkAppId}:${input.task.id}`;
+  const publishingKey = `terminal:${pendingKey}`;
+  if (publishingDurableSettlements.has(publishingKey)) return;
+  pendingDurableTerminals.set(pendingKey, { gate, input });
+  publishingDurableSettlements.add(publishingKey);
+  const publication = (async () => {
+    const result = await publish.call(gate, input);
+    if (result.kind === 'published' || result.reason === 'terminal_mismatch') {
+      pendingDurableTerminals.delete(pendingKey);
+    }
+  })().catch(error => {
+    logger.warn(`[scheduler] durable terminal publication for ${input.task.id} failed: ${String(error)}`);
+  }).finally(() => {
+    publishingDurableSettlements.delete(publishingKey);
+    inFlightDurableSettlements.delete(publication);
+  });
+  inFlightDurableSettlements.add(publication);
+}
+
+function publishDurableUntilDoneTerminal(
+  task: ScheduledTask,
+  untilDone: ScheduledTask['untilDone'],
+): void {
+  if (!durableScheduleGate?.publishUntilDoneTerminal || !untilDone || untilDone.status === 'open') return;
+  const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  startDurableTerminalPublication(durableScheduleGate, {
+    task,
+    larkAppId,
+    untilDone: untilDone as DurableTerminalInput['untilDone'],
+  });
+}
+
 function retryPendingDurableSettlements(): void {
   for (const { gate, input } of pendingDurableSettlements.values()) {
     startDurableSettlementPublication(gate, input);
+  }
+  for (const { gate, input } of pendingDurableTerminals.values()) {
+    startDurableTerminalPublication(gate, input);
   }
 }
 
@@ -206,6 +258,27 @@ function publishDurableSettlement(
       ? { occurrenceKey: durableClaimOccurrenceByRunId.get(runId)! }
       : {}),
     settlement,
+  });
+}
+
+/** Compensate a shared claim whose local admission was refused. No model
+ * dispatch occurred, so repeat is not consumed and a closing key may be retried. */
+function publishDurableUnadmittedClaim(task: ScheduledTask, runId: string): void {
+  const occurrenceKey = durableClaimOccurrenceByRunId.get(runId);
+  if (!durableScheduleGate || !occurrenceKey) return;
+  const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  const settlement: DurableScheduleSettlement = { outcome: 'skipped', settledAt: Date.now() };
+  if (finiteRepeatTimes(task)) {
+    settlement.repeat = { completed: task.repeat?.completed ?? 0, exhausted: false };
+  }
+  if (task.untilDone) {
+    const { finalRunId: _final, finalRetryAt: _retry, ...released } = task.untilDone;
+    settlement.untilDone = released;
+  }
+  if (!settlement.repeat && !settlement.untilDone) return;
+  startDurableSettlementPublication(durableScheduleGate, {
+    task, larkAppId, runId, occurrenceKey, settlement,
   });
 }
 
@@ -571,6 +644,17 @@ function markRuntimeSkipped(
  * a failed ledger run and crosses the same shared failure counter, so it can
  * trigger the admin alert too (deliberately more consistent — same threshold,
  * one streak, one fact source). */
+function publishDurableCalendarSettlement(before: ScheduledTask | undefined, runId: string): void {
+  if (!before || !durableScheduleGate) return;
+  if (isUntilDoneFinalRun(before, runId)) {
+    // Calendar admission happened before the model and consumed no closing run.
+    mutateRuntimeTask(before.id, current => releaseUntilDoneFinalRun(current, runId));
+    publishDurableUnadmittedClaim(before, runId);
+  } else {
+    publishDurableSettlement(before, runId, 'skipped');
+  }
+}
+
 function markRuntimeCalendarBlocked(
   id: string,
   check: NonNullable<ScheduledTask['lastCalendarCheck']>,
@@ -579,6 +663,7 @@ function markRuntimeCalendarBlocked(
   const before = runtimeTask(id);
   if (!authorityStore) {
     const result = scheduleStore.markCalendarBlocked(id, check, runId);
+    publishDurableCalendarSettlement(before, runId);
     notifyAfterSettle(before, id);
     return result;
   }
@@ -614,7 +699,7 @@ function markRuntimeCalendarBlocked(
       runStats: tracking.runStats,
     };
   });
-  if (before) publishDurableSettlement(before, runId, 'skipped');
+  publishDurableCalendarSettlement(before, runId);
   // A calendar `error` counts as a failed run in the ledger; it must earn the
   // same failing notification a dispatch failure would.
   notifyAfterSettle(before, id);
@@ -655,7 +740,10 @@ function markRuntimeRun(
 ): { crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   const before = runtimeTask(id, options.appId);
   if (!authorityStore) {
-    const result = scheduleStore.markRun(id, success, error, deliveryError, runId, options) ?? {};
+    const result = scheduleStore.markRun(id, success, error, deliveryError, runId, {
+      ...options,
+      retainRepeatTerminal: !!durableScheduleGate,
+    }) ?? {};
     if (before) publishDurableSettlement(before, runId, success ? 'ok' : 'error');
     notifyAfterSettle(before, id);
     return result;
@@ -1984,7 +2072,8 @@ async function tick(): Promise<void> {
   // Re-align to a changed effective timezone before the fire loop.
   const tz = scheduleTimeZone();
   if (lastTickTz !== null && lastTickTz !== tz) {
-    applyCronRealign(planCronRealign(tasks, taskBelongsToThisDaemon));
+    applyCronRealign(planCronRealign(tasks,
+      task => taskBelongsToThisDaemon(task) && !(durableScheduleGate && finiteRepeatTimes(task))));
     // Tell the dashboard/web the effective zone changed so open tabs re-render
     // schedule times in the new zone (even when no cron task needed recompute).
     dashboardEventBus.publish({ type: 'schedule.timezone', body: { timezone: tz } });
@@ -2140,6 +2229,32 @@ async function tick(): Promise<void> {
         logger.debug(`[scheduler] Task "${task.name}" (${task.id}) yielded for replica pool (${claimRes.reason})`);
         continue;
       }
+      if (claimRes.kind === 'repeat_state') {
+        mutateRuntimeTask(task.id, current => {
+          if (!finiteRepeatTimes(current)) return;
+          const completed = Math.max(current.repeat?.completed ?? 0, claimRes.state.completed);
+          const exhausted = claimRes.state.exhausted || completed >= finiteRepeatTimes(current)!;
+          return {
+            ...current,
+            enabled: !exhausted,
+            disabledReason: exhausted ? 'once_completed' : current.disabledReason,
+            lastRunAt: new Date(claimRes.state.settledAt).toISOString(),
+            nextRunAt: exhausted ? undefined : claimRes.state.plannedNextRunAt ?? current.nextRunAt,
+            repeat: { ...current.repeat!, completed },
+          };
+        });
+        continue;
+      }
+      if (claimRes.kind === 'terminated') {
+        mutateRuntimeTask(task.id, current => ({
+          ...current,
+          enabled: false,
+          disabledReason: 'once_completed',
+          nextRunAt: undefined,
+          untilDone: claimRes.untilDone,
+        }));
+        continue;
+      }
       if (claimRes.kind === 'stale') {
         const missedAt = effectiveNextRunAt ?? task.nextRunAt ?? executionContext.startedAt;
         if (newNext) {
@@ -2159,7 +2274,9 @@ async function tick(): Promise<void> {
         );
         continue;
       }
-      durableClaimOccurrenceByRunId.set(executionContext.runId, claimRes.record.occurrenceKey);
+      if (deadlineDue || finiteRepeatTimes(task)) {
+        durableClaimOccurrenceByRunId.set(executionContext.runId, claimRes.record.occurrenceKey);
+      }
     }
     // Claim every due run before dispatch. Recurring tasks advance to their next
     // occurrence; one-shots persist lastRunAt and clear nextRunAt, so another
@@ -2187,7 +2304,27 @@ async function tick(): Promise<void> {
             manualRunRequested: undefined };
           return deadlineDue ? markUntilDoneFinalRun(claimed, executionContext.runId) : claimed;
         });
-    if (!claimedTask || claimedTask.lastRunId !== executionContext.runId) continue;
+    if (!claimedTask || claimedTask.lastRunId !== executionContext.runId) {
+      publishDurableUnadmittedClaim(task, executionContext.runId);
+      continue;
+    }
+    if (durableScheduleGate?.admitOccurrence && durableClaimOccurrenceByRunId.has(executionContext.runId)) {
+      const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+      if (!gateAppId) continue;
+      const admitted = await durableScheduleGate.admitOccurrence({
+        task,
+        larkAppId: gateAppId,
+        runId: executionContext.runId,
+        occurrenceKey: durableClaimOccurrenceByRunId.get(executionContext.runId)!,
+      });
+      if (admitted.kind !== 'admitted') {
+        // The local claim is already durable, but no dispatch is legal until the
+        // shared admission fence lands. Roll back without consuming lifecycle.
+        markRuntimeSkipped(task.id, task.parsed.kind === 'once' ? task.nextRunAt : undefined,
+          executionContext.runId, undefined, true);
+        continue;
+      }
+    }
     // Mirror claimRun: the claimed snapshot must still carry the manual flag
     // (it was cleared from storage) so this run is admitted as a manual/dashboard
     // run, even though future runs are scheduled again.
@@ -2321,11 +2458,75 @@ function applyCronRealign(updates: Array<{ id: string; nextRunAt: string }>): vo
   }
 }
 
+function settleInterruptedScheduleRun(task: ScheduledTask): void {
+  if (!task.lastRunId) return;
+  const runResult = markRuntimeRun(
+    task.id,
+    false,
+    'schedule run interrupted by daemon restart',
+    undefined,
+    task.lastRunId,
+  );
+  emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
+}
+
+async function recoverDurableAdmissionRuns(): Promise<void> {
+  const inspect = durableScheduleGate?.inspectOccurrence;
+  if (!inspect || durableAdmissionRecoveryRunIds.size === 0) return;
+  for (const task of runtimeTasks()) {
+    const runId = task.lastRunId;
+    if (!runId || !durableAdmissionRecoveryRunIds.has(runId)) continue;
+    const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+    if (!larkAppId) continue;
+    const observed = await inspect.call(durableScheduleGate, {
+      task, larkAppId, runId, ...(task.nextRunAt ? { plannedNextRunAt: task.nextRunAt } : {}),
+    });
+    if (observed.kind === 'terminated') {
+      mutateRuntimeTask(task.id, current => ({
+        ...current,
+        enabled: false,
+        disabledReason: 'once_completed',
+        lastRunId: undefined,
+        lastStatus: 'skipped',
+        nextRunAt: undefined,
+        untilDone: observed.untilDone,
+      }));
+      durableAdmissionRecoveryRunIds.delete(runId);
+      continue;
+    }
+    if (observed.kind === 'unavailable' || observed.kind === 'not_found') continue;
+    if (observed.kind === 'found' && observed.record.admittedAt) {
+      settleInterruptedScheduleRun(task);
+    } else {
+      // No dispatch could have preceded admitOccurrence. Roll back the local
+      // claim without consuming repeat/final failure state and re-observe the
+      // original occurrence (including its successor winner, when present).
+      mutateRuntimeTask(task.id, current => {
+        if (current.lastRunId !== runId || current.lastStatus !== 'running') return;
+        const released = releaseUntilDoneFinalRun(current, runId);
+        return {
+          ...released,
+          lastRunId: undefined,
+          lastStatus: 'skipped',
+          lastError: undefined,
+          deferredRun: undefined,
+          nextRunAt: observed.record.occurrenceRunAt ?? current.nextRunAt,
+        };
+      });
+    }
+    durableAdmissionRecoveryRunIds.delete(runId);
+  }
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 export function runSchedulerTickNow(): Promise<void> {
   if (tickInFlight) return tickInFlight;
-  const run = tick().finally(() => {
+  const run = (async () => {
+    await flushDurableScheduleSettlements();
+    await recoverDurableAdmissionRuns();
+    await tick();
+  })().finally(() => {
     if (tickInFlight === run) tickInFlight = null;
   });
   tickInFlight = run;
@@ -2361,21 +2562,22 @@ export function startScheduler(): void {
       continue;
     }
     if (task.lastStatus !== 'running') continue;
+    if (durableScheduleGate?.inspectOccurrence && task.lastRunId
+      && (finiteRepeatTimes(task) || isUntilDoneFinalRun(task, task.lastRunId))) {
+      durableAdmissionRecoveryRunIds.add(task.lastRunId);
+      continue;
+    }
     // 重启把在途任务对账为失败时，水印也可能在这一步跨过阈值——必须补发告警，
     // 否则 failureAlertSent 已落库而私信永不发出，此后持续真失败也不再 crossed。
-    const runResult = markRuntimeRun(
-      task.id,
-      false,
-      'schedule run interrupted by daemon restart',
-      undefined,
-      task.lastRunId,
-    );
-    emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
+    settleInterruptedScheduleRun(task);
   }
   // The local task commit and shared settlement are separate durable writes.
   // Re-publish recent terminal lifecycle state after a restart; exact runId
   // lookup makes this idempotent and prevents peers from waiting forever.
   for (const task of runtimeTasks()) {
+    if (task.untilDone && task.untilDone.status !== 'open') {
+      publishDurableUntilDoneTerminal(task, task.untilDone);
+    }
     if (!task.lastRunId || !runHasTerminalOutcome(task, task.lastRunId)) continue;
     publishDurableSettlement(task, task.lastRunId,
       task.lastStatus === 'ok' ? 'ok' : task.lastStatus === 'skipped' ? 'skipped' : 'error',
@@ -2402,7 +2604,8 @@ export function startScheduler(): void {
   const startupNow = Date.now();
   applyCronRealign(planCronRealign(
     tasks,
-    t => taskBelongsToThisDaemon(t) && !!t.nextRunAt && new Date(t.nextRunAt).getTime() > startupNow,
+    t => taskBelongsToThisDaemon(t) && !(durableScheduleGate && finiteRepeatTimes(t))
+      && !!t.nextRunAt && new Date(t.nextRunAt).getTime() > startupNow,
   ));
   // Seed lastTickTz so the first tick doesn't redundantly re-align what we just did.
   lastTickTz = scheduleTimeZone();
@@ -2752,9 +2955,13 @@ export function enableTask(id: string): boolean {
   if (!task) return false;
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
+  if (durableScheduleGate && finiteRepeatTimes(task)
+    && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) return false;
   // Repeating resume must not move a pending manual request to a future tick.
   if (task.enabled && task.manualRunRequested) return true;
-  const next = untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+  const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
+    ? task.nextRunAt
+    : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
   if (!authorityStore) {
     scheduleStore.updateTask(id, {
       enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
@@ -2899,6 +3106,7 @@ export function completeTask(id: string, note?: string): {
   if (!outcome) return { ok: false, error: 'not_found' };
   if (!outcome.ok) return { ok: false, error: outcome.error };
   if (!outcome.replay) {
+    publishDurableUntilDoneTerminal(task, outcome.task.untilDone);
     publishDurableSettlement(task, task.lastRunId, 'ok');
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) marked done`);
@@ -3180,8 +3388,14 @@ export function setEnabled(id: string, enabled: boolean): { ok: boolean; error?:
     return { ok: true };
   }
   if (enabled && isUntilDoneClosed(task)) return { ok: false, error: 'schedule_until_done_closed' };
+  if (enabled && durableScheduleGate && finiteRepeatTimes(task)
+    && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) {
+    return { ok: false, error: 'schedule_repeat_completed' };
+  }
   if (enabled) {
-    const next = untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+    const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
+      ? task.nextRunAt
+      : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
     if (!authorityStore) {
       scheduleStore.updateTask(id, {
         enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
