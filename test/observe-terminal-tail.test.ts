@@ -273,13 +273,61 @@ describe('sanitizeObserveTerminalTail: secret masking', () => {
     // R4 P2: a legitimate env value `AUTH_TYPE=Bearer` made the env-literal
     // pass replace the scheme word first; the Bearer heuristic then lost its
     // scheme and the attached token leaked (`[REDACTED] abc.def.ghi-token`).
-    // Overlapping spans must resolve longest-wins so the full
-    // `Bearer <token>` span is masked.
+    // Overlapping spans must resolve longest-wins with an exact output.
     const out = sanitizeObserveTerminalTail('Bearer abc.def.ghi-token', 5, {
       env: { AUTH_TYPE: 'Bearer' },
     }).join('\n');
-    expect(out).not.toContain('abc.def.ghi-token');
+    expect(out).toBe('[REDACTED]');
+  });
+
+  it('masks an env secret that contains a complete PEM block plus a tail secret', () => {
+    // R5 P2-1: a PEM pre-pass used to rewrite the complete block before the
+    // env full needle could match, leaving the env value's block-external tail.
+    const pemBody = 'M'.repeat(1100);
+    const pem = `-----BEGIN RSA PRIVATE KEY-----\n${pemBody}\n-----END RSA PRIVATE KEY-----`;
+    const secret = `${pem}\ntail-secret`;
+    const out = sanitizeObserveTerminalTail(`prefix ${secret} suffix`, 10, {
+      env: { API_KEY: secret },
+    }).join('\n');
+    expect(out).not.toContain('tail-secret');
+    expect(out).not.toContain('M'.repeat(128));
     expect(out).toContain('REDACTED');
+  });
+
+  it('keeps cross-line env reconstruction when a short overlapping env needle exists', () => {
+    // R5 P2-2: AUTH_MODE=sess used to replace the first fragment prefix and
+    // defeat the wrapped-secret reconstruction, leaking `-value-extra`.
+    const rows = sanitizeObserveTerminalTail('using sess-abc-123-xyz\n-value-extra now', 5, {
+      env: {
+        SESSION_TOKEN: 'sess-abc-123-xyz-value-extra',
+        AUTH_MODE: 'sess',
+      },
+    });
+    const out = rows.join('\n');
+    expect(out).not.toContain('value-extra');
+    expect(out).not.toContain('sess-abc-123-xyz');
+    expect(out).toContain('REDACTED');
+  });
+
+  it('does not let the prefix backstop swallow adjacent diagnostic text', () => {
+    // R5 P3-1: the prefix extension used `\S*` and ate `,permission_denied`.
+    const secret = 'a'.repeat(1025);
+    const out = sanitizeObserveTerminalTail(`${secret},permission_denied`, 5, {
+      env: { API_KEY: secret },
+    }).join('\n');
+    expect(out).toContain('permission_denied');
+    expect(out).not.toContain('a'.repeat(128));
+  });
+
+  it('dedupes identical env needles and stays bounded on repeated text', () => {
+    // R5 P2-3: 512 env names carrying the same value must not multiply spans.
+    const env: Record<string, string> = {};
+    for (let i = 0; i < 64; i += 1) env[`SECRET_VAR_${i}`] = 'duplicate-secret-value';
+    const text = `${'duplicate-secret-value '.repeat(4096)}tail`;
+    const start = Date.now();
+    const out = sanitizeObserveTerminalTail(text, 20, { env }).join('\n');
+    expect(Date.now() - start).toBeLessThan(5_000);
+    expect(out).not.toContain('duplicate-secret-value');
   });
 
   it('masks a token-shape secret the terminal wrapped onto the next row', () => {

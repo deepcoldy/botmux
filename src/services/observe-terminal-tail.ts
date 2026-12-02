@@ -63,6 +63,15 @@ const ENV_WRAP_FRAGMENT_MIN = 12;
 const ENV_WRAP_NEEDLE_MAX = 256;
 /** Cap on prefix-table entries per call: bounds memory and build work. */
 const ENV_WRAP_PREFIX_CAP = 20_000;
+/** Hard cap on collected redaction spans per sanitize call: duplicate needles
+ *  × repeated matches must not be able to allocate hundreds of millions of
+ *  span objects (worker blocking/OOM). Legitimate captures never approach it. */
+const MAX_COLLECTED_SPANS = 100_000;
+/** Cap on matches collected from any single regex/needle. */
+const MAX_MATCHES_PER_PATTERN = 20_000;
+/** Prefix backstop extension only consumes token characters, so adjacent
+ *  diagnostic punctuation (e.g. `,permission_denied`) is not swallowed. */
+const PREFIX_EXTENSION_RE = '[A-Za-z0-9_+/=.-]*';
 
 const REDACTED = '[REDACTED]';
 const REDACTED_PEM = '[REDACTED-PEM]';
@@ -109,8 +118,6 @@ const URL_USERINFO_RE = /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+(?=@)/g
  *  marker, which the failure sanitizer also accepts. */
 const PEM_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
-/** An unterminated PEM header (capture cut mid-block): hide to end of text. */
-const PEM_UNCLOSED_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*$/g;
 
 export interface SanitizeObserveTailOptions {
   /**
@@ -220,6 +227,10 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
   const needles: EnvNeedles = { exact: [], long: [], prefix: [] };
   if (!env) return needles;
   let count = 0;
+  // Identical values from differently-named variables must become one needle:
+  // otherwise the same matches are collected once per duplicate needle and
+  // span count grows as needleCount × matchCount.
+  const seenValues = new Set<string>();
   for (const [name, raw] of Object.entries(env)) {
     if (count >= ENV_NEEDLE_MAX_COUNT) break;
     if (typeof raw !== 'string') continue;
@@ -227,6 +238,8 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
     // (CRLF/CR -> LF), otherwise a CRLF env needle cannot match the
     // LF-normalized capture and leaks its second line.
     const value = raw.trim().replace(/\r\n?/g, '\n');
+    if (seenValues.has(value)) continue;
+    seenValues.add(value);
     const sensitive = SENSITIVE_NAME_RE.test(name);
     if (!sensitive && STRUCTURAL_ENV_NAMES.has(name)) continue;
     const minLen = sensitive ? ENV_NEEDLE_SENSITIVE_MIN_LEN : ENV_NEEDLE_GENERIC_MIN_LEN;
@@ -250,18 +263,24 @@ function envNeedles(env: Record<string, string | undefined> | undefined): EnvNee
 }
 
 /**
- * Mask env-needle secrets that the terminal hard-wrapped across a line break:
- * the literal needle can no longer match once a `\n` sits inside it, and no
- * credential-shape regex may recognize either fragment. For every eligible
- * needle, index its interior split points (prefix fragment → suffix fragment,
- * both at least {@link ENV_WRAP_FRAGMENT_MIN} chars), then scan row boundaries:
- * a row ending in a prefix fragment whose next row starts with the matching
- * suffix has both fragments masked. The fragments reconstruct the exact secret,
- * so this can only over-mask the secret's own text — never ordinary output.
- * Bounded by {@link ENV_WRAP_NEEDLE_MAX} / {@link ENV_WRAP_PREFIX_CAP}; a
- * secret broken across two or more wraps is outside this single-break model.
+ * Collect redaction spans for env-needle secrets that the terminal hard-wrapped
+ * across a line break: the literal needle can no longer match once a `\n` sits
+ * inside it, and no credential-shape regex may recognize either fragment. For
+ * every eligible needle, index its interior split points (prefix fragment →
+ * suffix fragment, both at least {@link ENV_WRAP_FRAGMENT_MIN} chars), then
+ * scan row boundaries: a row ending in a prefix fragment whose next row starts
+ * with the matching suffix yields two spans in ORIGINAL text coordinates. The
+ * spans join the unified longest-wins merge, so a short overlapping env needle
+ * cannot destroy the reconstruction prefix first. The fragments reconstruct the
+ * exact secret, so this can only cover the secret's own text. Bounded by
+ * {@link ENV_WRAP_NEEDLE_MAX} / {@link ENV_WRAP_PREFIX_CAP}; a secret broken
+ * across two or more wraps is outside this single-break model.
  */
-function maskWrappedEnvNeedles(text: string, exact: readonly string[]): string {
+function collectWrappedEnvSpans(
+  text: string,
+  exact: readonly string[],
+  addSpan: (span: RedactionSpan) => void,
+): void {
   const prefixes = new Map<string, string[]>();
   let entries = 0;
   for (const needle of exact) {
@@ -278,9 +297,15 @@ function maskWrappedEnvNeedles(text: string, exact: readonly string[]): string {
       }
     }
   }
-  if (prefixes.size === 0) return text;
+  if (prefixes.size === 0) return;
 
   const rows = text.split('\n');
+  const rowStarts: number[] = [];
+  let offset = 0;
+  for (const row of rows) {
+    rowStarts.push(offset);
+    offset += row.length + 1; // row + the '\n' separator
+  }
   for (let i = 0; i < rows.length - 1; i += 1) {
     const row = rows[i]!;
     // Longest viable row suffix first: the shortest prefix would otherwise win
@@ -289,16 +314,16 @@ function maskWrappedEnvNeedles(text: string, exact: readonly string[]): string {
       const suffixes = prefixes.get(row.slice(row.length - k));
       if (!suffixes) continue;
       const next = rows[i + 1]!;
-      const suffix = suffixes.find((candidate) => next.startsWith(candidate));
+      const suffix = suffixes.find(candidate => next.startsWith(candidate));
       if (!suffix) continue;
-      rows[i] = `${row.slice(0, row.length - k)}${REDACTED}`;
-      rows[i + 1] = `${REDACTED}${next.slice(suffix.length)}`;
-      // Longest matching fragment handled; the rewritten row ends in the
-      // placeholder, so shorter prefixes cannot match it again.
+      // First fragment = last k chars of row i; second = first suffix.length
+      // chars of row i+1. Both are exact pieces of the wrapped secret.
+      addSpan({ start: rowStarts[i]! + row.length - k, end: rowStarts[i]! + row.length, marker: REDACTED });
+      addSpan({ start: rowStarts[i + 1]!, end: rowStarts[i + 1]! + suffix.length, marker: REDACTED });
+      // Longest matching fragment handled; shorter prefixes cannot match again.
       break;
     }
   }
-  return rows.join('\n');
 }
 
 /**
@@ -345,30 +370,62 @@ export function sanitizeObserveTerminalTail(
     // cannot let a short replacement shadow a longer secret (e.g. a short env
     // value `Bearer` inside a longer `Bearer <token>` match, or a long env
     // secret containing a token-shaped sub-span).
-    // PEM blocks keep their intentional sequential pair: the closed-block
-    // regex runs first so the greedy unterminated-block regex (`...[\s\S]*$`,
-    // which spans to EOF) only covers genuinely cut blocks after the complete
-    // blocks' markers are gone. This must not be collected as a span on the
-    // original text, or its whole-tail match would win longest-span merging.
-    clean = clean
-      .replace(PEM_BLOCK_RE, REDACTED_PEM)
-      .replace(PEM_UNCLOSED_RE, REDACTED_PEM);
-
     const needles = envNeedles(opts?.env);
     const spans: RedactionSpan[] = [];
+    let spanCount = 0;
+    const addSpan = (span: RedactionSpan): void => {
+      if (spanCount < MAX_COLLECTED_SPANS) {
+        spans.push(span);
+        spanCount += 1;
+      }
+    };
     const addRegexSpans = (re: RegExp, marker: string, secretGroup?: number): void => {
       re.lastIndex = 0;
+      let matches = 0;
       for (const match of clean.matchAll(re)) {
+        if (matches >= MAX_MATCHES_PER_PATTERN || spanCount >= MAX_COLLECTED_SPANS) break;
+        matches += 1;
         const base = match.index ?? 0;
         if (secretGroup !== undefined && match[secretGroup] !== undefined) {
           // Rules that keep a label/prefix (`NAME=`, `scheme://user:`) only
           // redact the secret sub-range after that captured group.
-          spans.push({ start: base + match[secretGroup]!.length, end: base + match[0].length, marker });
+          addSpan({ start: base + match[secretGroup]!.length, end: base + match[0].length, marker });
         } else {
-          spans.push({ start: base, end: base + match[0].length, marker });
+          addSpan({ start: base, end: base + match[0].length, marker });
         }
       }
     };
+
+    // PEM spans are collected on the same original text. Closed blocks define
+    // complete PEM regions; the greedy unterminated regex (`...[\s\S]*$`) also
+    // yields a spurious whole-tail match starting at a closed block's BEGIN,
+    // so drop unclosed matches whose start lies inside a closed PEM span.
+    const pemClosedSpans: RedactionSpan[] = [];
+    PEM_BLOCK_RE.lastIndex = 0;
+    for (const match of clean.matchAll(PEM_BLOCK_RE)) {
+      const base = match.index ?? 0;
+      const span: RedactionSpan = { start: base, end: base + match[0].length, marker: REDACTED_PEM };
+      pemClosedSpans.push(span);
+      addSpan(span);
+    }
+    // The greedy unterminated regex (`...[\s\S]*$`) yields only one match from
+    // the FIRST begin (it consumes to EOF), which may belong to a closed block.
+    // Instead scan every PEM begin marker, skip those inside closed spans, and
+    // cover from the first genuinely unclosed begin to EOF — equivalent to the
+    // old sequential PEM_UNCLOSED pass after closed blocks were masked, but in
+    // original coordinates so the span merger can coordinate with env needles.
+    const pemBeginRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
+    pemBeginRe.lastIndex = 0;
+    let firstUnclosedPemStart = -1;
+    for (const match of clean.matchAll(pemBeginRe)) {
+      const base = match.index ?? 0;
+      if (pemClosedSpans.some(s => base >= s.start && base < s.end)) continue;
+      if (firstUnclosedPemStart === -1) firstUnclosedPemStart = base;
+    }
+    if (firstUnclosedPemStart !== -1) {
+      addSpan({ start: firstUnclosedPemStart, end: clean.length, marker: REDACTED_PEM });
+    }
+
     for (const shape of TOKEN_SHAPES) addRegexSpans(shape, REDACTED);
     addRegexSpans(CREDENTIAL_ASSIGNMENT_RE, REDACTED, 1);
     addRegexSpans(URL_USERINFO_RE, REDACTED, 1);
@@ -379,13 +436,17 @@ export function sanitizeObserveTerminalTail(
       addRegexSpans(new RegExp(escapeRegExp(needle), 'g'), REDACTED);
     }
     for (const prefix of needles.prefix) {
-      addRegexSpans(new RegExp(`${escapeRegExp(prefix)}\\S*`, 'g'), REDACTED);
+      // Token-char continuation only: a truncated long secret's tail is covered
+      // while adjacent diagnostic punctuation (e.g. `,permission_denied`) is
+      // not swallowed. Complete long values are already exact spans above.
+      addRegexSpans(new RegExp(`${escapeRegExp(prefix)}${PREFIX_EXTENSION_RE}`, 'g'), REDACTED);
     }
-    clean = applyLongestWinsRedactions(clean, spans);
+    // Cross-line hard wraps of short env secrets derive fragment spans from the
+    // original text here, so the longest-wins merge beats a short overlapping
+    // env needle that would otherwise destroy the reconstruction prefix.
+    collectWrappedEnvSpans(clean, needles.exact, addSpan);
 
-    // A hard line break inside an env secret defeats literal needle matching;
-    // reconstruct it from split-point fragments before any clipping.
-    clean = maskWrappedEnvNeedles(clean, needles.exact);
+    clean = applyLongestWinsRedactions(clean, spans);
 
     // Reuse failure-diagnostic masking for wrapped values, quoted credentials,
     // and signed URL query strings. It chains wrapped rows only for its own
