@@ -7089,7 +7089,12 @@ async function runStartupCommands(): Promise<boolean> {
       if (!be || cliRestartInProgress) return false;
       const generation = cliSpawnGeneration;
       if (startupCommandCursor === 0 && cliAdapter?.waitForStartupCommandInput) {
-        const isCurrent = () => backend === be && cliSpawnGeneration === generation && !cliRestartInProgress;
+        // close IPC sets closeRequested and then awaits session_close_ready flush
+        // (worker close handler); backend/generation/restart flags are unchanged
+        // during that window, so a composer wait resuming then must not write into
+        // the closing session. closeRequested is terminal (never reset).
+        const isCurrent = () => backend === be && cliSpawnGeneration === generation
+          && !cliRestartInProgress && !closeRequested;
         await cliAdapter.waitForStartupCommandInput(adapterInputHandle(be), isCurrent);
         if (!isCurrent()) return false;
       }

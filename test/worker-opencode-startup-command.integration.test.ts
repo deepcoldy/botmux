@@ -68,4 +68,7 @@ process.stdin.on('data', chunk => {
     killPrivateTmuxServer('tmux', join(root, `tmux-${process.getuid?.() ?? 0}`, 'default'), { env: privateTmuxEnv(root) });
     rmSync(root, { recursive: true, force: true });
   }
-}, 75_000);
+  // Outer cap must stay above the sum of the internal poll/boot budgets
+  // (worker load 30s + startup-log poll 30s + blank hold 0.8s + submit poll 20s),
+  // otherwise a slow CI runner trips the outer timeout before the inner waits.
+}, 120_000);

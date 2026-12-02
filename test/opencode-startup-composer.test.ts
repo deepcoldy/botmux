@@ -161,14 +161,14 @@ describe('OpenCode first input during startup', () => {
     expect(vi.mocked(terminal.pty.captureViewportAsync!).mock.calls.length).toBeLessThan(20);
   });
 
-  it.each(['generation', 'backend', 'restart'])('does not type the waiting startup command after a %s change', async change => {
+  it.each(['generation', 'backend', 'restart', 'close'])('does not type the waiting startup command after a %s change', async change => {
     let release!: () => void;
     const wait = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
     const write = vi.fn();
     const scope = {
       lastInitConfig: { startupCommands: ['/models'] }, backend: {}, effectiveBackendType: 'tmux',
       isRemoteBackendType: () => false, startupCommandsInProgress: false, startupCommandAckHold: null,
-      startupCommandCursor: 0, cliSpawnGeneration: 1, cliRestartInProgress: false,
+      startupCommandCursor: 0, cliSpawnGeneration: 1, cliRestartInProgress: false, closeRequested: false,
       cliAdapter: { waitForStartupCommandInput: wait }, adapterInputHandle: (be: object) => be,
       sendRawCommandLineWithRecoveryFence: write, log: vi.fn(),
     };
@@ -177,6 +177,10 @@ describe('OpenCode first input during startup', () => {
     if (change === 'generation') scope.cliSpawnGeneration++;
     if (change === 'backend') scope.backend = {};
     if (change === 'restart') scope.cliRestartInProgress = true;
+    // Close IPC sets closeRequested and then awaits the session_close_ready ACK
+    // (worker.ts close handler); backend/generation/restart flags stay unchanged
+    // during that flush window, so the predicate must fence on closeRequested too.
+    if (change === 'close') scope.closeRequested = true;
     release();
     expect(await running).toBe(false);
     expect(write).not.toHaveBeenCalled();
