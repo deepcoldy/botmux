@@ -193,6 +193,97 @@ describe('dispatch completion protocol as hidden turn context', () => {
     })).toMatchObject({ kind: 'bound', messageId: 'om_old' });
   });
 
+  it('blocks a later epoch-less pending successor against an epoch-bearing bound head (mixed formats)', () => {
+    // Rolling upgrade mixed store: the new version bound om_old with
+    // reportEpoch=1 (issuedAt=1000); an older writer then left a later
+    // unsigned-epoch pending (issuedAt=2000). Epoch-first ordering must not
+    // make the legacy pending look older than the epoch head.
+    const signed = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const headDeliveryId = randomUUID();
+    const pendingDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: headDeliveryId,
+        issuedAt: 1000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+        messageId: 'om_old',
+        reportEpoch: 1,
+      }),
+      [`pending:${pendingDeliveryId}`]: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: pendingDeliveryId,
+        issuedAt: 2000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+      }),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    expect(readDispatchReportKickoff({
+      dataDir, secret, appId: 'cli_worker', chatId: 'oc_task', rootId: 'om_root',
+    })).toEqual({ kind: 'unavailable' });
+  });
+
+  it('keeps the later epoch-less pending during prune even though the epoch head sorts newer', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000_000_000_000);
+    const signed = (payload: Record<string, unknown>) => ({
+      payload,
+      signature: createHmac('sha256', secret).update(JSON.stringify(payload)).digest('base64url'),
+    });
+    const headDeliveryId = randomUUID();
+    const pendingDeliveryId = randomUUID();
+    const store: Record<string, unknown> = {
+      om_old: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: headDeliveryId,
+        issuedAt: 1000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+        messageId: 'om_old',
+        reportEpoch: 1,
+      }),
+      [`pending:${pendingDeliveryId}`]: signed({
+        dispatchRoot: 'om_root',
+        resultDelivery: 'relay',
+        sameTopicSendEnabled: false,
+        domain: 'botmux.dispatch-turn-protocol.v1',
+        deliveryId: pendingDeliveryId,
+        issuedAt: 2000,
+        sourceAppId: 'cli_source',
+        chatId: 'oc_task',
+        rootId: 'om_root',
+        targetAppIds: ['cli_worker'],
+      }),
+    };
+    writeFileSync(dispatchTurnProtocolStorePath(dataDir), JSON.stringify(store));
+    // Any new delivery runs prune at the start of its registry update. With
+    // the fake clock both seeded records are far past TTL; the legacy pending
+    // must survive because it is the unresolved successor fence.
+    await deliver(async () => 'om_prune');
+    const after = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(after)).toContain(`pending:${pendingDeliveryId}`);
+  });
+
   it('ignores records that are not signed with the fleet secret', async () => {
     await deliver(async () => 'om_kickoff');
     const path = dispatchTurnProtocolStorePath(dataDir);

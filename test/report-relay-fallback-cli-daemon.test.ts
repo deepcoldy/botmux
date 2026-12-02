@@ -269,6 +269,19 @@ describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
     expect(followup.cliWrites).toEqual([]);
   }, 90_000);
 
+  it('keeps exact-origin marker credit for a real cct_ card-click turn', async () => {
+    // No signed kickoff record in this topic: the cct_ card-click turn is the
+    // live turn (a human click validated by the daemon) and the daemon
+    // attributes the report to that exact turn/attempt.
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'cct_human_click', dispatchAttempt: 3 };
+    const args = ['--dispatch-root', ROOT, '--delivery', 'publish', 'Done'];
+    const click = await runReport(args, true);
+    expect(click.status, click.stderr).toBe(0);
+    expect(click.output).toMatchObject({ success: true, publishedMessageId: 'om_fallback' });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'cct_human_click' })).toBe(true);
+  }, 90_000);
+
   it('treats an auto-inferred root exactly like a named one: marked card in the dispatch topic', async () => {
     writeFileSync(join(data, 'orchestrate-dispatch.json'), '{}');
     await bindKickoff();

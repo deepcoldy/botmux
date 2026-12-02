@@ -100,6 +100,23 @@ function reportOrder(a: DispatchTurnProtocolPayload, b: DispatchTurnProtocolPayl
   return (a.reportEpoch ?? 0) - (b.reportEpoch ?? 0) || a.issuedAt - b.issuedAt;
 }
 
+/**
+ * Whether an unresolved pending record fences the current bound head.
+ * New-format records carry a monotonic reportEpoch and order by epoch first.
+ * Legacy pendings (written before reportEpoch existed) have no epoch: the
+ * missing field must not sort as generation 0 against an epoch-bearing head,
+ * so for those compare issuedAt directly — a later pending is a possible
+ * replacement kickoff and stays fail-closed in both the read path and prune.
+ */
+function pendingFencesHead(
+  pending: DispatchTurnProtocolPayload,
+  head: DispatchTurnProtocolPayload | undefined,
+): boolean {
+  if (!head) return true;
+  if (pending.reportEpoch === undefined) return pending.issuedAt >= head.issuedAt;
+  return reportOrder(pending, head) >= 0;
+}
+
 function reportRecords(store: Record<string, unknown>, secret: string): DispatchTurnProtocolPayload[] {
   return Object.entries(store).flatMap(([key, raw]) => {
     const p = verify(secret, raw);
@@ -119,10 +136,11 @@ function prune(store: Record<string, unknown>, now: number, secret: string): voi
   }
   const keep = new Set(records.filter(p => {
     const head = heads.get(p.rootId);
-    // Unresolved successors (including pre-epoch legacy pendings) at or after
-    // the head order stay as fences; older stale pendings age out with TTL.
+    // Bound heads keep only the high-water mark itself; unresolved successors
+    // that fence the head (including cross-format legacy pendings) stay as
+    // fences; older stale pendings age out with TTL.
     return p.messageId ? !!head && reportOrder(p, head) === 0
-      : (!head || reportOrder(p, head) >= 0);
+      : pendingFencesHead(p, head);
   }).map(p => p.messageId ?? `pending:${p.deliveryId}`));
   for (const [key, raw] of Object.entries(store)) {
     const issuedAt = (raw as { payload?: { issuedAt?: unknown } } | null)?.payload?.issuedAt;
@@ -151,11 +169,10 @@ export function readDispatchReportKickoff(input: {
   }
   const bound = records.filter(p => p.messageId).sort((a, b) => reportOrder(b, a));
   const [head, prior] = bound;
-  // Any unresolved pending at or after the current head order is a possible
+  // Any unresolved pending that fences the current head is a possible
   // replacement kickoff whose post never bound — including legacy records
-  // written before reportEpoch existed (missing epoch sorts as 0 and the
-  // issuedAt tie-break keeps a later successor ahead of the old head).
-  if (records.some(p => !p.messageId && (!head || reportOrder(p, head) >= 0))
+  // without reportEpoch compared by issuedAt across mixed-format stores.
+  if (records.some(p => !p.messageId && pendingFencesHead(p, head))
     || (head && prior && reportOrder(head, prior) === 0)) return { kind: 'unavailable' };
   if (!head) return { kind: 'none' };
   if (head.chatId !== input.chatId || !head.targetAppIds.includes(input.appId)) return { kind: 'unavailable' };
