@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   attestCurrentExecutionLoopbackPeer,
+  attestPreDispatchGitPeer,
   attestCurrentTurnLoopbackPeer,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
   snapshotProcessIdentities,
 } from '../src/core/current-actor-attestation.js';
+import { rememberWebhookGitPreDispatchProcesses, forgetWebhookGitPreDispatchProcesses, webhookGitPreDispatchProcesses } from '../src/core/webhook-tool-credential.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import { __setProcfsLineageReaderForTest } from '../src/core/preview-port-owner.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
@@ -121,6 +123,70 @@ describe('daemon current actor attestation', () => {
       unlinkSync(join(procRoot, 'net', 'tcp'));
       unlinkSync(join(procRoot, 'net', 'tcp6'));
     }
+  });
+
+  it('keeps only proven ordinary tasks across consecutive webhook requests, a cleared origin and a new worker', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-git-webhook-sequence-'));
+    const ds = activeSession();
+    const origin = ds.managedTurnOrigin;
+    const remember = (name: string) => {
+      const turnId = `trg_runas_webhook_${name}`;
+      rememberWebhookGitPreDispatchProcesses(ds, turnId, procRoot);
+      return webhookGitPreDispatchProcesses(ds, turnId);
+    };
+    try {
+      writeProc(procRoot, 90, 1, '900');
+      writeProc(procRoot, 100, 1, '1000');
+      writeProc(procRoot, 110, 100, '1100');
+      expect(remember('a')).toEqual(new Set(['110:1100']));
+      ds.managedTurnOrigin = { ...origin, turnId: 'trg_runas_webhook_a' };
+      writeProc(procRoot, 120, 100, '1200');
+      expect(remember('b')).toEqual(new Set(['110:1100']));
+      forgetWebhookGitPreDispatchProcesses(ds, 'trg_runas_webhook_a');
+      ds.managedTurnOrigin = undefined;
+      expect(remember('c')).toEqual(new Set(['110:1100']));
+      ds.managedTurnOrigin = { ...origin, turnId: 'om_new', identityTurnId: 'trg_runas_webhook_b' };
+      expect(remember('d')).toEqual(new Set(['110:1100']));
+      ds.managedTurnOrigin = { ...origin, turnId: 'om_new', preexistingProcessIdentities: ['100:1000', '110:1100', '120:1200'] };
+      writeProc(procRoot, 121, 120, '1210');
+      writeProc(procRoot, 130, 100, '1300');
+      expect(remember('e')).toEqual(new Set(['110:1100', '130:1300']));
+      ds.workerGeneration++;
+      ds.managedTurnOrigin = undefined;
+      expect(webhookGitPreDispatchProcesses(ds, 'trg_runas_webhook_e')).toBeUndefined();
+      expect(remember('f')).toEqual(new Set());
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
+  });
+
+  it('proves an older Git task only from a matching pre-dispatch ancestry', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-git-prior-'));
+    const ds = activeSession();
+    ds.managedTurnOrigin.turnId = 'trg_runas_webhook_a';
+    ds.managedTurnOrigin.preexistingProcessIdentities = ['100:1000', '110:1100', '120:1200'];
+    const before = new Set(['100:1000', '110:1100']);
+    const attest = (pid: number, procStart: string) => ({
+      sessionId: 's1', peer: { pid, procStart }, findSession: () => ds, procRoot,
+    });
+    try {
+      writeProc(procRoot, 90, 1, '900');
+      writeProc(procRoot, 100, 1, '1000');
+      writeProc(procRoot, 110, 100, '1100');
+      writeProc(procRoot, 111, 110, '2000');
+      writeProc(procRoot, 120, 100, '1200');
+      writeProc(procRoot, 121, 120, '2000');
+      writeProc(procRoot, 130, 100, '2000');
+      expect(attestCurrentExecutionLoopbackPeer(attest(111, '2000'))).toBeNull();
+      expect(attestPreDispatchGitPeer(attest(111, '2000'), before)).toBe(true);
+      expect(attestPreDispatchGitPeer(attest(121, '2000'), before)).toBe(false);
+      expect(attestPreDispatchGitPeer(attest(130, '2000'), before)).toBe(false);
+      expect(attestCurrentExecutionLoopbackPeer(attest(130, '2000'))).not.toBeNull();
+      expect(attestPreDispatchGitPeer(attest(111, 'stale-start'), before)).toBe(false);
+
+      writeProc(procRoot, 110, 100, '3000');
+      expect(attestPreDispatchGitPeer(attest(111, '2000'), before)).toBe(false);
+      writeProc(procRoot, 110, 1, '1100');
+      expect(attestPreDispatchGitPeer(attest(111, '2000'), before)).toBe(false);
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
   });
 
   it('binds a live client descendant to the in-memory turn caller', async () => {
@@ -604,6 +670,15 @@ describe('daemon current actor attestation', () => {
     it('accepts a new tool below the pre-existing native codex and its host', () => {
       const { attest } = launcherFixture();
       expect(attest()).toMatchObject({ status: 'verified', turnId: 'om_turn' });
+    });
+
+    it('does not treat the native dispatcher as an older Git task', () => {
+      const { procRoot, ds } = launcherFixture();
+      try {
+        expect(attestPreDispatchGitPeer({
+          sessionId: 's1', peer: { pid: 102, procStart: '2000' }, findSession: () => ds, procRoot,
+        }, new Set(['100:1000', '101:1100']))).toBe(false);
+      } finally { rmSync(procRoot, { recursive: true, force: true }); }
     });
 
     it('does not traverse an old direct child named codex when the session does not run Codex', () => {
