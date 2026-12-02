@@ -1535,7 +1535,7 @@ function buildCompactTraexRoutingHints(
   const compact = en
     ? [
         'Lark session: terminal output is invisible; reply with the shell command `botmux send`.',
-        'For multiline text use quoted heredoc/stdin or UTF-8 `--content-file`; never pass literal \\n or JSON-escaped text. Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.',
+        "For multiline text or any body containing backticks/`$` (even single-line), use quoted heredoc (`<<'EOF'`)/stdin or UTF-8 `--content-file` (never put backticks/`$` inside double quotes, never pass literal \\n or JSON-escaped text). Attach with `--images`, `--files`, or `--videos` plus `--video-covers`.",
         "Example:\n```bash\nbotmux send <<'EOF'\nline 1\nline 2\nEOF\n```",
         'Helpers: `botmux history`; `botmux quoted <message_id>` only when the prompt says a message was quoted; `botmux bots list`.',
         'Every `botmux send` must choose exactly one: `--mention <open_id:name>`, `--mention-back`, or `--no-mention`; collaboration with another bot requires `--mention`.',
@@ -1543,7 +1543,7 @@ function buildCompactTraexRoutingHints(
       ]
     : [
         '飞书会话中终端输出用户不可见；回复用 shell 命令 `botmux send`。',
-        '多行正文用 quoted heredoc/stdin 或 UTF-8 `--content-file`，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。',
+        "多行或含反引号/`$` 的正文（哪怕只有一行）用单引号 heredoc（`<<'EOF'`）/stdin 或 UTF-8 `--content-file`，禁止把反引号/`$` 放进双引号参数，不得传字面量 `\\n` 或 JSON 转义文本；附件用 `--images`/`--files`/`--videos` 及 `--video-covers`。",
         "示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
         '辅助：`botmux history`；仅在 prompt 提示引用时用 `botmux quoted <message_id>`；查群内 bot 用 `botmux bots list`。',
         '每次 `botmux send` 必须三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；与其他 bot 协作必须 `--mention`。',
