@@ -19,7 +19,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { replaceStandaloneBinary } from '../../core/binary-self-update.js';
+import {
+  replaceStandaloneBinary,
+  rollbackStandaloneBinary,
+  type BinaryRollbackResult,
+  type BinarySelfUpdateResult,
+} from '../../core/binary-self-update.js';
 import { createDesktopHostLeaseRegistry } from '../../core/desktop-host-leases.js';
 import { captureFleetProcessIdentity } from '../../core/fleet-process-identity.js';
 import { globalInstallUpdateLockTarget } from '../../core/maintenance.js';
@@ -215,6 +220,112 @@ export interface DesktopOverview {
 
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
+export interface ApplyRuntimeUpdateOutcome {
+  ok: boolean;
+  message: string;
+  rolledBack?: boolean;
+  shouldExit: boolean;
+}
+
+/**
+ * Replace the app runtime binary under the global update lock and, when the
+ * app-owned fleet is running, restart it onto the new build. If that restart
+ * fails, atomically roll `<runtime>.prev` back over `<runtime>` (only while the
+ * installed inode still matches, so a concurrent update is never clobbered) and
+ * bring the previous fleet back up.
+ */
+export async function applyRuntimeUpdateWithRollback(input: {
+  currentVersion: string;
+  targetVersion: string;
+  runtimePath: string;
+  shouldRestartFleet: boolean;
+  withLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  replaceBinary: (targetVersion: string, runtimePath: string) => Promise<BinarySelfUpdateResult>;
+  rollbackBinary: (
+    runtimePath: string,
+    opts: { backupPath?: string; expectedCurrentIdentity?: BinarySelfUpdateResult['installedIdentity'] },
+  ) => BinaryRollbackResult;
+  restartBundled: () => Promise<{ code: number; stdout: string; stderr: string }>;
+  log: (message: string) => void;
+}): Promise<ApplyRuntimeUpdateOutcome> {
+  const replaced = await input.withLock(() => input.replaceBinary(input.targetVersion, input.runtimePath));
+  const output = `${replaced.asset} → ${replaced.target}（${input.currentVersion} → ${input.targetVersion}，source=${replaced.source}）`;
+
+  if (!input.shouldRestartFleet) {
+    return { ok: true, message: output, shouldExit: true };
+  }
+
+  let restartError: string | null = null;
+  try {
+    const restarted = await input.restartBundled();
+    if (restarted.code !== 0) {
+      restartError = formatLaunchFailure(restarted);
+    }
+  } catch (error) {
+    restartError = error instanceof Error ? error.message : String(error);
+  }
+
+  if (!restartError) {
+    return { ok: true, message: output, shouldExit: true };
+  }
+
+  input.log(`restart after update failed: ${restartError}`);
+  if (!replaced.backupPath) {
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（无可用备份可回滚）：${restartError}`,
+    };
+  }
+
+  let rollbackResult: BinaryRollbackResult;
+  try {
+    rollbackResult = await input.withLock(async () => input.rollbackBinary(input.runtimePath, {
+      backupPath: replaced.backupPath,
+      expectedCurrentIdentity: replaced.installedIdentity,
+    }));
+  } catch (error) {
+    const rbDetail = error instanceof Error ? error.message : String(error);
+    input.log(`rollback after restart failure also failed: ${rbDetail}`);
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（${restartError}），且自动回滚失败：${rbDetail}`,
+    };
+  }
+
+  if (!rollbackResult.rolledBack) {
+    const reason = rollbackResult.reason === 'target-changed'
+      ? '运行时已被并发更新替换，已跳过回滚以避免覆盖新版本'
+      : '未找到有效的 .prev 备份文件';
+    input.log(`rollback skipped (${rollbackResult.reason ?? 'unknown'}): ${reason}`);
+    return {
+      ok: false,
+      rolledBack: false,
+      shouldExit: false,
+      message: `更新后重启 fleet 失败（${restartError}）；${reason}`,
+    };
+  }
+
+  input.log(`rolled back app runtime to ${input.currentVersion} from ${rollbackResult.backupPath}; restoring fleet`);
+  try {
+    const restored = await input.restartBundled();
+    if (restored.code !== 0) {
+      input.log(`restore restart after rollback failed: ${formatLaunchFailure(restored)}`);
+    }
+  } catch (error) {
+    input.log(`restore restart after rollback threw: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return {
+    ok: false,
+    rolledBack: true,
+    shouldExit: false,
+    message: `更新后重启 fleet 失败，已自动回滚到 ${input.currentVersion}：${restartError}`,
+  };
+}
+
 export function formatLaunchFailure(result: { code: number; stdout: string; stderr: string }): string {
   return result.stderr.trim() || result.stdout.trim() || `exit code ${result.code}`;
 }
@@ -407,7 +518,9 @@ export async function runDesktopHost(): Promise<void> {
 
   async function checkShellUpdate(latest: string): Promise<void> {
     if (!shellVersion) return;
-    const url = `https://github.com/${GITHUB_REPO}/releases/download/v${latest}/${shellAssetName(latest)}`;
+    const asset = shellAssetName(latest);
+    if (!asset) return;
+    const url = `https://github.com/${GITHUB_REPO}/releases/download/v${latest}/${asset}`;
     let exists = false;
     try {
       const response = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(8_000) });
@@ -439,19 +552,23 @@ export async function runDesktopHost(): Promise<void> {
       const lock = globalInstallUpdateLockTarget();
       if (!existsSync(botmuxHome)) mkdirSync(botmuxHome, { recursive: true, mode: 0o700 });
       mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
-      const replaced = await withFileLock(lock, () => replaceStandaloneBinary(target, bundled.cliPath), { maxWaitMs: 5_000 });
-      const output = `${replaced.asset} → ${replaced.target}（${version} → ${target}，source=${replaced.source}）`;
-      // The binary at our own path was replaced. If the fleet runs from it,
-      // restart so it picks the new build up; a fleet owned by another install
-      // is aligned separately (see alignment).
-      if (opts.restartFleet !== false && ownedByApp() && lastState && lastState.status === 'running') {
-        const restarted = await runtime.restartBundled();
-        if (restarted.code !== 0) log(`restart after update failed: ${(restarted.stderr || restarted.stdout).trim()}`);
+      const outcome = await applyRuntimeUpdateWithRollback({
+        currentVersion: version,
+        targetVersion: target,
+        runtimePath: bundled.cliPath,
+        shouldRestartFleet: Boolean(opts.restartFleet !== false && ownedByApp() && lastState && lastState.status === 'running'),
+        withLock: fn => withFileLock(lock, fn, { maxWaitMs: 5_000 }),
+        replaceBinary: (nextVersion, runtimeTarget) => replaceStandaloneBinary(nextVersion, runtimeTarget),
+        rollbackBinary: (runtimeTarget, rbOpts) => rollbackStandaloneBinary(runtimeTarget, rbOpts),
+        restartBundled: () => runtime.restartBundled(),
+        log,
+      });
+      if (outcome.shouldExit) {
+        // Exit so the app relaunches the host from the new binary.
+        hostLease.unregister();
+        setTimeout(() => process.exit(0), 200);
       }
-      // Exit so the app relaunches the host from the new binary.
-      hostLease.unregister();
-      setTimeout(() => process.exit(0), 200);
-      return { ok: true, message: output };
+      return { ok: outcome.ok, message: outcome.message };
     } finally {
       update.inProgress = false;
       publish();
