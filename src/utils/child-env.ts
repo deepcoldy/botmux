@@ -528,18 +528,25 @@ export function applySessionOwnerEnv(
  *  spawnEnv).
  *
  *  ATOMCODE_HOME is an operator-configurable ambient path for non-isolated bots
- *  (like HERMES_HOME/GROK_HOME), so we preserve legitimate host values while
- *  stripping any value inherited from a botmux pane (`BOTMUX=1`) or pointing
- *  into an agent-writable `bots/<appId>/.../atomcode` directory — preventing a
- *  `botmux restart` from inside an isolated AtomCode session from poisoning
- *  the fleet. */
+ *  (like HERMES_HOME/GROK_HOME), so a legitimate host value is preserved. Only
+ *  botmux-MANAGED isolation roots (`<botmuxHome>/bots/<appId>[/users/<openId>]/
+ *  atomcode`) are deleted here: they are session-scoped state that a fresh
+ *  core/worker boot must not inherit (the per-spawn redirect recomputes them).
+ *  This deletion must NOT key on `BOTMUX === '1'`: worker-pool forks every
+ *  production worker with `BOTMUX=1` as a trusted daemon->worker child, and
+ *  worker.ts runs this scrub at module load — the marker would erase the
+ *  operator's daemon-inherited ATOMCODE_HOME for a non-isolated AtomCode bot and
+ *  make --data-dir fall back to ~/.atomcode (review #6146069210). Pane-origin
+ *  arbitrary values carrying session markers are stripped by
+ *  scrubSessionTurnMarkerEnv at fleet entrypoints, which call that scrub before
+ *  this one (daemon / supervisor / dashboard / topic-indexer boot). */
 export function isManagedBotHomeAtomcodePath(value: string | undefined): boolean {
   return !!value && /(?:^|[\\/])bots[\\/][^\\/]+[\\/](?:users[\\/][^\\/]+[\\/])?atomcode(?:[\\/]|$)/.test(value);
 }
 
 export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
-  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME) || env.BOTMUX === '1') {
+  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME)) {
     delete env.ATOMCODE_HOME;
   }
 }

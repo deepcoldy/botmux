@@ -310,7 +310,7 @@ describe('AtomCode read-isolation contract wiring', () => {
       .toContain('ATOMCODE_HOME=/bot/a/atomcode');
   });
 
-  it('scrubs leaked managed BOT_HOME or in-pane ATOMCODE_HOME on fleet boundaries while keeping ambient operator paths', () => {
+  it('scrubs managed BOT_HOME ATOMCODE_HOME but preserves operator ambient values on production BOTMUX=1 workers', () => {
     const leakedBot: NodeJS.ProcessEnv = { ATOMCODE_HOME: '/home/u/.botmux/bots/cli_a/atomcode' };
     scrubSessionCliHomeEnv(leakedBot);
     expect('ATOMCODE_HOME' in leakedBot).toBe(false);
@@ -321,8 +321,24 @@ describe('AtomCode read-isolation contract wiring', () => {
     scrubSessionCliHomeEnv(leakedAsst);
     expect('ATOMCODE_HOME' in leakedAsst).toBe(false);
 
+    // Production worker shape: worker-pool forks EVERY worker with BOTMUX=1 and
+    // BOTMUX_SESSION_ID, and worker.ts runs this scrub at module load. The marker
+    // marks a trusted daemon->worker child, so a daemon-inherited operator
+    // ATOMCODE_HOME for a non-isolated AtomCode bot must survive (review #6146069210:
+    // the old `|| env.BOTMUX === '1'` clause deleted it and --data-dir fell back
+    // to ${HOME}/.atomcode).
+    const productionWorker: NodeJS.ProcessEnv = {
+      BOTMUX: '1',
+      BOTMUX_SESSION_ID: 'sess-1',
+      ATOMCODE_HOME: '/opt/operator-atomcode',
+    };
+    scrubSessionCliHomeEnv(productionWorker);
+    expect(productionWorker.ATOMCODE_HOME).toBe('/opt/operator-atomcode');
+
+    // A pane-origin arbitrary value carrying session markers is cleaned at the
+    // scrubSessionTurnMarkerEnv layer (fleet entrypoints call it first).
     const fromPane: NodeJS.ProcessEnv = { BOTMUX: '1', ATOMCODE_HOME: '/custom/in-pane' };
-    scrubSessionCliHomeEnv(fromPane);
+    scrubSessionTurnMarkerEnv(fromPane);
     expect('ATOMCODE_HOME' in fromPane).toBe(false);
 
     // Boot-order test: daemon/supervisor entrypoints call scrubSessionTurnMarkerEnv

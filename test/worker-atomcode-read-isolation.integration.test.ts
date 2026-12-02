@@ -605,4 +605,140 @@ describe('AtomCode worker read-isolation integration', () => {
     },
     30_000,
   );
+
+  it('keeps a daemon-inherited custom ATOMCODE_HOME for a non-sandbox worker carrying the production BOTMUX=1 marker', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-workerenv-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const customHome = join(root, 'custom-atomcode');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(customHome, { recursive: true });
+    writeFileSync(join(customHome, 'auth.toml'), 'access_token = "custom-daemon-at"\n', { mode: 0o600 });
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'capture-workerenv.json');
+    writeProbeRunner(runnerPath, recordPath, [join(home, 'host-secret')], [join(home, '.atomcode', 'sessions')]);
+
+    let logs = '';
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        // Exact production worker-pool fork shape (worker-pool.ts sets these on
+        // every worker); worker.ts runs scrubSessionCliHomeEnv at module load.
+        BOTMUX: '1',
+        BOTMUX_SESSION_ID: 'atomcode-workerenv-custom',
+        HOME: home,
+        // Daemon-ambient inheritance via workerForkEnv (NOT an init `env` entry).
+        ATOMCODE_HOME: customHome,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-workerenv-custom',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_atom_workerenv',
+      larkAppSecret: 'test-secret',
+      // No sandbox / no init env: non-isolated AtomCode must honor the
+      // daemon-inherited ATOMCODE_HOME instead of falling back to ~/.atomcode.
+    });
+
+    await waitForFile(recordPath, worker, () => logs);
+    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const expectedDataDir = realpathSync(customHome);
+    expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedDataDir);
+    expect(capture.atomcodeHome).toBe(expectedDataDir);
+  }, 30_000);
+
+  it('seeds the isolated AtomCode home from a daemon-ambient ATOMCODE_HOME on a sandbox worker with BOTMUX=1', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-denv-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const daemonSource = join(root, 'daemon-custom-atomcode');
+    const hostSecretPath = join(home, 'host-secret.txt');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(daemonSource, { recursive: true });
+    writeFileSync(
+      join(daemonSource, 'auth.toml'),
+      'access_token = "daemon-custom-at"\nrefresh_token = "daemon-custom-rt"\n',
+      { mode: 0o600 },
+    );
+    writeFileSync(join(daemonSource, 'config.toml'), 'model = "daemon-custom-model"\n', { mode: 0o600 });
+    writeFileSync(hostSecretPath, 'TOP_SECRET_HOME');
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'capture-denv.json');
+    writeProbeRunner(runnerPath, recordPath, [hostSecretPath, realpathSync(hostSecretPath)], [join(home, '.atomcode', 'sessions')]);
+
+    let logs = '';
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX: '1',
+        BOTMUX_SESSION_ID: 'atomcode-sbx-denv',
+        HOME: home,
+        ATOMCODE_HOME: daemonSource,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-sbx-denv',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_atom_denv',
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+    });
+
+    await waitForFile(recordPath, worker, () => logs);
+    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const expectedIso = realpathSync(join(botmuxHome, 'bots', 'cli_atom_denv', 'atomcode'));
+    expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
+    expect(capture.atomcodeHome).toBe(expectedIso);
+    expect(capture.hostSecretReadable).toBe(false);
+    // Seeded from the daemon-ambient custom source rather than the default ~/.atomcode.
+    const copiedAuth = readFileSync(join(expectedIso, 'auth.toml'), 'utf8');
+    expect(copiedAuth).toContain('daemon-custom-at');
+    expect(copiedAuth).toContain('daemon-custom-rt');
+    expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "daemon-custom-model"\n');
+    expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
+  }, 30_000);
 });
