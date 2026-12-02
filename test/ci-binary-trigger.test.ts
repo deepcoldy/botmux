@@ -184,6 +184,8 @@ describe('ci-binary-trigger path classification', () => {
     ['src/index-supervisor.ts', 'standalone-entrypoints'],
     ['src/index-plugin-supervisor.ts', 'standalone-entrypoints'],
     ['src/services/statusline-command.ts', 'standalone-entrypoints'],
+    ['src/services/session-ready-command.ts', 'standalone-entrypoints'],
+    ['src/core/session-scoped-signal.ts', 'standalone-entrypoints'],
     ['src/core/legacy-pm2-reaper.ts', 'standalone-runtime-and-musl'],
     ['src/core/self-spawn.ts', 'standalone-runtime-and-musl'],
     ['src/core/fleet-supervisor.ts', 'standalone-runtime-and-musl'],

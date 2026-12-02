@@ -6,7 +6,7 @@
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -236,5 +236,31 @@ describe('botmux session-ready — standalone dispatcher', () => {
     } finally {
       await daemon.close();
     }
+  });
+});
+
+describe('botmux session-ready — standalone fast-path wiring guard', () => {
+  // 源码结构护栏(K3)：本 PR 的核心收益是编译版入口在 SessionStart 钩子上直连叶子模块、
+  // 跳过 cli.js 整张模块图；行为用例在直连臂被禁用时会经 cli.ts 回退得到完全相同的结果
+  // （复审变异：把直连条件改成永不命中后行为用例仍 9/9 绿），只有结构扫描能钉住这条性能
+  // 边界不被悄悄拆掉。守的不变量：standalone-entry 的 session-ready 臂位于 cli.js 兜底
+  // else 之前，臂体动态导入并调用 services/session-ready-command 的 runSessionReady。
+  it('keeps the session-ready leaf arm wired ahead of the cli.js fallback', () => {
+    const entry = readFileSync(STANDALONE_PATH, 'utf8');
+    const armMatch = entry.match(
+      /else if \(process\.argv\[2\] === 'session-ready' && process\.env\.BOTMUX_RIFF_HOST_TOOLS !== '1'\)/,
+    );
+    expect(armMatch, 'session-ready leaf arm must exist with the Riff exclusion condition').not.toBeNull();
+    const armAt = armMatch!.index!;
+    const nextBranch = entry.indexOf('} else if', armAt + armMatch![0].length);
+    const armBody = entry.slice(armAt, nextBranch === -1 ? entry.length : nextBranch);
+    expect(armBody).toContain("import('./services/session-ready-command.js')");
+    expect(armBody).toContain('runSessionReady()');
+    expect(armBody).toContain('process.exit(0)');
+    // The generic full-dispatcher fallback stays the final else, after this arm.
+    const fallbackAt = entry.lastIndexOf("await import('./cli.js')");
+    expect(fallbackAt).toBeGreaterThan(armAt);
+    // The Riff transport boundary stays explicit in the arm condition.
+    expect(armMatch![0]).toContain("BOTMUX_RIFF_HOST_TOOLS !== '1'");
   });
 });
