@@ -444,6 +444,23 @@ describe('durable schedule coordinator', () => {
         runId: 'winner-closing-run',
       });
       expect(winnerClaim.kind).toBe('claimed');
+      if (winnerClaim.kind !== 'claimed') throw new Error('expected winner claim');
+      const settledAt = Date.now();
+      await winnerCoord.settleOccurrence({
+        task,
+        larkAppId: 'cli_sched_ud',
+        runId: 'winner-closing-run',
+        occurrenceKey: winnerClaim.record.occurrenceKey,
+        settlement: {
+          outcome: 'ok',
+          settledAt,
+          untilDone: {
+            ...task.untilDone!,
+            status: 'expired',
+            expiredAt: new Date(settledAt).toISOString(),
+          },
+        },
+      });
 
       // Losing replica runs scheduler tick at/after deadline: sees already_claimed and MUST close
       // its local untilDone task cleanly without latching winner's finalRunId or scheduling regular runs.

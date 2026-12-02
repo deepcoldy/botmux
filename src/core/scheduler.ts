@@ -27,6 +27,7 @@ import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
+  isUntilDoneFinalRun,
   isUntilDoneOpen,
   markUntilDoneFinalRun,
   recordMissed,
@@ -51,7 +52,11 @@ import {
   type MessageTriggerFireResult,
   type MessageTriggerPayload,
 } from './schedule-message-trigger.js';
-import type { DurableScheduleGate } from '../services/durable-schedule-coordinator.js';
+import type {
+  DurableScheduleFireRecord,
+  DurableScheduleGate,
+  DurableScheduleSettlement,
+} from '../services/durable-schedule-coordinator.js';
 
 export interface ScheduleExecutionContext {
   runId: string;
@@ -90,11 +95,118 @@ let authorityStore: ScheduleAuthorityStore | null = null;
 let authorityUnavailable: string | null = null;
 let durableScheduleGate: DurableScheduleGate | null = null;
 let tickInFlight: Promise<void> | null = null;
+const durableClaimOccurrenceByRunId = new Map<string, string>();
+type DurableSettlementInput = Parameters<DurableScheduleGate['settleOccurrence']>[0];
+const pendingDurableSettlements = new Map<string, { gate: DurableScheduleGate; input: DurableSettlementInput }>();
+const publishingDurableSettlements = new Set<string>();
+const inFlightDurableSettlements = new Set<Promise<void>>();
+const inFlightScheduleAdmissions = new Set<Promise<void>>();
 
 /** Installed only in `BOTMUX_COORDINATION_MODE=primary` daemons to deduplicate
  *  automatic scheduled task firings across replicas and yield while draining. */
 export function setDurableScheduleGate(gate: DurableScheduleGate | null): void {
   durableScheduleGate = gate;
+  if (!gate) {
+    durableClaimOccurrenceByRunId.clear();
+    pendingDurableSettlements.clear();
+  }
+}
+
+function startDurableSettlementPublication(
+  gate: DurableScheduleGate,
+  input: DurableSettlementInput,
+): void {
+  if (publishingDurableSettlements.has(input.runId)) return;
+  pendingDurableSettlements.set(input.runId, { gate, input });
+  publishingDurableSettlements.add(input.runId);
+  const publication = (async () => {
+    const result = await gate.settleOccurrence(input);
+    if (result.kind === 'settled') {
+      pendingDurableSettlements.delete(input.runId);
+      durableClaimOccurrenceByRunId.delete(input.runId);
+    } else {
+      logger.debug(`[scheduler] durable settlement for ${input.task.id}/${input.runId} deferred: ${result.reason}`);
+    }
+  })().catch(error => {
+    logger.warn(`[scheduler] durable settlement for ${input.task.id}/${input.runId} failed: ${String(error)}`);
+  }).finally(() => {
+    publishingDurableSettlements.delete(input.runId);
+    inFlightDurableSettlements.delete(publication);
+  });
+  inFlightDurableSettlements.add(publication);
+}
+
+function retryPendingDurableSettlements(): void {
+  for (const { gate, input } of pendingDurableSettlements.values()) {
+    startDurableSettlementPublication(gate, input);
+  }
+}
+
+/** Best-effort barrier used during daemon shutdown and deterministic tests. A
+ *  failed write stays pending for the next tick; shutdown never turns it into a
+ *  false successful settlement. */
+export async function flushDurableScheduleSettlements(
+  options: { awaitAdmissions?: boolean } = {},
+): Promise<void> {
+  if (options.awaitAdmissions) await Promise.all([...inFlightScheduleAdmissions]);
+  retryPendingDurableSettlements();
+  await Promise.all([...inFlightDurableSettlements]);
+}
+
+function finiteRepeatTimes(task: ScheduledTask): number | undefined {
+  const times = task.repeat?.times;
+  return typeof times === 'number' && Number.isSafeInteger(times) && times > 0 ? times : undefined;
+}
+
+function publishDurableSettlement(
+  before: ScheduledTask,
+  runId: string | undefined,
+  outcome: DurableScheduleSettlement['outcome'],
+  options: { recovery?: boolean } = {},
+): void {
+  if (!durableScheduleGate || !runId || before.lastRunId !== runId) return;
+  if (!options.recovery && runHasTerminalOutcome(before, runId)) return;
+  const finalBefore = isUntilDoneFinalRun(before, runId);
+  const repeatTimes = finiteRepeatTimes(before);
+  const recoveryState = before.untilDone;
+  const recoveryDeadline = recoveryState?.deadline ? Date.parse(recoveryState.deadline) : Number.NaN;
+  const recoveryLastRun = before.lastRunAt ? Date.parse(before.lastRunAt) : Number.NaN;
+  const recoveryUntilDone = !!options.recovery && !!recoveryState
+    && (recoveryState.status !== 'open' || !!recoveryState.finalRetryAt)
+    && Number.isFinite(recoveryDeadline) && Number.isFinite(recoveryLastRun)
+    && recoveryLastRun >= recoveryDeadline;
+  if (!finalBefore && !repeatTimes && !recoveryUntilDone) return;
+
+  const after = runtimeTask(before.id, before.larkAppId);
+  if (after?.lastRunId === runId && after.lastStatus === 'deferred' && after.deferredRun?.runId === runId) return;
+  const settlement: DurableScheduleSettlement = {
+    outcome,
+    settledAt: Date.now(),
+  };
+  if (repeatTimes) {
+    const previous = before.repeat?.completed ?? 0;
+    const completed = options.recovery || outcome === 'skipped' ? previous : previous + 1;
+    settlement.repeat = { completed, exhausted: completed >= repeatTimes };
+  }
+  const untilDone = finalBefore ? after?.untilDone : recoveryUntilDone ? recoveryState : undefined;
+  if (finalBefore && !untilDone) return;
+  if (finalBefore && after && isUntilDoneFinalRun(after, runId)) return;
+  if (untilDone) {
+    const { finalRunId: _final, ...remoteState } = untilDone;
+    settlement.untilDone = remoteState;
+  }
+  if (!settlement.repeat && !settlement.untilDone) return;
+  const larkAppId = before.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  startDurableSettlementPublication(durableScheduleGate, {
+    task: before,
+    larkAppId,
+    runId,
+    ...(durableClaimOccurrenceByRunId.has(runId)
+      ? { occurrenceKey: durableClaimOccurrenceByRunId.get(runId)! }
+      : {}),
+    settlement,
+  });
 }
 
 /** Installed only in daemon processes. CLI processes keep using the JSON
@@ -448,6 +560,7 @@ function markRuntimeSkipped(
       return operatorCancel ? releaseUntilDoneFinalRun(skipped, runId) : settleUntilDoneSkip(skipped, runId, Date.now());
     }, appId);
   }
+  if (before) publishDurableSettlement(before, runId, 'skipped');
   notifyAfterSettle(before, id);
 }
 
@@ -501,6 +614,7 @@ function markRuntimeCalendarBlocked(
       runStats: tracking.runStats,
     };
   });
+  if (before) publishDurableSettlement(before, runId, 'skipped');
   // A calendar `error` counts as a failed run in the ledger; it must earn the
   // same failing notification a dispatch failure would.
   notifyAfterSettle(before, id);
@@ -542,6 +656,7 @@ function markRuntimeRun(
   const before = runtimeTask(id, options.appId);
   if (!authorityStore) {
     const result = scheduleStore.markRun(id, success, error, deliveryError, runId, options) ?? {};
+    if (before) publishDurableSettlement(before, runId, success ? 'ok' : 'error');
     notifyAfterSettle(before, id);
     return result;
   }
@@ -610,6 +725,7 @@ function markRuntimeRun(
     // stay until marked done or their deadline's closing run is dispatched.
     return settleUntilDoneRun(settled, { success, runId, nowMs: Date.now() });
   }, options.appId);
+  publishDurableSettlement(before, runId, success ? 'ok' : 'error');
   notifyAfterSettle(before, id);
   return result;
 }
@@ -708,6 +824,7 @@ function recordDispatchOutcome(
       // run or change the planned retry/cadence.
       return settleUntilDoneRun(dispatched, { success: true, runId: context.runId, nowMs: Date.now() });
     });
+    publishDurableSettlement(current, context.runId, 'error');
     dashboardEventBus.publish({ type: 'schedule.fired', body: {
       id: task.id, runAt: Date.now(), status: 'error', error: current.lastDeliveryError } });
     emitScheduleFiredHook(task, 'error', current.lastDeliveryError);
@@ -1802,9 +1919,65 @@ function computeGraceSeconds(parsed: ParsedSchedule): number {
   return Math.max(MIN_GRACE_SECONDS, Math.min(grace, MAX_GRACE_SECONDS));
 }
 
+/**
+ * Apply a peer's durable observation to the local task. Lifecycle occurrences
+ * deliberately wait for settlement: advancing at claim time would either lose
+ * the global repeat count or make a closing retry impossible to take over.
+ */
+export function reconcileDurableClaimedTask(
+  current: ScheduledTask,
+  record: DurableScheduleFireRecord,
+  deadlineDue: boolean,
+): ScheduledTask | undefined {
+  if (current.lastStatus === 'running' || current.manualRunRequested) return undefined;
+  const winnerIso = new Date(record.claimedAt).toISOString();
+  const alignedNext = record.plannedNextRunAt ?? computeNextRun(current.parsed, winnerIso) ?? undefined;
+
+  if (deadlineDue && current.untilDone?.status === 'open') {
+    const remote = record.settlement?.untilDone;
+    if (!remote) return undefined;
+    if (remote.status === 'open') {
+      return {
+        ...current,
+        lastRunAt: winnerIso,
+        // A retry window parks the regular cadence. With no retryAt (operator
+        // release), deadlineDue remains true and the same key can be re-claimed.
+        nextRunAt: remote.finalRetryAt ?? current.nextRunAt,
+        untilDone: remote,
+      };
+    }
+    return {
+      ...current,
+      enabled: false,
+      disabledReason: 'once_completed',
+      lastRunAt: winnerIso,
+      nextRunAt: undefined,
+      untilDone: remote,
+    };
+  }
+
+  const repeatTimes = finiteRepeatTimes(current);
+  if (repeatTimes) {
+    const remote = record.settlement?.repeat;
+    if (!remote) return undefined;
+    const completed = Math.max(current.repeat?.completed ?? 0, remote.completed);
+    const exhausted = remote.exhausted || completed >= repeatTimes;
+    return {
+      ...current,
+      ...(exhausted ? { enabled: false, disabledReason: 'once_completed' as const } : {}),
+      lastRunAt: winnerIso,
+      nextRunAt: exhausted ? undefined : alignedNext,
+      repeat: { ...current.repeat!, completed },
+    };
+  }
+
+  return { ...current, lastRunAt: winnerIso, nextRunAt: alignedNext };
+}
+
 // ─── Tick loop ──────────────────────────────────────────────────────────────
 
 async function tick(): Promise<void> {
+  retryPendingDurableSettlements();
   const tasks = runtimeTasks();
   const now = Date.now();
 
@@ -1892,6 +2065,7 @@ async function tick(): Promise<void> {
     // its regular schedule says (see schedule-until-done.ts).
     const deadlineDue = untilDoneDeadlineDue(task, now);
     let effectiveNextRunAt = task.nextRunAt;
+    let staleRepeatObservation = false;
     if (!deadlineDue) {
       // A failed closing run owns its retry window: while it is open the
       // regular cadence must not claim — even when some writer (a resume, a
@@ -1929,6 +2103,11 @@ async function tick(): Promise<void> {
           if (isUntilDoneOpen(task)) {
             logger.info(`[scheduler] Task "${task.name}" missed window (${lateSeconds}s late, grace=${grace}s); until-done task catches up now`);
             mutateRuntimeTask(task.id, current => ({ ...current, runStats: recordMissed(current.runStats, missedAt) }));
+          } else if (durableScheduleGate && finiteRepeatTimes(task)) {
+            // Replay every durable settlement while catching up so this replica
+            // cannot skip another winner's repeat count. An absent stale record
+            // is handled as the usual miss below, never as a late execution.
+            staleRepeatObservation = true;
           } else {
             const newNext = computeNextRun(task.parsed, new Date(now).toISOString());
             if (newNext) {
@@ -1954,10 +2133,19 @@ async function tick(): Promise<void> {
         deadlineDue,
         nextRunAt: effectiveNextRunAt,
         ...(newNext ? { plannedNextRunAt: newNext } : {}),
+        ...(staleRepeatObservation ? { stale: true } : {}),
         runId: executionContext.runId,
       });
       if (claimRes.kind === 'yielded') {
         logger.debug(`[scheduler] Task "${task.name}" (${task.id}) yielded for replica pool (${claimRes.reason})`);
+        continue;
+      }
+      if (claimRes.kind === 'stale') {
+        const missedAt = effectiveNextRunAt ?? task.nextRunAt ?? executionContext.startedAt;
+        if (newNext) {
+          mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt: newNext,
+            runStats: recordMissed(current.runStats, missedAt) }));
+        }
         continue;
       }
       if (claimRes.kind === 'unavailable') {
@@ -1965,36 +2153,13 @@ async function tick(): Promise<void> {
         continue;
       }
       if (claimRes.kind === 'already_claimed') {
-        const winnerIso = new Date(claimRes.record.claimedAt).toISOString();
-        const alignedNext = claimRes.record.plannedNextRunAt ?? computeNextRun(task.parsed, winnerIso) ?? undefined;
-        mutateRuntimeTask(task.id, current => {
-          if (current.lastStatus === 'running' || current.manualRunRequested) return;
-          if (deadlineDue && current.untilDone?.status === 'open') {
-            // Another replica claimed the closing deadline run. Never latch the
-            // remote winner's runId into local finalRunId (local settlement only
-            // resolves runs executed by this replica) and never schedule regular
-            // cadence runs past the deadline.
-            const { finalRunId: _final, finalRetryAt: _retry, ...rest } = current.untilDone;
-            return {
-              ...current,
-              enabled: false,
-              disabledReason: 'once_completed',
-              lastRunAt: winnerIso,
-              nextRunAt: undefined,
-              untilDone: { ...rest, status: 'expired', expiredAt: winnerIso },
-            };
-          }
-          return {
-            ...current,
-            lastRunAt: winnerIso,
-            nextRunAt: alignedNext,
-          };
-        });
+        mutateRuntimeTask(task.id, current => reconcileDurableClaimedTask(current, claimRes.record, deadlineDue));
         logger.debug(
           `[scheduler] Task "${task.name}" (${task.id}) already claimed by replica ${claimRes.record.ownerReplicaId}`,
         );
         continue;
       }
+      durableClaimOccurrenceByRunId.set(executionContext.runId, claimRes.record.occurrenceKey);
     }
     // Claim every due run before dispatch. Recurring tasks advance to their next
     // occurrence; one-shots persist lastRunAt and clear nextRunAt, so another
@@ -2083,7 +2248,7 @@ function runClaimedExecution(
 ): void {
   if (executeCallback) {
     const taskId = claimedTask.id;
-    executeCallback(claimedTask, executionContext)
+    const admission = executeCallback(claimedTask, executionContext)
       .then(outcome => recordDispatchOutcome(claimedTask, executionContext, outcome))
       .catch(err => {
         if (runOutcomeStale(runtimeTask(taskId), executionContext.runId)) return;
@@ -2104,6 +2269,8 @@ function runClaimedExecution(
         });
         emitScheduleFiredHook(claimedTask, 'error', err);
       });
+    inFlightScheduleAdmissions.add(admission);
+    void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
     return;
   }
   // 回调缺失本身是持续故障：阈值 crossed 时同样要告警，不能把水印静默落库。
@@ -2204,6 +2371,15 @@ export function startScheduler(): void {
       task.lastRunId,
     );
     emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
+  }
+  // The local task commit and shared settlement are separate durable writes.
+  // Re-publish recent terminal lifecycle state after a restart; exact runId
+  // lookup makes this idempotent and prevents peers from waiting forever.
+  for (const task of runtimeTasks()) {
+    if (!task.lastRunId || !runHasTerminalOutcome(task, task.lastRunId)) continue;
+    publishDurableSettlement(task, task.lastRunId,
+      task.lastStatus === 'ok' ? 'ok' : task.lastStatus === 'skipped' ? 'skipped' : 'error',
+      { recovery: true });
   }
   const tasks = runtimeTasks();
   const enabled = tasks.filter(t => t.enabled);
@@ -2723,6 +2899,7 @@ export function completeTask(id: string, note?: string): {
   if (!outcome) return { ok: false, error: 'not_found' };
   if (!outcome.ok) return { ok: false, error: outcome.error };
   if (!outcome.replay) {
+    publishDurableSettlement(task, task.lastRunId, 'ok');
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) marked done`);
     dashboardEventBus.publish({

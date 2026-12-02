@@ -3,7 +3,8 @@ import type {
   DurableCoordinationStore,
   DurableJson,
 } from './durable-coordination.js';
-import type { ScheduledTask } from '../types.js';
+import type { ScheduledTask, ScheduleUntilDone } from '../types.js';
+import { normalizeUntilDone } from './schedule-until-done.js';
 
 export const DURABLE_SCHEDULE_FIRE_VERSION = 1 as const;
 export const DURABLE_SCHEDULE_FIRE_PREFIX = 'auxiliary::schedule-fire::' as const;
@@ -13,6 +14,14 @@ export const DURABLE_SCHEDULE_FIRE_GC_INTERVAL_DEFAULT_MS = 60 * 60 * 1_000;
 export const DURABLE_SCHEDULE_FIRE_LEASE_MS = 15_000;
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+export interface DurableScheduleSettlement {
+  outcome: 'ok' | 'error' | 'skipped';
+  settledAt: number;
+  repeat?: { completed: number; exhausted: boolean };
+  /** Remote closing-run state without the run-local finalRunId latch. */
+  untilDone?: ScheduleUntilDone;
+}
 
 export interface DurableScheduleFireRecord {
   version: typeof DURABLE_SCHEDULE_FIRE_VERSION;
@@ -26,11 +35,17 @@ export interface DurableScheduleFireRecord {
   expiresAt: number;
   /** Exact ISO nextRunAt computed and persisted by the winning replica so losing replicas align byte-for-byte. */
   plannedNextRunAt?: string;
+  settlement?: DurableScheduleSettlement;
 }
+
+export type DurableScheduleSettlementResult =
+  | { kind: 'settled'; record: DurableScheduleFireRecord }
+  | { kind: 'unavailable'; reason: string };
 
 export type DurableScheduleClaimResult =
   | { kind: 'claimed'; record: DurableScheduleFireRecord }
   | { kind: 'already_claimed'; record: DurableScheduleFireRecord }
+  | { kind: 'stale'; reason: 'stale_unclaimed' }
   | { kind: 'yielded'; reason: string }
   | { kind: 'unavailable'; reason: string };
 
@@ -41,8 +56,18 @@ export interface DurableScheduleGate {
     deadlineDue: boolean;
     nextRunAt?: string;
     plannedNextRunAt?: string;
+    /** A stale finite-repeat occurrence may be observed, but never newly claimed. */
+    stale?: boolean;
     runId: string;
   }): Promise<DurableScheduleClaimResult>;
+  settleOccurrence(input: {
+    task: ScheduledTask;
+    larkAppId: string;
+    runId: string;
+    /** Exact locator retained by the winner; restart recovery may discover by runId. */
+    occurrenceKey?: string;
+    settlement: DurableScheduleSettlement;
+  }): Promise<DurableScheduleSettlementResult>;
 }
 
 function safeSegment(value: unknown, name: string): string {
@@ -81,6 +106,57 @@ function optionalIsoTimestamp(value: unknown, name: string): string | undefined 
     throw new Error(`${name} must be a valid non-negative ISO timestamp`);
   }
   return trimmed;
+}
+
+function optionalScheduleSettlement(value: unknown): DurableScheduleSettlement | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('schedule settlement must be an object');
+  }
+  const raw = value as Record<string, unknown>;
+  if (raw.outcome !== 'ok' && raw.outcome !== 'error' && raw.outcome !== 'skipped') {
+    throw new Error('schedule settlement outcome is invalid');
+  }
+  const settledAt = nonNegativeInt(raw.settledAt, 'settlement.settledAt');
+  let repeat: DurableScheduleSettlement['repeat'];
+  if (raw.repeat !== undefined) {
+    const repeatRaw = raw.repeat as Record<string, unknown> | null;
+    if (!repeatRaw || typeof repeatRaw !== 'object' || Array.isArray(repeatRaw)) {
+      throw new Error('schedule repeat settlement must be an object');
+    }
+    if (typeof repeatRaw.exhausted !== 'boolean') {
+      throw new Error('schedule repeat settlement exhausted must be boolean');
+    }
+    repeat = {
+      completed: nonNegativeInt(repeatRaw.completed, 'settlement.repeat.completed'),
+      exhausted: repeatRaw.exhausted,
+    };
+  }
+  let untilDone: ScheduleUntilDone | undefined;
+  if (raw.untilDone !== undefined) {
+    const untilDoneRaw = raw.untilDone as Record<string, unknown> | null;
+    if (!untilDoneRaw || typeof untilDoneRaw !== 'object' || Array.isArray(untilDoneRaw)
+      || (untilDoneRaw.status !== 'open' && untilDoneRaw.status !== 'done' && untilDoneRaw.status !== 'expired')
+      || untilDoneRaw.finalRunId !== undefined) {
+      throw new Error('schedule until-done settlement is invalid');
+    }
+    nonNegativeInt(untilDoneRaw.attempts, 'settlement.untilDone.attempts');
+    for (const key of ['deadline', 'finalRetryAt', 'doneAt', 'expiredAt'] as const) {
+      if (untilDoneRaw[key] !== undefined) optionalIsoTimestamp(untilDoneRaw[key], `settlement.untilDone.${key}`);
+    }
+    if (untilDoneRaw.finalFailures !== undefined) {
+      nonNegativeInt(untilDoneRaw.finalFailures, 'settlement.untilDone.finalFailures');
+    }
+    untilDone = normalizeUntilDone(untilDoneRaw);
+    if (!untilDone) throw new Error('schedule until-done settlement is invalid');
+  }
+  if (!repeat && !untilDone) throw new Error('schedule settlement has no lifecycle payload');
+  return {
+    outcome: raw.outcome,
+    settledAt,
+    ...(repeat ? { repeat } : {}),
+    ...(untilDone ? { untilDone } : {}),
+  };
 }
 
 /**
@@ -148,6 +224,7 @@ export function parseDurableScheduleFireRecord(
   const claimedAt = nonNegativeInt(raw.claimedAt, 'claimedAt');
   const expiresAt = nonNegativeInt(raw.expiresAt, 'expiresAt');
   const plannedNextRunAt = optionalIsoTimestamp(raw.plannedNextRunAt, 'plannedNextRunAt');
+  const settlement = optionalScheduleSettlement(raw.settlement);
   if (expected?.larkAppId && larkAppId !== expected.larkAppId) {
     throw new Error('schedule fire larkAppId mismatch');
   }
@@ -168,6 +245,7 @@ export function parseDurableScheduleFireRecord(
     claimedAt,
     expiresAt,
     ...(plannedNextRunAt !== undefined ? { plannedNextRunAt } : {}),
+    ...(settlement !== undefined ? { settlement } : {}),
   };
 }
 
@@ -272,6 +350,42 @@ export function createDurableScheduleCoordinator(input: {
                 taskId,
                 occurrenceKey,
               });
+              if (parsed.settlement?.untilDone?.status === 'open'
+                && !parsed.settlement.untilDone.finalRetryAt) {
+                // Operator cancellation releases the closing run without
+                // incrementing finalFailures. Re-open that same key by CAS so
+                // any healthy replica can retry instead of waiting forever.
+                const replacement = parseDurableScheduleFireRecord({
+                  version: DURABLE_SCHEDULE_FIRE_VERSION,
+                  type: 'botmux.schedule-fire',
+                  larkAppId,
+                  taskId,
+                  occurrenceKey,
+                  ownerReplicaId: replicaId,
+                  runId: claimInput.runId,
+                  claimedAt: ts,
+                  expiresAt: ts + retentionMs,
+                  ...(claimInput.plannedNextRunAt !== undefined
+                    ? { plannedNextRunAt: claimInput.plannedNextRunAt }
+                    : {}),
+                });
+                const rewritten = await input.store.writeAuxiliaryState({
+                  lease: acquired.lease,
+                  expectedRevision: existing.revision,
+                  value: replacement as unknown as DurableJson,
+                });
+                if (rewritten.kind === 'written') {
+                  maybeTriggerBackgroundPrune();
+                  return { kind: 'claimed', record: replacement };
+                }
+                if (rewritten.kind === 'conflict' && rewritten.current) {
+                  const current = parseDurableScheduleFireRecord(rewritten.current.value, {
+                    larkAppId, taskId, occurrenceKey,
+                  });
+                  return { kind: 'already_claimed', record: current };
+                }
+                return { kind: 'unavailable', reason: rewritten.kind };
+              }
               maybeTriggerBackgroundPrune();
               return { kind: 'already_claimed', record: parsed };
             } catch (error) {
@@ -281,6 +395,12 @@ export function createDurableScheduleCoordinator(input: {
               );
               return { kind: 'unavailable', reason: 'corrupt_existing_claim' };
             }
+          }
+
+          if (claimInput.stale) {
+            // A missed finite-repeat occurrence must only replay another replica's
+            // settlement. Never turn an unclaimed stale occurrence into a late run.
+            return { kind: 'stale', reason: 'stale_unclaimed' };
           }
 
           const record = parseDurableScheduleFireRecord({
@@ -327,6 +447,71 @@ export function createDurableScheduleCoordinator(input: {
         input.onWarn?.(
           `claimOccurrence(${taskId}, ${occurrenceKey}) failed: `
           + `${error instanceof Error ? error.message : String(error)}`,
+        );
+        return { kind: 'unavailable', reason: 'store_error' };
+      }
+    },
+    async settleOccurrence(settleInput): Promise<DurableScheduleSettlementResult> {
+      const larkAppId = safeSegment(settleInput.larkAppId, 'larkAppId');
+      const taskId = safeSegment(settleInput.task.id, 'taskId');
+      const runId = safeSegment(settleInput.runId, 'runId');
+      let key: string | undefined;
+      try {
+        if (settleInput.occurrenceKey) {
+          key = durableScheduleFireKey(larkAppId, taskId, settleInput.occurrenceKey);
+        } else {
+          // Normal settlements retain the exact occurrence key in memory. The
+          // runId scan is the bounded restart-recovery path after that locator is
+          // lost; providers used by primary coordination implement pagination.
+          if (!input.store.listAuxiliaryStates) return { kind: 'unavailable', reason: 'claim_lookup_unsupported' };
+          const prefix = `${DURABLE_SCHEDULE_FIRE_PREFIX}${larkAppId}::${taskId}::`;
+          let afterStateKey: string | undefined;
+          for (let page = 0; page < 64 && !key; page += 1) {
+            const res = await input.store.listAuxiliaryStates({ prefix, ...(afterStateKey ? { afterStateKey } : {}), limit: 256 });
+            for (const rec of res.records) {
+              try {
+                const parsed = parseDurableScheduleFireRecord(rec.value, { larkAppId, taskId });
+                if (parsed.runId === runId) {
+                  key = rec.stateKey;
+                  break;
+                }
+              } catch { /* unrelated corrupt rows cannot be settled by this run */ }
+            }
+            if (!res.nextStateKey) break;
+            if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) break;
+            afterStateKey = res.nextStateKey;
+          }
+        }
+        if (!key) return { kind: 'unavailable', reason: 'claim_not_found' };
+
+        const acquired = await input.store.acquireSessionLease({ sessionKey: key, ownerId, leaseDurationMs });
+        if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+        try {
+          const existing = await input.store.readAuxiliaryState(key);
+          if (!existing) return { kind: 'unavailable', reason: 'claim_not_found' };
+          const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId });
+          if (parsed.runId !== runId) return { kind: 'unavailable', reason: 'run_mismatch' };
+          const settlement = optionalScheduleSettlement(settleInput.settlement)!;
+          const updated = parseDurableScheduleFireRecord({
+            ...parsed,
+            // Retain the settlement for a full observation window even when the
+            // original claim was already close to its retention deadline.
+            expiresAt: now() + retentionMs,
+            settlement,
+          });
+          const written = await input.store.writeAuxiliaryState({
+            lease: acquired.lease,
+            expectedRevision: existing.revision,
+            value: updated as unknown as DurableJson,
+          });
+          if (written.kind === 'written') return { kind: 'settled', record: updated };
+          return { kind: 'unavailable', reason: written.kind };
+        } finally {
+          await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+        }
+      } catch (error) {
+        input.onWarn?.(
+          `settleOccurrence(${taskId}, ${runId}) failed: ${error instanceof Error ? error.message : String(error)}`,
         );
         return { kind: 'unavailable', reason: 'store_error' };
       }
@@ -437,6 +622,7 @@ export function createDurableScheduleCoordinator(input: {
   return {
     gate,
     claimOccurrence: gate.claimOccurrence,
+    settleOccurrence: gate.settleOccurrence,
     pruneExpiredClaims,
   };
 }
