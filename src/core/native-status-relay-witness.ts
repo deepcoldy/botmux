@@ -28,7 +28,10 @@ const positiveDecimal = /^[1-9]\d{0,19}$/;
 const unsignedDecimal = /^(?:0|[1-9]\d{0,19})$/;
 const tmuxSessionIdPattern = /^\$\d{1,10}$/;
 const tmuxPaneIdPattern = /^%\d{1,10}$/;
-const paneFormat = '#{pane_dead}\t#{pane_pid}\t#{pane_id}\t#{pid}\t#{session_id}\t#{session_name}\t#{socket_path}';
+// tmux can replace control characters in display-message formats with `_`
+// under a different locale. Use printable separators and keep the socket
+// path as a single suffix so it can contain the separator itself.
+const paneFormat = '#{pane_dead}|#{pane_pid}|#{pane_id}|#{pid}|#{session_id}|#{session_name}|#{socket_path}';
 
 function isStringMatching(value: unknown, pattern: RegExp): value is string {
   return typeof value === 'string' && pattern.test(value);
@@ -95,10 +98,12 @@ function readPane(socketPath: string, paneId: string): { route: Omit<Route, 'ser
     const out = execFileSync('tmux', ['-S', socketPath, 'display-message', '-p', '-t', paneId, paneFormat], {
       encoding: 'utf8', env: tmuxEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: 800, maxBuffer: 4096,
     }).replace(/\r?\n$/, '');
-    const fields = out.split('\t');
-    if (fields.length !== 7) return undefined;
-    const [dead, pidText, reportedPane, serverPidText, sessionId, sessionName, reportedSocket] = fields;
-    if (dead !== '0' || reportedPane !== paneId || reportedSocket !== socketPath || !tmuxSessionIdPattern.test(sessionId)
+    const socketSuffix = `|${socketPath}`;
+    if (!out.endsWith(socketSuffix)) return undefined;
+    const fields = out.slice(0, -socketSuffix.length).split('|');
+    if (fields.length !== 6) return undefined;
+    const [dead, pidText, reportedPane, serverPidText, sessionId, sessionName] = fields;
+    if (dead !== '0' || reportedPane !== paneId || !tmuxSessionIdPattern.test(sessionId)
       || !positiveDecimal.test(pidText) || !positiveDecimal.test(serverPidText)) return undefined;
     const pid = Number(pidText);
     const serverPid = Number(serverPidText);

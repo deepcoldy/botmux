@@ -49,7 +49,7 @@ function durable(): NativeStatusRelayWitness {
 function answer(witness: NativeStatusRelayWitness, overrides: unknown[] = []): string {
   const { route } = witness;
   return [0, relay.pid, route.paneId, route.serverPid, route.sessionId, route.sessionName, route.socketPath]
-    .map((field, index) => overrides[index] ?? field).join('\t') + '\n';
+    .map((field, index) => overrides[index] ?? field).join('|') + '\n';
 }
 
 beforeEach(() => {
@@ -75,8 +75,10 @@ describe('native relay witness', () => {
     vi.mocked(isCurrentNativeStatusRelayImage).mockReturnValue(false);
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(true);
     expect(execFileSync).toHaveBeenCalledWith(
-      'tmux', ['-S', witness.route.socketPath, 'display-message', '-p', '-t', '%7', expect.any(String)], expect.any(Object),
+      'tmux', ['-S', witness.route.socketPath, 'display-message', '-p', '-t', '%7', expect.stringMatching(/^[ -~]+$/)], expect.any(Object),
     );
+    vi.mocked(execFileSync).mockReturnValue(answer({ ...witness, route: { ...witness.route, socketPath: '/tmp/other-socket' } }));
+    expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
     vi.mocked(execFileSync).mockReturnValue(answer(witness, [0, 888]));
     expect(verifyNativeStatusRelayWitness(witness, owner)).toBe(false);
     vi.mocked(execFileSync).mockReturnValue(answer(witness));
