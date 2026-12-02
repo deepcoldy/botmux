@@ -18,6 +18,8 @@ import { validateBotConfigEntries } from './bots-config-validation.js';
 export interface BotsJsonMutation<T> {
   bots: any[];
   result: T;
+  /** Optional: pass false to skip rewriting bots.json (e.g. idempotent no-op or aborted mutation). */
+  write?: boolean;
 }
 
 export interface BotsJsonMutationContext {
@@ -79,7 +81,10 @@ export function mutateBotsJsonAtomic<T>(
       throw new Error(`${botsJsonPath} must contain a JSON array`);
     }
     const previous = parsedPrevious as any[];
-    const { bots, result } = mutation(previous, { revision });
+    const { bots, result, write = true } = mutation(previous, { revision });
+    if (write === false) {
+      return result;
+    }
     if (!Array.isArray(bots)) {
       throw new Error(`bots.json mutation must return a JSON array: ${botsJsonPath}`);
     }
@@ -157,5 +162,99 @@ export function readConfiguredBotCount(botsJsonPath: string): number | null {
     return validation.ok ? validation.count : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Read a single bot's `autoApprovePermissionRequests` flag directly from disk.
+ * Strictly fail-closed: missing/unreadable/malformed files, non-array payloads,
+ * unknown bots, or non-`true` values all return `false`.
+ */
+export function readBotAutoApprovePermissionRequests(
+  botsJsonPath: string,
+  larkAppId: string,
+): boolean {
+  if (!botsJsonPath || !larkAppId) return false;
+  try {
+    if (!existsSync(botsJsonPath)) return false;
+    const parsed = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    if (!Array.isArray(parsed)) return false;
+    const entry = parsed.find((b: unknown) =>
+      b !== null && typeof b === 'object' && !Array.isArray(b)
+      && (b as Record<string, unknown>).larkAppId === larkAppId);
+    return (entry as Record<string, unknown> | undefined)?.autoApprovePermissionRequests === true;
+  } catch {
+    return false;
+  }
+}
+
+export type SetBotAutoApproveResult =
+  | { ok: true; enabled: boolean; changed: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Atomically persist `autoApprovePermissionRequests` for a single bot via
+ * `mutateBotsJsonAtomic`, preserving every other field and bot entry untouched.
+ *
+ * Sparse persistence: `true` writes `autoApprovePermissionRequests: true`;
+ * `false` removes the key (omitted === false) so `bots.json` stays tidy and
+ * default-off bots see zero diff. Idempotent when already in the target state.
+ * Fails closed if the file is absent, invalid, or does not contain `larkAppId`.
+ */
+export function setBotAutoApprovePermissionRequestsSync(
+  botsJsonPath: string,
+  larkAppId: string,
+  enabled: boolean,
+): SetBotAutoApproveResult {
+  if (!botsJsonPath) return { ok: false, reason: 'config_path_unknown' };
+  if (!larkAppId) return { ok: false, reason: 'missing_lark_app_id' };
+  if (typeof enabled !== 'boolean') return { ok: false, reason: 'invalid_value' };
+  if (!existsSync(botsJsonPath)) return { ok: false, reason: 'config_not_found' };
+  try {
+    return mutateBotsJsonAtomic<SetBotAutoApproveResult>(botsJsonPath, previous => {
+      const idx = previous.findIndex(
+        (e: unknown) => e !== null && typeof e === 'object' && !Array.isArray(e)
+          && (e as Record<string, unknown>).larkAppId === larkAppId,
+      );
+      if (idx < 0) {
+        return { bots: previous, write: false, result: { ok: false as const, reason: 'bot_not_in_config' } };
+      }
+      const prevEntry = previous[idx] as Record<string, unknown>;
+      const alreadyTarget = enabled
+        ? prevEntry.autoApprovePermissionRequests === true
+        : !Object.hasOwn(prevEntry, 'autoApprovePermissionRequests');
+      if (alreadyTarget) {
+        return {
+          bots: previous,
+          write: false,
+          result: { ok: true as const, enabled, changed: false },
+        };
+      }
+      const nextEntry: Record<string, unknown> = { ...prevEntry };
+      if (enabled) {
+        nextEntry.autoApprovePermissionRequests = true;
+      } else {
+        delete nextEntry.autoApprovePermissionRequests;
+      }
+      const entryValidation = validateBotConfigEntries([nextEntry]);
+      if (!entryValidation.ok) {
+        throw new Error(entryValidation.message);
+      }
+      const nextBots = previous.slice();
+      nextBots[idx] = nextEntry;
+      return {
+        bots: nextBots,
+        result: {
+          ok: true as const,
+          enabled,
+          changed: (prevEntry.autoApprovePermissionRequests === true) !== enabled,
+        },
+      };
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
 }

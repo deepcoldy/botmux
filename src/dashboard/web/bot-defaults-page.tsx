@@ -11981,6 +11981,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
   const [autoWorkflowGates, setAutoWorkflowGates] = useState(props.bot.workflowAutoApproveHumanGates === true);
+  const [autoApprovePermission, setAutoApprovePermission] = useState(props.bot.autoApprovePermissionRequests === true);
   const [trustSameOwner, setTrustSameOwner] = useState(props.bot.trustSameOwnerBots !== false);
   const [delegateBots, setDelegateBots] = useState<string[]>(props.bot.grantDelegateBots ?? []);
   const [delegateBotsInput, setDelegateBotsInput] = useState((props.bot.grantDelegateBots ?? []).join(', '));
@@ -12019,6 +12020,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }, [props.bot.workflowAutoApproveHumanGates]);
 
   useEffect(() => {
+    setAutoApprovePermission(props.bot.autoApprovePermissionRequests === true);
+  }, [props.bot.autoApprovePermissionRequests]);
+
+  useEffect(() => {
     setTrustSameOwner(props.bot.trustSameOwnerBots !== false);
   }, [props.bot.trustSameOwnerBots]);
 
@@ -12048,6 +12053,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       p2pOpen?: boolean;
       scheduleCreateByTalkers?: boolean;
       workflowAutoApproveHumanGates?: boolean;
+      autoApprovePermissionRequests?: boolean;
       trustSameOwnerBots?: boolean;
       grantDelegateBots?: string[];
       grantDefaultDurationMs?: number | null;
@@ -12076,6 +12082,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         setP2pOpen(body.p2pOpen === true);
         setTalkerSchedules(body.scheduleCreateByTalkers === true);
         setAutoWorkflowGates(body.workflowAutoApproveHumanGates === true);
+        setAutoApprovePermission(body.autoApprovePermissionRequests === true);
         setTrustSameOwner(body.trustSameOwnerBots !== false);
         setDelegateBots(nextDelegateBots);
         setDuration(nextDuration);
@@ -12092,6 +12099,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           p2pOpen: body.p2pOpen === true,
           scheduleCreateByTalkers: body.scheduleCreateByTalkers === true,
           workflowAutoApproveHumanGates: body.workflowAutoApproveHumanGates === true,
+          autoApprovePermissionRequests: body.autoApprovePermissionRequests === true,
           trustSameOwnerBots: body.trustSameOwnerBots !== false,
           grantDelegateBots: nextDelegateBots,
           grantDefaultDurationMs: nextDuration,
@@ -12267,6 +12275,18 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             const previous = autoWorkflowGates;
             setAutoWorkflowGates(checked);
             void savePatch({ workflowAutoApproveHumanGates: checked }, 'autoWorkflowGates', () => setAutoWorkflowGates(previous));
+          }}
+        />
+        <ToggleRow
+          checked={autoApprovePermission}
+          disabled={busy !== null}
+          dataAction="toggle-auto-approve-permission-requests"
+          title={tr('botDefaults.autoApprovePermissionRequests')}
+          help={tr('botDefaults.autoApprovePermissionRequestsHelp')}
+          onChange={checked => {
+            const previous = autoApprovePermission;
+            setAutoApprovePermission(checked);
+            void savePatch({ autoApprovePermissionRequests: checked }, 'autoApprovePermission', () => setAutoApprovePermission(previous));
           }}
         />
         <ToggleRow
