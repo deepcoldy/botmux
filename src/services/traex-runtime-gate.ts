@@ -117,19 +117,16 @@ async function formattingCompatibleSnapshots(
     // inside one tick keeps the whole stamp identical, so a matching stamp must
     // still be backed by a byte re-hash. Dedupe that rehash per directory across
     // the proof closures sharing one content-addressed snapshot.
-    const byteChecks = new Map<string, Promise<boolean>>();
-    const proofStillCurrent = (dir: string, proof: SnapshotFormatProof): Promise<boolean> => {
-      if (traexSnapshotFormatStamp(dir) !== proof.stamp) return Promise.resolve(false);
-      // Key by dir AND recorded raw key: a content-addressed dir is shared by
-      // registrations of the same combo; a mismatched row would be corruption
-      // and must not reuse another proof's hash result.
-      const cacheKey = `${dir}\0${proof.rawKey}`;
-      let pending = byteChecks.get(cacheKey);
-      if (!pending) {
-        pending = traexSnapshotBytesStillMatch(dir, proof.hashes);
-        byteChecks.set(cacheKey, pending);
-      }
-      return pending;
+    // Each occupant's final check must re-read bytes at its own decision
+    // instant. A byte-check result computed for an earlier occupant must not
+    // be reused for a later one: the shared requested snapshot can be rewritten
+    // between the sequential checks (the registry flock does not lock snapshot
+    // file writes), and a coarse clock can keep the stamp unchanged. The stat
+    // stamp is only a cheap pre-filter; a matching stamp still forces a fresh
+    // byte re-hash.
+    const proofStillCurrent = async (dir: string, proof: SnapshotFormatProof): Promise<boolean> => {
+      if (traexSnapshotFormatStamp(dir) !== proof.stamp) return false;
+      return traexSnapshotBytesStillMatch(dir, proof.hashes);
     };
     for (const occupant of candidates) {
       if (!occupant.snapshotDir) continue;

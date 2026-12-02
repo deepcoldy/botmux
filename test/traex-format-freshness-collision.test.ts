@@ -21,6 +21,9 @@ import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 // Per-directory frozen stamps simulate a coarse clock: once armed for a dir,
 // the stamp reader keeps returning the pre-mutation stamp for that dir.
 const mockFrozenStamps = new Map<string, string>();
+// Optional hook fired after every mocked byte re-verification settles, used by
+// the multi-occupant case to mutate the requested snapshot between occupants.
+let mockByteCheckHook: ((dir: string, ok: boolean) => void) | undefined;
 
 vi.mock('../src/services/traex-runtime-snapshot.js', async () => {
   const actual = await vi.importActual<typeof import('../src/services/traex-runtime-snapshot.js')>(
@@ -29,6 +32,14 @@ vi.mock('../src/services/traex-runtime-snapshot.js', async () => {
   return {
     ...actual,
     traexSnapshotFormatStamp: (dir: string) => mockFrozenStamps.get(dir) ?? actual.traexSnapshotFormatStamp(dir),
+    traexSnapshotBytesStillMatch: async (
+      dir: string,
+      expected: Parameters<typeof actual.traexSnapshotBytesStillMatch>[1],
+    ) => {
+      const ok = await actual.traexSnapshotBytesStillMatch(dir, expected);
+      mockByteCheckHook?.(dir, ok);
+      return ok;
+    },
   };
 });
 
@@ -61,6 +72,7 @@ async function running(input: ReturnType<typeof fixture>['input']) {
 
 afterEach(() => {
   mockFrozenStamps.clear();
+  mockByteCheckHook = undefined;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -105,4 +117,40 @@ describe('coarse-stamp collision is closed by in-lock byte re-verification', () 
       expect(readTraexRuntimeOccupants(old.domain)).toHaveLength(1);
     },
   );
+
+  it('does not reuse a settled byte-check result across two live occupants when the requested snapshot is rewritten between checks', async () => {
+    const actual = await vi.importActual<typeof import('../src/services/traex-runtime-snapshot.js')>(
+      '../src/services/traex-runtime-snapshot.js',
+    );
+    const f = fixture();
+    // Two live old registrations of the SAME old formatting variant: distinct
+    // occupant ids, same content-addressed snapshot dir, both attached to a
+    // real live pid so neither is superseded as a starting reservation.
+    const old1 = await running(f.input);
+    const old2 = await running(f.input);
+    writeFileSync(f.installation, JSON.stringify(metadata, null, 2));
+    const requested = await actual.materializeTraexSnapshot({
+      releaseDir: f.releaseDir,
+      snapshotsRoot: join(f.root, 'snapshots'),
+    });
+    const requestedDir = requested.dir;
+    const requestedHelper = requested.helperPath!;
+    let armed = false;
+    mockByteCheckHook = (dir, ok) => {
+      // Fire once, right after occupant 1's first real byte verification of the
+      // requested dir observed the unchanged bytes. Rewrite the helper with the
+      // same length and freeze the stamp at its pre-mutation value, so occupant
+      // 2's stamp fast-path passes but a fresh byte hash would catch the change.
+      if (!armed && dir === requestedDir && ok) {
+        armed = true;
+        mockFrozenStamps.set(requestedDir, actual.traexSnapshotFormatStamp(requestedDir)!);
+        writeFileSync(requestedHelper, 'helper-X');
+      }
+    };
+    const result = await acquireTraexRuntimeLease({ ...f.input });
+    expect(result.kind).toBe('blocked');
+    const occupants = readTraexRuntimeOccupants(old1.domain)!;
+    expect(occupants).toHaveLength(2);
+    expect(old2.domain.registryPath).toBe(old1.domain.registryPath);
+  });
 });
