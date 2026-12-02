@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DingtalkBridge, type DingtalkBridgeOptions } from '../src/im/dingtalk/gateway/bridge.js';
 import { DingtalkStateStore } from '../src/im/dingtalk/gateway/state-store.js';
+import { DingtalkCoreRejectedError } from '../src/im/dingtalk/gateway/core-client.js';
 import { DingtalkDeliveryUncertainError, DingtalkRetryableError } from '../src/im/dingtalk/protocol/types.js';
 import type { TriggerRequest, TriggerResponse } from '../src/services/trigger-types.js';
 import { testDingtalkConfig, dingtalkMessage, dingtalkTemp, deferred, flushDingtalk } from './helpers/dingtalk.js';
@@ -295,5 +296,77 @@ describe('DingTalk durable bridge', () => {
       pending.resolve(); await tick; await stop;
       expect(sends).toBe(1);
     } finally { pending.resolve(); await f.bridge.close(); f.cleanup(); }
+  });
+  it('converges a 404 interrupt refusal as a confirmed stop and delivers the notice', async () => {
+    const f = fixture();
+    try {
+      f.options.core.result = async () => ({ ok: true, state: 'pending' });
+      let interrupts = 0;
+      f.options.core.interrupt = async () => { interrupts++; throw new DingtalkCoreRejectedError(404); };
+      f.bridge.receive(dingtalkMessage());
+      await f.bridge.tick();
+      f.bridge.receive(dingtalkMessage({ msgId: 'stop', text: { content: '/stop' } }));
+      await f.bridge.tick();
+      expect(interrupts).toBe(1);
+      const turn = (Object.values(f.read().tasks) as any[]).find(task => task.kind === 'turn');
+      expect(turn.phase).toBe('done');
+      expect(f.replies).toContain('任务已停止。');
+    } finally { f.cleanup(); }
+  });
+  it('verifies a 409 interrupt against the exact turn result and converges when terminal', async () => {
+    const f = fixture();
+    try {
+      let resultCalls = 0;
+      f.options.core.result = async () => {
+        resultCalls++;
+        return resultCalls === 1 ? { ok: true, state: 'pending' } : { ok: true, state: 'interrupted' };
+      };
+      let interrupts = 0;
+      f.options.core.interrupt = async () => { interrupts++; throw new DingtalkCoreRejectedError(409); };
+      f.bridge.receive(dingtalkMessage());
+      await f.bridge.tick();
+      f.bridge.receive(dingtalkMessage({ msgId: 'stop', text: { content: '/stop' } }));
+      await f.bridge.tick();
+      expect(interrupts).toBe(1);
+      expect(resultCalls).toBe(2); // one liveness poll plus the 409 exact-turn verification
+      const turn = (Object.values(f.read().tasks) as any[]).find(task => task.kind === 'turn');
+      expect(turn.phase).toBe('done');
+      expect(f.replies).toContain('任务已停止。');
+    } finally { f.cleanup(); }
+  });
+  it('keeps cancelling and retries when a 409 verification shows the turn still live', async () => {
+    const f = fixture();
+    try {
+      f.options.core.result = async () => ({ ok: true, state: 'pending' });
+      let interrupts = 0;
+      f.options.core.interrupt = async () => { interrupts++; throw new DingtalkCoreRejectedError(409); };
+      f.bridge.receive(dingtalkMessage());
+      await f.bridge.tick();
+      f.bridge.receive(dingtalkMessage({ msgId: 'stop', text: { content: '/stop' } }));
+      await f.bridge.tick();
+      let turn = (Object.values(f.read().tasks) as any[]).find(task => task.kind === 'turn');
+      expect(turn.phase).toBe('cancelling');
+      expect(interrupts).toBe(1);
+      expect(f.replies).not.toContain('任务已停止。');
+      await f.bridge.tick();
+      turn = (Object.values(f.read().tasks) as any[]).find(task => task.kind === 'turn');
+      expect(turn.phase).toBe('cancelling');
+      expect(interrupts).toBe(2);
+    } finally { f.cleanup(); }
+  });
+  it('converges a definitive 404 trigger refusal with a notice and never replays it', async () => {
+    const f = fixture();
+    try {
+      let calls = 0;
+      f.options.core.trigger = async () => { calls++; throw new DingtalkCoreRejectedError(404); };
+      f.bridge.receive(dingtalkMessage());
+      await f.bridge.tick();
+      await f.bridge.tick();
+      expect(calls).toBe(1);
+      expect(Object.values(f.read().routes)).toEqual([]);
+      const turn = (Object.values(f.read().tasks) as any[]).find(task => task.kind === 'turn');
+      expect(turn.phase).toBe('done');
+      expect(f.replies).toContain('执行器拒绝了请求。请 /restart 后重试。');
+    } finally { f.cleanup(); }
   });
 });

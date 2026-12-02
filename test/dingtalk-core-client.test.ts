@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { DingtalkHttpCore } from '../src/im/dingtalk/gateway/core-client.js';
+import { DingtalkCoreRejectedError, DingtalkHttpCore } from '../src/im/dingtalk/gateway/core-client.js';
 import { EXPECTED_CORE_BOOT_HEADER } from '../src/core/native-gateway-contract.js';
 import { validateCoreOnlyBotProfile } from '../src/core/core-only-bot-profile.js';
+import { DingtalkDeliveryUncertainError } from '../src/im/dingtalk/protocol/types.js';
+
+function coreWithStatus(status: number, body = '{}'): DingtalkHttpCore {
+  return new DingtalkHttpCore({
+    url: 'http://127.0.0.1:19222', bootId: 'proved-boot', credential: 'x'.repeat(43),
+    request: async () => new Response(body, { status }),
+  });
+}
 
 describe('DingTalk dedicated-core boundary', () => {
   it('uses loopback IPC with the exact gateway credential, boot and turn', async () => {
@@ -32,5 +40,28 @@ describe('DingTalk dedicated-core boundary', () => {
   it('denies credential injection and unsetting through a core profile', () => {
     expect(() => validateCoreOnlyBotProfile({ env: { DINGTALK_CLIENT_SECRET: 'fake' } })).toThrow();
     expect(() => validateCoreOnlyBotProfile({ env: { WECOM_SECRET: 'fake' } })).toThrow();
+  });
+  it('maps definitive 4xx refusals to DingtalkCoreRejectedError with the status', async () => {
+    for (const status of [400, 404, 409]) {
+      const core = coreWithStatus(status);
+      await expect(core.result('session', 'turn')).rejects.toBeInstanceOf(DingtalkCoreRejectedError);
+      try {
+        await core.result('session', 'turn');
+        throw new Error('expected rejection');
+      } catch (error) {
+        expect(error).toBeInstanceOf(DingtalkCoreRejectedError);
+        expect((error as DingtalkCoreRejectedError).status).toBe(status);
+      }
+    }
+  });
+  it('maps 5xx and rate/timeout 408/429 to a retryable unavailable error', async () => {
+    for (const status of [500, 502, 503, 408, 429]) {
+      const core = coreWithStatus(status);
+      await expect(core.result('session', 'turn')).rejects.toThrow('dingtalk_core_unavailable');
+    }
+  });
+  it('treats a malformed 200 core body as unconfirmed rather than a parsed response', async () => {
+    const core = coreWithStatus(200, 'not-json');
+    await expect(core.result('session', 'turn')).rejects.toBeInstanceOf(DingtalkDeliveryUncertainError);
   });
 });
