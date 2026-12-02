@@ -11,6 +11,7 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const read = () => parseBytedcliOperation(['codebase', 'repo', 'get', 'org/repo']);
 const write = () => parseBytedcliOperation(['codebase', 'mr', 'close', '1', '--repo', 'org/repo']);
+const gitPush = () => parseBytedcliOperation(['botmux-git', 'push', '--repo', 'ecom/mix', '--branch', 'topic/test', '--commit', 'a'.repeat(40)]);
 function setup(options: Record<string, any> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'broker-executor-')); roots.push(root);
   const dispatches: any[] = []; const audit: any[] = []; const providers: string[] = [];
@@ -25,7 +26,7 @@ function setup(options: Record<string, any> = {}) {
       : { stdout: Buffer.from('ok active-secret'), stderr: Buffer.alloc(0), exitCode: 0 }; },
     ...options.dependencies });
   const authority = { daemonBootId: 'boot', botAppId: 'app', sessionId: 'session', turnId: 'turn', identityTurnId: 'identity',
-    workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', source: 'local' },
+    workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', gitHost: 'code.example.com', actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', source: 'local' },
     recheck: async () => options.recheck?.() };
   const request = (operation = read(), requestId = 'request', extra: Record<string, any> = {}) => ({ operation, requestId, authority, ...extra });
   return { executor, request, dispatches, audit, providers, root, authority };
@@ -35,6 +36,42 @@ const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolic
 }) });
 const machineAuthority = (authority: any) => ({ ...authority, actor: undefined, executionIdentity: 'machine', operationPolicy: machinePolicy() });
 describe('bounded host business execution', () => {
+  it('requires the Git adapter and never passes an internal Git operation to native bytedcli', async () => {
+    const s = setup();
+    expect((await s.executor.execute(s.request(gitPush()))).errorCode).toBe('executor_unavailable');
+    expect(s.dispatches).toEqual([]);
+  });
+  it('routes Git through actor leases, durable intent and the dedicated adapter with exact replay deduplication', async () => {
+    let calls = 0;
+    const s = setup({ dependencies: { hostGit: async (input: any) => {
+      calls++; await input.recheck(); expect(input.lease.kind).toBe('actor'); input.onDispatch();
+      return { stdout: Buffer.from('git pushed'), stderr: Buffer.alloc(0), exitCode: 0 };
+    } } });
+    const request = s.request(gitPush()); const first = await s.executor.execute(request);
+    expect(first).toMatchObject({ outcome: 'completed', effectiveIdentity: { kind: 'actor' } });
+    expect(Buffer.from(first.stdoutBase64, 'base64').toString()).toBe('git pushed');
+    expect(await s.executor.execute(request)).toEqual(first); expect(calls).toBe(1);
+    expect(s.dispatches).toEqual([]); expect(s.providers).toEqual(['actor']);
+    expect(s.audit.map(row => [row.phase, row.operationId])).toEqual([['intent', 'git.push'], ['result', 'git.push']]);
+  });
+  it.each(['before', 'after'])('Git revocation %s dispatch retains the correct write outcome', async phase => {
+    let revoked = false;
+    const s = setup({ recheck: () => revoked ? 'authorization_revoked' : undefined,
+      dependencies: { hostGit: async (input: any) => {
+        if (phase === 'after') input.onDispatch(); revoked = true; await input.recheck();
+        return { stdout: Buffer.from('private'), stderr: Buffer.alloc(0), exitCode: 0 };
+      } } });
+    const result = await s.executor.execute(s.request(gitPush()));
+    expect(result).toMatchObject({ outcome: phase === 'before' ? 'rejected' : 'write_outcome_unknown',
+      errorCode: phase === 'before' ? 'authorization_revoked' : 'write_outcome_unknown', stdoutBase64: '' });
+  });
+  it.each([false, true])('Git preserves confirmed rejection evidence (confirmed=%s)', async confirmed => {
+    const s = setup({ dependencies: { hostGit: async (input: any) => {
+      input.onDispatch(); return { stdout: Buffer.from('ref rejected'), stderr: Buffer.from('non-fast-forward'), exitCode: 1, writeRejected: confirmed };
+    } } });
+    const result = await s.executor.execute(s.request(gitPush()));
+    expect(result).toMatchObject({ outcome: confirmed ? 'failed' : 'write_outcome_unknown', errorCode: confirmed ? 'upstream_failed' : 'write_outcome_unknown' });
+  });
   const unknown = () => parseBytedcliOperation(['new-business', 'mutate', '--force']);
   const isolated = (options: Record<string, any> = {}) => setup({ ...options, dependencies: { trustedCli: async () => ({
     executable: '/usr/bin/true', path: '/usr/bin', protectedPaths: ['/usr/bin/true'], version: '0.199.0', stillCurrent: () => true,
@@ -64,6 +101,17 @@ describe('bounded host business execution', () => {
     }
     const s = isolated(); expect((await s.executor.execute(s.request({ ...unknown(), execution: 'audited-native' }))).errorCode).toBe('unsupported_operation');
     expect(s.dispatches).toEqual([]);
+  });
+  it.each(['unparsed','unfrozen','unmatched','actor-floor','denied'])('refuses custom machine authority with %s proof before leasing',async kind=>{
+    const s=isolated();
+    const raw={schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-27.2',rules:{},
+      customCommands:[{path:kind==='unmatched'?['different-service','mutate']:['new-business','mutate'],rule:kind==='denied'?'deny':'machine'}]};
+    const botPolicy=kind==='unparsed'?Object.freeze(raw):parseBytedcliOperationPolicy(raw);
+    const globalPolicy=kind==='actor-floor'?parseBytedcliOperationPolicy({...raw,customCommands:[{path:['new-business'],rule:'actor'}]}):undefined;
+    const policy={globalRevision:'custom',botPolicy,globalPolicy};
+    const result=await s.executor.execute(s.request(unknown(),'custom-forgery',{authority:{...s.authority,actor:undefined,executionIdentity:'machine',
+      operationPolicy:kind==='unfrozen'?policy:Object.freeze(policy)}}));
+    expect(result.errorCode).toBe('actor_required');expect(s.providers).toEqual([]);expect(s.dispatches).toEqual([]);
   });
   it('unknown shares the per-session write quota until dispatch completes', async () => {
     let release!: () => void, started!: () => void;

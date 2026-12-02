@@ -361,5 +361,74 @@ export function traexRestoredComposerReady(
   // Check the live area above the composer, not stale quoted transcript rows.
   const live = rows.slice(Math.max(0, composer - 3), composer + 1).join('\n');
   return opts.allowBusy === true
-    || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|Too many requests right now/i.test(live);
+    || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|(?:^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\b|Too many (?:current )?requests(?: right now)?\. (?:You're in the queue|Your queue position is))/im.test(live);
+}
+
+// ---------------------------------------------------------------------------
+// Capacity/queue footer parsing. Moved verbatim from traex.ts so the core
+// execution-activity projection can depend on these pure screen predicates
+// without loading the full TraeX adapter module graph (model catalogs,
+// transcript services, …). traex.ts re-exports traexCapacityQueueVisible for
+// its existing worker/test import surface.
+// ---------------------------------------------------------------------------
+
+/** Capacity-only evidence for the experimental auto-model pool.
+ *
+ * This is deliberately narrower than TRAEX_ACTIVE_BUSY_PATTERN: ordinary
+ * working labels, `Queued for next turn`, and generic interrupt footers must
+ * never rotate a model. The worker also requires an exact active managed turn
+ * before acting on this display-only signal.
+ */
+const TRAEX_CAPACITY_QUEUE_PATTERN = new RegExp(
+  [
+    `^[ \\t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+Queued for capacity[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
+    // TRAE 0.218.0 renames the capacity queue to "Queued · lower priority (… esc to interrupt)".
+    `^[ \\t]*(?:[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+)?Queued[ \\t]*[·•][ \\t]*lower priority[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
+    `^[ \\t]*(?:[└├│][ \\t]*)?Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue(?: at position[ \\t]+\\d+)?|Your queue position is[ \\t]+\\d+)\\.?[ \\t]*$`,
+  ].join('|'),
+  'im',
+);
+
+/** The native pending-input panel can push live activity above the final
+ * twelve rows. Only skip a verified panel between its exact header and the
+ * bottom composer/footer; quoted or arbitrary history keeps the narrow scan. */
+export function traexCurrentActivityRows(screen: string): string[] {
+  const rows = screen.trimEnd().split(/\r?\n/);
+  let composer = rows.length - 1;
+  while (composer >= 0 && !/^[›❯](?:[ \t]|$)/.test(rows[composer]!)) composer--;
+  if (composer >= 0) {
+    const footer = rows.slice(composer + 1).filter(row => row.trim());
+    if (/^[ \t]*─+[ \t]*$/.test(footer[0] ?? '')) footer.shift();
+    const nativeFooter = footer.length >= 1 && footer.length <= 2
+      && /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|[—–-])(?: · [^\r\n]*)?[ \t]*$/.test(footer[0]!)
+      && (footer.length === 1 || /^[ \t]*(?:☢ )?(?:Full Access|Read Only|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!));
+    if (nativeFooter) {
+      let sawInput = false;
+      for (let index = composer - 1; index >= 0; index--) {
+        const row = rows[index]!;
+        if (/^Send after tool call[ \t]+[·•][ \t]+esc to interrupt and send[ \t]+[·•][ \t]+↑ to edit[ \t]*$/.test(row)) {
+          if (sawInput) return rows.slice(0, index).slice(-12);
+          break;
+        }
+        if (/^[›❯](?:[ \t]|$)/.test(row)) sawInput = true;
+        else if (!/^[ \t]*$|^[ \t]*─+[ \t]*$|^ {2}\S/.test(row)) break;
+      }
+    }
+  }
+  return rows.slice(-12);
+}
+
+export function traexCurrentFooterState(screen: string): 'capacity' | 'progress' | 'other' | undefined {
+  // In no-alt-screen mode an earlier queue row can remain above the current
+  // thinking row. The latest activity, rather than elapsed time, wins.
+  for (const row of traexCurrentActivityRows(screen).reverse()) {
+    if (TRAEX_PROGRESS_PATTERN.test(row)) return 'progress';
+    if (TRAEX_CAPACITY_QUEUE_PATTERN.test(row)) return 'capacity';
+    if (/Queued for next turn/.test(row)) return 'other';
+  }
+  return undefined;
+}
+
+export function traexCapacityQueueVisible(screen: string): boolean {
+  return !!screen && traexCurrentFooterState(screen) === 'capacity';
 }

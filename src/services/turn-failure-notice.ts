@@ -95,6 +95,10 @@ const SUPERSEDED_BY_NEWER_INPUT_ERROR_CODES: ReadonlySet<string> = new Set([
   // authoritative conversation) retires the old owner; the replacement
   // conversation owns subsequent delivery, so a continue button is misleading.
   'antigravity_conversation_retired',
+  // Antigravity explicit USER_INPUT in `antigravity-transcript.ts` (`foldRecord`)
+  // supersedes a previous unfinalized turn (e.g. pending background task/subagent
+  // wait or unfinalized adopt turn); the new input owns delivery from here.
+  'antigravity_turn_superseded',
 ]);
 
 /** Whether this code marks a cancellation the user themselves caused. */
@@ -132,6 +136,13 @@ export interface TurnFailureNoticeInput {
   errorCode?: string;
 }
 
+/** Whether this terminal is an `ambiguous` turn explicitly superseded by newer input. */
+export function isSupersededByNewerInputFailure(turn: TurnFailureNoticeInput): boolean {
+  return turn.status === 'ambiguous'
+    && turn.errorCode !== undefined
+    && SUPERSEDED_BY_NEWER_INPUT_ERROR_CODES.has(turn.errorCode);
+}
+
 /**
  * Whether this terminal deserves a user-visible failure notice.
  *
@@ -148,7 +159,7 @@ export function shouldNotifyTurnFailure(turn: TurnFailureNoticeInput): boolean {
   // unattributable case rather than swallowing it.
   if (turn.errorCode === undefined) return true;
   if (isUserAbortErrorCode(turn.errorCode)) return false;
-  return !SUPERSEDED_BY_NEWER_INPUT_ERROR_CODES.has(turn.errorCode);
+  return !isSupersededByNewerInputFailure(turn);
 }
 
 /**

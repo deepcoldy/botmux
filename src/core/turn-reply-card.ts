@@ -28,6 +28,7 @@ import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
+import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
@@ -138,6 +139,14 @@ export function replyCardDispatchAttempt(ds: DaemonSession, turnId: string): num
   if (ds.turnDispatchAttemptHighWater?.turnId === turnId) return ds.turnDispatchAttemptHighWater.dispatchAttempt;
   if (ds.session.readonlyTaskContinuation?.currentTurnId === turnId) return ds.session.readonlyTaskContinuation.currentDispatchAttempt;
   return ds.lastThinkingUpdate?.turnId === turnId ? ds.lastThinkingUpdate.dispatchAttempt : undefined;
+}
+
+/** Frozen native admission still needs a publisher before its first POST. */
+export function replyCardAwaitsNativeThinking(ds: DaemonSession, turnId: string): boolean {
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const record = store.read(replyCardKey(ds, turnId, replyCardDispatchAttempt(ds, turnId)))
+    ?? store.read(replyCardKey(ds, turnId));
+  return record?.nativeCot === true && !record.nativeCotReady;
 }
 
 /** Resolves whether the native thinking display is live for this turn. Only a
@@ -518,7 +527,7 @@ export function cardTerminalForHistoricalReply<
  * runtime state. Callers settle the turn's CoT stream synchronously themselves:
  * it must not wait on this card's network PATCH. */
 export async function settleTurnReplyCardTerminal(
-  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number;
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
     outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
     unprocessedQueuedCount?: number },
   send: ReplyCardSender, owns: () => boolean,
@@ -527,10 +536,17 @@ export async function settleTurnReplyCardTerminal(
   await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
+  // Display-only mapping: an ambiguous terminal superseded by newer input
+  // renders as superseded instead of an unconfirmed interruption, while
+  // native/durable turn state keeps its original `ambiguous` status.
+  const phase = isSupersededByNewerInputFailure({
+    status: msg.status,
+    ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+  }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
-    kind: 'terminal', phase: msg.status, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
+    kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
-    ...(msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
+    ...(phase !== 'superseded' && msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
       ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
   }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
 }

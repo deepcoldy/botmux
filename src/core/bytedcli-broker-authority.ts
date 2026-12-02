@@ -5,7 +5,7 @@ import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { credentialSourceOf, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeActorEmail } from '../cli/current-actor.js';
 import { registryEntryProvesHumanSender, registryTurnMayAuthenticateHuman } from './reply-target.js';
-import { isOwnerActorTurnId } from './workflow-event-turn.js';
+import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
@@ -13,7 +13,7 @@ import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduled
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
 import {effectiveScheduleChatIds} from '../services/schedule-store.js';
@@ -24,9 +24,11 @@ import type { TrustedCaller } from '../types.js';
 import { parseBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operation-policy.js';
 import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
+import { validGitPushHost } from './git-push-operation.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
+  /** Return the registry's stable normalized object; configuration writes replace it. */
   readonly policy: (ds: DaemonSession) => TriggerUserAuthConfig | undefined;
   readonly contains: (ds: DaemonSession) => boolean;
   readonly canTalk: (ds: DaemonSession, openId?: string, memberUnionId?: string) => boolean;
@@ -68,8 +70,12 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   if(context?.freezeGeneration && !context.freezeGeneration(execution.workerGeneration))return fail('execution_stale');
   const ds = proof.ds, worker = ds.worker;
   const identityTurn = execution.identityTurnId ?? execution.turnId;
+  // This broker uses machine or stored actor grants. Neither is the credential
+  // that a managed webhook supplied for its own execution.
+  if (isWebhookCredentialTurn(execution.turnId) || isWebhookCredentialTurn(identityTurn)) return fail('permission_denied');
   const policy = deps.policy(ds), policyKey = stable(policy);
   if (!bytecloudBrokerEnabled(policy)) return fail('broker_disabled');
+  if (operation.execution === 'host-git' && !validGitPushHost(policy?.gitHost ?? '')) return fail('git_host_required');
   let globalSnapshot: BytedcliHostOperationPolicySnapshot;
   let operationPolicy: BytedcliFrozenAuthority['operationPolicy'];
   let executionIdentity: BytedcliFrozenAuthority['executionIdentity'];
@@ -80,12 +86,13 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     const botPolicy = parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy);
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
+    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
-      const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy);
+      const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
       executionIdentity = selected.identity;
     }
-  } catch { return fail('operation_policy_invalid'); }
+  } catch(error) { return fail(error instanceof BytedcliOperationPolicyError ? error.code : 'operation_policy_invalid'); }
   const fingerprint = bytedcliSafeFingerprint([policyKey, globalSnapshot.revision]);
   const needsActor = executionIdentity === 'actor' || operation.effect === 'auth';
   if (!deps.contains(ds)) return fail('broker_containment_unavailable');
@@ -131,7 +138,8 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     if (!currentTurnPeerAttestationStable(proof,input) || ds.worker !== worker
       || (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) !== identityTurn
       || stable(callerFor(ds,identityTurn)) !== callerKey) return 'execution_stale';
-    if (stable(deps.policy(ds)) !== policyKey || credentialSourceOf(deps.policy(ds),'bytecloud') !== source) return 'policy_changed';
+    if (deps.policy(ds) !== policy || stable(deps.policy(ds)) !== policyKey
+      || credentialSourceOf(deps.policy(ds),'bytecloud') !== source) return 'policy_changed';
     try {
       const current = deps.operationPolicy?.();
       if (current && (current.errorCode || current.revision !== globalSnapshot.revision)) return 'policy_changed';
@@ -172,5 +180,8 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     turnId:execution.turnId,identityTurnId:identityTurn,workerGeneration:execution.workerGeneration,
     // Authenticated sentinel: ordinary topics do not have dispatch attempts.
     dispatchAttempt:execution.dispatchAttempt ?? 0,policyFingerprint:fingerprint,
-    ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),recheck,current:synchronousCheck})};
+    ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),
+    ...(actor && !delegated && !taskId && caller?.senderType === 'user'
+      ? { personalAuthOpenId: actor.credentialOpenId } : {}),
+    ...(operation.execution === 'host-git' ? { gitHost: policy!.gitHost!.toLowerCase() } : {}),recheck,current:synchronousCheck})};
 }

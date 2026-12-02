@@ -375,6 +375,23 @@ async function stopCli(scope: Record<string, any>) {
   await loadWorkerMessageHandler('term_action', scope)({ type: 'term_action', key: 'ctrlc' });
 }
 
+/** Wire the REAL handleTuiTextInput against a stubbed adapter write; the
+ *  physical submit result is the only controlled variable. */
+function armTuiTextInput(scope: Record<string, any>, result: unknown) {
+  scope.nativeSessionForkPending = () => false;
+  scope.codexCliEffortOperation = undefined;
+  scope.tuiPromptBlocking = false;
+  scope.KEY_TO_ANSI = {};
+  scope.submitTuiTextInput = submitTuiTextInput;
+  scope.strictInputHandle = (be: unknown) => be;
+  scope.readinessTrackedInput = (be: unknown) => be;
+  scope.revokePromptReadiness = vi.fn();
+  scope.logError = vi.fn();
+  scope.idleDetector.reset = vi.fn();
+  scope.cliAdapter.writeInput = vi.fn(async () => result);
+  return loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>('handleTuiTextInput', scope);
+}
+
 const liveIdleDetector = {
   isStartupPending: () => false, programStatusHeldWorking: () => false, programStatusHeldBusy: () => false,
   adoptPromptReady: vi.fn(), reset: vi.fn(), dispose: vi.fn(),
@@ -897,8 +914,8 @@ describe('STOP after a held scheduled write armed its retry, before the retry fi
   });
 
   it('a head-gate retain never became the writer: STOP leaves it queued and the retry writes it once', async () => {
-    // The pre-dequeue gate retains; STOP with no scheduled turn or writer has
-    // no target, exactly as it would have had it arrived during that gate.
+    // The pre-dequeue gate has already settled to retain; no admission is active
+    // and no scheduled writer owns STOP, so the queued head remains untouched.
     const { h, item: runA, rejections, fireRetry } = scheduledHarness(['retain', 'allow', 'allow'], true);
     h.scope.cliInterruptGeneration = 0;
     await h.flush();
@@ -1028,23 +1045,6 @@ describe('STOP after another input channel took the CLI while the scheduled writ
     scope.sendRawCommandLineWithRecoveryFence = vi.fn(async (
       backend: unknown, cmd: string, beforeWrite?: () => void,
     ) => { beforeWrite?.(); await scope.sendRawCommandLine(backend, cmd); });
-  }
-
-  /** Wire the REAL handleTuiTextInput against a stubbed adapter write; the
-   *  physical submit result is the only controlled variable. */
-  function armTuiTextInput(scope: Record<string, any>, result: unknown) {
-    scope.nativeSessionForkPending = () => false;
-    scope.codexCliEffortOperation = undefined;
-    scope.tuiPromptBlocking = false;
-    scope.KEY_TO_ANSI = {};
-    scope.submitTuiTextInput = submitTuiTextInput;
-    scope.strictInputHandle = (be: unknown) => be;
-    scope.readinessTrackedInput = (be: unknown) => be;
-    scope.revokePromptReadiness = vi.fn();
-    scope.logError = vi.fn();
-    scope.idleDetector.reset = vi.fn();
-    scope.cliAdapter.writeInput = vi.fn(async () => result);
-    return loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>('handleTuiTextInput', scope);
   }
 
   it('a framed untouched injection proves no byte was written: STOP still retires the held write', async () => {
@@ -1754,5 +1754,618 @@ describe('STOP after a tmux-attach Web terminal submitted while the scheduled wr
     await stopCli(h.scope);
     expect(h.scope.pendingMessages).toEqual([]);
     expect(rejections(runA.turnId)).toBe(1);
+  });
+});
+
+describe('STOP after a finished scheduled turn left its capture identity behind', () => {
+  const turnT = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000ff';
+
+  /** Scheduled run T (another task) is written through the real flushPending
+   *  and finishes: prompt_ready releases its turn authority, but the capture
+   *  identity stays on T until the next write. A's admissions then answer
+   *  `answersForA` in order. */
+  async function afterFinishedScheduledTurn(deferred: boolean, answersForA: Array<Admission | (() => Promise<Admission>)>) {
+    const harness = scheduledHarness([], deferred);
+    const { h, item: runA } = harness;
+    h.scope.cliInterruptGeneration = 0;
+    const authority = useRealTurnAuthority(h.scope);
+    const runT = {
+      content: 'run T', turnId: turnT, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t', turnId: turnT, trigger: 'scheduler' },
+    };
+    h.scope.requestScheduledInputAdmission = vi.fn(async (item: unknown) => {
+      if (item !== runA) return 'allow';
+      const answer = answersForA.shift() ?? 'allow';
+      return typeof answer === 'function' ? answer() : answer;
+    });
+    h.scope.pendingMessages.splice(0, Infinity, runT);
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+    // prompt_ready released T's authority; its capture identity remains.
+    authority.clear();
+    // A later run of T's task waiting in the queue is not STOP's target.
+    const turnT2 = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000fe';
+    const runT2 = {
+      content: 'run T2', turnId: turnT2, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t2', turnId: turnT2, trigger: 'scheduler' },
+    };
+    return { ...harness, authority, runT2 };
+  }
+
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s: STOP while A\'s first write awaits its write-edge admission cancels A, not the finished turn', async (_mode, deferred) => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(deferred, ['allow', edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+    expect(h.scope.cliSubmissionInFlight?.item).toBe(runA);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+
+    await stopCli(h.scope);
+    edge.settle('allow');
+    await flushA;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s: STOP during the head gate\'s first admission retires A once, not the residual turn', async (_mode, deferred) => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(deferred, [edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+    // The pre-dequeue gate has no in-flight writer or held slot yet.
+    expect(h.scope.cliSubmissionInFlight).toBeNull();
+    expect(h.scope.heldScheduledWrite).toBeUndefined();
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+
+    // Even a late allow cannot revive A or settle its receipt a second time.
+    edge.settle('allow');
+    await flushA;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('STOP during a head-gate retry admission retires A once and preserves the unrelated run', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2, fireRetry } = await afterFinishedScheduledTurn(false, ['retain', edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+
+    const retry = fireRetry();
+    await edge.asked;
+    expect(h.scope.cliSubmissionInFlight).toBeNull();
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+
+    edge.settle('allow');
+    await retry;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('a stopped head admission cannot re-expose the residual identity after its late answer settles', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+
+    await stopCli(h.scope);
+    // While the stopped admission is still pending, repeated STOP also stays on A.
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+
+    // A real interrupt also revokes the ready edge. Make the old head-gate
+    // continuation stale so it cannot accidentally hide the next selection by
+    // admitting T2 before the third STOP.
+    h.scope.promptReadinessRevision++;
+    edge.settle('allow');
+    await flushA;
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('a retained head-gate writer between retries does not divert STOP to the residual turn', async () => {
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, ['retain']);
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    // Unlike an active admission, the retained head never became the writer.
+    // Both it and the unrelated T2 therefore remain queued without receipts.
+    expect(h.scope.pendingMessages).toEqual([runA, runT2]);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('non-deferred: STOP while a held write\'s retry awaits its write-edge admission cancels it, not the finished turn', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2, fireRetry } = await afterFinishedScheduledTurn(false, ['allow', 'retain', 'allow', edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    const retry = fireRetry();
+    await edge.asked;
+    // The retry dequeued A: it is the in-flight writer, no longer queued.
+    expect(h.scope.cliSubmissionInFlight?.item).toBe(runA);
+    expect(h.scope.pendingMessages).not.toContain(runA);
+
+    await stopCli(h.scope);
+    edge.settle('allow');
+    await retry;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message)).not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('a successful TUI write invalidates an active head admission without exposing residual T', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+
+    const handleTuiTextInput = armTuiTextInput(h.scope, { submitted: true });
+    expect(await handleTuiTextInput([], 'operator answer')).toBe(true);
+    expect(h.scope.suspendedHeldWrite).toBeUndefined();
+    await stopCli(h.scope);
+
+    // The operator input, not A, took the CLI. Neither queued item is STOP's target.
+    expect(h.scope.pendingMessages).toEqual([runA, runT2]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+
+    edge.settle('allow');
+    await flushA;
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message))
+      .not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('STOP during a TUI write latches the suspended head admission and retires it after untouched settlement', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    let flushSettled = false;
+    void flushA.then(() => { flushSettled = true; });
+    await edge.asked;
+    armTuiTextInput(h.scope, undefined);
+    let releaseTui!: () => void;
+    let markTuiWrite!: () => void;
+    const tuiWrite = new Promise<void>(resolve => { releaseTui = resolve; });
+    const tuiStarted = new Promise<void>(resolve => { markTuiWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      markTuiWrite();
+      await tuiWrite;
+      return { submitted: false, submissionDisposition: 'untouched', failureReason: 'zero bytes' };
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'operator answer');
+    await tuiStarted;
+
+    await stopCli(h.scope);
+    // The TUI write is still in flight: STOP is latched, not applied early.
+    expect(h.scope.pendingMessages).toEqual([runA, runT2]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    // The host answer arrives first, but cannot settle around the literal write.
+    h.scope.promptReadinessRevision++;
+    edge.settle('allow');
+    await Promise.resolve(); await Promise.resolve();
+    expect(flushSettled).toBe(false);
+    expect(h.scope.pendingMessages).toEqual([runA, runT2]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    releaseTui();
+    expect(await tuiDone).toBe(false);
+    // Proven untouched restores A, then the latched STOP retires exactly it —
+    // even though the host-side admission record has already settled.
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+
+    await flushA;
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it.each(['success', 'ambiguous'] as const)('an early late allow cannot reject a suspended head admission when TUI is %s', async outcome => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA, runT2);
+    const flushA = h.flush();
+    await edge.asked;
+
+    armTuiTextInput(h.scope, undefined);
+    let releaseTui!: (result: any) => void;
+    let markTuiWrite!: () => void;
+    const tuiWrite = new Promise<any>(resolve => { releaseTui = resolve; });
+    const tuiStarted = new Promise<void>(resolve => { markTuiWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => { markTuiWrite(); return tuiWrite; });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'operator answer');
+    await tuiStarted;
+    await stopCli(h.scope);
+    edge.settle('allow');
+    await Promise.resolve(); await Promise.resolve();
+    expect(rejections(runA.turnId)).toBe(0);
+
+    releaseTui(outcome === 'success'
+      ? { submitted: true }
+      : { submitted: false, failureReason: 'unconfirmed' });
+    expect(await tuiDone).toBe(outcome === 'success');
+    await flushA;
+    expect(h.scope.pendingMessages).toEqual([runA, runT2]);
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message))
+      .not.toContain('payload');
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  /** ...and A is then held back into the queue at its write edge. */
+  async function heldAfterFinishedScheduledTurn(deferred = true) {
+    const harness = await afterFinishedScheduledTurn(deferred, ['allow', 'retain']);
+    const { h, item: runA } = harness;
+    h.scope.pendingMessages.push(runA);
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    expect(h.scope.currentBotmuxTurnId).toBe(turnT);
+    return harness;
+  }
+
+  it.each([
+    ['deferred', true],
+    ['non-deferred', false],
+  ] as const)('%s: STOP retires the held write, not the finished turn named by the residual identity', async (_mode, deferred) => {
+    const { h, item: runA, rejections, runT2 } = await heldAfterFinishedScheduledTurn(deferred);
+    h.scope.pendingMessages.push(runT2);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+    expect(rejections(turnT)).toBe(0);
+  });
+
+  it('a STOP latched on the suspended held write is not diverted by the residual identity', async () => {
+    const { h, item: runA, rejections } = await heldAfterFinishedScheduledTurn();
+    const token = loadWorkerFunction<() => number | undefined>('suspendHeldForLiteralWrite', h.scope)();
+    await stopCli(h.scope);
+    expect(h.scope.suspendedHeldWrite?.stopRequested).toBe(true);
+    // The injection settles untouched: the latched STOP retires A exactly once.
+    loadWorkerFunction<(token: number | undefined) => void>('restoreSuspendedHeldWrite', h.scope)(token);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(rejections(runA.turnId)).toBe(1);
+  });
+
+  it('a scheduled turn that still holds the active-turn authority stays STOP\'s target', async () => {
+    const { h, item: runA, rejections, authority } = await heldAfterFinishedScheduledTurn();
+    // T is live again (for example, a background wake) under the same identity.
+    expect(authority.reserve({ turnId: turnT })).toBe(true);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a stale held slot cannot suppress the new current scheduled identity after CLI replacement', async () => {
+    const { h, item: runA, rejections, runT2 } = await heldAfterFinishedScheduledTurn();
+    h.scope.pendingMessages.push(runT2);
+    h.scope.backend.kill = vi.fn();
+    killCliPreservingQueue(h.scope);
+    expect(h.scope.heldScheduledWrite?.generation).not.toBe(h.scope.cliSpawnGeneration);
+
+    // The replacement has not started a turn; a new capture identity can still
+    // arrive from queued-turn promotion while the old held slot remains stale.
+    h.scope.backend = {};
+    h.scope.setCaptureIdentity(runT2.turnId, undefined);
+    await stopCli(h.scope);
+
+    // The stale A slot supplies no residual evidence: STOP owns current T2.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runT2.turnId)).toBe(1);
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+
+  it('a held dashboard manual run STOP cannot retire does not make the finished identity residual', async () => {
+    const { h, item: runA, rejections, runT2 } = await afterFinishedScheduledTurn(true, ['allow', 'retain']);
+    runA.scheduledRun = { ...runA.scheduledRun, trigger: 'dashboard' };
+    h.scope.pendingMessages.push(runA, runT2);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    // STOP keeps its existing target, T's automatic backlog; the manual run stays.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(1);
+  });
+
+  it('a held slot from a replaced CLI does not make a finished scheduled identity residual', async () => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'retain'], true);
+    h.scope.cliInterruptGeneration = 0;
+    const authority = useRealTurnAuthority(h.scope);
+    await h.flush();
+    expect(h.scope.heldScheduledWrite?.item).toBe(runA);
+    // The CLI was replaced; scheduled turn T ran and finished on it, and a
+    // later run of T's task waits in the queue.
+    h.scope.cliSpawnGeneration += 1;
+    h.scope.setCaptureIdentity(turnT, undefined);
+    expect(authority.snapshot()).toBeUndefined();
+    const turnT2 = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000fe';
+    const runT2 = {
+      content: 'run T2', turnId: turnT2, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'run-t2', turnId: turnT2, trigger: 'scheduler' },
+    };
+    h.scope.pendingMessages.push(runT2);
+
+    await stopCli(h.scope);
+    // The stale hold is no writer: STOP keeps its existing target, T's backlog.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(turnT2)).toBe(1);
+  });
+
+  it('a head-gate admission recorded under a replaced CLI generation is not retired by STOP', async () => {
+    const edge = deferredAdmission();
+    const { h, item: runA, rejections } = await afterFinishedScheduledTurn(true, [edge.answer]);
+    h.scope.pendingMessages.push(runA);
+    const flushA = h.flush();
+    await edge.asked;
+    // A is awaiting its head-gate admission, still queue-owned with no in-flight slot.
+    expect(h.scope.cliSubmissionInFlight).toBeNull();
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    const generationBefore = h.scope.cliSpawnGeneration;
+    // CLI replacement bumps the generation only: same backend, capture identity
+    // not rotated, and the obsolete admission's item stays queued.
+    h.scope.cliSpawnGeneration = generationBefore + 1;
+
+    await stopCli(h.scope);
+    // The dead CLI's admission is no longer a current STOP candidate: its item
+    // is neither retired nor sent a rejection receipt.
+    expect(h.scope.pendingMessages).toEqual([runA]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    edge.settle('allow');
+    await flushA;
+    expect(rejections(runA.turnId)).toBe(0);
+  });
+});
+
+describe('STOP during adopt scheduled admission with a residual capture identity', () => {
+  const residualTurn = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000ff';
+  const unrelatedTurn = 'schedule:feedbeef:12345678-1234-1234-1234-0000000000fe';
+
+  function adoptHarness(
+    decisions: Array<Admission | (() => Promise<Admission>)>,
+    admittingItemQueued = false,
+  ) {
+    const h = workerSubmitHarness();
+    const turnA = scheduledTurnId('123456789abc');
+    const runA = {
+      content: 'adopt A', turnId: turnA, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'a1b2c3d4', runId: 'adopt-a', turnId: turnA, trigger: 'scheduler' },
+    };
+    const runT2 = {
+      content: 'adopt T2', turnId: unrelatedTurn, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'feedbeef', runId: 'adopt-t2', turnId: unrelatedTurn, trigger: 'scheduler' },
+    };
+    const timers: Array<() => void> = [];
+    Object.assign(h.scope, {
+      backend: { captureAmbiguousSubmissionFence: () => 1 },
+      cliAdapter: { writeInput: vi.fn(async () => ({ submitted: true })) },
+      lastInitConfig: { cliId: 'codex', adoptMode: true },
+      activeTurnAuthority: new ActiveTurnAuthority(),
+      currentBotmuxTurnId: residualTurn,
+      currentBotmuxDispatchAttempt: undefined,
+      pendingMessages: [],
+      // The production adopt drain shifts A before calling writeAdoptMessage.
+      // The queued variant also covers a directly driven queue-owned write.
+      pendingAdoptMessages: admittingItemQueued ? [runA, runT2] : [runT2],
+      rememberTurnLinkRefMode: vi.fn(),
+      captureAdoptWriteFence: () => ({ backend: h.scope.backend }),
+      adoptWriteFenceIsCurrent: () => true,
+      isStructuredBridgeAdoptInputCli: () => true,
+      adoptComposerConflict: () => undefined,
+      codexBridgeFallbackActive: () => false,
+      requestScheduledInputAdmission: vi.fn(async () => {
+        const decision = decisions.shift() ?? 'allow';
+        return typeof decision === 'function' ? decision() : decision;
+      }),
+      setTimeout: (callback: () => void) => { timers.push(callback); return { unref: () => {} }; },
+      clearTimeout: vi.fn(),
+    });
+    const write = loadWorkerFunction<(...args: any[]) => Promise<string>>('writeAdoptMessage', h.scope);
+    const beginWrite = () => write(
+      runA.content, runA.turnId, undefined, undefined, undefined, undefined, undefined, undefined,
+      true, runA.scheduledRun, runA,
+    );
+    const rejections = (turnId: string) => h.scope.send.mock.calls
+      .filter(([message]: [any]) => message.type === 'turn_input_rejected' && message.turnId === turnId).length;
+    return { h, runA, runT2, timers, beginWrite, rejections };
+  }
+
+  it.each([
+    ['dequeued by the production adopt drain', false],
+    ['still queue-owned by a direct caller', true],
+  ] as const)('first admission (%s): STOP rejects A exactly once and preserves T2', async (_mode, queued) => {
+    const edge = deferredAdmission();
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness([edge.answer], queued);
+    const writing = beginWrite();
+    await edge.asked;
+    expect(h.scope.activeTurnAuthority.snapshot()).toBeUndefined();
+    expect(h.scope.currentBotmuxTurnId).toBe(residualTurn);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+    // A dequeued writer settles through its ordinary reject continuation; a
+    // queue-owned writer was already settled by STOP above.
+    expect(rejections(runA.turnId)).toBe(queued ? 1 : 0);
+    expect(rejections(runT2.turnId)).toBe(0);
+
+    edge.settle('allow');
+    expect(await writing).toBe('admission-rejected');
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+  });
+
+  it('write-edge admission: STOP rejects the dequeued adopt writer once and preserves T2', async () => {
+    const edge = deferredAdmission();
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness(['allow', edge.answer]);
+    const writing = beginWrite();
+    await edge.asked;
+    expect(h.scope.activeTurnAuthority.snapshot()).toBeUndefined();
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(0);
+
+    edge.settle('allow');
+    expect(await writing).toBe('admission-rejected');
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it.each(['first', 'write-edge'] as const)('%s admission: CLI replacement after STOP cannot requeue A on a late allow', async layer => {
+    const edge = deferredAdmission();
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness(
+      layer === 'first' ? [edge.answer] : ['allow', edge.answer],
+    );
+    const writing = beginWrite();
+    await edge.asked;
+    await stopCli(h.scope);
+    // The response now arrives behind an obsolete adopt fence. STOP remains
+    // terminal instead of becoming stale-before-write and requeueing A.
+    h.scope.adoptWriteFenceIsCurrent = () => false;
+    edge.settle('allow');
+
+    expect(await writing).toBe('admission-rejected');
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it.each(['first', 'write-edge'] as const)('%s admission: a successful TUI write preserves A and makes its late allow retain', async layer => {
+    const edge = deferredAdmission();
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness(
+      layer === 'first' ? [edge.answer] : ['allow', edge.answer],
+    );
+    const writing = beginWrite();
+    await edge.asked;
+    const handleTuiTextInput = armTuiTextInput(h.scope, { submitted: true });
+    expect(await handleTuiTextInput([], 'operator answer')).toBe(true);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+
+    edge.settle('allow');
+    expect(await writing).toBe('stale-before-write');
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message))
+      .not.toContain(runA.content);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it.each([
+    ['first', 'success'],
+    ['first', 'ambiguous'],
+    ['first', 'untouched'],
+    ['write-edge', 'success'],
+    ['write-edge', 'ambiguous'],
+    ['write-edge', 'untouched'],
+  ] as const)('%s admission + early late allow: provisional STOP waits for TUI %s', async (layer, outcome) => {
+    const edge = deferredAdmission();
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness(
+      layer === 'first' ? [edge.answer] : ['allow', edge.answer],
+    );
+    const writing = beginWrite();
+    await edge.asked;
+
+    armTuiTextInput(h.scope, undefined);
+    let releaseTui!: (result: any) => void;
+    let markTuiWrite!: () => void;
+    const tuiWrite = new Promise<any>(resolve => { releaseTui = resolve; });
+    const tuiStarted = new Promise<void>(resolve => { markTuiWrite = resolve; });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => {
+      markTuiWrite();
+      return tuiWrite;
+    });
+    const handleTuiTextInput = loadWorkerFunction<(keys: string[], text: string) => Promise<boolean>>(
+      'handleTuiTextInput', h.scope,
+    );
+    const tuiDone = handleTuiTextInput([], 'operator answer');
+    await tuiStarted;
+    await stopCli(h.scope);
+
+    // The late host answer cannot turn a provisional latch into rejection while
+    // the literal write outcome is still unknown.
+    edge.settle('allow');
+    await Promise.resolve(); await Promise.resolve();
+    expect(rejections(runA.turnId)).toBe(0);
+    releaseTui(outcome === 'success' ? { submitted: true }
+      : outcome === 'ambiguous' ? { submitted: false, failureReason: 'unconfirmed' }
+      : { submitted: false, submissionDisposition: 'untouched', failureReason: 'zero bytes' });
+
+    expect(await tuiDone).toBe(outcome === 'success');
+    expect(await writing).toBe(outcome === 'untouched' ? 'admission-rejected' : 'stale-before-write');
+    expect(h.scope.pendingAdoptMessages).toEqual([runT2]);
+    expect(h.scope.cliAdapter.writeInput.mock.calls.map(([, message]: [unknown, string]) => message))
+      .not.toContain(runA.content);
+    expect(rejections(runA.turnId)).toBe(outcome === 'untouched' ? 1 : 0);
+    expect(rejections(runT2.turnId)).toBe(0);
+  });
+
+  it('a retained adopt write between retries remains queued without diverting STOP to T2', async () => {
+    const { h, runA, runT2, beginWrite, rejections } = adoptHarness(['retain']);
+    expect(await beginWrite()).toBe('stale-before-write');
+    // runAdoptMessageForCapturedGeneration requeues this exact object after retain.
+    h.scope.pendingAdoptMessages.unshift(runA);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+
+    await stopCli(h.scope);
+    expect(h.scope.pendingAdoptMessages).toEqual([runA, runT2]);
+    expect(h.scope.scheduledAdmissionRetry?.item).toBe(runA);
+    expect(rejections(runA.turnId)).toBe(0);
+    expect(rejections(runT2.turnId)).toBe(0);
   });
 });

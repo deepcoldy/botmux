@@ -61,13 +61,13 @@ function isBunRuntime(): boolean {
 
 /**
  * Wrap a `bun:sqlite` Database in the DatabaseSyncLike shape. Bun's API is nearly
- * identical (constructor, .exec, .prepare→.get/.run/.all, .close); the only
- * adaptation is the option name (`readonly` vs `readOnly`) handled at open time.
+ * identical; adapt option names at open time and finalize outstanding prepared
+ * statements at close so releasing the connection does not depend on GC.
  */
 function wrapBunDatabase(db: {
   exec(sql: string): void;
   prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
-  close(): void;
+  close(throwOnError?: boolean): void;
 }): DatabaseSyncLike {
   return {
     exec: (sql) => db.exec(sql),
@@ -79,7 +79,7 @@ function wrapBunDatabase(db: {
         all: (...params) => stmt.all(...params),
       };
     },
-    close: () => db.close(),
+    close: () => db.close(true),
   };
 }
 

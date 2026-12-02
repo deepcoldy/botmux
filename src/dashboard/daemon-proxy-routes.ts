@@ -32,6 +32,8 @@ export type ProxyBody =
 
 export interface ProxyRoute {
   method: ProxyMethod;
+  /** Read-only native-help work must stop when the browser disconnects. */
+  cancelOnDisconnect?: true;
   /** 匹配 `url.pathname`；第 1 个捕获组恒为目标 bot 的 larkAppId（URL 编码态）。 */
   path: RegExp;
   /** 上游 daemon IPC 路径；函数形态用于改写路径段或透传 query。 */
@@ -131,6 +133,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'POST', path: botPath('codex-config/resync'), upstream: '/api/bot-codex-config/resync', body: RAW },
   // Trigger-user CLI auth：开关（PUT）+ 状态（GET），校验路径由 daemon 统一持有。
   putBotConfig('trigger-user-auth'),
+  {method: 'POST', path: botPath('bytedcli-command-discovery'), upstream: '/api/bot-bytedcli-command-discovery', body: {kind: 'json', maxBytes: 1024}, cancelOnDisconnect: true},
   putBotConfig('lark-tool-binding'),
   // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
   putBotConfig('lark-user-owner-fallback'),
@@ -350,6 +353,22 @@ export async function handleDaemonProxyRoute(
     if (route.decodeAppId === 'after-body') appId = decodeURIComponent(match[1]);
     // 路径段改写放在读 body 之后：chat-feedback 的 chatId 解码原实现就在 body 读完后求值。
     const upstreamPath = typeof route.upstream === 'function' ? route.upstream(match, url) : route.upstream;
+
+    if (route.cancelOnDisconnect) {
+      const controller = new AbortController(), abort = () => controller.abort();
+      const responseClosed = () => {if (!res.writableEnded) abort();};
+      req.once('aborted', abort); res.once('close', responseClosed);
+      if (req.aborted || res.destroyed) abort();
+      try {
+        if (controller.signal.aborted) return true;
+        const upstream = await deps.proxyToDaemon(appId, upstreamPath, {...init, signal: controller.signal});
+        const text = await upstream.text();
+        if (!controller.signal.aborted) {res.writeHead(upstream.status, JSON_HEADERS); res.end(text);}
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {req.off('aborted', abort); res.off('close', responseClosed);}
+      return true;
+    }
 
     const upstream = await deps.proxyToDaemon(appId, upstreamPath, init);
     res.writeHead(upstream.status, JSON_HEADERS);

@@ -175,6 +175,8 @@ export interface DaemonSession {
     enginePid?: number;
     engineProcStart?: string;
     workerGeneration?: number;
+    /** Last applied private IPC observation; deferred startup frames may replay later. */
+    ipcSequence?: number;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -298,6 +300,9 @@ export interface DaemonSession {
    *  Kept (not cleared after the first spawn) so a spawn retry or an in-boot
    *  re-fork of the same session launches identically. */
   spawnModelOverride?: string;
+  /** Ownership of a temporary capacity override; survives turn settlement so
+   * a later explicit pin can remove only this fallback, not a trigger choice. */
+  codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI
@@ -429,6 +434,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
   /** Sender (open_id + type + resolved name/email) of the initial message — stashed
@@ -562,6 +568,10 @@ export interface DaemonSession {
    * Values are receipt epoch milliseconds, also fencing older legacy starts
    * when a compatibility terminal omitted its attempt before any start arrived. */
   replyExecutionTerminals?: Map<string, number>;
+  /** Exact terminal-like supersessions keyed by worker generation and turn for
+   *  attempt-less starts only. Kept separate from legacy null terminal facts so
+   *  numeric retries of the same logical turn remain reconfirmable. */
+  replyExecutionAttemptlessSupersessions?: Map<string, number>;
   /** Two-phase turn reactions (auto-on for card-off sessions, i.e. streaming
    *  card disabled). The bot reacts 冲! on each user message the moment it's accepted for the session
    *  (bound to the message, NOT a worker status edge — so type-ahead / busy-
@@ -683,6 +693,20 @@ export interface DaemonSession {
    *  turn_terminal so a fresh post-terminal window starts clean. In-memory only. */
   postTerminalLiveWorkAt?: number;
   lastTurnTerminalStatus?: Extract<import('../types.js').WorkerToDaemon, { type: 'turn_terminal' }>['status'];
+  /** Execution-host provenance for the last completed terminal turn when that
+   *  turn was absorbed mid-flight into a running host (e.g. visible user turn
+   *  absorbed into a silent scheduled host). In-memory only; prevents residual
+   *  host frames from being misclassified as new post-terminal live work. */
+  lastTurnTerminalExecutionHost?: {
+    turnId: string;
+    hostTurnId: string;
+    hostDispatchAttempt?: number;
+    hwTransition?: number;
+  };
+  /** Whether the latest `lastScreenStatus` update came from a card-suppressed
+   *  frame (managed/silent/substitute/disabled). Prevents suppressed frames
+   *  from forging visible busy card provenance on an untracked/restored card. */
+  lastScreenStatusFromSuppressedFrame?: boolean;
   /**
    * Timestamp (ms) since which the session has CONTINUOUSLY been `idle`
    * (stamped on the non-idle → idle edge, cleared on any other status). Drives
@@ -777,6 +801,9 @@ export interface DaemonSession {
   currentTurnId?: string;
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
+  /** A raw command has no replay payload. Its listener receipt supersedes only
+   * the business input that was current when the worker accepted the command. */
+  messageListenerPassthrough?: { turnId: string; previousInputTurnId?: string; workerGeneration?: number };
   /** Actual input-committed turn for the managed reply card's Stop control. */
   replyCardRunningTurnId?: string;
   codexAppInterruptTarget?: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
@@ -1058,12 +1085,14 @@ export interface DaemonSession {
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
-  /** Interval that re-PATCHes the live streaming card with fresh Context/Token
-   *  usage while a turn is executing (streaming display mode). Armed on the
-   *  working edge, cleared on idle/turn-end/card removal. */
+  /** Shared bounded interval for live-card usage and waiting-time PATCHes.
+   *  Eligibility is independent; simultaneous needs share the same timer. */
   usageRefreshTimer?: NodeJS.Timeout;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Whether lastCliInput was built as a slim follow-up and therefore needs
+   *  its declarations restored at a cold fork. */
+  lastCliInputIsFollowUp?: true;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
   /** Inputs sent with a failed-turn rewind directive, until the worker says

@@ -1,3 +1,4 @@
+import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
@@ -35,6 +36,7 @@ import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
 import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
@@ -3863,7 +3865,7 @@ export async function handleCommand(
             // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
             // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
             if (!emptyStart && !pendingRawInput && pendingTurnId) {
-              recordTurnExplicitMention(current, pendingTurnId, messageMentionsBot(
+              recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
                 { mentions: current.pendingMentions },
                 current.larkAppId,
                 selfBot.botOpenId,
@@ -3898,6 +3900,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;
             current.pendingSender = undefined;
@@ -4360,7 +4363,7 @@ export async function handleCommand(
         }
         if (ds) lastRepoScan.set(ds.chatId, projects);
         const currentCwd = getSessionWorkingDir(ds);
-        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc, ds ? getBot(ds.larkAppId).config.worktreeMultiPicker : undefined);
+        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc, ds ? getBot(ds.larkAppId).config.worktreeMultiPicker : undefined, undefined, recentRepoChoices(ds, projects, message.senderId));
         const repoCardMsgId = await sessionReply(rootId, cardJson, 'interactive');
         if (ds) {
           ds.repoCardMessageId = repoCardMsgId;
@@ -4405,6 +4408,7 @@ export async function handleCommand(
         });
         const retryInput: CliTurnPayload = {
           content: replayed.content,
+          ...(failedTurn.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(replayed.hookEnvelope ? { hookEnvelope: replayed.hookEnvelope } : {}),
           ...(retryCodexAppInput ? { codexAppInput: retryCodexAppInput } : {}),
         };
@@ -5992,7 +5996,10 @@ export async function handleCommand(
         // two Botmux owners for one underlying history session.
         if (directTarget) {
           const managedTarget = sessionStore.getOwnedSession(directTarget)
-            ?? sessionStore.listSessions().find(s => s.cliSessionId === directTarget);
+            ?? sessionStore.listSessions().find(s =>
+              s.cliSessionId === directTarget
+              || ((s.cliLaunchSnapshot?.cliId === 'atomcode' || s.cliId === 'atomcode' || (!s.cliId && botCliId === 'atomcode'))
+                && s.cliSessionId === `acp-${directTarget}`));
           if (managedTarget) {
             const managedAnchor = storedSessionAnchorId(managedTarget);
             if (!ds || !adoptAnchor || managedAnchor !== adoptAnchor) {
@@ -6015,6 +6022,9 @@ export async function handleCommand(
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
+        const adoptBotEnv = botCliId === 'atomcode'
+          ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
+          : undefined;
         const candidates = await collectAdoptCandidates(
           botCliId,
           botCfgForAdopt?.cliPathOverride,
@@ -6022,6 +6032,7 @@ export async function handleCommand(
           discoverResumableSessionsForBot,
           ADOPT_RESUME_LIMIT,
           botCfgForAdopt?.cliRuntime?.executable,
+          adoptBotEnv ? { botEnv: adoptBotEnv } : undefined,
         );
         const sessions = candidates.sessions;
         const resumable = candidates.resumable;
@@ -6042,7 +6053,11 @@ export async function handleCommand(
           break;
         }
 
-        if (sessions.length === 0 && resumable.length === 0) {
+        // A direct `/adopt <id>` must still reach the ID-precise re-query below
+        // when the bounded first collection is empty (e.g. newer candidates starve
+        // the scan caps); that block replies not-found if the precise lookup also
+        // misses. The picker card (no direct target) keeps the empty-list reply.
+        if (!directTarget && sessions.length === 0 && resumable.length === 0) {
           await sessionReply(rootId, t('cmd.adopt.no_sessions', undefined, loc));
           break;
         }
@@ -6062,8 +6077,34 @@ export async function handleCommand(
             if (ds) await startAdoptSession(target, ds, deps, larkAppId);
             break;
           }
-          // Fall back to a resumable session matched by its CLI-native id.
-          const resumeTarget = resumable.find(r => r.cliSessionId === directTarget);
+          // Fall back to a resumable session matched by its CLI-native id (or bare
+          // native AtomCode id, which `atomcode resume` prints without the `acp-` prefix).
+          let resumeTarget = resumable.find(r =>
+            r.cliSessionId === directTarget
+            || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));
+          // The listing above is capped at ADOPT_RESUME_LIMIT for the picker/card
+          // budget, but an explicit `/adopt <id>` is a precise lookup: a target
+          // older than the first page must still be importable. Re-query the
+          // AtomCode adapter with the exact id; it narrows its scan to that id
+          // (same managed-id exclusion and origin/cwd validation) instead of a
+          // full unbounded scan.
+          if (!resumeTarget && botCliId === 'atomcode') {
+            const precise = await discoverResumableSessionsForBot(
+              botCliId,
+              botCfgForAdopt?.cliPathOverride,
+              activeSessions,
+              ADOPT_RESUME_LIMIT,
+              // Reuse the exact live-pane exclusion set from the first collection:
+              // an external running pane's native id is not in activeSessions, so
+              // omitting it here would re-import the live session as history.
+              candidates.liveSessionIds,
+              adoptBotEnv,
+              directTarget,
+            );
+            resumeTarget = precise.find(r =>
+              r.cliSessionId === directTarget
+              || r.cliSessionId === `acp-${directTarget}`);
+          }
           if (resumeTarget) {
             if (ds) await startResumeImportSession(resumeTarget, ds, deps, larkAppId);
             break;
@@ -8442,6 +8483,10 @@ export async function discoverResumableSessionsForBot(
   activeSessions: Map<string, DaemonSession>,
   limit = ADOPT_RESUME_LIMIT,
   extraExclude?: ReadonlySet<string>,
+  botEnv?: NodeJS.ProcessEnv,
+  /** Exact id for a direct `/adopt <id>` lookup; adapters that support it narrow
+   *  the scan so the display `limit` cannot hide the target. */
+  targetId?: string,
 ): Promise<ResumableSession[]> {
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try { adapter = createCliAdapterSync(cliId, cliPathOverride); } catch { return []; }
@@ -8467,7 +8512,15 @@ export async function discoverResumableSessionsForBot(
   }
   for (const id of extraExclude ?? []) exclude.add(id);
   try {
-    return await adapter.listResumableSessions({ limit, exclude });
+    const options: {
+      limit: number;
+      exclude: Set<string>;
+      env?: NodeJS.ProcessEnv;
+      targetId?: string;
+    } = { limit, exclude };
+    if (botEnv) options.env = botEnv;
+    if (targetId) options.targetId = targetId;
+    return await adapter.listResumableSessions(options);
   } catch {
     return [];
   }

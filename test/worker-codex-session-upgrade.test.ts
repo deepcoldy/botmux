@@ -63,6 +63,9 @@ function harness() {
     remoteThreadId: undefined,
     codexAutoUpgrade: undefined,
     cliRestartInProgress: false,
+    // These upgrade cases are not delivering a fatal error; the real flush
+    // entrypoint still reads this worker-global retirement fence first.
+    fatalWorkerErrorPending: false,
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,

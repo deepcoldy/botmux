@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -22,6 +23,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +31,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   resolveTraexRuntimeDomain,
   TRAEX_RUNTIME_LOCK_NAME,
+  TRAEX_RUNTIME_METADATA_DIR_NAME,
   TRAEX_RUNTIME_REGISTRY_NAME,
 } from '../src/services/traex-runtime-domain.js';
 import {
@@ -44,6 +47,8 @@ import {
   type TraexRuntimeOccupant,
 } from '../src/services/traex-runtime-registry.js';
 import { readProcessStartIdentity, findProcessesRunningUnder } from '../src/utils/process-identity.js';
+import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
+import * as atomicWrite from '../src/utils/atomic-write.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
 import {
@@ -103,6 +108,51 @@ function exited(child: ChildProcess): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) return resolve();
     child.once('exit', () => resolve());
     child.kill('SIGKILL');
+  });
+}
+
+let bunAvailableCache: boolean | undefined;
+/** The registry race test spawns real child processes; the repo is bun-first,
+ *  but skip rather than fail on a host without bun. */
+function bunAvailable(): boolean {
+  if (bunAvailableCache === undefined) {
+    try {
+      execFileSync('bun', ['--version'], { stdio: 'ignore' });
+      bunAvailableCache = true;
+    } catch {
+      bunAvailableCache = false;
+    }
+  }
+  return bunAvailableCache;
+}
+
+interface AcquireChildResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run one real child process that resolves the domain and acquires a slot. */
+function runAcquireChild(home: string, occupantId: string, comboKey: string): Promise<AcquireChildResult> {
+  const helper = fileURLToPath(new URL('./helpers/traex-registry-acquire-child.ts', import.meta.url));
+  return new Promise(resolve => {
+    const child = spawn('bun', [helper], {
+      env: {
+        ...process.env,
+        TRAEX_TEST_HOME: home,
+        TRAEX_TEST_OCCUPANT: occupantId,
+        TRAEX_TEST_COMBO: comboKey,
+        TRAEX_TEST_WORKER_PID: String(process.pid),
+        TRAEX_TEST_DAEMON_PID: String(process.pid),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once('exit', (code) => resolve({ code: code ?? -1, stdout, stderr }));
   });
 }
 
@@ -241,33 +291,90 @@ describe('resolveTraexRuntimeDomain', () => {
     expect(second.kind).toBe('ready');
     if (second.kind !== 'ready') return;
     expect(second.domain.domainKey).toBe(first.domain.domainKey);
-    expect(second.domain.lockPath).toBe(join(second.domain.skillsDir, TRAEX_RUNTIME_LOCK_NAME));
-    expect(second.domain.registryPath).toBe(join(second.domain.skillsDir, TRAEX_RUNTIME_REGISTRY_NAME));
+    expect(second.domain.coordinationRoot).toBe(join(realpathSync(home), TRAEX_RUNTIME_METADATA_DIR_NAME));
+    expect(second.domain.lockPath).toBe(join(second.domain.coordinationRoot, `${second.domain.domainKey}.lock`));
+    expect(second.domain.registryPath).toBe(join(second.domain.coordinationRoot, `${second.domain.domainKey}.json`));
+    // Metadata must not be (re)created inside the watched skills tree.
+    expect(existsSync(join(second.domain.skillsDir, TRAEX_RUNTIME_LOCK_NAME))).toBe(false);
+    expect(existsSync(join(second.domain.skillsDir, TRAEX_RUNTIME_REGISTRY_NAME))).toBe(false);
   });
 
-  it('collapses two TRAE_HOMEs whose skills symlink to the same physical directory', () => {
-    const physical = tempDir('botmux-traex-shared-skills-');
+  it('collapses two TRAE_HOMEs whose skills symlink to the same physical directory, even with different HOME', () => {
+    const parent = tempDir('botmux-traex-shared-parent-');
+    const physical = join(parent, 'skills');
+    mkdirSync(physical, { recursive: true });
     const homeA = traeHome();
     const homeB = traeHome();
     symlinkSync(physical, join(homeA, 'skills'));
     symlinkSync(physical, join(homeB, 'skills'));
+    const previousHome = process.env.HOME;
+    try {
+      // The relocated root is derived from the physical skills parent, not
+      // from homedir(); a different HOME must not split the domain.
+      process.env.HOME = homeA;
+      const a = resolveTraexRuntimeDomain(homeA);
+      process.env.HOME = homeB;
+      const b = resolveTraexRuntimeDomain(homeB);
+      expect(a.kind).toBe('ready');
+      expect(b.kind).toBe('ready');
+      if (a.kind !== 'ready' || b.kind !== 'ready') return;
+      expect(a.domain.domainKey).toBe(b.domain.domainKey);
+      expect(a.domain.coordinationRoot).toBe(join(realpathSync(parent), TRAEX_RUNTIME_METADATA_DIR_NAME));
+      expect(a.domain.lockPath).toBe(b.domain.lockPath);
+      expect(a.domain.registryPath).toBe(b.domain.registryPath);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
+  it('keeps distinct physical skills dirs on distinct registry files under one shared root', () => {
+    const parent = tempDir('botmux-traex-multi-parent-');
+    const physicalA = join(parent, 'skills-a');
+    const physicalB = join(parent, 'skills-b');
+    mkdirSync(physicalA, { recursive: true });
+    mkdirSync(physicalB, { recursive: true });
+    const homeA = traeHome();
+    const homeB = traeHome();
+    symlinkSync(physicalA, join(homeA, 'skills'));
+    symlinkSync(physicalB, join(homeB, 'skills'));
     const a = resolveTraexRuntimeDomain(homeA);
     const b = resolveTraexRuntimeDomain(homeB);
     expect(a.kind).toBe('ready');
     expect(b.kind).toBe('ready');
     if (a.kind !== 'ready' || b.kind !== 'ready') return;
-    expect(a.domain.domainKey).toBe(b.domain.domainKey);
-    expect(a.domain.lockPath).toBe(b.domain.lockPath);
-    expect(a.domain.registryPath).toBe(b.domain.registryPath);
+    expect(a.domain.coordinationRoot).toBe(join(realpathSync(parent), TRAEX_RUNTIME_METADATA_DIR_NAME));
+    expect(b.domain.coordinationRoot).toBe(a.domain.coordinationRoot);
+    expect(a.domain.domainKey).not.toBe(b.domain.domainKey);
+    expect(a.domain.registryPath).not.toBe(b.domain.registryPath);
+    expect(a.domain.lockPath).not.toBe(b.domain.lockPath);
   });
 
-  it.skipIf(rootIgnoresWritePermissionBits)('fails closed when the shared skills directory is not writable', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('stays coordinated when skills is read-only but the metadata root is writable', () => {
     const home = traeHome();
     mkdirSync(join(home, 'skills'), { recursive: true });
     chmodSync(join(home, 'skills'), 0o555);
-    const resolved = resolveTraexRuntimeDomain(home);
-    expect(resolved.kind).toBe('uncoordinated');
-    if (resolved.kind === 'uncoordinated') expect(resolved.reason).toBe('skills-dir-not-writable');
+    try {
+      const resolved = resolveTraexRuntimeDomain(home);
+      expect(resolved.kind).toBe('ready');
+    } finally {
+      chmodSync(join(home, 'skills'), 0o755);
+    }
+  });
+
+  it.skipIf(rootIgnoresWritePermissionBits)('fails closed when the coordination root is not writable', () => {
+    const home = traeHome();
+    mkdirSync(join(home, 'skills'), { recursive: true });
+    const root = join(home, TRAEX_RUNTIME_METADATA_DIR_NAME);
+    mkdirSync(root, { recursive: true });
+    chmodSync(root, 0o555);
+    try {
+      const resolved = resolveTraexRuntimeDomain(home);
+      expect(resolved.kind).toBe('uncoordinated');
+      if (resolved.kind === 'uncoordinated') expect(resolved.reason).toBe('registry-root-unavailable');
+    } finally {
+      chmodSync(root, 0o755);
+    }
   });
 });
 
@@ -308,6 +415,159 @@ describe('traex runtime registry', () => {
     expect(readTraexRuntimeOccupants(domain)?.map((occupant) => occupant.occupantId).sort())
       .toEqual(['a', 'b']);
   });
+
+  it('seeds the relocated registry from the legacy in-skills file and cleans it up', async () => {
+    const domain = domainFor(traeHome());
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({
+      version: 1,
+      occupants: [{
+        occupantId: 'legacy-a',
+        comboKey: 'content-a',
+        phase: 'running',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        createdAt: Date.now(),
+        heartbeatAt: Date.now(),
+        leaseUntil: Date.now() + 60_000,
+      }],
+    }));
+
+    // Different content: the seeded legacy occupant must block this start,
+    // proving the seed happened before readRegistry in the same critical section.
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+    expect(decision.decision).toBe('blocked');
+    if (decision.decision === 'blocked') {
+      expect(decision.blockers.map((blocker) => blocker.occupantId)).toContain('legacy-a');
+    }
+    expect(existsSync(domain.registryPath)).toBe(true);
+    expect(readTraexRuntimeOccupants(domain)?.map((occupant) => occupant.occupantId)).toEqual(['legacy-a']);
+    // Both legacy files leave the watched skills tree.
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(existsSync(domain.legacyLockPath)).toBe(false);
+  });
+
+  it.each([
+    { kind: 'malformed JSON', raw: '{broken' },
+    { kind: 'invalid registry shape', raw: JSON.stringify({ version: 1 }) },
+  ])('fails closed and preserves a legacy registry with $kind', async ({ raw }) => {
+    const domain = domainFor(traeHome());
+    writeFileSync(domain.legacyRegistryPath, raw);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-corrupt' });
+    expect(existsSync(domain.registryPath)).toBe(false);
+    expect(readFileSync(domain.legacyRegistryPath, 'utf8')).toBe(raw);
+  });
+
+  it('fails closed and preserves an unreadable legacy registry', async () => {
+    const domain = domainFor(traeHome());
+    // readFileSync(directory) fails with EISDIR even for privileged test runs.
+    mkdirSync(domain.legacyRegistryPath);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+
+    expect(decision).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+    expect(existsSync(domain.registryPath)).toBe(false);
+    expect(statSync(domain.legacyRegistryPath).isDirectory()).toBe(true);
+  });
+
+  it('fails closed when legacy copying fails, then retries without losing occupants', async () => {
+    const domain = domainFor(traeHome());
+    const raw = JSON.stringify({
+      version: 1,
+      occupants: [{
+        occupantId: 'legacy-a',
+        comboKey: 'content-a',
+        phase: 'running',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        createdAt: Date.now(),
+        heartbeatAt: Date.now(),
+        leaseUntil: Date.now() + 60_000,
+      }],
+    });
+    writeFileSync(domain.legacyRegistryPath, raw);
+    const copyFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('injected legacy copy failure'), { code: 'EFBIG' });
+    });
+    try {
+      const failed = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+      });
+      expect(failed).toMatchObject({ decision: 'error', reason: 'registry-unreadable' });
+      expect(existsSync(domain.registryPath)).toBe(false);
+      expect(readFileSync(domain.legacyRegistryPath, 'utf8')).toBe(raw);
+    } finally {
+      copyFailure.mockRestore();
+    }
+
+    // Once the transient fault is gone, the same acquisition must seed first:
+    // different content remains blocked by the live legacy occupant.
+    const blocked = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-b', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+    expect(blocked.decision).toBe('blocked');
+    if (blocked.decision === 'blocked') {
+      expect(blocked.blockers.map(blocker => blocker.occupantId)).toEqual(['legacy-a']);
+    }
+    expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId)).toEqual(['legacy-a']);
+
+    // Compatible content may then start, without replacing the migrated row.
+    const started = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'new', comboKey: 'content-a', workerPid: process.ppid, daemonPid: process.ppid,
+    });
+    expect(started.decision).toBe('start');
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.occupantId).sort())
+      .toEqual(['legacy-a', 'new']);
+  });
+
+  it.skipIf(!bunAvailable())(
+    'does not clobber concurrent registrations while seeding the legacy registry',
+    async () => {
+      const home = traeHome();
+      const domain = domainFor(home);
+      const childrenCount = 6;
+      writeFileSync(domain.legacyRegistryPath, JSON.stringify({
+        version: 1,
+        occupants: [{
+          occupantId: 'legacy-seed',
+          comboKey: 'shared-content',
+          phase: 'running',
+          workerPid: process.pid,
+          daemonPid: process.pid,
+          createdAt: Date.now(),
+          heartbeatAt: Date.now(),
+          leaseUntil: Date.now() + 60_000,
+        }],
+      }));
+
+      // Every child shares the legacy content, so each is allowed to register.
+      // If a seeder copied the legacy file AFTER another child registered, that
+      // child's occupant would disappear; the final registry must contain all.
+      const results = await Promise.all(Array.from({ length: childrenCount }, (_, index) => (
+        runAcquireChild(home, `child-${index}`, 'shared-content')
+      )));
+      for (const result of results) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout).toContain('"decision":"start"');
+      }
+      const ids = (readTraexRuntimeOccupants(domain) ?? []).map((occupant) => occupant.occupantId).sort();
+      expect(ids).toEqual([
+        'child-0', 'child-1', 'child-2', 'child-3', 'child-4', 'child-5', 'legacy-seed',
+      ]);
+      expect(existsSync(domain.legacyRegistryPath)).toBe(false);
+      expect(existsSync(domain.legacyLockPath)).toBe(false);
+    },
+    60_000,
+  );
 
   it('blocks a proven content request while an unknown occupant holds the domain', async () => {
     const domain = domainFor(traeHome());
@@ -799,24 +1059,37 @@ describe('acquireTraexRuntimeLease', () => {
 
   it.skipIf(rootIgnoresWritePermissionBits)('fails closed when the shared cache cannot be coordinated', async () => {
     const home = traeHome();
-    mkdirSync(join(home, 'skills'), { recursive: true });
-    chmodSync(join(home, 'skills'), 0o555);
-    const result = await acquireTraexRuntimeLease({
-      traeHome: home,
-      releaseDir: release('a'),
-      workerPid: process.pid,
-      daemonPid: process.pid,
-      snapshotsRoot: tempDir('botmux-traex-snapshots-'),
-    });
-    expect(result.kind).toBe('error');
-    if (result.kind === 'error') expect(result.reason).toBe('uncoordinated');
+    const resolved = resolveTraexRuntimeDomain(home);
+    expect(resolved.kind).toBe('ready');
+    if (resolved.kind !== 'ready') return;
+    // The metadata root, not the skills cache, is what must be writable now.
+    chmodSync(resolved.domain.coordinationRoot, 0o555);
+    try {
+      const result = await acquireTraexRuntimeLease({
+        traeHome: home,
+        releaseDir: release('a'),
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        snapshotsRoot: tempDir('botmux-traex-snapshots-'),
+      });
+      expect(result.kind).toBe('error');
+      if (result.kind === 'error') expect(result.reason).toBe('uncoordinated');
+    } finally {
+      chmodSync(resolved.domain.coordinationRoot, 0o755);
+    }
   });
 
   it.skipIf(rootIgnoresWritePermissionBits)('reports an unknown precheck when the domain is uncoordinated', () => {
     const home = traeHome();
-    mkdirSync(join(home, 'skills'), { recursive: true });
-    chmodSync(join(home, 'skills'), 0o555);
-    expect(precheckTraexRuntime({ traeHome: home, releaseDir: release('a') }).state).toBe('unknown');
+    const resolved = resolveTraexRuntimeDomain(home);
+    expect(resolved.kind).toBe('ready');
+    if (resolved.kind !== 'ready') return;
+    chmodSync(resolved.domain.coordinationRoot, 0o555);
+    try {
+      expect(precheckTraexRuntime({ traeHome: home, releaseDir: release('a') }).state).toBe('unknown');
+    } finally {
+      chmodSync(resolved.domain.coordinationRoot, 0o755);
+    }
   });
 
   it('prechecks free, compatible and blocked domains from install signatures', async () => {
@@ -929,6 +1202,10 @@ describe('runtime registry lifecycle regressions', () => {
 
   it('uses the POSIX process-group probe on non-Linux platforms instead of permanent unknown', async () => {
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // This case simulates Darwin on a Linux host; the private-directory probe
+    // shells out to macOS-only `ls -e`. It tests process-group liveness, not
+    // directory privacy, so let domain resolution through.
+    const privacy = vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory').mockReturnValue(true);
     try {
       const domain = testDomain(traeHome());
       await acquireTraexRuntimeStart(domain, {
@@ -945,6 +1222,7 @@ describe('runtime registry lifecycle regressions', () => {
       expect(occupantLiveness(readTraexRuntimeOccupants(domain)!.find(entry => entry.occupantId === 'dead-group')!)).toBe('dead');
     } finally {
       platform.mockRestore();
+      privacy.mockRestore();
     }
   });
 
@@ -999,6 +1277,9 @@ time.sleep(60)
 
   it.skipIf(process.platform !== 'linux')('uses zombie state for a leaf on non-Linux POSIX instead of trusting its birth timestamp', async () => {
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // Simulates Darwin on a Linux host; the macOS-only `ls -e` privacy probe is
+    // irrelevant to this zombie-state case.
+    const privacy = vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory').mockReturnValue(true);
     const python = String.raw`
 import ctypes, os, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -1044,6 +1325,7 @@ time.sleep(60)
       helper.kill('SIGKILL');
       await once(helper, 'exit').catch(() => undefined);
       platform.mockRestore();
+      privacy.mockRestore();
     }
   });
 
@@ -1365,8 +1647,15 @@ time.sleep(60)
     children.push(child);
     await new Promise(resolve => setTimeout(resolve, 25));
     rmSync(snapshot.dir, { recursive: true, force: true });
-    expect(findProcessesRunningUnder(snapshot.dir)).toContain(child.pid);
-    expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toEqual([]);
+    if (process.platform === 'darwin') {
+      // Without persisted privacy for the vanished directory, even a
+      // UID-complete inventory cannot authorize a definitive empty result.
+      expect(findProcessesRunningUnder(snapshot.dir)).toBeUndefined();
+      expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toBeUndefined();
+    } else {
+      expect(findProcessesRunningUnder(snapshot.dir)).toContain(child.pid);
+      expect(findProcessesRunningUnder(join(snapshot.dir, 'missing'))).toEqual([]);
+    }
     await exited(child);
   });
 });

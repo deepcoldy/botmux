@@ -251,19 +251,21 @@ describe('durable Lark primary ingress', () => {
     await ingress.stop();
   });
 
-  it('ACKs inserted and duplicate rows but fails closed on a conflicting duplicate', async () => {
+  it('ACKs inserted, duplicate, and kept-conflict message rows without dropping leadership', async () => {
     const store = fakeStore();
     vi.mocked(store.enqueueInboxWithLease)
       .mockResolvedValueOnce({ kind: 'inserted' })
       .mockResolvedValueOnce({ kind: 'duplicate' })
       .mockResolvedValueOnce({ kind: 'conflict' });
     const onLeadershipLost = vi.fn();
+    const onConflictKeptExisting = vi.fn();
     const ingress = startDurableLarkPrimaryIngress({
       store,
       larkAppId: 'cli_test',
       ownerId: 'ingress-boot-1',
       electionIntervalMs: 60_000,
       onLeadershipLost,
+      onConflictKeptExisting,
     });
     await ingress.ready;
 
@@ -272,9 +274,14 @@ describe('durable Lark primary ingress', () => {
     await expect(ingress.enqueueBeforeAck(message('om_2', 'oc_b')))
       .resolves.toEqual({ kind: 'duplicate' });
     await expect(ingress.enqueueBeforeAck(message('om_3', 'oc_c')))
-      .rejects.toThrow(/conflicting duplicate/);
-    expect(ingress.status()).toEqual({ kind: 'standby' });
-    expect(onLeadershipLost).toHaveBeenCalledOnce();
+      .resolves.toEqual({ kind: 'duplicate' });
+    expect(onConflictKeptExisting).toHaveBeenCalledWith(expect.objectContaining({
+      eventId: 'im.message.receive_v1:cli_test:om_3',
+      source: 'recovery',
+      total: 1,
+    }));
+    expect(ingress.status()).toEqual({ kind: 'leader', epoch: 1 });
+    expect(onLeadershipLost).not.toHaveBeenCalled();
     await ingress.stop();
   });
 

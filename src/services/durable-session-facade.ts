@@ -40,6 +40,11 @@ export interface DurableSessionFacadeStopResult {
 
 export interface DurableSessionFacade {
   readonly ownerId: string;
+  /** Process-local proof that this facade currently retains the fencing lease
+   * for one active Session lane. Callers still re-acquire the lease before a
+   * mutation; this only prevents standby replicas from advertising another
+   * owner's exact control partition. */
+  ownsLease(sessionKey: string): boolean;
   /** Shadow snapshots may collapse queued updates to the newest value. */
   write(sessionKey: string, value: DurableJson): Promise<DurableSessionFacadeWriteResult>;
   /** Admission writes are FIFO and are never merged across distinct events. */
@@ -49,8 +54,8 @@ export interface DurableSessionFacade {
     sessionKey: string,
     buildValue: DurableSessionExactValueBuilder,
   ): Promise<DurableSessionFacadeWriteResult>;
-  /** Stop renewing and release this facade's exact current lease in lane order. */
-  releaseLease(sessionKey: string): Promise<boolean>;
+  /** Release this facade's current lease in lane order, after checking `when` if supplied. */
+  releaseLease(sessionKey: string, when?: () => boolean): Promise<boolean>;
   stop(timeoutMs?: number): Promise<DurableSessionFacadeStopResult>;
   terminate(): void;
 }
@@ -82,7 +87,7 @@ type PendingWrite = PendingWriteBase & (
 interface SessionLane {
   sessionKey: string;
   pending: PendingWrite[];
-  releaseWaiters: Array<(released: boolean) => void>;
+  releaseWaiters: Array<{ when?: () => boolean; resolve: (released: boolean) => void }>;
   running?: Promise<void>;
   lease?: SessionLease;
   renewalTimer?: ReturnType<typeof setTimeout>;
@@ -239,6 +244,7 @@ export function createDurableSessionFacade(
     coalescedCount: number,
   ): Promise<DurableSessionFacadeWriteResult> => {
     if (isStopping()) return { kind: 'stopped', coalescedCount };
+    const hadLeaseBeforeBatch = lane.lease !== undefined;
     let acquired;
     try {
       acquired = await options.store.acquireSessionLease({
@@ -296,7 +302,10 @@ export function createDurableSessionFacade(
       return { kind: 'stale_lease', coalescedCount };
     } catch (error) {
       if (isStopping()) return await stopAfterReleasing(lane, acquired.lease, coalescedCount);
-      if (options.keepLeaseAlive) armLaneRenewal(lane, acquired.lease);
+      // Only keep renewing a lease this lane already owned before this batch.
+      // A freshly acquired lease whose builder/read threw before any commit
+      // must be released immediately instead of locking out peers indefinitely.
+      if (options.keepLeaseAlive && hadLeaseBeforeBatch) armLaneRenewal(lane, acquired.lease);
       else await releaseLaneLease(lane, acquired.lease);
       throw error;
     }
@@ -318,8 +327,11 @@ export function createDurableSessionFacade(
       }
       const waiters = lane.releaseWaiters.splice(0);
       const lease = lane.lease;
-      const released = lease ? await releaseLaneLease(lane, lease) : true;
-      for (const resolve of waiters) resolve(released);
+      const shouldRelease = waiters.some(waiter => !waiter.when || waiter.when());
+      const released = lease
+        ? (shouldRelease ? await releaseLaneLease(lane, lease) : false)
+        : true;
+      for (const waiter of waiters) waiter.resolve(released);
     }
   };
 
@@ -367,6 +379,10 @@ export function createDurableSessionFacade(
 
   return {
     ownerId,
+    ownsLease: rawSessionKey => {
+      const sessionKey = validateSessionKey(rawSessionKey);
+      return !terminated && lanes.get(sessionKey)?.lease !== undefined;
+    },
     write: (rawSessionKey, rawValue) => {
       const sessionKey = validateSessionKey(rawSessionKey);
       const value = cloneDurableJson(rawValue);
@@ -423,7 +439,7 @@ export function createDurableSessionFacade(
         startLane(lane!);
       });
     },
-    releaseLease: (rawSessionKey) => {
+    releaseLease: (rawSessionKey, when) => {
       const sessionKey = validateSessionKey(rawSessionKey);
       if (!accepting || terminated) return Promise.resolve(false);
       let lane = lanes.get(sessionKey);
@@ -432,7 +448,7 @@ export function createDurableSessionFacade(
         lanes.set(sessionKey, lane);
       }
       return new Promise<boolean>(resolve => {
-        lane!.releaseWaiters.push(resolve);
+        lane!.releaseWaiters.push({ when, resolve });
         startLane(lane!);
       });
     },
@@ -472,7 +488,7 @@ export function createDurableSessionFacade(
       for (const lane of lanes.values()) {
         clearLaneRenewal(lane);
         const releaseWaiters = lane.releaseWaiters.splice(0);
-        for (const resolve of releaseWaiters) resolve(false);
+        for (const waiter of releaseWaiters) waiter.resolve(false);
         const pending = lane.pending.splice(0);
         for (const batch of pending) {
           const result: DurableSessionFacadeWriteResult = {

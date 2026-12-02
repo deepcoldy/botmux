@@ -378,6 +378,7 @@ function engageHarness(opts: {
     readProcessStartIdentity: (pid: number) => `start-${pid}`,
     resolveInstallIdentity: () => ({}),
     applyTraexRuntimeOwnershipEnv: (env: NodeJS.ProcessEnv, lease: any) => {
+      if (!lease) return;
       env.BOTMUX_TRAEX_OCCUPANT_ID = lease.occupantId;
       env.BOTMUX_TRAEX_DOMAIN_KEY = lease.domain.domainKey;
     },
@@ -424,6 +425,9 @@ function engageHarness(opts: {
     syncFreshCodexNativeSessionTitle: vi.fn(async () => {}),
     deferredPluginSkillCatalog: '<botmux_skills_refresh>catalog</botmux_skills_refresh>',
     deferredPluginSkillCatalogDigest: 'catalog-version',
+    deferredPluginSkillCatalogFingerprint: 'catalog-fingerprint',
+    deliveredPluginSkillCatalogFingerprint: undefined,
+    pendingInitialSkillCatalogFingerprint: undefined,
     lastInitConfig: { cliId: 'traex', codexRpcInput: true },
     send: vi.fn(), log: vi.fn(),
   };
@@ -525,6 +529,8 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.engines[0].sendFirstTurn.mock.calls[0][0]).toContain('catalog');
     expect(h.cfg.prompt).toBe(prompt('A', 'hello'));
     expect(h.base.deferredPluginSkillCatalog).toBe('<botmux_skills_refresh>catalog</botmux_skills_refresh>');
+    expect(h.base.deferredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
+    expect(h.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
     expect(h.lease.release).toHaveBeenCalledTimes(1);
     expect(h.engines[0].stopAndWait.mock.invocationCallOrder[0]).toBeLessThan(h.lease.release.mock.invocationCallOrder[0]);
   });
@@ -542,6 +548,8 @@ describe('actual worker TraeX RPC engagement', () => {
     const sent = h.engines[0].sendFirstTurn.mock.calls[0][0];
     expect(sent).toBe(`${prompt('A', 'hello')}\n\n<botmux_skills_refresh>catalog</botmux_skills_refresh>`);
     expect(h.base.deferredPluginSkillCatalog).toBeNull();
+    expect(h.base.deferredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(h.base.deliveredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
     expect(h.base.activateRpcTurnLifecycle).toHaveBeenCalledWith(
       expect.objectContaining({ turnId: 'om_first' }), sent, false, expect.anything(), true,
     );
@@ -703,5 +711,68 @@ describe('actual worker TraeX RPC engagement', () => {
     h.base.acquireTraexRuntimeLease = vi.fn(async () => ({ kind: 'error', reason: 'snapshot-failed', detail: 'bad' }));
     await expect(h.engage()).rejects.toThrow('TRAE runtime gate refused the RPC start');
     expect(h.engines).toHaveLength(0);
+  });
+
+  it('promotes Codex RPC pendingInitialSkillCatalogFingerprint only on non-not-sent current engagement', async () => {
+    // 1. Accepted Codex RPC fresh turn promotes pending fingerprint
+    const accepted = engageHarness({ firstOutcome: 'accepted' });
+    accepted.cfg.cliId = 'codex';
+    accepted.base.lastInitConfig.cliId = 'codex';
+    accepted.base.realpathSync = (p: string) => p;
+    accepted.base.deferredPluginSkillCatalog = null;
+    accepted.base.deferredPluginSkillCatalogFingerprint = undefined;
+    accepted.base.pendingInitialSkillCatalogFingerprint = 'fp-codex-1';
+    await expect(accepted.engage()).resolves.toBe('accepted');
+    expect(accepted.base.deliveredPluginSkillCatalogFingerprint).toBe('fp-codex-1');
+    expect(accepted.base.pendingInitialSkillCatalogFingerprint).toBeUndefined();
+
+    // 2. not-sent paste fallback keeps pending fingerprint intact
+    const notSent = engageHarness({ firstOutcome: 'not-sent' });
+    notSent.cfg.cliId = 'codex';
+    notSent.base.lastInitConfig.cliId = 'codex';
+    notSent.base.realpathSync = (p: string) => p;
+    notSent.base.deferredPluginSkillCatalog = null;
+    notSent.base.deferredPluginSkillCatalogFingerprint = undefined;
+    notSent.base.pendingInitialSkillCatalogFingerprint = 'fp-codex-2';
+    await expect(notSent.engage()).resolves.toBe('not-engaged');
+    expect(notSent.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(notSent.base.pendingInitialSkillCatalogFingerprint).toBe('fp-codex-2');
+
+    // 3. Superseded engagement must not clobber the replacement generation's fingerprint
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    const superseded = engageHarness({ firstOutcome: 'accepted' });
+    superseded.cfg.cliId = 'codex';
+    superseded.base.lastInitConfig.cliId = 'codex';
+    superseded.base.realpathSync = (p: string) => p;
+    superseded.base.deferredPluginSkillCatalog = null;
+    superseded.base.deferredPluginSkillCatalogFingerprint = undefined;
+    superseded.base.pendingInitialSkillCatalogFingerprint = 'fp-gen-1';
+    let currentGen = 0;
+    superseded.base.rpcEngagementFence = {
+      begin: () => ++currentGen,
+      isCurrent: (token: number) => token === currentGen,
+      isLive: () => true,
+      markDead: () => undefined,
+    };
+    const origCtor = superseded.base.CodexRpcEngine;
+    superseded.base.CodexRpcEngine = class extends origCtor {
+      constructor(opts: any) {
+        super(opts);
+        this.sendFirstTurn = vi.fn(async () => {
+          await sendGate;
+          return { outcome: 'accepted', nativeTurnId: 'native-1' };
+        });
+      }
+    };
+    const pendingAttempt = superseded.engageRaw();
+    for (let i = 0; i < 30 && superseded.engines.length === 0; i++) await Promise.resolve();
+    // Replacement generation supersedes this attempt and stages its own fingerprint
+    currentGen += 1;
+    superseded.base.pendingInitialSkillCatalogFingerprint = 'fp-gen-2';
+    releaseSend();
+    await expect(pendingAttempt).rejects.toBeInstanceOf(superseded.base.CliSpawnSupersededError);
+    expect(superseded.base.pendingInitialSkillCatalogFingerprint).toBe('fp-gen-2');
+    expect(superseded.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
   });
 });
