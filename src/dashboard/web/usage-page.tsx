@@ -147,7 +147,19 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       <p className="usage-hint">{t('usage.timeHint', { timeZone })}</p>
       {validation && <p className="error-banner" role="alert">{t(validation)}</p>}
     </form>
-    {error && <p className="error-banner" role="alert">{t(data ? 'usage.showingPrevious' : errorKey)}</p>}
+    {error && (
+      <p
+        className="error-banner"
+        role="alert"
+        data-stale-report={data ? 'true' : undefined}
+        data-error-code={error || undefined}
+      >
+        {data ? t('usage.showingPrevious') : t(errorKey)}
+        {/* 保留旧报表时，若错误带可操作指引（如 usage_ledger_too_large → 缩小范围），追加具体文案；
+            泛化的 unavailable 错误不追加，避免「没有统计」与仍展示的旧报表矛盾。 */}
+        {data && errorKey !== 'usage.loadError' ? ` ${t(errorKey)}` : null}
+      </p>
+    )}
     {loading && <p role="status">{t('usage.loading')}</p>}
     {data?.coverage.ledgerMissing && <p role="status" className="usage-notice">{t('usage.noLedger')}</p>}
     {data && data.coverage.invalidRecords > 0 && <p role="status" className="usage-notice">{t('usage.skipped', { count: data.coverage.invalidRecords })}</p>}
@@ -174,7 +186,7 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
           <div className="usage-chart-stack">{buckets.map(bucket => <i key={bucket} className={`usage-color-${bucket}`} style={{ height: `${row[bucket] / max * 100}%` }} />)}</div>
           <small>{i % Math.max(1, Math.ceil(data.trend.length / 15)) === 0 ? row.id.slice(5) : '\u00a0'}</small>
         </div>)}
-      </div></div> : <p className="usage-empty">{loading ? t('usage.loading') : error ? t('usage.loadError') : t('usage.empty')}</p>}
+      </div></div> : <p className="usage-empty" data-usage-empty={loading ? 'loading' : error && !data ? 'error' : 'empty'}>{loading ? t('usage.loading') : error && !data ? t('usage.loadError') : t('usage.empty')}</p>}
     </section>
     {data && <><div className="usage-breakdowns"><section className="panel"><h2>{t('usage.byBot')}</h2><GroupTable rows={data.bots} label={botName} /></section>
       <section className="panel"><h2>{t('usage.byModel')}</h2><GroupTable rows={data.models} label={id => id || t('usage.unknownModel')} /></section></div>

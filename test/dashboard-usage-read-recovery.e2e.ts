@@ -5,11 +5,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 const origin = 'http://usage-read-recovery.test';
 
-function usageReport(query: URLSearchParams, total: number) {
+function usageReport(query: URLSearchParams, total: number, records = 1) {
   return {
     query: Object.fromEntries(query),
     generatedAt: '2026-12-01T00:00:00Z',
-    summary: { totalTokens: total, inputTokens: total, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, records: 1, costCny: null, pricedRecords: 0 },
+    summary: { totalTokens: total, inputTokens: total, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, records, costCny: null, pricedRecords: 0 },
     metrics: {},
     trend: [], bots: [], models: [], sessions: [], sessionCount: 0,
     coverage: { ledgerMissing: false, invalidRecords: 0, futureRecords: 0 },
@@ -22,7 +22,7 @@ describe('usage report refresh in Chromium', () => {
   let page: Page;
   let bundle: string;
   let roster: unknown;
-  let response: 'ok' | 'offline' | 'bad' | 'bad-filters' | 'bad-zone' | 'denied';
+  let response: 'ok' | 'offline' | 'bad' | 'bad-filters' | 'bad-zone' | 'denied' | 'too-large' | 'empty-zero';
   let total: number;
   let requested: URLSearchParams[];
 
@@ -54,6 +54,7 @@ describe('usage report refresh in Chromium', () => {
       if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: bundle });
       if (url.pathname === '/style.css') return route.fulfill({
         contentType: 'text/css',
+        // 非文本断言：真实 CSS 仅作为 Chromium 页面的样式夹具加载，不断言 CSS 源码文本。
         body: ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n'),
       });
       if (url.pathname === '/api/bots') return route.fulfill({ json: roster });
@@ -63,6 +64,8 @@ describe('usage report refresh in Chromium', () => {
           case 'offline': return route.fulfill({ status: 503, json: { error: 'usage_ledger_unavailable' } });
           case 'bad': return route.fulfill({ contentType: 'text/html', body: '<h1>Waiting for daemon</h1>' });
           case 'denied': return route.fulfill({ status: 403, json: { error: 'host_admin_required' } });
+          case 'too-large': return route.fulfill({ status: 503, json: { error: 'usage_ledger_too_large' } });
+          case 'empty-zero': return route.fulfill({ json: usageReport(url.searchParams, 0, 0) });
           case 'bad-zone': return route.fulfill({ json: {
             ...usageReport(url.searchParams, total),
             query: { ...Object.fromEntries(url.searchParams), timeZone: 'Unknown/Time_Zone' },
@@ -94,7 +97,8 @@ describe('usage report refresh in Chromium', () => {
     const alert = page.getByRole('alert');
     await alert.waitFor({ timeout: 3500 });
     expect(await value.textContent()).toBe('100');
-    expect(await alert.textContent()).toContain('上次');
+    expect(await alert.getAttribute('data-stale-report')).toBe('true');
+    expect(await alert.getAttribute('data-error-code')).toBe('usage_ledger_unavailable');
     if (process.env.BOTMUX_USAGE_RECOVERY_SCREENSHOT) {
       await page.screenshot({ path: process.env.BOTMUX_USAGE_RECOVERY_SCREENSHOT });
     }
@@ -114,7 +118,9 @@ describe('usage report refresh in Chromium', () => {
     const alert = page.getByRole('alert');
     await alert.waitFor({ timeout: 3500 });
     expect(await value.textContent()).toBe('—');
-    expect(await alert.textContent()).not.toContain('上次');
+    expect(await alert.getAttribute('data-stale-report')).toBeNull();
+    expect(await alert.getAttribute('data-error-code')).toBe('usage_ledger_unavailable');
+    expect(await page.locator('.usage-trend .usage-empty').getAttribute('data-usage-empty')).toBe('error');
     expect(requested.at(-1)?.get('bot')).toBe('bot-a');
   });
 
@@ -141,7 +147,8 @@ describe('usage report refresh in Chromium', () => {
     const alert = page.getByRole('alert');
     await alert.waitFor({ timeout: 3500 });
     expect(await value.textContent()).toBe('—');
-    expect(await alert.textContent()).not.toContain('上次');
+    expect(await alert.getAttribute('data-stale-report')).toBeNull();
+    expect(await alert.getAttribute('data-error-code')).toBe('host_admin_required');
   });
 
   it('keeps the live page usable when the report supplies an unrecognizable time zone', async () => {
@@ -165,5 +172,36 @@ describe('usage report refresh in Chromium', () => {
     total = 200;
     await page.getByRole('button', { name: '刷新' }).click();
     await expect.poll(() => value.textContent()).toBe('200');
+  });
+
+  it('keeps the stale report and still surfaces the actionable ledger-too-large guidance', async () => {
+    // 同范围刷新因账本增长返回 usage_ledger_too_large（可操作错误）：旧报表保留，
+    // 但横幅必须同时给出「缩小日期范围」的具体指引，不能被通用 stale 文案吞掉。
+    const value = await openReport('100');
+    response = 'too-large';
+    await page.getByRole('button', { name: '刷新' }).click();
+    const alert = page.getByRole('alert');
+    await alert.waitFor({ timeout: 3500 });
+    expect(await value.textContent()).toBe('100');
+    expect(await alert.getAttribute('data-stale-report')).toBe('true');
+    expect(await alert.getAttribute('data-error-code')).toBe('usage_ledger_too_large');
+    expect(await alert.textContent()).toContain('缩小日期范围');
+  });
+
+  it('shows the empty trend state instead of a no-data error when a zero-record report is retained', async () => {
+    // 成功读取 records=0 的报表后同范围刷新失败：顶部保留 0 值报表，趋势区应显示
+    // 普通空态（data-usage-empty="empty"），而不是「当前没有可用的统计结果」的加载失败文案。
+    response = 'empty-zero';
+    const value = await openReport('0');
+    const trendEmpty = page.locator('.usage-trend .usage-empty');
+    expect(await trendEmpty.getAttribute('data-usage-empty')).toBe('empty');
+    expect(await trendEmpty.textContent()).toContain('暂无已记录用量');
+    response = 'offline';
+    await page.getByRole('button', { name: '刷新' }).click();
+    const alert = page.getByRole('alert');
+    await alert.waitFor({ timeout: 3500 });
+    expect(await alert.getAttribute('data-stale-report')).toBe('true');
+    expect(await trendEmpty.getAttribute('data-usage-empty')).toBe('empty');
+    expect(await trendEmpty.textContent()).toContain('暂无已记录用量');
   });
 });
