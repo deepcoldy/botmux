@@ -306,7 +306,6 @@
   "test/terminal-cold-wake.test.ts",
   "test/terminal-url.test.ts",
   "test/tmux-pipe-backend.test.ts",
-  "test/tmux-server-guard-linux.test.ts",
   "test/topic-directive-header.test.ts",
   "test/topic-session-continuity-close-route.test.ts",
   "test/topic-session-continuity-route.test.ts",
