@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const remote = vi.hoisted(() => ({
+const remote = {
   description: '[botmux:manager=cli_manager]', mode: 'group', fail: false, reads: 0,
-}));
+};
 vi.mock('@larksuiteoapi/node-sdk', () => ({
   Client: class {
     request = async () => {

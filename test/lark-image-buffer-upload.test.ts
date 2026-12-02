@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  // uploadFile hands the SDK a file stream (a Buffer part has no filename and
-  // Feishu rejects it past ~26MiB) and removes any temp file once the call
-  // returns, so drain the stream while the request is in flight.
+const mocks = {
   sent: [] as Buffer[],
   file: vi.fn(async (request: { data: { file_type: string; file_name: string; file: AsyncIterable<Buffer> } }) => {
     const chunks: Buffer[] = [];
@@ -12,13 +9,15 @@ const mocks = vi.hoisted(() => ({
     return { file_key: 'file_reply' };
   }),
   create: vi.fn(async () => ({ image_key: 'img_v3_uploaded' })),
-}));
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { apiOnly: false } }),
-  getBotUploadClient: () => ({ im: { v1: { image: { create: mocks.create }, file: { create: mocks.file } } } }),
+  getBotUploadClient: () => ({ im: { v1: { image: { create: (...a: any[]) => mocks.create(...a) }, file: { create: (...a: any[]) => mocks.file(...a) } } } }),
   getBotClient: vi.fn(), getAllBots: () => [], loadBotConfigs: () => [],
   formatLarkError: (value: unknown) => String(value),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 
 import { uploadFile, uploadImage } from '../src/im/lark/client.js';

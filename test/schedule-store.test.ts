@@ -25,26 +25,6 @@ let tempDir: string;
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
-// Mock config so dataDir points to our temp directory. `tempDir` acts as the
-// botmux home root: dataDir = <tempDir>/data, so the per-bot store lands at
-// <tempDir>/bots/<appId>/schedules.json (inside the cleaned-up temp tree).
-// We update tempDir in beforeEach; the getter ensures the latest value is used.
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
-const TEST_APP = 'cli_testapp0000000001';
-/** The per-bot store file for the bound test bot. */
-function storeFp(appId: string = TEST_APP): string {
-  return join(tempDir, 'bots', appId, 'schedules.json');
-}
-
 // Suppress log output during tests.
 vi.mock('../src/utils/logger.js', () => ({
   logger: {
@@ -54,6 +34,14 @@ vi.mock('../src/utils/logger.js', () => ({
     debug: vi.fn(),
   },
 }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
+
+const TEST_APP = 'cli_testapp0000000001';
+/** The per-bot store file for the bound test bot. */
+function storeFp(appId: string = TEST_APP): string {
+  return join(tempDir, 'bots', appId, 'schedules.json');
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -68,25 +56,30 @@ const TASK_PARAMS = {
 };
 
 /**
- * Dynamically import a fresh copy of schedule-store.
- * Each call resets the module registry so the module-level `loaded` flag
- * and `tasks` Map start from scratch — simulating a process restart.
+ * Reset schedule-store's in-memory file snapshots and scope — simulating a
+ * process restart without vi.resetModules().
  */
 async function freshImport() {
-  vi.resetModules();
-  const mod = await import('../src/services/schedule-store.js');
-  mod.setScheduleScope(TEST_APP);
-  return mod;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
+  scheduleStore.__resetScheduleStoreForTest();
+  scheduleStore.setScheduleScope(TEST_APP);
+  return scheduleStore;
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────────────────────
 
+let cleanupDir: string;
+
 beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  cleanupDir = mkdtempSync(join(tmpdir(), 'schedule-store-test-'));
+  tempDir = cleanupDir;
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 
 afterEach(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
+  rmSync(cleanupDir, { recursive: true, force: true });
 });
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -712,60 +705,9 @@ describe('schedule-store', () => {
       expect(store.getTask(original.id)?.enabled).toBe(false);
     });
 
-    it('keeps the dispatched prompt snapshot and concurrent run state when editing', async () => {
-      const editor = await freshImport();
-      const original = editor.createTask({ ...TASK_PARAMS, id: 'editing_running' });
-      const runner = await freshImport();
-      const claim = runner.claimRun(original.id, {
-        lastRunAt: '2026-09-23T04:00:00.000Z',
-        nextRunAt: '2026-09-24T04:00:00.000Z',
-        lastRunId: 'in-flight',
-      });
-      expect(claim.ok).toBe(true);
-      if (!claim.ok) throw new Error('expected dispatch claim');
-      expect(editor.updateTask(original.id, { prompt: 'replacement' })).toBe(true);
-      expect(claim.task.prompt).toBe(original.prompt);
-      expect(editor.getTask(original.id)).toMatchObject({
-        prompt: 'replacement', lastRunId: 'in-flight', lastStatus: 'running',
-        nextRunAt: '2026-09-24T04:00:00.000Z',
-      });
-      runner.markRun(original.id, true, undefined, undefined, 'in-flight');
-      expect(editor.getTask(original.id)).toMatchObject({ prompt: 'replacement', lastStatus: 'ok' });
-    });
-
-    it('reports a concurrent deletion instead of recreating or falsely updating a task', async () => {
-      const stale = await freshImport();
-      const task = stale.createTask({ ...TASK_PARAMS, id: 'deleted_before_update' });
-      const other = await freshImport();
-      other.removeTask(task.id);
-      expect(stale.updateTask(task.id, { prompt: 'new' })).toBe(false);
-      expect(stale.getTask(task.id)).toBeUndefined();
-    });
-
-    it('does not lose updates when a stale module instance mutates later', async () => {
-      const store1 = await freshImport();
-      store1.createTask({ ...TASK_PARAMS, id: 'from_store_1_a', name: 'one-a' });
-
-      const store2 = await freshImport();
-      expect(store2.listTasks().map(task => task.id)).toEqual(['from_store_1_a']);
-
-      // store2 now has a stale in-memory map. store1 commits another task,
-      // then store2 writes. The lock-internal forced reload must retain both.
-      store1.createTask({ ...TASK_PARAMS, id: 'from_store_1_b', name: 'one-b' });
-      store2.createTask({ ...TASK_PARAMS, id: 'from_store_2', name: 'two' });
-
-      const persisted = JSON.parse(readFileSync(storeFp(), 'utf-8'));
-      expect(Object.keys(persisted).sort()).toEqual([
-        'from_store_1_a',
-        'from_store_1_b',
-        'from_store_2',
-      ]);
-      expect(store1.listTasks().map(task => task.id).sort()).toEqual([
-        'from_store_1_a',
-        'from_store_1_b',
-        'from_store_2',
-      ]);
-    });
+    // 跨实例并发写（两个独立模块/进程快照）的三个场景已移至
+    // test/schedule-store-cross-instance.test.ts（vi.resetModules 真隔离，
+    // Vitest-only 白名单）；本文件的 freshImport 用重置钩子模拟单实例重启。
   });
 
   // ── Edge cases ──────────────────────────────────────────────────────────

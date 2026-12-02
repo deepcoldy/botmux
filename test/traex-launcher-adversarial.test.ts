@@ -82,6 +82,16 @@ function makeProcessTable(descendantComm = 'traex') {
   return table;
 }
 
+function traexProbesFor(table: ReturnType<typeof makeProcessTable>): TraexLeafProbes {
+  return {
+    childrenOf: table.childrenOf,
+    commOf: table.commOf,
+    cmdlineOf: () => [],
+    isZombie: () => false,
+    processStartOf: (pid: number) => table.commOf(pid) ? `birth-${pid}` : undefined,
+  };
+}
+
 // As in find-launched-cli-pid.test.ts, evaluate the ACTUAL worker wiring,
 // including its synchronous and late-PID kick sites. Importing worker.ts
 // itself would start IPC. These delimiters locate code, not assert its content.
@@ -105,10 +115,7 @@ function makeWorkerFixture(options: {
   const timers = makeManualTimers();
   const table = makeProcessTable(options.descendantComm);
   const originalBackend = makeBackend(options.aliasChildPid);
-  const probes: TraexLeafProbes = {
-    childrenOf: table.childrenOf,
-    commOf: table.commOf,
-  };
+  const probes = traexProbesFor(table);
   // All configuration and initial publications here are synthetic. The
   // spawn's initial marker/attestation code is outside the sliced wiring.
   const scope: Record<string, any> = {
@@ -126,6 +133,9 @@ function makeWorkerFixture(options: {
     actuallyReattachedPersistent: false,
     lastSpawnOuterBwrapActive: false,
     lastSpawnTraexLauncherActive: false,
+    lastSpawnTraexAppliedProcess: undefined,
+    readProcessStartIdentity: (pid: number) => table.commOf(pid) ? `birth-${pid}` : undefined,
+    readAttestedProcessStartIdentity: (pid: number) => scope.readProcessStartIdentity(pid),
     lastSpawnCodexLauncherActive: false,
     lastSpawnCodexLauncherPid: undefined,
     lastSpawnCodexExecutable: undefined,
@@ -216,7 +226,7 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
       getChildPid: () => current.getChildPid(),
       applyRealPid: apply,
       schedule: timers.schedule,
-      probes: { childrenOf: table.childrenOf, commOf: table.commOf },
+      probes: traexProbesFor(table),
     });
     current = makeBackend();
     drain(timers);
@@ -267,7 +277,7 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
         currentCliCredentialIsolated: false,
         readProcessStartIdentity: vi.fn((pid: number) => `synthetic-birth-${pid}`),
         readRunningExeIdentity: vi.fn(() => undefined),
-        isTraexProcess: (pid: number) => isTraexProcess(pid, fixture.table.commOf),
+        isTraexProcess: (pid: number) => isTraexProcess(pid, fixture.table.commOf, () => false),
         send: vi.fn((_message: unknown) => { trace.push('attestation'); }),
         currentBotmuxTurnId: 'synthetic-turn',
         currentBotmuxDispatchAttempt: 1,
@@ -366,6 +376,13 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
     expect(fixture.scope.backend).toBeNull();
     const completedBridge = fixture.scope.bridgeCliPid;
     fixture.timers.runNext();
+    // The TRAE resolver keeps a bounded post-selection liveness watch after a
+    // successful bind so a short-lived startup probe that matched the CLI comm
+    // can be replaced once it exits. The first resolver therefore arms one more
+    // tick; completion above nulled the backend and bumped the generation, so
+    // that watch tick must be fenced before any process probe or republish.
+    expect(fixture.timers.pending()).toBe(1);
+    fixture.timers.runNext();
     expect(fixture.timers.pending()).toBe(0);
     expect(fixture.scope.backend).toBeNull();
     expect(fixture.scope.bridgeCliPid).toBe(completedBridge);
@@ -385,14 +402,14 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
         getChildPid: () => backend.getChildPid(),
         applyRealPid: apply,
         schedule: timers.schedule,
-        probes: { childrenOf: table.childrenOf, commOf: table.commOf },
+        probes: traexProbesFor(table),
       });
       timers.runNext(); // node root, no native descendant yet; retry is queued
       expect(timers.pending()).toBeGreaterThan(0);
       table.rootComm = 'traex';
       table.visible = true;
       table.childrenOf.mockClear();
-      const probes = { childrenOf: table.childrenOf, commOf: table.commOf };
+      const probes = traexProbesFor(table);
 
       // Minimal sequence: node root queues retry -> same PID execs TRAE ->
       // an identically/near-named descendant appears -> queued callback fires.
@@ -432,9 +449,7 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
       table.rootComm = 'traex';
       return [LEAF]; // an exact-name TRAE descendant/subagent is now observable
     });
-    const resolved = resolveTraexOwnershipPid(ROOT, true, {
-      childrenOf: table.childrenOf, commOf: table.commOf,
-    });
+    const resolved = resolveTraexOwnershipPid(ROOT, true, traexProbesFor(table));
     expect(table.rootComm).toBe('traex');
     // Minimal sequence: read root=node -> probe children -> root execs TRAE ->
     // find descendant=TRAE. Invariant: root identity must be revalidated before
@@ -458,7 +473,7 @@ describe('TRAE launcher adversarial lifecycle probes', () => {
       getChildPid: () => backend.getChildPid(),
       applyRealPid: apply,
       schedule: timers.schedule,
-      probes: { childrenOf: table.childrenOf, commOf: table.commOf },
+      probes: traexProbesFor(table),
     });
     drain(timers);
     expect(table.rootComm).toBe('traex');
@@ -803,6 +818,195 @@ describe('TraeX lease lifecycle', () => {
     expect(rpcLease.abandon).not.toHaveBeenCalled();
   });
 
+  it('fences a late helper identity capture after root ownership has been recorded', async () => {
+    let finishHelper!: (identity: { comboKey: string } | undefined) => void;
+    const writes: string[] = [];
+    let persisted: { pid: number; comboKey: string } | undefined;
+    const lease = {
+      occupancyOnly: false,
+      snapshot: { snapshot: false, traexPath: '/traex', comboKey: '' },
+      markRunning: vi.fn(async (pid: number, _start?: string, identity?: { comboKey?: string }) => {
+        writes.push(`running:${pid}`);
+        persisted = { pid, comboKey: identity?.comboKey ?? 'existing' };
+      }),
+      markUnknown: vi.fn(async (pid: number) => {
+        writes.push(`unknown:${pid}`);
+        persisted = { pid, comboKey: '' };
+      }),
+      heartbeat: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
+    };
+    const { scope, context } = leaseHarness(lease);
+    Object.assign(scope, {
+      traexContentKeyInFlight: new Map(),
+      readProcessStartIdentity: (pid: number) => `birth-${pid}`,
+      isTraexProcess: () => true,
+      process: { platform: 'darwin' },
+      captureRunningContentKey: (pid: number) => pid === 2
+        ? new Promise<{ comboKey: string } | undefined>(resolve => { finishHelper = resolve; })
+        : Promise.resolve({ comboKey: `combo-${pid}` }),
+    });
+    const attach = loadWorkerFunction<(pid: number) => void>('attachTraexLeaseCli', scope);
+    attach(2); // helper capture is still pending
+    attach(1); // root exec repair captures and records the new ownership first
+    await vi.waitFor(() => expect(persisted).toEqual({ pid: 1, comboKey: 'combo-1' }));
+    finishHelper(undefined); // an old unknown result must not overwrite the root
+    await vi.waitFor(() => expect(scope.traexContentKeyInFlight.size).toBe(0));
+    await context.attachWriteChain;
+    expect(writes).toEqual(['running:1']);
+    expect(persisted).toEqual({ pid: 1, comboKey: 'combo-1' });
+    expect(context.cliPid).toBe(1);
+    scope.stopTraexLeaseHeartbeat();
+  });
+
+  it('does not cancel an in-flight backfill when the same PID attaches again', async () => {
+    let finishCapture!: (identity: { comboKey: string }) => void;
+    const lease = {
+      occupancyOnly: false,
+      snapshot: { snapshot: false, traexPath: '/traex', comboKey: '' },
+      markRunning: vi.fn(async () => {}), markUnknown: vi.fn(async () => {}),
+      heartbeat: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
+    };
+    const { scope, context } = leaseHarness(lease);
+    Object.assign(scope, {
+      traexContentKeyInFlight: new Map(),
+      readProcessStartIdentity: () => 'birth-123', isTraexProcess: () => true,
+      process: { platform: 'darwin' },
+      captureRunningContentKey: () => new Promise<{ comboKey: string }>(resolve => { finishCapture = resolve; }),
+    });
+    const attach = loadWorkerFunction<(pid: number) => void>('attachTraexLeaseCli', scope);
+    attach(123);
+    attach(123);
+    finishCapture({ comboKey: 'combo-123' });
+    await vi.waitFor(() => expect(scope.traexContentKeyInFlight.size).toBe(0));
+    await context.attachWriteChain;
+    expect(lease.markRunning).toHaveBeenLastCalledWith(123, 'birth-123', { comboKey: 'combo-123' });
+    expect(lease.markUnknown).not.toHaveBeenCalled();
+    scope.stopTraexLeaseHeartbeat();
+  });
+
+  it('separates in-flight captures when a repeated PID has a different birth', async () => {
+    let currentBirth = 'birth-old';
+    const captures: Array<(identity: { comboKey: string } | undefined) => void> = [];
+    const writes: string[] = [];
+    let persisted: { birth: string | undefined; comboKey: string } | undefined;
+    const lease = {
+      occupancyOnly: false,
+      snapshot: { snapshot: false, traexPath: '/traex', comboKey: '' },
+      markRunning: vi.fn(async (_pid: number, birth?: string, identity?: { comboKey?: string }) => {
+        writes.push(`running:${birth}`);
+        persisted = { birth, comboKey: identity?.comboKey ?? '' };
+      }),
+      markUnknown: vi.fn(async (_pid: number, birth?: string) => {
+        writes.push(`unknown:${birth}`);
+        persisted = { birth, comboKey: '' };
+      }),
+      heartbeat: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
+    };
+    const { scope, context } = leaseHarness(lease);
+    Object.assign(scope, {
+      traexContentKeyInFlight: new Map(),
+      readProcessStartIdentity: () => currentBirth, isTraexProcess: () => true,
+      process: { platform: 'darwin' },
+      captureRunningContentKey: () => new Promise<{ comboKey: string } | undefined>(resolve => { captures.push(resolve); }),
+    });
+    const attach = loadWorkerFunction<(pid: number) => void>('attachTraexLeaseCli', scope);
+    attach(2);
+    currentBirth = 'birth-new';
+    attach(2);
+    expect(captures).toHaveLength(2);
+    captures[1]!({ comboKey: 'combo-new' });
+    await vi.waitFor(() => expect(persisted).toEqual({ birth: 'birth-new', comboKey: 'combo-new' }));
+    captures[0]!(undefined); // the old birth cannot finish after and replace it
+    await vi.waitFor(() => expect(scope.traexContentKeyInFlight.size).toBe(0));
+    await context.attachWriteChain;
+    expect(writes).toEqual(['running:birth-new']);
+    expect(persisted).toEqual({ birth: 'birth-new', comboKey: 'combo-new' });
+    scope.stopTraexLeaseHeartbeat();
+  });
+
+  it('reuses a pending A capture for the latest revision after A→B→A', async () => {
+    const captures: Array<{ pid: number; resolve: (identity: { comboKey: string } | undefined) => void }> = [];
+    const writes: string[] = [];
+    let persisted: { pid: number; comboKey: string } | undefined;
+    const lease = {
+      occupancyOnly: false,
+      snapshot: { snapshot: false, traexPath: '/traex', comboKey: '' },
+      markRunning: vi.fn(async (pid: number, _birth?: string, identity?: { comboKey?: string }) => {
+        const comboKey = identity?.comboKey ?? '';
+        writes.push(`running:${pid}:${comboKey || 'none'}`);
+        persisted = { pid, comboKey };
+      }),
+      markUnknown: vi.fn(async (pid: number) => {
+        writes.push(`unknown:${pid}`);
+        persisted = { pid, comboKey: '' };
+      }),
+      heartbeat: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
+    };
+    const { scope, context } = leaseHarness(lease);
+    Object.assign(scope, {
+      traexContentKeyInFlight: new Map(),
+      readProcessStartIdentity: (pid: number) => `birth-${pid}`, isTraexProcess: () => true,
+      process: { platform: 'darwin' },
+      captureRunningContentKey: (pid: number) => new Promise<{ comboKey: string } | undefined>(resolve => {
+        captures.push({ pid, resolve });
+      }),
+    });
+    const attach = loadWorkerFunction<(pid: number) => void>('attachTraexLeaseCli', scope);
+    attach(2); // A capture remains pending
+    attach(1); // B
+    captures.find(call => call.pid === 1)!.resolve(undefined);
+    await vi.waitFor(() => expect(persisted).toEqual({ pid: 1, comboKey: '' }));
+    attach(2); // return to the original, still-live A
+    expect(captures.map(call => call.pid)).toEqual([2, 1]);
+    captures.find(call => call.pid === 2)!.resolve({ comboKey: 'combo-a' });
+    await vi.waitFor(() => expect(persisted).toEqual({ pid: 2, comboKey: 'combo-a' }));
+    await context.attachWriteChain;
+    expect(writes).toEqual(['unknown:1', 'running:2:combo-a']);
+    expect(scope.traexContentKeyInFlight.size).toBe(0);
+    scope.stopTraexLeaseHeartbeat();
+  });
+
+  it('serializes an already-running helper write before the newer root write', async () => {
+    let finishHelper!: () => void;
+    const events: string[] = [];
+    let persistedPid: number | undefined;
+    const lease = {
+      occupancyOnly: false,
+      snapshot: { snapshot: false, traexPath: '/traex', comboKey: 'proven' },
+      markRunning: vi.fn((pid: number) => {
+        events.push(`start:${pid}`);
+        if (pid === 2) return new Promise<void>(resolve => {
+          finishHelper = () => { persistedPid = 2; events.push('finish:2'); resolve(); };
+        });
+        persistedPid = pid;
+        events.push(`finish:${pid}`);
+        return Promise.resolve();
+      }),
+      markUnknown: vi.fn(async () => {}),
+      heartbeat: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
+    };
+    const { scope, context } = leaseHarness(lease);
+    Object.assign(scope, {
+      traexContentKeyInFlight: new Map(),
+      readProcessStartIdentity: (pid: number) => `birth-${pid}`,
+      isTraexProcess: () => true,
+      process: { platform: 'darwin' },
+    });
+    const attach = loadWorkerFunction<(pid: number) => void>('attachTraexLeaseCli', scope);
+    attach(2);
+    await vi.waitFor(() => expect(events).toEqual(['start:2']));
+    attach(1);
+    // Give an unchained newer write a chance to finish while the old write is
+    // still pending. With the production chain, the root has not started yet.
+    await Promise.resolve();
+    await Promise.resolve();
+    finishHelper();
+    await context.attachWriteChain;
+    expect(events).toEqual(['start:2', 'finish:2', 'start:1', 'finish:1']);
+    expect(persistedPid).toBe(1);
+    scope.stopTraexLeaseHeartbeat();
+  });
+
   it('preserves snapshot identity on non-Linux and fails closed on Linux mismatch', async () => {
     const lease = {
       occupancyOnly: false,
@@ -815,7 +1019,7 @@ describe('TraeX lease lifecycle', () => {
     };
     const { scope, context } = leaseHarness(lease);
     Object.assign(scope, {
-      traexContentKeyInFlight: new Set<number>(),
+      traexContentKeyInFlight: new Map(),
       readRunningExeIdentity: () => undefined,
       isTraexProcess: () => true,
       readProcessStartIdentity: () => undefined,
@@ -836,7 +1040,7 @@ describe('TraeX lease lifecycle', () => {
     scope.process = { platform: 'linux' };
     context.running = false;
     attach(124);
-    expect(lease.markUnknown).toHaveBeenCalledWith(124, undefined);
+    await vi.waitFor(() => expect(lease.markUnknown).toHaveBeenCalledWith(124, undefined));
     scope.stopTraexLeaseHeartbeat();
   });
 });
