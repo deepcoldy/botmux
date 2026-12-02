@@ -5323,11 +5323,10 @@ let startupCommandsInProgress = false;
  *  checking; the first flush that sees the evidence resumes the startup
  *  sequence. Cleared per spawn. */
 /** Timestamp of the latest accepted root OSC 7501 `idle`/`done` status event
- *  for this spawn (0 = none yet), and the latest one that exited a busy/blocked
- *  state. Level-triggers late-idle recovery even if the idle report arrived
- *  while runStartupCommands was still inside its initial wait loop. */
+ *  for this spawn (0 = none yet). Level-triggers late-idle recovery for a
+ *  command still parked in the composer even if the idle report arrived while
+ *  runStartupCommands was still inside its initial wait loop. */
 let lastProgramStatusIdleAtMs = 0;
-let lastProgramStatusIdleAfterBusyAtMs = 0;
 
 let startupCommandAckHold: {
   cmd: string;
@@ -5343,26 +5342,21 @@ let startupCommandAckHold: {
   dispatchAttempt: number | undefined;
   /** The "a dialog is waiting in the terminal" notice already went out. */
   dialogNoticeSent: boolean;
-  /** Recovery state for bounded resubmit / re-send / manual-clear detection. */
+  /** Recovery state for bounded resubmit / manual-clear detection. */
   heldSinceMs: number;
   sawCommandInComposer: boolean;
   resubmitAttempts: number;
   lastResubmitAtMs: number;
-  resendAttempts: number;
-  lastResendAtMs: number;
   clearAttempted: boolean;
   clearAttemptedAtMs: number;
   webInputGenerationAtWrite: number;
   webSubmitGenerationAtWrite: number;
   webInputGenerationAtLastAction: number;
   webSubmitGenerationAtLastAction: number;
-  programStatusBusyObserved: boolean;
   programStatusIdleObserved: boolean;
-  programStatusIdleAfterBusy: boolean;
   emptyComposerSinceMs: number;
   stuckNoticeSent: boolean;
   submitKeyUnavailable: boolean;
-  recoveryActionInFlight: boolean;
 } | null = null;
 /** Per-spawn: the first write of this spawn has seen the CLI's input prompt on
  *  screen (see decideFirstWriteLiveness). Pre-set for spawns that do not type
@@ -7238,43 +7232,6 @@ function skipHeldStartupCommand(
   if (hasPendingInputForFlush()) void flushPending();
 }
 
-async function resendHeldStartupCommand(
-  hold: NonNullable<typeof startupCommandAckHold>,
-): Promise<void> {
-  if (startupCommandAckHold !== hold || hold.recoveryActionInFlight) return;
-  if (hold.backend !== backend || hold.generation !== cliSpawnGeneration || cliRestartInProgress) return;
-  if (webTerminalInputWireDirty()) return;
-  hold.recoveryActionInFlight = true;
-  hold.resendAttempts += 1;
-  hold.lastResendAtMs = Date.now();
-  hold.webInputGenerationAtLastAction = webTerminalInputGeneration;
-  hold.webSubmitGenerationAtLastAction = webTerminalSubmitGeneration;
-  hold.emptyComposerSinceMs = 0;
-  try {
-    const prevConfirmed = hold.confirmed;
-    let probe: (() => boolean) | undefined;
-    try { probe = cliAdapter?.commandExecutionProbe?.(hold.backend, hold.cmd); } catch { probe = undefined; }
-    log(`Startup command ${hold.cmd}: re-sending after late idle with empty composer (${hold.resendAttempts}/1)`);
-    await sendRawCommandLineWithRecoveryFence(hold.backend, hold.cmd);
-    if (startupCommandAckHold !== hold || hold.backend !== backend || hold.generation !== cliSpawnGeneration) return;
-    const submitOutputGeneration = ptyOutputGeneration.snapshot();
-    // Preserve the prior send's confirmation probe in case its transcript
-    // record landed just before the new probe baselined file size.
-    hold.confirmed = () => prevConfirmed() || startupCommandExecuted(probe, submitOutputGeneration);
-    hold.confirmation = newStartupCommandConfirmationState(hold.cmd);
-  } catch (e: any) {
-    if (classifyRawDispatchFailure(e, false) === 'fence-generation') {
-      log(`Startup command recovery fence (${hold.cmd}): ${e?.message ?? e}`);
-      clearStartupCommandAckHold();
-      await sendFatalWorkerErrorAndExit(e);
-      return;
-    }
-    log(`Startup command recovery re-send failed (${hold.cmd}): ${e?.message ?? e}`);
-  } finally {
-    hold.recoveryActionInFlight = false;
-  }
-}
-
 function stepStartupCommandAckHold(
   hold: NonNullable<typeof startupCommandAckHold>,
 ): void {
@@ -7283,7 +7240,7 @@ function stepStartupCommandAckHold(
     clearStartupCommandAckHold();
     return;
   }
-  if (cliRestartInProgress || hold.recoveryActionInFlight) return;
+  if (cliRestartInProgress) return;
   if (hold.confirmed()) {
     completeConfirmedStartupCommandHold(hold);
     return;
@@ -7329,7 +7286,6 @@ function stepStartupCommandAckHold(
     sawCommandInComposer: hold.sawCommandInComposer,
     programStatusActive: idleDetector?.programStatusActive?.() === true,
     programStatusIdleObserved: hold.programStatusIdleObserved,
-    programStatusIdleAfterBusy: hold.programStatusIdleAfterBusy,
     webInputChanged,
     webSubmitChanged,
     webInputChangedSinceLastAction,
@@ -7338,8 +7294,6 @@ function stepStartupCommandAckHold(
     emptyComposerSinceMs: hold.emptyComposerSinceMs,
     resubmitAttempts: hold.resubmitAttempts,
     lastResubmitAtMs: hold.lastResubmitAtMs,
-    resendAttempts: hold.resendAttempts,
-    lastResendAtMs: hold.lastResendAtMs,
     clearAttempted: hold.clearAttempted,
     clearAttemptedAtMs: hold.clearAttemptedAtMs,
     stuckNoticeSent: hold.stuckNoticeSent,
@@ -7373,10 +7327,6 @@ function stepStartupCommandAckHold(
     hold.webSubmitGenerationAtLastAction = webTerminalSubmitGeneration;
     hold.emptyComposerSinceMs = 0;
     log(`Startup command ${hold.cmd} still parked in composer (${decision.reason}) — pressing submit (${decision.attempt}/${decision.maxAttempts})`);
-    return;
-  }
-  if (decision.action === 'resend') {
-    void resendHeldStartupCommand(hold);
     return;
   }
   if (decision.action === 'clear-parked') {
@@ -7413,7 +7363,6 @@ function notifyStartupCommandHoldIdle(source?: IdleEvidenceSource): void {
   if (!hold) return;
   if (source === 'program-status') {
     hold.programStatusIdleObserved = true;
-    if (hold.programStatusBusyObserved) hold.programStatusIdleAfterBusy = true;
   }
   stepStartupCommandAckHold(hold);
 }
@@ -7468,7 +7417,6 @@ function holdForStartupCommandAck(
     webSubmitGenerationAtWrite: number;
     commandWrittenAtMs: number;
     sawCommandInComposer: boolean;
-    sawProgramStatusBusy: boolean;
   },
 ): void {
   const now = Date.now();
@@ -7476,8 +7424,6 @@ function holdForStartupCommandAck(
   const turnId = head?.turnId ?? currentBotmuxTurnId;
   const dispatchAttempt = head?.turnId !== undefined ? head.dispatchAttempt : currentBotmuxDispatchAttempt;
   const idleObserved = lastProgramStatusIdleAtMs > meta.commandWrittenAtMs;
-  const idleAfterBusy = lastProgramStatusIdleAfterBusyAtMs > meta.commandWrittenAtMs
-    || (meta.sawProgramStatusBusy && idleObserved);
   startupCommandAckHold = {
     cmd,
     confirmed,
@@ -7492,21 +7438,16 @@ function holdForStartupCommandAck(
     sawCommandInComposer: meta.sawCommandInComposer,
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
-    resendAttempts: 0,
-    lastResendAtMs: 0,
     clearAttempted: false,
     clearAttemptedAtMs: 0,
     webInputGenerationAtWrite: meta.webInputGenerationAtWrite,
     webSubmitGenerationAtWrite: meta.webSubmitGenerationAtWrite,
     webInputGenerationAtLastAction: meta.webInputGenerationAtWrite,
     webSubmitGenerationAtLastAction: meta.webSubmitGenerationAtWrite,
-    programStatusBusyObserved: meta.sawProgramStatusBusy || idleDetector?.programStatusHeldBusy?.() === true,
     programStatusIdleObserved: idleObserved,
-    programStatusIdleAfterBusy: idleAfterBusy,
     emptyComposerSinceMs: 0,
     stuckNoticeSent: false,
     submitKeyUnavailable: false,
-    recoveryActionInFlight: false,
   };
   log(`Startup command not confirmed within ${STARTUP_COMMAND_ACK_TIMEOUT_MS}ms — holding ${pendingMessages.length} queued input(s) behind it: ${cmd}`);
   sendStartupCommandHoldNotice(startupCommandAckHold, confirmation.onScreen === 'leave');
@@ -7562,7 +7503,6 @@ async function runStartupCommands(): Promise<boolean> {
       try { probe = cliAdapter?.commandExecutionProbe?.(be, cmd); } catch { probe = undefined; }
       const webInputGenerationAtWrite = webTerminalInputGeneration;
       const webSubmitGenerationAtWrite = webTerminalSubmitGeneration;
-      let sawProgramStatusBusy = idleDetector?.programStatusHeldBusy?.() === true;
       let submitOutputGeneration: number;
       let commandWrittenAtMs: number;
       try {
@@ -7591,7 +7531,6 @@ async function runStartupCommands(): Promise<boolean> {
       let deadline = Date.now() + STARTUP_COMMAND_ACK_TIMEOUT_MS;
       while (!confirmed()) {
         if (backend !== be || cliSpawnGeneration !== generation || cliRestartInProgress) return false;
-        if (idleDetector?.programStatusHeldBusy?.() === true) sawProgramStatusBusy = true;
         // e.g. Claude's "Change effort level?" before a resumed conversation's
         // cached history is re-read: the command is recorded only once it is
         // answered, so the answer restarts the wait for that record.
@@ -7613,7 +7552,6 @@ async function runStartupCommands(): Promise<boolean> {
             webSubmitGenerationAtWrite,
             commandWrittenAtMs,
             sawCommandInComposer,
-            sawProgramStatusBusy,
           });
           return false;
         }
@@ -31970,14 +31908,13 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
-      const wasProgramStatusBusy = idleDetector?.programStatusHeldBusy() === true;
       idleDetector?.observeProgramStatus(part.event);
-      if (idleDetector?.programStatusHeldBusy() === true && startupCommandAckHold) {
-        startupCommandAckHold.programStatusBusyObserved = true;
-      }
       // Only latch after IdleDetector has validated the event (filtering out
       // child subtask ids, programStatusFollowsInputCycle, submitAwaitsBusy,
-      // startupIdleUntrusted, and deferred previousClaudeDone).
+      // startupIdleUntrusted, and deferred previousClaudeDone). The latch only
+      // re-drives a command still visibly parked in the composer; an empty
+      // composer after this edge is ambiguous (command ran vs write dropped)
+      // and must never trigger a full re-send (see decideStartupCommandHoldAction).
       if (
         part.event.id === undefined
         && (part.event.state === 'idle' || part.event.state === 'done')
@@ -31987,13 +31924,9 @@ function onPtyData(data: string, isLiveStream = true): void {
       ) {
         const now = Date.now();
         lastProgramStatusIdleAtMs = now;
-        if (wasProgramStatusBusy) lastProgramStatusIdleAfterBusyAtMs = now;
         if (startupCommandAckHold) {
           const held = startupCommandAckHold;
           held.programStatusIdleObserved = true;
-          if (wasProgramStatusBusy || held.programStatusBusyObserved) {
-            held.programStatusIdleAfterBusy = true;
-          }
           queueMicrotask(() => {
             if (startupCommandAckHold === held) stepStartupCommandAckHold(held);
           });
@@ -42199,7 +42132,6 @@ async function spawnCliBody(
   startupCommandCursor = 0;
   startupCommandsInProgress = false;
   lastProgramStatusIdleAtMs = 0;
-  lastProgramStatusIdleAfterBusyAtMs = 0;
   clearStartupCommandAckHold();
   resetFirstWriteLiveness(
     willReattachPersistent

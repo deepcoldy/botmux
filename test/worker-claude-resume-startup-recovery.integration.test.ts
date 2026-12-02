@@ -14,6 +14,11 @@
  *   4. When a single-line startup command ignores bounded submit retries (2/2),
  *      the worker clears its own exact untouched command with Ctrl-U once, verifies
  *      the composer is empty, skips with notice, and delivers the held user prompt.
+ *   5. When the command was actually accepted and ran (empty composer plus the
+ *      CLI's own working -> idle OSC turn) but its execution record is missing or
+ *      unreadable, the worker must not replay the full command (at-most-once for
+ *      non-idempotent commands such as /clear or /compact); it waits out the bounded
+ *      empty cap, skips with a notice, and delivers the held user prompt.
  */
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
@@ -52,7 +57,7 @@ const FIRST_PROMPT = 'check the resumed session and reply ok';
 
 interface FakeEvent {
   t: number;
-  kind: 'ready' | 'blocked' | 'idle' | 'chunk' | 'paste' | 'swallowed' | 'ctrl_u' | 'manual_clear' | 'submit';
+  kind: 'ready' | 'blocked' | 'idle' | 'chunk' | 'paste' | 'swallowed' | 'ctrl_u' | 'manual_clear' | 'submit' | 'osc_turn';
   text?: string;
 }
 
@@ -94,8 +99,21 @@ const submit = () => {
   ev({ kind: 'submit', text });
   const m = /^(\\/[\\w:.-]+)(?:\\s+(.*))?$/.exec(text);
   if (m) {
-    record('<command-name>' + m[1] + '</command-name>\\n<command-args>' + (m[2] || '') + '</command-args>');
-    record('<local-command-stdout>ok</local-command-stdout>');
+    // Scenario 5: the command is accepted and runs (composer cleared, own
+    // OSC busy -> idle turn) but its <command-name> execution record is
+    // missing/unreadable, so confirmation stays false.
+    if (!cfg.omitCommandRecord) {
+      record('<command-name>' + m[1] + '</command-name>\\n<command-args>' + (m[2] || '') + '</command-args>');
+      record('<local-command-stdout>ok</local-command-stdout>');
+    }
+    if (cfg.commandTurnOsc) {
+      ev({ kind: 'osc_turn', text: 'working' });
+      emitOsc('working');
+      setTimeout(() => {
+        ev({ kind: 'osc_turn', text: 'idle' });
+        emitOsc('idle');
+      }, 500);
+    }
   } else {
     record(text);
   }
@@ -184,7 +202,11 @@ interface Scenario {
   installSessionStartHook?: boolean;
   swallowCommandEnters?: number;
   oscWorkingOnSwallow?: boolean;
-  mode: 'resume-blocked' | 'late-idle-resubmit' | 'manual-clear' | 'exhausted-ctrl-u';
+  /** Fake CLI accepts the command but writes no execution record. */
+  omitCommandRecord?: boolean;
+  /** Fake CLI emits its own OSC working -> idle turn after accepting a slash command. */
+  commandTurnOsc?: boolean;
+  mode: 'resume-blocked' | 'late-idle-resubmit' | 'manual-clear' | 'exhausted-ctrl-u' | 'executed-record-unreadable';
 }
 
 interface ScenarioRun {
@@ -253,6 +275,8 @@ async function runScenario(
     startBlocked: scenario.startBlocked === true,
     swallowCommandEnters: scenario.swallowCommandEnters ?? 0,
     oscWorkingOnSwallow: scenario.oscWorkingOnSwallow === true,
+    omitCommandRecord: scenario.omitCommandRecord === true,
+    commandTurnOsc: scenario.commandTurnOsc === true,
     releaseBlockedFile: scenario.mode === 'resume-blocked' ? releaseBlockedFile : undefined,
     lateIdleFile: scenario.mode === 'late-idle-resubmit' || scenario.mode === 'exhausted-ctrl-u' ? lateIdleFile : undefined,
     manualClearFile: scenario.mode === 'manual-clear' ? manualClearFile : undefined,
@@ -316,6 +340,10 @@ async function runScenario(
         BOTMUX_TEST_STARTUP_CMD_RESUBMIT_COOLDOWN_MS: '1000',
         BOTMUX_TEST_STARTUP_CMD_EMPTY_SETTLE_MS: '1200',
         BOTMUX_TEST_STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS: scenario.mode === 'manual-clear' ? '30000' : '1500',
+        // Scenario 5 compresses the bounded empty-composer cap so the
+        // no-replay release is exercised in seconds; other scenarios keep
+        // the production 60s default (their own recovery paths fire first).
+        BOTMUX_TEST_STARTUP_CMD_EMPTY_HOLD_CAP_MS: scenario.mode === 'executed-record-unreadable' ? '3000' : '60000',
       }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
@@ -400,6 +428,17 @@ async function runScenario(
       writeFileSync(lateIdleFile, 'idle');
       await waitFor(() => submits().some(s => s.text === FIRST_PROMPT), 30_000, 'user prompt delivered after bounded retries + Ctrl-U clear');
       await new Promise(r => setTimeout(r, 1_000));
+    } else if (scenario.mode === 'executed-record-unreadable') {
+      // The command was accepted and ran (fake emits its own working->idle
+      // turn) but no execution record exists. The hold must ride out the
+      // bounded empty cap and release the queue WITHOUT re-typing the command.
+      await waitFor(
+        () => messages.some(m => m.type === 'user_notify' && matchesLocalizedNotice(m.message, 'worker.startup_command_unconfirmed')),
+        30_000,
+        'startup command unconfirmed hold notice (execution record unreadable)',
+      );
+      await waitFor(() => submits().some(s => s.text === FIRST_PROMPT), 30_000, 'user prompt delivered after bounded cap without replay');
+      await new Promise(r => setTimeout(r, 1_000));
     }
   } finally {
     await cleanup();
@@ -408,10 +447,10 @@ async function runScenario(
 }
 
 it.skipIf(!tmuxAvailable)(
-  'recovers cleanly across --resume program-status=blocked, late program-status=idle, manual clear, and exhausted startup-command retries',
+  'recovers cleanly across --resume program-status=blocked, late program-status=idle, manual clear, exhausted retries+Ctrl-U, and no-replay when the execution record is unreadable',
   async () => {
     const modules = workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-    const [resumeBlocked, lateIdle, manualClear, exhaustedCtrlU] = await Promise.all([
+    const [resumeBlocked, lateIdle, manualClear, exhaustedCtrlU, executedRecord] = await Promise.all([
       runScenario({
         name: '1 --resume blocked >15s',
         resume: true,
@@ -439,6 +478,13 @@ it.skipIf(!tmuxAvailable)(
         swallowCommandEnters: 10,
         oscWorkingOnSwallow: true,
         mode: 'exhausted-ctrl-u',
+      }, modules),
+      runScenario({
+        name: '5 executed command with unreadable record is never replayed',
+        osc: true,
+        omitCommandRecord: true,
+        commandTurnOsc: true,
+        mode: 'executed-record-unreadable',
       }, modules),
     ]);
 
@@ -488,6 +534,25 @@ it.skipIf(!tmuxAvailable)(
       exhaustedCtrlU.messages.some(m => m.type === 'user_notify' && matchesLocalizedNotice(m.message, 'worker.startup_command_skipped')),
       exhaustedCtrlU.logs,
     ).toBe(true);
+
+    // 5. The startup command was accepted and executed (composer emptied and the
+    //    CLI emitted its own OSC working -> idle turn) but its execution record
+    //    is missing/unreadable. The ambiguous empty+after-busy state must NOT
+    //    trigger a full re-send: the command is submitted exactly once and the
+    //    queue is released after the bounded empty cap with a skip notice.
+    const cmdSubmits5 = executedRecord.events.filter(e => e.kind === 'submit' && e.text === '/effort xhigh');
+    expect(cmdSubmits5, executedRecord.logs).toHaveLength(1);
+    expect(
+      executedRecord.events.filter(e => e.kind === 'submit' && e.text === FIRST_PROMPT),
+      executedRecord.logs,
+    ).toHaveLength(1);
+    expect(executedRecord.events.filter(e => e.kind === 'osc_turn').map(e => e.text), executedRecord.logs).toEqual(['working', 'idle']);
+    expect(executedRecord.logs, executedRecord.logs).not.toContain('re-sending after late idle');
+    expect(executedRecord.logs).toContain('Startup command skipped (empty-hold-cap)');
+    expect(
+      executedRecord.messages.some(m => m.type === 'user_notify' && matchesLocalizedNotice(m.message, 'worker.startup_command_skipped')),
+      executedRecord.logs,
+    ).toBe(true);
   },
-  180_000,
+  240_000,
 );

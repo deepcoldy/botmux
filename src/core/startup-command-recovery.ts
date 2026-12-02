@@ -36,9 +36,6 @@ import { STARTUP_COMMAND_ACK_TIMEOUT_MS } from './startup-commands.js';
 
 /** Maximum automatic submit-key retries for a parked startup command. */
 export const STARTUP_CMD_MAX_RESUBMITS = 2;
-/** Maximum full command re-sends when a late `program-status` idle finds the
- *  composer cleanly empty (proving the initial write was dropped). */
-export const STARTUP_CMD_MAX_RESENDS = 1;
 /** Minimum spacing between automatic submit/re-send attempts. */
 export const STARTUP_CMD_RESUBMIT_COOLDOWN_MS = 3_000;
 /** Continuous empty-composer + quiet-web-input settle required before treating
@@ -233,12 +230,8 @@ export interface StartupCommandHoldDecisionInput {
   sawCommandInComposer: boolean;
   programStatusActive: boolean;
   /** True when an accepted OSC 7501 `idle`/`done` edge landed after the
-   *  command write (used to re-drive a parked command immediately). */
+   *  command write (used to re-drive a command still parked in the composer). */
   programStatusIdleObserved: boolean;
-  /** True when OSC 7501 was `blocked`/`working` at or after the command write
-   *  and later transitioned to an accepted `idle`/`done` (proves an empty
-   *  composer is from a blocked startup drop, not a post-submit dialog wait). */
-  programStatusIdleAfterBusy?: boolean;
   webInputChanged: boolean;
   /** True when a Web terminal SUBMIT key (Enter) arrived since the command write. */
   webSubmitChanged?: boolean;
@@ -254,14 +247,11 @@ export interface StartupCommandHoldDecisionInput {
   emptyComposerSinceMs: number;
   resubmitAttempts: number;
   lastResubmitAtMs: number;
-  resendAttempts: number;
-  lastResendAtMs: number;
   clearAttempted: boolean;
   clearAttemptedAtMs: number;
   stuckNoticeSent: boolean;
   isClaudeFamily: boolean;
   maxResubmits?: number;
-  maxResends?: number;
   resubmitCooldownMs?: number;
   emptySettleMs?: number;
   nonOscResubmitDelayMs?: number;
@@ -272,7 +262,6 @@ export interface StartupCommandHoldDecisionInput {
 export type StartupCommandHoldDecision =
   | { action: 'wait' }
   | { action: 'resubmit'; reason: 'program-status-idle-parked' | 'screen-idle-parked'; attempt: number; maxAttempts: number }
-  | { action: 'resend'; reason: 'program-status-idle-empty'; attempt: number; maxAttempts: number }
   | { action: 'clear-parked'; reason: 'resubmits-exhausted' }
   | { action: 'skip'; reason: 'cleared-from-composer' | 'cleared-by-recovery' | 'unconfirmed-after-retry' | 'empty-hold-cap' }
   | { action: 'warn-stuck'; reason: 'resubmits-exhausted' };
@@ -284,7 +273,6 @@ export function decideStartupCommandHoldAction(
   input: StartupCommandHoldDecisionInput,
 ): StartupCommandHoldDecision {
   const maxResubmits = input.maxResubmits ?? STARTUP_CMD_MAX_RESUBMITS;
-  const maxResends = input.maxResends ?? STARTUP_CMD_MAX_RESENDS;
   const resubmitCooldownMs = input.resubmitCooldownMs ?? STARTUP_CMD_RESUBMIT_COOLDOWN_MS;
   const emptySettleMs = input.emptySettleMs ?? STARTUP_CMD_EMPTY_SETTLE_MS;
   const nonOscResubmitDelayMs = input.nonOscResubmitDelayMs ?? STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS;
@@ -358,12 +346,12 @@ export function decideStartupCommandHoldAction(
     return { action: 'skip', reason: 'cleared-by-recovery' };
   }
   const emptyForMs = input.nowMs - input.emptyComposerSinceMs;
-  // If we ourselves pressed submit or re-sent the command, an empty composer
-  // may mean the CLI just took the command and is writing its transcript record
-  // or opening a slow confirmation dialog. Wait out the full post-resubmit
-  // grace window unless a human explicitly cleared it in the Web terminal
-  // WITHOUT pressing Enter afterwards.
-  const lastActionAtMs = Math.max(input.lastResubmitAtMs, input.lastResendAtMs);
+  // If we ourselves pressed submit, an empty composer may mean the CLI just
+  // took the command and is writing its transcript record or opening a slow
+  // confirmation dialog. Wait out the full post-resubmit grace window unless
+  // a human explicitly cleared it in the Web terminal WITHOUT pressing Enter
+  // afterwards.
+  const lastActionAtMs = input.lastResubmitAtMs;
   if (lastActionAtMs > 0) {
     if (input.webInputChangedSinceLastAction && !webSubmitChangedSinceLastAction) {
       return { action: 'skip', reason: 'cleared-from-composer' };
@@ -386,20 +374,16 @@ export function decideStartupCommandHoldAction(
     if (emptyForMs < postResubmitGraceMs) return { action: 'wait' };
     return { action: 'skip', reason: 'cleared-from-composer' };
   }
-  // Re-send once only when OSC 7501 actually transitioned busy/blocked -> idle
-  // after the command write (proving a blocked startup drop rather than a
-  // normal command waiting on a slow confirmation dialog).
-  if (input.programStatusIdleAfterBusy) {
-    if (input.resendAttempts < maxResends) {
-      return {
-        action: 'resend',
-        reason: 'program-status-idle-empty',
-        attempt: input.resendAttempts + 1,
-        maxAttempts: maxResends,
-      };
-    }
-    return { action: 'skip', reason: 'unconfirmed-after-retry' };
-  }
+  // The composer is empty with no observed park, no Web submit, and no action
+  // of ours. A late OSC busy/blocked -> idle edge here is ambiguous: it can be
+  // the startup load finishing after the initial write was dropped while the
+  // CLI was blocked, OR the startup command's own accepted turn completing
+  // while its execution record is missing, delayed, or unreadable. Re-typing
+  // the full command would break at-most-once for non-idempotent startup
+  // commands (/clear, /compact, ...) and could duplicate side effects, so this
+  // state NEVER triggers a replay. The bounded empty-composer cap releases the
+  // queue with a skip notice instead; a real confirmation dialog flips the
+  // classification to dialog-blocking and resets the empty timer first.
   if (input.nowMs - input.heldSinceMs >= emptyHoldCapMs) {
     return { action: 'skip', reason: 'empty-hold-cap' };
   }

@@ -343,7 +343,6 @@ describe('decideStartupCommandHoldAction', () => {
     sawCommandInComposer: true,
     programStatusActive: true,
     programStatusIdleObserved: false,
-    programStatusIdleAfterBusy: false,
     webInputChanged: false,
     webSubmitChanged: false,
     webInputChangedSinceLastAction: false,
@@ -352,8 +351,6 @@ describe('decideStartupCommandHoldAction', () => {
     emptyComposerSinceMs: 0,
     resubmitAttempts: 0,
     lastResubmitAtMs: 0,
-    resendAttempts: 0,
-    lastResendAtMs: 0,
     clearAttempted: false,
     clearAttemptedAtMs: 0,
     stuckNoticeSent: false,
@@ -366,7 +363,6 @@ describe('decideStartupCommandHoldAction', () => {
         ...base,
         composerState,
         programStatusIdleObserved: true,
-        programStatusIdleAfterBusy: true,
         nowMs: 200_000,
       })).toEqual({ action: 'wait' });
     }
@@ -615,32 +611,31 @@ describe('decideStartupCommandHoldAction', () => {
     })).toEqual({ action: 'wait' });
   });
 
-  it('re-sends on empty composer only after an actual busy->idle OSC transition, and honors empty-hold cap without racing 24s dialogs', () => {
-    // Plain idle without prior busy (e.g. command submitted while idle and waiting on 24s dialog) must NOT resend.
+  it('never replays a full command on an ambiguous empty composer; releases via the bounded empty-hold cap', () => {
+    // Empty composer with no observed park, no Web submit and no prior action
+    // of ours. A late OSC busy->idle edge here is equally consistent with the
+    // command's own accepted turn completing while its execution record is
+    // missing/unreadable; re-typing would double-execute non-idempotent
+    // startup commands. The state machine must wait, then skip at the cap.
     expect(decideStartupCommandHoldAction({
       ...base,
       composerState: 'composer-empty',
       sawCommandInComposer: false,
       programStatusIdleObserved: true,
-      programStatusIdleAfterBusy: false,
       nowMs: 25_000,
       emptyComposerSinceMs: 21_000,
     })).toEqual({ action: 'wait' });
 
-    // Actual busy/blocked -> idle transition on empty composer re-sends once.
     expect(decideStartupCommandHoldAction({
       ...base,
       composerState: 'composer-empty',
       sawCommandInComposer: false,
       programStatusIdleObserved: true,
-      programStatusIdleAfterBusy: true,
-      nowMs: 25_000,
-      emptyComposerSinceMs: 21_000,
+      nowMs: 80_000,
+      emptyComposerSinceMs: 20_000,
     })).toEqual({
-      action: 'resend',
-      reason: 'program-status-idle-empty',
-      attempt: 1,
-      maxAttempts: 1,
+      action: 'skip',
+      reason: 'empty-hold-cap',
     });
 
     // Non-OSC empty composer at 4s into hold keeps waiting for late confirmation dialogs; releases at 60s cap.
