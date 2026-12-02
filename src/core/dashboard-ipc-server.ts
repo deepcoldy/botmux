@@ -94,7 +94,7 @@ import { createServer, type IncomingMessage, type ServerResponse, type Server } 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { accessSync, constants as fsConstants, createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { hostDnsServers, networkPolicyWarnings, proxyEnvKeys } from './sandbox-network-policy.js';
 import { join, resolve as resolvePath } from 'node:path';
 import { updateDispatchRegistry } from './dispatch-registry.js';
@@ -133,6 +133,11 @@ import {
   isConfigurableReasoningCliId,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
+import {
+  formatClearedRemoteRunnerOptions,
+  unsupportedRemoteRunnerModelOptions,
+  type RemoteRunnerModelOptions,
+} from '../services/remote-runner-model-options.js';
 import { isCodexServiceTier, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { catalogExecutableIdentity, loadCodexServiceTierCatalog, validateCodexServiceTier } from '../services/codex-service-tier-catalog.js';
 import { botOneShotProbeEnv, sessionNetworkPolicyEnvView } from './session-env-resolve.js';
@@ -722,7 +727,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { missingManagedToolsAdvisory, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
@@ -13955,6 +13960,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       nextNativeSubagentRuntimeState?: NativeSubagentRuntimeConfigState;
       nextTraexAutoModel?: BotConfig['traexAutoModel'];
       nextCodexRpcInput?: boolean;
+      remoteCleared?: RemoteRunnerModelOptions;
     }>(larkAppId, async (entry) => {
       const runtimeFieldPresent = Object.prototype.hasOwnProperty.call(body, 'cliRuntime');
       const currentSelectionKey = selectionKeyForBot(entry.cliId, entry.wrapperCli, entry.cliLaunchMode);
@@ -14098,12 +14104,12 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         ? entry.modelBackendVariant
         : undefined;
       const entryUsesBackendVariantCli = isBackendVariantCliId(entry.cliId);
-      const nextModelBackendVariant = supportsModelBackendVariant
+      let nextModelBackendVariant = supportsModelBackendVariant
         ? (modelBackendVariantFieldPresent
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
-      const nextReasoningEffort = supportsReasoningEffort
+      let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
       let fixedTraexEfforts: string[] | undefined;
@@ -14151,6 +14157,20 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }
+      const remoteCleared = selected.cliId === 'remote-runner'
+        ? unsupportedRemoteRunnerModelOptions(model || undefined, {
+            modelBackendVariant: nextModelBackendVariant,
+            reasoningEffort: nextReasoningEffort,
+          })
+        : {};
+      if (remoteCleared.modelBackendVariant && modelBackendVariantFieldPresent) {
+        return { write: false, result: { error: 'model_backend_variant_not_supported_by_model' } };
+      }
+      if (remoteCleared.reasoningEffort && reasoningEffortFieldPresent && reasoningEffort) {
+        return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
+      }
+      if (remoteCleared.modelBackendVariant) nextModelBackendVariant = undefined;
+      if (remoteCleared.reasoningEffort) nextReasoningEffort = undefined;
       const nextServiceTier = supportsServiceTier
         ? (serviceTierFieldPresent ? serviceTier ?? undefined : entry.serviceTier)
         : undefined;
@@ -14197,6 +14217,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (reasoningEffort) entry.reasoningEffort = reasoningEffort;
         else delete entry.reasoningEffort;
       }
+      if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
+      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
@@ -14256,7 +14278,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // turn）。手动的 pty/tmux/herdr/zellij override 不受影响（它们不是远端后端）。
         delete entry.backendType;
       }
-      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput } };
+      return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
     if (r.result.error) {
@@ -14273,7 +14295,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         error: r.result.error,
         message: r.result.message ?? (r.result.error === 'reasoning_effort_not_supported_by_model'
           ? `模型 ${model || '（Agent 默认模型）'} 不支持当前思考强度`
-          : r.result.error),
+          : r.result.error === 'model_backend_variant_not_supported_by_model'
+            ? `模型 ${model || '（Agent 默认模型）'} 不支持所选后端档位`
+            : r.result.error),
       });
     }
 
@@ -14343,6 +14367,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       model: model || null,
       modelBackendVariant: supportsModelBackendVariant ? bot.config.modelBackendVariant ?? null : null,
       reasoningEffort: supportsReasoningEffort ? bot.config.reasoningEffort ?? null : null,
+      ...(formatClearedRemoteRunnerOptions(r.result.remoteCleared) ? { cleared: r.result.remoteCleared } : {}),
       codexProfile: bot.config.codexProfile ?? null,
       serviceTier: supportsServiceTier ? bot.config.serviceTier ?? null : null,
       nativeSubagentRuntime: bot.config.nativeSubagentRuntime ?? null,
@@ -15242,6 +15267,18 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
     // people's token files unreadable; scratch isolates writes only.
     const protection = tokenStoreProtection(effectiveBotSandboxMode(cfg));
     const mcpAdvisory = credentialBearingMcpAdvisory(scanCredentialBearingMcpServers());
+    const extraPresentTools = new Set<TriggerUserAuthTool>();
+    if (bytecloudBrokerEnabled(policy)) {
+      const cliEntrypoint = readGlobalConfig().bytedcliBroker?.cliEntrypoint;
+      if (cliEntrypoint) {
+        try {
+          accessSync(cliEntrypoint, fsConstants.X_OK);
+          extraPresentTools.add('bytedcli');
+        } catch { /* configured broker entrypoint is not executable */ }
+      }
+    }
+    const effectiveToolPath = typeof cfg.env?.PATH === 'string' && cfg.env.PATH.trim() ? cfg.env.PATH : process.env.PATH;
+    const missingManaged = missingManagedToolsAdvisory(policy, effectiveToolPath, extraPresentTools);
     // Platform-backed source: tell the UI whether this machine is bound so the
     // picker can say what `auto` / `platform` will actually do here.
     const platformUrl = platformCredentialsUrl();
@@ -15274,6 +15311,10 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
       tokenStoreEnforced: protection.enforced,
       ...(protection.advisory ? { tokenStoreAdvisory: protection.advisory } : {}),
       ...(mcpAdvisory ? { mcpAdvisory } : {}),
+      ...(missingManaged.missingTools.length ? {
+        missingManagedTools: missingManaged.missingTools,
+        missingToolsAdvisory: missingManaged.advisory,
+      } : {}),
       ...(user ? { user } : {}),
     });
   } catch (e: any) {
