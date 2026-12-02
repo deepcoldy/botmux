@@ -17,7 +17,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 import { getBot, registerBot, loadBotConfigs } from '../src/bot-registry.js';
 import {
-  canOperate, canTalk, evaluateBotTalk, evaluateTalk, isTrustedSameOwnerSiblingBot, isVerifiedLocalSiblingBot,
+  canOperate, canTalk, canRunAuthenticatedLocalBotDaemonCommand, evaluateBotTalk, evaluateTalk, isTrustedSameOwnerSiblingBot, isVerifiedLocalSiblingBot,
   learnSameOwnerSiblingCrossRef, trustsSameOwnerSiblingApp,
 } from '../src/im/lark/event-dispatcher.js';
 import { ensureBotChatGrantMatrix } from '../src/cli/exact-chat-grant-client.js';
@@ -88,6 +88,23 @@ describe('same-owner sibling bot can operate', () => {
     expect(canOperate(RECV, 'oc_1', OTHER_OPEN, OTHER_UNION)).toBe(false);
     // 对话权不变：两个兄弟都能对话（cross-ref peer 腿）。
     expect(canTalk(RECV, 'oc_1', OTHER_OPEN)).toBe(true);
+  });
+
+  it('authenticated local IPC reuses the same target-owned union trust without caller testimony', () => {
+    // /restart isolates the same-owner operate leg from the narrow /repo
+    // sibling exception. The production topicStart call uses /repo below.
+    expect(canRunAuthenticatedLocalBotDaemonCommand({
+      larkAppId: RECV, chatId: 'oc_1', senderOpenId: SIB_OPEN,
+      senderAppId: SIB, cmd: '/restart', chatType: 'group',
+    })).toBe(true);
+    expect(canRunAuthenticatedLocalBotDaemonCommand({
+      larkAppId: RECV, chatId: 'oc_1', senderOpenId: OTHER_OPEN,
+      senderAppId: OTHER, cmd: '/restart', chatType: 'group',
+    })).toBe(false);
+    expect(canRunAuthenticatedLocalBotDaemonCommand({
+      larkAppId: RECV, chatId: 'oc_1', senderOpenId: SIB_OPEN,
+      senderAppId: SIB, cmd: '/repo', chatType: 'group',
+    })).toBe(true);
   });
 
   it('a bot whose display name matches a sibling but whose identity is another app is not trusted', () => {

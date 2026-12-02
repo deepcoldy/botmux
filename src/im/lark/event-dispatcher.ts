@@ -3347,6 +3347,32 @@ export function canRunDaemonCommand(
 }
 
 /**
+ * Daemon-command authorization for an authenticated same-host bot IPC call.
+ * The transport has already authenticated senderAppId; the sender union is
+ * read from the target-side learned record, never accepted as request
+ * testimony, and must resolve back to that exact configured sibling app.
+ * This is the IPC counterpart of Lark's event-stamped bot union identity.
+ */
+export function canRunAuthenticatedLocalBotDaemonCommand(input: {
+  larkAppId: string;
+  chatId: string;
+  senderOpenId: string;
+  senderAppId: string;
+  cmd: string;
+  chatType?: 'p2p' | 'group';
+}): boolean {
+  const recordedUnionId = getBotUnionId(config.session.dataDir, input.senderAppId);
+  const sibling = resolveLocalSiblingBotByUnionId(
+    config.session.dataDir, input.larkAppId, recordedUnionId,
+  );
+  const senderUnionId = sibling?.larkAppId === input.senderAppId ? recordedUnionId : undefined;
+  return canRunDaemonCommand(
+    input.larkAppId, input.chatId, input.senderOpenId, senderUnionId, input.cmd,
+    undefined, input.chatType, true, senderUnionId !== undefined, input.senderAppId,
+  );
+}
+
+/**
  * 真人在群里打 daemon 命令 `cmd` 能不能执行——daemon.ts 两条路由对真人依次过的两道闸：
  * 先 `restrictGrantCommands` 的授权用户限制（grantRestrictedSlashCommandText 同一判定），
  * 再 {@link canRunDaemonCommand}（真人：无 union 信任腿、不是 bot 发送方）。

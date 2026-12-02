@@ -14,6 +14,7 @@ import {
 } from '../src/core/dispatch-launch-contract.js';
 import { createDispatchLaunchAdmissionStore } from '../src/core/dispatch-launch-admission-store.js';
 import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
+import { createDispatchLaunchSourceCoordinator } from '../src/core/dispatch-launch-source.js';
 import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
 
 const DISPATCH_ID = `dl_${'1'.repeat(32)}`;
@@ -139,8 +140,99 @@ describe('dispatch launch target coordinator', () => {
     effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
     await coordinator.prepare(req);
     await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
-    expect(await coordinator.start(start)).toMatchObject({ ok: false, errorCode: 'DELIVERY_UNKNOWN' });
+    expect(await coordinator.start(start)).toMatchObject({
+      ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
+    });
     expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['start', 'recover'] as const)(
+    'settles an expired topic attempt as delivery unknown through %s without revalidation', async mode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, effects, now } = setup(check);
+      effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+      await coordinator.prepare(req);
+      await expect(coordinator.start(start)).rejects.toThrow('lost acknowledgement');
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'starting', kickoffTurnId: 'source-turn' });
+
+      now.mockReturnValue(new Date('2026-09-03T11:00:01.000Z'));
+      check.mockResolvedValue({ ok: false, errorCode: 'POLICY_DENIED', message: 'revoked' });
+      if (mode === 'start') await coordinator.start(start);
+      else await coordinator.recover();
+
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN', kickoffTurnId: 'source-turn',
+      });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(effects.worker).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['start', 'recover'] as const)(
+    'finishes a durable worker generation through %s even after expiry and directory revocation', async mode => {
+      const { req, start } = topicRequest();
+      const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+      const { coordinator, operationStore, effects, now } = setup(check);
+      const transition = operationStore.transition.bind(operationStore);
+      let crash = true;
+      vi.spyOn(operationStore, 'transition').mockImplementation(input => {
+        if (crash && input.next.state === 'awaiting_proof') {
+          crash = false;
+          throw new Error('crash after worker generation checkpoint');
+        }
+        return transition(input);
+      });
+      await coordinator.prepare(req);
+      await expect(coordinator.start(start)).rejects.toThrow('crash after worker generation checkpoint');
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'starting', kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+
+      now.mockReturnValue(new Date('2026-09-03T11:00:01.000Z'));
+      check.mockResolvedValue({ ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'range removed' });
+      if (mode === 'start') await coordinator.start(start);
+      else await coordinator.recover();
+
+      expect(operationStore.get(DISPATCH_ID)).toMatchObject({
+        state: 'awaiting_proof', kickoffTurnId: 'source-turn', workerGeneration: 1,
+      });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(effects.worker).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('persists delivery unknown through both source and target stores on the first reconciled retry', async () => {
+    const { req } = topicRequest();
+    const target = setup(async () => ({ ok: true, workingDir: '/canonical/b' }));
+    target.effects.worker.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    const sourceStore = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const source = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store: sourceStore,
+      targetDaemon: {
+        larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43),
+        dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1',
+      },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async input => {
+        const result = input.action === 'prepare'
+          ? await target.coordinator.prepare(input.body as DispatchLaunchPrepareRequestV1)
+          : await target.coordinator.start(input.body as Parameters<typeof target.coordinator.start>[0]);
+        return { ok: true, status: 200, bodyRaw: JSON.stringify(result) };
+      },
+    });
+    expect((await source.prepare(req)).ok).toBe(true);
+    await expect(source.start(DISPATCH_ID)).rejects.toThrow('lost acknowledgement');
+    expect(sourceStore.get(DISPATCH_ID)?.state).toBe('starting');
+
+    expect(await source.start(DISPATCH_ID)).toMatchObject({
+      ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' },
+    });
+    expect(sourceStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
+    expect(target.operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown' });
+    expect(target.effects.worker).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed before admission when target policy denies the source', async () => {

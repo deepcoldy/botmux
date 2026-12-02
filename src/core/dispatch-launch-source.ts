@@ -14,7 +14,7 @@ import type { OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 export interface DispatchLaunchSourceDependencies {
   sourceLarkAppId: string;
   store: DispatchLaunchOperationStore;
-  targetDaemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol'>;
+  targetDaemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchLaunchTopicStartProtocol'>;
   now(): Date;
   request?(input: Parameters<typeof requestDispatchLaunchIpc>[0]): Promise<DispatchLaunchIpcResponse>;
 }
@@ -26,8 +26,12 @@ function decodeResponse(response: DispatchLaunchIpcResponse):
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid dispatch launch IPC response');
   const value = raw as Record<string, unknown>;
   if (value.ok === true) return { ok: true, operation: parseDispatchLaunchOperation(value.operation) };
-  if (value.ok === false && typeof value.errorCode === 'string' && typeof value.message === 'string') {
-    return value as unknown as DispatchLaunchFailure;
+  if (value.ok === false && typeof value.errorCode === 'string') {
+    // Older target daemons returned only errorCode for malformed or
+    // unsupported requests. Preserve that refusal instead of rejecting the
+    // response envelope and stranding the source in a recoverable state.
+    const message = typeof value.message === 'string' ? value.message : value.errorCode;
+    return { ...value, message } as unknown as DispatchLaunchFailure;
   }
   throw new Error('invalid dispatch launch IPC response');
 }
@@ -51,6 +55,9 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
     }
     if (deps.targetDaemon.dispatchLaunchIpcProtocol !== 'v1' || !deps.targetDaemon.bootInstanceId) {
       throw new Error('dispatch launch target does not advertise IPC v1');
+    }
+    if (request.kickoff.payload.topicStart && deps.targetDaemon.dispatchLaunchTopicStartProtocol !== 'v1') {
+      throw new Error('dispatch launch target does not advertise topic-start IPC v1');
     }
   };
   const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => ({

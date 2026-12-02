@@ -244,14 +244,30 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (!operation) return fail('OPERATION_NOT_FOUND', 'operation does not exist');
     if (terminal(operation) || operation.state === 'awaiting_proof') return { ok: true, operation };
     if (operation.state !== 'prepared' && operation.state !== 'starting') return fail('OPERATION_CONFLICT', `operation is ${operation.state}`);
-    if (expired(operation, deps.now())) {
-      operation = failOperation(operation, 'OPERATION_EXPIRED');
-      return { ok: true, operation };
-    }
     if (request.kickoffDigest !== operation.kickoff.digest
         || request.policyDigest !== operation.launchIdentity.policyDigest
         || request.launchIdentityDigest !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
       return fail('OPERATION_CONFLICT', 'start request does not match prepared operation');
+    }
+    // A durable worker checkpoint is evidence about an external effect, not a
+    // fresh authorization request. Settle it before expiry, live identity, or
+    // topic/directory revalidation can rewrite that history. Without a worker
+    // generation the first topic kickoff may have been accepted, so its exact
+    // delivery state is unknowable and it must never be injected again.
+    if (operation.state === 'starting' && operation.kickoff.payload.topicStart && operation.kickoffTurnId) {
+      if (!operation.workerGeneration) {
+        operation = failOperation(operation, 'DELIVERY_UNKNOWN');
+        return { ok: true, operation };
+      }
+      operation = deps.operationStore.transition({
+        dispatchId: operation.dispatchId, expectedState: 'starting',
+        next: { ...operation, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
+      });
+      return { ok: true, operation };
+    }
+    if (expired(operation, deps.now())) {
+      operation = failOperation(operation, 'OPERATION_EXPIRED');
+      return { ok: true, operation };
     }
     let currentIdentity: DispatchLaunchIdentityV1;
     try { currentIdentity = deps.resolveIdentity(); } catch { return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable'); }
@@ -318,8 +334,8 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       // stopped. Once attempted, a topic kickoff must never be injected again.
       if (starting.kickoff.payload.topicStart) {
         if (starting.kickoffTurnId) {
-          failOperation(starting, 'DELIVERY_UNKNOWN');
-          return fail('DELIVERY_UNKNOWN', 'topic kickoff was already attempted');
+          operation = failOperation(starting, 'DELIVERY_UNKNOWN');
+          return { ok: true, operation };
         }
         starting = deps.operationStore.transition({
           dispatchId: starting.dispatchId, expectedState: 'starting',
@@ -368,10 +384,6 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
   const recover = async (): Promise<void> => {
     for (const operation of deps.operationStore.listRecoverable()) {
       try {
-        if (expired(operation, deps.now())) {
-          failOperation(operation, 'OPERATION_EXPIRED');
-          continue;
-        }
         if (operation.state === 'created' || operation.state === 'preparing') {
           const result = await prepare({
             schemaVersion: 1,
