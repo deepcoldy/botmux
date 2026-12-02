@@ -13,15 +13,12 @@ import { tmpdir } from 'node:os';
 
 let tempDir: string; // botmux home root; dataDir = <tempDir>/data
 
-// The helper resolves its data dir from SESSION_DATA_DIR, and schedule-store
-// reads config.session.dataDir — point both at our temp tree. The store's
-// per-bot path is dirname(dataDir)/bots/<appId>/schedules.json.
-vi.mock('../src/config.js', () => ({
-  config: { session: { get dataDir() { return join(tempDir, 'data'); } } },
-}));
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
+import * as scheduleCleanupHelper from './e2e-browser/schedule-cleanup.js';
 
 const BOT_A = 'cli_bota00000000001';
 const BOT_B = 'cli_botb00000000002';
@@ -43,18 +40,18 @@ function seedTask(appId: string, id: string, name: string, extra: Record<string,
 }
 
 async function freshHelper() {
-  vi.resetModules();
-  process.env.SESSION_DATA_DIR = join(tempDir, 'data');
-  return import('./e2e-browser/schedule-cleanup.js');
+  scheduleStore.__resetScheduleStoreForTest();
+  return scheduleCleanupHelper;
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'sched-cleanup-'));
   mkdirSync(join(tempDir, 'data'), { recursive: true });
-  process.env.SESSION_DATA_DIR = join(tempDir, 'data');
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 afterEach(() => {
-  delete process.env.SESSION_DATA_DIR;
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 

@@ -11,8 +11,9 @@
  * Confirmation does NOT trust the cache: a live pane may have exited between
  * render and click, so the card-handler re-discovers and re-validates the
  * chosen target before committing (mirrors the legacy adopt_select path). The
- * resume confirm only borrows the snapshot's live session ids, so its re-query
- * hides the same live duplicates the rendered card hid.
+ * resume confirm borrows the snapshot's live session ids for its re-discovery
+ * (an ID-targeted query for AtomCode), so the exclusion set matches the one the
+ * rendered card used.
  */
 import type { DaemonSession } from '../core/types.js';
 import type { AdoptableSession } from '../core/session-discovery.js';
@@ -39,6 +40,10 @@ export interface CollectAdoptCandidatesOptions {
   /** Effective bot env for adapters whose on-disk session store relocates with
    *  per-bot env (for example `ATOMCODE_HOME`). */
   botEnv?: NodeJS.ProcessEnv;
+  /** Exact session target for direct `/adopt <id>` lookup. Forwarded to
+   *  `discoverResumable` so adapters that support ID-targeted lookup avoid a
+   *  full on-disk store scan before matching the target. */
+  targetId?: string;
   /** Live-name enrichment, injectable for tests. */
   enrichLive?: (
     sessions: LiveAdoptableSession[],
@@ -51,9 +56,10 @@ export interface AdoptCandidates {
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
   resumeLimit: number;
-  /** Live-pane session ids passed as `extraExclude` to the first resume discovery;
-   *  callers doing a later precise re-query (e.g. `/adopt <id>` beyond the cap)
-   *  must reuse this exact set so a running pane is not re-imported as history. */
+  /** Live-pane session ids used as `extraExclude` for the resume discovery
+   *  inside collection (including the single targeted `/adopt <id>` query), so
+   *  a running pane is not re-imported as history. The adopt-confirm card
+   *  re-discovery borrows the same set from the cached snapshot. */
   liveSessionIds: Set<string>;
 }
 
@@ -79,6 +85,7 @@ export async function collectAdoptCandidates(
     limit?: number,
     extraExclude?: ReadonlySet<string>,
     botEnv?: NodeJS.ProcessEnv,
+    targetId?: string,
   ) => Promise<ResumableSession[]>,
   resumeLimit: number,
   /** Exact live-process identity asserted only by a structured cliRuntime.
@@ -127,9 +134,11 @@ export async function collectAdoptCandidates(
   const enriched = enrichLive(sessions, { deadlineMs: options.deadlineMs });
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
-    ? options.botEnv
-      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
-      : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
+    ? options.targetId !== undefined
+      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      : options.botEnv
+        ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
   return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
 }
