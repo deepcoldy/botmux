@@ -51,6 +51,8 @@ const mocks = vi.hoisted(() => {
     )),
     forkWorker: vi.fn(),
     sendWorkerInput: vi.fn(() => true),
+    buildNewTopicCliInput: vi.fn(),
+    registerOncallTurn: vi.fn(),
     updateSession: vi.fn(),
     createSession: vi.fn((chatId: string, rootMessageId: string, title: string, chatType?: 'group' | 'p2p') => ({
       sessionId: `sess-fake-${++seq}`,
@@ -98,7 +100,22 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 // assertions below observe the actual opening bytes.
 vi.mock('../src/core/session-manager.js', async () => {
   const actual = await vi.importActual<any>('../src/core/session-manager.js');
-  return { ...actual, downloadResources: (...args: any[]) => mocks.downloadResources(...args) };
+  mocks.buildNewTopicCliInput.mockImplementation(actual.buildNewTopicCliInput);
+  return {
+    ...actual,
+    buildNewTopicCliInput: (...args: any[]) => mocks.buildNewTopicCliInput(...args),
+    downloadResources: (...args: any[]) => mocks.downloadResources(...args),
+  };
+});
+
+vi.mock('../src/services/oncall-group-store.js', async () => {
+  const actual = await vi.importActual<any>('../src/services/oncall-group-store.js');
+  return {
+    ...actual,
+    OncallGroupStore: class extends actual.OncallGroupStore {
+      registerTurn(...args: any[]) { return mocks.registerOncallTurn(...args); }
+    },
+  };
 });
 
 vi.mock('../src/core/worker-pool.js', async () => {
@@ -116,7 +133,7 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: (...args: any[]) => preflightMock(...args),
 }));
 
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { CliId } from '../src/adapters/cli/types.js';
@@ -128,6 +145,10 @@ import {
   __testOnly_handleThreadReply as handleThreadReply,
   __testOnly_computeCodexAppSteerable as computeCodexAppSteerable,
 } from '../src/daemon.js';
+import { commitRepoSelection } from '../src/im/lark/card-handler.js';
+import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
+import { issueCardClickTurn } from '../src/services/card-click-turn.js';
+import { cardClickTurnSecret } from '../src/services/card-click-turn-secret.js';
 
 const APP = 'initial_turn_app';
 const CHAT = 'oc_initial_turn_chat';
@@ -294,6 +315,119 @@ describe('empty-started session — first real business turn must use the new-to
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it('/cli followed by a buffered /repo opening delivers routing and once role exactly once', async () => {
+    const anchor = 'om_cli_buffered_repo_root';
+    const ds = seedEmptyStarted(anchor, { live: false, pending: false });
+    ds.pendingRepo = true;
+    ds.pendingPrompt = 'Buffered first business task';
+    ds.pendingTurnId = 'om_buffered_first_after_cli';
+    writeRoleFile(APP, CHAT, 'ONCE_ROLE_MUST_NOT_REPEAT');
+    writeRoleInjectMode(APP, CHAT, 'once');
+
+    await handleThreadReply(makeEventData('om_buffered_select_cli', '/cli codex', anchor), makeCtx(anchor, 'om_buffered_select_cli'));
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    await handleThreadReply(makeEventData('om_buffered_commit_repo', '/repo', anchor), makeCtx(anchor, 'om_buffered_commit_repo'));
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const opening = forkInputs()[0]!.content;
+    expect(opening).toContain('Buffered first business task');
+    expect(opening).toContain('<botmux_routing>');
+    expect(opening).toContain('ONCE_ROLE_MUST_NOT_REPEAT');
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+
+    ds.worker = { killed: false, send: vi.fn() };
+    await handleThreadReply(makeEventData('om_after_buffered_opening', 'plain follow-up', anchor), makeCtx(anchor, 'om_after_buffered_opening'));
+    expect(liveInputs()).toHaveLength(1);
+    expect(liveInputs()[0]!.content).toContain('<botmux_reminder>');
+    expect(liveInputs()[0]!.content).not.toContain('<botmux_routing>');
+    expect(liveInputs()[0]!.content).not.toContain('ONCE_ROLE_MUST_NOT_REPEAT');
+  });
+
+  it('/cli followed by repo-card commit also leaves a plain follow-up without repeating once role', async () => {
+    const anchor = 'om_cli_card_repo_root';
+    const ds = seedEmptyStarted(anchor, { live: false, pending: false });
+    ds.pendingRepo = true;
+    ds.pendingPrompt = 'Card buffered first task';
+    ds.pendingTurnId = 'om_card_buffered_first_after_cli';
+    writeRoleFile(APP, CHAT, 'CARD_ONCE_ROLE_MUST_NOT_REPEAT');
+    writeRoleInjectMode(APP, CHAT, 'once');
+
+    await handleThreadReply(makeEventData('om_card_select_cli', '/cli codex', anchor), makeCtx(anchor, 'om_card_select_cli'));
+    await expect(commitRepoSelection({
+      ds,
+      rootId: anchor,
+      larkAppId: APP,
+      operatorOpenId: OWNER,
+      activeSessions,
+      sessionReply: async () => 'om_reply',
+    }, '/tmp', 'tmp')).resolves.toBe(true);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const opening = forkInputs()[0]!.content;
+    expect(opening).toContain('<botmux_routing>');
+    expect(opening).toContain('CARD_ONCE_ROLE_MUST_NOT_REPEAT');
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+
+    ds.worker = { killed: false, send: vi.fn() };
+    await handleThreadReply(makeEventData('om_after_card_opening', 'card follow-up', anchor), makeCtx(anchor, 'om_after_card_opening'));
+    expect(liveInputs()).toHaveLength(1);
+    expect(liveInputs()[0]!.content).toContain('<botmux_reminder>');
+    expect(liveInputs()[0]!.content).not.toContain('<botmux_routing>');
+    expect(liveInputs()[0]!.content).not.toContain('CARD_ONCE_ROLE_MUST_NOT_REPEAT');
+  });
+
+  it('/cli followed by accepted card-click delivers one opening then a plain once-role-free follow-up', async () => {
+    const anchor = 'om_cli_card_click_root';
+    const ds = seedEmptyStarted(anchor, { live: false, pending: false });
+    writeRoleFile(APP, CHAT, 'CLICK_ONCE_ROLE_MUST_NOT_REPEAT');
+    writeRoleInjectMode(APP, CHAT, 'once');
+    await handleThreadReply(makeEventData('om_click_select_cli', '/cli codex', anchor), makeCtx(anchor, 'om_click_select_cli'));
+
+    const binder = createCardClickTurnBinder({
+      activeSessions,
+      dataDir: () => home,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId,
+        requestLarkAppId: APP,
+        senderType: 'user' as const,
+      }),
+    });
+    const issued = issueCardClickTurn({
+      secret: cardClickTurnSecret(home, APP),
+      larkAppId: APP,
+      prompt: 'Card click first task',
+      sessionId: ds.session.sessionId,
+      chatType: 'group',
+      now: Date.now(),
+      nonce: 'nonce-cli-first-card-opening',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const accepted = await binder.accept({
+      larkAppId: APP,
+      operatorOpenId: OWNER,
+      payload: issued.payload,
+      sig: issued.sig,
+    });
+    expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: true, turnId: expect.any(String) });
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const opening = forkInputs()[0]!.content;
+    expect(opening).toContain('<botmux_routing>');
+    expect(opening).toContain('CLICK_ONCE_ROLE_MUST_NOT_REPEAT');
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+
+    ds.worker = { killed: false, send: vi.fn() };
+    await handleThreadReply(makeEventData('om_after_click_opening', 'click follow-up', anchor), makeCtx(anchor, 'om_after_click_opening'));
+    expect(liveInputs()).toHaveLength(1);
+    expect(liveInputs()[0]!.content).toContain('<botmux_reminder>');
+    expect(liveInputs()[0]!.content).not.toContain('<botmux_routing>');
+    expect(liveInputs()[0]!.content).not.toContain('CLICK_ONCE_ROLE_MUST_NOT_REPEAT');
   });
 
   // ─── live worker ────────────────────────────────────────────────────────────
@@ -942,6 +1076,41 @@ describe('empty-started session — first real business turn must use the new-to
   });
 
   // ─── failure handling ───────────────────────────────────────────────────────
+
+  it.each([
+    { label: 'live builder', live: true, failure: 'builder' as const },
+    { label: 'live acknowledgement', live: true, failure: 'ack' as const },
+    { label: 'cold builder', live: false, failure: 'builder' as const },
+    { label: 'cold acknowledgement', live: false, failure: 'ack' as const },
+  ])('$label failure returns the opening marker and the retry still opens', async ({ live, failure }) => {
+    const anchor = `om_${live ? 'live' : 'cold'}_${failure}_failure_root`;
+    const ds = seedEmptyStarted(anchor, { live });
+    const expectedError = failure === 'builder' ? 'opening builder failure' : 'opening acknowledgement failure';
+    if (failure === 'builder') {
+      mocks.buildNewTopicCliInput.mockImplementationOnce(() => { throw new Error(expectedError); });
+    } else {
+      getBot(APP).config.oncallGroup = { chatIds: [CHAT] } as any;
+      mocks.registerOncallTurn.mockImplementationOnce(() => { throw new Error(expectedError); });
+    }
+
+    await expect(handleThreadReply(
+      makeEventData(`om_${live ? 'live' : 'cold'}_${failure}_first`, 'first task', anchor),
+      makeCtx(anchor, `om_${live ? 'live' : 'cold'}_${failure}_first`),
+    )).rejects.toThrow(expectedError);
+    getBot(APP).config.oncallGroup = undefined;
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(ds.session.initialUserTurnPending).toBe(true);
+
+    await handleThreadReply(
+      makeEventData(`om_${live ? 'live' : 'cold'}_${failure}_retry`, 'retry task', anchor),
+      makeCtx(anchor, `om_${live ? 'live' : 'cold'}_${failure}_retry`),
+    );
+    const retry = live ? liveInputs()[0]!.content : forkInputs()[0]!.content;
+    expect(retry).toContain('<botmux_routing>');
+    expect(retry).toContain('retry task');
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+  });
 
   it('a rejected live send restores the pending opening for the next message', async () => {
     const anchor = 'om_reject_root';

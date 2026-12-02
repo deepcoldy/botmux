@@ -33207,6 +33207,16 @@ async function handleThreadReplyAdmitted(
   let initialStartClaimToken: string | undefined;
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
+  // The opening marker has a separate one-shot lifetime from the route gate.
+  // Keep its lease until an actual worker/durable queue accepts the turn; the
+  // outer finally below covers builder/ack failures and every silent early return.
+  let initialUserTurnClaimed = false;
+  const acceptClaimedInitialUserTurn = (): void => { initialUserTurnClaimed = false; };
+  const releaseClaimedInitialUserTurn = (): void => {
+    if (!initialUserTurnClaimed || !ds) return;
+    releaseInitialUserTurn(ds);
+    initialUserTurnClaimed = false;
+  };
   const tryAcquireInitialStartClaim = (): void => {
     if (initialStartClaimToken
       || !ds
@@ -34120,6 +34130,7 @@ async function handleThreadReplyAdmitted(
     if (!isBridge) await resolveSoloSessionForTurn(ds, ctxChatType, turnSender);
     if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
     const openingTurn = wantsOpening && claimInitialUserTurn(ds);
+    initialUserTurnClaimed = openingTurn;
     const traexRpcContext = traexRpcContextForSession(ds, effectiveCliId);
     const cliInput = isBridge
       ? { content: buildGroupContextBridgeInput(promptContent, ds.session.sessionId, {
@@ -34228,6 +34239,8 @@ async function handleThreadReplyAdmitted(
         resume: ds.hasHistory,
         ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
       });
+      // The exact opening payload is now owned by the durable principal-lane FIFO.
+      acceptClaimedInitialUserTurn();
       markIngressAdmitted(ctx);
       if (!ds.principalLaneRunningTurn && !ds.activeInteractiveTurn) {
         driveNextPrincipalLaneTurn(ds);
@@ -34255,6 +34268,8 @@ async function handleThreadReplyAdmitted(
           resume: ds.hasHistory,
         });
         if (xpiAdmission.kind === 'queued') {
+          // The durable FIFO owns the exact opening; do not resurrect it.
+          acceptClaimedInitialUserTurn();
           markIngressAdmitted(ctx);
           logger.info(
             `[${tag(ds)}] Queued turn ${parsed.messageId.slice(0, 12)} behind XPI shared-cwd admission`,
@@ -34295,6 +34310,9 @@ async function handleThreadReplyAdmitted(
       // next message's worker-null refork would read it as `hadPriorCliInput`
       // and wrongly `--resume` a CLI that never took a real turn.
       if (accepted) {
+        // The worker owns the opening now; later receipt/finalization failures
+        // must not resurrect it as a second opening.
+        acceptClaimedInitialUserTurn();
         // 消息已实际送入 live worker——之后的收尾失败不得再诱导重发。
         markDurablePrimaryInputReachedWorker(ctx);
         // steer 例外：目标轮次结束时会退回，只有提交回执才算接收。
@@ -34360,9 +34378,8 @@ async function handleThreadReplyAdmitted(
       }
     } finally {
       if (!accepted) rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
-      // The opening is one-shot: give it back when the worker died / refused,
-      // so the next message re-opens instead of silently losing the context.
-      if (openingTurn && !accepted) releaseInitialUserTurn(ds);
+      // A refused/dead worker leaves the opening lease owned by this handler;
+      // the function-wide finally returns it after XPI rollback completes.
     }
   } else {
     // Worker not running — re-fork with resume. This is a NEW turn, so drop
@@ -34608,6 +34625,7 @@ async function handleThreadReplyAdmitted(
     // its normal `--resume` instead of being cold-spawned over.
     const hadPriorCliInput = !!(ds.lastCliInput ?? ds.session.lastCliInput);
     const openingTurn = wantsOpening && claimInitialUserTurn(ds);
+    initialUserTurnClaimed = openingTurn;
     const openingResume = ds.hasHistory && !(openingTurn && !hadPriorCliInput);
     // 先选 builder：opening 轮用 buildNewTopicCliInput，非 opening 才 buildRefork。
     // 不能无条件先跑 buildRefork——它现在有副作用（写 follow-up sidecar），opening 时
@@ -34700,9 +34718,10 @@ async function handleThreadReplyAdmitted(
         resume: openingResume,
         ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
       });
+      // The durable FIFO owns this exact opening even if driving it later fails.
+      acceptClaimedInitialUserTurn();
       markIngressAdmitted(ctx);
       driveNextPrincipalLaneTurn(ds);
-      if (openingTurn) releaseInitialUserTurn(ds);
       return;
     }
     const reforkTurnId = queuedHasDurableTail
@@ -34719,7 +34738,7 @@ async function handleThreadReplyAdmitted(
         throw new Error('grouped XPI refork requires one exact interactive turn and trusted caller');
       }
       if (xpiSharedCwdUnavailableOrBusy(ds)) {
-        queueXpiSharedCwdTurn({
+        const queued = queueXpiSharedCwdTurn({
           ds,
           turnId: parsed.messageId,
           caller: threadTrustedCaller,
@@ -34728,8 +34747,9 @@ async function handleThreadReplyAdmitted(
           resume: openingResume,
           explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
+        if (queued.kind === 'queued') acceptClaimedInitialUserTurn();
         markIngressAdmitted(ctx);
-        if (openingTurn) releaseInitialUserTurn(ds);
+        releaseClaimedInitialUserTurn();
         return;
       }
     }
@@ -34827,7 +34847,7 @@ async function handleThreadReplyAdmitted(
       await primaryAdmission?.waitIfMarginal();
     } catch (e) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
-      if (openingTurn) releaseInitialUserTurn(ds);
+      if (openingTurn) releaseClaimedInitialUserTurn();
       throw e;
     }
     // refork 成功才算本轮已交给 CLI。fork 抛错（rethrow）或返回 false（quarantine /
@@ -34837,7 +34857,7 @@ async function handleThreadReplyAdmitted(
       || (ds.session.xpiSharedCwdAdmissionGroupId && !xpiAdmissionAcquired)) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
       if (threadTrustedCaller) {
-        queueXpiSharedCwdTurn({
+        const queued = queueXpiSharedCwdTurn({
           ds,
           turnId: parsed.messageId,
           caller: threadTrustedCaller,
@@ -34846,11 +34866,15 @@ async function handleThreadReplyAdmitted(
           resume: openingResume,
           explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
+        if (queued.kind === 'queued') acceptClaimedInitialUserTurn();
         markIngressAdmitted(ctx);
       }
-      if (openingTurn) releaseInitialUserTurn(ds);
+      // A real FIFO admission settled the claim above. An unmanaged/rejected
+      // delivery still owns the claim and returns it here.
+      releaseClaimedInitialUserTurn();
       return;
     }
+    acceptClaimedInitialUserTurn();
     markDurablePrimaryInputReachedWorker(ctx);
     markIngressAdmitted(ctx);
     if (reforkAccepted && reforkTrustedCaller) {
@@ -34901,6 +34925,9 @@ async function handleThreadReplyAdmitted(
     }
   }
   } finally {
+    // Includes prompt-builder / acknowledgement failures and current-generation
+    // early returns. Accepted queue branches settle or release the lease above.
+    releaseClaimedInitialUserTurn();
     // Pre-fork quota/resource/persistence failures and any non-queued route
     // that returned without accepting a worker must not strand the route gate.
     // Fence by token so an older handler can never clear a newer generation.
