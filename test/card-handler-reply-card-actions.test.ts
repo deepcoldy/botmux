@@ -1164,6 +1164,37 @@ describe('/models bot defaults at top level', () => {
     expect(precondition).not.toHaveProperty('strictConfigIdentity');
   });
 
+  it('R18: customModelsOnly 独占时跳过 settings replace 守卫，Bot custom 名单内选择正常落盘', async () => {
+    const bot = adminBot();
+    bot.config.customModelsOnly = true;
+    bot.config.customModels = ['team-model'];
+    bot.config.cliConfigDir = '/profiles/replace';
+    // settings replace 名单与 Bot custom 名单冲突：若错误套用 settings 守卫，team-model 会被拒。
+    readClaudeReplaceCatalogueMock.mockReturnValue({ models: ['settings-model'], identity: 'gen-settings' });
+    vi.mocked(findConfigField).mockReturnValue(modelSpec);
+    vi.mocked(coerceConfigValue).mockReturnValue({ ok: true, value: 'team-model' } as any);
+    vi.mocked(applyConfigField).mockImplementation(async (_app, _spec, value) => {
+      bot.config.model = value;
+      return { ok: true, newText: 'team-model' } as any;
+    });
+
+    const result = await handleCardAction(
+      defaultPick('team-model', { cli_config_dir: '/profiles/replace' }),
+      depsWith(undefined),
+      LARK_APP_ID,
+    );
+    expect(result.toast.type).toBe('success');
+    // customModelsOnly 优先级更高：settings replace 快照守卫整条不进入。
+    expect(readClaudeReplaceCatalogueMock).not.toHaveBeenCalled();
+    expect(applyConfigField).toHaveBeenCalledWith(
+      LARK_APP_ID, modelSpec, 'team-model',
+      expect.objectContaining({ selectionKey: 'claude-code' }),
+    );
+    const precondition = vi.mocked(applyConfigField).mock.calls[0][3] as Record<string, unknown>;
+    expect(precondition).not.toHaveProperty('strictPickerModels');
+    expect(precondition).not.toHaveProperty('strictConfigIdentity');
+  });
+
   it.each([false, true])('top-level /models shows bot defaults with an existing flat session: %s', async existing => {
     adminBot();
     const ds = makeDs({ scope: 'chat', sessionOverrides: { model: 'session-model' } });

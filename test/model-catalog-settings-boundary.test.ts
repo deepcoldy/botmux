@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createModelCatalog } from '../src/services/model-catalog.js';
+import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
 import { detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
 
 const fsState = vi.hoisted(() => ({
@@ -200,6 +200,20 @@ describe('Claude settings 缓存边界（R4）', () => {
       // 无 settings 文件：fail-soft null（不抛异常）。
       rmSync(settingsPath, { force: true });
       expect(readClaudeReplaceCatalogue({ configDir: root, env: cleanEnv })).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R18: buildModelChoicesResponse 把 claudePickerReplace 元数据透传给 Dashboard', async () => {
+    const root = tempRoot();
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'dash-custom' }] },
+    }));
+    try {
+      const resp = await buildModelChoicesResponse('claude-code', { probeConfigDir: root });
+      expect(resp.models).toEqual(['dash-custom']);
+      expect(resp.claudePickerReplace).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

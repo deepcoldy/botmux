@@ -422,6 +422,11 @@ export interface ModelChoicesResponse {
   }>>;
   /** Whether model capabilities came from a confirmed runtime launcher probe (#4033). */
   readonly capabilityStatus?: 'confirmed' | 'unconfirmed';
+  /**
+   * Claude settings `modelPicker.replaceBuiltInOptions` 同源标记：true 时
+   * `models` 是声明的独占目录，Dashboard 选择器不得把当前/配置值回灌为选项。
+   */
+  readonly claudePickerReplace?: boolean;
 }
 
 /**
@@ -509,6 +514,7 @@ export async function buildModelChoicesResponse(
     source,
     detectedAt: now(),
     ...(opts?.requireRuntimeCatalog ? { capabilityStatus: live?.modelCapabilities?.length ? 'confirmed' as const : 'unconfirmed' as const } : {}),
+    ...(live?.claudePickerReplace ? { claudePickerReplace: true as const } : {}),
     ...(browserCapabilities && browserCapabilities.length > 0 ? { modelCapabilities: browserCapabilities } : {}),
     ...(Object.keys(reasoningEffortsByModel).length > 0 ? { reasoningEffortsByModel } : {}),
     ...(Object.keys(backendVariantsByModel).length > 0 ? { backendVariantsByModel } : {}),

@@ -5,7 +5,7 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -275,6 +275,51 @@ describe('bot-config store', () => {
     expect(staleGeneration).toMatchObject({ ok: false, reason: 'config_selection_changed' });
     // 第二次写入被拒，持久值保持第一次成功写入的 custom-model。
     expect(readConfig().model).toBe('custom-model');
+  });
+
+  it('R18: 锁内从 fresh entry 重读 replace 名单；无 strict 前置的 append 旧卡在翻转后也被拒', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r18-profile-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    // 评审 shell 可能继承 relay 的 ANTHROPIC_BASE_URL/BOTMUX_SANDBOX，会改变
+    // probe 上下文的 override/canProbe 判定；本用例显式隔离这些环境变量。
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL,
+      token: process.env.ANTHROPIC_AUTH_TOKEN,
+      sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      const { store } = await loaded({ model: 'opus', cliConfigDir: profileDir });
+      const model = store.findConfigField('model')!;
+      // 模拟 append 时期渲染的旧卡：不带任何 strict 前置条件。
+      const stale = await store.applyConfigField('app_default', model, 'opus', {
+        selectionKey: 'claude-code',
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(stale).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      expect(readConfig().model).toBe('opus');
+
+      const accepted = await store.applyConfigField('app_default', model, 'custom-model', {
+        selectionKey: 'claude-code',
+        requirePickerModelChoice: true,
+        actorOpenId: 'ou_owner',
+      });
+      expect(accepted).toMatchObject({ ok: true });
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base;
+      else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token;
+      else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox;
+      else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 
   it('keeps visible /botconfig choices eligible when the backend does not use the custom list', async () => {

@@ -8,7 +8,7 @@ import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelChoices, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelChoices, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, readSessionStrictModels } from './session-model-picker.js';
 import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
@@ -3035,7 +3035,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // 清除、非 Claude、effort 动作跳过。名单外旧卡值落盘前拒绝；名单与
       // 代际身份传入写锁，锁内重读身份防 A→B 翻转。
       if (defaultPicker && !effortPicker && raw !== CONFIG_UNSET
-        && cbot.config.cliId === 'claude-code' && !cbot.config.wrapperCli) {
+        && cbot.config.cliId === 'claude-code' && !cbot.config.wrapperCli
+        // R18：Bot 级 customModelsOnly 是管理员显式开启的独占名单（卡片与
+        // 写锁 custom-only 校验都以 Bot customModels 为准），优先级高于
+        // Claude settings replace 目录；两套严格轴不互相否决。
+        && cbot.config.customModelsOnly !== true) {
         let probe: ReturnType<typeof modelCatalogProbeContext> | undefined;
         try {
           probe = modelCatalogProbeContext(String(value.selection_key), cbot.config, process.env);
@@ -4066,6 +4070,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           if (changingModel && (!models.includes(selected) || !MODEL_SLUG_PATTERN.test(selected)
             || validateModelPin({ model: selected }, { cliId: 'claude-code', backendType: ds.initConfig?.backendType ?? ds.session.backendType }))) {
             return 'card.reply_actions.model_unsupported';
+          }
+          // R18：mutation 锁内用新鲜 settings 快照复核 replace 名单，堵住点击
+          // 解析后 append→replace 翻转仍把旧内置模型写入 pin 的窗口。
+          if (changingModel) {
+            const freshStrict = readSessionStrictModels(ds);
+            if (freshStrict && !freshStrict.includes(selected)) return 'card.models.changed';
           }
           const pin = ds.session.modelPin;
           if (!changingModel && (!pin || value.expected_pin_set_at !== pin.setAt)) return 'card.session_settings.stale';
@@ -6039,6 +6049,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const pinError = validateModelPin({ model: slug }, { cliId, backendType: ds.session.backendType });
       if (pinError || ds.adoptedFrom || isRemoteBackendSession(ds) || isSessionRestartInFlight(ds)) {
         return { toast: { type: 'warning', content: pinError ?? '当前会话不能安全重启以应用话题固定' } };
+      }
+      // R18：reply-menu pin 落盘前同样做新鲜 replace 名单复核。
+      const freshStrict = readSessionStrictModels(ds);
+      if (freshStrict && !freshStrict.includes(slug)) {
+        return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
       try {
         writeSessionModelPin(ds, { model: slug, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() });

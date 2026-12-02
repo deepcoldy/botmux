@@ -999,6 +999,8 @@ export async function fetchDetectedModels(
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
   capabilityStatus?: 'confirmed' | 'unconfirmed';
+  /** Claude settings replaceBuiltInOptions：models 为独占声明目录。 */
+  claudePickerReplace?: boolean;
 } | null> {
   try {
     const query = new URLSearchParams({ key });
@@ -1039,6 +1041,7 @@ export async function fetchDetectedModels(
     return {
       models,
       source,
+      ...(body.claudePickerReplace === true ? { claudePickerReplace: true } : {}),
       ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),
       ...(reasoningEffortsByModel ? { reasoningEffortsByModel } : {}),

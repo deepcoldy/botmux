@@ -9,6 +9,7 @@ import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
+import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
@@ -249,6 +250,35 @@ export async function sessionModelPickerData(ds: DaemonSession) {
     pickerLoad(key, config, ds),
   ]);
   return { models: catalogue.models, load, replaceBuiltIn: catalogue.replaceBuiltIn };
+}
+
+/**
+ * 写话题 modelPin 前的新鲜 replace 名单复核（R18）：点击时的
+ * `sessionModelChoices` 可能在 mutation 锁等待期间过期——settings 从 append
+ * 翻到 replace 后，旧名单里的内置模型不应再落 pin。复用会话自己的 probe
+ * 上下文边界（canProbe=false 的隔离/重定向根不读源 profile；显式网关
+ * override 由 helper 禁用 picker）。返回当前生效的严格声明名单；
+ * 非 replace / 不可探测 / 任何异常均返回 null（调用方回退既有校验）。
+ */
+export function readSessionStrictModels(ds: DaemonSession): readonly string[] | null {
+  try {
+    const config = getBot(ds.larkAppId).config;
+    const ctx = sessionModelCatalogueContext(ds, config);
+    const probe = modelCatalogProbeContext(
+      ctx.key,
+      ctx.matchesBot ? config : undefined,
+      process.env,
+    );
+    if (!probe.canProbe) return null;
+    const strict = readClaudeReplaceCatalogue({
+      configDir: probe.configDir,
+      env: probe.probeEnv,
+      settingsEnv: probe.probeSettingsEnv,
+    });
+    return strict ? strict.models : null;
+  } catch {
+    return null;
+  }
 }
 
 type ModelPickerAction = 'reply_model_pick' | 'session_model_pick';

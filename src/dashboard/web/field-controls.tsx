@@ -71,6 +71,12 @@ export function ModelPickerField(props: {
   includeDefault?: boolean;
   detectedCount?: number;
   detectedLabel?: string;
+  /**
+   * 严格目录（Claude settings modelPicker.replaceBuiltInOptions）：options 是
+   * 独占权威集合，当前值不在其中时只由下拉按钮 label 作状态展示，不再把当前值
+   * 作为额外选项插回（避免被替换掉的内置模型在 Dashboard 仍可选）。
+   */
+  strictCatalogue?: boolean;
   /** 下拉菜单样式类：defaults 页传 bd-field-menu，onboarding 传 onboarding-menu。 */
   menuClassName?: string;
 }): React.JSX.Element {
@@ -81,13 +87,13 @@ export function ModelPickerField(props: {
   const dropdownOptions = useMemo(() => {
     const opts: { value: string; label: ReactNode }[] = [];
     if (props.includeDefault) opts.push({ value: '', label: props.defaultLabel });
-    if (current && !props.options.includes(current)) {
+    if (current && !props.strictCatalogue && !props.options.includes(current)) {
       opts.push({ value: current, label: current });
     }
     for (const item of props.options) opts.push({ value: item, label: item });
     opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
     return opts;
-  }, [current, props.options, props.customLabel, props.includeDefault, props.defaultLabel]);
+  }, [current, props.options, props.customLabel, props.includeDefault, props.defaultLabel, props.strictCatalogue]);
 
   return (
     <span className="bd-model-picker">

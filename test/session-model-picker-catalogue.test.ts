@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -512,5 +515,32 @@ describe('R13 replaceBuiltInOptions 严格目录贯穿最终选择器', () => {
     const models = await defaultModelChoices(app);
     expect(models).toContain('custom-model');
     expect(models).toContain('opus');
+  });
+});
+
+describe('R18 readSessionStrictModels 写 pin 前新鲜复核', () => {
+  it('按会话 probe 上下文返回当前 replace 名单；canProbe=false 或无 replace 时为 null', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4370-session-strict-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'session-custom' }] },
+    }));
+    bot.cliConfigDir = root;
+    const session = sessionFixture();
+    session.session.cliConfigDir = root;
+    try {
+      expect(readSessionStrictModels(session)).toEqual(['session-custom']);
+
+      sharedProbeCanRun = false;
+      expect(readSessionStrictModels(session)).toBeNull();
+      sharedProbeCanRun = true;
+
+      writeFileSync(join(root, 'settings.json'), JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: false, options: [{ model: 'session-custom' }] },
+      }));
+      expect(readSessionStrictModels(session)).toBeNull();
+    } finally {
+      sharedProbeCanRun = true;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

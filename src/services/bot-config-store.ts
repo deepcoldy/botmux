@@ -40,7 +40,8 @@ import { detectUnusableOwnerEntries } from '../setup/owner-identity.js';
 import { CLI_SELECT_OPTIONS, isTtadkWrapper, resolveCliSelection, selectionKeyForBot, ttadkAcceptsModel } from '../setup/cli-selection.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { dropConfiguredCliRuntime } from '../adapters/cli/runtime.js';
-import { claudeConfigIdentity } from '../adapters/cli/claude-model-catalog.js';
+import { claudeConfigIdentity, readClaudeReplaceCatalogue } from '../adapters/cli/claude-model-catalog.js';
+import { modelCatalogProbeContext } from '../dashboard/model-catalog-request.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { resolveTeamRoleFile } from '../core/role-resolver.js';
 import { existsSync, statSync } from 'node:fs';
@@ -746,6 +747,36 @@ async function applyConfigFieldInternal(
       }
       if (currentIdentity && currentIdentity !== precondition.strictConfigIdentity) {
         return { write: false, result: 'config_selection_changed' };
+      }
+    }
+    // R18：replace 严格目录的写锁内权威复核——对所有 Claude 模型写入生效
+    // （含不带 strict precondition 的路径，如 append 渲染的旧卡/其他入口），
+    // 在锁内从 fresh entry 推导 probe 上下文并重读当前 settings 名单，堵住
+    // 「点击时 append、落盘前翻转为 replace」的绕过。canProbe=false
+    // （readIsolation/重定向根不可重建）时不读源 profile；显式网关
+    // override 由 helper 禁用 picker。任何异常 fail-open 到既有校验链。
+    if (spec.configKey === 'model' && nextModel
+      && currentCliId === 'claude-code'
+      && !(typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim())) {
+      try {
+        const freshKey = selectionKeyForBot(
+          currentCliId as BotConfig['cliId'],
+          typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined,
+          entry.cliLaunchMode as BotConfig['cliLaunchMode'],
+        );
+        const freshProbe = modelCatalogProbeContext(freshKey, entry as BotConfig, process.env);
+        if (freshProbe.canProbe) {
+          const freshStrict = readClaudeReplaceCatalogue({
+            configDir: freshProbe.configDir,
+            env: freshProbe.probeEnv,
+            settingsEnv: freshProbe.probeSettingsEnv,
+          });
+          if (freshStrict && !freshStrict.models.includes(nextModel)) {
+            return { write: false, result: 'config_selection_changed' };
+          }
+        }
+      } catch {
+        // 新校验不得成为写入可用性的单点：上下文/快照异常时回退既有链。
       }
     }
     const currentReasoningEffort = isCodexReasoningEffort(entry.reasoningEffort)
