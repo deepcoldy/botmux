@@ -63,6 +63,7 @@ vi.mock('node:fs', async (importOriginal) => {
 
 import {
   __resetAtomcodeUsageCacheForTest,
+  __setAtomcodeUsageMonotonicClockForTest,
   findAtomcodeSessionIndexPath,
   readAtomcodeUsage,
 } from '../src/services/atomcode-usage.js';
@@ -110,6 +111,7 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
 
   afterEach(() => {
     vi.useRealTimers();
+    __setAtomcodeUsageMonotonicClockForTest(null);
     __resetAtomcodeUsageCacheForTest();
     rmSync(root, { recursive: true, force: true });
   });
@@ -266,5 +268,112 @@ describe('AtomCode usage cache: coarse timestamp quanta and clock rollback', () 
     const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
     expect(found).toBe(indexPathB);
     expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
+  });
+
+  it('10ms sub-second quantum with lagging server clock: file same-stamp overwrite is re-parsed', () => {
+    // exFAT/FAT-ish 10 ms tick: the stamp carries a 10 ms sub-second residue
+    // (not whole-second aligned) while the server clock stays 5 s behind the
+    // daemon. Whole-second alignment must not be the trust boundary.
+    const daemonT0 = alignedTime('2026-12-02T11:00:00Z', 1000);
+    const serverStampNs = BigInt(daemonT0 - 5_000 + 10) * 1_000_000n;
+    vi.useFakeTimers();
+    vi.setSystemTime(daemonT0);
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = serverStampNs;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    writeTokens(20);
+    ctrl.readSyncCalls = 0;
+    const snapshot = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(snapshot?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('10ms sub-second quantum with lagging server clock: directory rename rescans', () => {
+    const daemonT0 = alignedTime('2026-12-02T11:30:00Z', 1000);
+    const serverDirStampNs = BigInt(daemonT0 - 5_000 + 10) * 1_000_000n;
+    vi.useFakeTimers();
+    vi.setSystemTime(daemonT0);
+    ctrl.pinSessionsDirStats = true;
+    ctrl.dirStampNs = serverDirStampNs;
+
+    const sessionsDir = join(root, 'sessions');
+    const bucketA = join(sessionsDir, 'bucket-a');
+    const bucketB = join(sessionsDir, 'bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    const indexPathA = join(bucketA, `${NATIVE_ID}.index`);
+    const indexPathB = join(bucketB, `${NATIVE_ID}.index`);
+    writeFileSync(indexPathA, JSON.stringify(indexDocument(10)));
+
+    expect(findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS)).toBe(indexPathA);
+
+    renameSync(bucketA, bucketB);
+    ctrl.sessionsReaddirCalls = 0;
+    const found = findAtomcodeSessionIndexPath(root, WIRE_ID, CWDS);
+    expect(found).toBe(indexPathB);
+    expect(ctrl.sessionsReaddirCalls).toBeGreaterThan(0);
+  });
+
+  it('fine (non-quantized) lagged stamp is digest-verified while monotonic age is young', () => {
+    // Arbitrary sub-millisecond residue means the coarse-quantum classifier
+    // does not fire; the monotonic young-age gate must still force content
+    // verification, proving the fix does not depend on quantum enumeration.
+    const daemonT0 = alignedTime('2026-12-02T12:00:00Z', 1000);
+    const fineLaggedStampNs = BigInt(daemonT0 - 5_000) * 1_000_000n + 123_456_789n;
+    let mono = 9_000_000;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+    vi.useFakeTimers();
+    vi.setSystemTime(daemonT0);
+    ctrl.pinIndexStats = true;
+    ctrl.fileStampNs = fineLaggedStampNs;
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    const writeTokens = (input: number) => writeFileSync(indexPath, JSON.stringify(indexDocument(input)));
+
+    writeTokens(10);
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    // Monotonic clock does not advance between the two reads: the entry is
+    // young regardless of the 5 s wall-clock/stamp offset.
+    writeTokens(20);
+    ctrl.readSyncCalls = 0;
+    const snapshot = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(snapshot?.tokens?.inputTokens).toBe(20);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0);
+  });
+
+  it('stable high-precision local stamp reaches the stat-only zero-read fast path after the horizon', () => {
+    // Real nanosecond ext4-style stats (no pinning) + an injectable monotonic
+    // clock: immediately after verification the hit still digest-reads; once
+    // the same stamp has aged past STABILITY_HORIZON_MS with no wall jump, the
+    // stat-only path serves the cache with zero file read syscalls.
+    let mono = 7_000_000;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+
+    const bucketDir = join(root, 'sessions', 'bucket01');
+    mkdirSync(bucketDir, { recursive: true });
+    const indexPath = join(bucketDir, `${NATIVE_ID}.index`);
+    writeFileSync(indexPath, JSON.stringify(indexDocument(10)));
+
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+
+    ctrl.readSyncCalls = 0;
+    expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBeGreaterThan(0); // young: digest verification
+
+    mono += 2_050 + 250; // past the stability horizon
+    ctrl.readSyncCalls = 0;
+    const stable = readAtomcodeUsage(indexPath, WIRE_ID, true);
+    expect(stable?.tokens?.inputTokens).toBe(10);
+    expect(ctrl.readSyncCalls).toBe(0); // stable fine stamp: stat-only reuse
   });
 });

@@ -23,18 +23,18 @@ const MAX_ATOMCODE_TURN_STATS = 100_000;
 const CACHE_TTL_MS = 1_000;
 const CACHE_MAX_ENTRIES = 128;
 const SESSIONS_DIR_CACHE_MAX_ENTRIES = 64;
-/** Fine-grained (nanosecond) timestamp racy-stat window, matching the classic
- *  Git guard: when a file's mtime/ctime is within this window of the observation
- *  time, Linux jiffy quanta (1–4 ms) can mask a same-size in-place overwrite.
- *  Coarse-quantum filesystems (zero sub-second ns) are handled differently:
- *  `isRacyTimestamp` treats every read of such a stamp as racy for the whole
- *  cache lifetime, because the absolute wall-clock window cannot bound the
- *  uncertainty when the timestamp clock itself is coarse or skewed (e.g. an
- *  NFS server clock lagging the daemon, Apple msdosfs 2-second DOS ticks with
- *  ctime == mtime). Racy entries store a SHA-256 digest of the raw bytes so
- *  back-to-back calls skip `JSON.parse` on unchanged bytes while still
- *  catching same-quantum, same-size mutations immediately. */
-const RACY_STAT_WINDOW_MS = 50;
+/**
+ * Monotonic stability horizon for stat-only cache reuse. A stamp-equal hit
+ * may skip all file reads / readdir only after the same stamp has been
+ * content-verified and observed for at least this long on the LOCAL monotonic
+ * clock. The value covers the largest timestamp quantum the cache explicitly
+ * supports (Apple msdosfs/FAT 2-second DOS ticks) plus margin. Basing the
+ * decision on monotonic age — rather than comparing the file's absolute
+ * timestamp to `Date.now()` — is immune to the timestamp source's clock offset
+ * and quantum width: a lagging NFS server or a sub-second-quantum filesystem
+ * can never make a freshly written file look "stable" on its first observation.
+ */
+const STABILITY_HORIZON_MS = 2_050;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 interface FileStamp {
@@ -60,14 +60,19 @@ interface AtomcodeCachedUsage {
   workingDir: string;
   validMeta: boolean;
   stamp: FileStamp | null;
-  racy: boolean;
-  racyDigest?: Buffer;
+  /** Monotonic ms of the last content verification (full parse or digest match). */
+  verifiedMono?: number;
+  /** Wall-clock ms of the last observation, used to detect backward wall jumps. */
+  wallMs?: number;
+  /** SHA-256 of the verified bytes for the current stamp; parse-free hit check. */
+  contentDigest?: Buffer;
 }
 
 interface SessionsDirCacheEntry {
   stamp: DirStamp;
-  racy: boolean;
   buckets: string[];
+  verifiedMono?: number;
+  wallMs?: number;
 }
 
 const usageCache = new Map<string, AtomcodeCachedUsage>();
@@ -167,29 +172,53 @@ function dirStampsEqual(a: DirStamp, b: DirStamp): boolean {
     && a.ctimeNs === b.ctimeNs;
 }
 
-function isRacyTimestamp(nowMs: number, stat: BigIntStats): boolean {
-  const mtimeMs = Number(stat.mtimeNs) / 1e6;
-  const ctimeMs = Number(stat.ctimeNs) / 1e6;
-  // Both timestamps on a coarse quantum (zero sub-second ns): whole-second
-  // ticks on HFS+/ext3/NFS, or 2-second DOS ticks with ctime == mtime on
-  // Apple msdosfs/FAT. (Linux vfat is mixed — mtime 2s but ctime ~10ms — so
-  // it does not match this AND; its fine ctime still advances on writes.)
-  // For these stamps the five-field equality cannot prove content identity,
-  // and the absolute wall-clock window is unreliable when the timestamp
-  // clock is skewed relative to the daemon — an NFS server with a coarse
-  // clock several seconds BEHIND makes a freshly written file look far
-  // outside any window on the first read. Stay racy for the entry's whole
-  // life so callers keep the digest comparison / directory rescan backstop.
-  const coarseQuantum = (stat.mtimeNs % 1_000_000_000n === 0n)
-    && (stat.ctimeNs % 1_000_000_000n === 0n);
-  if (coarseQuantum) return true;
-  // Fine-grained stamps: the proximity window covers jiffy quanta and clock
-  // skew in the conservative ctime direction. Never use Math.abs on ctimeMs:
-  // userspace cannot forge a future ctime on POSIX, so ctimeMs > nowMs
-  // (backward NTP step, NFS skew, or past fake clock) produces a negative
-  // delta and safely stays racy rather than serving stale data.
-  return Math.abs(nowMs - mtimeMs) < RACY_STAT_WINDOW_MS
-    || (nowMs - ctimeMs) < RACY_STAT_WINDOW_MS;
+/** Monotonic clock for cache-stability decisions. `performance.now()` is the
+ *  local monotonic clock in both Bun and Node; the seam lets deterministic
+ *  tests advance stability time without real waits. */
+let monotonicNowMs: () => number = () => performance.now();
+
+/** Test seam: override the monotonic clock; pass null to restore production. */
+export function __setAtomcodeUsageMonotonicClockForTest(clock: (() => number) | null): void {
+  monotonicNowMs = clock ?? (() => performance.now());
+}
+
+/**
+ * Whether a stat's timestamps sit on a coarse quantum: sub-second residues
+ * aligned to whole milliseconds (1 ms jiffy-ish quanta, 10 ms exFAT/FAT-ish
+ * ticks, 1 s HFS+/ext3/NFS ticks, 2 s DOS ticks). Nanosecond-precision local
+ * filesystems (ext4/xfs/APFS) carry arbitrary sub-millisecond residues and
+ * return false. This is conservative: a false positive only disables the
+ * stat-only fast path (content is still verified via digest / rescan), never
+ * causes stale data.
+ */
+function hasCoarseTimestampQuantum(stat: BigIntStats): boolean {
+  const mSubNs = stat.mtimeNs % 1_000_000_000n;
+  const cSubNs = stat.ctimeNs % 1_000_000_000n;
+  return mSubNs % 1_000_000n === 0n && cSubNs % 1_000_000n === 0n;
+}
+
+/**
+ * Decide whether a stamp-equal cache hit may be served stat-only (zero file
+ * reads / zero readdir). All conditions must hold:
+ *  - the entry has a content-verification monotonic timestamp;
+ *  - the current stamp is not on a coarse quantum (quantized/network
+ *    timestamps keep the digest/rescan backstop for the entry's whole life);
+ *  - no backward wall-clock jump was observed since the last observation;
+ *  - the last content verification is at least STABILITY_HORIZON_MS old on
+ *    the local monotonic clock, covering the max supported quantum.
+ * The monotonic basis is unaffected by the timestamp source's absolute clock
+ * offset, so a lagging NFS server cannot make a fresh stamp look stable.
+ */
+function canReuseStampOnly(
+  previous: { verifiedMono?: number; wallMs?: number } | undefined,
+  leafStat: BigIntStats,
+  nowWallMs: number,
+  nowMonoMs: number,
+): boolean {
+  if (!previous || previous.verifiedMono === undefined) return false;
+  if (hasCoarseTimestampQuantum(leafStat)) return false;
+  if (previous.wallMs !== undefined && nowWallMs < previous.wallMs) return false;
+  return nowMonoMs - previous.verifiedMono >= STABILITY_HORIZON_MS;
 }
 
 function lstatBigIntOrNull(path: string): BigIntStats | null {
@@ -222,7 +251,6 @@ interface BoundedFileRead {
   buf: Buffer;
   stamp: FileStamp;
   mtimeMs: number;
-  racy: boolean;
 }
 
 function finalizeBoundedRead(
@@ -230,34 +258,32 @@ function finalizeBoundedRead(
   preStat: BigIntStats,
   expectedBytes: number,
   buf: Buffer,
-  nowMs: number,
   maxBytes: number,
 ): BoundedFileRead | null {
   if (buf.length !== expectedBytes) {
     // File grew or shrank concurrently between fstatSync and readSync:
-    // re-stat the fd so mtimeMs and stamp match the post-read state and keep
-    // racy=true so the next call verifies content instead of trusting a mid-write stat.
+    // re-stat the fd so mtimeMs and stamp match the post-read state. The
+    // cache gate treats the resulting stamp as young and verifies content
+    // (digest) on the next hit instead of trusting a mid-write stat.
     const postStat = fstatSync(fd, { bigint: true });
     if (!postStat.isFile() || postStat.size <= 0n || postStat.size > BigInt(maxBytes)) return null;
     return {
       buf,
       stamp: fileStampFromBigIntStats(postStat),
       mtimeMs: Number(postStat.mtimeNs) / 1e6,
-      racy: true,
     };
   }
   return {
     buf,
     stamp: fileStampFromBigIntStats(preStat),
     mtimeMs: Number(preStat.mtimeNs) / 1e6,
-    racy: isRacyTimestamp(nowMs, preStat),
   };
 }
 
 /** Open and read a regular file into a single bounded buffer without following
  *  a leaf symlink (closing TOCTOU swaps) or reading past `maxBytes` under
  *  concurrent writes. Also validates `sessions/` and `<bucket>/` parents. */
-function readRegularFileBounded(path: string, maxBytes: number, nowMs: number): BoundedFileRead | null {
+function readRegularFileBounded(path: string, maxBytes: number): BoundedFileRead | null {
   let fd: number | undefined;
   try {
     // Reject symlinked bucket/sessions parents under ATOMCODE_HOME while still
@@ -301,7 +327,7 @@ function readRegularFileBounded(path: string, maxBytes: number, nowMs: number): 
           grownTotal += read;
         }
         if (grownTotal <= 0 || grownTotal > maxBytes) return null;
-        return finalizeBoundedRead(fd, stat, expectedBytes, grown.subarray(0, grownTotal), nowMs, maxBytes);
+        return finalizeBoundedRead(fd, stat, expectedBytes, grown.subarray(0, grownTotal), maxBytes);
       }
       const read = readSync(fd, buf, total, toRead, null);
       if (read <= 0) break;
@@ -309,7 +335,7 @@ function readRegularFileBounded(path: string, maxBytes: number, nowMs: number): 
       if (total > maxBytes) return null;
     }
     if (total <= 0) return null;
-    return finalizeBoundedRead(fd, stat, expectedBytes, buf.subarray(0, total), nowMs, maxBytes);
+    return finalizeBoundedRead(fd, stat, expectedBytes, buf.subarray(0, total), maxBytes);
   } catch {
     return null;
   } finally {
@@ -386,12 +412,16 @@ function listSessionBucketsCached(
   nowMs: number,
 ): string[] | null {
   const stamp = dirStampFromBigIntStats(sessionsStat);
-  // Re-evaluate racy against the CURRENT clock/stat on every hit: a cached
-  // racy=false list must not be reused after a clock rollback or inside a
-  // coarse timestamp quantum where a rename/add could share the same stamp.
-  const racyNow = isRacyTimestamp(nowMs, sessionsStat);
+  const nowMono = monotonicNowMs();
   const cached = sessionsDirCache.get(sessionsRoot);
-  if (cached && dirStampsEqual(cached.stamp, stamp) && !cached.racy && !racyNow) {
+  // Same monotonic stability rule as the file cache: stat-only reuse of the
+  // bucket list only for fine local stamps after the horizon; otherwise
+  // re-scan readdir (coarse/quantized/skewed/young/rollback cases).
+  if (
+    cached
+    && dirStampsEqual(cached.stamp, stamp)
+    && canReuseStampOnly(cached, sessionsStat, nowMs, nowMono)
+  ) {
     setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, cached);
     return cached.buckets;
   }
@@ -416,8 +446,9 @@ function listSessionBucketsCached(
   }
   setBoundedMap(sessionsDirCache, SESSIONS_DIR_CACHE_MAX_ENTRIES, sessionsRoot, {
     stamp,
-    racy: racyNow,
     buckets,
+    verifiedMono: nowMono,
+    wallMs: nowMs,
   });
   return buckets;
 }
@@ -709,16 +740,19 @@ function parseAtomcodeIndexSnapshot(
 }
 
 /** Internal shared reader powering both `readAtomcodeUsage*` and duplicate-bucket
- *  disambiguation in `findAtomcodeSessionIndexPath`. Uses:
- *   1. Short 1s TTL fast path for `fresh === false` (zero syscalls, resilient
- *      against backward clock jumps).
- *   2. Parent no-follow + leaf `lstat` stamp check (`dev/ino/size/mtimeNs/ctimeNs`)
- *      for BOTH `fresh === true` and TTL-expired `fresh === false` — unchanged
- *      files outside the racy-stat window return immediately with ZERO file
- *      reads and ZERO `JSON.parse`.
- *   3. Within the racy-stat window, compares SHA-256 of bounded bytes so
- *      same-quantum/same-size overwrites are caught immediately while unchanged
- *      turn-end bursts skip `JSON.parse` and turn-folding completely. */
+ *  disambiguation in `findAtomcodeSessionIndexPath`. Cache layers:
+ *   1. Short 1s TTL fast path for `fresh === false` (zero syscalls; bounded
+ *      staleness by design for Dashboard polling).
+ *   2. Parent no-follow + leaf `lstat` stamp check (`dev/ino/size/mtimeNs/
+ *      ctimeNs`) for `fresh === true` and TTL-expired reads. A stamp-equal
+ *      hit is served stat-only (ZERO file reads/parse) only when
+ *      `canReuseStampOnly` holds: fine local timestamp quantum, no wall-clock
+ *      backward jump, and the last content verification is at least
+ *      STABILITY_HORIZON_MS old on the LOCAL monotonic clock.
+ *   3. Every other stamp-equal hit reads bounded bytes and compares SHA-256:
+ *      a matching digest returns the cached snapshot without JSON.parse or
+ *      turn-folding; a mismatch (same-stamp overwrite) re-parses. Every
+ *      content read arms `contentDigest` for the current stamp. */
 function readAtomcodeIndexEntry(
   indexPath: string,
   nativeId: string,
@@ -726,6 +760,7 @@ function readAtomcodeIndexEntry(
 ): AtomcodeCachedUsage | null {
   const key = `${indexPath}\0${nativeId}`;
   const now = Date.now();
+  const nowMono = monotonicNowMs();
   const previous = usageCache.get(key);
 
   if (!fresh && previous && now >= previous.at && now - previous.at < CACHE_TTL_MS) {
@@ -744,7 +779,8 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      racy: false,
+      verifiedMono: nowMono,
+      wallMs: now,
     });
     return null;
   }
@@ -758,50 +794,50 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      racy: false,
+      verifiedMono: nowMono,
+      wallMs: now,
     });
     return null;
   }
 
   const leafStamp = fileStampFromBigIntStats(leafStat);
   if (previous && fileStampsEqual(previous.stamp, leafStamp)) {
-    // Re-evaluate racy against the CURRENT clock and fresh stat. A cached
-    // racy=false from an earlier read must not short-circuit after a clock
-    // rollback/NTP step or inside a coarse timestamp quantum that still masks
-    // a same-size overwrite. When the entry was aged out (digest dropped) and
-    // the clock re-enters the window, the digest match below misses and the
-    // code falls through to a full bounded read + parse.
-    const racyNow = isRacyTimestamp(now, leafStat);
-    if (!previous.racy && !racyNow) {
+    if (canReuseStampOnly(previous, leafStat, now, nowMono)) {
       previous.at = now;
+      previous.wallMs = now;
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
       return previous;
     }
-    // Racy now (or still armed from the earlier read): read bounded bytes once
-    // and verify the content digest when one is available.
-    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, now);
+
+    // Young / coarse-quantum / clock-skew / wall-rollback case: read bounded
+    // bytes and verify against the armed digest. A match proves unchanged
+    // content and skips JSON.parse + turn folding; a mismatch is a same-stamp
+    // overwrite and is re-parsed with the fresh digest.
+    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
     if (!read) {
-      setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
+      const negative: AtomcodeCachedUsage = {
         at: now,
         snapshot: null,
         mtimeMs: null,
         workingDir: '',
         validMeta: false,
         stamp: null,
-        racy: false,
-      });
+        verifiedMono: nowMono,
+        wallMs: now,
+      };
+      setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, negative);
       return null;
     }
     const digest = sha256Digest(read.buf);
     if (
       fileStampsEqual(previous.stamp, read.stamp)
-      && previous.racyDigest !== undefined
-      && previous.racyDigest.equals(digest)
+      && previous.contentDigest !== undefined
+      && previous.contentDigest.equals(digest)
     ) {
       previous.at = now;
+      previous.wallMs = now;
+      previous.verifiedMono = nowMono;
       previous.mtimeMs = read.mtimeMs;
-      previous.racy = read.racy;
-      if (!read.racy) previous.racyDigest = undefined;
       setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, previous);
       return previous;
     }
@@ -813,14 +849,15 @@ function readAtomcodeIndexEntry(
       workingDir: parsed.workingDir,
       validMeta: parsed.validMeta,
       stamp: read.stamp,
-      racy: read.racy,
-      ...(read.racy ? { racyDigest: digest } : {}),
+      contentDigest: digest,
+      verifiedMono: nowMono,
+      wallMs: now,
     };
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
     return entry;
   }
 
-  const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, now);
+  const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
   if (!read) {
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
       at: now,
@@ -829,7 +866,8 @@ function readAtomcodeIndexEntry(
       workingDir: '',
       validMeta: false,
       stamp: null,
-      racy: false,
+      verifiedMono: nowMono,
+      wallMs: now,
     });
     return null;
   }
@@ -841,8 +879,9 @@ function readAtomcodeIndexEntry(
     workingDir: parsed.workingDir,
     validMeta: parsed.validMeta,
     stamp: read.stamp,
-    racy: read.racy,
-    ...(read.racy ? { racyDigest: sha256Digest(read.buf) } : {}),
+    contentDigest: sha256Digest(read.buf),
+    verifiedMono: nowMono,
+    wallMs: now,
   };
   setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, entry);
   return entry;
