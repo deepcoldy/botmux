@@ -2323,7 +2323,7 @@ async function tryAdmitSteer(): Promise<void> {
   steerAdmitting = true;
   const expectedTurnId = turn.canonicalNativeTurnId!;
   const replyTurnId = head.replyTurnId;
-  const version = head.codexAppInput ? detectedCodexVersion() : undefined;
+  const version = (head.codexAppInput || isDutyTurn(replyTurnId)) ? detectedCodexVersion() : undefined;
   const requestClientId = head.codexAppInput
     && !cleanInputUnsupported
     && supportsClientUserMessageId(version)
@@ -2340,6 +2340,7 @@ async function tryAdmitSteer(): Promise<void> {
   const built = buildCodexAppTurnStartParams({
     threadId: threadId!,
     cwd: args.cwd,
+    replyTurnId,
     legacyContent: head.content,
     codexAppInput: head.codexAppInput,
     codexVersion: version,
@@ -2498,7 +2499,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
   // exposed on the final marker for reply routing; the app-server's native turn
   // id is tracked separately as nativeTurnId.
   const replyTurnId = message.replyTurnId;
-  const version = message.codexAppInput ? detectedCodexVersion() : undefined;
+  const version = (message.codexAppInput || isDutyTurn(replyTurnId)) ? detectedCodexVersion() : undefined;
   // When structured input is supported, thread the reply id through as the
   // request's clientUserMessageId so app-server echoes it as item.clientId
   // (used for exact native-turn attribution). Mirrors master's prepareControllerInput.
@@ -2536,6 +2537,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
   let built = buildCodexAppTurnStartParams({
     threadId: tid,
     cwd: args.cwd,
+    replyTurnId,
     legacyContent: message.content,
     codexAppInput: message.codexAppInput,
     codexVersion: version,

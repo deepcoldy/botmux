@@ -15,3 +15,5 @@ export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unkno
   }
   return false;
 }
+
+export const privateHistoryDeliveryContext = 'Botmux has selected the private dashboard reply channel for this turn. The Feishu auto-forwarder is disabled for this answer. Respond directly to the operator in your final output. Only an explicit dashboard publish action sends a message to Feishu. Do not call messaging or ask-card tools.';
