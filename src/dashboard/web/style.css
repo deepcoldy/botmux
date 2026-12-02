@@ -5077,6 +5077,9 @@ table[hidden] { display: none !important; }
   border-bottom: 1px solid var(--border-soft);
 }
 
+.monitor-room-popover-body { min-height: 0; }
+.monitor-room-popover-body > .monitor-room-placeholder { height: 100%; }
+
 .monitor-room-popover-frame {
   display: block;
   width: 100%;
