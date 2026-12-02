@@ -84,13 +84,6 @@ function browserStorage(): WorkbenchStorage | null {
   try { return window.localStorage; } catch { return null; }
 }
 
-/** 组头是真按钮，Enter / Space 该由浏览器派给它自己。列表的 keydown 挂在滚动容器
- *  上，事件会冒泡上来，不认一下就会「折叠一次 + 再选中一次」两件事一起发生。 */
-function fromGroupToggle(target: EventTarget | null): boolean {
-  const node = target as { closest?: (selector: string) => unknown } | null;
-  return typeof node?.closest === 'function' && node.closest('.wb-session-group-toggle') !== null;
-}
-
 /** 分组头的图标：动态维度（机器人/会话/CLI）的组没有语义颜色，用中性圆点。 */
 function headerIcon(item: Extract<WorkbenchListItem, { kind: 'header' }>): string {
   if (item.isNeedsYou) return GROUP_ICON['needs-you'];
@@ -364,9 +357,10 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    // 焦点在组头按钮上时，Enter / Space 是它自己的激活键，列表别再抢一次。
-    // j/k 和方向键照旧生效，从组头也能直接开始上下走。
-    if ((event.key === 'Enter' || event.key === ' ') && fromGroupToggle(event.target)) return;
+    // Let native links and buttons handle their own activation, including the
+    // chat anchor we focus when Enter is first pressed on the list itself.
+    const target = event.target as Element | null;
+    if ((event.key === 'Enter' || event.key === ' ') && target?.closest?.('a[href], button')) return;
     if (event.key === 'j' || event.key === 'ArrowDown') {
       event.preventDefault();
       moveSelection(1);
