@@ -421,6 +421,40 @@ export class WorkerSessionEventScope {
     if (captured && captured.physicalId !== current.physicalId) return undefined;
     return this.snapshot(current);
   }
+  /**
+   * Origin for a runtime-scoped user notice emitted from a bound callback whose
+   * captured binding was superseded by an in-process relay/scope rebind of the
+   * SAME physical CLI.
+   *
+   * Strictly fail-closed compared to `liveProcessOrigin()`:
+   *  - Unbound callbacks (no ALS binding) return `undefined` so they never
+   *    borrow `this.current`.
+   *  - Callbacks from a replaced physical process (`physicalId` mismatch)
+   *    return `undefined` so they keep their stale fence.
+   *  - While a same-process rebind is still pending assignment (`runtime ===
+   *    undefined`), walks backward on the same-process predecessor chain to the
+   *    newest non-aborted assigned binding so notices are not rejected as
+   *    `runtime_scope_missing`.
+   *  - Preserves an explicit ALS `execution` when present (matching `origin()`).
+   */
+  sameProcessAssignedOrigin(turnId?: string, dispatchAttempt?: number): CapturedSessionOrigin | undefined {
+    const context = this.storage.getStore();
+    const captured = context?.binding;
+    const current = this.current;
+    if (!captured || !current || captured.physicalId !== current.physicalId) return undefined;
+    let binding: RuntimeEventBinding | undefined = current;
+    while (binding?.physicalId === current.physicalId) {
+      if (binding.runtime && !this.aborted.has(binding.bindingId)) break;
+      binding = this.predecessors.get(binding.bindingId);
+    }
+    const target = binding?.physicalId === current.physicalId && binding.runtime && !this.aborted.has(binding.bindingId)
+      ? binding
+      : captured;
+    const execution = context.execution && (!turnId || (context.execution.turnId === turnId && context.execution.dispatchAttempt === dispatchAttempt))
+      ? context.execution
+      : undefined;
+    return this.snapshot(target, execution);
+  }
   /** A physical exit must survive a pending rebind being refused. Its
    * unassigned reservation can be abandoned (and deferred events discarded),
    * while the last assigned binding still proves this very CLI. Prefer the

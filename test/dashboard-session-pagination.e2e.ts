@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 
 // 非文本断言：生产会话页与 CSS 交给 Chromium，验证分页按钮实际请求下一页及历史深链接。
@@ -11,6 +11,8 @@ describe('dashboard history pagination in Chromium', () => {
   let browser: Browser;
   let page: Page;
   let script: string;
+  let failSingleSessionRead = false;
+  let holdSingleSessionRead: Promise<void> | undefined;
   const requests: string[] = [];
   const rows = Array.from({ length: 2098 }, (_, index) => ({
     sessionId: `s-${String(index).padStart(4, '0')}`,
@@ -37,6 +39,10 @@ describe('dashboard history pagination in Chromium', () => {
     const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE
       ?? ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(path => existsSync(path));
     browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}), args: ['--no-sandbox'] });
+  });
+
+  beforeEach(async () => {
+    requests.length = 0;
     page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     await page.route('http://pagination.test/**', async route => {
       const url = new URL(route.request().url());
@@ -44,18 +50,129 @@ describe('dashboard history pagination in Chromium', () => {
         return route.fulfill({ contentType: 'text/html', body: '<html lang="zh"><head><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>' });
       }
       if (url.pathname === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: script });
-      if (url.pathname === '/style.css') return route.fulfill({ contentType: 'text/css', body: readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8') });
+      if (url.pathname === '/style.css') return route.fulfill({ contentType: 'text/css', body: readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8') + readFileSync('src/dashboard/web/session-history/session-history.css', 'utf8') });
       if (url.pathname === '/api/sessions') {
         requests.push(url.search);
+        if (url.searchParams.get('view') === 'single') {
+          await holdSingleSessionRead;
+          if (failSingleSessionRead) return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+        }
         return route.fulfill({ json: selectSessionPage(rows, url.searchParams) });
       }
       return route.fulfill({ json: { bots: [], groups: [], failures: [], sessions: [], schedules: [] } });
     });
   });
 
+  afterEach(async () => { await page.close(); });
+
+  it.each(['HTTP error', 'malformed success', 'repeated cursor'])('keeps earlier Feishu messages reachable after a %s', async failure => {
+    const routePath = '**/api/sessions/s-0001/history?*';
+    const tokens: Array<string | null> = [];
+    const message = (id: string, value: string) => ({ messageId: id, msgType: 'text', senderType: 'user',
+      content: value, parts: [{ type: 'text', text: value }] });
+    await page.route(routePath, route => {
+      const token = new URL(route.request().url()).searchParams.get('pageToken');
+      tokens.push(token);
+      if (!token) return route.fulfill({ json: { ok: true, messages: [message('om_latest', '移动端发布已通过冒烟验证')],
+        hasMore: true, pageToken: 'page-two' } });
+      if (tokens.length === 2 && failure === 'repeated cursor') return route.fulfill({ json: { messages: [], hasMore: true, pageToken: token } });
+      if (tokens.length === 2) return failure === 'HTTP error'
+        ? route.fulfill({ status: 502, json: { error: 'upstream_unavailable' } })
+        : route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Bad gateway</title>' });
+      return route.fulfill({ json: { ok: true, messages: [message('om_earlier', '请记录本次验收结果')], hasMore: false } });
+    });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0001');
+      await page.locator('.drawer-more summary').click();
+      await page.locator('#history-drawer-btn').click();
+      const modal = page.locator('#history-modal');
+      await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).waitFor();
+      await modal.getByRole('button', { name: '加载更早消息' }).click();
+      await modal.getByRole('alert').waitFor({ timeout: 2000 });
+      expect(await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).isVisible()).toBe(true);
+      const screenshot = process.env.BOTMUX_HISTORY_PAGE_SCREENSHOT;
+      if (screenshot && failure === 'HTTP error') {
+        mkdirSync(dirname(screenshot), { recursive: true });
+        await modal.screenshot({ path: screenshot });
+      }
+      await modal.getByRole('button', { name: '加载更早消息' }).click();
+      await modal.getByText('请记录本次验收结果', { exact: true }).waitFor();
+      expect(tokens).toEqual([null, 'page-two', 'page-two']);
+      expect(await modal.getByRole('alert').count()).toBe(0);
+    } finally {
+      await page.unroute(routePath);
+    }
+  });
+
+  it.each([
+    ['malformed first page', { messages: [null] }, '服务未返回有效的历史消息。'],
+    ['legitimate empty page', { messages: [], hasMore: false }, '没有消息'],
+  ])('distinguishes a %s from a failed pagination request', async (_label, response, expectedText) => {
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ json: response }));
+    await page.goto('http://pagination.test/#/sessions?session=s-0001');
+    await page.locator('.drawer-more summary').click();
+    await page.locator('#history-drawer-btn').click();
+    const modal = page.locator('#history-modal');
+    await modal.getByText(String(expectedText), { exact: false }).waitFor({ timeout: 3000 });
+    expect(await modal.getByRole('button', { name: '加载更早消息' }).count()).toBe(0);
+  });
+
   afterAll(async () => { await browser?.close(); });
 
+  it('keeps the session list usable and lets users dismiss an unavailable link', async () => {
+    await page.goto('http://pagination.test/#/sessions?session=missing-history&from=fixture');
+    const hint = page.getByText('无法查看链接指向的会话。');
+    await hint.waitFor({ timeout: 3000 });
+    await page.getByRole('button', { name: '忽略会话链接' }).click();
+    await hint.waitFor({ state: 'hidden' });
+    expect(new URL(page.url()).hash).toBe('#/sessions?from=fixture');
+    expect(await page.getByRole('searchbox').isVisible()).toBe(true);
+  });
+
+  it('offers a targeted retry after the link lookup fails and opens the same session', async () => {
+    requests.length = 0;
+    failSingleSessionRead = true;
+    await page.goto('about:blank');
+    await page.goto('http://pagination.test/#/sessions?session=s-0069');
+    const retry = page.getByRole('button', { name: '重试打开会话' });
+    await retry.waitFor({ timeout: 3000 });
+    expect(new URL(page.url()).hash).toBe('#/sessions?session=s-0069');
+    if (process.env.BOTMUX_DEEP_LINK_SCREENSHOT) {
+      const path = process.env.BOTMUX_DEEP_LINK_SCREENSHOT;
+      mkdirSync(dirname(path), { recursive: true });
+      await page.screenshot({ path });
+    }
+    failSingleSessionRead = false;
+    await retry.click();
+    await page.getByText('Fixture session 69', { exact: true }).first().waitFor();
+    expect(requests.filter(query => query === '?view=single&sessionId=s-0069')).toHaveLength(2);
+    expect(await retry.count()).toBe(0);
+  });
+
+  it('does not open a dismissed link when its successful response arrives late', async () => {
+    requests.length = 0;
+    let releaseRead!: () => void;
+    holdSingleSessionRead = new Promise(resolve => { releaseRead = resolve; });
+    try {
+      await page.goto('about:blank');
+      await page.goto('http://pagination.test/#/sessions?session=s-0070&from=fixture');
+      await expect.poll(() => requests).toContain('?view=single&sessionId=s-0070');
+      await page.getByRole('button', { name: '忽略会话链接' }).click();
+      releaseRead();
+      await page.waitForFunction(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.has('s-0070'));
+      expect(await page.locator('#drawer[open]').count()).toBe(0);
+      expect(await page.locator('.sessions-link-feedback').count()).toBe(0);
+      expect(new URL(page.url()).hash).toBe('#/sessions?from=fixture');
+    } finally {
+      releaseRead();
+      holdSingleSessionRead = undefined;
+    }
+  });
+
   it('starts with 69 active and 50 closed rows, loads one history page per click, and resolves old deep links', async () => {
+    requests.length = 0;
+    failSingleSessionRead = false;
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions');
     const more = page.getByRole('button', { name: '加载更早的已关闭会话' });
     await more.waitFor();
@@ -77,8 +194,8 @@ describe('dashboard history pagination in Chromium', () => {
     await page.waitForFunction(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.size === 169);
     expect(requests).toHaveLength(2);
     expect(requests[1]).toContain('view=closed&cursor=');
+    await page.goto('about:blank');
     await page.goto('http://pagination.test/#/sessions?session=s-0069');
-    await page.reload();
     await page.waitForFunction(() => (window as unknown as { fixtureStore?: { sessions: Map<string, unknown> } }).fixtureStore?.sessions.has('s-0069'));
     expect(requests).toContain('?view=single&sessionId=s-0069');
     await page.getByText('Fixture session 69', { exact: true }).first().waitFor();
