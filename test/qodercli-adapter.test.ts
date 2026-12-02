@@ -66,7 +66,7 @@ describe('Qoder CLI adapter', () => {
     expect(adapter.supportsTypeAhead).toBe(false);
     expect(adapter.allowExtraArgs).toBe(false);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
-    expect(adapter.supportsReadIsolation).toBeUndefined();
+    expect(adapter.supportsReadIsolation).toBe(true);
     expect(adapter.injectsSessionContext).toBe(true);
   });
 

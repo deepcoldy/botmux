@@ -70,6 +70,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   return {
     id: 'qodercli',
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
       return [dataDir];
     },
@@ -109,13 +110,19 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       turnTimeoutMs,
       forkSession,
       skillPluginDir,
+      readIsolation,
       env,
       envUnset,
     }) {
       if (resume && forkSession) {
         throw new Error('Qoder CLI ACP does not support session forks via buildArgs yet; create a new topic instead.');
       }
-      const nativeEnv = effectiveQoderEnv(env, envUnset);
+      // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder by the
+      // worker and must not be stripped by a per-bot envUnset entry.
+      const effectiveUnset = readIsolation
+        ? envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
+        : envUnset;
+      const nativeEnv = effectiveQoderEnv(env, effectiveUnset);
       const resolvedDir = qoderConfigDir(nativeEnv);
       mkdirSync(resolvedDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
