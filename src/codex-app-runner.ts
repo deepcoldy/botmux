@@ -5,6 +5,7 @@ import { createConnection, type Socket } from 'node:net';
 import type { KeyObject } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CodexAppTurnInput } from './types.js';
+import { dutyDeliveryInstruction, dutyInputContext, dutySteerBatch, guidanceReceipt, isHistoryInput } from './utils/duty-steering.js';
 import {
   buildCodexAppTurnStartParams,
   isCleanInputCapabilityError,
@@ -139,6 +140,7 @@ interface ActiveTurn {
    * The last member's reply id owns the real final; earlier members expand to
    * `steer_superseded` finals at native completion. */
   accepted?: Dispatch[];
+  dutyGuided?: boolean;
   /** Proven canonical native turn id (distinct from the transient nativeTurnId
    * hint until an exact `turn/started` or start-response binds it). */
   canonicalNativeTurnId?: string;
@@ -893,11 +895,19 @@ function getOrCreateUsageAccumulator(turnId: string): TurnTokenUsageAccumulator 
   return acc;
 }
 
+function replyOwner(turn: ActiveTurn | null | undefined): Dispatch | undefined {
+  return turn?.dutyGuided ? turn.accepted?.[0] : turn?.accepted?.at(-1);
+}
+
+function privateIntermediateOutput(turn: ActiveTurn | null | undefined): boolean {
+  return !!turn?.dutyGuided || isDutyTurn(replyOwner(turn)?.replyTurnId);
+}
+
 function emitRunnerState(
   busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined,
   tracksTurn = activeTurn !== null,
 ): void {
-  const activeReplyTurnId = activeTurn?.accepted?.at(-1)?.replyTurnId;
+  const activeReplyTurnId = replyOwner(activeTurn)?.replyTurnId;
   const appServerProcess = client?.executionIdentity;
   emitMarker('state', {
     busy,
@@ -920,7 +930,7 @@ function publishInterruptTarget(): void {
   if (!controlSupportsTurnInterrupt) return;
   const turn = activeTurn;
   const nativeId = turn?.canonicalNativeTurnId;
-  const replyTurnId = turn?.accepted?.at(-1)?.replyTurnId;
+  const replyTurnId = replyOwner(turn)?.replyTurnId;
   emitMarker('interrupt_target', turn && turn.serverStarted && !turn.completed && nativeId
     && nativeId === nativeActiveTurnId && replyTurnId
     ? { turnEpoch: turn.epoch, replyTurnId } : {});
@@ -1047,8 +1057,9 @@ function emitTurnActivity(turn: ActiveTurn, phase: 'submitted' | 'progress' | 'c
 }
 
 function publishTurnThinking(turn: ActiveTurn, method: string, params: JsonObject): void {
+  if (privateIntermediateOutput(turn)) return;
   const entries = cotCollector.observe(method, params);
-  const replyTurnId = turn.accepted?.at(-1)?.replyTurnId;
+  const replyTurnId = replyOwner(turn)?.replyTurnId;
   if (!replyTurnId || entries.length === 0) return;
   const marker = prepareCodexAppCotMarker(replyTurnId, entries);
   if (marker) emitMarker('thinking', marker);
@@ -1067,12 +1078,13 @@ function cancelAsyncUserInputRequests(turnId?: string): void {
 }
 
 function handleAsyncUserInput(item: JsonObject, nativeTurnId: string, turn: ActiveTurn): void {
+  if (privateIntermediateOutput(turn)) return;
   const identity = parseCodexAsyncUserInput({ threadId, itemId: item.id, nativeTurnId });
   if (!identity || generationFenced || seenAsyncQuestions.has(identity.itemId)) return;
   const current = client;
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, current.lifetime.signal]);
-  const owner = turn.accepted?.at(-1);
+  const owner = replyOwner(turn);
   const originTurnId = owner?.replyTurnId ?? owner?.clientUserMessageId ?? turn.clientUserMessageId;
   const context = {
     sessionId: args.sessionId, larkAppId: process.env.BOTMUX_LARK_APP_ID ?? '',
@@ -1131,6 +1143,10 @@ function handleNativeUserInput(msg: JsonObject): void {
   if (generationFenced || userInputRequests.has(msg.id)) return;
   const current = client;
   const params = msg.params ?? {};
+  if (privateIntermediateOutput(activeTurn)) {
+    current.respondError(msg.id, 'Ask in your final answer in this conversation.');
+    return;
+  }
   if (params.threadId && threadId && params.threadId !== threadId) {
     current.respondError(msg.id, 'requestUserInput belongs to a different thread');
     return;
@@ -1155,7 +1171,7 @@ function handleNativeUserInput(msg: JsonObject): void {
     }
   };
   current.lifetime.signal.addEventListener('abort', onClientDead, { once: true });
-  const owner = turn?.accepted?.at(-1);
+  const owner = replyOwner(turn);
   const originTurnId = owner?.replyTurnId ?? owner?.clientUserMessageId ?? turn?.clientUserMessageId;
   void bridgeCodexUserInput({
     sessionId: args.sessionId, larkAppId: process.env.BOTMUX_LARK_APP_ID ?? '',
@@ -2081,7 +2097,7 @@ function proveCanonicalExact(
  * steerable root that never steered is NOT in group mode (stays single-turn).
  */
 function inGroupMode(turn: ActiveTurn): boolean {
-  return turn.accepted?.[0]?.input.codexAppSteerable === true
+  return (turn.dutyGuided || turn.accepted?.[0]?.input.codexAppSteerable === true)
     && (turn.steerInFlight !== undefined || (turn.accepted?.length ?? 0) > 1);
 }
 
@@ -2101,7 +2117,7 @@ function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | und
       || (!cleanInputUnsupported && supportsClientUserMessageId(detectedCodexVersion())));
 }
 
-function canSteer(turn: ActiveTurn, head: QueuedInput): boolean {
+function canSteer(turn: ActiveTurn, head: QueuedInput, operatorBatch = false): boolean {
   return !generationFenced
     && !turn.completed
     && turn.phase !== 'fenced'
@@ -2113,8 +2129,8 @@ function canSteer(turn: ActiveTurn, head: QueuedInput): boolean {
     && turn.canonicalNativeTurnId !== undefined
     && turn.accepted !== undefined
     && turn.accepted.length > 0
-    && turn.accepted[0].input.codexAppSteerable === true
-    && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId))
+    && (operatorBatch || (turn.accepted[0].input.codexAppSteerable === true
+      && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId))))
     && (!head.codexAppInput?.steerTargetTurnId || !!turn.accepted[0].clientUserMessageId);
 }
 
@@ -2318,8 +2334,12 @@ function resumeBufferedGroupCompletion(turn: ActiveTurn): boolean {
 async function tryAdmitSteer(): Promise<void> {
   const turn = activeTurn;
   if (!turn) return;
-  const head = queue[0];
-  if (!head || !canSteer(turn, head)) return;
+  const group = turn.accepted;
+  const batch = group?.every(member => member.replyTurnId?.startsWith('om_') || isHistoryInput(member.replyTurnId))
+    ? dutySteerBatch(group[0]?.input, queue) : undefined;
+  const head = batch?.at(-1) ?? queue[0];
+  if (!head || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
+    || !canSteer(turn, head, !!batch)) return;
   steerAdmitting = true;
   const expectedTurnId = turn.canonicalNativeTurnId!;
   const replyTurnId = head.replyTurnId;
@@ -2346,6 +2366,17 @@ async function tryAdmitSteer(): Promise<void> {
     codexVersion: version,
     structuredDisabled: cleanInputUnsupported,
   });
+  const previouslyGuided = turn.dutyGuided;
+  if (batch) {
+    // Keep each user's text and images in order; one native RPC accepts the whole prefix.
+    built.params.input = batch.flatMap(item => buildCodexAppTurnStartParams({
+      threadId: threadId!, cwd: args.cwd, legacyContent: item.codexAppInput!.text,
+      codexAppInput: item.codexAppInput, codexVersion: version, structuredDisabled: cleanInputUnsupported,
+    }).params.input);
+    built.params.input.push({ type: 'text', text_elements: [], text: dutyDeliveryInstruction(group![0].replyTurnId, head.replyTurnId) });
+    if (built.structured) built.params.additionalContext = dutyInputContext(batch);
+    turn.dutyGuided = true;
+  }
   if (built.structured && requestClientId) built.params.clientUserMessageId = requestClientId;
   // steer_attempt/steer_accepted share appTurnId (the canonical native id) so the
   // worker can correlate them; replyTurnId selects the follow-up's reply routing.
@@ -2368,6 +2399,7 @@ async function tryAdmitSteer(): Promise<void> {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
     if (isDefiniteRpcRejection(err)) {
+      turn.dutyGuided = previouslyGuided;
       // Definite rejection (nit: full controller rejection vocabulary, incl.
       // -32600/-32601/-32602 and the explicit "not steerable / expected turn"
       // phrases): the head did NOT land. Do not shift/append. Close steering;
@@ -2413,14 +2445,19 @@ async function tryAdmitSteer(): Promise<void> {
   // divergence means an out-of-band mutation reordered the FIFO under us, so the
   // append below would attribute this acceptance to the wrong input. Fence
   // rather than silently append a mismatched member.
-  if (queue[0] !== head) {
+  if (batch ? batch.some((item, index) => queue[index] !== item) : queue[0] !== head) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
     fenceUnknown('turn/steer', 'protocol', turn);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return;
   }
-  queue.shift();
+  if (batch) {
+    queue.splice(0, batch.length);
+    for (const input of batch.slice(0, -1)) {
+      turn.accepted!.push({ input, replyTurnId: input.replyTurnId, receivedAtMs: input.receivedAtMs ?? Date.now() });
+    }
+  } else queue.shift();
   turn.accepted!.push(dispatch);
   queueThreadTitle(built.params.threadId, turn.accepted!);
   publishInterruptTarget();
@@ -2467,13 +2504,13 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
   const lastIndex = group.length - 1;
   for (let index = 0; index < group.length; index++) {
     const dispatch = group[index];
-    const isReal = index === lastIndex;
+    const isReal = turn.dutyGuided ? index === 0 : index === lastIndex;
     const replyTurnId = dispatch.replyTurnId;
     emitFinalMarker({
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(turn.nativeTurnId ? { nativeTurnId: turn.nativeTurnId } : {}),
-      content: isReal ? finalText : '',
-      ...(turn.failureCode && (isReal || cancelled) ? { errorCode: turn.failureCode } : {}),
+      content: isReal ? finalText : turn.dutyGuided && isHistoryInput(replyTurnId) ? guidanceReceipt(replyTurnId!) : '',
+      ...(turn.failureCode && (turn.dutyGuided || isReal || cancelled) ? { errorCode: turn.failureCode } : {}),
       // The real answer's clock starts at the LAST accepted dispatch so a
       // botmux-send marker emitted before the follow-up landed cannot race
       // ahead and suppress it. A single-member group keeps the turn's own
@@ -2482,7 +2519,7 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
         ? (group.length > 1 ? dispatch.receivedAtMs : turn.startedAtMs)
         : turn.startedAtMs,
       completedAtMs,
-    }, isReal ? {} : { disposition: 'steer_superseded' });
+    }, isReal ? {} : turn.dutyGuided ? { drainUsage: false } : { disposition: 'steer_superseded' });
   }
 }
 
@@ -2520,6 +2557,21 @@ async function runTurn(message: QueuedInput): Promise<void> {
     ...(requestClientId ? { clientUserMessageId: requestClientId } : {}),
     receivedAtMs: message.receivedAtMs ?? turn.startedAtMs,
   }];
+  // The preceding turn may have finished while the operator was guiding it. Fold
+  // the waiting prefix into the new root before turn/start, even on a fast model.
+  const waiting = expectedSteerTurnId === undefined && queue.length ? dutySteerBatch(message, queue) : undefined;
+  if (waiting) {
+    const inputs = [message, ...waiting];
+    const text = [...inputs.map(input => input.codexAppInput?.text ?? input.content),
+      dutyDeliveryInstruction(replyTurnId, waiting.at(-1)?.replyTurnId)].join('\n\n');
+    const localImages = inputs.flatMap(input => input.codexAppInput?.localImages ?? []);
+    message = { ...message, content: text, codexAppInput: { ...message.codexAppInput, text, localImages,
+      additionalContext: { ...message.codexAppInput?.additionalContext, ...dutyInputContext(waiting) } } };
+    turn.dutyGuided = true;
+    for (const input of queue.splice(0, waiting.length)) {
+      turn.accepted.push({ input, replyTurnId: input.replyTurnId, receivedAtMs: input.receivedAtMs ?? turn.startedAtMs });
+    }
+  }
   if (expectedSteerTurnId) {
     turn.nativeTurnId = expectedSteerTurnId;
     turn.serverStarted = true;

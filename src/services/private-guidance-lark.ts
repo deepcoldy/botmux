@@ -1,3 +1,4 @@
+import { guidanceReceipt, isHistoryInput, isSubstituteInput } from '../utils/duty-steering.js';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { getBot, getBotBrand } from '../bot-registry.js';
@@ -34,17 +35,27 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
     }
     return openingQuestion(session);
   }
-  return privateGuidance(config.session.dataDir, session, body, {
+  const view = await privateGuidance(config.session.dataDir, session, body, {
     context: () => openingQuestion(session),
     generate: async text => {
       if (request?.op !== 'append') return correctOriginalSession(session, text);
       const result = await dispatchOperatorInput(session, text, 'history');
       if (!result.ok || !result.output?.content?.trim()) throw new Error(result.error || '原会话未返回答复');
+      if (result.output.content === guidanceReceipt(result.triggerId!)) return { answer: '', draft: '', guided: true };
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
     },
     conversation: () => readPrivateGuidanceMessages(guidanceThread(session)),
     publish: (draft, id, target, beforeWrite) => publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
   });
+  const ledger = findActiveBySessionId(session.sessionId)?.session.codexAppDispatchLedger ?? [];
+  const root = ledger[0];
+  if (root && !getBot(session.larkAppId!).config.groupSerialInput?.[session.chatId] && (isHistoryInput(root.turnId) || (root.deliverySink === 'lark' && (root.codexAppSteerable || isSubstituteInput({ ...root, replyTurnId: root.turnId }))))) {
+    const waiting = ledger.slice(1);
+    const boundary = waiting.findIndex(item => !isSubstituteInput({ ...item, replyTurnId: item.turnId }));
+    view.active = { question: root.codexAppInput?.text || session.title || '当前会话',
+      substitutes: boundary < 0 ? waiting.length : boundary };
+  }
+  return view;
 }
 
 async function openingQuestion(session: Session) {
@@ -86,7 +97,7 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
       '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
     ].join('\n'),
     presentation: { topicMessage: null, thinking: 'hidden' },
-    options: { steer: history ? false : steer, waitForFinalOutput: true, timeoutMs: 300_000 },
+    options: { steer, waitForFinalOutput: true, timeoutMs: 300_000 },
   }, { larkAppId: ds.larkAppId, activeSessions }, {
     stableTurnId: id, operatorMessage: history ? undefined : text, persistInputHistory: false,
     validateBeforeDispatch: () => {

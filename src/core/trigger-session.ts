@@ -1944,7 +1944,7 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId)) ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !steerRequested) ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });

@@ -46,15 +46,14 @@ it('retains an interrupted or failed private input for the operator without publ
   const first = await call({ op: 'open' });
   await call({ op: 'append', revision: first.revision, text: 'private clue' });
   const failed = await call({ op: 'open' });
-  expect(failed.failedInput).toEqual({ text: 'private clue', history: true });
+  expect(failed.turns[0]).toMatchObject({ input: 'private clue', history: true, state: 'failed' });
   expect(failed.pending).toBeUndefined();
   const folder = join(dir, 'duty-sessions');
   const path = join(folder, readdirSync(folder)[0]);
   writeFileSync(path, JSON.stringify({ question: 'question', revision: 'previous', turns: [],
     pending: 'interrupted clue', pendingHistoryAt: 1 }));
   const restored = await call({ op: 'open' });
-  expect(restored.failedInput).toEqual({ text: 'interrupted clue', history: true });
-  expect(restored.turns).toEqual([]);
+  expect(restored.turns[0]).toMatchObject({ input: 'interrupted clue', history: true, state: 'failed', askedAt: 1 });
   expect(io.publish).not.toHaveBeenCalled();
 });
 
@@ -84,4 +83,22 @@ it('retries with the original UUID inside the provider window and avoids a secon
     expect(writes).toEqual([turnId, turnId]);
     expect((await call({ op: 'open' })).turns[0].published).toBeUndefined();
   } finally { vi.useRealTimers(); }
+});
+
+it('keeps both messages when a second guidance arrives before the first answer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guidance-'));
+  const session = { larkAppId: 'app', sessionId: 'test', cliId: 'codex-app', chatId: 'oc_test' } as Session;
+  const finish = new Map<string, (value: { answer: string; draft: string; guided?: boolean }) => void>();
+  const io: GuidanceIo = { context: async () => ({ question: 'A' }), conversation: async () => [],
+    generate: text => new Promise(resolve => finish.set(text, resolve)), publish: vi.fn() };
+  const call = (input: object) => privateGuidance(dir, session, input, io);
+  for (const text of ['first', 'second']) {
+    const view = await call({ op: 'open' });
+    await call({ op: 'append', text, revision: view.revision });
+  }
+  finish.get('second')!({ answer: '', draft: '', guided: true });
+  finish.get('first')!({ answer: 'one answer', draft: '' });
+  await vi.waitFor(async () => expect((await call({ op: 'open' })).busy).toBe(false));
+  const { turns } = await call({ op: 'open' });
+  expect(turns.map(t => [t.input, t.answer, t.state])).toEqual([['first', 'one answer', undefined], ['second', '', 'guided']]);
 });

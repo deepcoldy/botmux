@@ -65,7 +65,7 @@ it('returns history replies to the operator and publishes exactly the earlier an
   }
   const [request, , internal] = dispatch.mock.lastCall!;
   expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
-    presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
+    presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: true, waitForFinalOutput: true } });
   expect(internal.stableTurnId).toMatch(/^trg_duty_/);
   expect(publish).not.toHaveBeenCalled();
   const history = await open();

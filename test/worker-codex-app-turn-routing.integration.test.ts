@@ -710,6 +710,40 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 25_000);
 
+  it('commits four duty-guided dispatches in order with one group answer', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
+    tempDirs.add(dir);
+    const fakeCodex = join(dir, 'fake-codex');
+    const log = join(dir, 'requests.jsonl');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('duty');
+    const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    const input = (id: string, substitute: boolean) => ({ text: id, clientUserMessageId: id,
+      ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) });
+    const child = spawnWorker(dir, sessionId, fakeCodex, log, 'steer-started-first', logs, messages, (msg, worker) => {
+      const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+        : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+      if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }, { BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('src/codex-app-runner.ts') });
+    const ids = ['om_A', 'om_B', 'om_C', 'trg_duty_history_D'];
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, ids[0], {
+        backendType: 'pty', promptCodexAppInput: input(ids[0], true), turnId: ids[0], codexAppDispatchId: 'dispatch0' }));
+      await waitFor(child, logs, () => readRequests(log).some(r => r.method === 'turn/start'));
+      for (const [i, id] of ids.entries()) {
+        if (!i) continue;
+        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, i < 3),
+          codexAppDispatchId: 'dispatch' + i, ...(i === 3 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
+      }
+      await waitFor(child, logs, () => messages.filter(msg => msg.type === 'final_output').length === 4);
+      const finals = messages.filter(msg => msg.type === 'final_output');
+      expect(finals.map(msg => [msg.codexAppSettlement?.dispatchId, msg.turnId, msg.content])).toEqual(
+        ids.map((id, i) => ['dispatch' + i, id, ['fake answer 1', '', '', 'botmux:guided:' + id][i]]));
+      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(1);
+    } finally { await stopChild(child); }
+  }, 30_000);
+
   it('expands an ordered steered group into N final_output IPCs: N−1 superseded (empty, suppressed, no usage) + 1 real', async () => {
     // Blocking 1 end-to-end through the worker: two follow-ups steer into an open
     // turn/start (the `steer` fixture holds the turn open until the 2nd steer,

@@ -91,8 +91,8 @@ export function usePrivateHistory(sessionId: string | undefined) {
     return () => { generation.current++; };
   }, [request]);
   useEffect(() => {
-    if (!view?.busy || sending || error) return;
-    const timer = setTimeout(() => void request('open'), 1200);
+    if (!view || sending || error) return;
+    const timer = setTimeout(() => void request('open'), view.busy ? 1200 : 4000);
     return () => clearTimeout(timer);
   }, [view, sending, error, request]);
   const notes: HistoryMessageItem[] = [];
@@ -102,24 +102,26 @@ export function usePrivateHistory(sessionId: string | undefined) {
       msgType: 'text', parts: [{ type: 'text', text }] });
   }
   for (const t of view?.turns ?? []) {
-    if (!t.history || !t.askedAt || !t.answeredAt) continue;
+    if (!t.history || !t.askedAt) continue;
     add(t.id + '-input', t.input, t.askedAt);
-    add(t.id, t.answer, t.answeredAt, true);
+    if (t.state === 'failed') add(t.id + '-status', '本次未收到助手回复', t.askedAt, true);
+    else if (t.state === 'guided') add(t.id + '-status', '已引导原轮次', t.answeredAt ?? t.askedAt, true);
+    else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
   }
-  if (view?.pending && view.pendingHistoryAt) add('pending-note', view.pending, view.pendingHistoryAt);
   return { view, notes, sending, error, request };
 }
 
 export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
   const [text, setText] = useState('');
   const { view, error, sending, request } = history;
-  const disabled = !view || sending || view.busy;
+  const disabled = !view || sending;
   async function send() {
     if (!view || disabled || !text.trim()) return;
     if (await request('append', { text: text.trim(), revision: view.revision })) setText('');
   }
   return <div className="user-bridge-composer">
-    <label className="user-bridge-header" htmlFor="history-assistant-input">与助手私聊 · 仅后台可见</label>
+    <label className="user-bridge-header" htmlFor="history-assistant-input">{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
+    {view?.active && view.active.substitutes > 0 && <small>引导时将一并处理 {view.active.substitutes} 条排队消息</small>}
     <div className="user-bridge-input-row">
       <textarea id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
         placeholder="给当前 AI 会话补充…" value={text} disabled={sending && !view?.busy} onChange={e => setText(e.target.value)} onKeyDown={e => {
@@ -129,12 +131,10 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
           }
         }} />
       <button type="button" className="user-bridge-send-btn" disabled={disabled || !text.trim()}
-        onClick={() => void send()}>私下发送</button>
+        onClick={() => void send()}>{view?.active ? '引导当前处理' : '私下发送'}</button>
     </div>
     {(error || view?.error) && <div role="alert">{error || view?.error}
-      {view?.failedInput?.history && <button type="button" disabled={!!text.trim()}
-        onClick={() => setText(view.failedInput!.text)}>取回上次输入</button>}
       <button type="button" onClick={() => void request('open')}>刷新</button></div>}
-    {view?.busy && <span role="status">等待助手的私下回复…</span>}
+    {view?.busy && <span role="status">等待助手回复…</span>}
   </div>;
 }
