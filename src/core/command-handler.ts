@@ -134,6 +134,7 @@ import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
 } from '../services/bot-config-store.js';
+import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
 import { buildClosedSessionCard } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
@@ -170,7 +171,7 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention } from './worker-pool.js';
+import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -1233,6 +1234,11 @@ function configEffectNote(effect: ConfigEffect, loc: Locale): string {
     : t('cmd.config.effect_next_session', undefined, loc);
 }
 
+function clearedUnsupportedNote(cleared: RemoteRunnerModelOptions | undefined, loc: Locale): string {
+  const items = formatClearedRemoteRunnerOptions(cleared, loc === 'en' ? ', ' : '、');
+  return items ? `\n${t('cmd.config.cleared_unsupported', { items }, loc)}` : '';
+}
+
 /** `/botconfig zh|en`（及常见别名）→ 卡片显示语言；非语言参数 → undefined（按子命令走）。 */
 function cardLocaleArg(sub: string | undefined): Locale | undefined {
   if (!sub) return undefined;
@@ -1503,6 +1509,7 @@ async function handleConfigCommand(
       const r = await applyConfigField(larkAppId, spec, null);
       if (!r.ok) { await reply(configWriteFailureText(spec, r.reason, loc).text); return; }
       await reply(t('cmd.config.unset_ok', { field: spec.key, old: r.oldText, effect: configEffectNote(r.effect, loc) }, loc)
+        + clearedUnsupportedNote(r.cleared, loc)
         + await agentManagedNoteSuffix(larkAppId, spec.key, loc));
       return;
     }
@@ -1583,6 +1590,7 @@ async function handleConfigCommand(
     const r = await applyConfigField(larkAppId, spec, value);
     if (!r.ok) { await reply(configWriteFailureText(spec, r.reason, loc).text); return; }
     await reply(t('cmd.config.set_ok', { field: spec.key, old: r.oldText, new: r.newText, effect: configEffectNote(r.effect, loc) }, loc)
+      + clearedUnsupportedNote(r.cleared, loc)
       + await agentManagedNoteSuffix(larkAppId, spec.key, loc));
     return;
   }
@@ -3535,6 +3543,34 @@ export async function handleCommand(
           await sessionReply(rootId, t(`cmd.stop.app_${status}`, undefined, loc));
           break;
         }
+        const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+          || effectiveCliId === 'remote-runner';
+        if (isRemoteRunner) {
+          if (!ds.worker || ds.worker.killed) {
+            await sessionReply(rootId, t('cmd.stop.no_active_turn', undefined, loc));
+            break;
+          }
+          if (ds.activeTurnControls?.worker === ds.worker && !ds.activeTurnControls.interrupt) {
+            await sessionReply(rootId, t('cmd.stop.unsupported', undefined, loc));
+            break;
+          }
+          const stopBudgetMs = 15_000;
+          // Lark stamps create_time as a millisecond epoch STRING on both the
+          // event and REST shapes (LarkMessage.createTime is `string`); a
+          // typeof === 'number' guard would therefore always yield undefined
+          // and silently disable the successor-turn clock guard in the
+          // backend's interruptActiveTurn. Coerce like the /close plugin
+          // gateway path below.
+          const issuedAtMs = Number(message.createTime);
+          const issuedAt = Number.isFinite(issuedAtMs) && issuedAtMs > 0 ? issuedAtMs : undefined;
+          const stopped = await stopActiveWorkerTurn(ds, stopBudgetMs, issuedAt);
+          logger.info(`[${logTag}] /stop (remote-runner): ${stopped.outcome}${stopped.turnId ? ` turn=${stopped.turnId.slice(0, 8)}` : ''}`);
+          const replyText = stopped.outcome === 'unconfirmed'
+            ? t('cmd.stop.unconfirmed', { seconds: Math.round(stopBudgetMs / 1_000) }, loc)
+            : t(`cmd.stop.${stopped.outcome}`, undefined, loc);
+          await sessionReply(rootId, replyText);
+          break;
+        }
         if (ds.initConfig?.codexRpcInput === true || isRemoteCliId(effectiveCliId) || isRemoteBackendSession(ds)) {
           await sessionReply(rootId, t('cmd.stop.unsupported', undefined, loc));
           break;
@@ -3865,7 +3901,7 @@ export async function handleCommand(
             // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
             // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
             if (!emptyStart && !pendingRawInput && pendingTurnId) {
-              recordTurnExplicitMention(current, pendingTurnId, messageMentionsBot(
+              recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
                 { mentions: current.pendingMentions },
                 current.larkAppId,
                 selfBot.botOpenId,
@@ -3900,6 +3936,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;
             current.pendingSender = undefined;
