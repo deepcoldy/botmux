@@ -150,8 +150,11 @@ export function bytedcliAccountBindingFingerprint(
   const account = [text(identity?.username), text(identity?.email)];
   if (!account.some(Boolean)) return undefined;
   const source = text(data.auth_source);
-  const legacy = source && source !== 'bytecloud_auth' ? bytedcliLoginFingerprint(data, sdk) : undefined;
-  if (source && source !== 'bytecloud_auth' && !legacy) return undefined;
+  // Only the explicit SDK source binds account/provider without expiry marks:
+  // its normal refresh rotates expiry. Any other or absent/unknown source keeps
+  // the legacy expiry-sensitive fingerprint and its fail-closed undefined.
+  const legacy = source !== 'bytecloud_auth' ? bytedcliLoginFingerprint(data, sdk) : undefined;
+  if (source !== 'bytecloud_auth' && !legacy) return undefined;
   return JSON.stringify([source, text(data.auth_as), text(sdk?.authType), text(sdk?.site), text(sdk?.authSource), ...account,
     ...(legacy ? [legacy] : [])]);
 }

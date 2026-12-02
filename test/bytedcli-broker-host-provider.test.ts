@@ -65,6 +65,22 @@ describe('production host credential assembly through fake SDK only', () => {
     s.status.token_expires_at = '2099-02-01T00:00:00.000Z';
     expect(await lease.stillCurrent()).toBe('binding_changed');
   });
+  it('keeps expiry-sensitive binding when auth_source is absent but expiry marks exist', async () => {
+    const s = setup();
+    delete (s.status as { auth_source?: string }).auth_source;
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver.machine(s.request);
+    s.status.token_expires_at = '2099-02-01T00:00:00.000Z';
+    expect(await lease.stillCurrent()).toBe('binding_changed');
+  });
+  it('fails closed when auth_source and every expiry mark are absent', async () => {
+    const s = setup();
+    delete (s.status as { auth_source?: string }).auth_source;
+    delete (s.status as { token_expires_at?: string }).token_expires_at;
+    delete (s.status.bytecloud_auth as { expiresAt?: string }).expiresAt;
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'machine_auth_required' });
+  });
   it.each(['account', 'site', 'provider', 'logout'] as const)('rejects a %s change after mint', async change => {
     const s = setup(); const resolver = await createBytedcliHostCredentialResolver(s.options);
     const lease = await resolver.machine(s.request);
