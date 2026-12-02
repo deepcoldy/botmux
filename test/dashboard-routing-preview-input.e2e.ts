@@ -3,6 +3,8 @@ import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+// 非文本断言：读取真实 design-tokens.css / style.css 仅作为浏览器样式夹具交给页面渲染，
+// 测试不断言 CSS 文本；断言的是试算结果与错误是否按提交时的表单条件和已加载路由配置关联。
 describe('dashboard-routing-preview-input', () => {
   let browser: Browser;
   let page: Page;
