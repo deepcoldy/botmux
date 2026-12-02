@@ -4,7 +4,8 @@ import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
-import { resolveSessionModelPinView } from './session-model.js';
+import { resolveSessionLaunchEffort, resolveSessionLaunchModel, resolveSessionModelPinView } from './session-model.js';
+import { resolveQoderModelId } from '../services/qoder-models.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 import { forkManualTurn } from './manual-turn-dispatch.js';
 import { showDefaultModelPicker, showSessionModelPicker } from '../im/lark/session-model-picker.js';
@@ -88,7 +89,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, rollbackSessionModelPin, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -2390,23 +2391,88 @@ export async function handleCommand(
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
-          const beforeView = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          const botCfg = getBot(ds.larkAppId).config;
+          const pinCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+          const beforeView = resolveSessionModelPinView(ds, botCfg);
+          const previousState = {
+            modelPin: ds.session.modelPin ? { ...ds.session.modelPin } : undefined,
+            reasoningEffort: ds.session.reasoningEffort,
+            snapshotReasoningEffort: ds.session.cliLaunchSnapshot?.reasoningEffort,
+            modelPinCleared: ds.modelPinCleared,
+          };
+          const resolvedPinModel = args[0] === '--follow-bot'
+            ? undefined
+            : pinCliId === 'qodercli'
+              ? (resolveQoderModelId(args[0]!) || args[0]!)
+              : args[0]!;
           // A pinned Codex level is judged against the live catalogue of the
           // runtime this session launches (its frozen CLI/runtime/profile).
           const reasoningCatalog = args[0] !== '--follow-bot' && args[1]
-            ? await loadSessionCodexReasoningCatalog(ds.session, getBot(ds.larkAppId).config)
+            ? await loadSessionCodexReasoningCatalog(ds.session, botCfg)
             : null;
           const changed = writeSessionModelPin(ds, args[0] === '--follow-bot' ? undefined : {
-            model: args[0]!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
+            model: resolvedPinModel!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
             source: 'command', setBy: message.senderId, setAt: new Date().toISOString(),
           }, { reasoningCatalog });
           if (changed === false) { await sessionReply(rootId, '本话题未固定，无需解除。'); break; }
-          const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          const view = resolveSessionModelPinView(ds, botCfg);
           if (!ds.session.modelPin && beforeView?.shadowedBy) {
             await sessionReply(rootId, `已解除话题固定；当前启动仍优先使用 ${beforeView.shadowedBy}：${beforeView.launchModel ?? ''}，本次无需重启 CLI。`); break;
           }
           if (view?.shadowedBy || view?.inactiveReason) {
             await sessionReply(rootId, modelPinText(view) + '；设置已保存，本次不为它重启 CLI。'); break;
+          }
+          const canHotSwitchQoder = pinCliId === 'qodercli'
+            && ds.worker && !ds.worker.killed && ds.workerReady && ds.cliReady
+            && ds.session.status === 'active'
+            && !ds.adoptedFrom && !ds.initConfig?.adoptMode && !isRemoteBackendSession(ds);
+          const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+            && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
+          if (canHotSwitchQoder) {
+            const targetModel = ds.session.modelPin
+              ? ds.session.modelPin.model
+              : resolveSessionLaunchModel(ds, botCfg);
+            const targetEffort = resolveSessionLaunchEffort(ds, botCfg, targetModel, ds.session.reasoningEffort);
+            const effortOptional = !(ds.session.modelPin && ds.session.modelPin.effort !== undefined);
+            if (targetModel) {
+              const liveResult = await updateQoderConfig(
+                ds,
+                {
+                  model: targetModel,
+                  ...(targetEffort ? { effort: targetEffort, ...(effortOptional ? { effortOptional: true } : {}) } : {}),
+                },
+                undefined,
+                stillAuthorized,
+              );
+              if (liveResult.status === 'invalid') {
+                rollbackSessionModelPin(ds, previousState);
+                const detail = liveResult.reason
+                  ?? (liveResult.choices?.length ? `可选：${liveResult.choices.join(', ')}` : '模型或推理强度不受当前 Qoder 会话支持');
+                await sessionReply(rootId, `模型切换失败（已回滚原设置）：${detail}`);
+                break;
+              }
+              if (liveResult.status === 'applied') {
+                const effectiveModel = liveResult.model ?? targetModel;
+                const effectiveEffort = liveResult.reasoningEffort === null
+                  ? undefined
+                  : (liveResult.reasoningEffort ?? targetEffort);
+                await sessionReply(rootId, (ds.session.modelPin
+                  ? `已在线切换话题模型（无需重启 CLI）：${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}`
+                  : `已解除话题固定并在线切换至 ${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}（无需重启 CLI）。`));
+                break;
+              }
+              if (liveResult.status === 'future_only') {
+                const effectiveModel = liveResult.model ?? targetModel;
+                const effectiveEffort = liveResult.reasoningEffort === null
+                  ? undefined
+                  : (liveResult.reasoningEffort ?? targetEffort);
+                await sessionReply(rootId, (ds.session.modelPin
+                  ? `已保存话题固定：${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}，将在下一轮自动应用（无需重启 CLI）。`
+                  : `已解除话题固定，下一轮将自动应用 ${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}（无需重启 CLI）。`));
+                break;
+              }
+              if (!stillAuthorized()) break;
+            }
           }
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
@@ -2539,7 +2605,11 @@ export async function handleCommand(
         }
         const result: import('../types.js').CodexAppEffortResult = confirmation
           ? { status: 'future_only', reason: cliId === 'codex' ? 'cli_next_turn' : undefined }
-          : await (cliId === 'codex' ? updateCodexCliEffort : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+          : await (cliId === 'codex'
+            ? updateCodexCliEffort
+            : cliId === 'qodercli'
+              ? updateQoderEffort
+              : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const saved = result.status === 'applied' || result.status === 'future_only';
         if (replay && saved && current()) {
           try {

@@ -11776,6 +11776,25 @@ let codexAppPosixOwnerLeasePromise: Promise<void> | undefined;
 let codexAppControlActiveSocket: Socket | undefined;
 let codexAppInterruptTarget: Extract<WorkerToDaemon, { type: 'codex_app_interrupt_target' }>['target'];
 const codexAppInterruptRequests = new Map<string, { socket: Socket; timer: NodeJS.Timeout }>();
+const pendingQoderEffort = new Map<string, string>();
+const pendingQoderConfig = new Set<string>();
+
+function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'error'): void {
+  if (pendingQoderEffort.size > 0) {
+    const effortIds = [...pendingQoderEffort.keys()];
+    pendingQoderEffort.clear();
+    for (const requestId of effortIds) {
+      send({ type: 'qoder_effort_result', requestId, status });
+    }
+  }
+  if (pendingQoderConfig.size > 0) {
+    const configIds = [...pendingQoderConfig];
+    pendingQoderConfig.clear();
+    for (const requestId of configIds) {
+      send({ type: 'qoder_config_result', requestId, status });
+    }
+  }
+}
 
 function clearCodexAppInterruptTarget(): void {
   if (!codexAppInterruptTarget) return;
@@ -30011,6 +30030,56 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if (kind === 'effort_result' && acpRuntimeCliId === 'qodercli') {
+    if (typeof payload.requestId !== 'string'
+      || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || !payload.choices.every(choice => typeof choice === 'string')))) return false;
+    const requestedEffort = pendingQoderEffort.get(payload.requestId);
+    pendingQoderEffort.delete(payload.requestId);
+    if ((payload.status === 'applied' || payload.status === 'future_only')
+      && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
+      lastInitConfig.reasoningEffort = requestedEffort;
+    }
+    send({
+      type: 'qoder_effort_result',
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').CodexAppEffortResult['status'],
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+    });
+    return true;
+  }
+  if (kind === 'config_result' && acpRuntimeCliId === 'qodercli') {
+    if (typeof payload.requestId !== 'string'
+      || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
+      || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
+      || (payload.reasoningEffort !== undefined && payload.reasoningEffort !== null
+        && (typeof payload.reasoningEffort !== 'string' || payload.reasoningEffort.length > 32))
+      || (payload.choices !== undefined && (!Array.isArray(payload.choices)
+        || !payload.choices.every(choice => typeof choice === 'string')))
+      || (payload.reason !== undefined && typeof payload.reason !== 'string')) return false;
+    pendingQoderConfig.delete(payload.requestId);
+    if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
+      if (typeof payload.model === 'string' && payload.model.trim()) {
+        lastInitConfig.model = payload.model.trim();
+      }
+      if (payload.reasoningEffort === null) {
+        delete lastInitConfig.reasoningEffort;
+      } else if (typeof payload.reasoningEffort === 'string' && isCodexReasoningEffort(payload.reasoningEffort)) {
+        lastInitConfig.reasoningEffort = payload.reasoningEffort;
+      }
+    }
+    send({
+      type: 'qoder_config_result',
+      requestId: payload.requestId,
+      status: payload.status as import('./types.js').QoderConfigResult['status'],
+      ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+      ...(payload.reasoningEffort !== undefined ? { reasoningEffort: payload.reasoningEffort as string | null } : {}),
+      ...(payload.choices ? { choices: payload.choices as string[] } : {}),
+      ...(typeof payload.reason === 'string' ? { reason: payload.reason } : {}),
+    });
+    return true;
+  }
   if (kind === 'effort_result' && isCodexAppCliId(lastInitConfig?.cliId)) {
     if (typeof payload.requestId !== 'string'
       || !['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
@@ -46997,6 +47066,7 @@ async function spawnCliBody(
       return;
     }
     if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
+    if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
@@ -47609,6 +47679,7 @@ function killCli(opts: {
   preserveCliPidMarker?: boolean;
 } = {}): void {
   if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') minimaxFinalReceiver.reset();
+  if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -54916,6 +54987,66 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'qoder_effort': {
+      if (lastInitConfig?.cliId !== 'qodercli' || !cliAdapter?.runnerFramedInput || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress || lastInitConfig.adoptMode) {
+        send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const frame = Buffer.from(JSON.stringify({
+        type: 'effort', requestId: msg.requestId, effort: msg.effort,
+      })).toString('base64');
+      try {
+        if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {
+          send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'error' });
+        } else {
+          if (pendingQoderEffort.size >= 64) {
+            const oldest = pendingQoderEffort.keys().next().value;
+            if (oldest !== undefined) {
+              pendingQoderEffort.delete(oldest);
+              send({ type: 'qoder_effort_result', requestId: oldest, status: 'error' });
+            }
+          }
+          pendingQoderEffort.set(msg.requestId, msg.effort);
+        }
+      } catch {
+        send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
+    case 'qoder_config': {
+      if (lastInitConfig?.cliId !== 'qodercli' || !cliAdapter?.runnerFramedInput || !backend
+        || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress || lastInitConfig.adoptMode) {
+        send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'unavailable' });
+        break;
+      }
+      const frame = Buffer.from(JSON.stringify({
+        type: 'config',
+        requestId: msg.requestId,
+        ...(msg.model !== undefined ? { model: msg.model } : {}),
+        ...(msg.effort !== undefined ? { effort: msg.effort } : {}),
+        ...(msg.effortOptional ? { effortOptional: true } : {}),
+      })).toString('base64');
+      try {
+        if (backend.write(`::botmux-qodercli:${frame}\n`) === false) {
+          send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });
+        } else {
+          if (pendingQoderConfig.size >= 64) {
+            const oldest = pendingQoderConfig.values().next().value;
+            if (oldest !== undefined) {
+              pendingQoderConfig.delete(oldest);
+              send({ type: 'qoder_config_result', requestId: oldest, status: 'error' });
+            }
+          }
+          pendingQoderConfig.add(msg.requestId);
+        }
+      } catch {
+        send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
     case 'terminal_effort_writeback_ack': {
       if (terminalEffortPendingChoice?.nonce === msg.nonce) {
         terminalEffortSavedNonce = msg.nonce;
@@ -56406,6 +56537,8 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
         if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
+        if (msg.type === 'qoder_effort') send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'qoder_config') send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
       };
       if (target) workerSessionEventScope.run(target, reject, msg.sessionCommand?.execution, msg.sessionCommand?.operationId);

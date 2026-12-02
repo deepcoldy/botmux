@@ -5,12 +5,20 @@ import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import {
+  QoderAcpRpcError,
   QoderAcpSession,
   parseQoderIdleTimeout,
   type QoderAcpModeId,
   type QoderImagePromptBlock,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
+import {
+  findQoderBuiltinModel,
+  resolveQoderModelId,
+  validateQoderReasoningEffort,
+  type QoderAcpModelInfo,
+} from './services/qoder-models.js';
+import { isNativeReasoningEffort } from './services/native-reasoning-observation.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 
@@ -132,6 +140,16 @@ function publishReasoningEffort(reasoningEffort: string | null): void {
   output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
 }
 
+const initialModel = values.get('--model') ? resolveQoderModelId(values.get('--model')!) || undefined : undefined;
+const rawInitialEffort = values.get('--effort')?.trim();
+const initialBuiltin = initialModel ? findQoderBuiltinModel(initialModel) : undefined;
+const initialEffort = rawInitialEffort && (
+  initialBuiltin?.verifiedReasoningEfforts === undefined
+    || validateQoderReasoningEffort(rawInitialEffort, initialBuiltin.verifiedReasoningEfforts).ok
+)
+  ? rawInitialEffort.toLowerCase()
+  : undefined;
+
 const session = new QoderAcpSession({
   executable,
   cwd,
@@ -139,8 +157,8 @@ const session = new QoderAcpSession({
   extraCliArgs,
   additionalDirectories: addDirs.length > 0 ? addDirs : undefined,
   nativeSessionId,
-  model: values.get('--model'),
-  effort: values.get('--effort'),
+  model: initialModel,
+  effort: initialEffort,
   modeId: permissionMode,
   idleTimeoutMs,
   onSession(sessionId) {
@@ -186,12 +204,20 @@ interface QueuedTurn {
   dispatchAttempt?: number;
 }
 
+interface DeferredQoderConfig {
+  model?: string;
+  effort?: string;
+  effortOptional?: boolean;
+}
+
 let active: AbortController | undefined;
 let activeBudget: MinimaxTurnBudget | undefined;
 let activeInterrupted = false;
 let closing = false;
 let shutdownExiting = false;
 let processing = false;
+let configUpdateTail: Promise<void> = Promise.resolve();
+let deferredConfig: DeferredQoderConfig | undefined;
 let buffer = '';
 let bufferBytes = 0;
 let discardingOversized = false;
@@ -254,6 +280,12 @@ async function drain(): Promise<void> {
   let emittedWorking = false;
   try {
     while (queue.length && !closing) {
+      // Wait for any idle-time config/effort RPC to finish before starting a turn.
+      await configUpdateTail.catch(() => {});
+      if (deferredConfig && !closing) {
+        await applyDeferredConfigIfNeeded();
+      }
+      if (closing) break;
       const turn = queue.shift()!;
       const startedAtMs = Date.now();
       const controller = new AbortController();
@@ -352,6 +384,9 @@ async function drain(): Promise<void> {
         active = undefined;
         activeInterrupted = false;
       }
+      if (deferredConfig && !closing) {
+        await applyDeferredConfigIfNeeded();
+      }
       if (!closing) {
         finishDisplay();
         // Avoid emitting a premature `idle` / prompt marker when another turn is already queued.
@@ -420,6 +455,355 @@ function parseImages(raw: unknown): QoderImagePromptBlock[] | undefined {
   return images.length > 0 ? images : undefined;
 }
 
+function isRpcInvalidError(error: unknown): boolean {
+  if (!(error instanceof QoderAcpRpcError)) return false;
+  return error.code === -32602
+    || error.code === -32600
+    || /invalid|unsupported|unknown|not found|does not support|model|effort/i.test(error.message);
+}
+
+function toAcpModelInfos(): QoderAcpModelInfo[] {
+  return session.getState().availableModels.map(m => ({
+    modelId: m.modelId,
+    name: m.name ?? m.modelId,
+    ...(m.description ? { description: m.description } : {}),
+  }));
+}
+
+function emitObservedEffortFromState(state = session.getState()): string | null {
+  const current = state.currentReasoningEffort;
+  const observed = current && isNativeReasoningEffort(current) ? current : null;
+  publishReasoningEffort(observed);
+  return observed;
+}
+
+function resolveSupportedEffortsForCurrentState(): readonly string[] | undefined {
+  const state = session.getState();
+  const desired = session.getDesiredConfig();
+  if (deferredConfig?.model) {
+    if (session.isConnected() && state.configOptions.length > 0 && deferredConfig.model === state.currentModelId) {
+      return state.availableReasoningEfforts.map(opt => opt.value);
+    }
+    const builtin = findQoderBuiltinModel(deferredConfig.model);
+    return builtin?.verifiedReasoningEfforts;
+  }
+  if (session.isConnected()) {
+    if (state.configOptions.length > 0) {
+      return state.availableReasoningEfforts.map(opt => opt.value);
+    }
+    const builtin = state.currentModelId ? findQoderBuiltinModel(state.currentModelId) : undefined;
+    return builtin?.verifiedReasoningEfforts;
+  }
+  if (state.configOptions.length > 0 && (!desired.model || desired.model === state.currentModelId)) {
+    return state.availableReasoningEfforts.map(opt => opt.value);
+  }
+  const targetModel = desired.model ?? state.currentModelId;
+  const builtin = targetModel ? findQoderBuiltinModel(targetModel) : undefined;
+  return builtin?.verifiedReasoningEfforts;
+}
+
+async function applyDeferredConfigIfNeeded(): Promise<void> {
+  while (deferredConfig && !closing) {
+    const patch = deferredConfig;
+    deferredConfig = undefined;
+    if (!session.isConnected()) continue;
+
+    const stateBefore = session.getState();
+    const prevModelId = stateBefore.currentModelId;
+    const prevEffort = stateBefore.currentReasoningEffort;
+    let modelSwitched = false;
+    const rollbackAcp = async (): Promise<void> => {
+      try {
+        if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
+          await session.setModel(prevModelId);
+        }
+        if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
+          await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
+        }
+        emitObservedEffortFromState(session.getState());
+      } catch { /* best-effort rollback */ }
+    };
+
+    try {
+      let currentState = stateBefore;
+      if (patch.model && patch.model !== stateBefore.currentModelId) {
+        currentState = await session.setModel(patch.model);
+        modelSwitched = true;
+      }
+      if (patch.effort) {
+        const builtin = (patch.model ?? currentState.currentModelId)
+          ? findQoderBuiltinModel(patch.model ?? currentState.currentModelId!)
+          : undefined;
+        const liveSupported = currentState.configOptions.length > 0
+          ? currentState.availableReasoningEfforts.map(opt => opt.value)
+          : builtin?.verifiedReasoningEfforts;
+        const check = validateQoderReasoningEffort(patch.effort, liveSupported);
+        if (check.ok) {
+          try {
+            currentState = await session.setConfigOption('reasoning_effort', check.normalized);
+          } catch (error) {
+            if (!patch.effortOptional || !isRpcInvalidError(error)) {
+              await rollbackAcp();
+            }
+          }
+        } else if (!patch.effortOptional) {
+          await rollbackAcp();
+        }
+      }
+      emitObservedEffortFromState(session.getState());
+    } catch {
+      if (modelSwitched) await rollbackAcp();
+    }
+  }
+}
+
+async function handleEffortCommand(requestId: string, rawEffort: string): Promise<void> {
+  if (closing) {
+    output.marker('effort_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const supported = resolveSupportedEffortsForCurrentState();
+  const check = validateQoderReasoningEffort(rawEffort, supported);
+  if (!check.ok) {
+    output.marker('effort_result', { requestId, status: 'invalid', choices: check.supported });
+    return;
+  }
+  if (!session.isConnected() || processing) {
+    session.setDesiredConfig({ effort: check.normalized });
+    if (processing) {
+      deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional: false };
+    }
+    output.marker('effort_result', { requestId, status: 'future_only' });
+    return;
+  }
+  try {
+    const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
+    emitObservedEffortFromState(nextState);
+    output.marker('effort_result', { requestId, status: 'applied' });
+  } catch (error) {
+    if (isRpcInvalidError(error)) {
+      const latestSupported = session.getState().availableReasoningEfforts.map(opt => opt.value);
+      output.marker('effort_result', { requestId, status: 'invalid', choices: latestSupported });
+      return;
+    }
+    output.marker('effort_result', { requestId, status: 'error' });
+  }
+}
+
+async function handleConfigCommand(
+  requestId: string,
+  rawModel?: string,
+  rawEffort?: string,
+  effortOptional = false,
+): Promise<void> {
+  if (closing) {
+    output.marker('config_result', { requestId, status: 'unavailable' });
+    return;
+  }
+  const hasModel = rawModel !== undefined;
+  const hasEffort = rawEffort !== undefined;
+  if (!hasModel && !hasEffort) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Missing model or effort.' });
+    return;
+  }
+
+  // Effort-only config command shares the same validation & ACP path.
+  if (!hasModel && hasEffort) {
+    const supported = resolveSupportedEffortsForCurrentState();
+    const check = validateQoderReasoningEffort(rawEffort, supported);
+    if (!check.ok) {
+      output.marker('config_result', {
+        requestId,
+        status: 'invalid',
+        choices: check.supported,
+        reason: check.reason,
+      });
+      return;
+    }
+    if (!session.isConnected() || processing) {
+      session.setDesiredConfig({ effort: check.normalized });
+      if (processing) {
+        deferredConfig = { ...deferredConfig, effort: check.normalized, effortOptional };
+      }
+      output.marker('config_result', {
+        requestId,
+        status: 'future_only',
+        reasoningEffort: isNativeReasoningEffort(check.normalized) ? check.normalized : null,
+      });
+      return;
+    }
+    try {
+      const nextState = await session.setConfigOption('reasoning_effort', check.normalized);
+      const observedEffort = emitObservedEffortFromState(nextState);
+      output.marker('config_result', {
+        requestId,
+        status: 'applied',
+        ...(nextState.currentModelId ? { model: nextState.currentModelId } : {}),
+        reasoningEffort: observedEffort,
+        choices: nextState.availableReasoningEfforts.map(opt => opt.value),
+      });
+    } catch (error) {
+      output.marker('config_result', {
+        requestId,
+        status: isRpcInvalidError(error) ? 'invalid' : 'error',
+        choices: session.getState().availableReasoningEfforts.map(opt => opt.value),
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const trimmedModel = rawModel!.trim();
+  if (!trimmedModel) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Model must be non-empty.' });
+    return;
+  }
+
+  const resolvedModelId = resolveQoderModelId(trimmedModel, toAcpModelInfos());
+  if (!resolvedModelId) {
+    output.marker('config_result', { requestId, status: 'invalid', reason: 'Model must be non-empty.' });
+    return;
+  }
+
+  const builtin = findQoderBuiltinModel(resolvedModelId);
+  let effectiveHasEffort = hasEffort;
+  if (effectiveHasEffort && builtin?.verifiedReasoningEfforts !== undefined) {
+    const preCheck = validateQoderReasoningEffort(rawEffort!, builtin.verifiedReasoningEfforts);
+    if (!preCheck.ok) {
+      if (effortOptional) {
+        effectiveHasEffort = false;
+      } else {
+        output.marker('config_result', {
+          requestId,
+          status: 'invalid',
+          choices: preCheck.supported,
+          reason: preCheck.reason,
+        });
+        return;
+      }
+    }
+  }
+
+  if (!session.isConnected() || processing) {
+    let normalizedEffort: string | undefined;
+    if (effectiveHasEffort) {
+      const check = validateQoderReasoningEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
+      if (!check.ok) {
+        if (!effortOptional) {
+          output.marker('config_result', {
+            requestId,
+            status: 'invalid',
+            choices: check.supported,
+            reason: check.reason,
+          });
+          return;
+        }
+      } else {
+        normalizedEffort = check.normalized;
+      }
+    }
+    session.setDesiredConfig({
+      model: resolvedModelId,
+      effort: normalizedEffort ?? null,
+    });
+    if (processing) {
+      deferredConfig = {
+        model: resolvedModelId,
+        ...(normalizedEffort !== undefined ? { effort: normalizedEffort, effortOptional } : {}),
+      };
+    }
+    output.marker('config_result', {
+      requestId,
+      status: 'future_only',
+      model: resolvedModelId,
+      reasoningEffort: normalizedEffort !== undefined
+        ? (isNativeReasoningEffort(normalizedEffort) ? normalizedEffort : null)
+        : null,
+    });
+    return;
+  }
+
+  const stateBefore = session.getState();
+  const prevModelId = stateBefore.currentModelId;
+  const prevEffort = stateBefore.currentReasoningEffort;
+  let modelSwitched = false;
+  let rejectedChoices: string[] | undefined;
+
+  const rollbackAcp = async (): Promise<void> => {
+    try {
+      if (modelSwitched && prevModelId && session.getState().currentModelId !== prevModelId) {
+        await session.setModel(prevModelId);
+      }
+      if (prevEffort && session.getState().currentReasoningEffort !== prevEffort) {
+        await session.setConfigOption('reasoning_effort', prevEffort).catch(() => {});
+      }
+      emitObservedEffortFromState(session.getState());
+    } catch { /* best-effort rollback */ }
+  };
+
+  try {
+    let afterModelState = stateBefore;
+    if (resolvedModelId !== prevModelId) {
+      afterModelState = await session.setModel(resolvedModelId);
+      modelSwitched = true;
+    }
+    if (effectiveHasEffort) {
+      const liveSupported = afterModelState.configOptions.length > 0
+        ? afterModelState.availableReasoningEfforts.map(opt => opt.value)
+        : builtin?.verifiedReasoningEfforts;
+      const effortCheck = validateQoderReasoningEffort(rawEffort!, liveSupported);
+      if (!effortCheck.ok) {
+        if (!effortOptional) {
+          await rollbackAcp();
+          output.marker('config_result', {
+            requestId,
+            status: 'invalid',
+            choices: effortCheck.supported,
+            reason: effortCheck.reason,
+          });
+          return;
+        }
+      } else {
+        try {
+          const afterEffortState = await session.setConfigOption('reasoning_effort', effortCheck.normalized);
+          const observedEffort = emitObservedEffortFromState(afterEffortState);
+          output.marker('config_result', {
+            requestId,
+            status: 'applied',
+            model: afterEffortState.currentModelId ?? resolvedModelId,
+            reasoningEffort: observedEffort,
+            choices: afterEffortState.availableReasoningEfforts.map(opt => opt.value),
+          });
+          return;
+        } catch (effortError) {
+          if (!effortOptional || !isRpcInvalidError(effortError)) {
+            rejectedChoices = afterModelState.availableReasoningEfforts.map(opt => opt.value);
+            await rollbackAcp();
+            throw effortError;
+          }
+        }
+      }
+    }
+
+    const observedEffort = emitObservedEffortFromState(afterModelState);
+    output.marker('config_result', {
+      requestId,
+      status: 'applied',
+      model: afterModelState.currentModelId ?? resolvedModelId,
+      reasoningEffort: observedEffort,
+      choices: afterModelState.availableReasoningEfforts.map(opt => opt.value),
+    });
+  } catch (error) {
+    if (modelSwitched) await rollbackAcp();
+    output.marker('config_result', {
+      requestId,
+      status: isRpcInvalidError(error) ? 'invalid' : 'error',
+      ...(rejectedChoices ? { choices: rejectedChoices } : {}),
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 function receiveLine(line: string): void {
   if (!line.trim() || closing) return;
   if (!line.startsWith(FRAME_PREFIX)) {
@@ -439,6 +823,36 @@ function receiveLine(line: string): void {
 
     if (frame.type === 'interrupt') {
       cancelActiveTurn();
+      return;
+    }
+    if (frame.type === 'effort') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid effort frame');
+      }
+      if (typeof frame.effort !== 'string') {
+        output.marker('effort_result', { requestId: frame.requestId, status: 'invalid' });
+        return;
+      }
+      const requestId = frame.requestId;
+      const effort = frame.effort;
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleEffortCommand(requestId, effort));
+      return;
+    }
+    if (frame.type === 'config') {
+      if (typeof frame.requestId !== 'string' || !frame.requestId || frame.requestId.length > 128) {
+        throw new Error('invalid config frame');
+      }
+      if ((frame.model !== undefined && typeof frame.model !== 'string')
+        || (frame.effort !== undefined && typeof frame.effort !== 'string')
+        || (frame.effortOptional !== undefined && typeof frame.effortOptional !== 'boolean')) {
+        output.marker('config_result', { requestId: frame.requestId, status: 'invalid' });
+        return;
+      }
+      const requestId = frame.requestId;
+      const model = frame.model as string | undefined;
+      const effort = frame.effort as string | undefined;
+      const effortOptional = frame.effortOptional === true;
+      configUpdateTail = configUpdateTail.catch(() => {}).then(() => handleConfigCommand(requestId, model, effort, effortOptional));
       return;
     }
     if (frame.type === 'compact') {

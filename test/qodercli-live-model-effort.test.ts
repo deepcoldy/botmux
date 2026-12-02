@@ -1,0 +1,994 @@
+import { EventEmitter } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLI_MODEL_CHOICES } from '../src/adapters/cli/model-choices.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
+import { config } from '../src/config.js';
+import * as registry from '../src/bot-registry.js';
+import * as dispatcher from '../src/im/lark/event-dispatcher.js';
+import * as store from '../src/services/session-store.js';
+import {
+  QODER_MODEL_CHOICES,
+  QODER_REASONING_EFFORTS,
+  parseQoderListModelsOutput,
+  resolveQoderModelId,
+} from '../src/services/qoder-models.js';
+import {
+  QODERCLI_REASONING_EFFORTS,
+  cliModelSupportsReasoningEffort,
+  qodercliReasoningEffortsForModel,
+  reasoningEffortsForCliModel,
+} from '../src/services/codex-reasoning-effort.js';
+import {
+  buildModelChoicesResponse,
+  createModelCatalog,
+  staticModelChoices,
+} from '../src/services/model-catalog.js';
+import { validateModelPin } from '../src/core/model-pin.js';
+import {
+  __testOnly_resetRestartCoordinator,
+  isSessionEffortChangeInFlight,
+  rollbackSessionModelPin,
+  updateQoderConfig,
+  updateQoderEffort,
+} from '../src/core/worker-pool.js';
+import { handleCommand } from '../src/core/command-handler.js';
+import { sessionKey } from '../src/core/types.js';
+import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
+import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+
+const FAKE_QODER_LIVE_ACP = `
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const logFile = process.env.QODER_LIVE_TEST_LOG;
+const log = (entry) => {
+  if (!logFile) return;
+  appendFileSync(logFile, JSON.stringify({ at: Date.now(), ...entry }) + '\\n');
+};
+const send = (obj) => {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+};
+
+log({ type: 'spawn', pid: process.pid, args: process.argv.slice(2) });
+
+const MODELS = {
+  auto: { name: 'Auto', efforts: [], defaultEffort: undefined },
+  ultimate: {
+    name: 'Ultimate',
+    efforts: [
+      { value: 'none', name: 'None' },
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra High' },
+      { value: 'max', name: 'Max' },
+    ],
+    defaultEffort: 'xhigh',
+  },
+  fast: { name: 'Fast', efforts: [], defaultEffort: undefined },
+  efficient: { name: 'Efficient', efforts: [], defaultEffort: undefined },
+  gmodel_latest: {
+    name: 'GLM-5.4',
+    efforts: [
+      { value: 'none', name: 'None' },
+      { value: 'low', name: 'Low' },
+      { value: 'high', name: 'High' },
+      { value: 'max', name: 'Max' },
+    ],
+    defaultEffort: 'high',
+  },
+  'byok/custom-fast': {
+    name: 'Custom Fast BYOK',
+    efforts: [],
+    defaultEffort: undefined,
+  },
+  'byok/custom-reasoner': {
+    name: 'Custom Reasoner BYOK',
+    efforts: [
+      { value: 'low', name: 'Low' },
+      { value: 'high', name: 'High' },
+    ],
+    defaultEffort: 'high',
+  },
+  'byok/rpc-reject-effort': {
+    name: 'RPC Reject Effort BYOK',
+    efforts: [
+      { value: 'low', name: 'Low' },
+      { value: 'high', name: 'High' },
+    ],
+    defaultEffort: 'high',
+    rpcRejectValues: ['high'],
+  },
+};
+
+const MODES = [
+  { id: 'default', name: 'Default' },
+  { id: 'yolo', name: 'Bypass Permissions' },
+];
+
+let sessionId = 'qoder-live-sess-1';
+let mode = 'default';
+let model = 'ultimate';
+let effort = 'xhigh';
+let promptInFlight = false;
+
+function buildConfigOptions() {
+  const spec = MODELS[model] ?? { name: model, efforts: [], defaultEffort: undefined };
+  const opts = [
+    {
+      id: 'mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: mode,
+      options: MODES.map(m => ({ value: m.id, name: m.name })),
+    },
+    {
+      id: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: Object.entries(MODELS).map(([id, info]) => ({ value: id, name: info.name })),
+    },
+  ];
+  if (spec.efforts.length > 0) {
+    opts.push({
+      id: 'reasoning_effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: effort ?? spec.defaultEffort,
+      options: spec.efforts,
+    });
+  }
+  return opts;
+}
+
+function envelope() {
+  return {
+    sessionId,
+    modes: { currentModeId: mode, availableModes: MODES },
+    models: {
+      currentModelId: model,
+      availableModels: Object.entries(MODELS).map(([id, info]) => ({ modelId: id, name: info.name })),
+    },
+    configOptions: buildConfigOptions(),
+  };
+}
+
+function emitConfigUpdate() {
+  send({
+    method: 'session/update',
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: buildConfigOptions(),
+      },
+    },
+  });
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({ type: 'rpc', msg });
+  const { id, method, params } = msg;
+
+  if (method === 'initialize') {
+    send({
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'qoder-cli', version: '1.1.103' },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {}, list: {}, delete: {} },
+        },
+      },
+    });
+    return;
+  }
+  if (method === 'session/new') {
+    send({ id, result: envelope() });
+    return;
+  }
+  if (method === 'session/resume') {
+    sessionId = params.sessionId;
+    send({ id, result: envelope() });
+    return;
+  }
+  if (method === 'session/set_mode') {
+    mode = params.modeId;
+    emitConfigUpdate();
+    send({ id, result: {} });
+    return;
+  }
+  if (method === 'session/set_model') {
+    if (promptInFlight) log({ type: 'rpc_while_prompt_in_flight', method });
+    if (!Object.prototype.hasOwnProperty.call(MODELS, params.modelId)) {
+      send({ id, error: { code: -32602, message: 'Unknown model: ' + params.modelId } });
+      return;
+    }
+    model = params.modelId;
+    effort = MODELS[model].defaultEffort;
+    // Match real qodercli 1.1.103 wire order: config_option_update notification BEFORE result {}.
+    emitConfigUpdate();
+    send({ id, result: {} });
+    return;
+  }
+  if (method === 'session/set_config_option') {
+    if (promptInFlight) log({ type: 'rpc_while_prompt_in_flight', method });
+    if (params.configId === 'reasoning_effort') {
+      const spec = MODELS[model];
+      const allowed = spec ? spec.efforts.map(e => e.value) : [];
+      if (!allowed.includes(params.value) || spec?.rpcRejectValues?.includes(params.value)) {
+        send({ id, error: { code: -32602, message: 'Unsupported reasoning_effort: ' + params.value } });
+        return;
+      }
+      effort = params.value;
+    }
+    emitConfigUpdate();
+    send({ id, result: { configOptions: buildConfigOptions() } });
+    return;
+  }
+  if (method === 'session/close') {
+    send({ id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const blocks = params.prompt || [];
+    const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\\n');
+    const finishPrompt = () => {
+      promptInFlight = false;
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'reply:' + text + '|model=' + model + '|effort=' + (effort ?? 'null') },
+          },
+        },
+      });
+      send({ id, result: { stopReason: 'end_turn' } });
+    };
+    promptInFlight = true;
+    if (text === 'slow-turn') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'working...' },
+          },
+        },
+      });
+      setTimeout(finishPrompt, 250);
+    } else {
+      finishPrompt();
+    }
+  }
+});
+`;
+
+const roots: string[] = [];
+const children: ChildProcessWithoutNullStreams[] = [];
+const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+
+function makeTempDir(prefix = 'botmux-qoder-live-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(dir);
+  return dir;
+}
+
+function createFakeQoderFixture() {
+  const root = makeTempDir();
+  const scriptPath = join(root, 'fake-qoder-live-acp.mjs');
+  writeFileSync(scriptPath, FAKE_QODER_LIVE_ACP);
+  const executable = join(root, 'qodercli');
+  const prefix = tsRunnerPrefix();
+  writeFileSync(
+    executable,
+    `#!/bin/sh\nexec ${[prefix.command, scriptPath].map(quote).join(' ')} "$@"\n`,
+    { mode: 0o755 },
+  );
+  chmodSync(executable, 0o755);
+  return { root, executable, log: join(root, 'calls.jsonl') };
+}
+
+function parseOsc777Markers(stdout: string) {
+  return [...stdout.matchAll(/\x1b\]777;botmux:([a-z][a-z0-9_-]*):([A-Za-z0-9+/=]+)\x07/g)]
+    .map(m => ({ kind: m[1]!, payload: JSON.parse(Buffer.from(m[2]!, 'base64').toString('utf8')) }));
+}
+
+function parseOsc7501Events(stdout: string): ProgramStatusEvent[] {
+  const parser = new ProgramStatusFramingStream();
+  const events: ProgramStatusEvent[] = [];
+  for (const part of parser.feed(stdout)) {
+    if (part.type === 'status') events.push(part.event);
+  }
+  return events;
+}
+
+function readLog(logPath: string) {
+  try {
+    return readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for qoder-runner event');
+    await new Promise(r => setTimeout(r, 20));
+  }
+}
+
+function startRunner(extra: string[] = [], existingFixture?: ReturnType<typeof createFakeQoderFixture>) {
+  const f = existingFixture ?? createFakeQoderFixture();
+  const child = spawnTsScript(
+    resolve('src/qoder-runner.ts'),
+    [
+      '--qoder-bin', f.executable,
+      '--cwd', f.root,
+      '--config-dir', join(f.root, 'qoder-cfg'),
+      ...extra,
+    ],
+    { env: { ...process.env, QODER_LIVE_TEST_LOG: f.log } },
+  ) as ChildProcessWithoutNullStreams;
+  children.push(child);
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(r =>
+    child.once('close', (code, signal) => r({ code, signal })));
+  const h = { ...f, child, closed, stdout: '', stderr: '' };
+  child.stdout.on('data', chunk => { h.stdout += chunk.toString(); });
+  child.stderr.on('data', chunk => { h.stderr += chunk.toString(); });
+  const sendFrame = (payload: Record<string, unknown>) => {
+    child.stdin.write(`::botmux-qodercli:${Buffer.from(JSON.stringify(payload)).toString('base64')}\n`);
+  };
+  return { h, sendFrame };
+}
+
+afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = new Promise<void>(r => child.once('close', () => r()));
+      child.kill('SIGTERM');
+      await closed;
+    }
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe('Qoder model catalog & alias resolution wiring', () => {
+  it('wires CLI_MODEL_CHOICES, staticModelChoices, and adapter modelChoices to all 18 verified Qoder models', () => {
+    expect(CLI_MODEL_CHOICES.qodercli).toEqual([...QODER_MODEL_CHOICES]);
+    expect(staticModelChoices('qodercli')).toEqual([...QODER_MODEL_CHOICES]);
+    const adapter = createQodercliAdapter('/bin/true');
+    expect(adapter.modelChoices).toEqual([...QODER_MODEL_CHOICES]);
+  });
+
+  it('resolves display-name aliases and passes through custom BYOK model IDs untouched', () => {
+    expect(resolveQoderModelId('GLM-5.4')).toBe('gmodel_latest');
+    expect(resolveQoderModelId('Fast')).toBe('fast');
+    expect(resolveQoderModelId('Ultimate')).toBe('ultimate');
+    expect(resolveQoderModelId('openai/gpt-5')).toBe('openai/gpt-5');
+    expect(resolveQoderModelId('byok/custom-reasoner')).toBe('byok/custom-reasoner');
+  });
+
+  it('ignores unauthenticated CLI prose in parseQoderListModelsOutput', () => {
+    expect(parseQoderListModelsOutput('Not logged in. Run `qodercli login` to authenticate.\n')).toEqual([]);
+  });
+
+  it('enforces per-model Qoder reasoning effort capabilities in codex-reasoning-effort and validateModelPin', () => {
+    expect(qodercliReasoningEffortsForModel('fast')).toEqual([]);
+    expect(qodercliReasoningEffortsForModel('Fast')).toEqual([]);
+    expect(qodercliReasoningEffortsForModel('auto')).toEqual([]);
+    expect(qodercliReasoningEffortsForModel('efficient')).toEqual([]);
+    expect(qodercliReasoningEffortsForModel('gmodel_latest')).toEqual(['low', 'high', 'max']);
+    expect(qodercliReasoningEffortsForModel('GLM-5.4')).toEqual(['low', 'high', 'max']);
+    expect(qodercliReasoningEffortsForModel('ultimate')).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(reasoningEffortsForCliModel('qodercli', 'byok/custom-model')).toEqual(QODERCLI_REASONING_EFFORTS);
+    expect(cliModelSupportsReasoningEffort('qodercli', 'fast', 'high')).toBe(false);
+    expect(cliModelSupportsReasoningEffort('qodercli', 'gmodel_latest', 'medium')).toBe(false);
+    expect(cliModelSupportsReasoningEffort('qodercli', 'gmodel_latest', 'high')).toBe(true);
+    expect(cliModelSupportsReasoningEffort('qodercli', 'ultimate', 'ultra')).toBe(false);
+
+    expect(validateModelPin({ model: 'gmodel_latest', effort: 'high' }, { cliId: 'qodercli' })).toBeUndefined();
+    expect(validateModelPin({ model: 'fast' }, { cliId: 'qodercli' })).toBeUndefined();
+    expect(validateModelPin({ model: 'fast', effort: 'high' }, { cliId: 'qodercli' })).toMatch(/不支持推理强度/);
+    expect(validateModelPin({ model: 'gmodel_latest', effort: 'medium' }, { cliId: 'qodercli' })).toMatch(/不支持推理强度/);
+  });
+
+  it('exposes detectModelCapabilities with settings.json BYOK models, live --list-models enrichment, and model-catalog reasoningEffortsByModel', async () => {
+    const dir = makeTempDir();
+    const cfgDir = join(dir, 'qoder-cfg');
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, 'settings.json'), JSON.stringify({
+      model: { name: 'byok/default-model' },
+      providers: [{ name: 'custom', models: [{ modelId: 'byok/o3', name: 'OpenAI o3' }] }],
+    }));
+
+    // 1) Fallback to static + settings.json when binary prints unauthenticated message
+    const unauthBin = join(dir, 'qoder-unauth');
+    writeFileSync(unauthBin, "#!/bin/sh\necho 'Not logged in. Run `qodercli login` to authenticate.'\n", { mode: 0o755 });
+    const adapterUnauth = createQodercliAdapter(unauthBin);
+    const capsUnauth = await adapterUnauth.detectModelCapabilities!({ env: { QODER_CONFIG_DIR: cfgDir } });
+    expect(capsUnauth).not.toBeNull();
+    expect(capsUnauth!.map(c => c.slug)).toContain('ultimate');
+    expect(capsUnauth!.map(c => c.slug)).toContain('gmodel_latest');
+    expect(capsUnauth!.map(c => c.slug)).toContain('byok/o3');
+    expect(capsUnauth!.map(c => c.slug)).toContain('byok/default-model');
+    expect(capsUnauth!.find(c => c.slug === 'gmodel_latest')?.reasoningEfforts).toEqual(['none', 'low', 'high', 'max']);
+    expect(capsUnauth!.find(c => c.slug === 'fast')?.reasoningEfforts).toBeUndefined();
+
+    // 2) Live --list-models enrichment merged with settings.json
+    const liveBin = join(dir, 'qoder-live-list');
+    writeFileSync(liveBin, '#!/bin/sh\nprintf "MODEL\\nUltimate\\nFast\\nGLM-5.4\\nbyok/live-model\\n"\n', { mode: 0o755 });
+    const adapterLive = createQodercliAdapter(liveBin);
+    const catalog = createModelCatalog();
+    const detected = await catalog.detectModelCatalog('qodercli', {
+      adapterFactory: () => adapterLive,
+      probeEnv: { QODER_CONFIG_DIR: cfgDir },
+    });
+    expect(detected?.models).toEqual(['ultimate', 'fast', 'gmodel_latest', 'byok/live-model', 'byok/o3', 'byok/default-model']);
+
+    const response = await buildModelChoicesResponse('qodercli', {
+      adapterFactory: () => adapterLive,
+      probeEnv: { QODER_CONFIG_DIR: cfgDir },
+      runtimeContext: `qoder-live-test-${Date.now()}`,
+    });
+    expect(response.source).toBe('live');
+    expect(response.reasoningEffortsByModel).toEqual({
+      ultimate: ['low', 'medium', 'high', 'xhigh', 'max'],
+      gmodel_latest: ['low', 'high', 'max'],
+    });
+
+    // 3) Missing / nonexistent qodercli binary fails soft fast without throwing or blocking
+    const missingAdapter = createQodercliAdapter('/nonexistent/path/to/qodercli');
+    const startedAt = Date.now();
+    const missingCaps = await missingAdapter.detectModelCapabilities!({ env: { QODER_CONFIG_DIR: join(dir, 'absent-cfg') } });
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+    expect(missingCaps).not.toBeNull();
+    expect(missingCaps!.map(c => c.slug)).toEqual([...QODER_MODEL_CHOICES]);
+
+    // 4) Alias lookup against a narrowed live catalog works for display names too
+    expect(qodercliReasoningEffortsForModel('GLM-5.4', [
+      { slug: 'gmodel_latest', reasoningEfforts: ['max', 'low', 'ultra'] },
+    ])).toEqual(['low', 'max']);
+  });
+});
+
+describe('qoder-runner live effort & config framed commands', () => {
+  it('handles pre-open future_only and invalid effort/config frames without eagerly spawning ACP', async () => {
+    const r = startRunner();
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    // Invalid global effort before ACP opens
+    r.sendFrame({ type: 'effort', requestId: 'pre-bad-effort', effort: 'ultra' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-bad-effort'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-bad-effort')?.payload).toEqual({
+      requestId: 'pre-bad-effort',
+      status: 'invalid',
+      choices: [...QODER_REASONING_EFFORTS],
+    });
+
+    // Invalid model+effort pair before ACP opens (fast rejects effort)
+    r.sendFrame({ type: 'config', requestId: 'pre-fast-effort', model: 'Fast', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'pre-fast-effort'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'pre-fast-effort')?.payload).toMatchObject({
+      requestId: 'pre-fast-effort',
+      status: 'invalid',
+      choices: [],
+    });
+
+    // Valid pre-open config + effort -> future_only, still zero ACP spawns!
+    r.sendFrame({ type: 'config', requestId: 'pre-cfg-ok', model: 'Ultimate', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'pre-cfg-ok'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'pre-cfg-ok')?.payload).toEqual({
+      requestId: 'pre-cfg-ok',
+      status: 'future_only',
+      model: 'ultimate',
+      reasoningEffort: 'high',
+    });
+
+    r.sendFrame({ type: 'effort', requestId: 'pre-eff-ok', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-eff-ok'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'pre-eff-ok')?.payload).toEqual({
+      requestId: 'pre-eff-ok',
+      status: 'future_only',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(0);
+
+    // First turn spawns ACP once and applies the pending model=ultimate, effort=low!
+    r.sendFrame({ type: 'prompt', text: 'boot', turnId: 'turn-boot' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-boot'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-boot')?.payload).toMatchObject({
+      content: 'reply:boot|model=ultimate|effort=low',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
+  });
+
+  it('switches ultimate (high) -> fast (clears reasoning_observed to null, rejects effort) -> gmodel_latest (rejects medium, applies low) -> BYOK rollback, all on ONE ACP process', async () => {
+    const r = startRunner(['--model', 'Ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    // Open warm ACP session via turn 1
+    r.sendFrame({ type: 'prompt', text: 't1', turnId: 'turn-1' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-1'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-1')?.payload).toMatchObject({
+      content: 'reply:t1|model=ultimate|effort=high',
+    });
+
+    // 1) Switch Ultimate (high) -> Fast: MUST clear reasoning_observed to null!
+    r.sendFrame({ type: 'config', requestId: 'cfg-fast', model: 'Fast' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-fast'));
+    const markersAfterFast = parseOsc777Markers(r.h.stdout);
+    expect(markersAfterFast.find(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-fast')?.payload).toEqual({
+      requestId: 'cfg-fast',
+      status: 'applied',
+      model: 'fast',
+      reasoningEffort: null,
+      choices: [],
+    });
+    const reasoningAfterFast = markersAfterFast.filter(m => m.kind === 'reasoning_observed');
+    expect(reasoningAfterFast.at(-1)?.payload).toEqual({
+      nativeSessionId: 'qoder-live-sess-1',
+      reasoningEffort: null,
+    });
+    const runtimeAfterFast = markersAfterFast.filter(m => m.kind === 'runtime');
+    expect(runtimeAfterFast.at(-1)?.payload).toMatchObject({
+      threadId: 'qoder-live-sess-1',
+      model: 'fast',
+    });
+    expect(runtimeAfterFast.at(-1)?.payload.reasoningEffort).toBeUndefined();
+
+    // 2) Attempting /effort high while on fast MUST return invalid (never crash or call set_config_option)
+    const setConfigCallsBefore = readLog(r.h.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option').length;
+    r.sendFrame({ type: 'effort', requestId: 'eff-fast-invalid', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-fast-invalid'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-fast-invalid')?.payload).toEqual({
+      requestId: 'eff-fast-invalid',
+      status: 'invalid',
+      choices: [],
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/set_config_option')).toHaveLength(setConfigCallsBefore);
+
+    // 3) Switch Fast -> GLM-5.4 (resolves to gmodel_latest, refreshes availableReasoningEfforts to none/low/high/max)
+    r.sendFrame({ type: 'config', requestId: 'cfg-glm', model: 'GLM-5.4' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-glm'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-glm')?.payload).toEqual({
+      requestId: 'cfg-glm',
+      status: 'applied',
+      model: 'gmodel_latest',
+      reasoningEffort: 'high',
+      choices: ['none', 'low', 'high', 'max'],
+    });
+
+    // 4) Reject `medium` on gmodel_latest (only none/low/high/max supported!)
+    r.sendFrame({ type: 'effort', requestId: 'eff-glm-medium', effort: 'medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-medium'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-medium')?.payload).toEqual({
+      requestId: 'eff-glm-medium',
+      status: 'invalid',
+      choices: ['none', 'low', 'high', 'max'],
+    });
+
+    // 5) Apply `low` on gmodel_latest
+    r.sendFrame({ type: 'effort', requestId: 'eff-glm-low', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-low'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'eff-glm-low')?.payload).toEqual({
+      requestId: 'eff-glm-low',
+      status: 'applied',
+    });
+    expect(parseOsc777Markers(r.h.stdout).filter(m => m.kind === 'reasoning_observed').at(-1)?.payload).toEqual({
+      nativeSessionId: 'qoder-live-sess-1',
+      reasoningEffort: 'low',
+    });
+
+    // 6) Dynamic BYOK non-reasoning model requested with effort=high MUST fail & roll back ACP to gmodel_latest (low)!
+    r.sendFrame({ type: 'config', requestId: 'cfg-byok-rollback', model: 'byok/custom-fast', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-byok-rollback'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'cfg-byok-rollback')?.payload).toMatchObject({
+      requestId: 'cfg-byok-rollback',
+      status: 'invalid',
+      choices: [],
+    });
+
+    // 7) Follow-up turn proves ZERO restarts (single ACP spawn) and clean state after rollback!
+    r.sendFrame({ type: 'prompt', text: 't2', turnId: 'turn-2' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-2'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-2')?.payload).toMatchObject({
+      content: 'reply:t2|model=gmodel_latest|effort=low',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
+  });
+
+  it('defers config & effort frames cleanly during an active turn (zero concurrent ACP RPCs) and rolls back on post-setModel RPC errors', async () => {
+    const r = startRunner(['--model', 'ultimate', '--effort', 'high']);
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+
+    // Start a slow turn (250ms) and send config + effort mid-turn
+    r.sendFrame({ type: 'prompt', text: 'slow-turn', turnId: 'turn-slow' });
+    await waitFor(() => r.h.stdout.includes('working...'));
+
+    // Mid-turn model switch + effort switch MUST return future_only without calling set_model/set_config_option mid-prompt
+    r.sendFrame({ type: 'config', requestId: 'busy-cfg', model: 'GLM-5.4' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'busy-cfg'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'busy-cfg')?.payload).toEqual({
+      requestId: 'busy-cfg',
+      status: 'future_only',
+      model: 'gmodel_latest',
+      reasoningEffort: null,
+    });
+
+    // Mid-turn invalid effort for deferred gmodel_latest rejects immediately
+    r.sendFrame({ type: 'effort', requestId: 'busy-eff-bad', effort: 'medium' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'busy-eff-bad'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'busy-eff-bad')?.payload).toMatchObject({
+      requestId: 'busy-eff-bad',
+      status: 'invalid',
+    });
+
+    // Mid-turn valid effort for deferred gmodel_latest queues as future_only
+    r.sendFrame({ type: 'effort', requestId: 'busy-eff-ok', effort: 'low' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'busy-eff-ok'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'busy-eff-ok')?.payload).toEqual({
+      requestId: 'busy-eff-ok',
+      status: 'future_only',
+    });
+
+    // Slow turn finishes on original model=ultimate|effort=high with ZERO concurrent config RPCs
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-slow'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-slow')?.payload).toMatchObject({
+      content: 'working...reply:slow-turn|model=ultimate|effort=high',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'rpc_while_prompt_in_flight')).toHaveLength(0);
+
+    // Next turn runs with deferred gmodel_latest + low automatically applied on the SAME ACP process
+    r.sendFrame({ type: 'prompt', text: 'after-busy', turnId: 'turn-after-busy' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-after-busy'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-after-busy')?.payload).toMatchObject({
+      content: 'reply:after-busy|model=gmodel_latest|effort=low',
+    });
+
+    // Post-setModel RPC error on set_config_option MUST roll back ACP to gmodel_latest|low!
+    r.sendFrame({ type: 'config', requestId: 'rpc-reject-rollback', model: 'byok/rpc-reject-effort', effort: 'high' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'rpc-reject-rollback'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'rpc-reject-rollback')?.payload).toMatchObject({
+      requestId: 'rpc-reject-rollback',
+      status: 'invalid',
+    });
+
+    // Optional inherited effort on non-reasoning BYOK model succeeds instead of rolling back!
+    r.sendFrame({ type: 'config', requestId: 'opt-effort-byok', model: 'byok/custom-fast', effort: 'low', effortOptional: true });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'opt-effort-byok'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'opt-effort-byok')?.payload).toEqual({
+      requestId: 'opt-effort-byok',
+      status: 'applied',
+      model: 'byok/custom-fast',
+      reasoningEffort: null,
+      choices: [],
+    });
+
+    // Verify rollback & optional switch state on the SAME single ACP process
+    r.sendFrame({ type: 'prompt', text: 'final-check', turnId: 'turn-final' });
+    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-final'));
+    expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-final')?.payload).toMatchObject({
+      content: 'reply:final-check|model=byok/custom-fast|effort=null',
+    });
+    expect(readLog(r.h.log).filter(e => e.type === 'spawn')).toHaveLength(1);
+  });
+});
+
+describe('worker-pool & command-handler live zero-restart Qoder /modelpin and /effort', () => {
+  const app = 'qoder-live-app';
+  let dataDir: string;
+  let prevDataDir: string;
+  let bot: Record<string, any>;
+
+  beforeEach(() => {
+    dataDir = makeTempDir('qoder-pool-');
+    prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    store.init(app);
+    __testOnly_resetRestartCoordinator();
+    bot = { cliId: 'qodercli', model: 'ultimate', reasoningEffort: 'high', allowedUsers: ['ou_owner'] };
+    vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot, allowedUsers: ['ou_owner'] }) as any);
+    vi.spyOn(dispatcher, 'canOperate').mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    __testOnly_resetRestartCoordinator();
+    vi.restoreAllMocks();
+    config.session.dataDir = prevDataDir;
+    store.init(app);
+  });
+
+  function makeQoderSession(initialModel = 'ultimate', initialEffort: 'high' | undefined = 'high') {
+    const rootId = `om_${crypto.randomUUID()}`;
+    const s = store.createSession('oc_chat', rootId, 'topic');
+    Object.assign(s, {
+      larkAppId: app,
+      cliId: 'qodercli',
+      cliSessionId: 'qoder-native-1',
+      model: initialModel,
+      backendType: 'pty',
+      reasoningEffort: initialEffort,
+      agentFrozen: true,
+      workerGeneration: 1,
+      modelPin: {
+        model: initialModel,
+        ...(initialEffort ? { effort: initialEffort } : {}),
+        source: 'command',
+        setBy: 'ou_owner',
+        setAt: '2026-12-01T00:00:00Z',
+      },
+    });
+    store.updateSession(s, { modelPinWrite: true });
+    const worker: any = Object.assign(new EventEmitter(), {
+      killed: false,
+      send: vi.fn(),
+      kill: vi.fn(),
+    });
+    const ds: any = {
+      session: s,
+      worker,
+      workerReady: true,
+      cliReady: true,
+      workerGeneration: 1,
+      activeModel: initialModel,
+      activeReasoningEffort: initialEffort,
+      initConfig: { cliId: 'qodercli', backendType: 'pty', model: initialModel, ...(initialEffort ? { reasoningEffort: initialEffort } : {}) },
+      larkAppId: app,
+      chatId: 'oc_chat',
+      lastScreenStatus: 'idle',
+      hasHistory: true,
+    };
+    return { ds, worker, rootId };
+  }
+
+  it('updateQoderEffort persists on applied, tracks in-flight guard, and leaves state untouched on invalid', async () => {
+    const { ds, worker } = makeQoderSession('gmodel_latest', 'high');
+    const pending = updateQoderEffort(ds, 'low', 2000, () => true, { source: 'command', setBy: 'ou_owner' });
+    expect(isSessionEffortChangeInFlight(ds)).toBe(true);
+    const sent = worker.send.mock.calls.at(-1)?.[0];
+    expect(sent).toMatchObject({ type: 'qoder_effort', effort: 'low' });
+
+    worker.emit('message', { type: 'qoder_effort_result', requestId: sent.requestId, status: 'applied' });
+    expect(await pending).toMatchObject({ status: 'applied' });
+    expect(isSessionEffortChangeInFlight(ds)).toBe(false);
+    expect(ds.session.reasoningEffort).toBe('low');
+    expect(ds.session.modelPin.effort).toBe('low');
+    expect(ds.initConfig.reasoningEffort).toBe('low');
+    expect(ds.activeReasoningEffort).toBe('low');
+
+    // Invalid effort must NOT mutate persisted effort or modelPin
+    const pendingInvalid = updateQoderEffort(ds, 'medium', 2000, () => true, { source: 'command', setBy: 'ou_owner' });
+    const sent2 = worker.send.mock.calls.at(-1)?.[0];
+    worker.emit('message', {
+      type: 'qoder_effort_result',
+      requestId: sent2.requestId,
+      status: 'invalid',
+      choices: ['none', 'low', 'high', 'max'],
+    });
+    expect(await pendingInvalid).toMatchObject({ status: 'invalid', choices: ['none', 'low', 'high', 'max'] });
+    expect(ds.session.reasoningEffort).toBe('low');
+    expect(ds.session.modelPin.effort).toBe('low');
+  });
+
+  it('updateQoderConfig clears activeReasoningEffort when switching to non-reasoning fast and rollbackSessionModelPin restores cleanly', async () => {
+    const { ds, worker } = makeQoderSession('ultimate', 'high');
+    const pending = updateQoderConfig(ds, { model: 'fast' }, 2000);
+    const sent = worker.send.mock.calls.at(-1)?.[0];
+    expect(sent).toMatchObject({ type: 'qoder_config', model: 'fast' });
+
+    worker.emit('message', {
+      type: 'qoder_config_result',
+      requestId: sent.requestId,
+      status: 'applied',
+      model: 'fast',
+      reasoningEffort: null,
+      choices: [],
+    });
+    expect(await pending).toMatchObject({ status: 'applied', model: 'fast', reasoningEffort: null });
+    expect(ds.activeModel).toBe('fast');
+    expect(ds.initConfig.model).toBe('fast');
+    expect(ds.activeReasoningEffort).toBeUndefined();
+    expect(ds.initConfig.reasoningEffort).toBeUndefined();
+
+    rollbackSessionModelPin(ds, {
+      modelPin: { model: 'ultimate', effort: 'high', source: 'command', setBy: 'ou_owner', setAt: '2026-12-01T00:00:00Z' },
+      reasoningEffort: 'high',
+    });
+    expect(ds.session.modelPin).toMatchObject({ model: 'ultimate', effort: 'high' });
+    expect(ds.session.reasoningEffort).toBe('high');
+  });
+
+  it('/modelpin on running qodercli hot-switches live without restarting CLI and rolls back on invalid', async () => {
+    const { ds, worker, rootId } = makeQoderSession('ultimate', 'high');
+    const replies: string[] = [];
+    const deps: any = {
+      activeSessions: new Map([[sessionKey(rootId, app), ds]]),
+      sessionReply: async (_rootId: string, text: string) => { replies.push(text); },
+    };
+
+    // 1) Live zero-restart /modelpin GLM-5.4 -> resolves alias to gmodel_latest, sends qoder_config (NOT restart!)
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_config') {
+        queueMicrotask(() => {
+          worker.emit('message', {
+            type: 'qoder_config_result',
+            requestId: msg.requestId,
+            status: 'applied',
+            model: msg.model,
+            reasoningEffort: msg.model === 'fast' ? null : (msg.effort ?? 'high'),
+          });
+        });
+      }
+    });
+
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm1', senderId: 'ou_owner', content: '/modelpin GLM-5.4', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'qoder_config', model: 'gmodel_latest' }));
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'restart' }));
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest' });
+    expect(replies.at(-1)).toContain('无需重启 CLI');
+    expect(replies.at(-1)).toContain('gmodel_latest');
+
+    // 2) Live /modelpin byok/custom-fast high -> runner returns invalid -> cleanly rolls back modelPin to gmodel_latest!
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_config') {
+        queueMicrotask(() => {
+          worker.emit('message', {
+            type: 'qoder_config_result',
+            requestId: msg.requestId,
+            status: 'invalid',
+            choices: [],
+            reason: 'This model does not support reasoning_effort.',
+          });
+        });
+      }
+    });
+
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm2', senderId: 'ou_owner', content: '/modelpin byok/custom-fast high', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(ds.session.modelPin).toMatchObject({ model: 'gmodel_latest' });
+    expect(store.getOwnedSession(ds.session.sessionId)?.modelPin).toMatchObject({ model: 'gmodel_latest' });
+    expect(replies.at(-1)).toContain('已回滚');
+
+    // 3) Live /effort low on running qodercli -> sends qoder_effort (NOT codex_app_effort or restart!)
+    worker.send.mockClear();
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_effort') {
+        queueMicrotask(() => {
+          worker.emit('message', {
+            type: 'qoder_effort_result',
+            requestId: msg.requestId,
+            status: 'applied',
+          });
+        });
+      }
+    });
+
+    await handleCommand(
+      '/effort',
+      rootId,
+      { messageId: 'm3', senderId: 'ou_owner', content: '/effort low', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'qoder_effort', effort: 'low' }));
+    expect(ds.session.reasoningEffort).toBe('low');
+    expect(ds.session.modelPin?.effort).toBe('low');
+
+    // 4) Switch gmodel_latest (low) -> fast (no effort) -> back to gmodel_latest (restores saved low!) -> /modelpin --follow-bot (unpin live!)
+    worker.send.mockClear();
+    worker.send.mockImplementation((msg: any) => {
+      if (msg.type === 'qoder_config') {
+        queueMicrotask(() => {
+          worker.emit('message', {
+            type: 'qoder_config_result',
+            requestId: msg.requestId,
+            status: 'applied',
+            model: msg.model,
+            reasoningEffort: msg.model === 'fast' || msg.model === 'byok/custom-fast' ? null : (msg.effort ?? 'high'),
+          });
+        });
+      }
+    });
+
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm4', senderId: 'ou_owner', content: '/modelpin fast', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'qoder_config', model: 'fast' }));
+    expect(worker.send.mock.calls.at(-1)?.[0].effort).toBeUndefined();
+    expect(ds.initConfig.reasoningEffort).toBeUndefined();
+    expect(ds.activeReasoningEffort).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBe('low');
+    expect(replies.at(-1)).toContain('fast');
+    expect(replies.at(-1)).not.toContain('low');
+
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm5', senderId: 'ou_owner', content: '/modelpin gmodel_latest', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'qoder_config',
+      model: 'gmodel_latest',
+      effort: 'low',
+      effortOptional: true,
+    }));
+    expect(ds.initConfig.reasoningEffort).toBe('low');
+    expect(ds.activeReasoningEffort).toBe('low');
+
+    // Switch to dynamic BYOK non-reasoning model with inherited effort -> reply MUST NOT display stale effort!
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm6', senderId: 'ou_owner', content: '/modelpin byok/custom-fast', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(replies.at(-1)).toContain('byok/custom-fast');
+    expect(replies.at(-1)).not.toContain('low');
+    expect(ds.activeReasoningEffort).toBeUndefined();
+
+    // Unpin (/modelpin --follow-bot) hot-switches live back to bot default ('ultimate') without restarting CLI!
+    await handleCommand(
+      '/modelpin',
+      rootId,
+      { messageId: 'm7', senderId: 'ou_owner', content: '/modelpin --follow-bot', msgType: 'text' } as any,
+      deps,
+      app,
+    );
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'qoder_config',
+      model: 'ultimate',
+      effort: 'low',
+      effortOptional: true,
+    }));
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'restart' }));
+    expect(replies.at(-1)).toContain('已解除话题固定并在线切换');
+  });
+
+  it('settles updateQoderEffort and updateQoderConfig cleanly with no hang when worker exits mid-flight', async () => {
+    const { ds, worker } = makeQoderSession('gmodel_latest', 'high');
+    const pEffort = updateQoderEffort(ds, 'low', 30_000);
+    expect(isSessionEffortChangeInFlight(ds)).toBe(true);
+    worker.emit('exit', 1, null);
+    expect(await pEffort).toEqual({ status: 'error' });
+    expect(isSessionEffortChangeInFlight(ds)).toBe(false);
+
+    const { ds: ds2, worker: worker2 } = makeQoderSession('ultimate', 'high');
+    const pConfig = updateQoderConfig(ds2, { model: 'gmodel_latest', effort: 'low' }, 30_000);
+    expect(isSessionEffortChangeInFlight(ds2)).toBe(true);
+    worker2.emit('disconnect');
+    expect(await pConfig).toEqual({ status: 'error' });
+    expect(isSessionEffortChangeInFlight(ds2)).toBe(false);
+  });
+});

@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { capabilitySlugs, detectModelsViaExec, type DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommandReal } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
@@ -9,7 +10,13 @@ import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
-import type { CliAdapter } from './types.js';
+import {
+  buildQoderModelCapabilities,
+  findQoderBuiltinModel,
+  parseQoderListModelsOutput,
+  type QoderAcpModelInfo,
+} from '../../services/qoder-models.js';
+import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
 function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
@@ -66,6 +73,42 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let dataDir = canonicalizePath(qoderConfigDir());
   const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  const detectModelCapabilities = async (
+    options?: { env?: NodeJS.ProcessEnv },
+  ): Promise<readonly DebugModelCapabilities[] | null> => {
+    try {
+      const configEnv = options?.env ?? process.env;
+      const configDir = qoderConfigDir(configEnv);
+      const bin = nativeBin();
+      let dynamicModels: QoderAcpModelInfo[] | undefined;
+      if (isAbsolute(bin)) {
+        const execEnv: NodeJS.ProcessEnv = options?.env
+          ? { ...(options.env.PATH ? {} : { PATH: process.env.PATH }), ...options.env, QODER_CONFIG_DIR: configDir }
+          : { ...process.env, QODER_CONFIG_DIR: configDir };
+        const listed = await detectModelsViaExec(
+          bin,
+          ['--list-models', '--config-dir', configDir],
+          parseQoderListModelsOutput,
+          execEnv,
+        );
+        if (listed && listed.length > 0) {
+          dynamicModels = listed.map(slug => {
+            const builtin = findQoderBuiltinModel(slug);
+            return builtin
+              ? { modelId: builtin.modelId, name: builtin.name, description: builtin.description }
+              : { modelId: slug, name: slug };
+          });
+        }
+      }
+      const capabilities = buildQoderModelCapabilities({
+        configDir,
+        ...(dynamicModels ? { dynamicModels } : {}),
+      });
+      return capabilities.length > 0 ? capabilities : null;
+    } catch {
+      return null;
+    }
+  };
 
   return {
     id: 'qodercli',
@@ -200,5 +243,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     systemHints: [],
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.qodercli,
+    detectModelCapabilities,
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectModelCapabilities({ env: options?.env }));
+    },
   };
 }
