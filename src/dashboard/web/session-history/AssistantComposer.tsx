@@ -132,6 +132,8 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
         onClick={() => void send()}>私下发送</button>
     </div>
     {(error || view?.error) && <div role="alert">{error || view?.error}
+      {view?.failedInput?.history && <button type="button" disabled={!!text.trim()}
+        onClick={() => setText(view.failedInput!.text)}>取回上次输入</button>}
       <button type="button" onClick={() => void request('open')}>刷新</button></div>}
     {view?.busy && <span role="status">等待助手的私下回复…</span>}
   </div>;

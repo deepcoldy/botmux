@@ -43,7 +43,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
       return { answer: result.output.content.trim(), draft: '', target: result.replyTarget };
     },
     conversation: () => readPrivateGuidanceMessages(guidanceThread(session)),
-    publish: (draft, id, target) => publishDutyReply(session.sessionId, draft, id, target),
+    publish: (draft, id, target, beforeWrite) => publishDutyReply(session.sessionId, draft, id, target, beforeWrite),
   });
 }
 

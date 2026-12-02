@@ -1,3 +1,4 @@
+import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
@@ -43,7 +44,7 @@ it('keeps internal turns off the group transport and publishes only the selected
   expect(dispatch.mock.calls[0][0]).toMatchObject({ target: { sessionId: session.sessionId }, options: { steer: true, waitForFinalOutput: true } });
   expect(same.turns[0].input).toBe('internal clue');
   await handlePrivateGuidance(session, { op: 'publish', revision: same.revision }, 'on_staff');
-  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id, undefined);
+  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'answer for group', same.turns[0].id, undefined, expect.any(Function));
 });
 
 it('returns history replies to the operator and publishes exactly the earlier answer selected', async () => {
@@ -71,5 +72,17 @@ it('returns history replies to the operator and publishes exactly the earlier an
   const selected = history.turns[0].id;
   await call({ op: 'publish-answer', turnId: selected, revision: history.revision });
   await call({ op: 'publish-answer', turnId: selected, revision: (await open()).revision });
-  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'first private answer', selected, undefined);
+  expect(publish).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'first private answer', selected, undefined, expect.any(Function));
+});
+
+it('rejects public publication when the original group routes replies to a DM', async () => {
+  const sessionReply = vi.fn();
+  const send = productionFunction('src/core/worker-pool.ts', 'publishDutyReply', {
+    findActiveBySessionId: () => ({ session: {} }),
+    privateReplyEnabled: () => true,
+    requireCallbacks: () => ({ sessionReply }),
+    sessionAnchorId: () => 'om_test',
+  });
+  await expect(send('session', 'answer', 'uuid')).rejects.toThrow('配置为私聊回复');
+  expect(sessionReply).not.toHaveBeenCalled();
 });

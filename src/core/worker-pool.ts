@@ -2409,11 +2409,12 @@ export function collectSessionTurnGarbage(ds: DaemonSession): string[] {
   return collectProvenIdentityContents(config.session.dataDir, ds.session.sessionId, retained);
 }
 
-export async function publishDutyReply(sessionId: string, text: string, uuid: string, replyTarget?: FrozenSessionReplyTarget): Promise<string> {
+export async function publishDutyReply(sessionId: string, text: string, uuid: string, replyTarget?: FrozenSessionReplyTarget, beforeWrite?: () => void): Promise<string> {
   const ds = findActiveBySessionId(sessionId);
   if (!ds) throw new Error('原会话已关闭，无法发送');
+  if (privateReplyEnabled(ds.session)) throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
   const receipt = await requireCallbacks().sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId,
-    undefined, { uuid, sourceSessionId: sessionId, replyTarget });
+    undefined, { uuid, sourceSessionId: sessionId, replyTarget, beforeWrite });
   if (!receipt) throw new Error('未收到发送回执');
   return receipt;
 }

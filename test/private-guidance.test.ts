@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -34,5 +34,54 @@ it('keeps one private conversation per session when its current reply target cha
   const sent = await call({ op: 'publish', revision: latest.revision });
   await call({ op: 'publish', revision: sent.revision });
   expect(io.publish).toHaveBeenCalledTimes(1);
-  expect(io.publish).toHaveBeenCalledWith('public answer', latest.turns[1].id, undefined);
+  expect(io.publish).toHaveBeenCalledWith('public answer', latest.turns[1].id, undefined, expect.any(Function));
+});
+
+it('retains an interrupted or failed private input for the operator without publishing it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guidance-'));
+  const session = { larkAppId: 'app', sessionId: 'test', cliId: 'codex-app', chatId: 'oc_test' } as Session;
+  const io: GuidanceIo = { context: async () => ({ question: 'question' }), conversation: async () => [],
+    generate: async () => { throw new Error('worker unavailable'); }, publish: vi.fn() };
+  const call = (input: unknown) => privateGuidance(dir, session, input, io);
+  const first = await call({ op: 'open' });
+  await call({ op: 'append', revision: first.revision, text: 'private clue' });
+  const failed = await call({ op: 'open' });
+  expect(failed.failedInput).toEqual({ text: 'private clue', history: true });
+  expect(failed.pending).toBeUndefined();
+  const folder = join(dir, 'duty-sessions');
+  const path = join(folder, readdirSync(folder)[0]);
+  writeFileSync(path, JSON.stringify({ question: 'question', revision: 'previous', turns: [],
+    pending: 'interrupted clue', pendingHistoryAt: 1 }));
+  const restored = await call({ op: 'open' });
+  expect(restored.failedInput).toEqual({ text: 'interrupted clue', history: true });
+  expect(restored.turns).toEqual([]);
+  expect(io.publish).not.toHaveBeenCalled();
+});
+
+it('retries with the original UUID inside the provider window and avoids a second send after expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guidance-'));
+  const session = { larkAppId: 'app', sessionId: 'retry', cliId: 'codex-app', chatId: 'oc_test' } as Session;
+  const writes: string[] = [];
+  const io: GuidanceIo = { context: async () => ({ question: 'question' }), conversation: async () => [],
+    generate: async () => ({ answer: 'selected', draft: '' }),
+    publish: async (_text, id, _target, beforeWrite) => {
+      beforeWrite(); writes.push(id); throw new Error('receipt lost');
+    } };
+  const call = (input: unknown) => privateGuidance(dir, session, input, io);
+  const opened = await call({ op: 'open' });
+  await call({ op: 'append', revision: opened.revision, text: 'question' });
+  const ready = await call({ op: 'open' });
+  const turnId = ready.turns[0].id;
+  const publish = { op: 'publish-answer', revision: ready.revision, turnId };
+  vi.useFakeTimers();
+  try {
+    const start = Date.now();
+    await expect(call(publish)).rejects.toThrow('receipt lost');
+    vi.setSystemTime(start + 30 * 60_000);
+    await expect(call(publish)).rejects.toThrow('receipt lost');
+    vi.setSystemTime(start + 60 * 60_000 + 1);
+    await expect(call(publish)).rejects.toThrow('回执');
+    expect(writes).toEqual([turnId, turnId]);
+    expect((await call({ op: 'open' })).turns[0].published).toBeUndefined();
+  } finally { vi.useRealTimers(); }
 });

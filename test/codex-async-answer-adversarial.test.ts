@@ -1,3 +1,4 @@
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, codexAsyncSteerTargetMatches } from '../src/services/codex-async-user-input.js';
 import { buildCodexAppTurnStartParams, supportsClientUserMessageId } from '../src/adapters/cli/codex-app-turn.js';
@@ -30,7 +31,7 @@ function runnerScope(): Record<string, any> {
   const scope: Record<string, any> = {
     generationFenced: false, cleanInputUnsupported: false,
     detectedCodexVersion: () => ({ major: 0, minor: 162, patch: 1 }),
-    supportsClientUserMessageId,
+    isDutyTurn, supportsClientUserMessageId,
     codexAsyncSteerTargetMatches, steerAdmitting: false,
     // Runner marker sink extracted out of the steer-driver functions under test.
     publishInterruptTarget: vi.fn(),
@@ -109,6 +110,22 @@ describe('correlated async answer adversarial production probes', () => {
       if (mode === 'missing-root-id') delete (turn.accepted[0] as any).clientUserMessageId;
       expect(scope.canSteer(turn, input)).toBe(false);
     });
+  it.each([
+    ['om_public', 'trg_duty_private', false],
+    ['trg_duty_private', 'om_public', false],
+    ['trg_duty_one', 'trg_duty_two', true],
+  ] as const)('keeps native reply visibility when steering %s with %s', (first, next, allowed) => {
+    const turn = root();
+    Object.assign(turn.accepted[0], { replyTurnId: first });
+    expect(runnerScope().canSteer(turn, { codexAppSteerable: true, replyTurnId: next })).toBe(allowed);
+  });
+  it('queues a private correction while an autonomous Goal is active', async () => {
+    const scope = runnerScope();
+    Object.assign(scope, { nativeActiveTurnId: 'goal', queue: [], ensureThread: async () => 'thread' });
+    const input = { codexAppSteerable: true, replyTurnId: 'trg_duty_private' };
+    await productionFunction('src/codex-app-runner.ts', 'runTurn', scope)(input);
+    expect(scope.queue).toEqual([input]);
+  });
   it('permits exactly the matching attributed live group', () => {
     expect(runnerScope().canSteer(root(), answer())).toBe(true);
   });

@@ -11,6 +11,7 @@ export interface GuidanceTurn {
   answer: string;
   draft: string;
   published?: string;
+  publishStartedAt?: number;
   askedAt?: number;
   answeredAt?: number;
   history?: boolean;
@@ -33,6 +34,7 @@ interface RecordData extends TopicContext {
   error?: string;
   pending?: string;
   pendingHistoryAt?: number;
+  failedInput?: { text: string; history: boolean };
 }
 
 export interface GuidanceView extends RecordData {
@@ -45,7 +47,7 @@ export interface GuidanceView extends RecordData {
 export interface GuidanceIo {
   context(): Promise<TopicContext>;
   generate(prompt: string): Promise<{ answer: string; draft: string; target?: FrozenSessionReplyTarget }>;
-  publish(draft: string, id: string, target?: FrozenSessionReplyTarget): Promise<string>;
+  publish(draft: string, id: string, target: FrozenSessionReplyTarget | undefined, beforeWrite: () => void): Promise<string>;
   conversation(): Promise<GuidanceMessage[]>;
 }
 
@@ -68,7 +70,8 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   }
   const record = read();
   if (record.pending && !running.has(file)) {
-    record.error = '上次内部对话中断，请重新发送。';
+    record.error = '上次内部对话中断，可取回输入后重试。';
+    record.failedInput = { text: record.pending, history: record.pendingHistoryAt !== undefined };
     delete record.pending;
     delete record.pendingHistoryAt;
     record.revision = randomUUID();
@@ -91,7 +94,16 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
     if (turn.published) return view();
     running.add(file);
     try {
-      turn.published = await io.publish(content, turn.id, turn.target);
+      turn.published = await io.publish(content, turn.id, turn.target, () => {
+        // Feishu only deduplicates a message UUID for one hour from the first write.
+        const now = Date.now();
+        if (turn.publishStartedAt === undefined) {
+          turn.publishStartedAt = now;
+          save(record);
+        } else if (now - turn.publishStartedAt >= 60 * 60 * 1000) {
+          throw new Error('上次发送缺少回执，已超过飞书去重时限。请先到原会话核对投递结果。');
+        }
+      });
       record.revision = randomUUID();
       save(record);
     } finally { running.delete(file); }
@@ -103,6 +115,7 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   record.pending = text;
   const askedAt = Date.now();
   if (body.op === 'append') record.pendingHistoryAt = askedAt;
+  delete record.failedInput;
   delete record.error;
   save(record);
   running.add(file);
@@ -112,6 +125,7 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
       record.turns.push({ input: text, ...result, id: randomUUID(),
         ...(body.op === 'append' ? { history: true, askedAt, answeredAt: Date.now() } : {}) });
     } catch {
+      record.failedInput = { text, history: body.op === 'append' };
       record.error = '本轮未完成，请检查原话题及 Codex 会话后重新发送。';
     } finally {
       delete record.pending;

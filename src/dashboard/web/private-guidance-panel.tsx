@@ -57,7 +57,9 @@ export function PrivateGuidancePanel({ sessionId, group, close }: PanelProps): R
       <section><h3>内部对话</h3>
         {view.turns.map(t => <div className="wg-turn" key={t.id}><p><b>值班</b>{t.input}</p><p><b>AI</b>{t.answer}</p></div>)}
         {view.pending && <p><b>值班</b>{view.pending}</p>}
-        {view.error && <p role="alert">{view.error}</p>}
+        {view.error && <p role="alert">{view.error}
+          {view.failedInput && !view.failedInput.history && <button disabled={!!text.trim()}
+            onClick={() => setText(view.failedInput!.text)}>取回上次输入</button>}</p>}
         <label><textarea aria-label="私下给 AI 补充线索" placeholder="给 AI 补充线索，仅值班人员可见" value={text} maxLength={8000}
           onChange={e => setText(e.target.value)} onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {

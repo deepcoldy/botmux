@@ -2092,16 +2092,16 @@ function inGroupMode(turn: ActiveTurn): boolean {
  * follow-up head explicitly authorized by the daemon admission gate. A Goal
  * root additionally requires its own matching steer to have been accepted.
  */
-function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined): boolean {
-  return head.codexAppSteerable === true
+function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined, privateTurn = false): boolean {
+  // Autonomous Goal turns have no private owner. A merged turn shares one answer.
+  return isDutyTurn(head.replyTurnId) === privateTurn
+    && head.codexAppSteerable === true
     && codexAsyncSteerTargetMatches(head.replyTurnId, head.codexAppInput, nativeTurnId)
     && (!head.codexAppInput?.steerTargetTurnId
       || (!cleanInputUnsupported && supportsClientUserMessageId(detectedCodexVersion())));
 }
 
 function canSteer(turn: ActiveTurn, head: QueuedInput): boolean {
-  // A later public message must not become the delivery owner of a private answer.
-  if (turn.accepted?.some(member => isDutyTurn(member.replyTurnId)) && !isDutyTurn(head.replyTurnId)) return false;
   return !generationFenced
     && !turn.completed
     && turn.phase !== 'fenced'
@@ -2114,7 +2114,7 @@ function canSteer(turn: ActiveTurn, head: QueuedInput): boolean {
     && turn.accepted !== undefined
     && turn.accepted.length > 0
     && turn.accepted[0].input.codexAppSteerable === true
-    && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId)
+    && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId))
     && (!head.codexAppInput?.steerTargetTurnId || !!turn.accepted[0].clientUserMessageId);
 }
 

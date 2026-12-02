@@ -2431,6 +2431,17 @@ export function SessionsPage(): React.JSX.Element {
     () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
     [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
+    && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -2999,17 +3010,6 @@ export function SessionsPage(): React.JSX.Element {
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
-  const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
-    && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
-  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
-  const privateHistory = usePrivateHistory(assistantSession);
-  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
-  const historyWithNotes = historyState && historyNotes.length ? {
-    ...historyState,
-    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
-  } : historyState;
-
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
