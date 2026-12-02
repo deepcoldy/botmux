@@ -116,7 +116,12 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} honest exit`).toBe(2);
       expect(out, `${cmd} msg`).toMatch(/unavailable|no Feishu|HTTP control-API/);
     }
-  });
+    // The loop spawns 14 built-CLI subprocesses sequentially (each with a
+    // 15s per-command cap). Under shard 2/3 runner overload the file itself
+    // took 34-60s in CI and this it twice hit the default 30s timeout
+    // (issue #4381, runs 46878826966 attempts 1 and 3). Relax the whole-loop
+    // budget rather than weakening any assertion; the gate checks stay exact.
+  }, 120_000);
 
   it('managed virtual turn with a non-empty stdin body is still refused by the transport gate', () => {
     // send's preflight reads stdin before cmdSend's workflow/transport gates.
