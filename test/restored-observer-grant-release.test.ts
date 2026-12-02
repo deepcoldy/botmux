@@ -13,11 +13,9 @@ import * as realSessions from '../src/services/session-store.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const cfg = vi.hoisted(() => ({ dir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return cfg.dir; } } } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 const cleanup: Array<() => void> = [];
-afterEach(() => { vi.useRealTimers(); for (const fn of cleanup.splice(0).reverse()) fn(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 interface Shape { cli: string; backend: string; workerLost?: boolean; operation?: boolean; nativeNeverBound?: boolean }
 
@@ -28,7 +26,7 @@ interface Shape { cli: string; backend: string; workerLost?: boolean; operation?
  * emitter, metadata stamp, host message handler and assignment handler.
  */
 function restoredReplacement(shape: Shape) {
-  const dir = mkdtempSync(join(tmpdir(), 'observer-release-')); cfg.dir = dir;
+  const dir = mkdtempSync(join(tmpdir(), 'observer-release-')); vi.stubEnv('SESSION_DATA_DIR', dir);
   cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
   const appId = 'cli_observer_release'; realSessions.init(appId);
   const session: any = realSessions.createSession('oc_release', 'om_release', 'release', 'group', 'thread');
@@ -189,7 +187,7 @@ describe('RestoredObserverGrantWait', () => {
 
 describe('worker loss reconciliation', () => {
   it('moves every unsettled attempt of the lost process to reconciling exactly once', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'worker-lost-')); cfg.dir = dir;
+    const dir = mkdtempSync(join(tmpdir(), 'worker-lost-')); vi.stubEnv('SESSION_DATA_DIR', dir);
     cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
     const appId = 'cli_worker_lost'; const ref = { appId, sessionId: 'session-lost' };
     const store = new SessionContractStore(dir, appId); cleanup.push(() => store.close());
