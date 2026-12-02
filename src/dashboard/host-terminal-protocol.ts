@@ -73,9 +73,12 @@ export interface HostTerminalTargets {
   herdr: { available: boolean; sessions: HostHerdrSessionEntry[]; error?: string };
 }
 
+export type HostTerminalFrameEncoding = 'binary' | 'json';
+
 export type HostTerminalServerControl =
-  | { t: 'hello'; terminal: HostTerminalInfo }
+  | { t: 'hello'; terminal: HostTerminalInfo; frameEncoding?: HostTerminalFrameEncoding }
   | { t: 'replay' }
+  | { t: 'data'; d: string }
   | { t: 'size'; cols: number; rows: number }
   | { t: 'role'; owner: boolean }
   | { t: 'exit'; code: number | null; signal: number | null };
@@ -84,6 +87,8 @@ export type HostTerminalClientControl =
   | { t: 'resize'; cols: number; rows: number }
   // xterm 对终端查询的自动应答：照写进 PTY，但不算用户输入（不转移主控、不接管尺寸）。
   | { t: 'reply'; data: string }
+  // JSON 文本帧模式下的用户输入字节（base64，兼容拦截二进制 WS 帧的网关）。
+  | { t: 'in'; d: string }
   | { t: 'ack'; bytes: number }
   | { t: 'visibility'; hidden: boolean };
 
@@ -154,6 +159,9 @@ export function parseClientControl(text: string): HostTerminalClientControl | nu
   if (m.t === 'reply' && typeof m.data === 'string' && m.data.length > 0 && m.data.length <= 4096) {
     return { t: 'reply', data: m.data };
   }
+  if (m.t === 'in' && typeof m.d === 'string' && m.d.length > 0 && m.d.length <= 256 * 1024) {
+    return { t: 'in', d: m.d };
+  }
   return null;
 }
 
@@ -162,8 +170,16 @@ export function parseServerControl(text: string): HostTerminalServerControl | nu
   try { msg = JSON.parse(text); } catch { return null; }
   if (!msg || typeof msg !== 'object') return null;
   const m = msg as Record<string, unknown>;
-  if (m.t === 'hello' && m.terminal && typeof m.terminal === 'object') return m as HostTerminalServerControl;
+  if (m.t === 'hello' && m.terminal && typeof m.terminal === 'object') {
+    const out: { t: 'hello'; terminal: HostTerminalInfo; frameEncoding?: HostTerminalFrameEncoding } = {
+      t: 'hello',
+      terminal: m.terminal as HostTerminalInfo,
+    };
+    if (m.frameEncoding === 'json' || m.frameEncoding === 'binary') out.frameEncoding = m.frameEncoding;
+    return out;
+  }
   if (m.t === 'replay') return { t: 'replay' };
+  if (m.t === 'data' && typeof m.d === 'string') return { t: 'data', d: m.d };
   if (m.t === 'role' && typeof m.owner === 'boolean') return { t: 'role', owner: m.owner };
   if (m.t === 'size') {
     const size = clampTerminalSize(m.cols, m.rows);
