@@ -296,6 +296,48 @@ describe('botmux replicas CLI', () => {
     await store.close();
   });
 
+  it('bounds --timeout across slow in-flight snapshot I/O', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    const daemon = createDurableReplicaPoolRegistry({ store, ownerId: 'daemon', ttlMs: 60_000 });
+    await daemon.publishBotNode({
+      replicaId: 'pod-slow',
+      larkAppId: 'cli_slow',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 1,
+      startedAt: Date.now() - 1_000,
+      appliedControlGeneration: 0,
+    });
+
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+    let firstList = true;
+    const slowStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async (input: Parameters<typeof store.listAuxiliaryStates>[0]) => {
+        if (!firstList) {
+          await new Promise<void>(resolve => {
+            slowTimer = setTimeout(resolve, 2_500);
+            slowTimer.unref?.();
+          });
+        }
+        firstList = false;
+        return store.listAuxiliaryStates(input);
+      },
+    });
+
+    const started = Date.now();
+    const res = await executeDurableReplicasCommand(
+      parseDurableReplicasArgs(['drain', 'pod-slow', '--wait', '--timeout', '1', '--poll-ms', '100', '--json']),
+      { store: slowStore },
+    );
+    const elapsedMs = Date.now() - started;
+    if (slowTimer) clearTimeout(slowTimer);
+    expect(res.exitCode).toBe(1);
+    expect(JSON.parse(res.output)).toMatchObject({ ok: false, error: 'drain_timeout' });
+    expect(elapsedMs).toBeLessThan(1_800);
+    await store.close();
+  });
+
   it('blocks session-scoped execution and requires primary coordination mode', async () => {
     await expect(runDurableReplicasCommand(['list'], { isBlockedInSession: true }))
       .rejects.toThrow(/trusted host shell/);

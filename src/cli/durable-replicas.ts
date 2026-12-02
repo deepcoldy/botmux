@@ -220,6 +220,39 @@ export function formatReplicaClusterTable(snapshot: DurableReplicaClusterSnapsho
   return lines.join('\n');
 }
 
+function raceWithBudget<T>(
+  promise: Promise<T>,
+  budgetMs: number,
+): Promise<{ kind: 'resolved'; value: T } | { kind: 'timed_out' }> {
+  if (budgetMs <= 0) {
+    promise.catch(() => undefined);
+    return Promise.resolve({ kind: 'timed_out' });
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ kind: 'timed_out' });
+    }, budgetMs);
+    timer.unref?.();
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ kind: 'resolved', value });
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function executeDurableReplicasCommand(
   command: DurableReplicasCommand,
   deps: {
@@ -250,12 +283,32 @@ export async function executeDurableReplicasCommand(
   }
 
   const mode = command.action === 'drain' ? 'draining' : 'serving';
-  const result = await registry.setControlMode({
+  const waitDeadline = command.action === 'drain' && command.wait
+    ? now() + command.timeoutSec * 1_000
+    : undefined;
+  const setControlPromise = registry.setControlMode({
     replicaId: command.replicaId,
     mode,
     ...(command.reason ? { reason: command.reason } : {}),
     requestedBy: command.actor ?? `cli:${process.env.USER || 'host'}`,
   });
+  let result: Awaited<typeof setControlPromise>;
+  if (command.action === 'drain' && command.wait && waitDeadline !== undefined) {
+    const racedControl = await raceWithBudget(setControlPromise, waitDeadline - now());
+    if (racedControl.kind === 'timed_out') {
+      const data = { ok: false, replicaId: command.replicaId, error: 'drain_timeout' };
+      return {
+        exitCode: 1,
+        data,
+        output: command.json
+          ? JSON.stringify(data)
+          : `${command.replicaId}: drain timed out after ${command.timeoutSec}s while applying control mode`,
+      };
+    }
+    result = racedControl.value;
+  } else {
+    result = await setControlPromise;
+  }
   if (result.kind !== 'applied') {
     const data = { ok: false, replicaId: command.replicaId, error: `replica_control_${result.kind}` };
     return {
@@ -284,11 +337,59 @@ export async function executeDurableReplicasCommand(
   // terminal requires node evidence: a control-only row (the drain write
   // created the control record for an id that never published a node) is
   // projected offline/drained by aggregation but must not count as drained.
-  const deadline = now() + command.timeoutSec * 1_000;
+  const deadline = waitDeadline!;
   let lastSnapshot: AggregatedReplicaSnapshot | undefined;
+  let everPolled = false;
   let everObservedNode = false;
+  const makeTimeoutResult = (): DurableReplicasExecutionResult => {
+    if (everPolled && !everObservedNode) {
+      const data = {
+        ok: false,
+        replicaId: command.replicaId,
+        error: 'drain_target_not_registered',
+        control,
+        ...(lastSnapshot ? { replica: lastSnapshot } : {}),
+      };
+      return {
+        exitCode: 1,
+        data,
+        output: command.json
+          ? JSON.stringify(data)
+          : `${command.replicaId}: no replica node records observed within ${command.timeoutSec}s; `
+            + 'the control-only state is not a drained replica (check the replica id or wait for registration)',
+      };
+    }
+    const data = {
+      ok: false,
+      replicaId: command.replicaId,
+      error: 'drain_timeout',
+      control,
+      ...(lastSnapshot ? { replica: lastSnapshot } : {}),
+    };
+    return {
+      exitCode: 1,
+      data,
+      output: command.json
+        ? JSON.stringify(data)
+        : `${command.replicaId}: drain timed out after ${command.timeoutSec}s `
+          + `(confirmed=${lastSnapshot?.drainConfirmed ?? false}, sessions=${lastSnapshot?.activeSessions ?? '?'}, turns=${lastSnapshot?.activeTurns ?? '?'})`,
+    };
+  };
+
   while (true) {
-    const cluster = await registry.listClusterSnapshot();
+    const remainingBeforePoll = deadline - now();
+    if (remainingBeforePoll <= 0 && lastSnapshot !== undefined) {
+      return makeTimeoutResult();
+    }
+    const racedCluster = await raceWithBudget(
+      registry.listClusterSnapshot(),
+      Math.max(1, remainingBeforePoll),
+    );
+    if (racedCluster.kind === 'timed_out') {
+      return makeTimeoutResult();
+    }
+    const cluster = racedCluster.value;
+    everPolled = true;
     const replica = cluster.replicas.find(r => r.replicaId === command.replicaId);
     lastSnapshot = replica;
     if (replica && replicaHasNodeEvidence(replica)) everObservedNode = true;
@@ -330,38 +431,7 @@ export async function executeDurableReplicasCommand(
 
     const remaining = deadline - now();
     if (remaining <= 0) {
-      if (!everObservedNode) {
-        const data = {
-          ok: false,
-          replicaId: command.replicaId,
-          error: 'drain_target_not_registered',
-          control,
-          ...(lastSnapshot ? { replica: lastSnapshot } : {}),
-        };
-        return {
-          exitCode: 1,
-          data,
-          output: command.json
-            ? JSON.stringify(data)
-            : `${command.replicaId}: no replica node records observed within ${command.timeoutSec}s; `
-              + 'the control-only state is not a drained replica (check the replica id or wait for registration)',
-        };
-      }
-      const data = {
-        ok: false,
-        replicaId: command.replicaId,
-        error: 'drain_timeout',
-        control,
-        ...(lastSnapshot ? { replica: lastSnapshot } : {}),
-      };
-      return {
-        exitCode: 1,
-        data,
-        output: command.json
-          ? JSON.stringify(data)
-          : `${command.replicaId}: drain timed out after ${command.timeoutSec}s `
-            + `(confirmed=${lastSnapshot?.drainConfirmed ?? false}, sessions=${lastSnapshot?.activeSessions ?? '?'}, turns=${lastSnapshot?.activeTurns ?? '?'})`,
-      };
+      return makeTimeoutResult();
     }
     await sleep(Math.min(command.pollMs, remaining));
   }
