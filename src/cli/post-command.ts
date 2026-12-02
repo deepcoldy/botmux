@@ -14,8 +14,8 @@ const USAGE = `botmux post — 从宿主 shell 以指定 Bot 的身份发送飞�
 --into 是目标群中话题的根消息 ID。私聊 open_id 必须属于发送 Bot 的应用。
 --bot 只接受 cli_ 开头的飞书 App ID。
 --urgent 可选 app|sms|phone；私聊默认加急 --user-open-id，群/话题须配 --urgent-user（逗号分隔可多个）。
-  sms/phone 会消耗租户额度；主消息已发出后加急失败不会重发消息。
---recall-after <1..${HOST_POST_MAX_RECALL_AFTER_SEC}> 发送成功后由 daemon 在指定秒数后自动撤回该消息（幂等重放不重复计时）。
+  sms/phone 会消耗租户额度；主消息已发出后加急失败不会重发消息，结果在回执 urgent 字段：sent=false 时 error 为原因，自动化应检查该字段。
+--recall-after <1..${HOST_POST_MAX_RECALL_AFTER_SEC}> 发送成功后由 daemon 在指定秒数后自动撤回该消息（幂等重放不重复计时；计时只在 daemon 内存中，daemon 重启会丢失尚未触发的撤回）。
 自动化可用 --request-id 指定稳定的事件 ID（8–64 个字母、数字、下划线或连字符），省略则自动生成。
 超时或连接中断返回 outcome_unknown。retryable 为 true 时，用原 ID、目的地和正文在首次尝试后 50 分钟内重试。
 retryable 为 false 时请检查错误并核对投递结果。
