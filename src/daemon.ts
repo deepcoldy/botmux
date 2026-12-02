@@ -673,7 +673,8 @@ import {
   snapshotAllFinalOutputDeliveries,
 } from './core/final-output-delivery-drain.js';
 import { createProductionDraftLaunchDeps, createProductionWorkflowDraftService, installWorkflowDraftService } from './core/workflow-draft-daemon.js';
-import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
+import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, setDecisionBoardService, setProjectCardRuntimeObserver, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionLifecycleHandler, setDurableSessionListHandler, setDurableSessionSendHandler, setCardClickTurnPoster, productionWorkflowDraftClarifier, productionWorkflowDraftProjects, productionWorkflowDraftSessionBinder, sessionCliIpcAuth, type DurableSessionSendRequest, type DurableSessionSendResult } from './core/dashboard-ipc-server.js';
+import { assertSelfContinueTurnCurrent, admitSelfContinueTurn, SelfContinueAdmissionController, normalizeSelfContinueKey, resolveSelfContinueDeliveryTarget } from './core/self-continue-budget.js';
 import { setDeviceIsolationDaemonIdentity } from './core/device-isolation-daemon.js';
 import { currentDeviceIsolationFreezeLease } from './core/device-isolation-activation.js';
 import { reconcileContainmentHandlesOnBoot } from './core/mojo-containment.js';
@@ -8860,6 +8861,7 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRawTurnId = undefined;
   ds.pendingFollowUpInput = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
   ds.pendingSubstituteControlCard = undefined;
@@ -13237,6 +13239,62 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
 ipcRoute('POST', '/api/asks', handleAskRequest);
 ipcRoute('POST', '/api/asks/form-v1', handleAskRequest);
 ipcRoute('POST', '/api/asks/no-deadline-v1', handleAskRequest);
+
+// 受管自续跑（self-continue）：会话里的 agent 在**自己的活动轮次**里，为同一个
+// 会话排入下一条指令，例如已获授权后补一句「继续发布」。它不走 Lark 自消息（那条
+// 会被 event-dispatcher 当 isSelfMessage 丢掉），也不假装是主人的新消息：
+// 校验同轮次能力、只投自己这张会话、按会话计预算，超预算拒绝而不是自我循环。
+const selfContinueAdmissions = new SelfContinueAdmissionController({
+  isSessionActive: sessionId => !!findActiveBySessionId(sessionId),
+});
+ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!prompt || prompt.length > 2000) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
+  const target = resolveSelfContinueDeliveryTarget(ds);
+  if (!target.ok) return jsonRes(res, 409, { ok: false, error: target.error });
+  const admission = admitSelfContinueTurn(ds, body);
+  if (!admission.ok) return jsonRes(res, 409, { ok: false, error: admission.error });
+  const idempotencyKey = normalizeSelfContinueKey(body.idempotencyKey);
+  const { caller, turnId: activeTurnId } = admission.snapshot;
+  try {
+    const admitted = await selfContinueAdmissions.admit({
+      sessionId: ds.session.sessionId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      freshTurnId: `self:${randomUUID()}`,
+      now: Date.now(),
+      deliver: turnId => withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+        larkAppId: ds.larkAppId,
+        chatId: target.chatId,
+        turnId,
+        prompt,
+        announcement: { texts: [], images: [] },
+        attachments: [],
+        sessionTitle: 'self-continue',
+        expectedSessionId: ds.session.sessionId,
+        trustedCaller: caller,
+        ...(target.threadRootId ? { threadRootId: target.threadRootId } : {}),
+        silent: true,
+        queueAfterActiveTurn: true,
+      }, activeSessions, refreshCliVersion, {
+        prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+        assertTurnAdmission: session => assertSelfContinueTurnCurrent(session, activeSessions, admission.snapshot),
+      })),
+    });
+    if (!admitted.ok) {
+      return jsonRes(res, 429, { ok: false, error: 'self_continue_budget_exceeded', retryAfterMs: admitted.retryAfterMs });
+    }
+    const delivered = admitted.delivered;
+    logger.info(`[self-continue] ${ds.session.sessionId} queued ${delivered.turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}${admitted.replayed ? ' (replayed)' : ''}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId: delivered.turnId });
+  } catch (err) {
+    return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
 
 // The hook behind a permission card reports that its CLI ended the confirmation
 // without the card (built-in timeout, terminal choice, interrupt). Same caller
@@ -24415,6 +24473,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppApplicationContext = undefined;
   ds.pendingCodexAppMessageContext = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
   ds.pendingGroupJoinContext = undefined;
@@ -25256,6 +25315,7 @@ function claimExactXpiSharedCwdAdmission(args: {
   userPrompt: string;
   cliInput: CliTurnPayload;
   resume: boolean;
+  explicitMention?: boolean;
 }): XpiSharedCwdTurnAdmission {
   const groupId = args.ds.session.xpiSharedCwdAdmissionGroupId;
   if (!groupId) return { kind: 'unmanaged' };
@@ -25273,6 +25333,7 @@ function claimExactXpiSharedCwdAdmission(args: {
       cliInput: args.cliInput,
       resume: args.resume,
       createdAt: new Date().toISOString(),
+      explicitMention: args.explicitMention,
     });
     const claim = tryAcquireXpiSharedCwdAdmission({
       sessions: [...fresh.values()],
@@ -25299,6 +25360,7 @@ function queueXpiSharedCwdTurn(args: {
   userPrompt: string;
   cliInput: CliTurnPayload;
   resume: boolean;
+  explicitMention?: boolean;
 }): XpiSharedCwdTurnAdmission {
   const groupId = args.ds.session.xpiSharedCwdAdmissionGroupId;
   if (!groupId) return { kind: 'unmanaged' };
@@ -25314,6 +25376,7 @@ function queueXpiSharedCwdTurn(args: {
         cliInput: args.cliInput,
         resume: args.resume,
         createdAt: new Date().toISOString(),
+        explicitMention: args.explicitMention,
       });
     },
     { nonblocking: true },
@@ -25343,8 +25406,9 @@ function admitLiveXpiSharedCwdTurn(args: {
 }): XpiSharedCwdTurnAdmission {
   if (!args.ds.session.xpiSharedCwdAdmissionGroupId) return { kind: 'unmanaged' };
   const workerGeneration = args.ds.workerGeneration ?? args.ds.session.workerGeneration;
+  const explicitMention = args.ds.turnExplicitMentions?.has(args.turnId);
   if (!workerGeneration || xpiSharedCwdUnavailableOrBusy(args.ds)) {
-    return queueXpiSharedCwdTurn(args);
+    return queueXpiSharedCwdTurn({ ...args, explicitMention });
   }
   const admission = claimExactXpiSharedCwdAdmission({
     ds: args.ds,
@@ -25354,8 +25418,11 @@ function admitLiveXpiSharedCwdTurn(args: {
     userPrompt: args.userPrompt,
     cliInput: args.cliInput,
     resume: args.resume,
+    explicitMention,
   });
-  return admission.kind === 'acquired' ? admission : queueXpiSharedCwdTurn(args);
+  return admission.kind === 'acquired'
+    ? admission
+    : queueXpiSharedCwdTurn({ ...args, explicitMention });
 }
 
 function releaseExactXpiSharedCwdAdmission(args: {
@@ -25817,6 +25884,12 @@ async function driveNextXpiSharedCwdTurn(
     return false;
   }
 
+  // Re-arm the receipt only when this durable queued turn actually reaches dispatch.
+  // Legacy entries without the field keep their pre-existing in-memory behavior.
+  if (next.record.explicitMention !== undefined) {
+    recordTurnExplicitMention(ds, next.record.turnId, next.record.explicitMention);
+  }
+
   let admission: XpiSharedCwdTurnAdmission = { kind: 'unmanaged' };
   let accepted = false;
   try {
@@ -25831,6 +25904,7 @@ async function driveNextXpiSharedCwdTurn(
         userPrompt: next.record.userPrompt,
         cliInput: next.record.cliInput,
         resume: next.record.resume,
+        explicitMention: next.record.explicitMention,
       });
       if (admission.kind !== 'acquired') return false;
       accepted = sendWorkerInput(ds, next.record.cliInput, next.record.turnId, {
@@ -25853,6 +25927,7 @@ async function driveNextXpiSharedCwdTurn(
             userPrompt: next.record.userPrompt,
             cliInput: next.record.cliInput,
             resume: next.record.resume,
+            explicitMention: next.record.explicitMention,
           });
           if (admission.kind !== 'acquired') {
             throw new Error('XPI shared-cwd admission changed at the worker reservation boundary');
@@ -25915,14 +25990,15 @@ function forkReservedInitialSession(
   const input = buildReservedInitialInput(ds, availableBots);
   if (trustedCaller) input.trustedCaller = trustedCaller;
   const turnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  const explicitMention = ds.pendingInlineMention === true || messageMentionsBot(
+    { mentions: ds.pendingMentions },
+    ds.larkAppId,
+    getBot(ds.larkAppId).botOpenId,
+  );
   // 被 @ 回执的来源记录只能挂在这个 turnId 上（turn_terminal 带回的就是它）：会话群出生等
   // 路径里它不是入站 messageId，在 seed 处按 messageId 记会留下永远消费不到的记录。
   if (turnId) {
-    recordTurnExplicitMention(ds, turnId, messageMentionsBot(
-      { mentions: ds.pendingMentions },
-      ds.larkAppId,
-      getBot(ds.larkAppId).botOpenId,
-    ));
+    recordTurnExplicitMention(ds, turnId, explicitMention);
   }
   let admission: XpiSharedCwdTurnAdmission = { kind: 'unmanaged' };
   let xpiAdmissionAcquired = false;
@@ -25938,6 +26014,7 @@ function forkReservedInitialSession(
         userPrompt,
         cliInput: input,
         resume: false,
+        explicitMention,
       });
       ds.pendingTurnId = undefined;
       ds.initialStartPending = false;
@@ -25966,6 +26043,7 @@ function forkReservedInitialSession(
                 userPrompt,
                 cliInput: input,
                 resume: false,
+                explicitMention,
               });
               if (admission.kind !== 'acquired') {
                 throw new Error('XPI shared-cwd admission changed at the worker reservation boundary');
@@ -26001,6 +26079,7 @@ function forkReservedInitialSession(
         userPrompt,
         cliInput: input,
         resume: false,
+        explicitMention,
       });
     }
     ds.pendingTurnId = undefined;
@@ -27276,6 +27355,7 @@ async function prepareIndependentCrossPrincipalSession(
   childDs.pendingCodexAppText = taskText;
   childDs.pendingAttachments = record.messages.flatMap(item => item.attachments ?? []);
   childDs.pendingMentions = record.messages.flatMap(item => item.mentions ?? []);
+  childDs.pendingInlineMention = record.messages.some(item => item.inlineMention === true) ? true : undefined;
   childDs.pendingSender = sender;
   childDs.pendingTurnId = rootMessageId;
   childDs.initialStartPending = true;
@@ -27968,6 +28048,13 @@ function senderIsBotTriState(
  *  without re-depending on ctx.forwardSeedData. */
 function collectPostAtMentions(...messages: Array<{ content?: string } | null | undefined>): LarkMention[] {
   return messages.flatMap(m => extractPostAtParticipants(m));
+}
+
+// The original inline tag is evidence for notifications only. Keep it out of
+// the pending mention list that is rendered into the model's prompt.
+function openingPostMention(parsed: LarkMessage, larkAppId: string): true | undefined {
+  return parsed.rawPostContent && messageMentionsBot({ content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId)
+    ? true : undefined;
 }
 
 /** Build the turn-window counterparts contributed by ONE inbound turn via the
@@ -29986,6 +30073,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,
     pendingAttachments: attachments.length > 0 ? attachments : undefined,
+    pendingInlineMention: openingPostMention(parsed, larkAppId),
     pendingMentions: parsed.mentions,
     pendingSubstituteTrigger: substituteTrigger,
     pendingSubstituteControlCard: shouldSendSubstituteControlCard,
@@ -31758,6 +31846,7 @@ async function handlePrincipalLaneLiveMessage(
             inThread: !!parsed.threadId,
             attachments: parsed.attachments,
             mentions: parsed.mentions,
+            inlineMention: openingPostMention(parsed, ctx.larkAppId),
           },
         });
         return;
@@ -33227,6 +33316,7 @@ async function handleThreadReplyAdmitted(
         ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
         ds.pendingCodexAppMessageContext = codexAppMessageContext;
         ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
+        ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
         ds.pendingMentions = parsed.mentions;
         ds.pendingSender = followUpSender;
         // R6-B1: this inbound becomes the durable opening — freeze its plain-human
@@ -33286,6 +33376,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: exactFollowUp,
           turnId: parsed.messageId,
+          explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
         });
         if (!admitted) {
           markIngressAdmitted(ctx);
@@ -33523,6 +33614,7 @@ async function handleThreadReplyAdmitted(
       pendingCodexAppApplicationContext: codexAppApplicationContext,
       pendingCodexAppMessageContext: codexAppMessageContext,
       pendingAttachments: attachments.length > 0 ? attachments : undefined,
+      pendingInlineMention: openingPostMention(parsed, larkAppId),
       pendingMentions: parsed.mentions,
       pendingSubstituteTrigger: substituteTrigger,
       pendingSubstituteControlCard: shouldSendSubstituteControlCard,
@@ -33736,6 +33828,7 @@ async function handleThreadReplyAdmitted(
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
         mentions: parsed.mentions,
+        inlineMention: openingPostMention(parsed, larkAppId),
       },
     });
     return;
@@ -33882,6 +33975,7 @@ async function handleThreadReplyAdmitted(
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
         mentions: parsed.mentions,
+        inlineMention: openingPostMention(parsed, larkAppId),
       };
     }
     if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
@@ -34383,6 +34477,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: wrappedInput,
           resume: openingResume,
+          explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         markIngressAdmitted(ctx);
         if (openingTurn) releaseInitialUserTurn(ds);
@@ -34421,6 +34516,7 @@ async function handleThreadReplyAdmitted(
                       userPrompt: promptContent,
                       cliInput: wrappedInput,
                       resume: openingResume,
+                      explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
                     });
                     if (xpiAdmission.kind !== 'acquired') {
                       throw new Error('XPI shared-cwd admission changed at the adopt reservation boundary');
@@ -34467,6 +34563,7 @@ async function handleThreadReplyAdmitted(
                     userPrompt: promptContent,
                     cliInput: wrappedInput,
                     resume: openingResume,
+                    explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
                   });
                   if (xpiAdmission.kind !== 'acquired') {
                     throw new Error('XPI shared-cwd admission changed at the worker reservation boundary');
@@ -34498,6 +34595,7 @@ async function handleThreadReplyAdmitted(
           userPrompt: promptContent,
           cliInput: wrappedInput,
           resume: openingResume,
+          explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         markIngressAdmitted(ctx);
       }

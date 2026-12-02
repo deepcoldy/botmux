@@ -42,7 +42,6 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -70,6 +69,7 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
 import { bytecloudBrokerEnabled } from '../../src/core/identity-policy.js';
@@ -312,6 +312,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
     return (scope[key] ??= new Map());
   }
   if (key === 'deferredSessionReady') return (scope.deferredSessionReady ??= []);
+  if (key === 'holdDeferredSessionReadyForAuthorization') return loadWorkerFunction(key, scope);
   if (key === 'settledAbsorbedTurnsByKey') return (scope.settledAbsorbedTurnsByKey ??= new Map());
   if (key === 'absorbedMarkerWrittenAtMsByKey') return (scope.absorbedMarkerWrittenAtMsByKey ??= new Map());
   if (key === 'resolveAbsorbedTurnCoverage') return resolveAbsorbedTurnCoverage;
@@ -395,14 +396,6 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'currentUsageLimitSnapshot') return () => '';
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
-  // #4103 made extracted spawnCli call the AtomCode scratch-resume predicate;
-  // the harness scope must resolve it like the other real CLI predicates.
-  // Explicit scope stubs (e.g. AtomCode adopt tests) win.
-  if (key === 'shouldSkipAtomcodeScratchResumeProbe') {
-    return (scope.shouldSkipAtomcodeScratchResumeProbe as
-      | ((cliId: string | null | undefined, scratchRequested?: boolean) => boolean)
-      | undefined) ?? shouldSkipAtomcodeScratchResumeProbe;
-  }
   if (key === 'antigravityNativeQuotaLog') return scope.antigravityNativeQuotaLog;
   if (key === 'antigravityFoldedReconcilePending') return scope.antigravityFoldedReconcilePending;
   if (key === 'ANTIGRAVITY_FOLDED_RECONCILE_INITIAL_DELAY_MS') return 50;
@@ -618,6 +611,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'observeClaudeBackgroundTasks') return scope.observeClaudeBackgroundTasks ?? (() => {});
     if (key === 'awaySummaryFocusRefusal') return awaySummaryFocusRefusal;
     if (key === 'isBridgeNothingToSendFinal') return isBridgeNothingToSendFinal;
+    // #4103 made spawnCliBody call this atomcode predicate; the extracted
+    // function's free variable must resolve to the real pure implementation
+    // (returns false for non-atomcode cli ids such as the TraeX gate tests).
+    if (key === 'shouldSkipAtomcodeScratchResumeProbe') return shouldSkipAtomcodeScratchResumeProbe;
     if (key === 'TurnSendLedger') return TurnSendLedger;
     if (key === 'frozenImReplyTurn') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
