@@ -50,8 +50,15 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(html).toContain(title);
     expect(html).not.toContain('internal-task-key');
     expect(html).not.toContain('fh-unsupported-inline');
-    expect(html).toContain(new Date(Number(end)).toISOString());
-    if (!task) expect(html).toContain(new Date(Number(start)).toISOString());
+    const startIso = new Date(Number(start)).toISOString();
+    const endIso = new Date(Number(end)).toISOString();
+    expect(html).toContain(endIso);
+    if (!task) {
+      expect(html).toContain(startIso);
+      // 开始/结束必须分别绑定 start_time/end_time：卡片里开始时间的 dateTime 先于结束时间。
+      // 互换两个字段会反转该顺序（变异复验：swap start/end 必须咬红）。
+      expect(html.indexOf(startIso)).toBeLessThan(html.indexOf(endIso));
+    }
   });
 
   it('keeps readable parts of an incomplete task and never renders identifiers or unavailable dates', async () => {
