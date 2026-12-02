@@ -28,9 +28,8 @@ import {
 } from '../adapters/backend/hc/cli-ops.js';
 import { HC_CORE_SESSION, hcCoreAddress, hcCorePaths, type HcCoreAddress } from '../adapters/backend/hc/core.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
-import { isLinuxZombie, readLinuxBootIdentity, readProcessStartIdentity } from '../utils/process-identity.js';
-import type { NativeStatusRelayWitness, Session } from '../types.js';
-import { nativeStatusRelayWitnessMatchesTarget, nativeStatusRelayWitnessStillLive, verifyNativeStatusRelayWitness } from './native-status-relay-witness.js';
+import type { Session } from '../types.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget, nativeStatusRelayWitnessStillLive, verifyNativeStatusRelayWitness } from './native-status-relay-witness.js';
 import { zmxEnv } from '../setup/ensure-zmx.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
 import type { DaemonSession } from './types.js';
@@ -364,23 +363,6 @@ export function killPersistentBackendTarget(
   killPersistentSession(target.backendType, target.sessionName, sessionId);
 }
 
-/** The relay itself may have survived a pane move, even when its old session
- * name is gone. Compare the recorded birth independently of tmux's route. */
-function recordedRelayKnownGone(witness: NativeStatusRelayWitness): boolean {
-  const boot = readLinuxBootIdentity();
-  if (!boot) return false;
-  if (boot !== witness.bootId) return true;
-  const pid = witness.relay.pid;
-  const birth = readProcessStartIdentity(pid);
-  if (birth !== undefined) return birth !== witness.relay.startTicks || isLinuxZombie(pid);
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH';
-  }
-}
-
 /** Daemon-side teardown for a specific owning row. A saved witness makes a
  * name-only kill unsafe, including when the running pane has disappeared. */
 export function killOwnedPersistentBackendTarget(
@@ -398,7 +380,7 @@ export function killOwnedPersistentBackendTarget(
   }
   const exactSessionProbe = () => TmuxBackend.probeSessionAtSocket(witness.route.sessionName, witness.route.socketPath);
   if (!verifyNativeStatusRelayWitness(witness, owner)) {
-    if (recordedRelayKnownGone(witness) && exactSessionProbe() === 'missing') return;
+    if (nativeStatusRelayProcessRetired(witness) && exactSessionProbe() === 'missing') return;
     throw new Error('Could not verify the recorded native tmux pane for teardown');
   }
   const args = guardedTmuxPaneArgs(witness, [['kill-session', '-t', witness.route.sessionId]]);
