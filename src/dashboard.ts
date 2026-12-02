@@ -4918,7 +4918,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/workbench/capabilities') {
       return jsonRes(res, 200, {
         ok: true,
-        capabilities: projectWorkbenchOperationCapabilities(requestIdentity),
+        capabilities: { ...projectWorkbenchOperationCapabilities(requestIdentity),
+          ...(requestIdentity?.kind === 'feishu-h5' && requestIdentity.principalUnionId ? { canRequestGuidance: true } : {}),
+        },
       });
     }
 
@@ -7276,6 +7278,22 @@ const server = createServer(async (req, res) => {
         body: Buffer.concat(chunks).toString('utf8'),
       });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
+      res.end(await upstream.text());
+      return;
+    }
+
+    if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/private-guidance$/))) {
+      const operatorUnionId = requestIdentity?.kind === 'feishu-h5' ? requestIdentity.principalUnionId : undefined;
+      if (!requestIdentity || (!authed && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
+      const { op, topic, text, revision } = (await readJsonBody(req, 48_000) ?? {}) as Record<string, unknown>;
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, topic, text, revision, ...(authed ? {} : { operatorUnionId }) }),
+      });
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(await upstream.text());
       return;
     }

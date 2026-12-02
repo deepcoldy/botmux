@@ -8740,6 +8740,19 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   errorText: err => ipcErrorText(err),
 };
 
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const session = findOwnedSessionRecord(params.sessionId);
+  if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
+  const body = await readJsonBodyOrBadJson<{ operatorUnionId?: string }>(req, res, 48_000);
+  if (body === BAD_JSON) return;
+  try {
+    const { handlePrivateGuidance } = await import('../services/private-guidance-lark.js');
+    const view = await handlePrivateGuidance(session, body, body?.operatorUnionId);
+    return jsonRes(res, 200, view);
+  } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
+});
+
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
 );
