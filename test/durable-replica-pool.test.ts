@@ -750,4 +750,280 @@ describe('durable replica pool', () => {
     expect((await seeder.listClusterSnapshot()).replicas.map(r => r.replicaId)).toEqual([]);
     await store.close();
   });
+
+  it('preserves draining control when a replica revives between node deletion and control deletion', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'pod-owner', now: () => now, ttlMs: 10_000 });
+    await reg.publishBotNode({
+      replicaId: 'pod-revive-ctl',
+      larkAppId: 'cli_a',
+      status: 'draining',
+      claimPausedReason: 'operator_drain',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 1,
+    });
+    await reg.setControlMode({ replicaId: 'pod-revive-ctl', mode: 'draining', reason: 'rolling drain' });
+
+    // Advance past both nodeRetention and controlRetention.
+    now = 300_000;
+    const nodeKey = durableReplicaBotNodeKey('pod-revive-ctl', 'cli_a');
+    let revived = false;
+    const racingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      releaseSessionLease: async (lease: Parameters<typeof store.releaseSessionLease>[0]) => {
+        const res = await store.releaseSessionLease(lease);
+        if (!revived && lease.sessionKey === nodeKey && lease.ownerId === 'gc-race') {
+          revived = true;
+          // Immediately after old node deletion finishes (lease released) and before
+          // control deletion starts, the replica revives via real publishBotNode!
+          const pub = await reg.publishBotNode({
+            replicaId: 'pod-revive-ctl',
+            larkAppId: 'cli_a',
+            status: 'draining',
+            claimPausedReason: 'operator_drain',
+            activeSessions: 0,
+            activeTurns: 0,
+            startedAt: now,
+            appliedControlGeneration: 1,
+          });
+          expect(pub.kind).toBe('published');
+        }
+        return res;
+      },
+    });
+    const gcReg = createDurableReplicaPoolRegistry({ store: racingStore, ownerId: 'gc-race', now: () => now, ttlMs: 10_000 });
+    const result = await gcReg.pruneStaleRecords({
+      nodeRetentionMs: 50_000,
+      controlRetentionMs: 100_000,
+    });
+    expect(revived).toBe(true);
+    expect(result).toMatchObject({
+      supported: true,
+      deletedNodes: 1,
+      deletedControls: 0,
+      skippedConflict: 1,
+    });
+    // Both the newly revived online node AND the draining control remain intact.
+    expect(await reg.readControl('pod-revive-ctl')).toMatchObject({ mode: 'draining', generation: 1 });
+    const snap = await reg.listClusterSnapshot();
+    expect(snap.replicas.find(r => r.replicaId === 'pod-revive-ctl')).toMatchObject({
+      liveness: 'online',
+      desiredMode: 'draining',
+      lastHeartbeatAt: now,
+    });
+    await store.close();
+  });
+
+  it('prevents ABA deletion when a paused GC loses its gc-lease and a replica recreates the same key', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const podReg = createDurableReplicaPoolRegistry({ store, ownerId: 'pod-aba', now: () => now, ttlMs: 10_000 });
+    await podReg.publishBotNode({
+      replicaId: 'pod-aba',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    now = 100_000;
+
+    // Pause GC A right after scanning the stale node (revision 1) and before deleting it.
+    let resolveScanPaused!: () => void;
+    let releaseGcA!: () => void;
+    const scanPaused = new Promise<void>(r => { resolveScanPaused = r; });
+    const resumeGcA = new Promise<void>(r => { releaseGcA = r; });
+    const targetKey = durableReplicaBotNodeKey('pod-aba', 'cli_a');
+    let intercepted = false;
+    const pausedStoreA = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      acquireSessionLease: async (input: Parameters<typeof store.acquireSessionLease>[0]) => {
+        if (!intercepted && input.sessionKey === targetKey) {
+          intercepted = true;
+          resolveScanPaused();
+          await resumeGcA;
+        }
+        return store.acquireSessionLease(input);
+      },
+    });
+    const gcA = createDurableReplicaPoolRegistry({ store: pausedStoreA, ownerId: 'gc-a', now: () => now, ttlMs: 10_000 });
+    const gcB = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-b', now: () => now, ttlMs: 10_000 });
+
+    const passAPromise = gcA.pruneStaleRecords({ nodeRetentionMs: 20_000, controlRetentionMs: 20_000 });
+    await scanPaused;
+
+    // Advance past GC A's 30s gc-lease so GC B legitimately takes over and deletes old rev 1.
+    now = 140_000;
+    const passB = await gcB.pruneStaleRecords({ nodeRetentionMs: 20_000, controlRetentionMs: 20_000 });
+    expect(passB).toMatchObject({ supported: true, deletedNodes: 1 });
+
+    // Real heartbeat recreates the exact same key; monotonic floor ensures revision > 1.
+    const pub = await podReg.publishBotNode({
+      replicaId: 'pod-aba',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 2,
+      activeTurns: 0,
+      startedAt: now,
+      appliedControlGeneration: 0,
+    });
+    expect(pub.kind).toBe('published');
+    if (pub.kind === 'published') expect(pub.record.revision).toBeGreaterThan(1);
+
+    // Resume GC A: it must detect gc_lease_lost and must NOT delete the new online node.
+    releaseGcA();
+    const passA = await passAPromise;
+    expect(passA).toMatchObject({
+      supported: true,
+      abortedReason: 'gc_lease_lost',
+      deletedNodes: 0,
+    });
+    const snap = await podReg.listClusterSnapshot();
+    expect(snap.replicas.find(r => r.replicaId === 'pod-aba')).toMatchObject({
+      liveness: 'online',
+      activeSessions: 2,
+      lastHeartbeatAt: now,
+    });
+    await store.close();
+  });
+
+  it('protects future-version or unparseable node and control records using key-derived replicaId', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'upgrade-test', now: () => now, ttlMs: 10_000 });
+
+    // Case A: online replica pod-v2-ctl has an older future-version control envelope.
+    const ctlV2Key = durableReplicaControlKey('pod-v2-ctl');
+    const ctlV2Lease = await store.acquireSessionLease({ sessionKey: ctlV2Key, ownerId: 'v2', leaseDurationMs: 5_000 });
+    if (ctlV2Lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({
+      lease: ctlV2Lease.lease,
+      expectedRevision: null,
+      value: { version: 2, type: 'botmux.replica-pool.control', replicaId: 'pod-v2-ctl', mode: 'draining' },
+    });
+    await store.releaseSessionLease(ctlV2Lease.lease);
+
+    // Case B: pod-skip has a future-version control protected via skipReplicaIds.
+    const ctlSkipKey = durableReplicaControlKey('pod-skip');
+    const ctlSkipLease = await store.acquireSessionLease({ sessionKey: ctlSkipKey, ownerId: 'v2', leaseDurationMs: 5_000 });
+    if (ctlSkipLease.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({
+      lease: ctlSkipLease.lease,
+      expectedRevision: null,
+      value: { version: 2, type: 'botmux.replica-pool.control', replicaId: 'pod-skip', mode: 'draining' },
+    });
+    await store.releaseSessionLease(ctlSkipLease.lease);
+
+    // Case C: pod-v2-node has an old draining control, and a RECENT future-version node within nodeRetentionMs.
+    await reg.setControlMode({ replicaId: 'pod-v2-node', mode: 'draining', reason: 'upgrade drain' });
+
+    now = 50_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-v2-ctl',
+      larkAppId: 'cli_a',
+      status: 'draining',
+      claimPausedReason: 'operator_drain',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 45_000,
+      appliedControlGeneration: 1,
+    });
+    const nodeV2Key = durableReplicaBotNodeKey('pod-v2-node', 'cli_a');
+    const nodeV2Lease = await store.acquireSessionLease({ sessionKey: nodeV2Key, ownerId: 'v2', leaseDurationMs: 5_000 });
+    if (nodeV2Lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({
+      lease: nodeV2Lease.lease,
+      expectedRevision: null,
+      value: { version: 2, type: 'botmux.replica-pool.node', replicaId: 'pod-v2-node', component: 'bot' },
+    });
+    await store.releaseSessionLease(nodeV2Lease.lease);
+
+    // At t=55_000: controlRetention=10_000 (all 3 controls are past controlRetention by updatedAt/requestedAt),
+    // nodeRetention=20_000 (nodeV2 updatedAt=50_000 is within retention).
+    now = 55_000;
+    const pass = await reg.pruneStaleRecords({
+      nodeRetentionMs: 20_000,
+      controlRetentionMs: 10_000,
+      skipReplicaIds: new Set(['pod-skip']),
+    });
+    expect(pass).toMatchObject({ supported: true, deletedNodes: 0, deletedControls: 0 });
+    expect(await store.readAuxiliaryState(ctlV2Key)).toBeDefined();
+    expect(await store.readAuxiliaryState(ctlSkipKey)).toBeDefined();
+    expect(await store.readAuxiliaryState(nodeV2Key)).toBeDefined();
+    expect(await reg.readControl('pod-v2-node')).toMatchObject({ mode: 'draining' });
+    await store.close();
+  });
+
+  it('makes incremental GC progress across over-cap prefixes until listClusterSnapshot recovers', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-cap', now: () => now, ttlMs: 10_000 });
+
+    // Scenario 1: two expired nodes exceeding pageLimit=1, maxPages=1.
+    for (const id of ['pod-cap-1', 'pod-cap-2']) {
+      await reg.publishBotNode({
+        replicaId: id,
+        larkAppId: 'cli_a',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: 1_000,
+        appliedControlGeneration: 0,
+      });
+    }
+    now = 100_000;
+    await expect(reg.listClusterSnapshot({ pageLimit: 1, maxPages: 1 }))
+      .rejects.toThrow('durable_replica_pool_listing_limit_exceeded');
+
+    const p1 = await reg.pruneStaleRecords({ nodeRetentionMs: 10_000, pageLimit: 1, maxPages: 1 });
+    expect(p1).toMatchObject({ supported: true, deletedNodes: 1, truncated: true });
+    const p2 = await reg.pruneStaleRecords({ nodeRetentionMs: 10_000, pageLimit: 1, maxPages: 1 });
+    expect(p2).toMatchObject({ supported: true, deletedNodes: 1 });
+    expect(p2.truncated).toBeUndefined();
+    expect((await reg.listClusterSnapshot({ pageLimit: 1, maxPages: 1 })).replicas).toEqual([]);
+
+    // Scenario 2: an online node precedes an expired node under pageLimit=1, maxPages=1.
+    // Resuming with nextNodeStateKey advances past the online prefix and recovers the store.
+    await reg.publishBotNode({
+      replicaId: 'pod-z-expired',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 100_000,
+      appliedControlGeneration: 0,
+    });
+    now = 200_000;
+    await reg.publishBotNode({
+      replicaId: 'pod-a-online',
+      larkAppId: 'cli_a',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 1,
+      activeTurns: 0,
+      startedAt: 195_000,
+      appliedControlGeneration: 0,
+    });
+    const scan1 = await reg.pruneStaleRecords({ nodeRetentionMs: 10_000, pageLimit: 1, maxPages: 1 });
+    expect(scan1).toMatchObject({ supported: true, deletedNodes: 0, truncated: true });
+    expect(scan1.nextNodeStateKey).toBeDefined();
+
+    const scan2 = await reg.pruneStaleRecords({
+      nodeRetentionMs: 10_000,
+      pageLimit: 1,
+      maxPages: 1,
+      startAfterNodeKey: scan1.nextNodeStateKey,
+    });
+    expect(scan2).toMatchObject({ supported: true, deletedNodes: 1 });
+    expect(scan2.nextNodeStateKey).toBeUndefined();
+    const recovered = await reg.listClusterSnapshot({ pageLimit: 1, maxPages: 1 });
+    expect(recovered.replicas.map(r => r.replicaId)).toEqual(['pod-a-online']);
+    await store.close();
+  });
 });

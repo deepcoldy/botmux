@@ -1404,6 +1404,19 @@ describe('SQLite durable coordination contract', () => {
     expect(await store.readAuxiliaryState(key)).toBeUndefined();
     expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
       .toEqual({ kind: 'not_found' });
+
+    // Recreating a deleted key must advance revision monotonically past deleted
+    // revisions so a stale caller holding an older expectedRevision cannot delete
+    // the new incarnation (ABA prevention).
+    const recreated = await store.writeAuxiliaryState({
+      lease: lease2, expectedRevision: null, value: { v: 'recreated' },
+    });
+    expect(recreated).toMatchObject({ kind: 'written', record: { stateKey: key, revision: 3 } });
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 1 }))
+      .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 3, value: { v: 'recreated' } } });
+    expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
+      .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 3, value: { v: 'recreated' } } });
+    expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 3, value: { v: 'recreated' } });
     await store.close();
   });
 });

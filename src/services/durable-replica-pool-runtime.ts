@@ -4,6 +4,7 @@ import {
   DURABLE_REPLICA_GC_INTERVAL_DEFAULT_MS,
   DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
   DURABLE_REPLICA_TTL_DEFAULT_MS,
+  durableReplicaBotNodeKey,
   evaluateReplicaClaimGate,
   type DurableReplicaClusterSnapshot,
   type DurableReplicaControlState,
@@ -90,6 +91,9 @@ export function startDurableReplicaPoolRuntime(
   let stopped = false;
   let lastGcAttemptAt = startedAt;
   let gcInFlight: Promise<PruneStaleReplicaRecordsResult> | undefined;
+  let gcResumeNodeKey: string | undefined;
+  let gcResumeControlKey: string | undefined;
+  const selfNodeKey = durableReplicaBotNodeKey(input.replicaId, input.larkAppId);
   let lastKnownControl: DurableReplicaControlState | undefined;
   let hasSuccessfulControlRead = false;
   // Pool-enabled consumers start paused too. Before the first control read has
@@ -263,7 +267,16 @@ export function startDurableReplicaPoolRuntime(
     const task = registry.pruneStaleRecords({
       ...(input.nodeRetentionMs !== undefined ? { nodeRetentionMs: input.nodeRetentionMs } : {}),
       ...(input.controlRetentionMs !== undefined ? { controlRetentionMs: input.controlRetentionMs } : {}),
-      skipReplicaIds: new Set([input.replicaId]),
+      skipNodeKeys: new Set([selfNodeKey]),
+      ...(gcResumeNodeKey ? { startAfterNodeKey: gcResumeNodeKey } : {}),
+      ...(gcResumeControlKey ? { startAfterControlKey: gcResumeControlKey } : {}),
+      isCancelled: () => stopped,
+    }).then(result => {
+      if (result.skippedReason === undefined && result.abortedReason === undefined) {
+        gcResumeNodeKey = result.nextNodeStateKey;
+        gcResumeControlKey = result.nextControlStateKey;
+      }
+      return result;
     }).finally(() => {
       if (gcInFlight === task) gcInFlight = undefined;
     });
@@ -317,8 +330,9 @@ export function startDurableReplicaPoolRuntime(
         if (waitRes === 'timed_out') return { kind: 'timed_out' };
       }
       if (gcInFlight) {
-        const gcBudget = Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 4)));
-        await boundedRace(gcInFlight, gcBudget);
+        const gcBudget = Math.max(0, Math.min(deadline - Date.now(), Math.ceil(budgetMs / 2)));
+        const gcWait = await boundedRace(gcInFlight, gcBudget);
+        if (gcWait === 'timed_out') return { kind: 'timed_out' };
       }
       const pendingGate = gateTarget?.application;
       if (pendingGate) {

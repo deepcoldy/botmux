@@ -714,4 +714,96 @@ describe('durable replica pool runtime', () => {
     store.acquireSessionLease = originalAcquire;
     await store.close();
   });
+
+  it('returns timed_out from stop() when an in-flight GC pass exceeds the shutdown budget', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const entered = deferred();
+    const release = deferred();
+    let blockNextList = false;
+    const gatedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async (input: Parameters<typeof store.listAuxiliaryStates>[0]) => {
+        if (blockNextList) {
+          blockNextList = false;
+          entered.resolve();
+          await release.promise;
+        }
+        return store.listAuxiliaryStates(input);
+      },
+    });
+
+    const runtime = startDurableReplicaPoolRuntime({
+      store: gatedStore,
+      ownerId: 'gc-stop-daemon',
+      replicaId: 'pod-gc-stop',
+      larkAppId: 'cli_gc_stop',
+      heartbeatMs: 60_000,
+      ttlMs: 90_000,
+      gcIntervalMs: 60_000,
+      now: () => now,
+      sampleMetrics: () => ({ activeSessions: 0, activeTurns: 0 }),
+      onClaimGateChange: () => {},
+    });
+    await runtime.ready;
+
+    blockNextList = true;
+    const gcPromise = runtime.pruneNow();
+    await entered.promise;
+
+    const stopRes = await runtime.stop(60);
+    expect(stopRes).toEqual({ kind: 'timed_out' });
+
+    release.resolve();
+    const gcRes = await gcPromise;
+    expect(gcRes.supported).toBe(true);
+    await store.close();
+  });
+
+  it('prunes retired bot keys on the same replica while keeping its active bot key and control', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const seeder = createDurableReplicaPoolRegistry({ store, ownerId: 'seeder', now: () => now, ttlMs: 5_000 });
+    await seeder.publishBotNode({
+      replicaId: 'pod-self',
+      larkAppId: 'cli_old',
+      status: 'serving',
+      claimPausedReason: 'none',
+      activeSessions: 0,
+      activeTurns: 0,
+      startedAt: 1_000,
+      appliedControlGeneration: 0,
+    });
+    await seeder.setControlMode({ replicaId: 'pod-self', mode: 'serving', reason: 'active replica' });
+
+    now = 100_000;
+    const runtime = startDurableReplicaPoolRuntime({
+      store,
+      ownerId: 'self-new-daemon',
+      replicaId: 'pod-self',
+      larkAppId: 'cli_new',
+      heartbeatMs: 60_000,
+      ttlMs: 90_000,
+      nodeRetentionMs: 10_000,
+      controlRetentionMs: 10_000,
+      gcIntervalMs: 60_000,
+      now: () => now,
+      sampleMetrics: () => ({ activeSessions: 1, activeTurns: 0 }),
+      onClaimGateChange: () => {},
+    });
+    await runtime.ready;
+
+    const pruneRes = await runtime.pruneNow();
+    expect(pruneRes).toMatchObject({
+      supported: true,
+      deletedNodes: 1,
+      deletedControls: 0,
+    });
+    const snap = await seeder.listClusterSnapshot();
+    const self = snap.replicas.find(r => r.replicaId === 'pod-self');
+    expect(self?.bots.map(b => b.larkAppId)).toEqual(['cli_new']);
+    expect(await seeder.readControl('pod-self')).toMatchObject({ mode: 'serving' });
+
+    await runtime.stop(2_000);
+    await store.close();
+  });
 });

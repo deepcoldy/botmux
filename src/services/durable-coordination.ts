@@ -436,7 +436,11 @@ export interface DurableAuxiliaryStateStore {
     nextStateKey?: string;
   }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
-  /** 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。 */
+  /**
+   * 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。
+   * 实现必须保证同一 stateKey 删除后重建时不会复用历史 revision（revision 单调递增），
+   * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
+   */
   deleteAuxiliaryState?(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult>;
 }
 
